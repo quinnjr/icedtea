@@ -2045,3 +2045,43 @@ fn a_hidden_text_is_edited_by_its_letters() {
     );
     assert_eq!(keys(&[TAB, LEFT, LEFT, BACK]).as_deref(), Some("abde"));
 }
+
+/// A widget that goes with what it does leaves the focus to the nearest that is in view, for the
+/// window to have keys still; in a list to the one that took its place.
+// Mutation checks, in `FocusPlace::nearest`: find none; the first of all; also what is scrolled
+// away, or insensitive; of two that are as near the earlier; and in `repair_focus`, do without.
+#[test]
+fn the_focus_of_a_widget_that_goes_is_taken_by_the_nearest() {
+    let named = |name: &str| w::button(name).key(name).on_click(name.to_string());
+    let bar = move || {
+        let rows = (0..20).map(|i| named(&format!("row {i}")));
+        let rows = w::scrolled_window(w::box_(Orientation::Vertical, rows)).height_request(100);
+        let off = named("off").sensitive(false);
+        let mut all = vec![named("first"), rows, off];
+        if TOLD.get() == 0 {
+            all.push(w::box_(Orientation::Horizontal, [named("bar")]));
+        }
+        w::box_(Orientation::Vertical, all)
+    };
+    let back = Do::With(Mods::SHIFT, keysyms::KEY_Tab);
+    TOLD.set(0);
+    let told_all = told(bar, &[back, SPACE, SPACE]);
+    assert_eq!(told_all[0], "bar");
+    let row = told_all[1].strip_prefix("row ").expect("one of the rows");
+    assert!(
+        (1..8).contains(&row.parse::<u32>().expect("a number")),
+        "{row}"
+    );
+
+    let list = move || {
+        let is_there = |i: &usize| TOLD.get() == 0 || *i != 1;
+        let rows = (0..4).filter(is_there).map(|i| {
+            let parts = [named(&format!("name {i}")), named(&format!("remove {i}"))];
+            w::box_(Orientation::Horizontal, parts).key(format!("{i}"))
+        });
+        w::box_(Orientation::Vertical, rows)
+    };
+    TOLD.set(0);
+    let told = told(list, &[TAB, TAB, TAB, TAB, SPACE, SPACE]);
+    assert_eq!(told, ["remove 1", "remove 2"]);
+}

@@ -33,7 +33,7 @@ use crate::css::registry::Prop;
 use crate::css::value::{Keyword, Value};
 
 /// An axis-aligned box in absolute, tree-origin coordinates.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
 pub struct Rect {
     /// Left edge.
     pub x: f32,

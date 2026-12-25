@@ -693,6 +693,7 @@ struct Runtime<Msg> {
     /// The window's own last focus, to return to when a popup that took the
     /// focus closes; see [`repair_focus`].
     window_focus: Option<Node>,
+    window_focus_at: FocusPlace,
     /// The buttons whose press went into dismissing a popup, or a drag since
     /// cancelled, until released: that release is not the end of a click;
     /// see [`dismiss_popup_on_press`].
@@ -1309,6 +1310,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             pointer_inside: false,
             focused: None,
             window_focus: None,
+            window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
@@ -2116,10 +2118,12 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
 /// and count as a focus for `KeyboardEnter` to leave alone.
 ///
 /// It returns to the window's own last focus, or where that is gone as well,
-/// for an app that autofocuses, to the first widget.
+/// for an app that autofocuses, to the first widget. In another app it goes to
+/// the nearest widget: without a focus the window has no keys.
 fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
     if let Some(node) = rt.focus.focus() {
         if rt.root.is_ancestor_of(&node) {
+            rt.window_focus_at = FocusPlace::of(&node, &rt.layout);
             rt.window_focus = Some(node);
             return;
         }
@@ -2130,8 +2134,69 @@ fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
             .window_focus
             .take()
             .filter(|node| rt.root.is_ancestor_of(node))
-            .or_else(|| rt.autofocus_first.then(|| autofocus_target(rt)).flatten());
+            .or_else(|| rt.autofocus_first.then(|| autofocus_target(rt)).flatten())
+            .or_else(|| rt.window_focus_at.nearest(&rt.root, &rt.layout));
         rt.focus.set_focus(next.as_ref(), FocusCause::Programmatic);
+    }
+}
+
+/// Where the window's focus was, for the time when it is gone.
+#[derive(Default)]
+struct FocusPlace {
+    /// What it was in, from the inside out.
+    ancestors: Vec<Node>,
+    at: crate::layout::Rect,
+}
+
+impl FocusPlace {
+    fn of(node: &Node, tree: &LayoutTree) -> Self {
+        let ancestors = node.ancestors().collect();
+        let at = tree.allocation(node).map(|it| it.border_box);
+        let at = at.unwrap_or_default();
+        FocusPlace { ancestors, at }
+    }
+
+    /// What can have the focus and is nearest to that, in the innermost that there still is
+    /// around it and has any. Of two that are as near it is the later one, which took the place
+    /// of the one that is gone.
+    fn nearest(&self, root: &Node, tree: &LayoutTree) -> Option<Node> {
+        let is_in_view = |node: &Node| {
+            let Some(at) = tree.allocation(node).map(|it| it.border_box) else {
+                return false;
+            };
+            let clips = node.ancestors().filter_map(|it| tree.viewport_clip(&it));
+            clips.into_iter().all(|clip| {
+                at.x < clip.right()
+                    && clip.x < at.right()
+                    && at.y < clip.bottom()
+                    && clip.y < at.bottom()
+            })
+        };
+        let distance = |node: &Node| {
+            let at = tree.allocation(node).map(|it| it.border_box);
+            let at = at.unwrap_or_default();
+            let x = (at.x - self.at.right())
+                .max(self.at.x - at.right())
+                .max(0.0);
+            let y = (at.y - self.at.bottom())
+                .max(self.at.y - at.bottom())
+                .max(0.0);
+            x.hypot(y)
+        };
+        let is_there = |it: &&Node| it.ptr_eq(root) || root.is_ancestor_of(it);
+        self.ancestors.iter().filter(is_there).find_map(|around| {
+            let all: Vec<Node> = around
+                .descendants()
+                .filter(|node| crate::window::focus::is_focusable(node, tree))
+                .filter(|node| !is_insensitive(node) && !is_hidden(tree, node))
+                .filter(is_in_view)
+                .collect();
+            let nearest = all
+                .iter()
+                .rev()
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+            nearest.cloned()
+        })
     }
 }
 
@@ -3341,6 +3406,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             pointer_inside: false,
             focused: None,
             window_focus: None,
+            window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
@@ -4250,6 +4316,7 @@ mod tests {
             pointer_inside: false,
             focused: None,
             window_focus: None,
+            window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),

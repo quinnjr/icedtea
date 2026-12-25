@@ -878,11 +878,13 @@ fn check_list(row: &Row, open: &[u32], on: u32, wrong: &mut Vec<String>) {
         sensitive: true,
         items: Some(count),
     };
+    // Their items have the focus, not they.
+    let is_of_stops = matches!(kind, Kind::ListBox | Kind::FlowBox);
     let to_end = |count: usize| {
-        // Shut what is open, and be in the list again where the item that had
-        // the focus went with it.
+        // Shut what is open, and be in the list where it had no item before. Where the one that
+        // had the focus went, another has it.
         let mut all = vec![Do::Key(keysyms::KEY_Escape)];
-        if matches!(kind, Kind::ListBox | Kind::FlowBox) && count > 0 {
+        if is_of_stops && matches!(count, 20 | 3) {
             all.push(TAB);
         }
         all.extend(open.iter().map(|&key| Do::Key(key)));
@@ -897,7 +899,7 @@ fn check_list(row: &Row, open: &[u32], on: u32, wrong: &mut Vec<String>) {
         all
     };
     let mut script = Vec::new();
-    if !matches!(kind, Kind::ListBox | Kind::FlowBox) {
+    if !is_of_stops {
         script.push(TAB);
     }
     script.extend(to_end(20));
@@ -928,7 +930,12 @@ fn check_list(row: &Row, open: &[u32], on: u32, wrong: &mut Vec<String>) {
         last == Some(count - 1) || kind == Kind::PopoverMenu && last.is_some_and(|n| n < count)
     };
     // Nor does an emptied menu forget where it was, which no application has.
-    let silent = |&at: &usize| said[at].is_empty() || at == 4 && kind == Kind::PopoverMenu;
+    let silent = |&at: &usize| match (at, kind) {
+        (4, Kind::PopoverMenu) => true,
+        // The focus is on what is beside the empty list.
+        (4, _) if is_of_stops => said[at].contains("other"),
+        _ => said[at].is_empty(),
+    };
     let silent = [1, 3, 4, 5].iter().all(silent);
     if !(last(0, 20) && last(2, 5) && last(6, 3) && silent) {
         wrong.push(format!("{kind:?} with 20, 5, 0 and 3: {said:?}"));
