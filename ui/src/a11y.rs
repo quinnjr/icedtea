@@ -450,7 +450,10 @@ fn fill<Msg>(instance: &Instance<Msg>, node: &mut A11yNode, option_at: Option<(u
             if let Some(current) = drop_down_value(props) {
                 node.set_value(current);
             }
-            node.set_expanded(props.bool(PropName::Expanded, false));
+            // The property is only how it starts.
+            let button = instance.node.child(0);
+            let is_open = |it: Node| it.states().contains(PseudoStates::CHECKED);
+            node.set_expanded(button.is_some_and(is_open));
             node.set_has_popup(HasPopup::Listbox);
             node.add_action(Action::Click);
         }

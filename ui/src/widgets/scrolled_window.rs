@@ -104,10 +104,6 @@ pub struct ScrolledWindowC {
     drag: Option<(bool, f32)>,
     /// The `scroll_to` id not yet brought into view.
     reveal: Option<std::rc::Rc<str>>,
-    /// The number of the last [`FocusRing::part_to_show`] seen to.
-    ///
-    /// [`FocusRing::part_to_show`]: crate::window::focus::FocusRing::part_to_show
-    part_shown: usize,
     /// The `scroll_to` id itself, for `scroll_request` to ask for again.
     scroll_to: Option<std::rc::Rc<str>>,
     /// A frame is owed: the offset or extent moved after the last layout.
@@ -807,7 +803,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
                 _ => None,
             },
-            part_shown: 0,
             dirty: true,
             root: node.clone(),
             hbar_node: None,
@@ -985,14 +980,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 self.reveal = Some(id);
                 self.dirty = true;
             }
-        }
-        if let Some((number, part)) = cx.focus.part_to_show()
-            && number != self.part_shown
-            && self.root.is_ancestor_of(&part)
-            && self.shown_extent(cx.tree).is_some()
-        {
-            self.part_shown = number;
-            self.reveal_node(cx.tree, &part);
         }
         if let Some(delta) = self.kinetic.sample(now) {
             self.scroll_by(delta, now);

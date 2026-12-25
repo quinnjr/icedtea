@@ -67,6 +67,8 @@ struct Pending {
     /// `GtkWidget:visible` for a controller-owned node, folded into taffy by
     /// [`flush_layout`] as `display: none`.
     displayed: Option<bool>,
+    /// What this node is beside, over the page ([`set_layer`]).
+    layer: Option<Node>,
     /// This node is a scroll container ([`set_viewport`]).
     viewport: Option<crate::layout::Viewport>,
 }
@@ -973,6 +975,15 @@ pub(crate) fn set_displayed(node: &Node, on: bool) {
     });
 }
 
+/// Record that `node` is over the page, beside `anchor`: see
+/// [`LayoutTree::set_layer`](crate::layout::LayoutTree::set_layer).
+pub(crate) fn set_layer(node: &Node, anchor: &Node) {
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        p.entry_mut(node).layer = Some(anchor.clone());
+    });
+}
+
 /// Record that `node` is a scroll container with this offset and these
 /// content bounds; [`flush_layout`] folds it in.
 pub(crate) fn set_viewport(node: &Node, viewport: crate::layout::Viewport) {
@@ -1025,6 +1036,9 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
             }
             if let Some(on) = entry.displayed {
                 tree.set_displayed(&node, on);
+            }
+            if let Some(anchor) = &entry.layer {
+                tree.set_layer(&node, anchor);
             }
             if let Some((w, h)) = entry.size_request {
                 tree.set_size_floor(&node, w, h);

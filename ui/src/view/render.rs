@@ -304,6 +304,7 @@ pub fn layout_tree(
     // where they are folded into the styles `write_styles` just wrote,
     // immediately before the axes they affect are computed.
     crate::widgets::flush_layout(tree);
+    tree.set_surface(available);
     // The root is the surface: floored at the available size by
     // `write_styles`, and, on a tree that opts in, its width capped at it
     // here, so content wider than the surface wraps or ellipsizes inside it
@@ -443,7 +444,8 @@ impl NodePainter for NoContent {
 ///
 /// Returns the number of nodes painted; a node with no allocation (never laid
 /// out, or below [`MAX_TREE_DEPTH`]) is skipped along with its subtree, and so
-/// is one a scroll viewport leaves wholly out of sight.
+/// is one a scroll viewport leaves wholly out of sight. A
+/// [layer](LayoutTree::set_layer) comes after all else.
 #[allow(
     clippy::too_many_arguments,
     reason = "one recursive walker threading the whole per-frame paint context"
@@ -474,6 +476,22 @@ pub fn paint_tree(
         0,
         None,
     );
+    for layer in tree.layers(root) {
+        paint_one(
+            canvas,
+            &layer,
+            styles,
+            tree,
+            anims,
+            now,
+            origin,
+            cx,
+            painter,
+            &mut painted,
+            1,
+            None,
+        );
+    }
     painted
 }
 
@@ -567,6 +585,10 @@ fn paint_one(
                 )
             });
             for child in children {
+                // It is painted over all of them.
+                if tree.is_layer(&child) {
+                    continue;
+                }
                 // A scroll container's content is clipped to its viewport;
                 // its own bars and glow are painted over the top, unclipped.
                 let clip = viewport.filter(|_| !crate::layout::is_viewport_chrome(&child));

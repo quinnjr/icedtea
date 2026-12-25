@@ -1577,8 +1577,8 @@ fn a_menu_bar_opens_its_menus() {
 /// A list of more items than fit is no higher than the limit, and the row the
 /// keyboard is at is in view, whatever the drop-down is in.
 ///
-/// Mutation check: have `DropDownC` leave out the limit, the scrolling of its
-/// list or `show_part`, or `ScrolledWindowC` the part to show.
+/// Mutation check: have `DropDownC` leave out the limit, or the scrolling of its
+/// list.
 #[test]
 fn a_long_drop_down_scrolls_to_where_the_keyboard_is() {
     let sheet = "dropdown button { min-height: 20px; min-width: 60px; }
@@ -1591,10 +1591,13 @@ fn a_long_drop_down_scrolls_to_where_the_keyboard_is() {
         w::drop_down(&names).on_selected(|i| i).valign(Align::Start)
     };
     let steps = [TAB, SPACE, END, UP, UP, HOME, DOWN, END, RETURN];
-    // By itself, and at the bottom of a page.
+    // At the top of a window, and at the bottom of a page.
     let alone = {
         let list = list.clone();
-        move || w::box_(Orientation::Vertical, [list()]).height_request(260)
+        move || {
+            let rest = w::label("").height_request(230);
+            w::box_(Orientation::Vertical, [list(), rest])
+        }
     };
     let below = move || {
         let room = w::label("").height_request(180);

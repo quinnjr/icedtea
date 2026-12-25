@@ -78,7 +78,7 @@ fn hittable(node: &Node, styles: &StyleMap, respect_sensitive: bool) -> bool {
 #[must_use]
 pub fn hit_chain(root: &Node, tree: &LayoutTree, styles: &StyleMap, point: (f32, f32)) -> Vec<Hit> {
     let mut chain = Vec::new();
-    descend(root, tree, styles, point, true, &mut chain);
+    descend_all(root, tree, styles, point, true, &mut chain);
     chain
 }
 
@@ -96,8 +96,39 @@ pub fn hit_test(
     respect_sensitive: bool,
 ) -> Option<Hit> {
     let mut chain = Vec::new();
-    descend(root, tree, styles, point, respect_sensitive, &mut chain);
+    descend_all(root, tree, styles, point, respect_sensitive, &mut chain);
     chain.pop()
+}
+
+/// [`descend`] from `root`, but first into what is over all else: a
+/// [layer](LayoutTree::set_layer), which is hit wherever the nodes around it are.
+fn descend_all(
+    root: &Node,
+    tree: &LayoutTree,
+    styles: &StyleMap,
+    point: (f32, f32),
+    respect_sensitive: bool,
+    chain: &mut Vec<Hit>,
+) {
+    for layer in tree.layers(root).into_iter().rev() {
+        let around: Vec<Node> = layer.ancestors().collect();
+        if !around
+            .iter()
+            .all(|it| hittable(it, styles, respect_sensitive))
+        {
+            continue;
+        }
+        chain.extend(around.into_iter().rev().filter_map(|node| {
+            let at = tree.allocation(&node)?.border_box;
+            let local = (point.0 - at.x, point.1 - at.y);
+            Some(Hit { node, local })
+        }));
+        if descend(&layer, tree, styles, point, respect_sensitive, chain) {
+            return;
+        }
+        chain.clear();
+    }
+    descend(root, tree, styles, point, respect_sensitive, chain);
 }
 
 /// Push `node` onto `chain` if it contains `point`, then the deepest,
@@ -137,6 +168,9 @@ fn descend(
         local: (point.0 - alloc.border_box.x, point.1 - alloc.border_box.y),
     });
     for child in node.children().into_iter().rev() {
+        if tree.is_layer(&child) {
+            continue;
+        }
         if descend(&child, tree, styles, point, respect_sensitive, chain) {
             break;
         }

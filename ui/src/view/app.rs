@@ -2451,6 +2451,48 @@ fn held<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<Node> {
     Some(left.unwrap_or(pressed))
 }
 
+/// What closes the lists that are open over the page, but one that is at `point`.
+fn leave_layers<Msg>(rt: &Runtime<Msg>, point: Option<(f32, f32)>) -> Vec<(Node, Event)> {
+    let layers = rt.layout.layers(&rt.root).into_iter();
+    let left = layers.filter(|layer| {
+        let at = rt.layout.allocation(layer).map(|it| it.border_box);
+        !at.zip(point).is_some_and(|(at, (x, y))| {
+            (at.x..at.right()).contains(&x) && (at.y..at.bottom()).contains(&y)
+        })
+    });
+    left.filter_map(|layer| Some((layer.parent()?, Event::PopupDone)))
+        .collect()
+}
+
+/// Close the list that is open of a widget that the view just applied disabled.
+fn close_disabled_layers<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) {
+    for (node, event) in leave_layers(rt, None) {
+        if !is_insensitive(&node) {
+            continue;
+        }
+        let path = path_to(&rt.instances, &node);
+        let mut cx = Dispatch {
+            styles: &rt.styles,
+            tree: &rt.layout,
+            focus: &mut rt.focus,
+            clipboard,
+            icons,
+            fonts,
+            clock,
+            env: &rt.env,
+            cmds: &mut rt.cmds,
+        };
+        let msgs = deliver(&mut rt.instances, &path, &event, &mut cx);
+        rt.queue.extend(msgs);
+    }
+}
+
 /// End the press on what the view just applied disabled, and the drag it armed:
 /// it would go on acting on motion and time until the release.
 fn cancel_disabled_press<Msg: Clone + 'static>(
@@ -2741,7 +2783,19 @@ fn route_surface<Msg: Clone + 'static>(
             // the last motion's, and the target is the grab's while one is
             // held, exactly as the compositor's implicit grab decides it.
             let (x, y) = rt.last_pointer;
-            if let Some((node, local)) = aim(rt, x, y) {
+            let is_first = *pressed && rt.grab.target().is_none();
+            pending.extend(
+                is_first
+                    .then(|| leave_layers(rt, Some((x, y))))
+                    .into_iter()
+                    .flatten(),
+            );
+            // A press beside an open list only closes it, as with a popup
+            // ([`App::with_popups_dismissed_by_press`]): not even its button is
+            // pressed, which would open it again. The right one is not used up.
+            if !pending.is_empty() && *button != crate::window::pointer::BTN_RIGHT {
+                rt.spent_clicks.push(*button);
+            } else if let Some((node, local)) = aim(rt, x, y) {
                 if *pressed {
                     if rt.grab.press(*button, &node) {
                         rt.grab_path = path_to(&rt.instances, &node);
@@ -2832,6 +2886,8 @@ fn route_surface<Msg: Clone + 'static>(
             // Aimed afresh: the list may have changed under a still pointer,
             // and the node last hovered may be gone.
             let (x, y) = rt.last_pointer;
+            // The page is not to go on below an open list.
+            pending.extend(leave_layers(rt, Some((x, y))));
             if rt.pointer_inside
                 && let Some((node, _)) = aim(rt, x, y)
             {
@@ -2911,6 +2967,8 @@ fn route_surface<Msg: Clone + 'static>(
                 pending.push((root.node.clone(), Event::Key(key.clone())));
             }
         }
+        // The user is at another window.
+        InputEvent::KeyboardLeave => pending.extend(leave_layers(rt, None)),
         InputEvent::Configure { size, states } => {
             for instance in &rt.instances {
                 pending.push((
@@ -3139,6 +3197,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
         cancel_disabled_press(rt, fonts, icons, clipboard, clock);
+        close_disabled_layers(rt, fonts, icons, clipboard, clock);
     }
     // It may name what only the new view has.
     if let Some(id) = focus {
