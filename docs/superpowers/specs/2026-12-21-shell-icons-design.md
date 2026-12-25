@@ -267,11 +267,11 @@ Layout and behaviour follow the Win10 spec; the look changes:
 - **Surface.** `LAUNCHER_SIZE` grows by a 24 px shadow inset on the right and
   top (the layer surface draws its own shadow). The input region is the
   640×600 panel only, so clicks in the shadow reach the windows beneath.
-  Panel: `#18181d`, a 1 px `rgba(255,255,255,.08)` border, and a box-shadow
-  of `0 4px 20px rgba(0,0,0,.55)`, which fades out within the inset (the
+  Panel: `window_bg` (the colours are section 7's tokens), a 1 px `line`
+  border, and a box-shadow of `0 4px 20px`, which fades out within the inset (the
   mockup's `0 16px 48px` would be cut off there).
-- **Rail** (48 px, `#121216`), bottom-aligned, icon-only with tooltips and
-  accessible names: user avatar (initial disc, `#3a5a8a`), Files
+- **Rail** (48 px, `sidebar_bg`), bottom-aligned, icon-only with tooltips and
+  accessible names: user avatar (initial disc, `accent_bg`), Files
   (`folder-symbolic`), Settings (`preferences-system-symbolic`), Power
   (`system-shutdown-symbolic`).
 - **Power flyout.** Power opens a popup (the context menu's `Cmd::OpenPopup`
@@ -282,12 +282,12 @@ Layout and behaviour follow the Win10 spec; the look changes:
   something else is done. (A status line would lie under the flyout with the
   bar at the top.) An action that fails closes the flyout and says so in the
   status line. The old power row is removed.
-- **Search.** A 38 px field, `#24242c`, with `edit-find-symbolic` leading and
-  a 2 px accent underline (`#6b9bd8`) while focused.
+- **Search.** A 38 px field, `field_bg`, with `edit-find-symbolic` leading and
+  a 2 px accent underline while focused.
 - **Header.** "Pinned" left-aligned (14 px, 600 weight); "All apps ›" a small
   flat button right-aligned in the same row. All apps shows "‹ Back" in the
   same place.
-- **Pinned tiles.** A 4-column grid, 8 px gap; each tile 96 px tall, `#24242c`
+- **Pinned tiles.** A 4-column grid, 8 px gap; each tile 96 px tall, `raised_bg`
   with a 4 px radius, the 32 px app icon top-left and the label bottom-left
   (at most two lines, broken at a space where there is one, then ellipsised).
   Hover lightens; keyboard selection uses the
@@ -297,10 +297,10 @@ Layout and behaviour follow the Win10 spec; the look changes:
   all of it as tooltip and accessible name.
 - **Lists** (Most used, Recent, All apps, search results): 40 px rows,
   a 24 px app icon, the name; result rows keep their subtitle in secondary
-  text (`#a0a0aa`). A–Z letter headers are 12 px secondary text.
+  text (`text_dim`). A–Z letter headers are 12 px secondary text.
 - **Flat controls.** Every launcher control is styled by the shell
   stylesheet (no Adwaita button bevel/gradient inside `#launcher`): a
-  transparent background, `#26262e` on hover, and the accent focus ring.
+  transparent background, `control_bg` on hover, and the accent focus ring.
 
 ### 4. Panel and taskbar
 
@@ -358,6 +358,48 @@ its theme lookup to `icedtea-icons` and its app fallback to section 2's
 app's icon instead of the letter glyph. This lands on
 `feature/b3-notification-popups` after this crate exists, or with B3's merge
 order reversed. The B3 review loop is not interrupted for it.
+
+### 7. Light and dark mode
+
+- **The setting.** `/org/icedtea/appearance/color_scheme`, `light` or `dark`,
+  "Mode" on the Appearance page. The default is `dark`: it is what the bar, the
+  menu, the notifications and the title bars were before there was a choice.
+- **The tokens.** `registry-schema/theme/{light,dark}.css` hold nothing but
+  `@define-color` lines, named by what a colour is for. Every sheet of ours
+  names tokens only, so another theme is another pair of such files; a colour
+  may be translucent. A sheet has these layers, each over the one before: the
+  bundled Adwaita (the metrics), the tokens with `ui/themes/controls.css` (the
+  flat look of the controls), the user's own `gtk.css` (Settings only), and the
+  program's own sheet. High contrast leaves the controls to Adwaita.
+- **The look.** Both modes are flat and grey: no gradient, no tint, and a hue
+  only in the accent and in errors and warnings. Text has a contrast of at
+  least 4.5:1 and icons 3:1, in every state but the
+  disabled one, whose colour has 3:1 on every surface. A border can be told
+  from what is at one side of it at least.
+- **The title bars' own colours.** `background`, `foreground` and `accent` are
+  `auto`, the mode's own, until the user picks one, and a picked one stays in
+  either mode. If only one of background and foreground is picked and the
+  mode's other one cannot be read with it, the other mode's is used. The first
+  three of the picker are the mode's own, and picking one of those is `auto`
+  again. A store from before the modes has `#1e1e2e`, `#cdd6f4` and `#89b4fa`
+  written out whether or not anybody chose them, so these count as `auto`. So
+  does anything that is neither `#rrggbb` nor `#rgb`.
+- **The accent** is also that of the bar, the menu and Settings, lighter or
+  darker where it could not be seen there.
+- **At once.** The shell and the compositor hear of a change from the registry
+  and Settings from its own Apply; every open window takes the new sheet
+  (`App::with_sheet_from`), popups and an open tooltip included. The compositor gets colours and
+  reads no CSS.
+- **Other programs** are told by the shell (`shell/src/apps.rs`): it is the
+  Settings backend of the portal (`color-scheme`, `accent-color`), and it sets
+  GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita. GTK 3 has a
+  dark Adwaita only with `gnome-themes-extra`. Not told: Qt 5, and GTK 3 with a
+  theme of the user's choice. They are told when the look is another one, and
+  whenever the shell gets to the bus, on threads of their own: nothing of ours
+  waits for them, and a `gsettings` that does not end is ended. The portal
+  finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
+  gives to the user manager for as long as the session is there, and it starts
+  only within `graphical-session.target`, which `icedtea-session.target` binds.
 
 ## Testing
 

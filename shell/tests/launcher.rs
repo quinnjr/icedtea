@@ -13,6 +13,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use icedtea_registry_schema::ColorScheme;
+use icedtea_registry_schema::theme::channels;
 use icedtea_shell::compositor_client::CompositorCommands;
 use icedtea_shell::launcher::ProviderKind;
 use icedtea_shell::launcher_view::{
@@ -271,8 +273,9 @@ fn the_new_chrome_paints_in_light_and_dark() {
 fn the_shadow_ends_inside_the_surface() {
     let dir = app_dir();
     let (model, _wm) = seeded_model(&dir);
+    // On a dark surface there would be little of it to see.
     let frames = App::new(model, launcher_view::update, launcher_view::view)
-        .with_sheet(style::sheet_for(Theme::Dark))
+        .with_sheet(style::sheet_for(Theme::Light))
         .with_fonts(FontDatabase::new())
         .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
         .run_offscreen(
@@ -432,13 +435,16 @@ fn the_first_pin_leaves_the_menu_as_opening_it_pinned_does() {
     );
 }
 
-/// Spec §3's flat palette, sampled from a rendered frame: the rail, the
-/// panel and a tile are their mockup colours, under either theme.
+/// The flat palette of the mode, sampled from a rendered frame: the rail, the
+/// panel and a tile.
 // Mutation check: drop `background-image: none` or a tile's background and
 // the theme's button shows through.
 #[test]
-fn the_menu_paints_the_mockup_palette_in_light_and_dark() {
-    for theme in [Theme::Light, Theme::Dark] {
+fn the_menu_paints_the_palette_of_the_mode() {
+    for (theme, scheme) in [
+        (Theme::Light, ColorScheme::Light),
+        (Theme::Dark, ColorScheme::Dark),
+    ] {
         let model = || {
             let mut model = pinned_model();
             let _ =
@@ -457,16 +463,21 @@ fn the_menu_paints_the_mockup_palette_in_light_and_dark() {
             )
             .expect("the rest frame renders offscreen");
         for (id, dx, dy, want) in [
-            ("launcher_rail", 4.0, 40.0, (0x12, 0x12, 0x16)),
-            ("launcher_column", 6.0, 6.0, (0x18, 0x18, 0x1d)),
+            ("launcher_rail", 4.0, 40.0, "sidebar_bg"),
+            ("launcher_column", 6.0, 6.0, "window_bg"),
             // Clear of the tile's border, icon and name.
-            ("pinned_a0", 90.0, 40.0, (0x24, 0x24, 0x2c)),
+            ("pinned_a0", 90.0, 40.0, "raised_bg"),
         ] {
             let rect = border_box_of(&layout, id);
             let px = frames
                 .pixel(0, (rect.x + dx) as u32, (rect.y + dy) as u32)
                 .expect("inside the frame");
-            assert_eq!((px.0, px.1, px.2), want, "{theme:?}: #{id} at {rect:?}");
+            let want = channels(scheme.token(want));
+            assert_eq!(
+                Some([px.0, px.1, px.2]),
+                want,
+                "{theme:?}: #{id} at {rect:?}"
+            );
         }
     }
 }
@@ -2462,11 +2473,12 @@ fn the_flyout_shows_that_log_out_asks_again() {
                 ],
             )
             .expect("the launcher runs offscreen");
+        let wanted = channels(ColorScheme::Dark.token("error_bg"));
         let red = |frame| {
             let (width, height) = frames.size();
             (0..width * height)
                 .filter_map(|at| frames.pixel(frame, at % width, at / width))
-                .filter(|px| (px.0, px.1, px.2) == (0x7a, 0x2e, 0x35))
+                .filter(|px| Some([px.0, px.1, px.2]) == wanted)
                 .count()
         };
         assert_eq!(red(0), 0, "bar_top {bar_top}: at rest");

@@ -233,6 +233,8 @@ const FACE_CACHE_CAPACITY: usize = 64;
 pub struct FontDatabase {
     #[cfg(feature = "fontconfig")]
     fontconfig: Option<fontconfig::Fontconfig>,
+    #[cfg(feature = "fontconfig")]
+    matched: Arc<Matched>,
     typefaces: BoundedCache<(PathBuf, i32), Option<Arc<Typeface>>>,
     faces: BoundedCache<String, Option<FontFace>>,
     shapes: BoundedCache<OwnedShapeKey, Rc<ShapedText>>,
@@ -261,6 +263,7 @@ impl FontDatabase {
                 tracing::debug!("fontconfig initialised");
                 Self {
                     fontconfig: Some(fc),
+                    matched: Arc::clone(&MATCHED),
                     typefaces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     faces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
@@ -293,6 +296,8 @@ impl FontDatabase {
         Self {
             #[cfg(feature = "fontconfig")]
             fontconfig: None,
+            #[cfg(feature = "fontconfig")]
+            matched: Arc::clone(&MATCHED),
             typefaces: BoundedCache::new(FACE_CACHE_CAPACITY),
             faces: BoundedCache::new(FACE_CACHE_CAPACITY),
             shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
@@ -330,7 +335,9 @@ impl FontDatabase {
         let face = match self.fontconfig.as_ref() {
             // A fontconfig miss still falls through to the probe list: a
             // configured-but-empty fontconfig must not leave the UI textless.
-            Some(fc) => fc_match_once(fc, key.clone(), query).or_else(|| probe_face(query)),
+            Some(fc) => {
+                fc_match_once(&self.matched, fc, key.clone(), query).or_else(|| probe_face(query))
+            }
             None => probe_face(query),
         };
         #[cfg(not(feature = "fontconfig"))]
@@ -522,7 +529,10 @@ impl FontDatabase {
         self.faces.clear();
         self.shapes.clear();
         #[cfg(feature = "fontconfig")]
-        MATCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.matched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -564,21 +574,25 @@ fn family_names(family: &FontFamily) -> Vec<&str> {
     }
 }
 
+#[cfg(feature = "fontconfig")]
+type Matched = Mutex<BoundedCache<String, Option<FontFace>>>;
+
 /// What fontconfig has answered, for all windows: it reads its configuration once for the process.
 /// Each start menu that opens has a new [`FontDatabase`], and each answer leaves 2 KiB behind, as
 /// `font_match` of `fontconfig` 0.11.0 takes a reference to a pattern that is its own already.
 #[cfg(feature = "fontconfig")]
-static MATCHED: LazyLock<Mutex<BoundedCache<String, Option<FontFace>>>> =
-    LazyLock::new(|| Mutex::new(BoundedCache::new(FACE_CACHE_CAPACITY)));
+static MATCHED: LazyLock<Arc<Matched>> =
+    LazyLock::new(|| Arc::new(Mutex::new(BoundedCache::new(FACE_CACHE_CAPACITY))));
 
 /// [`fc_match`], unless it was asked for `key` before.
 #[cfg(feature = "fontconfig")]
 fn fc_match_once(
+    matched: &Matched,
     fc: &fontconfig::Fontconfig,
     key: String,
     query: &FontQuery<'_>,
 ) -> Option<FontFace> {
-    let mut matched = MATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut matched = matched.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(face) = matched.get(&key) {
         return face.clone();
     }
@@ -3314,8 +3328,14 @@ mod tests {
             eprintln!("fontconfig unavailable; check skipped");
             return;
         }
+        let mut other_db = FontDatabase::new();
+        assert!(std::sync::Arc::ptr_eq(&db.matched, &other_db.matched));
+        // Other tests clear that one.
+        let own = std::sync::Arc::new(std::sync::Mutex::new(super::BoundedCache::new(4)));
+        db.matched = std::sync::Arc::clone(&own);
+        other_db.matched = std::sync::Arc::clone(&own);
         let answer = db.match_face(&query);
-        let mut matched = super::MATCHED.lock().expect("no panic");
+        let mut matched = own.lock().expect("no panic");
         assert_eq!(matched.get(&key), Some(&answer));
         let other = Some(FontFace {
             path: "/other".into(),
@@ -3324,7 +3344,7 @@ mod tests {
         });
         matched.insert(key, other.clone());
         drop(matched);
-        assert_eq!(FontDatabase::new().match_face(&query), other);
+        assert_eq!(other_db.match_face(&query), other);
         db.clear_caches();
         assert_eq!(db.match_face(&query), answer);
     }

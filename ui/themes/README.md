@@ -30,22 +30,29 @@ Verbatim extract of GTK 4's default high-contrast theme:
 Extracted 2026-08-26 from GTK 4.22.4 as packaged on Arch Linux (1,944 lines,
 37 `@define-color` declarations).
 
-## Why these are vendored
+## `controls.css`
 
-All three sheets are here so `icedtea-ui`'s tests are hermetic:
-`tests/adwaita_coverage.rs` — the M2 gate — walks every declaration of all
-three through the property registry, and it must assert against a fixed,
-known theme rather than whatever GTK happens to be installed.
+Not from GTK: the flat look of our own programs, a layer over the dark or the
+light sheet. Its colours are the tokens of `registry-schema/theme`.
 
-None of them is a runtime default. At runtime `icedtea-ui` prefers the
-user's own theme (`$GTK_THEME`'s
-`/usr/share/themes/<Name>/gtk-4.0/gtk.css`, with
-`$XDG_CONFIG_HOME/gtk-4.0/gtk.css` layered over it) and only falls back to
-`adwaita-light.css`.
+## Why the others are vendored
+
+All three are built into `icedtea-ui`, and so into every program that draws with
+it. They are what it draws with when `$GTK_THEME` names no theme that is
+installed: high contrast, dark or light, as that variable asks
+(`bundled_sheet_for` in `src/app.rs`). A theme that is found comes from
+`gtk-4.0/gtk.css` in its own directory instead, and the user's
+`$XDG_CONFIG_HOME/gtk-4.0/gtk.css` is layered over either.
+
+They also keep the tests hermetic: `tests/adwaita_coverage.rs` walks every
+declaration of all three through the property registry, and has to do that with a
+fixed, known theme, not with whichever GTK is installed.
 
 ## License
 
+`controls.css` is licensed like the rest of icedtea.
+
 GTK is licensed under the GNU Lesser General Public License, version 2.1 or
-later. All three files are part of GTK and are redistributed here under the
-LGPL-2.1-or-later, unmodified. See
+later. The three `adwaita-*.css` files are part of GTK and are redistributed here under the
+LGPL-2.1-or-later, unmodified. The licence text is in [COPYING](COPYING); see also
 <https://gitlab.gnome.org/GNOME/gtk/-/blob/main/COPYING>.

@@ -91,8 +91,7 @@ fn close(a: u8, b: u8) -> bool {
 
 /// Adwaita's `@accent_color`: `button.suggested-action`'s background gradient
 /// runs #2c7fe3 -> #3584e4, both within 12 per channel of #3584e4, and it is
-/// far from the compositor's wallpaper (#1e1e2e) and palette foreground
-/// (#cdd6f4) on every channel.
+/// far from the compositor's wallpaper and palette foreground, which are grey.
 fn matches_accent(px: (u8, u8, u8)) -> bool {
     close(px.0, 0x35) && close(px.1, 0x84) && close(px.2, 0xE4)
 }

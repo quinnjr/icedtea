@@ -15,3 +15,15 @@ Wants=icedtea-clipboard.service
 Wants=icedtea-session.service
 Wants=icedtea-shell.service
 After=icedtea-compositor.service
+# What there is for any desktop (systemd.special(7)): xdg-desktop-portal does not start without
+# graphical-session.target, and all that is part of it ends with this. It comes last, when
+# WAYLAND_DISPLAY is published. A crash of the compositor ends neither. Not
+# xdg-desktop-autostart.target: nothing here has asked for the programs of other desktops.
+BindsTo=graphical-session.target
+Before=graphical-session.target
+# By itself it would go on for as long as the portal does, which needs it, and the other way round.
+PropagatesStopTo=graphical-session.target
+# Agents for keys and the like. The compositor does not wait for them: one that hangs would keep
+# the screen black.
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target

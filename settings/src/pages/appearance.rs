@@ -1,7 +1,9 @@
 //! The Appearance page: colours, wallpaper, and where the taskbar is and how high.
 
+use icedtea_registry_schema::{ColorScheme, Palette};
 use icedtea_ui::css::value::Rgba;
-use icedtea_ui::layout::Align;
+use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::paint::fill_paint;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{
     self as w, BoxExt, DrawingAreaExt, DropDownExt, EntryExt, GridExt, SpinButtonExt,
@@ -106,12 +108,17 @@ pub const BAR_HEIGHT_MIN_PX: i32 = 1;
 const SWATCH_W: i32 = 40;
 const SWATCH_H: i32 = 22;
 
-/// A flat rectangle of `rgba`, on a button: that of a `color_dialog_button` cannot be clicked in
-/// a live window (`ui/src/widgets/scrollbar.rs` has why).
+/// A flat rectangle of `rgba`, on a button, with an edge: the colour may be that of what is around
+/// it. That of a `color_dialog_button` cannot be clicked in a live window
+/// (`ui/src/widgets/scrollbar.rs` has why).
 #[must_use]
 pub fn swatch(rgba: Rgba) -> View<Msg> {
-    w::drawing_area(move |canvas, rect, _cx| {
-        canvas.draw_rect(&rect.to_skia(), &icedtea_ui::paint::fill_paint(rgba));
+    w::drawing_area(move |canvas, rect, cx| {
+        let edge = crate::pages::displays::canvas::colour(cx, "control_border");
+        canvas.draw_rect(&rect.to_skia(), &fill_paint(edge));
+        let (w, h) = (rect.width - 2.0, rect.height - 2.0);
+        let inner = Rect::new(rect.x + 1.0, rect.y + 1.0, w, h);
+        canvas.draw_rect(&inner.to_skia(), &fill_paint(rgba));
     })
     .content_width(SWATCH_W)
     .content_height(SWATCH_H)
@@ -120,43 +127,70 @@ pub fn swatch(rgba: Rgba) -> View<Msg> {
 /// How wide a colour is that is there to be clicked.
 const DOT_PX: i32 = 24;
 
-/// The accent colours there are to choose from at a click.
-pub const ACCENTS: [(&str, &str); 6] = [
-    ("Blue", "#89b4fa"),
-    ("Teal", "#7fd6cc"),
-    ("Green", "#a6e3a1"),
-    ("Orange", "#fab387"),
-    ("Pink", "#f5a9d3"),
-    ("Purple", "#cba6f7"),
+/// The accent colours there are to choose from at a click, for the light mode and for the dark one,
+/// besides the one that each mode has itself.
+pub const ACCENTS: [(&str, [&str; 2]); 5] = [
+    ("Teal", ["#0f6e6a", "#7fd6cc"]),
+    ("Green", ["#2f6f2b", "#a6e3a1"]),
+    ("Orange", ["#a34a08", "#fab387"]),
+    ("Pink", ["#a82f74", "#f5a9d3"]),
+    ("Purple", ["#6b3fc0", "#cba6f7"]),
 ];
+
+/// Which of [`ACCENTS`] `hex` is, in whichever mode.
+fn listed_accent(hex: &str) -> Option<[&'static str; 2]> {
+    let mut all = ACCENTS.into_iter().map(|(_, both)| both);
+    all.find(|both| both.iter().any(|one| one.eq_ignore_ascii_case(hex)))
+}
+
+/// The one of `both` that is for `scheme`.
+fn accent_for(scheme: ColorScheme, both: [&'static str; 2]) -> &'static str {
+    let [light, dark] = both;
+    match scheme {
+        ColorScheme::Light => light,
+        ColorScheme::Dark => dark,
+    }
+}
+
+/// What an accent colour is in `scheme`: one of [`ACCENTS`] is there in the shade for that, and any
+/// other is as it was.
+#[must_use]
+pub fn accent_in(scheme: ColorScheme, hex: &str) -> &str {
+    listed_accent(hex).map_or(hex, |both| accent_for(scheme, both))
+}
 
 /// The accent colours, with the one there is marked: the user's own comes after the others, and
 /// before it the one that is saved, to go back to.
 fn accents(m: &SettingsModel) -> View<Msg> {
-    let accent = m.model.working.appearance.palette.accent.as_str();
-    let saved = m.model.saved.appearance.palette.accent.as_str();
-    let is_listed = |hex: &str| {
-        let mut all = ACCENTS.iter();
-        all.any(|(_, listed)| listed.eq_ignore_ascii_case(hex))
+    let scheme = m.model.working.appearance.color_scheme;
+    let shown = |palette: &Palette| {
+        let hex = palette.shown(scheme).accent;
+        accent_in(scheme, &hex).to_string()
     };
-    let is_new = !saved.eq_ignore_ascii_case(accent);
+    let accent = shown(&m.model.working.appearance.palette);
+    let saved = shown(&m.model.saved.appearance.palette);
+    let built_in = scheme.palette().accent;
+    let mut listed = vec![("Blue", built_in.as_str())];
+    listed.extend(ACCENTS.map(|(name, both)| (name, accent_for(scheme, both))));
+    let is_listed = |hex: &str| listed.iter().any(|(_, it)| it.eq_ignore_ascii_case(hex));
+    let is_new = !saved.eq_ignore_ascii_case(&accent);
     let own = [
-        ("Your saved colour", saved, is_new),
-        ("Your own colour", accent, true),
+        ("Your saved colour", saved.as_str(), is_new),
+        ("Your own colour", accent.as_str(), true),
     ];
     let own = own
         .into_iter()
         .filter(|(_, hex, is_one)| *is_one && !is_listed(hex));
     let own: Vec<_> = own.map(|(name, hex, _)| (name, hex)).collect();
     let has_own = !own.is_empty();
-    let dots = ACCENTS.into_iter().chain(own).map(|(name, hex)| {
+    let dots = listed.iter().copied().chain(own).map(|(name, hex)| {
         let rgba = hex_to_rgba(hex);
         let dot = w::drawing_area(move |canvas, rect, _cx| {
-            canvas.draw_oval(&rect.to_skia(), &icedtea_ui::paint::fill_paint(rgba));
+            canvas.draw_oval(&rect.to_skia(), &fill_paint(rgba));
         })
         .content_width(DOT_PX)
         .content_height(DOT_PX);
-        let is_it = hex.eq_ignore_ascii_case(accent);
+        let is_it = hex.eq_ignore_ascii_case(&accent);
         let button = w::button_from(dot)
             .class("dot")
             .id(&format!(
@@ -192,17 +226,16 @@ fn accents(m: &SettingsModel) -> View<Msg> {
     .halign(Align::Start)
 }
 
-/// icedtea's own shipped colours: the config's default background,
-/// foreground and accent.
-///
-/// GTK's 45-swatch palette has none of them, so once a user changed a colour
-/// and applied it there was no way back to the shipped value from inside the
-/// app at all — the page offers no hex entry either. They lead the palette,
-/// on a row of their own.
-pub const ICEDTEA_DEFAULTS: [&str; 3] = ["#1e1e2e", "#cdd6f4", "#89b4fa"];
+/// The modes as the page offers them.
+pub const MODES: [(ColorScheme, &str); 2] =
+    [(ColorScheme::Light, "Light"), (ColorScheme::Dark, "Dark")];
 
-/// What [`ICEDTEA_DEFAULTS`] are called.
-const DEFAULT_NAMES: [&str; 3] = ["icedtea dark", "icedtea light", "icedtea blue"];
+/// What the colours are called that a mode itself has.
+const OWN_NAMES: [&str; 3] = [
+    "Title bars of this mode",
+    "Title bar text of this mode",
+    "Accent colour of this mode",
+];
 
 /// What the colours of GTK's palette are called, in its order.
 fn gtk_names() -> impl Iterator<Item = String> {
@@ -220,13 +253,18 @@ fn gtk_names() -> impl Iterator<Item = String> {
     hues.chain(white).chain(greys).chain(["Black".to_string()])
 }
 
-/// The palette the picker panel offers, with what each colour is called: [`ICEDTEA_DEFAULTS`]
-/// first, then GTK's own, with any duplicate of a default dropped so no colour appears twice.
+/// The palette the picker panel offers, with what each colour is called: those that `scheme` itself
+/// has first, then GTK's own, with any duplicate dropped so no colour appears twice.
+///
+/// GTK's do not have those of icedtea, and the page has no field to type one in.
 #[must_use]
-pub fn picker_palette() -> Vec<(String, Rgba)> {
-    let defaults = DEFAULT_NAMES.into_iter().zip(ICEDTEA_DEFAULTS);
-    let defaults = defaults.map(|(name, hex)| (name.to_string(), hex_to_rgba(hex)));
-    let mut palette: Vec<(String, Rgba)> = defaults.collect();
+pub fn picker_palette(scheme: ColorScheme) -> Vec<(String, Rgba)> {
+    let own = scheme.palette();
+    let own = OWN_NAMES
+        .into_iter()
+        .zip([own.background, own.foreground, own.accent]);
+    let own = own.map(|(name, hex)| (name.to_string(), hex_to_rgba(&hex)));
+    let mut palette: Vec<(String, Rgba)> = own.collect();
     for (name, colour) in gtk_names().zip(ColorDialogC::default_palette()) {
         if !palette.iter().any(|(_, listed)| *listed == colour) {
             palette.push((capitalised(&name), colour));
@@ -246,14 +284,16 @@ const PALETTE_COLUMNS: u16 = 8;
 
 /// The palette for `slot`, in place of the page, with the colour that there is marked.
 fn picker(m: &SettingsModel, slot: ColorSlot) -> View<Msg> {
-    let colours = &m.model.working.appearance.palette;
+    let appearance = &m.model.working.appearance;
+    let scheme = appearance.color_scheme;
+    let colours = appearance.palette.shown(scheme);
     let (title, hex) = match slot {
         ColorSlot::Background => ("Title bar background", &colours.background),
         ColorSlot::Foreground => ("Title bar text", &colours.foreground),
         ColorSlot::Accent => ("Accent colour", &colours.accent),
     };
     let current = rgba_to_hex(hex_to_rgba(hex));
-    let palette = picker_palette();
+    let palette = picker_palette(scheme);
     let is_listed = palette
         .iter()
         .any(|(_, rgba)| rgba_to_hex(*rgba) == current);
@@ -313,6 +353,8 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         return column([picker(m, slot)]).id("appearance");
     }
     let a = &m.model.working.appearance;
+    // What the title bars will have, of the user's and the mode's own.
+    let palette = a.palette.shown(a.color_scheme);
     let own = |id: &str, name: &str, hex: &str, slot: ColorSlot| {
         let button = w::button_from(swatch(hex_to_rgba(hex)))
             .id(id)
@@ -327,13 +369,13 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             own(
                 "appearance_background",
                 "Background",
-                &a.palette.background,
+                &palette.background,
                 ColorSlot::Background,
             ),
             own(
                 "appearance_foreground",
                 "Text",
-                &a.palette.foreground,
+                &palette.foreground,
                 ColorSlot::Foreground,
             ),
         ],
@@ -455,7 +497,9 @@ fn wallpaper(m: &SettingsModel) -> View<Msg> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ColorDialogC, hex_to_packed, hex_to_rgba, packed_to_hex, rgba_to_hex, view};
+    use super::{
+        ColorDialogC, ColorScheme, hex_to_packed, hex_to_rgba, packed_to_hex, rgba_to_hex, view,
+    };
     use icedtea_ui::anim::{Clock, ManualClock};
     use icedtea_ui::css::cascade::CompiledSheet;
     use icedtea_ui::icons::IconTheme;
@@ -540,33 +584,27 @@ mod tests {
         );
     }
 
-    /// The colours icedtea itself ships are in the picker, so a user who
-    /// changed one has a way back to the default from inside the app.
+    /// The colours that a mode itself has are in the picker, so a user who
+    /// changed one has a way back from inside the app.
     ///
     /// Mutation check: offer `ColorDialogC::default_palette()` alone again
-    /// (what the page did) and every assertion here fails — none of the three
-    /// is in GTK's palette, and this page has no hex entry either.
+    /// (what the page did) and every assertion here fails: GTK's palette does
+    /// not have them, and this page has no hex entry either.
     #[test]
-    fn the_picker_offers_icedteas_own_defaults_first_and_only_once() {
-        use super::{ICEDTEA_DEFAULTS, picker_palette, rgba_to_hex};
-
-        let palette = picker_palette();
-        let hexes: Vec<String> = palette.iter().map(|(_, c)| rgba_to_hex(*c)).collect();
-        for (index, wanted) in ICEDTEA_DEFAULTS.iter().enumerate() {
-            assert_eq!(&hexes[index], wanted, "the shipped defaults lead");
+    fn the_picker_offers_the_modes_own_colours_first_and_only_once() {
+        use super::{picker_palette, rgba_to_hex};
+        for scheme in ColorScheme::ALL {
+            let palette = picker_palette(scheme);
+            let hexes: Vec<String> = palette.iter().map(|(_, c)| rgba_to_hex(*c)).collect();
+            let own = scheme.palette();
+            let own = [own.background, own.foreground, own.accent];
+            assert_eq!(hexes[..3], own, "the mode's own lead");
+            for wanted in own {
+                let times = hexes.iter().filter(|hex| **hex == wanted).count();
+                assert_eq!(times, 1, "{wanted} is offered exactly once");
+            }
+            assert!(palette.len() > 3, "GTK's own palette is still there");
         }
-        let defaults = icedtea_registry_schema::default_config().appearance.palette;
-        for wanted in [defaults.background, defaults.foreground, defaults.accent] {
-            assert_eq!(
-                hexes.iter().filter(|hex| **hex == wanted).count(),
-                1,
-                "{wanted} is offered exactly once"
-            );
-        }
-        assert!(
-            palette.len() >= ICEDTEA_DEFAULTS.len(),
-            "GTK's own palette is still there"
-        );
     }
 
     /// Each colour of the palette has a name, and the one that there is is marked in it. One that
@@ -580,7 +618,7 @@ mod tests {
         use crate::pages::find::{by_id, ids_with};
         use icedtea_ui::view::{Prop, PropName};
 
-        let palette = picker_palette();
+        let palette = picker_palette(ColorScheme::Dark);
         let mut names: Vec<_> = palette.iter().map(|(name, _)| name.clone()).collect();
         let named = |hex: &str| {
             let mut all = palette.iter();
@@ -628,7 +666,7 @@ mod tests {
         let (mut m, _workers) = crate::app::tests::test_model();
         let own = |m: &crate::app::SettingsModel| {
             let mut dots = ids_with(&view(m), "appearance_accent_");
-            dots.split_off(super::ACCENTS.len())
+            dots.split_off(super::ACCENTS.len() + 1)
         };
         assert!(own(&m).is_empty());
         m.model.saved.appearance.palette.accent = "#123456".to_string();

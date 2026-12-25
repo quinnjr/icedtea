@@ -522,10 +522,10 @@ fn opening_a_drop_down_and_picking_an_item_updates_the_button() {
     let gallery = driver.open("light", "drop_down");
     let (bx, by) = driver.point("drop_down", "button");
     // Where the list lands once the popover is open — not where anything is
-    // now. The outer two rows bound the band; the middle one is the target.
-    let (x0, _) = driver.point_open("drop_down", "row0");
+    // now. The band goes over the text of the row, whose background is not to
+    // be told from the window's.
     let (rx, ry) = driver.point_open("drop_down", "row1");
-    let (x1, _) = driver.point_open("drop_down", "row2");
+    let (x0, x1) = (rx - 20, rx + 20);
     let closed = settled_row(&mut driver, x0, x1, ry);
 
     driver.click(bx, by);

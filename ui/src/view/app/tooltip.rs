@@ -34,6 +34,8 @@ pub(super) struct Tip<Msg> {
     open: Option<PopupSurface<Msg>>,
     /// The size `open` was painted at: it never changes, so once is enough.
     painted: Option<(u32, u32)>,
+    /// Whether `open` is in a sheet that is no longer the window's.
+    is_old: bool,
 }
 
 impl<Msg> Default for Tip<Msg> {
@@ -43,6 +45,7 @@ impl<Msg> Default for Tip<Msg> {
             due: None,
             open: None,
             painted: None,
+            is_old: false,
         }
     }
 }
@@ -58,6 +61,7 @@ impl<Msg> Tip<Msg> {
     pub(super) fn hide(&mut self) -> Option<PopupKey> {
         self.due = None;
         self.painted = None;
+        self.is_old = false;
         self.open.take().map(|open| open.key)
     }
 
@@ -92,6 +96,21 @@ impl<Msg> Tip<Msg> {
             Some(_) => due,
         };
         self.target = target;
+        closed
+    }
+
+    /// The window has another sheet, in which the tooltip may have another size.
+    pub(super) fn sheet_changed(&mut self) {
+        self.is_old = self.open.is_some();
+    }
+
+    /// Have a tooltip that is in an old sheet open again, at once. Returns the surface to close.
+    fn renew(&mut self, now: Duration) -> Option<PopupKey> {
+        if !self.is_old {
+            return None;
+        }
+        let closed = self.hide();
+        self.due = Some(now);
         closed
     }
 
@@ -142,6 +161,7 @@ fn follow<Msg: Clone + 'static>(
         .as_ref()
         .map(|(node, text, _)| (node.clone(), Rc::clone(text)));
     let closed = rt.tip.track(target, now);
+    let closed = closed.or_else(|| rt.tip.renew(now));
     let due = rt.tip.take_due(now);
     (
         closed,

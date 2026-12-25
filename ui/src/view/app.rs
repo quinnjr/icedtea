@@ -611,6 +611,12 @@ pub struct App<M, Msg> {
     /// borrowed, and must not mutate.
     view: ViewFn<M, Msg>,
     sheet: Option<CompiledSheet>,
+    /// The sheet of the model as it is now, see [`App::with_sheet_from`].
+    #[allow(
+        clippy::type_complexity,
+        reason = "one boxed closure, at most one per app"
+    )]
+    sheet_hook: Option<Box<dyn Fn(&M) -> Rc<CompiledSheet>>>,
     fonts: Option<FontDatabase>,
     icons: Option<IconTheme>,
     /// External messages (M5-D2). At most one per app.
@@ -900,6 +906,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             update: Box::new(update),
             view: Box::new(view),
             sheet: None,
+            sheet_hook: None,
             fonts: None,
             icons: None,
             inbox: None,
@@ -924,6 +931,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_sheet(mut self, sheet: CompiledSheet) -> Self {
         self.sheet = Some(sheet);
+        self
+    }
+
+    /// Style the window, and all that opens from it, with the sheet `of` has for the model, from
+    /// the first frame on: another one takes effect in the frame after the message that brought
+    /// it, in a window that stays as it is. It is asked after each message, so it is to hand out
+    /// what it has: the same `Rc` for as long as nothing changes.
+    #[must_use]
+    pub fn with_sheet_from(mut self, of: impl Fn(&M) -> Rc<CompiledSheet> + 'static) -> Self {
+        self.sheet_hook = Some(Box::new(of));
         self
     }
 
@@ -1297,10 +1314,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         clock: Rc<ManualClock>,
         script: Vec<ScriptStep<Msg>>,
     ) -> Result<Frames, AppError> {
-        let sheet = self
-            .sheet
-            .take()
-            .unwrap_or_else(|| CompiledSheet::compile(crate::BUNDLED_ADWAITA_LIGHT));
+        let given = self.sheet.take();
+        let mut sheet = first_sheet(&self, || {
+            given.unwrap_or_else(|| CompiledSheet::compile(crate::BUNDLED_ADWAITA_LIGHT))
+        });
         let mut fonts = self.fonts.take().unwrap_or_default();
         // No frame comes after the last one: icons are drawn on the spot.
         let mut icons = self
@@ -1447,7 +1464,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             for other in drain(
                 &mut self,
                 &mut rt,
-                &sheet,
+                &mut sheet,
                 &mut fonts,
                 &mut icons,
                 &mut clipboard,
@@ -1549,6 +1566,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
         }
         Ok(frames)
+    }
+}
+
+/// The sheet of the first frame: the model's own, or else the one `given`.
+fn first_sheet<M, Msg>(
+    app: &App<M, Msg>,
+    given: impl FnOnce() -> CompiledSheet,
+) -> Rc<CompiledSheet> {
+    match &app.sheet_hook {
+        Some(of) => of(&app.model),
+        None => Rc::new(given()),
     }
 }
 
@@ -2951,6 +2979,7 @@ fn route_surface<Msg: Clone + 'static>(
                     // It comes back to the one with the focus from where the app told.
                     if is_told && rt.focused.as_ref().is_some_and(|had| had.ptr_eq(next)) {
                         rt.focused = None;
+                        rt.focus.note_moved_within();
                     }
                     rt.focus.set_focus(Some(next), FocusCause::Keyboard);
                 }
@@ -3133,7 +3162,7 @@ fn drain_inbox<M, Msg>(app: &App<M, Msg>, rt: &mut Runtime<Msg>) {
 fn drain<M: 'static, Msg: Clone + 'static>(
     app: &mut App<M, Msg>,
     rt: &mut Runtime<Msg>,
-    sheet: &CompiledSheet,
+    sheet: &mut Rc<CompiledSheet>,
     fonts: &mut FontDatabase,
     icons: &mut IconTheme,
     clipboard: &mut Clipboard,
@@ -3193,6 +3222,13 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         }
     }
     if folded {
+        if let Some(of) = &app.sheet_hook {
+            let next = of(&app.model);
+            if !Rc::ptr_eq(sheet, &next) {
+                *sheet = next;
+                rt.tip.sheet_changed();
+            }
+        }
         rt.tab_from = app.tab_hook.and_then(|from| from(&app.model));
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
@@ -3459,7 +3495,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     /// [`AppError::Surface`] on a protocol or buffer failure,
     /// [`AppError::Layout`] if taffy fails.
     pub fn run(mut self, mut window: crate::window::Window) -> Result<(), AppError> {
-        let sheet = self.sheet.take().unwrap_or_else(|| window.sheet().clone());
+        let given = self.sheet.take();
+        let mut sheet = first_sheet(&self, || given.unwrap_or_else(|| window.sheet().clone()));
         let mut fonts = self
             .fonts
             .take()
@@ -3730,7 +3767,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let window_cmds = {
                 let clipboard = window.clipboard();
                 drain(
-                    &mut self, &mut rt, &sheet, &mut fonts, &mut icons, clipboard, &clock, now,
+                    &mut self, &mut rt, &mut sheet, &mut fonts, &mut icons, clipboard, &clock, now,
                 )
             };
             for cmd in window_cmds {
@@ -3798,6 +3835,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     }
                     other => tracing::debug!(?other, "command not applicable to a window"),
                 }
+            }
+            // All that was asked for with it is done by now. Another frame would even show a
+            // window that has yet to have its first, and give it the keyboard.
+            if rt.quit {
+                break;
             }
             if let Some(wanted) = self.shortcuts_hook {
                 window.keep_shortcuts(wanted(&self.model));
@@ -4671,7 +4713,7 @@ mod tests {
         }
 
         let mut app = App::new((), update, view);
-        let sheet = CompiledSheet::compile("box { color: #000; }");
+        let mut sheet = Rc::new(CompiledSheet::compile("box { color: #000; }"));
         let mut fonts = crate::text::FontDatabase::probe_only();
         let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
         let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
@@ -4682,7 +4724,7 @@ mod tests {
         let unhandled = drain(
             &mut app,
             &mut rt,
-            &sheet,
+            &mut sheet,
             &mut fonts,
             &mut icons,
             &mut clipboard,
@@ -4894,7 +4936,8 @@ mod tests {
 
     /// Tab and Shift+Tab go on from the node that the app tells, and from the focus while it tells
     /// none, or one that is not there.
-    // Mutation check: go on from the focus always, or never; do not tell the one that has it.
+    // Mutation check: go on from the focus always, or never; do not tell the one that has it, or
+    // have its ring go when the key is let go.
     #[test]
     fn tab_goes_on_from_the_node_that_the_app_tells() {
         use crate::view::builders::{box_, button};
@@ -4902,7 +4945,7 @@ mod tests {
         use crate::window::keyboard::{KeyEvent, Mods};
         use xkbcommon::xkb::Keysym;
         type Model = (Option<String>, Vec<&'static str>);
-        let all = |told: Option<&str>, keysym: Keysym| {
+        let run = |told: Option<&str>, keysym: Keysym| {
             let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
             let sink = Rc::clone(&log);
             let key = KeyEvent {
@@ -4917,7 +4960,11 @@ mod tests {
                 serial: 0,
                 time_ms: 0,
             };
-            App::new(
+            let release = KeyEvent {
+                pressed: false,
+                ..key.clone()
+            };
+            let frames = App::new(
                 (told.map(str::to_string), Vec::new()),
                 move |_: &mut Model, msg: &'static str| {
                     sink.borrow_mut().push(msg);
@@ -4930,6 +4977,9 @@ mod tests {
             )
             .with_autofocus_id("b")
             .with_tab_from(|model| model.0.clone())
+            .with_sheet(CompiledSheet::compile(
+                "button { background-color: #000; } button:focus-visible { background-color: #fff; }",
+            ))
             .with_fonts(crate::text::FontDatabase::probe_only())
             .with_icons(crate::icons::IconTheme::with_name_and_roots(
                 "hicolor",
@@ -4944,11 +4994,19 @@ mod tests {
                     ScriptStep::Capture,
                     ScriptStep::Event(crate::window::InputEvent::Key(key)),
                     ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::Key(release)),
+                    ScriptStep::Capture,
                 ],
             )
             .expect("the offscreen loop runs");
-            log.take()
+            let shown = |frame: usize| -> Vec<_> {
+                let all = (0..240).flat_map(|y| (0..200).map(move |x| (x, y)));
+                all.map(|(x, y)| frames.pixel(frame, x, y)).collect()
+            };
+            // From when it had the keyboard to when the key is let go.
+            (log.take(), shown(1) == shown(3))
         };
+        let all = |told: Option<&str>, keysym: Keysym| run(told, keysym).0;
         let next = |told: Option<&str>, keysym: Keysym| {
             all(told, keysym).pop().expect("something has the focus")
         };
@@ -4958,6 +5016,8 @@ mod tests {
         assert_eq!(next(Some("gone"), Keysym::Tab), "c");
         // "b" had it already.
         assert_eq!(all(Some("c"), Keysym::ISO_Left_Tab), ["b", "b"]);
+        assert!(run(Some("c"), Keysym::ISO_Left_Tab).1, "its ring stays");
+        assert!(!run(None, Keysym::a).1, "control: a letter hides it");
     }
 
     /// B1 launcher open-time focus, pinned at the framework level behind

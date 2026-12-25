@@ -38,6 +38,12 @@ portal.*` interface to a backend per a `portals.conf` selected by
 
 ## Phase 1 — native Settings backend (first buildable deliverable)
 
+**Built, and smaller than below:** the shell follows the registry anyway, so it
+is the backend itself (`shell/src/apps.rs`) and there is no crate `portal/`. The
+mode is a setting of its own (section 7 of the shell icons spec), not derived
+from a colour. The files are in `session/launch/portal/`. GTK's backend is
+installed too, for the file chooser until Phase 3 and for fonts.
+
 **New crate `portal/`** producing the binary `xdg-desktop-portal-icedtea`, a
 `zbus` service on the **session bus** with well-known name
 `org.freedesktop.impl.portal.desktop.icedtea`, object path

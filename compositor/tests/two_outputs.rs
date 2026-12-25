@@ -5,11 +5,14 @@ mod x11;
 
 use icedtea_contract::{Rectangle, WindowId};
 use icedtea_harness::{
-    Compositor, OutputChange, OutputManagerClient, TestClient, VirtualPointerClient,
+    Compositor, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
+    SessionLockClient, TestClient, VirtualPointerClient,
 };
 use x11::*;
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
+use x11rb::protocol::xproto::{
+    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, EventMask,
+};
 
 fn spawn() -> Compositor {
     icedtea_harness::OUTPUTS.store(2, std::sync::atomic::Ordering::Relaxed);
@@ -106,6 +109,139 @@ fn windows_follow_their_output_that_is_moved() {
     wayland.detach();
 }
 
+/// A menu of an X11 window goes along with it, and so does the menu of that one, to where the
+/// window is brought if its output is smaller now. One that does not say whose it is goes along
+/// with the output it is on, also where the title bar of a window would be out of reach, and is
+/// brought in if that is smaller. One that has another size since it was shown keeps that.
+// Mutation checks: do not have them follow; go by the output for all; take the first window up
+// only; do not tell the client; give it the size that it was shown with; have what is at the
+// edge brought in like a window; never bring it in.
+#[test]
+fn x11_menus_follow_their_window_when_its_output_is_moved() {
+    x11_menus_follow(false);
+}
+
+/// They do so while the session is locked as well, and are there once it is not any more.
+// Mutation check: go through the band as a whole, which is hidden then.
+#[test]
+fn x11_menus_follow_their_window_while_the_session_is_locked() {
+    x11_menus_follow(true);
+}
+
+fn x11_menus_follow(is_locked: bool) {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = map_managed_x11(&conn, &screen, 400, 300);
+    let x11 = poll_for_window(&comp, map_timeout()).expect("no window").id;
+    comp.settle();
+    let window = || {
+        let windows = comp.snapshot().windows;
+        windows.iter().find(|w| w.id == x11).expect("gone").geometry
+    };
+    // Not where it will be brought in to anyhow.
+    let first = window();
+    let to = ConfigureWindowAux::new().x(first.x + 500).y(first.y + 300);
+    conn.configure_window(win, &to).expect("ask to move");
+    conn.flush().expect("flush");
+    let is_there = |is: &x11rb::protocol::xproto::GetGeometryReply| {
+        i32::from(is.x) == first.x + 500 && i32::from(is.y) == first.y + 300
+    };
+    assert!(poll_x_geometry(&conn, win, map_timeout(), is_there));
+    comp.settle();
+    let started = window();
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let (home, others): (Vec<_>, Vec<_>) = outputs.into_iter().partition(|output| {
+        let (left, top) = output.position;
+        (left..left + 1280).contains(&started.x) && (top..top + 720).contains(&started.y)
+    });
+    let (left, top) = home[0].position;
+    let menu = |x: i32, y: i32, of: Option<u32>| {
+        let place = (i16::try_from(x).unwrap(), i16::try_from(y).unwrap());
+        let menu = map_override_redirect_x11(&conn, &screen, place.0, place.1, 60, 40, of);
+        let count = comp.xwayland_override_redirect().len();
+        for _ in 0..200 {
+            if comp.xwayland_override_redirect().len() > count {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        menu
+    };
+    let (x, y) = (started.x + 30, started.y + 60);
+    let first = menu(x, y, Some(win));
+    let second = menu(x + 60, y, Some(first));
+    let tip = menu(left + 1240, top + 5, None);
+    let larger = ConfigureWindowAux::new().width(50).height(90);
+    conn.configure_window(first, &larger).expect("resize it");
+    conn.flush().expect("flush");
+    // Until it is drawn like that.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let are_at = |expected: [(i32, i32); 3]| {
+        let sizes = [(50, 90), (60, 40), (60, 40)];
+        for ((menu, expected), size) in [first, second, tip].into_iter().zip(expected).zip(sizes) {
+            let is = |at: &x11rb::protocol::xproto::GetGeometryReply| {
+                (i32::from(at.x), i32::from(at.y)) == expected && (at.width, at.height) == size
+            };
+            assert!(
+                poll_x_geometry(&conn, menu, map_timeout(), is),
+                "{expected:?}"
+            );
+        }
+        let mut shown = comp.xwayland_override_redirect();
+        shown.sort_by_key(|popup| popup.position);
+        let mut expected = expected;
+        expected.sort_unstable();
+        let shown: Vec<_> = shown.iter().map(|popup| popup.position).collect();
+        assert_eq!(shown, expected, "drawn");
+    };
+    are_at([(x, y), (x + 60, y), (left + 1240, top + 5)]);
+    let apply = |name: &str, change| {
+        OutputManagerClient::apply(&comp.socket, name, change);
+        comp.settle();
+    };
+    let beside_window = || {
+        let (dx, dy) = (window().x - started.x, window().y - started.y);
+        (x + dx, y + dy)
+    };
+    let mut locker = is_locked.then(|| SessionLockClient::spawn(&comp.socket));
+    if let Some(locker) = &mut locker {
+        locker.lock();
+    }
+    assert_eq!(comp.session_locked(), is_locked);
+    apply(&others[0].name, OutputChange::Move(left - 1280, top - 300));
+    let (x, y) = beside_window();
+    assert_eq!(
+        (window().x, window().y),
+        (started.x - left + 1280, started.y - top + 300)
+    );
+    are_at([(x, y), (x + 60, y), (2520, 305)]);
+    let moved = window();
+    apply(&home[0].name, OutputChange::Resize(420, 340));
+    assert_ne!(window(), moved, "it is brought in");
+    let (x, y) = beside_window();
+    are_at([(x, y), (x + 60, y), (1640, 305)]);
+    // It is gone, and they are on the other one.
+    apply(&home[0].name, OutputChange::Disable);
+    if let Some(locker) = &mut locker {
+        locker.unlock();
+    }
+    comp.settle();
+    assert!(!comp.session_locked());
+    let (x, y) = beside_window();
+    assert!(x < 1280 && y < 720, "{x}, {y}");
+    are_at([(x, y), (x + 60, y), (360, 5)]);
+}
+
 /// A tool that has its own layout may ask for it whenever it is told of another one, which is
 /// always so for one that starts above 0,0, or has a gap.
 ///
@@ -147,7 +283,6 @@ fn an_output_that_is_off_for_a_while_comes_back_beside_the_other() {
 /// The pointer that gets to the same point of an X11 window in one step, right after that has
 /// moved with its output, clicks where it is.
 #[test]
-#[ignore = "needs wlr 0.20.41, which tells X11 of such a step"]
 fn a_click_right_after_the_outputs_moved_is_where_the_pointer_is() {
     const BTN_LEFT: u32 = 0x110;
     let _x11_guard = x11_test_guard();
@@ -217,4 +352,138 @@ fn a_click_right_after_the_outputs_moved_is_where_the_pointer_is() {
         OutputManagerClient::apply(&comp.socket, right, OutputChange::Move(0, y));
         is_right();
     }
+}
+
+/// The pointer stays where it is on its output when that moves, whichever of them does and
+/// although another one is where it was, or as near as it can if that is smaller. The bar is
+/// told where it is.
+// Mutation checks: leave it where it is in the layout; take the output that it is on once
+// wlroots has moved it; go by the size that the output has by then; do not keep it on one that
+// is smaller; do not tell where it is.
+#[test]
+fn the_pointer_follows_its_output() {
+    let comp = spawn();
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let at = |place| outputs.iter().find(|output| output.position == place);
+    let left = &at((0, 0)).expect("they are in a row").name;
+    let right = &at((1280, 0)).expect("they are in a row").name;
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut go = |(x, y): (i32, i32), (width, height)| {
+        pointer.motion_absolute(f64::from(x), f64::from(y), width, height);
+        pointer.frame();
+        pointer.pump();
+        comp.settle();
+        assert_eq!(comp.cursor_position(), (f64::from(x), f64::from(y)));
+    };
+    let is_at = |(x, y): (i32, i32), case: &str| {
+        comp.settle();
+        let is = comp.cursor_position();
+        assert_eq!(is, (f64::from(x), f64::from(y)), "{case}");
+        assert_eq!(comp.snapshot().cursor_pos, Some((x, y)), "{case}: told");
+    };
+    let apply = |name: &str, change| OutputManagerClient::apply(&comp.socket, name, change);
+    let (row, column) = ((2560, 720), (1280, 1440));
+    // The other one goes above it, and back to its side.
+    go((300, 200), row);
+    apply(right, OutputChange::Move(0, -720));
+    is_at((300, 920), "the other one goes above");
+    apply(right, OutputChange::Move(1280, 720));
+    is_at((300, 200), "and back");
+    // Its own one goes above the other, and back.
+    go((1580, 200), row);
+    apply(right, OutputChange::Move(0, -720));
+    is_at((300, 200), "its own goes above");
+    go((310, 210), column);
+    apply(right, OutputChange::Move(1280, 720));
+    is_at((1590, 210), "its own goes back");
+    // They change places.
+    let swap = |left_x, right_x| {
+        let places = [(&**left, (left_x, 0)), (&**right, (right_x, 0))];
+        OutputManagerClient::insist(&comp.socket, &places);
+    };
+    swap(1280, 0);
+    is_at((310, 210), "a swap");
+    swap(0, 1280);
+    is_at((1590, 210), "a swap back");
+    // The other one gets smaller, and then its own.
+    apply(left, OutputChange::Scale(2.0));
+    is_at((950, 210), "the left one is smaller");
+    apply(left, OutputChange::Scale(1.0));
+    go((1100, 500), row);
+    apply(left, OutputChange::Scale(2.0));
+    is_at((639, 359), "its own is smaller");
+    apply(left, OutputChange::Scale(1.0));
+    is_at((639, 359), "its own is as large as before");
+}
+
+/// One that is switched on goes to where it was if nobody says where, and to 0,0 if a client
+/// says so and nothing is there. A client may say that because it was not told of a place, so
+/// it does not count if another one is there.
+// Mutation checks: ignore 0,0 whenever nothing else moves; never ignore it.
+#[test]
+fn an_output_that_is_switched_on_goes_to_a_free_origin() {
+    icedtea_harness::OUTPUTS.store(4, std::sync::atomic::Ordering::Relaxed);
+    let comp = Compositor::spawn();
+    let outputs = || {
+        let mut all = OutputManagerClient::outputs(&comp.socket);
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
+    };
+    let names: Vec<String> = outputs().into_iter().map(|output| output.name).collect();
+    let places = || -> Vec<_> { outputs().iter().map(|output| output.position).collect() };
+    let have = |to: [(i32, i32); 4]| {
+        let all: Vec<(&str, (i32, i32))> = names.iter().map(|name| &**name).zip(to).collect();
+        OutputManagerClient::insist(&comp.socket, &all);
+        assert_eq!(places(), to);
+    };
+    let last = |change| OutputManagerClient::apply(&comp.socket, &names[3], change);
+    let corner = [(1280, 0), (0, 720), (1280, 720), (2560, 720)];
+    have(corner);
+    last(OutputChange::Disable);
+    last(OutputChange::Enable);
+    assert_eq!(places(), corner, "nobody says where");
+    last(OutputChange::Disable);
+    last(OutputChange::EnableAt(0, 0));
+    assert_eq!(places(), [(1280, 0), (0, 720), (1280, 720), (0, 0)], "free");
+    let row = [(0, 0), (1280, 0), (2560, 0), (3840, 0)];
+    have(row);
+    last(OutputChange::Disable);
+    last(OutputChange::EnableAt(0, 0));
+    assert_eq!(places(), row, "taken");
+}
+
+/// Nothing is shown on an output that is disabled, so the pointer does not get there, and
+/// clients that take pictures do not see it. One that is only powered off can be powered on
+/// by a client that comes later, which has to be told of it for that.
+// Mutation checks: leave the disabled one in the layout; take the other one out as well.
+#[test]
+fn the_pointer_does_not_get_to_an_output_that_is_disabled() {
+    let comp = spawn();
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let right = outputs.iter().find(|output| output.position == (1280, 0));
+    let right = &right.expect("they are in a row").name;
+    let pictures = || ScreencopyClient::spawn(&comp.socket).capture_all().len();
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut goes_to = |x: f64| {
+        pointer.motion_absolute(x, 200.0, 2560, 720);
+        pointer.frame();
+        pointer.pump();
+        comp.settle();
+        comp.cursor_position().0
+    };
+    for _ in 0..2 {
+        assert_eq!(goes_to(1900.0), 1900.0);
+        assert_eq!(pictures(), 2);
+        OutputManagerClient::apply(&comp.socket, right, OutputChange::Disable);
+        let x = goes_to(1900.0);
+        assert!(x < 1280.0, "{x}");
+        assert_eq!(pictures(), 1);
+        OutputManagerClient::apply(&comp.socket, right, OutputChange::Enable);
+    }
+    assert_eq!(OutputManagerClient::outputs(&comp.socket), outputs);
+    OutputPowerClient::spawn(&comp.socket, right).set(false);
+    comp.settle();
+    OutputPowerClient::spawn(&comp.socket, right).set(true);
+    comp.settle();
+    assert_eq!(OutputManagerClient::outputs(&comp.socket), outputs);
 }

@@ -54,6 +54,10 @@ pub enum Event {
     SessionLockChanged(bool),
     /// [`crate::Snapshot::shortcuts_inhibited`] is this now.
     ShortcutsInhibited(bool),
+    /// A pointer button was pressed on a window or on the empty desktop: not on a layer surface
+    /// above the windows, a popup of one, or the popup of an input method. An open menu of the
+    /// shell closes then. It holds the keyboard, and so has no other way to know.
+    PressedOutside,
 }
 
 /// An [`Event`] tagged with the `seq` its producing mutation advanced the

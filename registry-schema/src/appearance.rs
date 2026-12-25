@@ -4,8 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
+use crate::theme::{ColorScheme, FOLLOWS_MODE};
 use crate::{as_opt_str, as_str, as_u64, fixed, spec, spec_choices, spec_nullable, spec_range};
 
+/// What all of these are under.
+pub const ROOT: &str = "/org/icedtea/appearance";
+/// `light` or `dark`: see [`crate::theme`].
+pub const COLOR_SCHEME: &str = "/org/icedtea/appearance/color_scheme";
 pub const BAR_POSITION: &str = "/org/icedtea/appearance/bar_position";
 pub const BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
 pub const CORNER_RADIUS: &str = "/org/icedtea/appearance/corner_radius";
@@ -17,6 +22,15 @@ pub const WALLPAPER: &str = "/org/icedtea/appearance/wallpaper";
 
 pub fn specs() -> Vec<KeySpec> {
     vec![
+        spec_choices(
+            COLOR_SCHEME,
+            Tag::Str,
+            Value::Str(ColorScheme::default().name().into()),
+            "Whether the desktop is light or dark.",
+            ColorScheme::ALL
+                .map(|it| Value::Str(it.name().into()))
+                .to_vec(),
+        ),
         spec_choices(
             BAR_POSITION,
             Tag::Str,
@@ -51,20 +65,20 @@ pub fn specs() -> Vec<KeySpec> {
         spec(
             PALETTE_BACKGROUND,
             Tag::Str,
-            Value::Str("#1e1e2e".into()),
-            "Palette background colour (CSS colour string).",
+            Value::Str(FOLLOWS_MODE.into()),
+            "Colour behind the title of a window: #rrggbb, or auto for that of the mode.",
         ),
         spec(
             PALETTE_FOREGROUND,
             Tag::Str,
-            Value::Str("#cdd6f4".into()),
-            "Palette foreground colour (CSS colour string).",
+            Value::Str(FOLLOWS_MODE.into()),
+            "Colour of the title of a window: #rrggbb, or auto for that of the mode.",
         ),
         spec(
             PALETTE_ACCENT,
             Tag::Str,
-            Value::Str("#89b4fa".into()),
-            "Palette accent colour (CSS colour string).",
+            Value::Str(FOLLOWS_MODE.into()),
+            "Colour of what is chosen, focused or active: #rrggbb, or auto for that of the mode.",
         ),
         spec_nullable(WALLPAPER, Tag::Str, "Wallpaper path, or null for none."),
     ]
@@ -81,6 +95,9 @@ pub struct Palette {
 /// can deserialize a pre-registry row and the typed load/save round-trips it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Appearance {
+    /// A row from before the registry has none.
+    #[serde(default)]
+    pub color_scheme: ColorScheme,
     pub bar_position: String,
     pub bar_height: i32,
     pub corner_radius: i32,
@@ -89,27 +106,9 @@ pub struct Appearance {
     pub wallpaper: Option<String>,
 }
 
-/// Conversions to/from the D-Bus wire type (`icedtea_contract::Appearance`),
-/// which the compositor emits in `Event::ConfigReloaded` and passes to
-/// `render::wallpaper_color`. Field-identical; this is the seam that keeps the
-/// registry's own type and the wire type from leaking into each other.
-impl From<icedtea_contract::Appearance> for Appearance {
-    fn from(a: icedtea_contract::Appearance) -> Self {
-        Appearance {
-            bar_position: a.bar_position,
-            bar_height: a.bar_height,
-            corner_radius: a.corner_radius,
-            snap_gap: a.snap_gap,
-            palette: Palette {
-                background: a.palette.background,
-                foreground: a.palette.foreground,
-                accent: a.palette.accent,
-            },
-            wallpaper: a.wallpaper,
-        }
-    }
-}
-
+/// The D-Bus wire type (`icedtea_contract::Appearance`), which the compositor emits
+/// in `Event::ConfigReloaded`. That tells the colours that are shown and not the
+/// mode, which whoever wants it reads from the registry.
 impl From<Appearance> for icedtea_contract::Appearance {
     fn from(a: Appearance) -> Self {
         icedtea_contract::Appearance {
@@ -130,6 +129,11 @@ impl From<Appearance> for icedtea_contract::Appearance {
 impl Appearance {
     pub fn load(reg: &Registry) -> Result<Appearance, RegistryError> {
         Ok(Appearance {
+            color_scheme: fixed(reg, COLOR_SCHEME, |value, path| {
+                // One that is none of the choices was stored by something else.
+                let name = as_str(value, path)?;
+                Ok(ColorScheme::from_name(&name).unwrap_or_default())
+            })?,
             bar_position: fixed(reg, BAR_POSITION, as_str)?,
             bar_height: fixed(reg, BAR_HEIGHT, as_u64)? as i32,
             corner_radius: fixed(reg, CORNER_RADIUS, as_u64)? as i32,
@@ -145,6 +149,10 @@ impl Appearance {
 
     pub fn entries(&self) -> Vec<(String, Value)> {
         vec![
+            (
+                COLOR_SCHEME.to_string(),
+                Value::Str(self.color_scheme.name().into()),
+            ),
             (
                 BAR_POSITION.to_string(),
                 Value::Str(self.bar_position.clone()),
@@ -183,6 +191,13 @@ impl Appearance {
         ]
     }
 
+    /// These, with the colours that title bars have in their mode.
+    #[must_use]
+    pub fn with_palette_shown(mut self) -> Appearance {
+        self.palette = self.palette.shown(self.color_scheme);
+        self
+    }
+
     pub fn save(&self, reg: &Registry) -> Result<Vec<String>, RegistryError> {
         crate::write(reg, &[], self.entries())
     }
@@ -195,6 +210,7 @@ mod tests {
     #[test]
     fn entries_cover_every_declared_key() {
         let appearance = Appearance {
+            color_scheme: ColorScheme::Light,
             bar_position: "top".into(),
             bar_height: 30,
             corner_radius: 4,

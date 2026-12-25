@@ -5,6 +5,11 @@ set -euo pipefail
 
 rustup default stable
 cd ~/icedtea-wm
+# rsync keeps the host's file times. With a branch whose files are older than the
+# last build cargo would keep the old binaries, so another revision counts as new.
+if ! grep -qxF "rev=${ICEDTEA_BUILD_REV:-unknown}" /etc/icedtea/BUILD_INFO 2>/dev/null; then
+  find . -path ./target -prune -o -type f -exec touch {} +
+fi
 cargo build --release
 
 # The units resolve binaries through PATH (`/usr/bin/env icedtea-…`), so link

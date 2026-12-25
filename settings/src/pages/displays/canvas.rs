@@ -157,7 +157,7 @@ const TEXT_ON: &str = "text";
 const TEXT_OFF: &str = "text_dim";
 
 /// The colour of `token` in the sheet that is drawn by; none if it has no such one.
-fn token(cx: &PaintCx<'_>, token: &str) -> Rgba {
+pub(crate) fn colour(cx: &PaintCx<'_>, token: &str) -> Rgba {
     let color = ColorValue::Named(token.into());
     let found = color.resolve(&cx.color_ctx(Rgba::TRANSPARENT));
     found.unwrap_or(Rgba::TRANSPARENT)
@@ -235,7 +235,7 @@ pub fn draw(
         let save = canvas.save();
         canvas.clip_rect(&rect.to_skia(), ClipOp::Intersect, true);
         // Neutral background across the whole content box.
-        canvas.draw_rect(&rect.to_skia(), &fill_paint(token(cx, CANVAS_BG)));
+        canvas.draw_rect(&rect.to_skia(), &fill_paint(colour(cx, CANVAS_BG)));
 
         let sc = scene(&snap, f64::from(rect.width), f64::from(rect.height));
         for i in displays_canvas::stacked(&snap.enabled, snap.selected) {
@@ -248,7 +248,7 @@ pub fn draw(
             );
             // Body.
             let body = if tile.enabled { TILE_ON } else { TILE_OFF };
-            canvas.draw_rect(&r.to_skia(), &fill_paint(token(cx, body)));
+            canvas.draw_rect(&r.to_skia(), &fill_paint(colour(cx, body)));
             // Border.
             let (edge, width) = if tile.selected {
                 (BORDER_SELECTED, BORDER_SELECTED_PX)
@@ -257,12 +257,12 @@ pub fn draw(
             } else {
                 (BORDER_OFF, BORDER_PLAIN_PX)
             };
-            let mut stroke = fill_paint(token(cx, edge));
+            let mut stroke = fill_paint(colour(cx, edge));
             stroke.set_style(Style::Stroke);
             stroke.set_stroke_width(width);
             canvas.draw_rect(&r.to_skia(), &stroke);
             // Labels.
-            let ink = token(cx, if tile.enabled { TEXT_ON } else { TEXT_OFF });
+            let ink = colour(cx, if tile.enabled { TEXT_ON } else { TEXT_OFF });
             let x = f64::from(rect.x) + tile.rect.x + LABEL_X;
             draw_label(
                 canvas,
@@ -515,25 +515,23 @@ mod tests {
         assert!(!style.families.is_empty(), "a face must be named");
     }
 
-    /// Every colour of the canvas is a token of the sheet, and none is missing.
-    // Mutation check: misspell one of them.
+    /// Every monitor's name can be read on it, and its edge seen, in both modes.
+    // Mutation check: have `TEXT_OFF` be "line".
     #[test]
-    fn the_sheet_has_the_colours_of_the_canvas() {
-        let tokens = include_str!("../../../style.css");
-        for token in [
-            CANVAS_BG,
-            TILE_ON,
-            TILE_OFF,
-            BORDER_SELECTED,
-            BORDER_ON,
-            BORDER_OFF,
-            TEXT_ON,
-            TEXT_OFF,
-        ] {
-            assert!(
-                tokens.contains(&format!("@define-color {token} ")),
-                "{token}"
-            );
+    fn monitors_can_be_read_in_both_modes() {
+        use icedtea_registry_schema::ColorScheme;
+        use icedtea_registry_schema::theme::{MARK_CONTRAST, TEXT_CONTRAST, channels, contrast};
+        for scheme in ColorScheme::ALL {
+            for (one, on, least) in [
+                (TEXT_ON, TILE_ON, TEXT_CONTRAST),
+                (TEXT_OFF, TILE_OFF, TEXT_CONTRAST),
+                (BORDER_ON, CANVAS_BG, MARK_CONTRAST),
+                (BORDER_SELECTED, CANVAS_BG, MARK_CONTRAST),
+            ] {
+                let [a, b] = [one, on].map(|name| channels(scheme.token(name)).expect(name));
+                let ratio = contrast(a, b);
+                assert!(ratio >= least, "{scheme:?}: {one} on {on}: {ratio}");
+            }
         }
     }
 
@@ -571,11 +569,8 @@ mod tests {
     /// What `st` paints on a canvas of `CANVAS_W` x `CANVAS_H` at (20, 20), with 20 px around it.
     fn painted(st: &DisplaysState) -> skia_rs_safe::canvas::Surface {
         use icedtea_ui::css::computed::ResolveEnv;
-        let sheet = icedtea_ui::css::cascade::CompiledSheet::compile(
-            "@define-color bar_bg #111111; @define-color control_bg #2d2d2d; \
-             @define-color accent #6b9bd8; @define-color control_border #808080; \
-             @define-color window_bg #1a1a1a; @define-color line #383838;",
-        );
+        let tokens = icedtea_registry_schema::ColorScheme::Dark.css();
+        let sheet = icedtea_ui::css::cascade::CompiledSheet::compile(tokens);
         let env = ResolveEnv::default();
         let mut fonts = icedtea_ui::text::FontDatabase::probe_only();
         let mut images = icedtea_ui::paint::ImageCache::new();

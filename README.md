@@ -57,4 +57,22 @@ display managers do not offer it under X11.
 
 ## License
 
-See the workspace manifest.
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+The Adwaita style sheets in `ui/themes/` come from GTK and stay under the
+LGPL-2.1-or-later ([COPYING](ui/themes/COPYING)). They are built into the
+programs that draw with `icedtea-ui`; see
+[ui/themes/README.md](ui/themes/README.md) for where they come from.
+
+Some test data comes from GTK, under that same licence, and from
+xkeyboard-config, under its own. No program contains it; see
+[ui/tests/fixtures/README.md](ui/tests/fixtures/README.md).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

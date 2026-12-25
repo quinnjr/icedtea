@@ -103,11 +103,10 @@ fn fractional_scale_preferred_scale_matches_output_scale() {
 ///    count -- the scale was genuinely applied, not left at the buffer's
 ///    native (2x) resolution.
 ///
-/// Both KEEP and DISCARD are chosen far (per-channel) from the default
-/// wallpaper (`#1e1e2e`), the default palette foreground (`#cdd6f4`), and
-/// the harness's own plain shm grey (`0x80,0x80,0x80`), so a false positive
-/// from an unrelated part of the scene matching by coincidence is not
-/// plausible.
+/// Both KEEP and DISCARD are chosen far from the default wallpaper and
+/// palette foreground, which are grey, and the harness's own plain shm
+/// grey (`0x80,0x80,0x80`), so a false positive from an unrelated part of
+/// the scene matching by coincidence is not plausible.
 #[test]
 fn viewporter_crop_and_scale_render_only_the_cropped_region() {
     let comp = Compositor::spawn();
