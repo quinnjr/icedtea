@@ -2083,7 +2083,7 @@ fn the_focus_of_a_widget_that_goes_is_taken_by_the_nearest() {
     let bar = move || {
         let rows = (0..20).map(|i| named(&format!("row {i}")));
         let rows = w::scrolled_window(w::box_(Orientation::Vertical, rows)).height_request(90);
-        let off = named("off").sensitive(false);
+        let off = w::box_(Orientation::Vertical, [named("off")]).sensitive(false);
         let mut all = vec![named("first"), rows, off];
         if TOLD.get() == 0 {
             all.push(w::box_(Orientation::Horizontal, [named("bar")]));

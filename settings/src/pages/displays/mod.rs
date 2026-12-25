@@ -214,12 +214,6 @@ pub(crate) fn forget_news(m: &mut SettingsModel) {
     }
 }
 
-/// Whether something is set here that is not sent either.
-#[must_use]
-pub fn is_unsent(m: &SettingsModel) -> bool {
-    can_revert(m) && m.displays.submitted.as_ref() != Some(&m.displays.wishes)
-}
-
 /// Have the page idle, unless a Test or an Apply is under way.
 pub(crate) fn clear_status(m: &mut SettingsModel) {
     if !m.displays_in_flight {
@@ -233,7 +227,7 @@ pub fn can_apply(m: &SettingsModel) -> bool {
     can_revert(m) && !m.displays_in_flight
 }
 
-/// Whether there is something that the user has set and that is not applied.
+/// Whether there is something that the user has set and that is neither applied nor sent.
 #[must_use]
 pub fn can_revert(m: &SettingsModel) -> bool {
     m.outputs_available && state::is_edited(&m.displays)

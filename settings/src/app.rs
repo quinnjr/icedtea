@@ -449,7 +449,7 @@ impl SettingsModel {
             Some(sent) => self.model.working != *sent,
             None => self.is_dirty(),
         };
-        is_unsent && !self.is_reverting() || pages::displays::is_unsent(self)
+        is_unsent && !self.is_reverting() || pages::displays::can_revert(self)
     }
 
     /// What becomes of a window that is to be closed, after each message.
@@ -780,6 +780,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             fold_all(m, all)
         }
         Msg::RevertAll => {
+            m.capturing = None;
             let (reloads, displays) = (m.can_reload(), pages::displays::can_revert(m));
             let all = [(displays, Msg::DisplaysRevert), (reloads, Msg::Revert)];
             fold_all(m, all)
@@ -2851,7 +2852,8 @@ pub(crate) mod tests {
     }
 
     /// A Revert disarms the row that waits for a key: the next one the user presses may be for
-    /// anything.
+    /// anything. So do an Apply, also one of the displays alone, a request to close the window,
+    /// and another page.
     // Mutation check: leave it armed, by each of what ends it.
     #[test]
     fn a_revert_ends_the_wait_for_a_key() {
@@ -2862,13 +2864,19 @@ pub(crate) mod tests {
             Msg::CloseAsked,
             Msg::PageSelected(0),
         ] {
-            let (mut m, _workers) = test_model();
-            update(&mut m, Msg::BarHeightChanged(50.0));
-            update(&mut m, Msg::CaptureArmed("close".to_string()));
-            assert!(m.capturing.is_some());
-            let what = format!("{end:?}");
-            update(&mut m, end);
-            assert_eq!(m.capturing, None, "{what}");
+            for is_display in [false, true] {
+                let (mut m, _workers) = test_model();
+                if is_display {
+                    edit_display(&mut m);
+                } else {
+                    update(&mut m, Msg::BarHeightChanged(50.0));
+                }
+                update(&mut m, Msg::CaptureArmed("close".to_string()));
+                assert!(m.capturing.is_some());
+                let what = format!("{end:?}");
+                update(&mut m, end.clone());
+                assert_eq!(m.capturing, None, "{what}, a display: {is_display}");
+            }
         }
         // Its row goes, with the workspace.
         let (mut m, _workers) = test_model();
