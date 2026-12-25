@@ -76,6 +76,10 @@ fn wait<T>(until: Option<Instant>, work: impl Future<Output = T>) -> Option<T> {
         if let Poll::Ready(done) = work.as_mut().poll(&mut cx) {
             return Some(done);
         }
+        // Here as well, for work that keeps waking itself never gets to where it parks.
+        if until.is_some_and(|until| Instant::now() >= until) {
+            return None;
+        }
         while !unpark.is_woken.swap(false, Ordering::Acquire) {
             let Some(until) = until else {
                 std::thread::park();

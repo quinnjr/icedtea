@@ -180,3 +180,21 @@ fn an_error_that_is_an_answer_is_told_by_its_name() {
     }
     assert!(answered(&zbus::Error::NameTaken).is_none());
 }
+
+/// Work that wakes itself with every poll never lets the thread park.
+// Mutation check: look at the clock only before parking.
+#[test]
+fn the_limit_holds_for_work_that_keeps_waking_itself() {
+    let end = Instant::now() + Duration::from_secs(20);
+    let restless = std::future::poll_fn(|cx| {
+        if Instant::now() >= end {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    });
+    assert_eq!(
+        icedtea_bus::within(Duration::from_millis(50), restless),
+        None
+    );
+}
