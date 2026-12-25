@@ -121,6 +121,8 @@ mod tests {
                 for other in keys.values_mut().take(3) {
                     *other = combo.clone();
                 }
+                m.conflicts = crate::model::duplicate_bindings(&m.model.working);
+                assert!(!m.conflicts.is_empty());
                 let probe = App::new(m, update, view)
                     .probe(
                         (720, 540),
