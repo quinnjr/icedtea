@@ -47,6 +47,13 @@ One new surface in the existing shell process (the panel's own pattern:
 - **Start button:** joins the bar's left end and toggles the launcher.
   The bar keeps its existing rest-state gates; the launcher gets its own
   open/closed/rest gates.
+- **Super key:** toggles the launcher as the Start button does. The
+  compositor has the binding (`start_menu`, by default `Super_L` alone)
+  and emits `StartMenuRequested`; the shell opens or closes the menu. A
+  lone modifier acts on release, and only if no other key, button, wheel
+  or touch came in between, so that Super+arrow and the like do not open
+  the menu. Like any shortcut it can be changed or removed, and it does
+  nothing on a locked screen or while a client inhibits shortcuts.
 - **Pure core** (`shell/src/launcher/`, no Wayland): the `.desktop`
   index, the fuzzy matcher, and the pin/tile/recency stores. The view
   renders what the core returns; every behavior is unit-testable

@@ -456,6 +456,7 @@ pub fn event_signal_name(event: &Event) -> &'static str {
         Event::SessionLockChanged(_) => "SessionLockChanged",
         Event::ShortcutsInhibited(_) => "ShortcutsInhibited",
         Event::PressedOutside => "PressedOutside",
+        Event::StartMenuRequested => "StartMenuRequested",
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this arm).
         // A future variant must add an explicit arm here *and* in `emit_event`
         // below. Warn loudly if one is ever missed: `UnknownEvent` is a
@@ -831,6 +832,7 @@ impl CompositorInterface {
 ///   SessionLockChanged (tb)
 ///   ShortcutsInhibited (tb)
 ///   PressedOutside t
+///   StartMenuRequested t
 /// (M7: the gesture signals carry no payload beyond `seq` -- the phase is the
 /// member name itself, since the full-fidelity gesture data already reached
 /// clients through the crate's token path and never belonged on this feed. A
@@ -891,7 +893,7 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
         Event::GestureBegan => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
-        Event::GestureEnded | Event::PressedOutside => {
+        Event::GestureEnded | Event::PressedOutside | Event::StartMenuRequested => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
         Event::SwitchToggled { lid_closed } => conn.emit_signal(
@@ -1166,6 +1168,7 @@ pub(crate) mod tests {
         Event::SessionLockChanged(false),
         Event::ShortcutsInhibited(false),
         Event::PressedOutside,
+        Event::StartMenuRequested,
     ];
 
     /// Pins the wire contract the shell's `CompositorProxy::spawn_app`

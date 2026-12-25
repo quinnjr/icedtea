@@ -2733,3 +2733,43 @@ fn a_press_outside_the_panels_is_told_of() {
     assert_eq!(told(&mut vp), 0, "it is locked");
     window.detach();
 }
+
+/// The click that closes a menu gives nothing the focus for good, be it on the title bar of
+/// another window or on its edge.
+// Mutation check: leave a press on an edge out of what the menu's end goes by.
+#[test]
+fn a_window_has_the_focus_back_after_a_press_on_the_edge_of_another() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let b = TestClient::map_decorated_toplevel(&comp.socket, "b.app", "b");
+    let mut a = TestClient::map_decorated_toplevel(&comp.socket, "a.app", "a");
+    let other = content_rect_of(&comp, "b.app");
+    let content = content_rect_of(&comp, "a.app");
+    assert!(content.x > other.x + 20, "the left of the other one shows");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let title = (other.x + 10, other.y - 10);
+    let edge = (other.x + 10, other.y + other.height + 2);
+    for (at, cursor) in [(title, "Default"), (edge, "SwResize")] {
+        let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+        a.open_popup(menu(serial));
+        assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+        click_at(&comp, &mut vp, at);
+        vp.pump();
+        comp.settle();
+        assert_eq!(comp.cursor_shape(), cursor, "control: {at:?}");
+        assert!(a.wait_until(|c| c.popup_done()));
+        a.destroy_popup();
+        assert!(
+            a.wait_until(TestClient::toplevel_has_keyboard),
+            "{at:?}: the keyboard is not back"
+        );
+        comp.settle();
+        assert_eq!(focused_app_id(&comp).as_deref(), Some("a.app"), "{at:?}");
+    }
+    a.detach();
+    b.detach();
+}

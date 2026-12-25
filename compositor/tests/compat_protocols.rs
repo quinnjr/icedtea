@@ -1102,6 +1102,14 @@ fn point_inside_only(
 ) -> (i32, i32) {
     let ssd = icedtea_compositor::decoration::has_ssd(target_app_id, None, false);
     let content = icedtea_compositor::decoration::content_rect(target, ssd);
+    // Around it are the edges by which it is resized.
+    let grip = icedtea_compositor::decoration::GRIP_WIDTH;
+    let other = icedtea_contract::Rectangle {
+        x: other.x - grip,
+        y: other.y - grip,
+        width: other.width + 2 * grip,
+        height: other.height + 2 * grip,
+    };
     let mut y = content.y + 4;
     while y < content.y + content.height {
         let mut x = content.x + 4;
