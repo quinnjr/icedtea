@@ -14,6 +14,7 @@ wayland-protocols-wlr.workspace = true
 xkbcommon.workspace = true
 zbus.workspace = true
 async-channel = "2"
+crossbeam-channel.workspace = true
 futures-util = "0.3"
 serde.workspace = true
 tracing.workspace = true
@@ -39,4 +40,3 @@ serde.workspace = true
 # `settings_pages_and_app_id_stay_in_sync_with_icedtea_settings` test is the
 # gate (the shell crate's production build does not depend on settings).
 icedtea-settings = { path = "../settings" }
-crossbeam-channel.workspace = true

@@ -6,6 +6,7 @@ mod binary;
 mod private_bus;
 
 use std::os::unix::fs::MetadataExt as _;
+use std::time::{Duration, Instant};
 
 use binary::{Killed, command, wait_for};
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH};
@@ -25,7 +26,7 @@ fn call(conn: &Connection, member: &str) -> Option<zbus::Message> {
         .ok()
 }
 
-// Mutation check: do not serve again; wait longer each time; go on sending the signals on the old connection; make
+// Mutation checks: do not serve again; do so only once; wait longer each time; go on sending the signals on the old connection; make
 // another socket for lockers, which one that runs does not know.
 #[test]
 fn a_compositor_that_the_bus_dropped_is_on_the_next_bus() {
@@ -47,15 +48,18 @@ fn a_compositor_that_the_bus_dropped_is_on_the_next_bus() {
     let file = || std::fs::metadata(&lockers).expect("the socket").ino();
     let before = file();
     drop(bus);
-    // It tries in vain a few times.
-    std::thread::sleep(std::time::Duration::from_secs(4));
-
     let bus = private_bus::spawn_at(&socket).expect("the next bus");
+    assert_eq!(said(&connect(&bus.address), "WaylandDisplay"), display);
+    drop(bus);
+    // It tries in vain a few times.
+    std::thread::sleep(Duration::from_secs(4));
+
+    let bus = private_bus::spawn_at(&socket).expect("the bus after that");
     let conn = connect(&bus.address);
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     assert_eq!(said(&conn, "WaylandDisplay"), display);
     let waited = start.elapsed();
-    assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
     assert_eq!(said(&conn, "LockerDisplay"), lockers);
     assert_eq!(file(), before, "it is the one there was");
     assert!(compositor.0.try_wait().expect("its state").is_none());
@@ -76,4 +80,30 @@ fn a_compositor_that_the_bus_dropped_is_on_the_next_bus() {
         .deserialize()
         .expect("its body");
     assert!(is_locked);
+}
+
+// Mutation check: look for something every so often.
+#[test]
+fn a_compositor_with_no_event_to_send_sleeps() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let Some((compositor, _bus, address)) = binary::compositor(dir.path(), "headless") else {
+        return;
+    };
+    let conn = connect(&address);
+    wait_for("the compositor to serve", || call(&conn, "WaylandDisplay"));
+    let sleeps = || -> u32 {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", compositor.0.id()));
+        let mut found = tasks.expect("its threads").filter_map(|task| {
+            let status = std::fs::read_to_string(task.ok()?.path().join("status")).ok()?;
+            let of = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+            let sleeps = of("voluntary_ctxt_switches:")?.trim().parse().ok()?;
+            (of("Name:")?.trim() == "icedtea-emitter").then_some(sleeps)
+        });
+        found.next().expect("the thread that sends the events")
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    let before = sleeps();
+    std::thread::sleep(Duration::from_secs(2));
+    let woke = sleeps() - before;
+    assert!(woke <= 1, "{woke} times");
 }

@@ -27,7 +27,6 @@
 mod support;
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -126,11 +125,20 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
     // loop's own registered wake writer, so every `IsLocked`/`Quit` it serves
     // nudges the real loop directly -- no companion thread needed. Keep the
     // returned connection alive for the whole test so the name stays owned.
-    let quit = Arc::new(AtomicBool::new(false));
+    let (goes_on, quit) = crossbeam_channel::bounded(0);
+    // It keeps the sender, as the real one does until it has quit.
+    let (events, heard) = crossbeam_channel::unbounded();
+    let said = comp.events.clone();
+    let relay = std::thread::spawn(move || {
+        for event in said {
+            let _ = events.send(event);
+        }
+        events
+    });
     let (_service, emitter) = icedtea_compositor::dbus::spawn_service(
-        comp.events.clone(),
+        heard,
         comp.commands.clone(),
-        Arc::clone(&quit),
+        quit,
         comp.wake_handle(),
     );
 
@@ -229,7 +237,8 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
         .status();
     assert!(logout.expect("run it").success(), "it does not log out");
 
-    quit.store(true, Ordering::SeqCst);
     drop(comp);
+    let _events = relay.join().expect("the relay");
+    drop(goes_on);
     emitter.join().expect("emitter thread");
 }
