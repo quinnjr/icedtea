@@ -202,6 +202,32 @@ fn uuid(settings: &Settings) -> String {
     uuid.downcast_ref::<String>().unwrap()
 }
 
+/// A network that was called has an access point of its own by its name. As
+/// NetworkManager does, tell of that first, and a moment later that the device
+/// sees it.
+fn answer_to_the_name(nm: &Stage) {
+    let new = point(66);
+    if nm.get(&new, POINT, "Ssid").is_some() {
+        return;
+    }
+    let of = [
+        ("Ssid", HIDDEN.to_vec().into()),
+        ("Strength", 60_u8.into()),
+        ("Flags", 1_u32.into()),
+        ("WpaFlags", 0_u32.into()),
+        ("RsnFlags", 0x188_u32.into()),
+    ];
+    nm.add(&new, POINT, &of);
+    let nm = nm.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        let all = nm.get(WLAN, WIRELESS, "AccessPoints").unwrap();
+        let mut all: Vec<OwnedObjectPath> = all.try_into().unwrap();
+        all.push(path_of(&new));
+        nm.set(WLAN, WIRELESS, &[("AccessPoints", all.into())]);
+    });
+}
+
 fn network_manager(address: &str) -> Mock {
     network_manager_in(address, &Air::new())
 }
@@ -325,7 +351,7 @@ fn network_manager_in(address: &str, air: &Air) -> Mock {
                     all
                 });
                 if called.is_some_and(|all| all.contains(&HIDDEN.to_vec())) {
-                    nm.set(&point(6), POINT, &[("Ssid", HIDDEN.to_vec().into())]);
+                    answer_to_the_name(nm);
                 }
                 Reply::Done
             }
@@ -645,7 +671,7 @@ fn a_connection_that_is_not_answered_for_is_asked_for_again() {
     state(&network, told);
 }
 
-/// Mutation check: save it as one that tells its name; join an open one that has
+/// Mutation check: take one that no device lists yet; save it as one that tells its name; join an open one that has
 /// taken the name.
 #[test]
 fn a_network_that_hides_is_joined_by_its_name() {

@@ -667,19 +667,8 @@ impl Network<'_> {
     /// The strongest access point of a network, and the device that sees it.
     fn best(&self, ssid: &[u8], security: WifiSecurity) -> Option<(String, String)> {
         let mirror = self.nm.mirror.borrow();
-        mirror
-            .paths(WIRELESS)
-            .flat_map(|device| {
-                let points: Vec<String> = mirror
-                    .get::<&Value<'_>>(device, WIRELESS, "AccessPoints")
-                    .map(paths)
-                    .unwrap_or_default();
-                points.into_iter().map(move |point| (device, point))
-            })
-            .filter(|(_, point)| {
-                mirror.bytes(point, POINT, "Ssid") == ssid
-                    && point_security(&mirror, point) == security
-            })
+        seen(&mirror, ssid)
+            .filter(|(_, point)| point_security(&mirror, point) == security)
             .max_by_key(|(_, point)| mirror.get::<u8>(point, POINT, "Strength"))
             .map(|(device, point)| (device.to_owned(), point))
     }
@@ -979,6 +968,21 @@ impl Network<'_> {
     }
 }
 
+/// The access points of a network, each with the device that sees it. One that is
+/// new is there a moment before its device lists it, and can't be joined until then.
+fn seen<'a>(mirror: &'a Mirror, ssid: &'a [u8]) -> impl Iterator<Item = (&'a str, String)> {
+    mirror
+        .paths(WIRELESS)
+        .flat_map(|device| {
+            let points: Vec<String> = mirror
+                .get::<&Value<'_>>(device, WIRELESS, "AccessPoints")
+                .map(paths)
+                .unwrap_or_default();
+            points.into_iter().map(move |point| (device, point))
+        })
+        .filter(move |(_, point)| mirror.bytes(point, POINT, "Ssid") == ssid)
+}
+
 /// How the network that answered to a name is secured, if that is one to join.
 fn answer(
     mirror: &Mirror,
@@ -987,10 +991,8 @@ fn answer(
     passphrase: &Secret,
 ) -> Option<WifiSecurity> {
     use WifiSecurity::{Enhanced, Enterprise, Open, Personal, Wep};
-    let there: Vec<WifiSecurity> = mirror
-        .paths(POINT)
-        .filter(|point| mirror.bytes(point, POINT, "Ssid") == ssid)
-        .map(|point| point_security(mirror, point))
+    let there: Vec<WifiSecurity> = seen(mirror, ssid)
+        .map(|(_, point)| point_security(mirror, &point))
         .collect();
     let first = |of: &[WifiSecurity]| of.iter().copied().find(|way| there.contains(way));
     if !passphrase.0.is_empty() {
