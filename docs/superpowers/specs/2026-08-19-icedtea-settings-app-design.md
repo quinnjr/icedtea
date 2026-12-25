@@ -146,6 +146,14 @@ pages' order; what a page changes, and how that is saved, is as it was.
   if it was the active window since it asked. One that is not the active window
   calls for the user in the taskbar, and asks again. Apply waits until
   the compositor is known to have kept the displays, and for five seconds at most.
+- **Mode:** light or dark, each a button with a small picture of the desktop in it.
+  It takes effect with Apply, on this window as well: that has the mode that is
+  saved.
+- **Colours** that are chosen are stored, and "auto" stands for those of the mode.
+  Title bars have the mode's until one is picked, and "Follow the mode" goes back
+  to that. The first accent colour is the mode's own; the others of the list have
+  a shade for each mode and go along when it changes. One that is picked from the
+  palette stays as it is.
 - **Wallpaper:** its small picture is decoded and scaled on a thread of its own,
   within the limits for any image that the user chose. One that is gone or
   damaged is said to be, in place of its folder.
@@ -154,7 +162,8 @@ pages' order; what a page changes, and how that is saved, is as it was.
   by its name there. What a shortcut is in conflict with is beside it. While one
   is recorded, Escape alone cancels; with a modifier it is a key like any. The
   modifiers that are held are shown, and one that is let go with nothing in
-  between is a shortcut by itself.
+  between is a shortcut by itself: Super alone opens the start menu, unless
+  another is set for that.
 - **Displays by keyboard:** with more than one screen, the card starts with a list
   of them (Screen), and one of the places at each side of every other that is on
   (Place). "As shown above" is for a screen that is at none of those.
@@ -162,8 +171,10 @@ pages' order; what a page changes, and how that is saved, is as it was.
   they were, which is all that a Test told.
 - **Not shown:** the corner radius (nothing draws it; the stored value stays) and
   a display's position in numbers.
-- **Colours** are the tokens of the mode, by what they are for; the sheet and the
-  canvas have none of their own.
+- **The look** of controls, lists and their states is the one that all programs
+  have (`ui/themes/controls.css`); the sheet of this one says where things are,
+  how large, and what is chosen. Colours are the tokens of the mode, by what they
+  are for; only the small pictures of the modes have a backdrop of their own.
 
 ## Testing (automated-only where feasible)
 
