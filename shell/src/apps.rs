@@ -14,12 +14,12 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use icedtea_bus::{Connection, block_on};
 use icedtea_registry_schema::theme::channels;
 use icedtea_registry_schema::{ColorScheme, Palette};
-use zbus::blocking::Connection;
-use zbus::blocking::connection::Builder;
+use zbus::connection::Builder;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 use crate::bus_link::{CALL_TIMEOUT, next_pause};
 use crate::style::Look;
@@ -35,7 +35,7 @@ const ACCENT: &str = "accent-color";
 pub const SETS_GSETTINGS: &str = "ICEDTEA_SETS_GSETTINGS";
 
 /// What the portal says of `look`.
-fn values(look: &Look) -> [(&'static str, Value<'static>); 2] {
+fn values(look: &Look) -> [(&'static str, Variant<'static>); 2] {
     let Palette { accent, .. } = look.palette.shown(look.scheme);
     let [r, g, b] = channels(&accent)
         .unwrap_or_default()
@@ -47,10 +47,10 @@ fn values(look: &Look) -> [(&'static str, Value<'static>); 2] {
     [(SCHEME, scheme.into()), (ACCENT, (r, g, b).into())]
 }
 
-type Values = HashMap<String, OwnedValue>;
+type Values = HashMap<String, OwnedVariant>;
 
-fn owned(value: Value<'_>) -> zbus::fdo::Result<OwnedValue> {
-    let value = OwnedValue::try_from(value);
+fn owned(value: Variant<'_>) -> zbus::fdo::Result<OwnedVariant> {
+    let value = OwnedVariant::try_from(value);
     value.map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
 }
 
@@ -75,7 +75,7 @@ impl Portal {
         Ok(HashMap::from([(NAMESPACE.to_string(), all)]))
     }
 
-    fn read(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedValue> {
+    fn read(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedVariant> {
         let mut all = values(&self.look).into_iter();
         let found = all.find(|(name, _)| namespace == NAMESPACE && *name == key);
         let Some((_, value)) = found else {
@@ -90,7 +90,7 @@ impl Portal {
         emitter: &SignalEmitter<'_>,
         namespace: &str,
         key: &str,
-        value: Value<'_>,
+        value: Variant<'_>,
     ) -> zbus::Result<()>;
 
     #[zbus(property(emits_changed_signal = "const"), name = "version")]
@@ -192,8 +192,8 @@ fn tell_portal(
         Some(there) => bus.insert(there),
         None => {
             let portal = Portal { look: look.clone() };
-            let builder = Builder::session()?.method_timeout(CALL_TIMEOUT);
-            let there = builder.serve_at(PATH, portal)?.name(NAME)?.build()?;
+            let builder = Builder::session().method_timeout(CALL_TIMEOUT);
+            let there = icedtea_bus::connect(builder.serve_at(PATH, portal).name(NAME))?;
             let (watched, closed) = (there.clone(), closed.clone());
             spawn("look-bus", move || {
                 watched.closed();
@@ -202,13 +202,14 @@ fn tell_portal(
             bus.insert(there)
         }
     };
-    let portal = bus.object_server().interface::<_, Portal>(PATH)?;
-    let had = values(&std::mem::replace(&mut portal.get_mut().look, look.clone()));
+    let portal = bus.interface::<_, Portal>(PATH)?;
+    let had = std::mem::replace(&mut block_on(portal.get_mut()).look, look.clone());
+    let had = values(&had);
     for (had, (key, value)) in had.into_iter().zip(values(look)) {
         // The portal may have been there before this, and asked in vain.
         if is_new || had.1 != value {
             let told = Portal::setting_changed(portal.signal_emitter(), NAMESPACE, key, value);
-            zbus::block_on(told)?;
+            bus.wait(told)?;
         }
     }
     Ok(())

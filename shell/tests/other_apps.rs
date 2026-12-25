@@ -1,6 +1,8 @@
 //! What programs that are not ours are told of the mode, by the bus and by `gsettings`, while the
 //! shell follows the registry.
 
+#[path = "support/portal.rs"]
+mod portal;
 #[path = "../../session/tests/support/mod.rs"]
 mod private_bus;
 
@@ -9,11 +11,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use icedtea_bus::{Connection, Proxy};
 use icedtea_registry::{Registry, Store, Value as Stored, service};
 use icedtea_registry_schema::{ColorScheme, appearance};
 use icedtea_shell::{apps, style};
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -62,7 +64,7 @@ fn other_programs_are_told_of_the_mode() {
     let interface = "org.freedesktop.impl.portal.Settings";
     let portal = Proxy::new(&client, apps::NAME, apps::PATH, interface).expect("a proxy");
     let read =
-        |key: &str| portal.call::<_, _, OwnedValue>("Read", &("org.freedesktop.appearance", key));
+        |key: &str| portal.call::<_, _, OwnedVariant>("Read", &("org.freedesktop.appearance", key));
     let begun = Instant::now();
     let scheme = loop {
         match read("color-scheme") {
@@ -71,28 +73,24 @@ fn other_programs_are_told_of_the_mode() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert_eq!(*scheme, Value::from(1_u32), "dark");
+    assert_eq!(*scheme, Variant::from(1_u32), "dark");
     assert!(read("font").is_err());
 
-    let incoming = portal.receive_signal("SettingChanged").expect("a match");
-    let (tx, signals) = mpsc::channel();
-    std::thread::spawn(move || incoming.for_each(|signal| drop(tx.send(signal))));
+    let signals = portal::Told::by(&client, apps::NAME, interface);
     let registry = Registry::connect().expect("the registry");
     let light = Stored::Str("light".to_string());
     registry.set(appearance::COLOR_SCHEME, &light).expect("set");
     let mut told = HashMap::new();
     for _ in 0..2 {
-        let signal = signals.recv_timeout(WAIT).expect("a signal");
-        let body = signal.body();
-        let (namespace, key, value): (String, String, Value<'_>) =
-            body.deserialize().expect("three things");
+        let (namespace, key, value) = signals.next();
         assert_eq!(namespace, "org.freedesktop.appearance");
-        told.insert(key, value.try_to_owned().expect("no descriptor"));
+        told.insert(key, value);
     }
-    assert_eq!(*told["color-scheme"], Value::from(2_u32), "light");
-    assert!(matches!(&*told["accent-color"], Value::Structure(it) if it.fields().len() == 3));
+    assert_eq!(*told["color-scheme"], Variant::from(2_u32), "light");
+    let accent = &told["accent-color"];
+    assert_eq!(accent.value_signature().to_string(), "(ddd)");
 
-    type All = HashMap<String, HashMap<String, OwnedValue>>;
+    type All = HashMap<String, HashMap<String, OwnedVariant>>;
     for (names, is_there) in [
         (vec![], true),
         (vec!["org.freedesktop.*"], true),
