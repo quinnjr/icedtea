@@ -422,7 +422,15 @@ mod tests {
                     let found = found.next_back().expect(token).trim_end_matches(';');
                     channels(found).expect(token)
                 };
-                for surface in MARKED {
+                for surface in [
+                    "bar_bg",
+                    "window_bg",
+                    "raised_bg",
+                    "field_bg",
+                    "control_bg",
+                    "control_hover_bg",
+                    "control_active_bg",
+                ] {
                     let ratio = contrast(last("accent"), last(surface));
                     assert!(ratio >= MARK_CONTRAST, "{own} on {surface}: {ratio}");
                 }

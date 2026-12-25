@@ -374,25 +374,31 @@ order reversed. The B3 review loop is not interrupted for it.
 - **The look.** Both modes are flat and grey: no gradient, no tint, and a hue
   only in the accent and in errors and warnings. Text has a contrast of at
   least 4.5:1 and icons 3:1, in every state but the
-  disabled one, whose colour has 3:1 on every surface.
+  disabled one, whose colour has 3:1 on every surface. A border can be told
+  from what is at one side of it at least.
 - **The title bars' own colours.** `background`, `foreground` and `accent` are
   `auto`, the mode's own, until the user picks one, and a picked one stays in
   either mode. If only one of background and foreground is picked and the
   mode's other one cannot be read with it, the other mode's is used. The first
   three of the picker are the mode's own, and picking one of those is `auto`
   again. A store from before the modes has `#1e1e2e`, `#cdd6f4` and `#89b4fa`
-  written out whether or not anybody chose them, so these count as `auto`.
+  written out whether or not anybody chose them, so these count as `auto`. So
+  does anything that is neither `#rrggbb` nor `#rgb`.
 - **The accent** is also that of the bar, the menu and Settings, lighter or
   darker where it could not be seen there.
 - **At once.** The shell and the compositor hear of a change from the registry
   and Settings from its own Apply; every open window takes the new sheet
-  (`App::with_sheet_from`), popups included. The compositor gets colours and
+  (`App::with_sheet_from`), popups and an open tooltip included. The compositor gets colours and
   reads no CSS.
 - **Other programs** are told by the shell (`shell/src/apps.rs`): it is the
   Settings backend of the portal (`color-scheme`, `accent-color`), and it sets
   GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita. GTK 3 has a
   dark Adwaita only with `gnome-themes-extra`. Not told: Qt 5, and GTK 3 with a
-  theme of the user's choice.
+  theme of the user's choice. They are told when the look is another one, and
+  whenever the shell gets to the bus, on threads of their own: nothing of ours
+  waits for them, and a `gsettings` that does not end is ended. The portal
+  finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
+  gives to the user manager for as long as the session is there.
 
 ## Testing
 

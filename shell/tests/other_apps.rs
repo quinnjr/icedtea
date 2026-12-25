@@ -21,6 +21,7 @@ const WAIT: Duration = Duration::from_secs(20);
 const GSETTINGS: &str = r#"#!/bin/sh
 echo "$@" >> "$0.asked"
 if [ -e "$0.hangs" ]; then exec sleep 1000; fi
+if [ -e "$0.fails" ]; then exit 1; fi
 if [ "$1" = get ]; then cat "$0.theme"; fi
 "#;
 
@@ -170,6 +171,15 @@ fn other_programs_are_told_of_the_mode() {
     std::fs::remove_file(&hangs).expect("it goes on");
     wanted.push(format!("set {schema} color-scheme prefer-light"));
     wanted.push(format!("get {schema} gtk-theme"));
+    assert!(is_as_wanted(&wanted), "{:?}", asked_for());
+
+    // One that cannot is not asked again each time that anything is set.
+    std::fs::write(dir.path().join("gsettings.fails"), "").expect("a file");
+    registry.set(appearance::COLOR_SCHEME, &dark).expect("set");
+    wanted.push(format!("set {schema} color-scheme prefer-dark"));
+    assert!(is_as_wanted(&wanted), "{:?}", asked_for());
+    registry.set(height, &Stored::Uint(48)).expect("set");
+    std::thread::sleep(Duration::from_millis(500));
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
     let me = std::process::id().to_string();
     let left = || -> Vec<String> {

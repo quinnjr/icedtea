@@ -48,7 +48,16 @@ fn the_real_portal_hears_of_the_mode_in_our_desktop_only() {
     };
     private_bus::point_session_bus_at(&bus.address);
     let home = tempfile::tempdir().expect("a directory");
-    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("../session/launch/portal");
+    let files = home.path().join("portals");
+    std::fs::create_dir(&files).expect("a directory");
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("../session/launch/portal");
+    for name in ["icedtea.portal", "icedtea-portals.conf"] {
+        std::fs::copy(ours.join(name), files.join(name)).expect("it is ours");
+    }
+    // Another desktop's, which is there as well and comes first by its name.
+    let gtk = "[portal]\nDBusName=org.icedtea.NotThere\n\
+               Interfaces=org.freedesktop.impl.portal.Settings\nUseIn=gnome\n";
+    std::fs::write(files.join("gtk.portal"), gtk).expect("a file");
     let start = |desktop: &str| {
         let mut portal = Command::new(&frontend);
         portal.arg("--replace");
