@@ -28,12 +28,22 @@ One new surface in the existing shell process (the panel's own pattern:
   (the default), top-left when `top`. `Layer::Top`, no exclusive zone
   (overlay — never pushes windows around).
 - **Focus:** takes keyboard focus on open; closes on Escape, on
-  successful launch, or on Start-button toggle. There is deliberately no
-  close-on-focus-loss path: as an exclusive-keyboard layer-shell surface
-  the launcher receives no focus-loss event a client can observe, so
-  focus loss cannot be a close trigger. A compositor-driven unmap or
-  kill is covered by the supervisor's done-channel reap, which frees the
-  menu slot exactly as a self-dismissal would.
+  successful launch, on Start-button toggle, and on a press anywhere
+  else. As an exclusive-keyboard layer-shell surface the launcher
+  receives no focus-loss event a client can observe, so the compositor
+  tells of the press: it emits `PressedOutside` for a pointer button that
+  goes down on a window or the empty desktop, on any output, and the
+  panel closes the menu. The press does what it does besides. The bar is
+  the shell's own, and closes the menu itself for a press anywhere on it
+  but the Start button, whose click toggles. A press on a notification
+  card, on a panel of another program above the windows (a dock, an
+  on-screen keyboard: `wlr` does not say whose a layer surface is) or on
+  the words of an input method leaves the menu open, and so do the wheel
+  and a drag that begins in the menu. A touch outside does not
+  close it yet: `wlr` does not say where a touch was. A
+  compositor-driven unmap or kill is covered by the supervisor's
+  done-channel reap, which frees the menu slot exactly as a
+  self-dismissal would.
 - **Start button:** joins the bar's left end and toggles the launcher.
   The bar keeps its existing rest-state gates; the launcher gets its own
   open/closed/rest gates.

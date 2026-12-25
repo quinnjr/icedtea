@@ -2657,3 +2657,79 @@ fn a_hidden_menu_gives_the_keyboard_back_without_a_key() {
     a.destroy_popup();
     a.detach();
 }
+
+/// A press on a window, on a popup of one, on the desktop, or on a layer below the windows is
+/// told of, whichever button it is, and once. One on a panel or on a popup of it is not, nor is
+/// one with another button held, a release, or any while the screen is locked.
+// Mutation checks: tell of each; go by the panel alone, or by any layer; take a window's popup
+// for a panel's; tell of releases; do not look at what is held; tell while locked.
+#[test]
+fn a_press_outside_the_panels_is_told_of() {
+    const BTN_RIGHT: u32 = 0x111;
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut window = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let told = |vp: &mut VirtualPointerClient| {
+        vp.pump();
+        // It has been through all of it by the time it answers.
+        comp.settle();
+        let events = comp.events.try_iter();
+        events
+            .filter(|it| it.event == Event::PressedOutside)
+            .count()
+    };
+    let popup = |x: i32, y: i32| {
+        PopupSpec::new(64, 48)
+            .anchor_rect(x, y, 1, 1)
+            .anchor(PopupAnchor::BottomRight)
+            .gravity(PopupGravity::BottomRight)
+    };
+    panel.open_popup(popup(900, 10));
+    window.open_popup(popup(20, 20));
+    let on = content_rect_of(&comp, "a.app");
+    let desktop = (1200, 600);
+    let points = [
+        ((40, 14), 0, "the panel"),
+        ((920, 30), 0, "its popup"),
+        ((on.x + 5, on.y + 5), 1, "the window"),
+        ((on.x + 40, on.y + 40), 1, "the window's popup"),
+        (desktop, 1, "the desktop"),
+    ];
+    for (point, expected, on) in points {
+        told(&mut vp);
+        click_at(&comp, &mut vp, point);
+        assert_eq!(told(&mut vp), expected, "{on}");
+        for (is_pressed, expected) in [(true, expected), (false, 0)] {
+            vp.button(BTN_RIGHT, is_pressed);
+            vp.frame();
+            assert_eq!(told(&mut vp), expected, "{on}: {is_pressed}");
+        }
+    }
+    // Whichever is first.
+    for (is_pressed, expected) in [(true, 1), (false, 0)] {
+        vp.button(BTN_RIGHT, is_pressed);
+        assert_eq!(told(&mut vp), expected, "the right one: {is_pressed}");
+        for is_pressed in [is_pressed, false] {
+            vp.button(BTN_LEFT, is_pressed);
+        }
+        vp.frame();
+        assert_eq!(told(&mut vp), 0, "the left one while it is held");
+    }
+    let _backdrop = TestClient::map_layer_backdrop(&comp.socket);
+    vp.button(BTN_LEFT, true);
+    vp.frame();
+    assert_eq!(told(&mut vp), 1, "a wallpaper");
+    vp.button(BTN_RIGHT, true);
+    vp.button(BTN_RIGHT, false);
+    vp.button(BTN_LEFT, false);
+    vp.frame();
+    assert_eq!(told(&mut vp), 0, "another button is held");
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(comp.session_locked());
+    told(&mut vp);
+    click_at(&comp, &mut vp, desktop);
+    assert_eq!(told(&mut vp), 0, "it is locked");
+    window.detach();
+}

@@ -20,7 +20,7 @@ use icedtea_ui::view::builders::{
 };
 use icedtea_ui::view::{Cmd, InboxSender, View};
 use icedtea_ui::widgets::{Orientation, Policy};
-use icedtea_ui::window::pointer::BTN_MIDDLE;
+use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE};
 use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
@@ -217,6 +217,10 @@ pub struct PanelModel {
     pub launcher_ctl: Option<std::sync::mpsc::Sender<LauncherCtl>>,
     /// The number of the last [`LauncherCtl::Open`].
     pub launcher_opened: u64,
+    /// Whether that menu had its first frame, and with it the keyboard.
+    pub launcher_shown: bool,
+    /// What the press that is under way was on, see [`Msg::OpenerPressed`].
+    pub pressed_opener: Option<Opener>,
     /// App ids pinned to the taskbar (the launcher's write-back target),
     /// rendered before live windows when they are not running. Each renders
     /// with the app id as its label — the panel has no desktop index to resolve
@@ -259,10 +263,28 @@ impl PanelModel {
             launcher_open: false,
             launcher_ctl: None,
             launcher_opened: 0,
+            launcher_shown: false,
+            pressed_opener: None,
             taskbar_pinned: Vec::new(),
             icons: BarIcons::default(),
         }
     }
+}
+
+/// A button of the bar whose click opens something, or closes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opener {
+    Start,
+    Clip,
+}
+
+/// Close the clipboard popover. `Cmd::ClosePopup` sends no `Msg::PopoverDismissed` back (that
+/// comes only from a click in another client), so the key is let go of here, or the button would
+/// keep its `active` class and the next click would close it again.
+fn close_popover(m: &mut PanelModel, key: PopupKey) -> Cmd<Msg> {
+    m.open_popover = None;
+    m.open_popover_cell.set(None);
+    Cmd::ClosePopup(key)
 }
 
 /// What the panel asks of the launcher's supervisor.
@@ -288,6 +310,7 @@ fn toggle_launcher(m: &mut PanelModel) {
     m.launcher_open = !m.launcher_open;
     let ctl = if m.launcher_open {
         m.launcher_opened += 1;
+        m.launcher_shown = false;
         LauncherCtl::Open(m.launcher_opened)
     } else {
         LauncherCtl::Close
@@ -334,9 +357,18 @@ pub enum Msg {
     /// The Start button was clicked (B1 Task 3): `update` toggles
     /// `launcher_open`. Task 5 opens the launcher surface itself off that bit.
     StartClicked,
+    /// A button went down on what opens something, which its click will close. Comes before
+    /// the [`Self::BarPressed`] of the same press.
+    OpenerPressed(Opener),
+    /// A button went down anywhere on the bar. What is open closes, unless this was on its own
+    /// opener. The press does what it does besides. On the clipboard's button it leaves the menu
+    /// to [`Self::PopoverOpened`], if that is on screen.
+    BarPressed,
     /// A pinned-but-not-running taskbar button was clicked: launch the app
     /// through the same compositor `spawn_app` path the launcher uses.
     PinnedAppClicked(String),
+    /// The menu that was opened by that number had its first frame.
+    LauncherShown(u64),
     /// The launcher surface closed itself (B1 Task 5: Escape, successful
     /// launch), reported back by the supervisor thread through
     /// the panel inbox, with the number it was opened by. Clears `launcher_open` so
@@ -428,8 +460,13 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 m.shortcuts_inhibited = are_they;
             }
             // Once the screen locks the menu closes, whoever asked for that. It would be there
-            // when it is unlocked, and whatever failed meanwhile has a notice of its own.
-            if matches!(*u, CompositorUpdate::Locked) && m.launcher_open {
+            // when it is unlocked, and whatever failed meanwhile has a notice of its own. And so it
+            // does once anything else is pressed: see also `Msg::BarPressed`.
+            let closes = matches!(
+                *u,
+                CompositorUpdate::Locked | CompositorUpdate::PressedOutside
+            );
+            if closes && m.launcher_open {
                 toggle_launcher(m);
             }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
@@ -475,6 +512,35 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             toggle_launcher(m);
             Cmd::None
         }
+        Msg::OpenerPressed(opener) => {
+            m.pressed_opener = Some(opener);
+            Cmd::None
+        }
+        Msg::BarPressed => {
+            let on = m.pressed_opener.take();
+            // The menu had the keyboard, and as it goes a window gets that. The compositor takes
+            // the user to be in that window then, and lets the bar open no popover that takes the
+            // keyboard, with the click that is still to come. A menu that is not on screen yet has
+            // to go now, though: it would come over the popover, and close it.
+            let goes = match on {
+                None => true,
+                Some(Opener::Clip) => !m.launcher_shown,
+                Some(Opener::Start) => false,
+            };
+            if m.launcher_open && goes {
+                toggle_launcher(m);
+            }
+            match m.open_popover.filter(|_| on != Some(Opener::Clip)) {
+                Some(key) => close_popover(m, key),
+                None => Cmd::None,
+            }
+        }
+        Msg::LauncherShown(number) => {
+            if number == m.launcher_opened {
+                m.launcher_shown = true;
+            }
+            Cmd::None
+        }
         Msg::LauncherClosed(number) => {
             // One that was open before takes its time to go, and says so when there is
             // another already.
@@ -501,16 +567,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             }))
         }
         Msg::ClipButtonClicked => match m.open_popover {
-            Some(key) => {
-                // An app-initiated close: `Cmd::ClosePopup` tears the surface
-                // down but sends no `Msg::PopoverDismissed` back (that comes
-                // only from a compositor outside-click), so `update` must let
-                // go of the key itself — else the button keeps its `active`
-                // class and a reopen click reads as a second toggle-close.
-                m.open_popover = None;
-                m.open_popover_cell.set(None);
-                Cmd::ClosePopup(key)
-            }
+            Some(key) => close_popover(m, key),
             None => {
                 // `update` has no `&Window`, and `PopupAnchorPoint::Node`
                 // wants a `Node` no handler can hand it, so the anchor is the
@@ -540,6 +597,10 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::PopoverOpened(key) => {
             m.open_popover = Some(key);
             m.open_popover_cell.set(Some(key));
+            // Not before: see `Msg::BarPressed`.
+            if m.launcher_open {
+                toggle_launcher(m);
+            }
             // The popover has the keyboard: typing searches from the start.
             Cmd::FocusId(CLIP_SEARCH.to_owned())
         }
@@ -639,6 +700,7 @@ pub fn view(m: &PanelModel) -> View<Msg> {
     // See `bar_width`'s doc comment: a pixel width request is the one
     // mechanism that reaches taffy for a plain (non-`ChildLayout`) bar.
     .width_request(m.bar_width)
+    .on_pointer_down(|_, _| Msg::BarPressed)
 }
 
 /// A layout-only spacer that leads the end group and absorbs its free space,
@@ -667,6 +729,7 @@ fn start_button(m: &PanelModel) -> View<Msg> {
         .tooltip("Start")
         .id("start")
         .class("start")
+        .on_pointer_down(|_, _| Msg::OpenerPressed(Opener::Start))
         .on_click(Msg::StartClicked);
     if m.launcher_open {
         view.class("active")
@@ -980,6 +1043,11 @@ fn clip_button(m: &PanelModel) -> View<Msg> {
     let view = view
         .tooltip("Clipboard")
         .id("clip")
+        // No other button clicks it.
+        .on_pointer_down_with_button(|_, _, button| match button {
+            BTN_LEFT => Msg::OpenerPressed(Opener::Clip),
+            _ => Msg::BarPressed,
+        })
         .on_click(Msg::ClipButtonClicked);
     if m.open_popover.is_some() {
         view.class("active")
@@ -2821,6 +2889,108 @@ mod tests {
         let _ = update(&mut m, Msg::StartClicked);
         assert!(!m.launcher_open);
         assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+    }
+
+    /// Whatever is pressed closes what is open, but for its own opener, whose click does that. It
+    /// may not even be on screen yet.
+    // Mutation checks: go by the opener for either; keep it after the press; open the menu with
+    // a press outside.
+    #[test]
+    fn a_press_elsewhere_closes_the_menu_and_the_popover() {
+        let outside = || Msg::Compositor(Arc::new(CompositorUpdate::PressedOutside));
+        for (presses, menu_stays, popover_stays) in [
+            (vec![outside()], false, true),
+            (vec![Msg::BarPressed], false, false),
+            (
+                vec![Msg::OpenerPressed(Opener::Start), Msg::BarPressed],
+                true,
+                false,
+            ),
+            (
+                vec![Msg::OpenerPressed(Opener::Clip), Msg::BarPressed],
+                true,
+                true,
+            ),
+        ] {
+            let (mut m, _, _) = panel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            m.launcher_ctl = Some(tx);
+            let case = format!("{presses:?}");
+            let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
+            let _ = update(&mut m, Msg::StartClicked);
+            let _ = update(&mut m, Msg::LauncherShown(1));
+            assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+            for press in presses {
+                let _ = update(&mut m, press);
+            }
+            assert_eq!(m.launcher_open, menu_stays, "{case}");
+            assert_eq!(rx.try_recv().is_err(), menu_stays, "{case}");
+            assert_eq!(m.open_popover.is_some(), popover_stays, "{case}");
+            assert_eq!(m.open_popover_cell.get(), m.open_popover, "{case}");
+            for press in [outside(), Msg::BarPressed, outside()] {
+                let _ = update(&mut m, press);
+            }
+            assert!(!m.launcher_open && m.open_popover.is_none(), "{case}");
+            assert!(
+                !rx.try_iter().any(|ctl| ctl != LauncherCtl::Close),
+                "{case}"
+            );
+        }
+    }
+
+    /// Not before the popover asked for the keyboard: it would not get it.
+    // Mutation checks: close it with the press; leave it open; open it with the popover.
+    #[test]
+    fn the_menu_closes_once_the_popover_is_there() {
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        let _ = update(&mut m, Msg::StartClicked);
+        let _ = update(&mut m, Msg::LauncherShown(1));
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+        let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+        let _ = update(&mut m, Msg::BarPressed);
+        let opens = update(&mut m, Msg::ClipButtonClicked);
+        assert!(matches!(opens, Cmd::OpenPopup { .. }));
+        assert!(m.launcher_open && rx.try_recv().is_err());
+        for (key, closes) in [
+            (1, Ok(LauncherCtl::Close)),
+            (2, Err(std::sync::mpsc::TryRecvError::Empty)),
+        ] {
+            let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(key)));
+            assert!(!m.launcher_open);
+            assert_eq!(rx.try_recv(), closes);
+        }
+    }
+
+    /// A menu that is not on screen yet never had the keyboard, and closes with the press. That
+    /// the one before it was shown does not count, nor if that is only heard now.
+    // Mutation checks: leave it open; take the report whatever its number; keep what is known of
+    // the last menu.
+    #[test]
+    fn a_menu_that_is_not_shown_yet_closes_with_the_press() {
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        for shown in [1, 1, 3] {
+            let _ = update(&mut m, Msg::StartClicked);
+            let _ = update(&mut m, Msg::LauncherShown(shown));
+            let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+            let _ = update(&mut m, Msg::BarPressed);
+            let number = m.launcher_opened;
+            assert_eq!(m.launcher_open, shown == number, "{number}");
+            assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(number)));
+            assert_eq!(rx.try_recv().is_err(), shown == number, "{number}");
+            if m.launcher_open {
+                let _ = update(&mut m, Msg::BarPressed);
+                assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+            }
+        }
+        // Nor is anything heard of this one.
+        let _ = update(&mut m, Msg::StartClicked);
+        let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+        let _ = update(&mut m, Msg::BarPressed);
+        assert!(!m.launcher_open);
     }
 
     // Mutation checks: leave it open; open it with a lock.

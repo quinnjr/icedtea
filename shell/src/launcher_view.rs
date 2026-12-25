@@ -3469,6 +3469,8 @@ fn run_surface(
     let frame_tx = inbox.sender();
     let look_tx = inbox.sender();
     let _listening = crate::style::on_change(move || drop(look_tx.send(LauncherMsg::LookChanged)));
+    let mut on_frame = menu_frame_hook(menu_open, menu_pending, menu_boxes, frame_tx);
+    let mut is_shown = false;
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_sheet_from(crate::style::following(crate::style::For::Panel))
         .with_inbox(inbox)
@@ -3485,12 +3487,12 @@ fn run_surface(
         // right-click cannot resolve its own window-frame anchor (the
         // handler's point is node-local); this hook does, then asks `update`
         // to open the popup.
-        .on_frame(menu_frame_hook(
-            menu_open,
-            menu_pending,
-            menu_boxes,
-            frame_tx,
-        ));
+        .on_frame(move |window| {
+            if !std::mem::replace(&mut is_shown, true) {
+                let _ = panel_tx.send(crate::panel::Msg::LauncherShown(number));
+            }
+            on_frame(window);
+        });
     if let Some(path) = probe_report {
         app = app.with_probe_report(path);
     }

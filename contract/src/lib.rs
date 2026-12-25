@@ -72,6 +72,8 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// * `9` -- `Quit(t)`: until when it holds (an [`Expiry`]). A client from before is refused, as
 ///   the session could end long after it asked. It answers when the session is about to end.
 /// * `10` -- the `ShortcutsInhibited(bool)` signal, as `Snapshot.shortcuts_inhibited` changes.
+/// * `11` -- the `PressedOutside` signal, for each press of a pointer button on a window or the
+///   desktop.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -79,7 +81,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 10;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 11;
 
 /// What the lock screen of a locked session is doing, as `LockScreen` tells it.
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides

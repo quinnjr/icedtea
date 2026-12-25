@@ -1347,7 +1347,7 @@ fn override_redirect_popup_is_an_unmanaged_placed_focused_pop_up() {
     const OR_Y: i16 = 240;
     const OR_W: u16 = 160;
     const OR_H: u16 = 90;
-    let popup = map_override_redirect_x11(&conn, screen, OR_X, OR_Y, OR_W, OR_H);
+    let popup = map_override_redirect_x11(&conn, screen, OR_X, OR_Y, OR_W, OR_H, None);
 
     // The compositor tracks exactly one OR pop-up, placed at the client coords,
     // in the band above managed toplevels, holding the keyboard.
@@ -1427,7 +1427,7 @@ fn a_click_in_an_override_redirect_menu_leaves_the_window_behind_it() {
     let front = TestClient::map_toplevel(&comp.socket, "front.app", "front");
     let (conn, screen_num) = connect_with_retry(&display);
     let screen = &conn.setup().roots[screen_num];
-    let menu = map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90);
+    let menu = map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90, None);
     assert!(poll_or(&comp, Duration::from_secs(15), |ps| ps.len() == 1).is_some());
 
     let at = (1040, 440);
@@ -1459,6 +1459,7 @@ fn a_click_in_an_override_redirect_menu_leaves_the_window_behind_it() {
     std::thread::sleep(Duration::from_millis(500));
     click();
     assert_eq!(focused().as_deref(), Some("front.app"));
+    comp.wait_event(|event| *event == icedtea_contract::Event::PressedOutside);
 
     // An empty input shape.
     x11rb::protocol::shape::ConnectionExt::shape_rectangles(
@@ -1523,7 +1524,7 @@ fn an_override_redirect_launcher_gets_the_keyboard_after_a_wayland_menu() {
     a.open_grabbing_popup(serial, 60, 40);
     assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
 
-    map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90);
+    map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90, None);
     let launcher = poll_or(&comp, Duration::from_secs(15), |ps| ps.len() == 1);
     let launcher = launcher.expect("the launcher never appeared");
     assert!(!launcher[0].keyboard_focused, "the menu lost the keyboard");
@@ -1798,39 +1799,6 @@ fn runtime_override_redirect_flip_migrates_between_managed_and_or() {
 
     conn.destroy_window(win).expect("destroy window");
     conn.flush().expect("flush destroy");
-}
-
-/// Create and map one override-redirect X11 window of `w`x`h` at root
-/// coordinates `(x, y)` — an unmanaged pop-up (menu/tooltip/combo). The
-/// `override_redirect` attribute is what tells the xwm to leave it unmanaged.
-fn map_override_redirect_x11(
-    conn: &impl Connection,
-    screen: &x11rb::protocol::xproto::Screen,
-    x: i16,
-    y: i16,
-    w: u16,
-    h: u16,
-) -> u32 {
-    let win = conn.generate_id().expect("generate OR window id");
-    conn.create_window(
-        COPY_DEPTH_FROM_PARENT,
-        win,
-        screen.root,
-        x,
-        y,
-        w,
-        h,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        screen.root_visual,
-        &CreateWindowAux::new()
-            .background_pixel(screen.white_pixel)
-            .override_redirect(1),
-    )
-    .expect("create OR window");
-    conn.map_window(win).expect("map OR window");
-    conn.flush().expect("flush OR map");
-    win
 }
 
 /// Poll the OR side-table probe until `pred` holds over the reported pop-ups,

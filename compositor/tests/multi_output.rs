@@ -592,8 +592,7 @@ fn disabling_every_output_keeps_at_least_one_active() {
             width: 2560,
             height: 1440,
             refresh_mhz: 144_000,
-            x: 100,
-            y: 0,
+            place: Some((100, 0)),
             scale: 1.5,
             transform: 3,
         });
@@ -644,7 +643,8 @@ fn disabling_every_output_keeps_at_least_one_active() {
         "the saved transform must survive a refused disable"
     );
     assert_eq!(
-        saved.x, 100,
+        saved.place,
+        Some((100, 0)),
         "the saved position must survive a refused disable"
     );
 
@@ -1282,8 +1282,7 @@ fn an_output_that_is_powered_off_and_on_keeps_its_scale_in_the_model() {
         width: 0,
         height: 0,
         refresh_mhz: 0,
-        x: 0,
-        y: 0,
+        place: Some((0, 0)),
         scale: 2.0,
         transform: 0,
     }];
@@ -1336,8 +1335,7 @@ fn a_disabled_output_stands_in_while_there_is_no_other() {
                         width: 0,
                         height: 0,
                         refresh_mhz: 0,
-                        x: 0,
-                        y: 0,
+                        place: Some((0, 0)),
                         scale: 1.0,
                         transform: 0,
                     });

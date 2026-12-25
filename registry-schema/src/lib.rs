@@ -652,8 +652,7 @@ mod tests {
             width: 1,
             height: 1,
             refresh_mhz: 1,
-            x: 0,
-            y: 0,
+            place: Some((0, 0)),
             scale: 1.0,
             transform: 0,
         });
@@ -877,8 +876,7 @@ mod tests {
             width: 1,
             height: 2,
             refresh_mhz: 3,
-            x: 4,
-            y: 5,
+            place: Some((4, 5)),
             scale,
             transform: 0,
         };
