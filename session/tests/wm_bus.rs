@@ -102,7 +102,7 @@ impl CompositorStub {
 /// The fake compositor on its own private bus.
 struct FakeCompositor {
     bus: PrivateBus,
-    service: zbus::blocking::Connection,
+    service: icedtea_bus::Connection,
 }
 
 impl FakeCompositor {
@@ -110,14 +110,12 @@ impl FakeCompositor {
     /// case); any other `Err` is a real setup failure the test must surface.
     fn spawn(version: u32, locked: bool) -> Result<FakeCompositor, String> {
         let bus = PrivateBus::spawn().ok_or_else(|| NO_BUS.to_string())?;
-        let service = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .map_err(|e| format!("address: {e}"))?
-            .name(COMPOSITOR_BUS_NAME)
-            .map_err(|e| format!("claim {COMPOSITOR_BUS_NAME}: {e}"))?
-            .serve_at(COMPOSITOR_PATH, CompositorStub { version, locked })
-            .map_err(|e| format!("serve Compositor: {e}"))?
-            .build()
-            .map_err(|e| format!("build service: {e}"))?;
+        let service = icedtea_bus::connect(
+            zbus::connection::Builder::address(bus.address.as_str())
+                .name(COMPOSITOR_BUS_NAME)
+                .serve_at(COMPOSITOR_PATH, CompositorStub { version, locked }),
+        )
+        .map_err(|e| format!("build service: {e}"))?;
         Ok(FakeCompositor { bus, service })
     }
 
@@ -157,9 +155,10 @@ impl FakeCompositor {
 fn client_at(address: &str) -> zbus::Result<ZbusWmClient> {
     let address = address.to_string();
     ZbusWmClient::with_connections(move || {
-        zbus::blocking::connection::Builder::address(address.as_str())?
-            .method_timeout(COMPOSITOR_CALL_TIMEOUT)
-            .build()
+        icedtea_bus::connect(
+            zbus::connection::Builder::address(address.as_str())
+                .method_timeout(COMPOSITOR_CALL_TIMEOUT),
+        )
     })
 }
 
@@ -338,10 +337,10 @@ fn a_forged_lock_changed_from_another_peer_is_ignored() {
 
     // A peer on the same bus, owning no compositor name, emits the exact
     // interface/path/member with locked=false. It must not reach the callback.
-    let forger = zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
-        .expect("connect the forger")
-        .build()
-        .expect("build the forger connection");
+    let forger = icedtea_bus::connect(zbus::connection::Builder::address(
+        fake.bus.address.as_str(),
+    ))
+    .expect("build the forger connection");
     forger
         .emit_signal(
             None::<&str>,
@@ -422,10 +421,10 @@ fn what_was_missed_of_the_lock_is_asked_for() {
         return;
     };
     let address = fake.bus.address.clone();
-    let conns = Arc::new(Mutex::new(Vec::<zbus::blocking::Connection>::new()));
+    let conns = Arc::new(Mutex::new(Vec::<icedtea_bus::Connection>::new()));
     let opened = Arc::clone(&conns);
     let wm = ZbusWmClient::with_connections(move || {
-        let conn = zbus::blocking::connection::Builder::address(address.as_str())?.build()?;
+        let conn = icedtea_bus::connect(zbus::connection::Builder::address(address.as_str()))?;
         opened.lock().unwrap().push(conn.clone());
         Ok(conn)
     })
@@ -469,13 +468,13 @@ fn calls_go_on_after_the_bus_dropped_the_connection() {
             }
             Err(err) => panic!("{err}"),
         };
-        let conns = Arc::<Mutex<Vec<zbus::blocking::Connection>>>::default();
+        let conns = Arc::<Mutex<Vec<icedtea_bus::Connection>>>::default();
         let (opened, address) = (Arc::clone(&conns), fake.bus.address.clone());
         let client = ZbusWmClient::with_connections(move || {
             if !opened.lock().unwrap().is_empty() {
                 std::thread::sleep(takes);
             }
-            let bus = zbus::connection::Builder::address(address.as_str())?;
+            let bus = zbus::connection::Builder::address(address.as_str());
             let conn = icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)?;
             opened.lock().unwrap().push(conn.clone());
             Ok(conn)

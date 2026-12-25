@@ -65,7 +65,7 @@ fn wait_for_all(updates: &Receiver<NotifUpdate>, mut these: Vec<NotifUpdate>) {
     }
 }
 
-fn notify(conn: &zbus::blocking::Connection, summary: &str) -> u32 {
+fn notify(conn: &icedtea_bus::Connection, summary: &str) -> u32 {
     let reply = conn
         .call_method(
             Some(NOTIF_BUS_NAME),
@@ -79,7 +79,7 @@ fn notify(conn: &zbus::blocking::Connection, summary: &str) -> u32 {
                 summary,
                 "body",
                 vec!["default".to_string(), "Open".to_string()],
-                HashMap::<String, zbus::zvariant::OwnedValue>::new(),
+                HashMap::<String, zbus::OwnedVariant>::new(),
                 50_000i32,
             ),
         )
@@ -128,7 +128,7 @@ fn notifier_proxy_commands_reach_the_real_service() {
     let (proxy, updates) = connect(Bus::Session);
     wait_for(&updates, &NotifUpdate::Up);
 
-    let conn = zbus::blocking::Connection::session().expect("session bus");
+    let conn = icedtea_bus::Connection::session().expect("session bus");
     let state = || proxy.get_state().expect("GetState must succeed");
 
     // A card posted while DND is on is hidden, and shows once that lifts.
@@ -271,9 +271,8 @@ impl PrivateBus {
         }
     }
 
-    fn builder(&self) -> zbus::blocking::connection::Builder<'static> {
-        zbus::blocking::connection::Builder::address(self.address().as_str())
-            .expect("the address parses")
+    fn builder(&self) -> zbus::connection::Builder<'static> {
+        zbus::connection::Builder::address(self.address().as_str())
     }
 }
 
@@ -301,17 +300,16 @@ impl Listing {
     }
 }
 
-fn listing(bus: &PrivateBus, id: u32) -> zbus::blocking::Connection {
-    bus.builder()
-        .serve_at(
-            icedtea_contract::NOTIF_PATH,
-            Listing(vec![mk_test_notification("app", id)]),
-        )
-        .expect("serve")
-        .name(NOTIF_BUS_NAME)
-        .expect("name")
-        .build()
-        .expect("the daemon connects")
+fn listing(bus: &PrivateBus, id: u32) -> icedtea_bus::Connection {
+    icedtea_bus::connect(
+        bus.builder()
+            .serve_at(
+                icedtea_contract::NOTIF_PATH,
+                Listing(vec![mk_test_notification("app", id)]),
+            )
+            .name(NOTIF_BUS_NAME),
+    )
+    .expect("the daemon connects")
 }
 
 /// Another daemon on the name: its answer is told apart from none.
@@ -328,13 +326,7 @@ fn a_daemon_without_our_interface_is_known_for_one() {
     };
     let (proxy, updates) = connect(Bus::At(bus.address()));
     for path in [icedtea_contract::NOTIF_PATH, "/elsewhere"] {
-        let other = bus
-            .builder()
-            .serve_at(path, Other)
-            .expect("serve")
-            .name(NOTIF_BUS_NAME)
-            .expect("name")
-            .build()
+        let other = icedtea_bus::connect(bus.builder().serve_at(path, Other).name(NOTIF_BUS_NAME))
             .expect("the daemon connects");
         wait_for(&updates, &NotifUpdate::Up);
         assert_eq!(proxy.get_state(), Err(ReadError::Unsupported), "{path}");
@@ -364,7 +356,7 @@ fn a_click_starts_no_daemon() {
     std::fs::write(services.join("other.service"), service).expect("written");
     // (The bus would have a caller wait minutes for a program to take the name.)
     let builder = bus.builder().method_timeout(Duration::from_secs(1));
-    let other = builder.build().expect("connects");
+    let other = icedtea_bus::connect(builder).expect("connects");
     let reload = || {
         let bus = Some("org.freedesktop.DBus");
         let path = "/org/freedesktop/DBus";
@@ -417,14 +409,12 @@ fn a_call_is_for_the_daemon_that_is_there() {
         return;
     };
     let (tx, to) = std::sync::mpsc::channel();
-    let daemon = bus
-        .builder()
-        .serve_at(icedtea_contract::NOTIF_PATH, Addressed(tx))
-        .expect("serve")
-        .name(NOTIF_BUS_NAME)
-        .expect("name")
-        .build()
-        .expect("connects");
+    let daemon = icedtea_bus::connect(
+        bus.builder()
+            .serve_at(icedtea_contract::NOTIF_PATH, Addressed(tx))
+            .name(NOTIF_BUS_NAME),
+    )
+    .expect("connects");
     let (proxy, updates) = connect(Bus::At(bus.address()));
     wait_for(&updates, &NotifUpdate::Up);
     proxy.invoke_action(test_key(7), &open_action());
@@ -506,7 +496,7 @@ fn the_proxy_finds_the_daemon_again_whatever_was_lost() {
     wait_for(&updates, &NotifUpdate::Up);
     assert_eq!(active(&proxy), Some(vec![9]), "over the new connection");
     // As are its signals; no one else's are.
-    let added = |conn: &zbus::blocking::Connection, id: u32| {
+    let added = |conn: &icedtea_bus::Connection, id: u32| {
         conn.emit_signal(
             None::<&str>,
             icedtea_contract::NOTIF_PATH,
@@ -516,7 +506,7 @@ fn the_proxy_finds_the_daemon_again_whatever_was_lost() {
         )
         .expect("sent");
     };
-    let impostor = bus.builder().build().expect("connects");
+    let impostor = icedtea_bus::connect(bus.builder()).expect("connects");
     added(&impostor, 66);
     // (A round trip: the bus has passed the impostor's on, or not, by now.)
     let _ = impostor.call_method(Some(NOTIF_BUS_NAME), "/", None::<&str>, "Nothing", &());
@@ -540,14 +530,13 @@ impl StuckDaemon {
     }
 }
 
-fn stuck(bus: &PrivateBus) -> zbus::blocking::Connection {
-    bus.builder()
-        .serve_at(icedtea_contract::NOTIF_PATH, StuckDaemon)
-        .expect("serve")
-        .name(NOTIF_BUS_NAME)
-        .expect("name")
-        .build()
-        .expect("stuck daemon connects")
+fn stuck(bus: &PrivateBus) -> icedtea_bus::Connection {
+    icedtea_bus::connect(
+        bus.builder()
+            .serve_at(icedtea_contract::NOTIF_PATH, StuckDaemon)
+            .name(NOTIF_BUS_NAME),
+    )
+    .expect("stuck daemon connects")
 }
 
 /// A call to a daemon that never answers gives up after `CALL_TIMEOUT`;

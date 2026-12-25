@@ -353,7 +353,7 @@ struct SureLogind {
 }
 
 impl Logind for SureLogind {
-    fn session_path(&self) -> zbus::zvariant::OwnedObjectPath {
+    fn session_path(&self) -> zbus::OwnedObjectPath {
         self.inner.session_path()
     }
 
@@ -2042,7 +2042,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     use super::*;
     use crate::logind::{

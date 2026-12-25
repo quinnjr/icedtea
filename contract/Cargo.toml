@@ -8,7 +8,9 @@ rust-version.workspace = true
 [dependencies]
 rustix = { version = "1", features = ["time"] }
 serde.workspace = true
-zvariant = { version = "5", features = ["option-as-array"] }
+# The types alone, without what it takes to use a bus. `Option<T>` is `aT`, which the bus has no word
+# for otherwise.
+zbus = { version = "6.8", default-features = false, features = ["option-as-array"] }
 
 [dev-dependencies]
 serde_json.workspace = true

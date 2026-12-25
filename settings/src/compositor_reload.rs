@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
+use icedtea_bus::Connection;
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH};
-use zbus::blocking::Connection;
 use zbus::connection::Builder;
 
 /// The deadline put on the `ReloadConfig` call itself, via
@@ -94,7 +94,7 @@ impl Default for ReloadClient {
 }
 
 /// The bus at this address, or the session's.
-pub(crate) fn bus_at(address: Option<&str>) -> zbus::Result<Builder<'_>> {
+pub(crate) fn bus_at(address: Option<&str>) -> Builder<'static> {
     match address {
         Some(address) => Builder::address(address),
         None => Builder::session(),
@@ -103,7 +103,7 @@ pub(crate) fn bus_at(address: Option<&str>) -> zbus::Result<Builder<'_>> {
 
 /// With a limit for connecting as well as for each call.
 fn connect(address: Option<&str>) -> zbus::Result<Connection> {
-    icedtea_registry::bus::connect(bus_at(address)?, RELOAD_CALL_TIMEOUT)
+    icedtea_registry::bus::connect(bus_at(address), RELOAD_CALL_TIMEOUT)
 }
 
 #[cfg(test)]

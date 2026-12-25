@@ -107,7 +107,7 @@ fn registryd_binary() -> PathBuf {
 
 /// Poll `org.freedesktop.DBus`'s `NameHasOwner` until `name` is owned or
 /// `timeout` elapses.
-fn wait_for_name_owner(conn: &zbus::blocking::Connection, name: &str, timeout: Duration) -> bool {
+fn wait_for_name_owner(conn: &icedtea_bus::Connection, name: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         let owned = conn
@@ -140,7 +140,7 @@ fn apply_reloads_the_running_compositor() {
         return;
     };
     private_bus::point_session_bus_at(&bus.address);
-    let probe = zbus::blocking::Connection::session().expect("the bus");
+    let probe = icedtea_bus::Connection::session().expect("the bus");
 
     // A temp XDG_CONFIG_HOME, and a real registry daemon owning the store so
     // both the compositor child and this test process reach it over the bus.
@@ -183,18 +183,20 @@ fn apply_reloads_the_running_compositor() {
     // subscribe to org.icedtea.Compositor ConfigReloaded (mirrors
     // shell/src/compositor_client.rs's signal subscription, blocking-style) before
     // triggering the reload, so the signal can't race ahead of us.
-    let sub_conn = zbus::blocking::Connection::session().expect("session bus");
+    let sub_conn = icedtea_bus::Connection::session().expect("session bus");
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(COMPOSITOR_IFACE)
-        .expect("interface")
         .path(COMPOSITOR_PATH)
-        .expect("path")
         .member("ConfigReloaded")
-        .expect("member")
-        .build();
-    let mut iter = zbus::blocking::MessageIterator::for_match_rule(rule, &sub_conn, Some(4))
-        .expect("subscribe to ConfigReloaded");
+        .build()
+        .expect("member");
+    let mut iter = icedtea_bus::MessageIterator::for_match_rule(
+        rule,
+        &sub_conn,
+        std::num::NonZeroUsize::new(4),
+    )
+    .expect("subscribe to ConfigReloaded");
     let (sig_tx, sig_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         while let Some(Ok(msg)) = iter.next() {

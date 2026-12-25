@@ -10,8 +10,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
+use icedtea_bus::Connection;
 use icedtea_contract::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry};
-use zbus::blocking::Connection;
 use zbus::interface;
 
 use crate::history::Change;
@@ -67,9 +67,8 @@ pub fn spawn(
     };
     // `serve_at`, not `object_server().at()`: calls that came right after the name
     // was claimed could get lost with that, and their callers wait for ever.
-    let conn = zbus::blocking::connection::Builder::session()?
-        .serve_at(CLIP_PATH, service)?
-        .build()?;
+    let conn =
+        icedtea_bus::connect(zbus::connection::Builder::session().serve_at(CLIP_PATH, service))?;
     conn.request_name(CLIP_BUS_NAME)?;
 
     let emitter = conn.clone();
