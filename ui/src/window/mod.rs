@@ -1871,6 +1871,16 @@ impl Window {
         self.state.closed
     }
 
+    /// Go on though the user asked for this window to be closed, and hear of it if they ask
+    /// again. Returns whether it can: a toplevel is only asked to close, and any other surface
+    /// is gone by then.
+    pub fn stay_open(&mut self) -> bool {
+        if matches!(self.surface, Surface::Toplevel(_)) {
+            self.state.closed = false;
+        }
+        !self.state.closed
+    }
+
     /// Name the cursor for whichever surface currently has pointer focus.
     ///
     /// The convenience entry point over [`Surface::set_cursor_shape`], for a

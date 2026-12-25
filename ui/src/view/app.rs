@@ -642,6 +642,8 @@ pub struct App<M, Msg> {
     frame_hook: Option<Box<dyn FnMut(&crate::window::Window)>>,
     /// Whether the compositor's shortcuts are for the app, as the model is.
     shortcuts_hook: Option<fn(&M) -> bool>,
+    /// What to do instead of closing. See [`App::with_close`].
+    close_hook: Option<fn(&M) -> Option<Msg>>,
     /// Where Tab goes on from, if not from the focus. See [`App::with_tab_from`].
     tab_hook: Option<fn(&M) -> Option<String>>,
     /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
@@ -904,6 +906,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
             shortcuts_hook: None,
+            close_hook: None,
             tab_hook: None,
             autofocus_first: false,
             autofocus_id: None,
@@ -998,6 +1001,15 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_shortcuts_while(mut self, wanted: fn(&M) -> bool) -> Self {
         self.shortcuts_hook = Some(wanted);
+        self
+    }
+
+    /// Have a request to close the window come as what `instead` says, and leave it open, as long
+    /// as that is something. [`Cmd::Quit`] closes it then. A connection that ends is the end
+    /// whatever this says.
+    #[must_use]
+    pub fn with_close(mut self, instead: fn(&M) -> Option<Msg>) -> Self {
+        self.close_hook = Some(instead);
         self
     }
 
@@ -3539,7 +3551,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             while let Some(event) = backlog.pop_front() {
                 let event = &event;
                 if matches!(event, InputEvent::Close) {
-                    rt.quit = true;
+                    let instead = self.close_hook.and_then(|instead| instead(&self.model));
+                    match instead {
+                        Some(msg) if window.stay_open() => rt.queue.push_back(msg),
+                        _ => rt.quit = true,
+                    }
                 }
                 // HiDPI: the output scale is what icons rasterise at.
                 if let InputEvent::ScaleChanged(factor) = event {
