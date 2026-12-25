@@ -582,4 +582,57 @@ mod tests {
         );
         assert_eq!(size("000", 10), size("000", 0));
     }
+
+    /// A text that has the room it asked for is shown whole, whatever fraction of a pixel it is
+    /// wide and whatever stands around it.
+    // Mutation check: compare with the bare `limit` in `TextLayout::build_marked`.
+    #[test]
+    fn a_text_is_not_cut_in_the_room_it_asked_for() {
+        const TEXTS: [&str; 12] = [
+            "F",
+            "R",
+            "Q",
+            "Tab",
+            "Shift",
+            "Super",
+            "Print",
+            "Page Up",
+            "Escape",
+            "Left Alt",
+            "1",
+            "Scroll Lock",
+        ];
+        for tenths in 90..=200 {
+            let size = tenths as f32 / 10.0;
+            let probe = App::new(
+                (),
+                |(), (): ()| crate::view::Cmd::None,
+                |()| {
+                    let texts = TEXTS.iter().flat_map(|text| {
+                        let cut = label(text).ellipsize(crate::text::Ellipsize::End);
+                        [cut, label(text).wrap(true)]
+                    });
+                    crate::view::builders::box_(crate::widgets::Orientation::Horizontal, texts)
+                },
+            )
+            .probe(
+                (9000, 200),
+                crate::css::cascade::CompiledSheet::compile(&format!(
+                    "label {{ font-size: {size}px; padding: 4px 9px; border: 1px solid red }}"
+                )),
+                crate::text::FontDatabase::probe_only(),
+                crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                Rc::new(crate::anim::ManualClock::new()),
+            )
+            .expect("it is laid out");
+            let labels = &probe.instances()[0].children;
+            assert_eq!(labels.len(), TEXTS.len() * 2);
+            for (index, instance) in labels.iter().enumerate() {
+                let any: &dyn std::any::Any = instance.controller.as_ref();
+                let label = any.downcast_ref::<LabelC>().expect("a label");
+                let shown = (label.layout.display_line(0), label.layout.line_count());
+                assert_eq!(shown, (TEXTS[index / 2].to_owned(), 1), "at {size}px");
+            }
+        }
+    }
 }

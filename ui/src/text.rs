@@ -1392,6 +1392,13 @@ thread_local! {
     pub(crate) static LAYOUTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How much wider than its room a text may be and still fit.
+///
+/// A text that is measured gets that width back as its room, but by way of the
+/// box around it: with the padding and the border added, and taken off again.
+/// In `f32` that can come out a little below what was measured.
+const ROUNDING_PX: f32 = 1.0 / 64.0;
+
 /// How a [`TextLayout`] fits the room it has.
 #[derive(Clone, Copy, Debug)]
 pub struct Fit {
@@ -1452,7 +1459,10 @@ impl TextLayout {
         let Fit {
             wrap, ellipsize, ..
         } = fit;
-        let limit = fit.width.filter(|w| w.is_finite() && *w > 0.0);
+        let limit = fit
+            .width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w + ROUNDING_PX);
         let styled = Styled::new(text, spans, style, fonts);
         let mut layout = TextLayout {
             text: text.to_owned(),
