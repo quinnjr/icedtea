@@ -2,6 +2,7 @@
 name = "icedtea-ui"
 version.workspace = true
 edition.workspace = true
+license = "(MIT OR Apache-2.0) AND LGPL-2.1-or-later"
 rust-version.workspace = true
 
 # A pure-Rust, GTK4-theme-compatible UI layer: no gtk4/gio/glib/pango/cairo/gdk,
