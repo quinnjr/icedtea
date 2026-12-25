@@ -443,8 +443,8 @@ fn an_id_of_an_earlier_login_is_not_left_to_the_session() {
 }
 
 /// The user manager is told which desktop it is before any of it starts, and no longer when it
-/// is over: xdg-desktop-portal goes by that. One that runs already is started again, and one that
-/// does not is not.
+/// is over: xdg-desktop-portal goes by that. One that is left over is stopped, as it can only
+/// be started within the session.
 // Mutation checks: leave each of these out of the script; have no name where the login has none;
 // do them all for a second login as well.
 #[test]
@@ -464,9 +464,9 @@ fn the_portal_can_know_the_desktop() {
         let at = |arg| lines.iter().position(|line| *line == arg);
         assert_eq!(lines[0], name, "{tag}");
         let imported = at("XDG_CURRENT_DESKTOP").expect("imported");
-        let again = at("try-restart").expect("restarted");
-        assert_eq!(lines[again + 1], "xdg-desktop-portal.service");
-        assert!(imported < again && Some(again) < at("start"), "{argv}");
+        let ended = at("stop").expect("stopped");
+        assert_eq!(lines[ended + 1], "xdg-desktop-portal.service");
+        assert!(imported < ended && Some(ended) < at("start"), "{argv}");
         let end = &argv[argv.find("--wait").expect("started")..];
         assert!(
             end.ends_with("unset-environment\nXDG_CURRENT_DESKTOP\n"),
@@ -475,7 +475,7 @@ fn the_portal_can_know_the_desktop() {
     }
     let argv = session_start("desktop-second", true, Some("c2"));
     assert!(
-        !argv.contains("XDG_CURRENT_DESKTOP") && !argv.contains("try-restart"),
+        !argv.contains("XDG_CURRENT_DESKTOP") && !argv.contains("xdg-desktop-portal"),
         "{argv}"
     );
 }

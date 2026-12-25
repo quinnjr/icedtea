@@ -1,0 +1,290 @@
+//! The units of the session in a systemd of their own: what starts with them, what a crash of the
+//! compositor leaves alone, and what a logout ends. The programs are stand-ins, and no unit of
+//! the system is there but its targets. Nothing reaches the user's own manager: this one has a
+//! runtime directory and a control group to itself.
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+mod support;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+/// Moves itself to the group `$1`, and is the rest in a place where that is the only one there is.
+const APART: &str = r#"
+echo 0 > "$1/cgroup.procs" || exit 1
+shift
+exec unshare --user --map-current-user --keep-caps --mount --cgroup sh -c '
+# Not over another of its kind.
+mount -t tmpfs tmpfs /sys/fs/cgroup && mount -t cgroup2 cgroup2 /sys/fs/cgroup || exit 1
+exec "$@"' sh "$@"
+"#;
+
+/// A control group within the one of the test. All that is in it ends with this.
+struct Group(PathBuf);
+
+impl Group {
+    fn new() -> Option<Self> {
+        let own = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let own = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
+        let name = format!("icedtea-units-{}", std::process::id());
+        let path = Path::new("/sys/fs/cgroup").join(own).join(name);
+        fs::create_dir(&path).ok()?;
+        Some(Group(path))
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", APART, "sh"]).arg(&self.0).arg(program);
+        command
+    }
+}
+
+fn remove_groups(path: &Path) {
+    for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_groups(&entry.path());
+        }
+    }
+    let _ = fs::remove_dir(path);
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = fs::write(self.0.join("cgroup.kill"), "1");
+        let begun = Instant::now();
+        while self.0.exists() && begun.elapsed() < WAIT {
+            remove_groups(&self.0);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct Manager {
+    child: Child,
+    runtime: PathBuf,
+    // After the child, which it ends.
+    _group: Group,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        let _ = fs::write(self._group.0.join("cgroup.kill"), "1");
+        let _ = self.child.wait();
+    }
+}
+
+impl Manager {
+    /// `None` where there can be none.
+    fn spawn() -> Option<Self> {
+        let system = Path::new("/usr/lib/systemd");
+        let group = Group::new()?;
+        let probe = group.command("true").stderr(Stdio::null()).status();
+        if !probe.is_ok_and(|status| status.success()) || !system.join("systemd").exists() {
+            return None;
+        }
+        let dir = tempfile::tempdir().expect("a directory");
+        let [units, tools, runtime, empty] = ["units", "tools", "run", "empty"].map(|name| {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).expect("a directory");
+            path
+        });
+        let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("launch/units");
+        for unit in fs::read_dir(ours).expect("units").flatten() {
+            fs::copy(unit.path(), units.join(unit.file_name())).expect("a unit");
+        }
+        for name in [
+            "basic",
+            "exit",
+            "graphical-session",
+            "graphical-session-pre",
+            "paths",
+            "shutdown",
+            "sockets",
+            "timers",
+        ] {
+            let name = format!("{name}.target");
+            fs::copy(system.join("user").join(&name), units.join(&name)).expect("a target");
+        }
+        symlink("basic.target", units.join("default.target")).expect("a link");
+        let sleeps = "[Service]\nExecStart=/usr/bin/env sleep 1000\n";
+        let part = "PartOf=graphical-session.target\nAfter=graphical-session.target\n";
+        for (name, unit) in [
+            // As upstream has it since 1.21.0.
+            ("portal", "Requisite=graphical-session.target\n"),
+            // What a user has enabled for any desktop with a Wayland display.
+            ("enabled", "ConditionEnvironment=WAYLAND_DISPLAY\n"),
+        ] {
+            let unit = format!("[Unit]\n{unit}{part}{sleeps}");
+            fs::write(units.join(format!("{name}.service")), unit).expect("a unit");
+        }
+        fs::write(units.join("agent.service"), sleeps).expect("a unit");
+        for (target, unit) in [
+            ("graphical-session", "enabled"),
+            ("graphical-session-pre", "agent"),
+        ] {
+            let wants = units.join(format!("{target}.target.wants"));
+            fs::create_dir(&wants).expect("a directory");
+            let unit = format!("{unit}.service");
+            symlink(units.join(&unit), wants.join(&unit)).expect("a link");
+        }
+        let wait = "[ \"$1\" != wayland-env ] || \
+                    exec systemctl --user set-environment WAYLAND_DISPLAY=wayland-7";
+        for name in [
+            "clipboard",
+            "compositor",
+            "notifications",
+            "registryd",
+            "session",
+            "shell",
+            "wait",
+        ] {
+            let body = if name == "wait" {
+                wait
+            } else {
+                "exec sleep 1000"
+            };
+            let tool = tools.join(format!("icedtea-{name}"));
+            fs::write(&tool, format!("#!/bin/sh\n{body}\n")).expect("a tool");
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("it can be run");
+        }
+        let child = group
+            .command("/usr/lib/systemd/systemd")
+            .arg("--user")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &empty)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("SYSTEMD_UNIT_PATH", &units)
+            .env("SYSTEMD_GENERATOR_PATH", &empty)
+            .env("SYSTEMD_ENVIRONMENT_GENERATOR_PATH", &empty)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env("SYSTEMD_LOG_TARGET", "console")
+            .spawn()
+            .expect("systemd");
+        let manager = Manager {
+            child,
+            runtime,
+            _group: group,
+            _dir: dir,
+        };
+        manager.wait_for("the manager", || {
+            manager.show("basic.target", "ActiveState") == "active"
+        });
+        // It has a `PATH` of its own.
+        let path = format!("PATH={}:/usr/bin:/bin", tools.display());
+        assert!(manager.ctl(&["set-environment", &path]).0);
+        Some(manager)
+    }
+
+    /// Whether `systemctl` could do it, and what it said.
+    fn ctl(&self, args: &[&str]) -> (bool, String) {
+        let mut command = Command::new("timeout");
+        command.args(["15", "systemctl", "--user"]).args(args);
+        command.env("XDG_RUNTIME_DIR", &self.runtime);
+        command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        let out = command.output().expect("systemctl");
+        let of = if out.status.success() {
+            out.stdout
+        } else {
+            out.stderr
+        };
+        let said = String::from_utf8_lossy(&of).trim().to_string();
+        (out.status.success(), said)
+    }
+
+    fn show(&self, unit: &str, property: &str) -> String {
+        self.ctl(&["show", "--value", "-p", property, unit]).1
+    }
+
+    fn is_active(&self, unit: &str) -> bool {
+        self.show(unit, "ActiveState") == "active"
+    }
+
+    fn wait_for(&self, what: &str, is_so: impl Fn() -> bool) {
+        let begun = Instant::now();
+        while !is_so() {
+            let units = || {
+                self.ctl(&["list-units", "--all", "--plain", "--type=service,target"])
+                    .1
+            };
+            assert!(begun.elapsed() < WAIT, "{what}\n{}", units());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+const SESSION: &str = "icedtea-session.target";
+const COMPOSITOR: &str = "icedtea-compositor.service";
+
+// Mutation checks: leave out `BindsTo=graphical-session.target`, its `Before=` or
+// `PropagatesStopTo=`, or `Wants=graphical-session-pre.target`; bind the target to the compositor; leave out the
+// compositor's `ExecStop=`.
+#[test]
+fn a_desktop_is_a_graphical_session_from_its_start_to_its_logout() {
+    let Some(systemd) = Manager::spawn() else {
+        eprintln!("{} no systemd of its own", support::SKIP_MARKER);
+        return;
+    };
+    assert!(
+        !systemd.ctl(&["start", "portal.service"]).0,
+        "no session yet"
+    );
+
+    for login in ["the first", "the next"] {
+        let started = systemd.ctl(&["start", SESSION]);
+        assert!(started.0, "{login}: {}", started.1);
+        for unit in [
+            "graphical-session.target",
+            "graphical-session-pre.target",
+            "enabled.service",
+            "agent.service",
+            "icedtea-shell.service",
+        ] {
+            systemd.wait_for(unit, || systemd.is_active(unit));
+        }
+        assert!(systemd.ctl(&["start", "portal.service"]).0, "{login}");
+        let since = systemd.show(SESSION, "ActiveEnterTimestampMonotonic");
+        let pids = || ["portal", "enabled"].map(|unit| systemd.show(unit, "MainPID"));
+        let had = pids();
+
+        // The compositor crashes, and is back.
+        let old = systemd.show(COMPOSITOR, "MainPID");
+        assert!(systemd.ctl(&["kill", "-s", "KILL", COMPOSITOR]).0);
+        systemd.wait_for("another compositor", || {
+            let new = systemd.show(COMPOSITOR, "MainPID");
+            new != "0" && new != old && systemd.is_active(COMPOSITOR)
+        });
+        assert_eq!(
+            systemd.show(SESSION, "ActiveEnterTimestampMonotonic"),
+            since
+        );
+        assert_eq!(pids(), had, "they went on");
+
+        // Somebody has it started again, and the session with it.
+        assert!(systemd.ctl(&["restart", COMPOSITOR]).0);
+        for unit in [SESSION, "graphical-session.target", "enabled.service"] {
+            systemd.wait_for(unit, || systemd.is_active(unit));
+        }
+        assert!(systemd.ctl(&["start", "portal.service"]).0, "{login}");
+
+        // And it ends by itself.
+        assert!(systemd.ctl(&["kill", "-s", "TERM", COMPOSITOR]).0);
+        for unit in [
+            SESSION,
+            "graphical-session.target",
+            "graphical-session-pre.target",
+            "portal.service",
+            "enabled.service",
+            "icedtea-shell.service",
+            COMPOSITOR,
+        ] {
+            systemd.wait_for(unit, || systemd.show(unit, "ActiveState") == "inactive");
+        }
+        assert!(!systemd.ctl(&["start", "portal.service"]).0, "it is over");
+    }
+}

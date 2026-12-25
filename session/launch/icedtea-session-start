@@ -25,8 +25,9 @@ systemctl --user --quiet is-active icedtea-session.target || {
     # The word of the logout that ended the last one, which may have been in this same login. The
     # daemon would take the new compositor for the last one, back after a crash.
     rm -f "$XDG_RUNTIME_DIR/icedtea-session-Quit.lock" || true
-    # One that runs already reads neither again. It is started when somebody asks it.
-    systemctl --user --no-block try-restart xdg-desktop-portal.service || true
+    # One that is left over reads neither again. Whoever asks for it starts it, and only once
+    # the session is there: it cannot be restarted here.
+    systemctl --user --no-block stop xdg-desktop-portal.service || true
 }
 
 # What the last session gave up on starts with a clean count: a compositor that

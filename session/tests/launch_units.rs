@@ -70,7 +70,9 @@ fn the_target_pulls_in_every_component() {
         target
             .lines()
             .any(|line| line == "Requires=icedtea-compositor.service")
-            && !target.lines().any(|line| line.starts_with("BindsTo=")),
+            && !target
+                .lines()
+                .any(|line| line.starts_with("BindsTo=") && line.contains("icedtea")),
         "the session target must need the compositor, and outlive its crash"
     );
     for unit in [
@@ -85,6 +87,23 @@ fn the_target_pulls_in_every_component() {
             target.contains(&format!("Wants={unit}")),
             "the session target must want {unit}"
         );
+    }
+}
+
+/// The portal starts in a graphical session only, which this has to be then. `launch_session.rs`
+/// has systemd do it.
+#[test]
+fn the_target_is_a_graphical_session() {
+    let target =
+        std::fs::read_to_string(units_dir().join("icedtea-session.target")).expect("target file");
+    for line in [
+        "BindsTo=graphical-session.target",
+        "Before=graphical-session.target",
+        "PropagatesStopTo=graphical-session.target",
+        "Wants=graphical-session-pre.target",
+        "After=graphical-session-pre.target",
+    ] {
+        assert!(target.lines().any(|found| found == line), "{line}");
     }
 }
 

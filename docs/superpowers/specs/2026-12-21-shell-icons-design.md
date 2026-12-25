@@ -398,7 +398,8 @@ order reversed. The B3 review loop is not interrupted for it.
   whenever the shell gets to the bus, on threads of their own: nothing of ours
   waits for them, and a `gsettings` that does not end is ended. The portal
   finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
-  gives to the user manager for as long as the session is there.
+  gives to the user manager for as long as the session is there, and it starts
+  only within `graphical-session.target`, which `icedtea-session.target` binds.
 
 ## Testing
 
