@@ -9,7 +9,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use icedtea_contract::Rectangle;
+use icedtea_contract::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry, ClipKind, Rectangle};
 use icedtea_harness::{Compositor, TestClient, VirtualKeyboardClient, VirtualPointerClient};
 
 mod support;
@@ -19,6 +19,24 @@ const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
 const ESCAPE: u32 = 1;
+const Z: u32 = 44;
+
+/// A clipboard with one text in its history, for the popover to search in.
+struct Clipboard;
+
+#[zbus::interface(name = "org.icedtea.Clipboard")]
+impl Clipboard {
+    fn get_history(&self) -> Vec<ClipEntry> {
+        vec![ClipEntry {
+            id: 7,
+            kind: ClipKind::Text,
+            preview: "a text".to_owned(),
+            mime: "text/plain".to_owned(),
+            pinned: false,
+            source_app: None,
+        }]
+    }
+}
 
 /// It ends with the test.
 struct Killed(Child);
@@ -110,11 +128,13 @@ impl Desktop {
 
 /// A press outside the menu closes it, and is one on whatever it is on besides. Any button does
 /// so, on either output, and also where the menu has its shadow. What begins in the menu does
-/// not, nor does the wheel. The clipboard's popover closes for a press on the bar as well.
+/// not, nor does the wheel. The clipboard's popover closes for a press on the bar as well. A click
+/// on the button of the one while the other is open has them change places, and the one that
+/// opens has the keyboard.
 // Mutation checks: have no signal; go by the left button alone; take the shadow for the menu; go
 // by the release; have a press on Start close it as well; leave the popover to its client; have
 // a second button close it while the first is held; have the signal for a press in the menu, or
-// in a menu of it.
+// in a menu of it; close the menu with the press on the clipboard's button, or not at all.
 #[test]
 fn a_press_outside_the_menu_closes_it() {
     let Some(bus) = private_bus::spawn() else {
@@ -122,6 +142,11 @@ fn a_press_outside_the_menu_closes_it() {
         return;
     };
     private_bus::point_session_bus_at(&bus.address);
+    let _clipboard = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .and_then(|builder| builder.serve_at(CLIP_PATH, Clipboard))
+        .and_then(|builder| builder.name(CLIP_BUS_NAME))
+        .and_then(zbus::blocking::connection::Builder::build)
+        .expect("a clipboard");
     let home = TempDir::new("outside");
     let apps = home.path().join("applications");
     std::fs::create_dir_all(&apps).expect("a dir");
@@ -265,4 +290,45 @@ fn a_press_outside_the_menu_closes_it() {
         std::thread::sleep(Duration::from_millis(500));
         assert!(!is_there(&mut it), "{case}: it is there again");
     }
+    // Or the next menu seems to be there before it is.
+    it.assert_closed("the popover");
+
+    let has_text = |_: &mut Desktop| {
+        std::fs::read_to_string(&popover).is_ok_and(|it| it.contains("history_open_7"))
+    };
+    for held in [30, 30, 800] {
+        let case = format!("the clipboard's button for {held} ms");
+        it.open(start, &case);
+        it.go(clip);
+        it.button(LEFT, true);
+        std::thread::sleep(Duration::from_millis(held));
+        it.button(LEFT, false);
+        it.wait(&case, has_text);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(has_text(&mut it), "{case}: the popover stays");
+        // The search has it, and finds nothing.
+        keyboard.key_press(Z);
+        it.wait("the search", |it| !has_text(it));
+        assert!(is_there(&mut it), "{case}: the popover is there");
+
+        it.click(LEFT, start);
+        it.wait("Start", |it| !is_there(it));
+        it.assert_open("Start with the popover open");
+        // The menu has it, and there is nothing beneath.
+        keyboard.key_press(ESCAPE);
+        it.assert_closed("Escape");
+        assert!(!is_there(&mut it), "{case}: the popover is there again");
+
+        // Nor is the menu there still, beneath the popover.
+        it.open(start, &case);
+        it.click(LEFT, clip);
+        it.wait(&case, has_text);
+        std::thread::sleep(Duration::from_millis(300));
+        it.click(LEFT, clip);
+        it.assert_closed(&case);
+    }
+    // This opens no popover.
+    it.open(start, "the clipboard's button");
+    it.click(RIGHT, clip);
+    it.assert_closed("the clipboard's button");
 }

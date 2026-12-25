@@ -20,7 +20,7 @@ use icedtea_ui::view::builders::{
 };
 use icedtea_ui::view::{Cmd, InboxSender, View};
 use icedtea_ui::widgets::{Orientation, Policy};
-use icedtea_ui::window::pointer::BTN_MIDDLE;
+use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE};
 use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
@@ -355,7 +355,8 @@ pub enum Msg {
     /// the [`Self::BarPressed`] of the same press.
     OpenerPressed(Opener),
     /// A button went down anywhere on the bar. What is open closes, unless this was on its own
-    /// opener. The press does what it does besides.
+    /// opener. The press does what it does besides. On the clipboard's button it leaves the menu
+    /// to [`Self::PopoverOpened`].
     BarPressed,
     /// A pinned-but-not-running taskbar button was clicked: launch the app
     /// through the same compositor `spawn_app` path the launcher uses.
@@ -508,7 +509,10 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::BarPressed => {
             let on = m.pressed_opener.take();
-            if m.launcher_open && on != Some(Opener::Start) {
+            // The menu had the keyboard, and as it goes a window gets that. The compositor takes
+            // the user to be in that window then, and lets the bar open no popover that takes the
+            // keyboard, with the click that is still to come.
+            if m.launcher_open && on.is_none() {
                 toggle_launcher(m);
             }
             match m.open_popover.filter(|_| on != Some(Opener::Clip)) {
@@ -572,6 +576,10 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::PopoverOpened(key) => {
             m.open_popover = Some(key);
             m.open_popover_cell.set(Some(key));
+            // Not before: see `Msg::BarPressed`.
+            if m.launcher_open {
+                toggle_launcher(m);
+            }
             // The popover has the keyboard: typing searches from the start.
             Cmd::FocusId(CLIP_SEARCH.to_owned())
         }
@@ -1014,7 +1022,11 @@ fn clip_button(m: &PanelModel) -> View<Msg> {
     let view = view
         .tooltip("Clipboard")
         .id("clip")
-        .on_pointer_down(|_, _| Msg::OpenerPressed(Opener::Clip))
+        // No other button clicks it.
+        .on_pointer_down_with_button(|_, _, button| match button {
+            BTN_LEFT => Msg::OpenerPressed(Opener::Clip),
+            _ => Msg::BarPressed,
+        })
         .on_click(Msg::ClipButtonClicked);
     if m.open_popover.is_some() {
         view.class("active")
@@ -2860,7 +2872,7 @@ mod tests {
             ),
             (
                 vec![Msg::OpenerPressed(Opener::Clip), Msg::BarPressed],
-                false,
+                true,
                 true,
             ),
         ] {
@@ -2868,8 +2880,8 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             m.launcher_ctl = Some(tx);
             let case = format!("{presses:?}");
-            let _ = update(&mut m, Msg::StartClicked);
             let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
+            let _ = update(&mut m, Msg::StartClicked);
             assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
             for press in presses {
                 let _ = update(&mut m, press);
@@ -2886,6 +2898,30 @@ mod tests {
                 !rx.try_iter().any(|ctl| ctl != LauncherCtl::Close),
                 "{case}"
             );
+        }
+    }
+
+    /// Not before the popover asked for the keyboard: it would not get it.
+    // Mutation checks: close it with the press; leave it open; open it with the popover.
+    #[test]
+    fn the_menu_closes_once_the_popover_is_there() {
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        let _ = update(&mut m, Msg::StartClicked);
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+        let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+        let _ = update(&mut m, Msg::BarPressed);
+        let opens = update(&mut m, Msg::ClipButtonClicked);
+        assert!(matches!(opens, Cmd::OpenPopup { .. }));
+        assert!(m.launcher_open && rx.try_recv().is_err());
+        for (key, closes) in [
+            (1, Ok(LauncherCtl::Close)),
+            (2, Err(std::sync::mpsc::TryRecvError::Empty)),
+        ] {
+            let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(key)));
+            assert!(!m.launcher_open);
+            assert_eq!(rx.try_recv(), closes);
         }
     }
 
