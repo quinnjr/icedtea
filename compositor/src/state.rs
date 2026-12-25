@@ -17,7 +17,9 @@ use std::sync::PoisonError;
 
 use std::time::Instant;
 
-use icedtea_contract::{AltTabState, Event, Rectangle, SeqEvent, WindowId};
+use icedtea_contract::{
+    AltTabState, Event, Rectangle, SETTINGS_APP_ID, SETTINGS_PAGES, SeqEvent, WindowId,
+};
 use icedtea_icons::entry;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
@@ -6509,6 +6511,29 @@ impl State {
         Some((terminal, words))
     }
 
+    /// Launch the app of this id, with `args` after its own. Whether it was.
+    fn spawn_app(&self, app_id: &str, args: &[&str]) -> bool {
+        let Some(entry) = self.lookup_app_exec(app_id) else {
+            tracing::warn!(%app_id, "SpawnApp: unknown or hidden app id; spawning nothing");
+            return false;
+        };
+        let Some((program, mut words)) = self.launch_argv(&entry) else {
+            tracing::warn!(
+                %app_id,
+                "SpawnApp: unparseable Exec or terminal; spawning nothing"
+            );
+            return false;
+        };
+        words.extend(args.iter().map(|&arg| arg.to_owned()));
+        match spawn_reaped(&program, &words) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
+                false
+            }
+        }
+    }
+
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
         use crate::dbus::DbCommand;
         match cmd {
@@ -6593,32 +6618,21 @@ impl State {
                 // (no-shell) `parse_spawn_argv` + `Command::spawn` path as a
                 // config keybinding. An unknown id or an unparseable `Exec`
                 // replies `false` having spawned nothing.
-                let ok = match self.lookup_app_exec(&app_id) {
-                    Some(entry) => match self.launch_argv(&entry) {
-                        Some((program, args)) => match spawn_reaped(&program, &args) {
-                            Ok(()) => true,
-                            Err(e) => {
-                                tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
-                                false
-                            }
-                        },
-                        None => {
-                            tracing::warn!(
-                                %app_id,
-                                "SpawnApp: unparseable Exec or terminal; spawning nothing"
-                            );
-                            false
-                        }
-                    },
+                let _ = reply.send(self.spawn_app(&app_id, &[]));
+                return Some(());
+            }
+            DbCommand::OpenSettings { page, reply } => {
+                // What crosses the bus is a name out of our own list, or nothing.
+                let known = SETTINGS_PAGES.iter().find(|it| it.name == page);
+                let is_opened = match known {
+                    Some(page) => self.spawn_app(SETTINGS_APP_ID, &["--page", page.name]),
+                    None if page.is_empty() => self.spawn_app(SETTINGS_APP_ID, &[]),
                     None => {
-                        tracing::warn!(
-                            %app_id,
-                            "SpawnApp: unknown or hidden app id; spawning nothing"
-                        );
+                        tracing::warn!(%page, "OpenSettings: there is no such page");
                         false
                     }
                 };
-                let _ = reply.send(ok);
+                let _ = reply.send(is_opened);
                 return Some(());
             }
             DbCommand::InjectTouchDown {

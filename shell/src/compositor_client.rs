@@ -23,6 +23,8 @@ use crate::taskbar::CompositorUpdate;
 /// test: if the literals disagree, the proxy call reaches no method and
 /// every launch silently reports `false`.
 const SPAWN_APP_MEMBER: &str = "SpawnApp";
+/// The same for `CompositorCommands::open_settings`.
+const OPEN_SETTINGS_MEMBER: &str = "OpenSettings";
 
 /// Spawn the signal worker. It seeds with `GetState`, then forwards every
 /// `org.icedtea.Compositor` signal as a [`CompositorUpdate`] until the bus drops.
@@ -247,6 +249,9 @@ pub trait CompositorCommands {
     /// unknown id, an unparseable `Exec`, a spawn failure, or a dead bus) --
     /// never panics: this runs on the panel's loop thread.
     fn spawn_app(&self, app_id: &str) -> bool;
+    /// Launch the settings app on the page of this name, or on none in particular for an empty
+    /// one, via the compositor's `OpenSettings`. The answer is as `spawn_app`'s.
+    fn open_settings(&self, page: &str) -> bool;
 }
 
 /// Issues `org.icedtea.Compositor` commands from the panel's loop thread.
@@ -259,6 +264,30 @@ impl CompositorProxy {
     pub fn new() -> zbus::Result<Self> {
         Ok(CompositorProxy {
             conn: icedtea_bus::Connection::session()?,
+        })
+    }
+
+    /// Call a `member` that starts something, and says whether it did. Every failure -- no bus,
+    /// rejected call, bad body -- is `false`, never a panic on this foreign (panel loop) thread,
+    /// and is logged with its kind first.
+    fn launch(&self, member: &str, what: &str) -> bool {
+        let answer = self.conn.call_method(
+            Some(COMPOSITOR_BUS_NAME),
+            COMPOSITOR_PATH,
+            Some(COMPOSITOR_IFACE),
+            member,
+            &(what,),
+        );
+        let msg = match answer {
+            Ok(msg) => msg,
+            Err(err) => {
+                tracing::warn!(?err, member, what, "the call failed; collapsing to false");
+                return false;
+            }
+        };
+        msg.body().deserialize::<bool>().unwrap_or_else(|err| {
+            tracing::warn!(?err, member, what, "no such answer; collapsing to false");
+            false
         })
     }
 
@@ -298,36 +327,11 @@ impl CompositorCommands for CompositorProxy {
             &(id,),
         );
     }
-    // The wire member is `SpawnApp` (see `focus_window`'s comment), and
-    // unlike the fire-and-forget commands above this one reads the reply:
-    // every failure -- no bus, rejected call, bad body -- is `false`, never
-    // a panic on this foreign (panel loop) thread. Each collapse is logged
-    // with its kind first, so a silent `false` never hides which leg failed.
     fn spawn_app(&self, app_id: &str) -> bool {
-        let msg = match self.conn.call_method(
-            Some(COMPOSITOR_BUS_NAME),
-            COMPOSITOR_PATH,
-            Some(COMPOSITOR_IFACE),
-            SPAWN_APP_MEMBER,
-            &(app_id,),
-        ) {
-            Ok(msg) => msg,
-            Err(err) => {
-                tracing::warn!(?err, app_id, "SpawnApp call failed; collapsing to false");
-                return false;
-            }
-        };
-        match msg.body().deserialize::<bool>() {
-            Ok(ok) => ok,
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    app_id,
-                    "SpawnApp reply decode failed; collapsing to false"
-                );
-                false
-            }
-        }
+        self.launch(SPAWN_APP_MEMBER, app_id)
+    }
+    fn open_settings(&self, page: &str) -> bool {
+        self.launch(OPEN_SETTINGS_MEMBER, page)
     }
 }
 
@@ -359,5 +363,6 @@ mod tests {
     #[test]
     fn spawn_app_member_matches_the_compositor_interface() {
         assert_eq!(SPAWN_APP_MEMBER, "SpawnApp");
+        assert_eq!(OPEN_SETTINGS_MEMBER, "OpenSettings");
     }
 }

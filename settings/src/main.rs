@@ -11,6 +11,8 @@ use icedtea_settings::app::{MIN_SIZE, Msg, SettingsModel, WIDE_PX, update, view}
 use icedtea_settings::ipc;
 use icedtea_settings::model::load;
 use icedtea_settings::outputs::pump::OutputsPump;
+use icedtea_settings::pages::{PageId, page_from_env};
+use icedtea_settings::single::{self, Start, page_from_args};
 use icedtea_settings::style;
 use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::text::FontDatabase;
@@ -33,6 +35,20 @@ fn main() {
         )
         .init();
 
+    let (inbox, tx) = match Inbox::new() {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!(%err, "cannot create the inbox");
+            std::process::exit(1);
+        }
+    };
+    let page = page_from_args(std::env::args()).or_else(page_from_env);
+    // Before there is anything to see.
+    let found_by = match single::start(None, page, tx.clone()) {
+        Start::Window(found_by) => found_by,
+        Start::HandedOver => return,
+    };
+
     let spec = SurfaceSpec {
         role: Role::Toplevel,
         size: SIZE,
@@ -51,13 +67,6 @@ fn main() {
 
     window.set_min_size(MIN_SIZE);
 
-    let (inbox, tx) = match Inbox::new() {
-        Ok(pair) => pair,
-        Err(err) => {
-            tracing::error!(%err, "cannot create the inbox");
-            std::process::exit(1);
-        }
-    };
     let seed_tx = tx.clone();
     let seen_tx = tx.clone();
     let workers = ipc::spawn(tx);
@@ -109,13 +118,7 @@ fn main() {
 
     let mut model =
         SettingsModel::with_loaded(registry, loaded, workers.handles()).with_outputs(pump.clone());
-    // The page the window opens on (P2-D8/P4-D9): a debug/test affordance
-    // with the same role as `gallery --widget`, letting a rest-state gate
-    // photograph one page without synthesising a switcher click. An unknown
-    // or unset name falls back to the first page rather than failing to
-    // start — an environment variable is untrusted input.
-    model.page = icedtea_settings::pages::page_from_env()
-        .unwrap_or(icedtea_settings::pages::PageId::Appearance);
+    model.page = page.unwrap_or(PageId::Appearance);
     let mut is_narrow = model.is_narrow;
     let mut app = App::new(model, update, view)
         .with_inbox(inbox)
@@ -134,6 +137,8 @@ fn main() {
         app = app.on_fd(id, move || pump.drain());
     }
     let outcome = app.run(window);
+    // One that is started from now on has a window of its own.
+    drop(found_by);
     // Apply is asynchronous: closing the window immediately after clicking it
     // used to exit while the reload worker was still inside its `redb` write,
     // and the edit was lost with no message at all. This waits, bounded, for

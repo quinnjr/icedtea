@@ -74,7 +74,8 @@ pub trait SearchProvider {
 
 /// Merge and rank results from every provider: score desc, files last, weight desc,
 /// kind tie-rank ([`ProviderKind`] order), case-insensitive title, id. The weight of
-/// a file is not one that compares to an app's.
+/// a file is not one that compares to an app's. The settings app comes after its pages of the same
+/// score, however much it is used: it has their words among its own, and they say where.
 pub fn rank_results(mut results: Vec<SearchResult>) -> Vec<SearchResult> {
     results.sort_by(|a, b| {
         b.score
@@ -85,6 +86,15 @@ pub fn rank_results(mut results: Vec<SearchResult>) -> Vec<SearchResult> {
             .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
             .then(a.id.cmp(&b.id))
     });
+    let is_settings = |it: &SearchResult| it.kind == ProviderKind::App && it.id == SETTINGS_APP_ID;
+    if let Some(app) = results.iter().position(is_settings) {
+        let score = results[app].score;
+        let is_page = |it: &SearchResult| it.kind == ProviderKind::Settings && it.score == score;
+        if let Some(last) = results.iter().rposition(is_page).filter(|last| *last > app) {
+            // By whether it is one, in the order that there is otherwise.
+            results[app..=last].sort_by_key(|it| !is_page(it));
+        }
+    }
     results
 }
 
@@ -770,7 +780,8 @@ mod tests {
             let ranked = rank_results(all.concat()).into_iter();
             ranked.take(5).map(|result| result.title).collect()
         };
-        let table: [(&str, &[&str]); 12] = [
+        let table: [(&str, &[&str]); 13] = [
+            ("monitor", &["Displays", "icedtea Settings"]),
             (
                 "browser",
                 &[
@@ -845,6 +856,36 @@ mod tests {
         for (query, expected) in table {
             assert_eq!(find(query), expected, "{query}");
         }
+    }
+
+    /// Its use does not bring the settings app before the page that was asked for, and no other app
+    /// loses its place to that.
+    // Mutation checks: leave the settings app where its weight has it; have it after each page.
+    #[test]
+    fn a_settings_page_comes_before_the_settings_app() {
+        let result = |kind, id: &str, score, weight| SearchResult {
+            kind,
+            id: id.to_string(),
+            title: id.to_string(),
+            subtitle: None,
+            score,
+            weight,
+        };
+        let order = |results| -> Vec<String> {
+            let ranked = rank_results(results).into_iter();
+            ranked.map(|result| result.id).collect()
+        };
+        let all = |app, page| {
+            vec![
+                result(ProviderKind::App, SETTINGS_APP_ID, app, 9),
+                result(ProviderKind::App, "most-used", app, 20),
+                result(ProviderKind::App, "unused", app, 0),
+                result(ProviderKind::Settings, "displays", page, 0),
+            ]
+        };
+        let (own, page) = (SETTINGS_APP_ID, "displays");
+        assert_eq!(order(all(250, 250)), ["most-used", page, own, "unused"]);
+        assert_eq!(order(all(300, 25)), ["most-used", own, "unused", page]);
     }
 
     #[test]

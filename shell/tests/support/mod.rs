@@ -104,6 +104,9 @@ impl CompositorCommands for MockWm {
             .push(app_id.to_string());
         true
     }
+    fn open_settings(&self, page: &str) -> bool {
+        self.spawn_app(&format!("settings:{page}"))
+    }
 }
 
 /// A recording `ClipCommands`, shared with the panel's thread.

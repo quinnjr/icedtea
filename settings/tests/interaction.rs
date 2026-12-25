@@ -110,6 +110,112 @@ impl RecordingCompositor {
     }
 }
 
+/// The compositor's part in having the settings window at the front: which windows there are, and
+/// which it was to focus.
+struct Windows(std::sync::mpsc::Sender<u32>);
+
+#[zbus::interface(name = "org.icedtea.Compositor")]
+impl Windows {
+    fn get_state(&self) -> icedtea_contract::Snapshot {
+        let window = |id, app_id: &str| icedtea_contract::WindowInfo {
+            id: icedtea_contract::WindowId(id),
+            app_id: app_id.to_owned(),
+            title: String::new(),
+            pid: 0,
+            workspace: 0,
+            geometry: icedtea_contract::Rectangle {
+                x: 0,
+                y: 0,
+                width: 9,
+                height: 9,
+            },
+            maximized: false,
+            minimized: false,
+            fullscreen: false,
+            focused: false,
+            attention: false,
+        };
+        icedtea_contract::Snapshot {
+            windows: vec![
+                window(3, "foot"),
+                window(7, icedtea_contract::SETTINGS_APP_ID),
+            ],
+            seq: 1,
+            workspaces: Vec::new(),
+            active_workspace: 0,
+            ime_active: false,
+            keyboard_layout: None,
+            shortcuts_inhibited: false,
+            cursor_visible: false,
+            cursor_pos: None,
+            touch_active: false,
+        }
+    }
+
+    fn focus_window(&self, id: u32) {
+        let _ = self.0.send(id);
+    }
+}
+
+/// Settings that are started while there is a window of them show their page in that one, where
+/// what is not applied stays, and bring it to the front.
+// Mutation checks: have `is_shown_elsewhere` not ask; do not bring it forward; start without
+// looking for another; keep the page in `show_page`.
+#[test]
+fn settings_started_again_are_the_window_there_is() {
+    let Some(bus) = PrivateBus::spawn() else {
+        eprintln!("LEXSKIP: settings_started_again_are_the_window_there_is, no dbus-daemon");
+        return;
+    };
+    let (tx, focused) = std::sync::mpsc::channel();
+    let _service = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .name(COMPOSITOR_BUS_NAME)
+            .serve_at(COMPOSITOR_PATH, Windows(tx)),
+    )
+    .expect("build the service");
+    let mut driver = SettingsDriver::open_on_bus(TEST_THEME, "behavior", Some(&bus.address));
+    let switch = driver.alloc("behavior_raise_on_focus");
+    driver.click(switch.x + switch.w / 2, switch.y + switch.h / 2);
+    driver.wait_shown("apply", true);
+    assert!(driver.unsaved());
+
+    let again = |args: &[&str]| {
+        let mut again = Command::new(env!("CARGO_BIN_EXE_icedtea-settings"))
+            .args(args)
+            // It has no need of a display.
+            .env("WAYLAND_DISPLAY", "none")
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("it starts");
+        let deadline = Instant::now() + REACT;
+        loop {
+            if let Some(status) = again.try_wait().expect("it is ours") {
+                break status.success();
+            }
+            if Instant::now() > deadline {
+                let _ = again.kill();
+                let _ = again.wait();
+                panic!("it is still there");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    assert!(again(&["--page", "workspaces"]));
+    assert_eq!(focused.recv_timeout(REACT), Ok(7));
+    driver.wait_shown("workspaces", true);
+    driver.wait_shown("behavior_raise_on_focus", false);
+    assert!(driver.unsaved(), "what is not applied is still there");
+
+    // With no page, or one that there is not, it is where it was.
+    for args in [&[][..], &["--page", "nonsense"]] {
+        assert!(again(args));
+        assert_eq!(focused.recv_timeout(REACT), Ok(7));
+    }
+    assert!(driver.is_shown("workspaces"));
+}
+
 /// Contract §2.8: Apply reaches `ReloadConfig`.
 ///
 /// This is the sole end-to-end Apply->ReloadConfig proof. It skips visibly

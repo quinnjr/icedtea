@@ -25,12 +25,16 @@ pub const SESSION_CLI_ANSWER: &str = "icedtea-session answers: ";
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
 /// The app id of the settings app, by which its windows are known.
+/// It is its name on the bus too, and that of the interface it has there.
 pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
+/// Where the settings app has that, with `ShowPage(s)->(b)`: a [`SettingsPage::name`], or nothing
+/// for the page it is on.
+pub const SETTINGS_PATH: &str = "/org/icedtea/Settings";
 
 /// A page of the settings app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingsPage {
-    /// What `$ICEDTEA_SETTINGS_PAGE` calls it. It stays when the title changes.
+    /// What `icedtea-settings --page` calls it. It stays when the title changes.
     pub name: &'static str,
     /// What users see.
     pub title: &'static str,
@@ -133,6 +137,8 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// * `11` -- the `PressedOutside` signal, for each press of a pointer button on a window or the
 ///   desktop.
 /// * `12` -- the `StartMenuRequested` signal, for the shortcut that opens and closes the menu.
+/// * `13` -- `OpenSettings(s)->(b)`: like `SpawnApp` of the settings app, on the page with this
+///   [`SettingsPage::name`], or on none in particular for an empty one.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -140,7 +146,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 12;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 13;
 
 /// What the lock screen of a locked session is doing, as `LockScreen` tells it.
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides

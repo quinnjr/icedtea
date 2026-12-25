@@ -22,6 +22,9 @@ impl CompositorCommands for Wm {
         self.0.borrow_mut().push(id.to_string());
         true
     }
+    fn open_settings(&self, page: &str) -> bool {
+        self.spawn_app(&format!("settings:{page}"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -549,7 +552,7 @@ fn check_keys(events: &[Event]) -> Result<(), String> {
     let is_it = match (&marked, &opened) {
         // Each page of the settings is in the one app.
         (Some(marked), Some(opened)) if marked.starts_with("settings_") => {
-            opened == "org.icedtea.Settings"
+            opened.starts_with("settings:")
         }
         (Some(marked), Some(opened)) => marked.ends_with(&format!("_{opened}")),
         (None, None) => true,

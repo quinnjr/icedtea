@@ -23,7 +23,9 @@ mod support;
 
 use icedtea_compositor::state::State;
 use icedtea_registry_schema::default_config;
-use support::{assert_quiescent, seed_touch_entry, spawn_app, tmpdir, wait_for};
+use support::{
+    assert_quiescent, open_settings, seed_touch_entry, spawn_app, tmpdir, wait_for, write_entry,
+};
 
 fn state_with_app_dir(dir: &std::path::Path) -> State {
     let (tx, _rx) = crossbeam_channel::unbounded();
@@ -56,6 +58,32 @@ fn spawn_app_known_id_spawns_entry_exec() {
     assert!(ok, "known app id must reply true");
 
     wait_for(&sentinel);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The settings app is told which page it is to show, by a name that is known, and by nothing else.
+// Mutation checks: launch it without its page; take each name.
+#[test]
+fn the_settings_open_on_a_page_that_there_is() {
+    let dir = tmpdir("settings");
+    // It writes down its arguments.
+    let entry = format!(
+        "[Desktop Entry]\nName=Settings\nExec=sh -c 'printf %%s \"$*\" >{0}.new; mv {0}.new {0}' sh\n",
+        dir.join("args").display()
+    );
+    write_entry(&dir, icedtea_contract::SETTINGS_APP_ID, &entry);
+    let mut state = state_with_app_dir(&dir);
+    for (page, args) in [("displays", "--page displays"), ("", "")] {
+        assert!(open_settings(&mut state, page), "{page:?}");
+        wait_for(&dir.join("args"));
+        let given = std::fs::read_to_string(dir.join("args")).expect("what it was started with");
+        assert_eq!(given, args);
+        std::fs::remove_file(dir.join("args")).expect("it is there");
+    }
+    for page in ["Displays", "../displays", "displays --x"] {
+        assert!(!open_settings(&mut state, page), "{page:?}");
+    }
+    assert_quiescent("no page, no launch", || !dir.join("args").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
