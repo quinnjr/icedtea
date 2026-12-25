@@ -2577,10 +2577,12 @@ fn event_kind_all_lists_twenty_one_kinds() {
     // iterates ALL.
     //
     // M6 appends six drag-and-drop kinds after `PointerUp` (same ratchet):
-    // 21 → 27, earlier indices unmoved. B3 appends `Hover` (27 → 28).
+    // 21 → 27, earlier indices unmoved. B3 appends `Hover` (27 → 28), and
+    // the shortcut recorder `KeyReleased` (28 → 29).
     use icedtea_ui::view::EventKind;
-    assert_eq!(EventKind::ALL.len(), 28);
+    assert_eq!(EventKind::ALL.len(), 29);
     assert_eq!(EventKind::ALL[27], EventKind::Hover);
+    assert_eq!(EventKind::ALL[28], EventKind::KeyReleased);
     for kind in [
         EventKind::PointerDown,
         EventKind::PointerMotion,

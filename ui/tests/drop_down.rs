@@ -395,7 +395,7 @@ fn the_page_and_the_window_close_the_list() {
         keysyms::KEY_Page_Down,
         keysyms::KEY_Return,
     ]
-    .map(|key| Key(key));
+    .map(Key);
     let seen = run(page, &[open(page), down.clone(), down, up, enter]);
     assert_eq!(seen.told, ["Chosen(7)"]);
 

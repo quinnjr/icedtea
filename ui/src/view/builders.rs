@@ -1381,6 +1381,7 @@ mod tests {
             widget::<Msg>(Kind::Scale).on_value_changed(|v| Msg::Value(v as u64)),
             widget::<Msg>(Kind::ScrolledWindow).on_scrolled(|v| Msg::Value(v as u64)),
             widget::<Msg>(Kind::Entry).on_key(|_| Some(Msg::Clicked)),
+            widget::<Msg>(Kind::Entry).on_key_released(|_| Some(Msg::Clicked)),
             // M6: the six drag-and-drop kinds, each with its setter.
             widget::<Msg>(Kind::Box).on_drag_start(Msg::Clicked),
             widget::<Msg>(Kind::Box).on_drag_enter(Msg::Clicked),
@@ -1405,7 +1406,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(
             sorted.len(),
-            25,
+            26,
             "two setters bound the same EventKind: {bound:?}"
         );
 
