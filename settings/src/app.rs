@@ -3781,6 +3781,14 @@ pub(crate) mod tests {
         let shipped = std::sync::Arc::new(m.model.working.clone());
         let result = Ok((ReloadOutcome::Reloaded, Vec::new()));
         assert!(quits(&update(&mut m, Msg::Applied { shipped, result })));
+
+        // Only a display is to be applied, so that no answer about a save takes it back.
+        let (mut m, _workers) = test_model();
+        edit_display(&mut m);
+        m.fail(Failure::Chooser, "no chooser");
+        update(&mut m, Msg::CloseAsked);
+        update(&mut m, Msg::CloseApplied);
+        assert!(m.failures.is_empty());
     }
 
     /// The small picture of the wallpaper is made elsewhere, for each wallpaper once: not again
