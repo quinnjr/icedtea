@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use icedtea_bus::{Connection, MessageIterator};
-use icedtea_registry::bus::connect;
+use icedtea_registry::bus::connect_shared;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use icedtea_ui::view::InboxSender;
@@ -260,7 +260,7 @@ fn open_file_inner(
     current: Option<&std::path::Path>,
     address: Option<&str>,
 ) -> Result<PortalOutcome, String> {
-    let conn = connect(bus_at(address), PORTAL_CALL_TIMEOUT)
+    let conn = connect_shared(bus_at(address), PORTAL_CALL_TIMEOUT)
         .map_err(|err| format!("No session bus for the file portal: {err}"))?;
     let unique = conn
         .unique_name()

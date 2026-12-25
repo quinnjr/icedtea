@@ -29,20 +29,33 @@ pub fn backoff(failures: u32) -> Duration {
 /// zbus has a limit for the calls only: a bus that accepts and then says nothing would be
 /// waited for until it is gone.
 ///
+/// For what serves. What only asks and listens takes less with [`connect_shared`].
+///
 /// # Errors
 ///
 /// When there is no such bus, or it does not answer in time (see [`is_timeout`]).
 pub fn connect(builder: Builder<'static>, call: Duration) -> zbus::Result<Connection> {
-    connect_within(builder, call, PATIENCE)
+    connected(icedtea_bus::build(builder.method_timeout(call)), PATIENCE)
 }
 
-fn connect_within(
-    builder: Builder<'static>,
-    call: Duration,
+/// [`connect`], on the thread of all that only ask and listen (see [`icedtea_bus::build_shared`]).
+///
+/// # Errors
+///
+/// Those of [`connect`].
+pub fn connect_shared(builder: Builder<'static>, call: Duration) -> zbus::Result<Connection> {
+    connected(
+        icedtea_bus::build_shared(builder.method_timeout(call)),
+        PATIENCE,
+    )
+}
+
+fn connected(
+    build: impl Future<Output = zbus::Result<zbus::Connection>>,
     limit: Duration,
 ) -> zbus::Result<Connection> {
     // Dropped if it takes too long, and what there is of a connection with it.
-    let built = within(limit, icedtea_bus::build(builder.method_timeout(call)));
+    let built = within(limit, build);
     let built = built.unwrap_or_else(|| Err(std::io::Error::from(ErrorKind::TimedOut).into()));
     built.map(Connection::from)
 }
@@ -58,7 +71,7 @@ mod tests {
     use super::*;
 
     /// A bus that accepts and says nothing.
-    // Mutation check: wait for it without a limit.
+    // Mutation check: wait for either without a limit.
     #[test]
     fn a_bus_that_hangs_is_not_waited_for_for_ever() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -67,12 +80,16 @@ mod tests {
         let address = format!("unix:path={}", path.display());
         let (done, is_done) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
-            let builder = Builder::address(address.as_str());
+            let builder = || Builder::address(address.as_str());
             let limit = Duration::from_millis(200);
-            let connected = connect_within(builder, PATIENCE, limit);
-            let _ = done.send(connected.map(|_| ()));
+            let own = connected(icedtea_bus::build(builder()), limit);
+            let _ = done.send(own.map(drop));
+            let shared = connected(icedtea_bus::build_shared(builder()), limit);
+            let _ = done.send(shared.map(drop));
         });
-        let connected = is_done.recv_timeout(PATIENCE).expect("it gave up");
-        assert!(connected.is_err_and(|err| is_timeout(&err)));
+        for _ in 0..2 {
+            let connected = is_done.recv_timeout(PATIENCE).expect("it gave up");
+            assert!(connected.is_err_and(|err| is_timeout(&err)));
+        }
     }
 }

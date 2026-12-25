@@ -103,7 +103,7 @@ pub(crate) fn bus_at(address: Option<&str>) -> Builder<'static> {
 
 /// With a limit for connecting as well as for each call.
 fn connect(address: Option<&str>) -> zbus::Result<Connection> {
-    icedtea_registry::bus::connect(bus_at(address), RELOAD_CALL_TIMEOUT)
+    icedtea_registry::bus::connect_shared(bus_at(address), RELOAD_CALL_TIMEOUT)
 }
 
 #[cfg(test)]

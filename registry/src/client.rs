@@ -56,7 +56,7 @@ impl Registry {
     pub fn connect_in_time() -> Result<Registry, RegistryError> {
         Self::with_connections(|| {
             let builder = zbus::connection::Builder::session();
-            bus::connect(builder, bus::PATIENCE)
+            bus::connect_shared(builder, bus::PATIENCE)
         })
     }
 
