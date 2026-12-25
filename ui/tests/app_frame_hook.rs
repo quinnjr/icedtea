@@ -30,7 +30,7 @@ enum Msg {
 
 /// An app that is told to quit before its first frame has none, and does the rest of what it was
 /// told with that.
-// Mutation checks: paint once more; stop before the commands are done.
+// Mutation checks: paint once more; leave out the commands that come after the one to quit.
 #[test]
 fn an_app_that_quits_before_its_first_frame_shows_none() {
     let compositor = Compositor::spawn();
