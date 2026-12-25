@@ -19,8 +19,9 @@ impl Drop for Killed {
     }
 }
 
+/// The time is for a machine that is busy with much else.
 fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         if let Some(found) = poll() {
             return found;

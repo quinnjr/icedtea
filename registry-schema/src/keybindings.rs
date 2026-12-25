@@ -25,6 +25,10 @@ pub const POWER_KEY_BINDINGS: [(&str, &str); 3] = [
     ("spawn:icedtea-session hibernate", "XF86_Hibernate"),
 ];
 
+/// Opens and closes the start menu. No settings from before there were rows for removed
+/// shortcuts know of it, and so that they lack it says nothing.
+pub const START_MENU: &str = "start_menu";
+
 /// Action names are arbitrary (`snap:right`, `spawn:icedtea-session lock`), so
 /// the segment is percent-encoded — the grammar stays strict, the name stays
 /// lossless.
@@ -159,14 +163,15 @@ pub fn removed_before_unbound(stored: &[String]) -> Vec<(String, Value)> {
     if !stored.iter().any(|path| path.starts_with(&root)) {
         return Vec::new();
     }
-    let removed = unbound_defaults(stored);
+    let mut removed = unbound_defaults(stored);
+    removed.retain(|(path, _)| *path != path_for(START_MENU));
     let mut along = crate::appearance::specs();
     along.extend(crate::behavior::specs());
     let along_stored = along
         .iter()
         .filter(|spec| stored.iter().any(|path| path == spec.path));
-    let is_whole =
-        removed.len() * 2 <= default_bindings().len() || along_stored.count() * 2 >= along.len();
+    let is_whole = removed.len() * 2 <= early_default_bindings().len()
+        || along_stored.count() * 2 >= along.len();
     if is_whole { removed } else { Vec::new() }
 }
 
@@ -206,6 +211,8 @@ pub fn default_bindings() -> Vec<(String, KeyCombo)> {
         ));
     };
     add("close", &["SUPER"], "KEY_q");
+    // For a modifier key alone, that is once it is released with nothing else in between.
+    add(START_MENU, &[], "KEY_Super_L");
     add("fullscreen", &["SUPER"], "KEY_f");
     add("reload", &["SUPER", "SHIFT"], "KEY_r");
     add("quit", &["SUPER", "SHIFT"], "KEY_q");
@@ -228,6 +235,13 @@ pub fn default_bindings() -> Vec<(String, KeyCombo)> {
         add(action, &[], key);
     }
     out
+}
+
+/// [`default_bindings`] as of before there were rows for removed shortcuts.
+pub fn early_default_bindings() -> Vec<(String, KeyCombo)> {
+    let mut bindings = default_bindings();
+    bindings.retain(|(action, _)| action != START_MENU);
+    bindings
 }
 
 /// Dynamic domains are unregistered, so `specs()` is empty — present for a
@@ -314,10 +328,11 @@ mod tests {
         assert!(load(&reg).unwrap().contains_key("reload"));
     }
 
-    /// Mutation check: count every default that is missing as removed, or none.
+    /// Mutation check: count every default that is missing as removed, or none; count one that
+    /// there was not yet.
     #[test]
     fn what_an_earlier_version_stored_tells_removed_from_never_stored() {
-        let all: Vec<String> = default_bindings()
+        let all: Vec<String> = early_default_bindings()
             .iter()
             .map(|(a, _)| path_for(a))
             .collect();

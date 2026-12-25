@@ -1,0 +1,756 @@
+//! Resizing a window that has our title bar, by its edges: a real pointer on a real compositor.
+
+#[allow(dead_code)]
+#[path = "support/x11.rs"]
+mod x11;
+
+use icedtea_compositor::dbus::DbCommand;
+use icedtea_contract::{Rectangle, WindowId, WindowInfo};
+use icedtea_harness::{
+    Compositor, OutputChange, OutputManagerClient, PopupAnchor, PopupGravity, PopupSpec,
+    ScreencopyClient, SessionLockClient, TestClient, VirtualKeyboardClient, VirtualPointerClient,
+};
+use x11::*;
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::ConnectionExt as _;
+
+const LEFT: u32 = 0x110;
+const RIGHT: u32 = 0x111;
+const MIDDLE: u32 = 0x112;
+const KEY_ESC: u32 = 1;
+const TITLE_BAR: i32 = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+
+struct Desk {
+    pointer: VirtualPointerClient,
+    comp: Compositor,
+    size: (i32, i32),
+}
+
+impl Desk {
+    fn new() -> Self {
+        let comp = Compositor::spawn();
+        Desk {
+            pointer: VirtualPointerClient::spawn(&comp.socket),
+            size: comp.output_size(),
+            comp,
+        }
+    }
+
+    fn go(&mut self, (x, y): (i32, i32)) {
+        let (width, height) = (self.size.0 as u32, self.size.1 as u32);
+        self.pointer
+            .motion_absolute(f64::from(x), f64::from(y), width, height);
+        self.settle();
+    }
+
+    fn button(&mut self, button: u32, is_down: bool) {
+        self.pointer.button(button, is_down);
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        self.pointer.frame();
+        self.pointer.pump();
+        self.comp.settle();
+    }
+
+    /// Press the left button there, go on by `by`, and let go.
+    fn drag(&mut self, at: (i32, i32), by: (i32, i32)) {
+        self.go(at);
+        self.button(LEFT, true);
+        self.go((at.0 + by.0, at.1 + by.1));
+        self.button(LEFT, false);
+    }
+
+    fn window(&self, app_id: &str) -> WindowInfo {
+        let windows = self.comp.snapshot().windows;
+        let mut windows = windows.into_iter().filter(|w| w.app_id == app_id);
+        windows.next().expect("no such window")
+    }
+
+    fn frame(&self, app_id: &str) -> Rectangle {
+        self.window(app_id).geometry
+    }
+
+    fn id(&self, app_id: &str) -> WindowId {
+        self.window(app_id).id
+    }
+
+    fn send(&mut self, command: DbCommand) {
+        self.comp.send(command);
+        self.comp.settle();
+    }
+
+    /// Have the top left corner of the window be there, by its title bar.
+    fn place(&mut self, app_id: &str, (x, y): (i32, i32)) {
+        let at = self.frame(app_id);
+        self.drag((at.x + 100, at.y + 10), (x - at.x, y - at.y));
+        let now = self.frame(app_id);
+        assert_eq!((now.x, now.y), (x, y), "it is placed");
+    }
+
+    fn map(&mut self, app_id: &str) -> TestClient {
+        let window = TestClient::map_decorated_toplevel(&self.comp.socket, app_id, app_id);
+        self.comp.settle();
+        window
+    }
+}
+
+fn rectangle(x: i32, y: i32, width: i32, height: i32) -> Rectangle {
+    Rectangle {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// The middle of each side, just outside, and then the corners.
+fn spots(at: Rectangle) -> [((i32, i32), &'static str); 8] {
+    let (right, bottom) = (at.x + at.width, at.y + at.height);
+    let (across, down) = (at.x + at.width / 2, at.y + at.height / 2);
+    [
+        ((across, at.y - 1), "NResize"),
+        ((across, bottom), "SResize"),
+        ((at.x - 1, down), "WResize"),
+        ((right, down), "EResize"),
+        ((at.x - 3, at.y - 3), "NwResize"),
+        ((right + 2, at.y - 3), "NeResize"),
+        ((at.x - 3, bottom + 2), "SwResize"),
+        ((right + 2, bottom + 2), "SeResize"),
+    ]
+}
+
+/// Each side and corner takes the window along by its own edges, and shows so in the cursor from
+/// before it is pressed until it is let go of. The client gets none of it but the new size.
+/// Escape has the window as it was. The right and the middle button do nothing.
+// Mutation checks: swap two edges, or two cursors; leave the cursor to the focus change that comes
+// with leaving a client; leave it as the pointer goes on; take the right button; do not cancel;
+// show it to one who has hold of something else; do not look again as another button is let go of.
+#[test]
+fn every_side_and_corner_resizes_the_window() {
+    let mut desk = Desk::new();
+    let mut keyboard = VirtualKeyboardClient::spawn(&desk.comp.socket);
+    let mut client = desk.map("a.app");
+    desk.place("a.app", (300, 150));
+    let inside = |at: Rectangle| (at.x + at.width / 2, at.y + at.height / 2);
+    // What a client has hold of goes on over an edge.
+    let at = desk.frame("a.app");
+    desk.go(inside(at));
+    desk.button(LEFT, true);
+    desk.go(spots(at)[3].0);
+    assert_eq!(desk.comp.cursor_shape(), "Default", "held by the client");
+    desk.button(LEFT, false);
+    assert_eq!(desk.comp.cursor_shape(), "EResize", "let go of on an edge");
+    assert_eq!(desk.frame("a.app"), at);
+    for spot in 0..8 {
+        let before = desk.frame("a.app");
+        let (at, cursor) = spots(before)[spot];
+        // From the client's surface, and the shape that it may have there.
+        desk.go(inside(before));
+        assert_eq!(desk.comp.cursor_shape(), "Default", "{cursor}: control");
+        client.pump();
+        let clicks = client.pointer_buttons().len();
+        desk.go(at);
+        assert_eq!(desk.comp.cursor_shape(), cursor);
+        desk.button(RIGHT, true);
+        desk.go((at.0 + 20, at.1 + 10));
+        desk.button(RIGHT, false);
+        assert_eq!(desk.frame("a.app"), before, "{cursor}: the right button");
+        for button in [RIGHT, MIDDLE] {
+            desk.go(at);
+            desk.button(button, true);
+            desk.button(button, false);
+            assert_eq!(desk.comp.cursor_shape(), cursor, "after a click");
+        }
+
+        let resized = |(x, y): (i32, i32)| {
+            let name = cursor.trim_end_matches("Resize").to_lowercase();
+            let mut at = before;
+            if name.contains('n') {
+                (at.y, at.height) = (at.y + y, at.height - y);
+            }
+            if name.contains('s') {
+                at.height += y;
+            }
+            if name.contains('w') {
+                (at.x, at.width) = (at.x + x, at.width - x);
+            }
+            if name.contains('e') {
+                at.width += x;
+            }
+            at
+        };
+        for (is_kept, by) in [(false, (40, 30)), (true, (-20, 16)), (true, (24, -18))] {
+            let before = desk.frame("a.app");
+            let (at, cursor) = spots(before)[spot];
+            desk.go(at);
+            desk.button(LEFT, true);
+            desk.go((at.0 + by.0, at.1 + by.1));
+            assert_eq!(desk.comp.cursor_shape(), cursor, "while it is held");
+            if !is_kept {
+                assert_eq!(desk.frame("a.app"), resized(by), "{cursor}");
+                keyboard.key_press(KEY_ESC);
+                desk.settle();
+                assert_eq!(desk.frame("a.app"), before, "{cursor}: Escape");
+                assert_eq!(desk.comp.cursor_shape(), "Default", "{cursor}: Escape");
+                desk.go((at.0 + 90, at.1 + 90));
+            }
+            desk.button(LEFT, false);
+            let expected = if is_kept { by } else { (0, 0) };
+            let is = desk.frame("a.app");
+            let moved = |a: Rectangle, b: Rectangle| {
+                [b.x - a.x, b.y - a.y, b.width - a.width, b.height - a.height]
+            };
+            let wanted = {
+                let from_first = resized(expected);
+                let first = resized((0, 0));
+                moved(first, from_first)
+            };
+            assert_eq!(moved(before, is), wanted, "{cursor}: {by:?}");
+            client.redraw();
+            desk.settle();
+            assert_eq!(desk.frame("a.app"), is, "{cursor}: drawn");
+        }
+        let is = desk.frame("a.app");
+        let size = Some((is.width, is.height - TITLE_BAR));
+        assert!(client.wait_until(|c| c.last_configure() == size));
+        assert_eq!(client.pointer_buttons().len(), clicks, "{cursor}");
+    }
+    client.detach();
+}
+
+/// Whatever is above a grip has the pointer there: a window, the bar, a menu. What is below has it
+/// right beyond the grip. The window whose edge is taken comes to the front, and one that shows
+/// where the pointer goes meanwhile hears nothing of the button.
+// Mutation checks: have a grip above all windows, or be of the topmost window alone; go by the
+// windows and not by the scene; have the grips above what else is in the window's tree; have the
+// client there get the pointer as it is held.
+#[test]
+fn what_is_above_an_edge_wins() {
+    let mut desk = Desk::new();
+    let mut below = desk.map("below.app");
+    desk.place("below.app", (100, 100));
+    let mut above = desk.map("above.app");
+    desk.place("above.app", (400, 200));
+    let clicks = |client: &mut TestClient| {
+        client.pump();
+        client.pointer_buttons().len()
+    };
+    let (under, over) = (desk.frame("below.app"), desk.frame("above.app"));
+    assert!(under.x + under.width > over.x + 40, "they overlap");
+    assert!(under.y + under.height > over.y + 100, "they overlap");
+
+    // The left edge of the one above is over the other one's content.
+    let edge = (over.x - 1, over.y + 60);
+    let had = (clicks(&mut below), clicks(&mut above));
+    desk.go(edge);
+    assert_eq!(desk.comp.cursor_shape(), "WResize");
+    desk.button(LEFT, true);
+    desk.button(LEFT, false);
+    assert_eq!((clicks(&mut below), clicks(&mut above)), had, "on the grip");
+    let beyond = (
+        over.x - 1 - icedtea_compositor::decoration::GRIP_WIDTH,
+        edge.1,
+    );
+    desk.go(beyond);
+    assert_eq!(desk.comp.cursor_shape(), "Default");
+    assert!(desk.window("above.app").focused, "control");
+    desk.button(LEFT, true);
+    desk.button(LEFT, false);
+    assert_eq!(clicks(&mut below), had.0 + 2, "beyond it");
+    assert!(desk.window("below.app").focused);
+    assert_eq!(desk.frame("above.app"), over);
+
+    // Now that one is in front, and covers the edge.
+    desk.go(edge);
+    assert_eq!(desk.comp.cursor_shape(), "Default");
+    desk.drag(edge, (-50, 0));
+    assert_eq!(clicks(&mut below), had.0 + 4, "a covered edge");
+    assert_eq!(desk.frame("above.app"), over);
+    assert_eq!(desk.frame("below.app"), under);
+
+    // By an edge that shows still it comes to the front.
+    let bottom = (over.x + over.width - 60, over.y + over.height);
+    desk.drag(bottom, (0, 10));
+    assert!(desk.window("above.app").focused);
+    assert_eq!(desk.frame("above.app").height, over.height + 10);
+
+    // As small as can be, and further on over the other one and itself.
+    let mut backdrop = TestClient::map_layer_backdrop(&desk.comp.socket);
+    desk.settle();
+    let had = (clicks(&mut below), clicks(&mut above));
+    let entered = (below.pointer_enters(), above.pointer_enters());
+    let right = (over.x + over.width, over.y + 60);
+    desk.go(right);
+    desk.button(LEFT, true);
+    backdrop.pump();
+    let on_desktop = (backdrop.pointer_enters(), backdrop.pointer_buttons().len());
+    for x in [over.x + 20, over.x - 100, 20] {
+        desk.go((x, right.1));
+        assert_eq!(desk.comp.cursor_shape(), "EResize", "{x}");
+    }
+    let is_told = (clicks(&mut below), clicks(&mut above));
+    assert_eq!(is_told, had, "while it is held");
+    assert_eq!((below.pointer_enters(), above.pointer_enters()), entered);
+    desk.button(LEFT, false);
+    assert_eq!((clicks(&mut below), clicks(&mut above)), had, "let go of");
+    backdrop.pump();
+    assert_eq!(backdrop.pointer_buttons().len(), on_desktop.1);
+    let smallest = icedtea_compositor::input::MIN_WINDOW_SIZE.0;
+    assert_eq!(desk.frame("above.app").width, smallest);
+    above.redraw();
+    desk.settle();
+    desk.go((over.x - 100, right.1));
+    clicks(&mut below);
+    assert!(
+        below.pointer_enters() > entered.0,
+        "it has the pointer again"
+    );
+
+    // A menu of the window itself, over its own edge.
+    let at = desk.frame("above.app");
+    let menu = PopupSpec::new(80, 60)
+        .anchor_rect(smallest - 20, 40, 1, 1)
+        .anchor(PopupAnchor::BottomRight)
+        .gravity(PopupGravity::BottomRight);
+    above.open_popup(menu);
+    desk.settle();
+    let on_menu = (at.x + at.width + 1, at.y + TITLE_BAR + 60);
+    // The edge is newer than the menu.
+    for width in [smallest, 0] {
+        above.set_size_limits((width, 0), (width, 0));
+        desk.settle();
+    }
+    desk.go(on_menu);
+    assert_eq!(desk.comp.cursor_shape(), "Default", "a menu");
+    desk.drag(on_menu, (30, 0));
+    assert_eq!(desk.frame("above.app"), at, "a menu");
+    above.unmap_popup();
+    desk.settle();
+    desk.go((on_menu.0, on_menu.1 + 1));
+    assert_eq!(desk.comp.cursor_shape(), "EResize", "control: no menu");
+    above.detach();
+    below.detach();
+}
+
+/// The bar has its place although the edge of a window is there.
+// Mutation check: go by the windows alone.
+#[test]
+fn the_bar_wins_over_an_edge() {
+    let mut desk = Desk::new();
+    let client = desk.map("a.app");
+    desk.place("a.app", (300, 40));
+    let edge = (500, 38);
+    desk.go(edge);
+    assert_eq!(desk.comp.cursor_shape(), "NResize", "control");
+    let mut bar = TestClient::map_layer_panel(&desk.comp.socket, 39);
+    desk.settle();
+    let at = desk.frame("a.app");
+    assert_eq!((at.x, at.y), (300, 40), "it is right below the bar");
+    desk.go((501, 37));
+    assert_eq!(desk.comp.cursor_shape(), "Default");
+    desk.drag(edge, (0, 60));
+    assert_eq!(desk.frame("a.app"), at);
+    bar.pump();
+    assert_eq!(bar.pointer_buttons().len(), 2);
+    client.detach();
+}
+
+/// A window that fills the screen has no edge to take, nor one that draws its own or is not to be
+/// resized. A snapped one has those that are not the screen's. Nor is there one on a locked
+/// screen, or where a window was that is gone from there.
+// Mutation checks: leave out each of them; stop looking at one that draws its own; have a snapped window have all edges, or none; take a
+// fixed width for a fixed height; keep the cursor when the window goes.
+#[test]
+fn only_an_edge_that_can_move_is_taken() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("a.app");
+    let id = desk.id("a.app");
+    let cursors = |desk: &mut Desk, app_id: &str| {
+        let at = desk.frame(app_id);
+        let of = |((x, y), _): ((i32, i32), &str)| {
+            desk.go((x, y));
+            desk.comp.cursor_shape()
+        };
+        spots(at).map(of)
+    };
+    let all = [
+        "NResize", "SResize", "WResize", "EResize", "NwResize", "NeResize", "SwResize", "SeResize",
+    ];
+    let none = ["Default"; 8];
+    desk.place("a.app", (300, 150));
+    let free = desk.frame("a.app");
+    assert_eq!(cursors(&mut desk, "a.app"), all);
+
+    desk.send(DbCommand::Maximize(id, true));
+    let filled = desk.frame("a.app");
+    assert_eq!(cursors(&mut desk, "a.app"), none, "maximized");
+    desk.drag((filled.x + filled.width, 300), (-100, 0));
+    assert_eq!(desk.frame("a.app"), filled, "maximized");
+    desk.send(DbCommand::Maximize(id, false));
+    desk.send(DbCommand::Fullscreen(id, true));
+    desk.go((desk.size.0 - 1, 300));
+    assert_eq!(desk.comp.cursor_shape(), "Default", "fullscreen");
+    desk.send(DbCommand::Fullscreen(id, false));
+    assert_eq!(desk.frame("a.app"), free);
+
+    // Dragged to the left of the screen.
+    let title = (free.x + 100, free.y + 10);
+    desk.drag(title, (2 - title.0, 350 - title.1));
+    client.redraw();
+    let snapped = desk.frame("a.app");
+    assert!(snapped.width < desk.size.0 / 2 && snapped.height > desk.size.1 / 2);
+    let mut right = none;
+    right[3] = "EResize";
+    // The strips above and below are not there to have corners.
+    assert_eq!(cursors(&mut desk, "a.app"), right, "snapped");
+    desk.drag((snapped.x + snapped.width, 300), (50, 0));
+    let wider = rectangle(snapped.x, snapped.y, snapped.width + 50, snapped.height);
+    assert_eq!(desk.frame("a.app"), wider);
+    client.redraw();
+    assert_eq!(cursors(&mut desk, "a.app")[2], "WResize", "it floats now");
+    desk.drag((300, snapped.y - 1), (0, 250));
+    client.redraw();
+    desk.place("a.app", (300, 150));
+
+    for (min, max, expected, case) in [
+        ((300, 200), (300, 200), none, "fixed"),
+        (
+            (300, 0),
+            (300, 0),
+            [
+                "NResize", "SResize", "Default", "Default", "NResize", "NResize", "SResize",
+                "SResize",
+            ],
+            "a fixed width",
+        ),
+        (
+            (0, 200),
+            (0, 200),
+            [
+                "Default", "Default", "WResize", "EResize", "Default", "Default", "Default",
+                "Default",
+            ],
+            "a fixed height",
+        ),
+        ((100, 100), (500, 500), all, "not fixed"),
+    ] {
+        client.pump();
+        client.set_size_limits(min, max);
+        client.pump();
+        desk.settle();
+        let is = cursors(&mut desk, "a.app");
+        if case == "a fixed width" {
+            // Without a grip at the sides there is nothing beyond them.
+            assert_eq!(is[..4], expected[..4], "{case}");
+        } else {
+            assert_eq!(is, expected, "{case}");
+        }
+    }
+
+    // It goes from under the pointer.
+    let (at, _) = spots(desk.frame("a.app"))[3];
+    desk.go(at);
+    assert_eq!(desk.comp.cursor_shape(), "EResize", "control");
+    desk.send(DbCommand::Minimize(id, true));
+    assert_eq!(desk.comp.cursor_shape(), "Default", "minimized");
+    desk.send(DbCommand::Focus(id));
+    desk.send(DbCommand::Minimize(id, false));
+
+    let before = desk.frame("a.app");
+    desk.go(at);
+    let mut locker = SessionLockClient::spawn(&desk.comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked());
+    desk.go((at.0 + 1, at.1));
+    assert_eq!(desk.comp.cursor_shape(), "Default", "locked");
+    desk.drag(at, (60, 0));
+    assert_eq!(desk.frame("a.app"), before, "locked");
+    locker.unlock();
+    desk.comp
+        .wait_event(|e| matches!(e, icedtea_contract::Event::SessionLockChanged(false)));
+    desk.send(DbCommand::Minimize(id, true));
+
+    let own = TestClient::map_toplevel(&desk.comp.socket, "org.gtk.Own", "own");
+    desk.settle();
+    assert_eq!(cursors(&mut desk, "org.gtk.Own"), none, "its own edges");
+    // Right beside it is the edge of another one.
+    let at = desk.frame("org.gtk.Own");
+    let right = at.x + at.width;
+    desk.send(DbCommand::Minimize(id, false));
+    desk.send(DbCommand::Focus(id));
+    desk.place("a.app", (right + 4, 150));
+    let own_id = desk.id("org.gtk.Own");
+    desk.send(DbCommand::Focus(own_id));
+    desk.go((right + 2, 250));
+    assert_eq!(desk.comp.cursor_shape(), "WResize", "beside its own edge");
+    own.detach();
+    client.detach();
+}
+
+/// The client says how small and how large its window may be, without the title bar. The edge
+/// across stays where it is.
+// Mutation checks: ignore either; leave out the title bar; take what it says only with a commit
+// that answers the last configure.
+#[test]
+fn an_edge_stops_at_what_the_client_allows() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("a.app");
+    desk.place("a.app", (300, 150));
+    client.set_size_limits((400, 250), (700, 400));
+    client.pump();
+    desk.settle();
+    let at = desk.frame("a.app");
+    let (right, bottom) = (at.x + at.width, at.y + at.height);
+    desk.drag((at.x - 2, at.y - 2), (500, 400));
+    let small = rectangle(right - 400, bottom - 278, 400, 278);
+    assert_eq!(desk.frame("a.app"), small);
+    client.redraw();
+    desk.drag((right + 1, bottom + 1), (300, 160));
+    let large = rectangle(small.x, small.y, 700, 428);
+    assert_eq!(desk.frame("a.app"), large);
+    client.detach();
+}
+
+/// A client may take another size than it is asked to: whole lines of text, a fixed ratio, the one
+/// that it has. The edges that were not taken stay where they are for that, also if it takes its
+/// time to answer. What it does later of its own accord leaves the top left corner.
+// Mutation checks: keep the top left corner; the right or the bottom edge alone; keep to the edges
+// after the answer, or after one that is as asked; go by an answer to an earlier size; forget
+// them for a click on an edge.
+#[test]
+fn the_edge_across_stays_for_a_client_that_takes_another_size() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("a.app");
+    let content = |at: Rectangle| (at.width, at.height - TITLE_BAR);
+    let framed = |name: &str, was: Rectangle, (width, height): (i32, i32)| {
+        let height = height + TITLE_BAR;
+        let right = was.x + was.width - width;
+        let bottom = was.y + was.height - height;
+        let x = if name.contains('w') { right } else { was.x };
+        let y = if name.contains('n') { bottom } else { was.y };
+        rectangle(x, y, width, height)
+    };
+    for spot in 0..8 {
+        desk.place("a.app", (300, 150));
+        // A corner has it all, and each side its own edge.
+        let cases = ["a few less", "as it was", "more", "as asked"];
+        let is_whole = [4, 7].contains(&spot);
+        for case in &cases[..if is_whole { 4 } else { 1 }] {
+            let before = desk.frame("a.app");
+            let (at, cursor) = spots(before)[spot];
+            let name = cursor.trim_end_matches("Resize").to_lowercase();
+            let context = format!("{cursor}: {case}");
+            desk.drag(at, (30, 20));
+            let asked = desk.frame("a.app");
+            assert_ne!(asked, before, "{context}");
+            let (width, height) = content(asked);
+            let size = match *case {
+                "a few less" => (width - 4, height - 7),
+                "as it was" => content(before),
+                "more" => (width + 60, height + 45),
+                _ => (width, height),
+            };
+            client.draw(size);
+            desk.settle();
+            let is = desk.frame("a.app");
+            assert_eq!(is, framed(&name, before, size), "{context}");
+            // Of its own accord.
+            let size = (size.0 - 11, size.1 - 5);
+            client.draw(size);
+            desk.settle();
+            assert_eq!(desk.frame("a.app"), framed("", is, size), "{context}");
+            client.draw(content(before));
+            desk.settle();
+        }
+    }
+
+    // It has yet to answer each step of the way as the edge is let go of.
+    client.answer_later();
+    let before = desk.frame("a.app");
+    let (at, _) = spots(before)[4];
+    desk.go(at);
+    desk.button(LEFT, true);
+    let mut steps = Vec::new();
+    for step in 1..=4 {
+        desk.go((at.0 + 20 * step, at.1 + 15 * step));
+        steps.push(content(desk.frame("a.app")));
+    }
+    desk.button(LEFT, false);
+    // A click on an edge does not place it.
+    let asked = desk.frame("a.app");
+    let (corner, cursor) = spots(asked)[4];
+    desk.go(corner);
+    assert_eq!(desk.comp.cursor_shape(), cursor, "control");
+    desk.drag(corner, (0, 0));
+    client.pump();
+    let last = (content(asked).0 - 4, content(asked).1 - 7);
+    let mut drawn = 0;
+    loop {
+        let size = steps.get(drawn).map_or(last, |it| (it.0 - 4, it.1 - 7));
+        let left = client.answer_next(size);
+        desk.settle();
+        drawn += 1;
+        if left == 0 {
+            break;
+        }
+        assert_eq!(desk.frame("a.app"), asked, "{drawn}: it has more to answer");
+    }
+    assert!(drawn > steps.len(), "it answers late");
+    assert_eq!(desk.frame("a.app"), framed("nw", before, last));
+    client.detach();
+}
+
+/// Once something else has placed the window, its client's answer to the resize leaves that. And
+/// none has the title bar go off the screen.
+// Mutation checks: do not ask whether it is still where it was; have it go as high as it likes.
+#[test]
+fn the_edge_across_stays_only_where_the_resize_left_it() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("a.app");
+    desk.place("a.app", (300, 150));
+    let before = desk.frame("a.app");
+    let (corner, _) = spots(before)[4];
+    desk.drag(corner, (40, 30));
+    desk.place("a.app", (200, 100));
+    let asked = desk.frame("a.app");
+    let less = (asked.width - 4, asked.height - TITLE_BAR - 7);
+    client.draw(less);
+    desk.settle();
+    let expected = rectangle(200, 100, less.0, less.1 + TITLE_BAR);
+    assert_eq!(desk.frame("a.app"), expected);
+
+    desk.place("a.app", (300, 40));
+    let before = desk.frame("a.app");
+    let (top, _) = spots(before)[0];
+    desk.drag(top, (0, 60));
+    let tall = (before.width, before.height + 80);
+    client.draw(tall);
+    desk.settle();
+    let expected = rectangle(300, 0, tall.0, tall.1 + TITLE_BAR);
+    assert_eq!(desk.frame("a.app"), expected);
+    client.detach();
+}
+
+/// A button of the title bar that is below the edge of another window does not light up there, as
+/// it is not what a press would take.
+// Mutation checks: have it light up; look at the edge only after the button.
+#[test]
+fn a_button_below_an_edge_does_not_light_up() {
+    let mut desk = Desk::new();
+    let below = desk.map("below.app");
+    desk.place("below.app", (100, 100));
+    let close = icedtea_compositor::decoration::button_rects(desk.frame("below.app"))[2];
+    let above = desk.map("above.app");
+    let edge = close.x + close.width - 3;
+    desk.place("above.app", (edge, 60));
+    let y = close.y + close.height / 2;
+    let mut screen = ScreencopyClient::spawn(&desk.comp.socket);
+    let mut look = |desk: &mut Desk, at: (i32, i32)| {
+        desk.go(at);
+        let picture = screen.capture();
+        let shape = desk.comp.cursor_shape();
+        let color = picture.rgb(close.x as usize + 3, close.y as usize + 3);
+        (shape, color)
+    };
+    let (_, plain) = look(&mut desk, (close.x - 200, y));
+    let (_, lit) = look(&mut desk, (close.x + 4, y));
+    assert_ne!(lit, plain, "control");
+    let on_edge = look(&mut desk, (edge - 2, y));
+    assert_eq!(on_edge, ("WResize".into(), plain));
+    let (_, again) = look(&mut desk, (close.x + 4, y));
+    assert_eq!(again, lit);
+    above.detach();
+    below.detach();
+}
+
+/// The place of an edge is the one that is seen, also on a scaled output.
+// Mutation check: go by the pixels of the output.
+#[test]
+fn an_edge_is_where_it_is_seen_on_a_scaled_output() {
+    let mut desk = Desk::new();
+    let outputs = OutputManagerClient::outputs(&desk.comp.socket);
+    let name = outputs[0].name.clone();
+    OutputManagerClient::apply(&desk.comp.socket, &name, OutputChange::Scale(1.25));
+    desk.settle();
+    desk.size = desk.comp.output_size();
+    assert_eq!(desk.size, (1024, 576), "control");
+    let client = desk.map("a.app");
+    let before = desk.frame("a.app");
+    let (at, cursor) = spots(before)[7];
+    desk.go(at);
+    assert_eq!(desk.comp.cursor_shape(), cursor);
+    desk.drag(at, (-30, -40));
+    let is = desk.frame("a.app");
+    let expected = rectangle(before.x, before.y, before.width - 30, before.height - 40);
+    assert_eq!(is, expected);
+    client.detach();
+}
+
+/// An X11 window has its grips beside it and not in it. They go to the front with it, and are
+/// covered with it.
+// Mutation checks: leave them where they are as it is raised; place them as those of a Wayland
+// window; raise them above another window.
+#[test]
+fn an_x11_window_has_edges_too() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let mut desk = Desk::new();
+    let Some(display) = desk.comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen].clone();
+    let win = map_managed_x11(&conn, &screen, 400, 300);
+    let app = poll_for_window(&desk.comp, map_timeout()).expect("no window");
+    let name = app.app_id.clone();
+    desk.settle();
+    desk.place(&name, (300, 150));
+    let before = desk.frame(&name);
+    for spot in 0..8 {
+        let before = desk.frame(&name);
+        let (at, cursor) = spots(before)[spot];
+        desk.go(at);
+        assert_eq!(desk.comp.cursor_shape(), cursor);
+        desk.drag(at, (10, 10));
+        assert_ne!(desk.frame(&name), before, "{cursor}");
+    }
+    let size = || {
+        let geometry = conn.get_geometry(win).expect("ask").reply();
+        let geometry = geometry.expect("a reply");
+        (i32::from(geometry.width), i32::from(geometry.height))
+    };
+    let is = desk.frame(&name);
+    assert_ne!(is, before);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while size() != (is.width, is.height - TITLE_BAR) {
+        assert!(std::time::Instant::now() < deadline, "{:?}", size());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let mut other = desk.map("other.app");
+    desk.place("other.app", (is.x + is.width - 100, is.y - 60));
+    let edge = (is.x + is.width + 1, is.y + 100);
+    desk.go(edge);
+    assert_eq!(desk.comp.cursor_shape(), "Default", "covered");
+    other.pump();
+    let clicks = other.pointer_buttons().len();
+    desk.drag(edge, (30, 0));
+    other.pump();
+    assert_eq!(other.pointer_buttons().len(), clicks + 2, "covered");
+    assert_eq!(desk.frame(&name), is, "covered");
+    desk.drag((is.x + 50, is.y + 10), (0, 0));
+    assert!(desk.window(&name).focused);
+    desk.go(edge);
+    assert_eq!(desk.comp.cursor_shape(), "EResize", "in front again");
+    desk.drag(edge, (30, 0));
+    other.pump();
+    assert_eq!(other.pointer_buttons().len(), clicks + 2);
+    assert_eq!(desk.frame(&name).width, is.width + 30);
+    other.detach();
+}

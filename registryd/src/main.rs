@@ -293,11 +293,16 @@ fn settle(store: &Store, old: Option<&Path>, is_import: bool) -> Result<(), Regi
         _ => None,
     };
     let listed = store.list(keybindings::ROOT, true)?;
-    let mut defaults = keybindings::entries(
-        keybindings::default_bindings()
-            .iter()
-            .map(|(action, combo)| (action, combo)),
-    );
+    // As an earlier version stored them.
+    let early = keybindings::early_default_bindings().into_iter();
+    let mut defaults: Vec<(String, Value)> = early
+        .map(|(action, combo)| {
+            (
+                keybindings::path_for(&action),
+                Value::Record(combo.record()),
+            )
+        })
+        .collect();
     defaults.sort_by(|(a, _), (b, _)| a.cmp(b));
     let rows = if listed.is_empty() {
         Rows::None

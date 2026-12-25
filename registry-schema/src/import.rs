@@ -123,13 +123,20 @@ fn read_config(bytes: &[u8]) -> Result<OldConfig, RegistryError> {
         return Err(storage_err("it holds no settings"));
     }
     if !has_shortcuts {
-        bindings = keybindings::default_bindings();
+        bindings = keybindings::early_default_bindings();
     }
     backfill_power_keys(&read, &mut bindings, &unreadable)?;
     let mut rows: BTreeMap<String, Value> =
         keybindings::entries(bindings.iter().map(|(action, combo)| (action, combo)))
             .into_iter()
             .collect();
+    if !bindings
+        .iter()
+        .any(|(action, _)| action == keybindings::START_MENU)
+    {
+        // Not removed: there was none then.
+        rows.remove(&keybindings::path_for(keybindings::START_MENU));
+    }
     for action in &unreadable {
         rows.insert(keybindings::path_for(action), damaged());
     }

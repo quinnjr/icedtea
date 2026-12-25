@@ -355,6 +355,8 @@ fn the_old_shortcuts_are_taken_over_from_every_version() {
         ("close", "SUPER+KEY_w"),
         ("spawn:foot", "SUPER+SHIFT+KEY_t"),
         ("spawn:terminal", "SUPER+KEY_Return"),
+        // It is new since, and so nobody removed it.
+        ("start_menu", "+KEY_Super_L"),
     ];
     let power = [
         ("spawn:icedtea-session hibernate", "+XF86_Hibernate"),
@@ -388,7 +390,8 @@ fn what_cannot_be_read_of_the_old_shortcuts_is_not_taken_for_missing() {
     old_config(&desk.path("config.redb"), &sections);
     drop(desk.serve(&[]));
     let bound = shortcuts(&desk);
-    assert_eq!(bound.into_keys().collect::<Vec<_>>(), ["reload"]);
+    let bound: Vec<_> = bound.into_keys().collect();
+    assert_eq!(bound, ["reload", "start_menu"]);
     let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
     let damaged = damaged(&icedtea_registry::Registry::direct(store)).expect("read");
     assert_eq!(damaged, [path_for("close")]);
@@ -403,7 +406,7 @@ fn what_cannot_be_read_of_the_old_shortcuts_is_not_taken_for_missing() {
         .concat();
         old_config(&desk.path("config.redb"), &none);
         drop(desk.serve(&[]));
-        assert_eq!(shortcuts(&desk), BTreeMap::new());
+        assert!(shortcuts(&desk).into_keys().eq(["start_menu"]));
     }
 
     let Some(desk) = Desk::new() else { return };
@@ -418,11 +421,13 @@ fn what_cannot_be_read_of_the_old_shortcuts_is_not_taken_for_missing() {
 // Mutation check: leave them, or restore them whatever there is.
 #[test]
 fn shortcuts_lost_to_an_earlier_import_come_back_unless_changed() {
-    use icedtea_registry_schema::keybindings::{default_bindings, path_for};
+    use icedtea_registry_schema::keybindings::{
+        default_bindings, early_default_bindings, path_for,
+    };
     for change in [false, true] {
         let Some(desk) = Desk::new() else { return };
         old_config(&desk.path("config.redb"), OLD_VERSIONS[1]);
-        let lost: Vec<(String, Value)> = default_bindings()
+        let lost: Vec<(String, Value)> = early_default_bindings()
             .iter()
             .map(|(action, combo)| (path_for(action), Value::Record(combo.record())))
             .collect();
@@ -433,7 +438,8 @@ fn shortcuts_lost_to_an_earlier_import_come_back_unless_changed() {
             desk.store().set(&path_for("reload"), &other).expect("set");
         }
         drop(desk.serve(&[]));
-        let expected = if change { default_bindings().len() } else { 3 };
+        // The shortcut for the start menu came later.
+        let expected = if change { default_bindings().len() } else { 4 };
         assert_eq!(shortcuts(&desk).len(), expected, "changed: {change}");
         if !change {
             desk.store().reset("/org").expect("reset");
@@ -452,9 +458,9 @@ fn shortcuts_lost_to_an_earlier_import_come_back_unless_changed() {
 // every start.
 #[test]
 fn an_upgrade_keeps_removed_shortcuts_off() {
-    use icedtea_registry_schema::keybindings::{default_bindings, path_for};
+    use icedtea_registry_schema::keybindings::{START_MENU, early_default_bindings, path_for};
     use icedtea_registry_schema::{Config, appearance, behavior};
-    let defaults = default_bindings();
+    let defaults = early_default_bindings();
     let all: Vec<&str> = defaults.iter().map(|(action, _)| action.as_str()).collect();
     let most: Vec<&str> = all.iter().copied().filter(|a| *a != "close").collect();
     let few = ["spawn:foot", "close", "reload"];
@@ -503,6 +509,8 @@ fn an_upgrade_keeps_removed_shortcuts_off() {
             if !removes {
                 expected.extend(all.iter().map(|a| (*a).to_string()));
             }
+            // That there was none yet does not say that it was removed.
+            expected.push(START_MENU.to_string());
             expected.sort();
             expected.dedup();
             drop(desk.serve(&[]));
@@ -544,7 +552,9 @@ fn a_default_that_the_user_put_back_stays() {
 // the defaults.
 #[test]
 fn another_import_does_not_give_up_on_lost_shortcuts() {
-    use icedtea_registry_schema::keybindings::{default_bindings, path_for};
+    use icedtea_registry_schema::keybindings::{
+        default_bindings, early_default_bindings, path_for,
+    };
     let own = r#"{"close":{"modifiers":["SUPER"],"key":"KEY_x"}}"#;
     let defaults =
         serde_json::to_string(&default_bindings().into_iter().collect::<BTreeMap<_, _>>());
@@ -561,7 +571,7 @@ fn another_import_does_not_give_up_on_lost_shortcuts() {
         let Some(desk) = Desk::new() else { return };
         old_config(&desk.path("config.redb"), OLD_VERSIONS[1]);
         old_config(&desk.path("other.redb"), &other);
-        let lost: Vec<(String, Value)> = default_bindings()
+        let lost: Vec<(String, Value)> = early_default_bindings()
             .iter()
             .map(|(action, combo)| (path_for(action), Value::Record(combo.record())))
             .collect();
