@@ -7,12 +7,14 @@ use crate::css::computed::{ComputedStyle, ResolveEnv};
 use crate::css::node::{Node, PseudoStates};
 use crate::css::registry::Prop;
 use crate::css::select::MatchCx;
-use crate::css::value::Rgba;
+use crate::css::value::{Keyword, Rgba};
 
 /// What WCAG asks for: the least contrast of a text.
 pub const TEXT: f32 = 4.5;
 /// And of an icon.
 pub const MARK: f32 = icedtea_icons::GRAPHIC_CONTRAST;
+/// And of a border that is drawn, to one of its sides: it need not be strong, but it is there.
+const EDGE: f32 = 1.1;
 
 /// A text or an icon in one state of the view.
 #[derive(Clone, Debug)]
@@ -37,8 +39,20 @@ impl Seen {
     }
 }
 
+/// A surface or a border of any node, in one state of the view.
+struct Drawn {
+    path: String,
+    state: PseudoStates,
+    what: &'static str,
+    color: Rgba,
+    /// What it is told from: the one that differs most.
+    beside: Option<Rgba>,
+    is_flat: bool,
+}
+
 /// What is wrong with `root` in `sheet`, over a dark and a bright surface: a text or an icon that
-/// cannot be read, one that is not on a plain colour, and a hue that is not one of `hues`.
+/// cannot be read, one that is not on a plain colour, a border that cannot be seen, and a hue that is
+/// not one of `hues`.
 #[must_use]
 pub fn complaints(root: &Node, sheet: &CompiledSheet, hues: &[[u8; 3]]) -> Vec<String> {
     let surfaces = [0.0, 1.0].map(|level| Rgba {
@@ -47,10 +61,11 @@ pub fn complaints(root: &Node, sheet: &CompiledSheet, hues: &[[u8; 3]]) -> Vec<S
         b: level,
         a: 1.0,
     });
-    let seen: Vec<Seen> = surfaces
-        .into_iter()
-        .flat_map(|behind| look_at(root, sheet, behind))
-        .collect();
+    let mut all = Found::default();
+    for behind in surfaces {
+        look_at(root, sheet, behind, &mut all);
+    }
+    let Found { seen, drawn } = all;
     let has_hue = |color: Rgba| {
         let bytes = [color.r, color.g, color.b].map(|c| (c * 255.0).round() as u8);
         let is_grey = bytes.iter().all(|byte| *byte == bytes[0]);
@@ -70,6 +85,23 @@ pub fn complaints(root: &Node, sheet: &CompiledSheet, hues: &[[u8; 3]]) -> Vec<S
             found.push(format!("{fault}: {one:?}"));
         }
     }
+    for one in &drawn {
+        let is_seen = |beside| one.color.contrast_on(beside) >= EDGE;
+        let faults = [
+            (!one.beside.is_none_or(is_seen), "cannot be seen"),
+            (!one.is_flat, "is not a plain colour"),
+            (has_hue(one.color), "has a hue"),
+        ];
+        for (_, fault) in faults.into_iter().filter(|(is_there, _)| *is_there) {
+            let Drawn {
+                path, state, what, ..
+            } = one;
+            let (color, beside) = (one.color, one.beside);
+            found.push(format!(
+                "{what} {fault}: {path} {state:?} {color:?} {beside:?}"
+            ));
+        }
+    }
     found
 }
 
@@ -84,10 +116,15 @@ fn over(top: Rgba, below: Rgba) -> Rgba {
     }
 }
 
-/// Every text and icon under `root`, as `sheet` has it over a surface that shows `behind`: at
-/// rest, and with all there is in each of the states that a user or a program brings about.
-#[must_use]
-pub fn look_at(root: &Node, sheet: &CompiledSheet, behind: Rgba) -> Vec<Seen> {
+#[derive(Default)]
+struct Found {
+    seen: Vec<Seen>,
+    drawn: Vec<Drawn>,
+}
+
+/// Everything under `root`, as `sheet` has it over a surface that shows `behind`: at rest, and
+/// with all there is in each of the states that a user or a program brings about.
+fn look_at(root: &Node, sheet: &CompiledSheet, behind: Rgba, found: &mut Found) {
     let states = [
         PseudoStates::empty(),
         PseudoStates::HOVER,
@@ -103,7 +140,6 @@ pub fn look_at(root: &Node, sheet: &CompiledSheet, behind: Rgba) -> Vec<Seen> {
         .chain(root.descendants())
         .collect();
     let before: Vec<_> = nodes.iter().map(Node::states).collect();
-    let mut seen = Vec::new();
     for state in states {
         for (node, own) in nodes.iter().zip(&before) {
             // Only what is in a list is ever selected, and not what is in that.
@@ -122,12 +158,11 @@ pub fn look_at(root: &Node, sheet: &CompiledSheet, behind: Rgba) -> Vec<Seen> {
             opacity: 1.0,
             is_disabled: false,
         };
-        look(root, None, sheet, &walk, &mut MatchCx::new(), &mut seen);
+        look(root, None, sheet, &walk, &mut MatchCx::new(), found);
     }
     for (node, own) in nodes.iter().zip(before) {
         node.set_states(own);
     }
-    seen
 }
 
 struct Walk {
@@ -145,7 +180,7 @@ fn look(
     sheet: &CompiledSheet,
     above: &Walk,
     cx: &mut MatchCx,
-    seen: &mut Vec<Seen>,
+    found: &mut Found,
 ) {
     let style = ComputedStyle::resolve(sheet, node, parent, &ResolveEnv::default(), cx);
     let id = node.id().map(|id| format!("#{}", id.as_str()));
@@ -157,6 +192,31 @@ fn look(
         opacity: above.opacity * style.opacity(),
         is_disabled: above.is_disabled || node.states().contains(PseudoStates::DISABLED),
     };
+    let mut draws = |what, color: Rgba, beside, is_flat| {
+        found.drawn.push(Drawn {
+            path: walk.path.clone(),
+            state: walk.state,
+            what,
+            color,
+            beside,
+            is_flat,
+        });
+    };
+    let is_plain = style.background_layers().is_empty();
+    if !is_plain || style.get::<Rgba>(Prop::BackgroundColor).a > 0.0 {
+        draws("a surface", walk.on, None, is_plain);
+    }
+    let sides = style.border_widths().into_iter().zip(style.border_styles());
+    for ((width, line), color) in sides.zip(style.border_colors()) {
+        if width > 0.0 && color.a > 0.0 && !matches!(line, Keyword::None | Keyword::Hidden) {
+            let color = over(color, walk.on);
+            let far = |on: &Rgba| color.contrast_on(*on);
+            let beside = [walk.on, above.on]
+                .into_iter()
+                .max_by(|a, b| far(a).total_cmp(&far(b)));
+            draws("a border", color, beside, true);
+        }
+    }
     let least = match &*node.name().to_string() {
         "label" | "text" | "placeholder" => Some(TEXT),
         "image" | "arrow" => Some(MARK),
@@ -164,7 +224,7 @@ fn look(
     };
     if let Some(least) = least {
         let color = style.color();
-        seen.push(Seen {
+        found.seen.push(Seen {
             path: walk.path.clone(),
             state: walk.state,
             color: Rgba {
@@ -177,6 +237,6 @@ fn look(
         });
     }
     for child in node.children() {
-        look(&child, Some(&style), sheet, &walk, cx, seen);
+        look(&child, Some(&style), sheet, &walk, cx, found);
     }
 }

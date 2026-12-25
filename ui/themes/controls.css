@@ -48,6 +48,17 @@ separator {
     background-image: none;
 }
 
+frame,
+.frame {
+    border-color: @line;
+}
+
+/* Pulled past its end. */
+scrolledwindow > overshoot {
+    background-color: @control_hover_bg;
+    background-image: none;
+}
+
 /* Buttons are a surface without a border. */
 button {
     background-color: @control_bg;
@@ -149,6 +160,11 @@ entry > text > placeholder,
 spinbutton > text > placeholder {
     color: @text_dim;
     opacity: 1;
+}
+
+/* The number begins where the text of an entry does. */
+spinbutton:not(.vertical) {
+    padding-left: 8px;
 }
 
 spinbutton > button.up:not(.flat),

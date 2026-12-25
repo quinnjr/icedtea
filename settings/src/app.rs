@@ -422,9 +422,9 @@ pub enum Msg {
     SettingsChanged,
 
     // --- Appearance (P2) --------------------------------------------------
-    /// A `drop_down` selection, by index into `model::BAR_POSITIONS`.
     /// Light or dark, by its place in the page's list.
     ColorSchemeSelected(usize),
+    /// A `drop_down` selection, by index into `model::BAR_POSITIONS`.
     BarPositionSelected(usize),
     BarHeightChanged(f64),
     CornerRadiusChanged(f64),

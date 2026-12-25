@@ -138,6 +138,63 @@ mod tests {
         }
     }
 
+    /// So can what no page has now, or only while it is pulled past its end.
+    // Mutation check: leave `frame` or `overshoot` out of `controls.css`.
+    #[test]
+    fn a_frame_and_the_end_of_a_list_are_grey_too() {
+        use icedtea_ui::css::node::Node;
+        for scheme in ColorScheme::ALL {
+            let window = Node::with_classes("window", &["background"]);
+            let list = Node::new("scrolledwindow");
+            let frame = Node::new("frame");
+            window.append_child(&frame);
+            window.append_child(&list);
+            frame.append_child(&Node::new("label"));
+            for edge in ["top", "bottom", "left", "right"] {
+                list.append_child(&Node::with_classes("overshoot", &[edge]));
+            }
+            let sheet = sheet_in(ThemeEnv::default(), scheme, &Palette::default());
+            let found = icedtea_ui::legible::complaints(&window, &sheet, &scheme.hues());
+            assert!(found.is_empty(), "{scheme:?}: {found:#?}");
+        }
+    }
+
+    /// The number in a spin button begins where the text of an entry does.
+    // Mutation check: leave the padding out of `controls.css`.
+    #[test]
+    fn a_number_begins_where_a_text_does() {
+        use icedtea_ui::view::builders::{box_, entry};
+        use icedtea_ui::widgets::spin_button::spin_button;
+        use icedtea_ui::widgets::types::Orientation;
+        let probe = App::new(
+            (),
+            |(), (): ()| icedtea_ui::view::Cmd::None,
+            |()| {
+                let both = [
+                    entry("4").id("entry"),
+                    spin_button(4.0, 0.0, 9.0).id("spin"),
+                ];
+                box_(Orientation::Vertical, both)
+            },
+        )
+        .probe(
+            (200, 100),
+            sheet_in(ThemeEnv::default(), ColorScheme::Dark, &Palette::default()),
+            icedtea_ui::text::FontDatabase::probe_only(),
+            icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+            Rc::new(icedtea_ui::anim::ManualClock::new()),
+        )
+        .expect("it lays out");
+        let text = |id: &str| {
+            let mut nodes = probe.root().descendants();
+            let node = nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+            let at = probe.allocation(&node.expect(id)).expect("laid out");
+            at.content_box.x - at.border_box.x
+        };
+        assert_eq!(text("spin"), text("entry"));
+        assert!(text("spin") > 5.0);
+    }
+
     /// Choosing a mode changes nothing yet, and the window has it once it is saved.
     // Mutation check: go by `working`.
     #[test]
