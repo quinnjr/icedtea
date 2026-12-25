@@ -58,6 +58,8 @@ pub enum Event {
     /// above the windows, a popup of one, or the popup of an input method. An open menu of the
     /// shell closes then. It holds the keyboard, and so has no other way to know.
     PressedOutside,
+    /// The user pressed what opens and closes the start menu: by default the Super key, alone.
+    StartMenuRequested,
 }
 
 /// An [`Event`] tagged with the `seq` its producing mutation advanced the

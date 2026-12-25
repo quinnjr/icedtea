@@ -949,6 +949,9 @@ pub struct State {
     grip_shield: Option<wlr::RectId>,
     /// What clients said of the size of their windows, without the title bar.
     size_limits: HashMap<WindowId, input::SizeLimits>,
+    /// The modifier key that was pressed last, if it has an action of its own and nothing else
+    /// happened since. See [`input::match_tap`].
+    tapping: Option<u32>,
     /// Where the pointer last was, by its own events or as it was moved with its output. wlroots
     /// moves it by itself when the layout changes, before anything tells of that.
     pointer_at: Option<(f64, f64)>,
@@ -1744,6 +1747,7 @@ impl State {
             grip: None,
             grip_shield: None,
             size_limits: HashMap::new(),
+            tapping: None,
             pointer_at: None,
             // M7 input mirrors, feeding `Snapshot.cursor_visible` /
             // `cursor_pos` / `touch_active` (see each field's doc).
@@ -7114,6 +7118,7 @@ impl State {
                 let id = self.window_manager.focused_window()?.id;
                 self.toggle_fullscreen(id)?;
             }
+            "start_menu" => self.emit(Event::StartMenuRequested),
             "quit" => self.quitting = true,
             // Task 13 threading requirement (binding, carried over from the
             // task-7 threading-model ruling): the redb I/O + JSON parse must
@@ -7380,6 +7385,17 @@ impl State {
             self.emit(Event::ShortcutsInhibited(inhibited));
             self.emit_pending();
         }
+    }
+
+    /// Whether a modifier key may do something by itself now: not in the middle of something
+    /// else, for which it may be meant.
+    fn may_tap(&self) -> bool {
+        !self.session_locked
+            && self.held_buttons.is_empty()
+            && !self.touch_active
+            && !self.alt_tab.is_active()
+            && self.drag.window_id().or(self.resize.window_id()).is_none()
+            && !self.shortcuts_inhibited()
     }
 
     /// Whether the settings app has the keyboard and holds back the shortcuts: it records one.
@@ -10840,9 +10856,19 @@ impl wlr::SeatHandler for State {
             }
         }
 
+        // The key that is pressed now, or released, has nothing between it and what was before.
+        let tapping = self.tapping.take();
+
         // Releases are never consumed: a client that is sent a press but not
         // its release believes the key is still held forever.
         if !event.pressed() {
+            if tapping == Some(event.keysym()) && self.may_tap() {
+                let action = input::match_tap(&self.config.keybindings, event.keysym());
+                if let Some(action) = action {
+                    self.apply_action(&action);
+                    self.emit_pending();
+                }
+            }
             return false;
         }
 
@@ -10883,6 +10909,12 @@ impl wlr::SeatHandler for State {
                     && !mods.difference(input::Modifiers::SHIFT).is_empty();
                 recording.has_shortcut |= is_shortcut;
             }
+            return false;
+        }
+
+        if mods.is_empty() && input::match_tap(&self.config.keybindings, event.keysym()).is_some() {
+            // Not before it is released: it may be the first key of a shortcut.
+            self.tapping = self.may_tap().then_some(event.keysym());
             return false;
         }
 
@@ -10929,6 +10961,19 @@ impl wlr::SeatHandler for State {
         self.emit_pending();
     }
 
+    fn pointer_axis(
+        &mut self,
+        _x: f64,
+        _y: f64,
+        _axis: wlr::PointerAxis,
+        _delta: f64,
+        _delta_discrete: i32,
+        _source: wlr::AxisSource,
+        _time_msec: u32,
+    ) {
+        self.tapping = None;
+    }
+
     fn pointer_button(&mut self, x: f64, y: f64, button: u32, pressed: bool, _time_msec: u32) {
         // BTN_LEFT only: every decoration interaction this compositor has is
         // a left-click one, and forwarding the rest to the client unchanged
@@ -10959,6 +11004,7 @@ impl wlr::SeatHandler for State {
             self.pointer_pressed = pressed;
         }
         self.quit_was_kept = false;
+        self.tapping = None;
 
         // Recorded before the `BTN_LEFT` gate below, not after: this is the
         // same `pointer_location` `pointer_motion` updates, and a
@@ -11037,6 +11083,7 @@ impl wlr::SeatHandler for State {
     fn touch_down(&mut self, _id: wlr::TouchId) {
         self.touch_active = true;
         self.quit_was_kept = false;
+        self.tapping = None;
     }
 
     /// A popup's or drag's grab is over: what had to wait for that is due. The
@@ -11075,6 +11122,7 @@ impl wlr::SeatHandler for State {
     /// phase to the shell feed. The id is deliberately unread -- an unknown
     /// (deferred, device-gone) id is harmless by construction.
     fn gesture_began(&mut self, _id: wlr::GestureId) {
+        self.tapping = None;
         self.emit(Event::GestureBegan);
         self.emit_pending();
     }
@@ -11171,6 +11219,7 @@ impl wlr::SeatHandler for State {
             self.leave_lock();
         }
         self.session_locked = locked;
+        self.tapping = None;
         self.grip = None;
         self.drop_grip_shield();
         if locked {

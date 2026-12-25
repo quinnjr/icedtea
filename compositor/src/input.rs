@@ -170,6 +170,28 @@ pub fn is_a_modifier(keysym: u32) -> bool {
     (KEY_Shift_L..=KEY_Hyper_R).contains(&keysym) || keysym == KEY_ISO_Level3_Shift
 }
 
+/// The action that is bound to the key of `keysym` alone, if that is a modifier. It is for when
+/// that is pressed and released with nothing in between: held, it is on the way to a shortcut.
+/// A key on the right counts as the one on the left, unless it has an action itself.
+pub fn match_tap(
+    bindings: &HashMap<String, crate::config_combo::KeyCombo>,
+    keysym: u32,
+) -> Option<String> {
+    use xkb::keysyms;
+    if !is_a_modifier(keysym) {
+        return None;
+    }
+    let left = match keysym {
+        keysyms::KEY_Super_R => keysyms::KEY_Super_L,
+        keysyms::KEY_Control_R => keysyms::KEY_Control_L,
+        keysyms::KEY_Alt_R => keysyms::KEY_Alt_L,
+        keysyms::KEY_Shift_R => keysyms::KEY_Shift_L,
+        other => other,
+    };
+    let of = |keysym| match_action(bindings, Modifiers::empty(), keysym);
+    of(keysym).or_else(|| of(left))
+}
+
 /// Whether releasing `keysym` releases one of the physical modifier keys
 /// named by `watched`.
 ///
@@ -957,5 +979,28 @@ mod tests {
         assert_eq!(limits((5, 5), (5, 0)).is_fixed(), (true, false));
         assert_eq!(limits((4, 0), (5, 5)).is_fixed(), (false, false));
         assert_eq!(none.is_fixed(), (false, false));
+    }
+
+    /// Only a modifier key alone, on either side.
+    // Mutation checks: take any key; leave the right side out, or have it win; ignore the
+    // modifiers of the binding.
+    #[test]
+    fn a_modifier_key_alone_can_have_an_action() {
+        use xkb::keysyms::{KEY_F1, KEY_Shift_L, KEY_Super_L, KEY_Super_R};
+        let combo = |modifiers: &[&str], key: &str| KeyCombo {
+            modifiers: modifiers.iter().map(ToString::to_string).collect(),
+            key: key.to_string(),
+        };
+        let mut bindings = HashMap::new();
+        bindings.insert("a".to_string(), combo(&[], "KEY_Super_L"));
+        bindings.insert("b".to_string(), combo(&[], "KEY_F1"));
+        bindings.insert("c".to_string(), combo(&["SUPER"], "KEY_Shift_L"));
+        assert_eq!(match_tap(&bindings, KEY_Super_L).as_deref(), Some("a"));
+        assert_eq!(match_tap(&bindings, KEY_Super_R).as_deref(), Some("a"));
+        assert_eq!(match_tap(&bindings, KEY_F1), None);
+        assert_eq!(match_tap(&bindings, KEY_Shift_L), None);
+        bindings.insert("d".to_string(), combo(&[], "KEY_Super_R"));
+        assert_eq!(match_tap(&bindings, KEY_Super_R).as_deref(), Some("d"));
+        assert_eq!(match_tap(&bindings, KEY_Super_L).as_deref(), Some("a"));
     }
 }

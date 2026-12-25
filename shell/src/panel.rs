@@ -467,6 +467,14 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             if closes && m.launcher_open {
                 toggle_launcher(m);
             }
+            // As a click on Start, which is on the bar.
+            if matches!(*u, CompositorUpdate::StartMenuRequested) {
+                toggle_launcher(m);
+                return match m.open_popover {
+                    Some(key) => close_popover(m, key),
+                    None => Cmd::None,
+                };
+            }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
             sync_icons(m);
             Cmd::None
@@ -2871,6 +2879,27 @@ mod tests {
         let _ = update(&mut m, Msg::StartClicked);
         assert!(!m.launcher_open);
         assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+    }
+
+    /// The shortcut opens and closes the menu, as Start does, and closes an open popover too.
+    // Mutation checks: have it only open the menu; leave the popover.
+    #[test]
+    fn the_shortcut_toggles_the_menu() {
+        let shortcut = || Msg::Compositor(Arc::new(CompositorUpdate::StartMenuRequested));
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
+        let cmd = update(&mut m, shortcut());
+        assert!(matches!(cmd, Cmd::ClosePopup(key) if key == PopupKey::from_raw(3)));
+        assert!(m.launcher_open && m.open_popover.is_none());
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+        let _ = update(&mut m, shortcut());
+        assert!(!m.launcher_open);
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+        let _ = update(&mut m, Msg::StartClicked);
+        let _ = update(&mut m, shortcut());
+        assert!(!m.launcher_open, "one that a click opened");
     }
 
     /// Whatever is pressed closes what is open, but for its own opener, whose click does that. It
