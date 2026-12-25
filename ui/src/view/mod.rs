@@ -279,6 +279,9 @@ pub enum PropName {
     /// `Prop::Int`: which request `ScrollTo` is. A change repeats it, for the
     /// same id scrolled out of view since.
     ScrollRequest,
+    /// `Prop::Str`: what an assistive technology calls the widget, when that is
+    /// not the text it shows.
+    AccessibleName,
 }
 
 impl PropName {
@@ -565,6 +568,8 @@ pub enum Prop {
     /// A sortable column's comparator. `Msg`-free and pointer-compared, the
     /// same trade `Factory` makes for the same reason.
     Sorter(crate::widgets::types::Sorter),
+    /// How the runs of a text look (`GtkLabel:attributes`).
+    Spans(Rc<[crate::text::MarkupSpan]>),
     /// The property is absent — what [`Props::diff`] reports for a removal
     /// and what [`crate::view::controller::Controller::set_prop`] receives
     /// when a prop disappears.
@@ -589,6 +594,7 @@ impl std::fmt::Debug for Prop {
             Prop::Draw(rc) => write!(f, "Draw({:p})", Rc::as_ptr(rc)),
             Prop::Factory(factory) => f.debug_tuple("Factory").field(factory).finish(),
             Prop::Sorter(sorter) => f.debug_tuple("Sorter").field(sorter).finish(),
+            Prop::Spans(spans) => f.debug_tuple("Spans").field(spans).finish(),
             Prop::None => f.write_str("None"),
         }
     }
@@ -605,6 +611,7 @@ impl PartialEq for Prop {
             (Prop::Float(a), Prop::Float(b)) => a.to_bits() == b.to_bits(),
             (Prop::Icon(a), Prop::Icon(b)) => a == b,
             (Prop::Classes(a), Prop::Classes(b)) => a == b,
+            (Prop::Spans(a), Prop::Spans(b)) => a == b,
             (Prop::Edges(a), Prop::Edges(b)) => a == b,
             (Prop::Align(a), Prop::Align(b)) => a == b,
             (Prop::Enum(a), Prop::Enum(b)) => a == b,
@@ -1042,6 +1049,10 @@ impl Kind {
     ///
     /// A `View` may override it with [`View::focusable`]; this is only the
     /// starting value the controller writes when the node is built.
+    ///
+    /// The last seven are not focusable in GTK; what they are made of is. Here
+    /// those parts are subnodes without a controller, so the whole takes the
+    /// focus for them, and the arrow keys go between them.
     #[must_use]
     pub fn is_focusable_by_default(self) -> bool {
         matches!(
@@ -1066,13 +1077,19 @@ impl Kind {
                 | Kind::Expander
                 | Kind::Paned
                 | Kind::Notebook
-                | Kind::NotebookTab
                 | Kind::ListBoxRow
                 | Kind::FlowBoxChild
                 | Kind::ListView
                 | Kind::GridView
                 | Kind::ColumnView
                 | Kind::PopoverMenuItem
+                | Kind::PopoverMenu
+                | Kind::PopoverMenuBar
+                | Kind::StackSwitcher
+                | Kind::StackSidebar
+                | Kind::ColorDialog
+                | Kind::FontDialog
+                | Kind::AlertDialog
         )
     }
 
@@ -1227,6 +1244,10 @@ pub enum EventKind {
     Drop,
     /// A drag this node started has ended; the flag is whether it dropped.
     DragEnd,
+    /// The pointer entered (`true`) or left (`false`) this node or a node
+    /// inside it. Leaving one child for another inside the same node reports
+    /// `false` then `true` in one fold, so the last value is the state.
+    Hover,
 }
 
 impl EventKind {
@@ -1259,6 +1280,7 @@ impl EventKind {
         EventKind::DragLeave,
         EventKind::Drop,
         EventKind::DragEnd,
+        EventKind::Hover,
     ];
 }
 
@@ -1626,6 +1648,13 @@ impl<Msg: Clone + 'static> View<Msg> {
         self.prop(PropName::Focusable, on)
     }
 
+    /// The widget's name for assistive technologies, for one whose text says
+    /// less: a cut title, an initial.
+    #[must_use]
+    pub fn accessible_name(self, name: &str) -> Self {
+        self.prop(PropName::AccessibleName, name)
+    }
+
     /// Tooltip text.
     #[must_use]
     pub fn tooltip(self, text: &str) -> Self {
@@ -1778,7 +1807,7 @@ mod tests {
 
     #[test]
     fn the_event_kind_table_is_the_contract_s_eighteen_plus_m5_d5s_three() {
-        assert_eq!(EventKind::ALL.len(), 27);
+        assert_eq!(EventKind::ALL.len(), 28);
         assert_eq!(EventKind::ALL[0], EventKind::Click);
         assert_eq!(EventKind::ALL[17], EventKind::DateSelected);
         assert_eq!(EventKind::ALL[20], EventKind::PointerUp);
@@ -1786,10 +1815,12 @@ mod tests {
         // existing index moves.
         assert_eq!(EventKind::ALL[21], EventKind::DragStart);
         assert_eq!(EventKind::ALL[26], EventKind::DragEnd);
+        // The hover binding, appended after the drag kinds for the same reason.
+        assert_eq!(EventKind::ALL[27], EventKind::Hover);
         let mut sorted = EventKind::ALL.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 27);
+        assert_eq!(sorted.len(), 28);
     }
 
     #[test]
@@ -2123,7 +2154,10 @@ mod tests {
                 .iter()
                 .filter(|k| k.is_focusable_by_default())
                 .count(),
-            27
+            33
         );
+        // Their pages, buttons and items are not nodes that can have it.
+        assert!(Kind::StackSwitcher.is_focusable_by_default());
+        assert!(!Kind::NotebookTab.is_focusable_by_default());
     }
 }

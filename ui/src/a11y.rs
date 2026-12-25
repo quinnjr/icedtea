@@ -389,7 +389,12 @@ fn fill<Msg>(instance: &Instance<Msg>, node: &mut A11yNode, option_at: Option<(u
     let props = &instance.props;
     match instance.kind {
         Kind::Button | Kind::ToggleButton | Kind::MenuButton => {
-            if let Some(name) = label_text(instance) {
+            // An icon-only button has no text of its own: its tooltip is
+            // what a sighted user reads, so it is the name too (GTK's
+            // advice for an `.image-button`).
+            let name =
+                label_text(instance).or_else(|| props.str(PropName::Tooltip).map(str::to_owned));
+            if let Some(name) = name {
                 node.set_label(name);
             }
             node.add_action(Action::Click);
@@ -517,7 +522,8 @@ fn fill<Msg>(instance: &Instance<Msg>, node: &mut A11yNode, option_at: Option<(u
     }
 }
 
-/// Disabled, hidden, focusable, tooltip — the flags every node shares.
+/// Disabled, hidden, focusable, tooltip — the flags every node shares — and an
+/// explicit name, which wins over the one `fill` found.
 fn apply_common<Msg>(instance: &Instance<Msg>, node: &mut A11yNode) {
     if instance.node.states().contains(PseudoStates::DISABLED) {
         node.set_disabled();
@@ -532,6 +538,9 @@ fn apply_common<Msg>(instance: &Instance<Msg>, node: &mut A11yNode) {
         .any(|class| class.as_str() == FOCUSABLE_CLASS)
     {
         node.add_action(Action::Focus);
+    }
+    if let Some(name) = instance.props.str(PropName::AccessibleName) {
+        node.set_label(name);
     }
     if let Some(tip) = instance.props.str(PropName::Tooltip) {
         node.set_tooltip(tip);

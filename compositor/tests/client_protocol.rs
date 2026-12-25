@@ -12,7 +12,7 @@
 use icedtea_contract::{Event, Rectangle};
 
 use icedtea_harness::{
-    Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleNotifyClient,
+    Ask, Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleNotifyClient,
     InputMethodClient, PointerClient, PointerConstraintsClient, SessionLockClient,
     ShortcutsInhibitClient, TestClient, TextInputClient, TouchClient, VirtualKeyboardClient,
     VirtualPointerClient,
@@ -795,9 +795,6 @@ fn a_title_change_from_the_client_reaches_the_model() {
 /// and every runtime call is skipped).
 #[test]
 fn a_model_side_maximize_reaches_the_client_as_a_configure_state() {
-    /// `xdg_toplevel.state.maximized`.
-    const MAXIMIZED: u32 = 1;
-
     let comp = Compositor::spawn();
     let mut client = TestClient::map_toplevel(&comp.socket, "harness.max", "maximize me");
     let opened =
@@ -901,6 +898,226 @@ fn a_client_maximize_request_round_trips_through_the_compositor() {
     client.detach();
 }
 
+/// `xdg_toplevel.state` values.
+const MAXIMIZED: u32 = 1;
+const FULLSCREEN: u32 = 2;
+
+/// How the one window there is stands: its frame, and whether it is maximized
+/// and fullscreen.
+fn stands(comp: &Compositor) -> (Rectangle, bool, bool) {
+    let snapshot = comp.snapshot();
+    let [window] = &snapshot.windows[..] else {
+        panic!("one window, not {:?}", snapshot.windows);
+    };
+    (window.geometry, window.maximized, window.fullscreen)
+}
+
+/// The 1280x720 output less a 30 px panel, the 8 px gap and the 28 px title
+/// bar: see `a_layer_panel_gets_configured_and_carves_the_workspace`.
+const MAXIMIZED_CONTENT: (i32, i32) = (1264, 646);
+/// The 640x400 frame a window opens with less the title bar.
+const NORMAL_CONTENT: (i32, i32) = (640, 372);
+
+/// A client that asks before it maps opens as it asked, from its first frame,
+/// and goes back to the size and place it would have opened with.
+///
+/// Mutation check: stage the placeholder size in `initial_commit` again and
+/// the first configure is a small one; drop what `mapped` does with
+/// `toplevel.requested()` and the window is not what its client was told;
+/// apply fullscreen before maximized there and the last case fails.
+#[test]
+fn a_client_that_asks_before_it_maps_opens_as_it_asked() {
+    use icedtea_compositor::dbus::DbCommand;
+    let (maximize, fullscreen) = (Ask::Maximize(true), Ask::Fullscreen(true));
+    let output = (1280, 720);
+    for (first, then, size, states) in [
+        (
+            &[maximize][..],
+            &[][..],
+            MAXIMIZED_CONTENT,
+            &[MAXIMIZED][..],
+        ),
+        (&[], &[maximize], MAXIMIZED_CONTENT, &[MAXIMIZED]),
+        (&[fullscreen], &[], output, &[FULLSCREEN]),
+        (&[], &[fullscreen], output, &[FULLSCREEN]),
+        (
+            &[fullscreen, maximize],
+            &[],
+            output,
+            &[MAXIMIZED, FULLSCREEN],
+        ),
+    ] {
+        let what = format!("{first:?}, then {then:?}");
+        let comp = Compositor::spawn();
+        let mut panel = TestClient::map_layer_panel(&comp.socket, 30);
+        assert!(panel.wait_until(|c| c.layer_configure().is_some()));
+        let mut client = TestClient::map_toplevel_asking(&comp.socket, "early.app", first, then);
+        comp.settle();
+        client.pump();
+        assert_eq!(client.mapped_size(), size, "{what}: the first frame");
+        let small = usize::from(!then.is_empty());
+        assert!(
+            client.sizes()[small..].iter().all(|s| *s == size),
+            "{what}: resized after opening, {:?}",
+            client.sizes()
+        );
+        for state in [MAXIMIZED, FULLSCREEN] {
+            let is = client.states().contains(&state);
+            assert_eq!(is, states.contains(&state), "{what}: state {state}");
+        }
+        let (_, maximized, fullscreen) = stands(&comp);
+        assert_eq!(maximized, states.contains(&MAXIMIZED), "{what}");
+        assert_eq!(fullscreen, states.contains(&FULLSCREEN), "{what}");
+
+        // And back, one after the other.
+        let id = comp.snapshot().windows[0].id;
+        if fullscreen {
+            comp.send(DbCommand::Fullscreen(id, false));
+        }
+        if maximized {
+            if fullscreen {
+                assert!(
+                    client.wait_until(|c| c.last_configure() == Some(MAXIMIZED_CONTENT)),
+                    "{what}: not maximized after fullscreen, {:?}",
+                    client.sizes()
+                );
+            }
+            comp.send(DbCommand::Maximize(id, false));
+        }
+        assert!(
+            client.wait_until(|c| c.last_configure() == Some(NORMAL_CONTENT)),
+            "{what}: does not go back, {:?}",
+            client.sizes()
+        );
+        client.detach();
+    }
+}
+
+/// It does so behind the lock as well, where no other request for it is granted: it is told so
+/// before it draws anything.
+// Mutation check: refuse either in `mapped` while the session is locked.
+#[test]
+fn a_client_that_opens_behind_the_lock_starts_as_it_asked() {
+    for (ask, size, state) in [
+        (Ask::Maximize(true), (1264, 676), MAXIMIZED),
+        (Ask::Fullscreen(true), (1280, 720), FULLSCREEN),
+    ] {
+        let comp = Compositor::spawn();
+        let mut locker = SessionLockClient::spawn(&comp.socket);
+        locker.lock();
+        assert!(locker.wait_locked(), "the session never locked");
+        let mut client = TestClient::map_toplevel_asking(&comp.socket, "early.app", &[ask], &[]);
+        comp.settle();
+        client.pump();
+        assert_eq!(client.mapped_size(), size, "{ask:?}");
+        assert_eq!(client.last_configure(), Some(size), "{ask:?}");
+        assert!(client.states().contains(&state), "{ask:?}");
+        let (_, maximized, fullscreen) = stands(&comp);
+        assert_eq!(
+            (maximized, fullscreen),
+            (state == MAXIMIZED, state == FULLSCREEN)
+        );
+        client.detach();
+    }
+}
+
+/// A client that takes its request back before it maps opens as any other.
+///
+/// Mutation check: do not stage anew in `request_maximize` and
+/// `request_fullscreen` and it still draws its first frame large.
+#[test]
+fn a_client_that_takes_its_request_back_before_it_maps_opens_as_any_other() {
+    for (on, off) in [
+        (Ask::Maximize(true), Ask::Maximize(false)),
+        (Ask::Fullscreen(true), Ask::Fullscreen(false)),
+    ] {
+        for (first, then) in [
+            (&[on, off][..], &[][..]),
+            (&[on], &[off]),
+            (&[], &[on, off]),
+        ] {
+            let what = format!("{first:?}, then {then:?}");
+            let comp = Compositor::spawn();
+            let mut client = TestClient::map_toplevel_asking(&comp.socket, "fickle", first, then);
+            comp.settle();
+            client.pump();
+            assert_eq!(client.mapped_size(), NORMAL_CONTENT, "{what}");
+            assert_eq!(client.last_configure(), Some(NORMAL_CONTENT), "{what}");
+            let (frame, maximized, fullscreen) = stands(&comp);
+            assert_eq!((frame.width, frame.height), (640, 400), "{what}");
+            assert!(!maximized && !fullscreen, "{what}");
+            client.detach();
+        }
+    }
+}
+
+/// A client that changes who draws its title bar once it is configured has the
+/// size for that from its first frame, and is told the same mode as it gets.
+///
+/// Mutation check: do not stage the size anew in `request_decoration_mode`, or
+/// answer with the mode for a fullscreen window there.
+#[test]
+fn a_client_that_changes_its_title_bar_before_it_maps_opens_at_the_right_size() {
+    let whole = (640, 400);
+    let output = (1280, 720);
+    let (bar, none) = (Ask::TitleBar(Some(true)), Ask::TitleBar(Some(false)));
+    let either = Ask::TitleBar(None);
+    let (large, normal) = (Ask::Fullscreen(true), Ask::Fullscreen(false));
+    for (first, then, size, mode) in [
+        (&[][..], &[none][..], whole, 1),
+        (&[bar], &[none], whole, 1),
+        (&[none], &[bar], NORMAL_CONTENT, 2),
+        (&[none], &[bar, none], whole, 1),
+        // Which is no title bar for an app of this name.
+        (&[bar], &[either], whole, 1),
+        // No title bar over what fills the screen, whoever would draw it.
+        (&[none, large], &[bar], output, 2),
+        (&[none, large], &[bar, normal], NORMAL_CONTENT, 2),
+        (&[bar, large], &[none, normal], whole, 1),
+    ] {
+        let what = format!("{first:?}, then {then:?}");
+        let comp = Compositor::spawn();
+        let mut client = TestClient::map_toplevel_asking(&comp.socket, "org.gtk.App", first, then);
+        comp.settle();
+        client.pump();
+        assert_eq!(client.mapped_size(), size, "{what}");
+        assert_eq!(client.last_configure(), Some(size), "{what}");
+        assert_eq!(client.decoration_mode(), Some(mode), "{what}");
+        client.detach();
+    }
+}
+
+/// A window that was unmapped comes back as it stands by then, whether that
+/// was decided before or after it went, from its first frame.
+///
+/// Mutation check: stage the placeholder for these too in `stage_opening`.
+#[test]
+fn a_window_that_maps_again_is_configured_as_it_stands() {
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_toplevel(&comp.socket, "again.app", "again");
+    client.request_maximize(true);
+    let output = (1264, 676);
+    assert!(client.wait_until(|c| c.last_configure() == Some(output)));
+    for fullscreen in [false, true] {
+        client.unmap();
+        client.request_fullscreen(fullscreen);
+        comp.settle();
+        let before = client.sizes().len();
+        client.remap();
+        comp.settle();
+        client.pump();
+        let size = if fullscreen { (1280, 720) } else { output };
+        let since = &client.sizes()[before..];
+        assert!(
+            !since.is_empty() && since.iter().all(|s| *s == size),
+            "{since:?}"
+        );
+        assert!(client.states().contains(&MAXIMIZED));
+        assert_eq!(stands(&comp).2, fullscreen);
+    }
+    client.detach();
+}
+
 /// Task 10: xdg-shell requires the compositor to answer every
 /// `set_maximized`/`set_fullscreen` request with a configure, even one that
 /// changes nothing in the model -- the dispatch layer's guarantee, not
@@ -981,6 +1198,284 @@ fn ssd_is_negotiated_for_a_client_that_defers() {
     client.detach();
 }
 
+/// Where the harness client's grey content begins on the screen.
+fn shown_at(screen: &mut icedtea_harness::ScreencopyClient) -> Option<(i32, i32)> {
+    let frame = screen.capture();
+    let is_grey = |x, y| frame.rgb(x, y).iter().all(|c| c.abs_diff(0x80) <= 2);
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let mut all = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+    let (x, y) = all.find(|(x, y)| is_grey(*x, *y))?;
+    Some((x as i32, y as i32))
+}
+
+/// A window goes along with the pointer, while its client and the model hear of it only when
+/// it is let go of, also behind a lock screen.
+// Mutation checks: move the window only on release; sync all of it with each motion; go by the
+// model's place when something else syncs it; end the drag only after the window is synced.
+#[test]
+fn a_window_that_is_dragged_goes_along_with_the_pointer() {
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "harness.ssd", "decorated");
+    assert!(client.wait_until(|c| c.decoration_mode() == Some(2)));
+    comp.settle();
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (ow, oh) = comp.output_size();
+    let mut point = |x: i32, y: i32| {
+        vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+        vp.frame();
+        comp.settle();
+    };
+    let mut press = VirtualPointerClient::spawn(&comp.socket);
+    let mut button = |is_down| {
+        press.button(GRAB_BTN_LEFT, is_down);
+        press.frame();
+        comp.settle();
+    };
+    let before = stands(&comp).0;
+    let content = (before.x, before.y + 28);
+    assert_eq!(shown_at(&mut screen), Some(content), "control");
+
+    let grab = (before.x + 30, before.y + 10);
+    point(grab.0, grab.1);
+    button(true);
+    client.pump();
+    let configures = client.configure_count();
+    // Not so near to an edge that the preview of a snap is over it.
+    for (dx, dy) in [(90, 80), (60, 45)] {
+        point(grab.0 + dx, grab.1 + dy);
+        let expected = Some((content.0 + dx, content.1 + dy));
+        assert_eq!(shown_at(&mut screen), expected);
+    }
+    client.pump();
+    assert_eq!(client.configure_count(), configures);
+    assert_eq!(stands(&comp).0, before);
+    client.set_title("renamed");
+    client.pump();
+    comp.settle();
+    assert_eq!(
+        shown_at(&mut screen),
+        Some((content.0 + 60, content.1 + 45))
+    );
+    button(false);
+    let after = stands(&comp).0;
+    assert_eq!((after.x, after.y), (before.x + 60, before.y + 45));
+    let content = (after.x, after.y + 28);
+    assert_eq!(shown_at(&mut screen), Some(content));
+
+    point(grab.0 + 60, grab.1 + 45);
+    button(true);
+    point(grab.0 + 160, grab.1 + 145);
+    assert_ne!(shown_at(&mut screen), Some(content), "control");
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked());
+    button(false);
+    let after = stands(&comp).0;
+    assert_eq!((after.x, after.y), (before.x + 160, before.y + 145));
+    locker.unlock();
+    comp.wait_event(|e| matches!(e, Event::SessionLockChanged(false)));
+    point(grab.0 + 180, grab.1 + 145);
+    assert_eq!(shown_at(&mut screen), Some((after.x, after.y + 28)));
+
+    // Something else places it meanwhile.
+    button(true);
+    point(grab.0 + 100, grab.1 + 100);
+    assert_ne!(
+        shown_at(&mut screen),
+        Some((after.x, after.y + 28)),
+        "control"
+    );
+    let id = comp.snapshot().windows[0].id;
+    comp.send(icedtea_compositor::dbus::DbCommand::Maximize(id, true));
+    comp.settle();
+    let (maximized, is_maximized, _) = stands(&comp);
+    assert!(is_maximized);
+    let content = Some((maximized.x, maximized.y + 28));
+    assert_eq!(shown_at(&mut screen), content);
+    point(grab.0 + 120, grab.1 + 100);
+    button(false);
+    assert_eq!(stands(&comp).0, maximized);
+    assert_eq!(shown_at(&mut screen), content);
+    client.detach();
+}
+
+/// The preview of a snap has the accent color of now.
+// Mutation check: leave a preview that is there as it is, or look only at the next motion.
+#[test]
+fn a_new_accent_color_reaches_the_snap_preview() {
+    use icedtea_registry::{Registry, Store, Value};
+    let store = Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+    let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+    let ours = registry.clone();
+    let comp = Compositor::spawn_with(move |state| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        state.set_config_reload_sender(tx);
+        state.set_config_reload_receiver(rx);
+        state.registry = Some(ours);
+    });
+    let client = TestClient::map_decorated_toplevel(&comp.socket, "harness.ssd", "decorated");
+    comp.settle();
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (ow, oh) = comp.output_size();
+    let frame = stands(&comp).0;
+    let mut point = |x: i32, y: i32| {
+        vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+        vp.frame();
+        vp.button(GRAB_BTN_LEFT, true);
+        vp.frame();
+        comp.settle();
+    };
+    point(frame.x + 30, frame.y + 10);
+    // The left half, with the window at its lower end.
+    point(1, oh / 2);
+    let mut preview = || screen.capture().rgb(ow as usize / 4, oh as usize / 4);
+    let before = preview();
+    for (accent, brightest) in [("#ff0000", 0), ("#00ff00", 1)] {
+        let path = "/org/icedtea/appearance/palette/accent";
+        registry.set(path, &Value::Str(accent.into())).unwrap();
+        comp.send(icedtea_compositor::dbus::DbCommand::ReloadConfig);
+        comp.wait_event(|e| matches!(e, Event::ConfigReloaded(_)));
+        comp.settle();
+        let now = preview();
+        assert!(
+            now.iter().all(|c| *c <= now[brightest]),
+            "{before:?}, {now:?}"
+        );
+    }
+    client.detach();
+}
+
+/// Escape during a drag has the window back at its place. Its client does not hear of the key,
+/// but for one that it is pressed for later.
+// Mutation checks: pass it on; take each one; do not look for it.
+#[test]
+fn escape_takes_a_drag_back() {
+    const KEY_ESC: u32 = 1;
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "harness.ssd", "decorated");
+    let mut keyboard = icedtea_harness::VirtualKeyboardClient::spawn(&comp.socket);
+    comp.settle();
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (ow, oh) = comp.output_size();
+    let mut point = |x: i32, y: i32, is_down| {
+        vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+        vp.frame();
+        if let Some(is_down) = is_down {
+            vp.button(GRAB_BTN_LEFT, is_down);
+            vp.frame();
+        }
+        comp.settle();
+    };
+    let before = stands(&comp).0;
+    let content = shown_at(&mut screen);
+    point(before.x + 30, before.y + 10, Some(true));
+    point(before.x + 130, before.y + 110, None);
+    assert_ne!(shown_at(&mut screen), content, "control");
+    let mut presses = || {
+        client.pump();
+        let before = client.key_events();
+        keyboard.key_down(KEY_ESC);
+        comp.settle();
+        client.pump();
+        let events = client.key_events() - before;
+        keyboard.key_up(KEY_ESC);
+        comp.settle();
+        events
+    };
+    assert_eq!(presses(), 0);
+    assert_eq!(shown_at(&mut screen), content);
+    point(before.x + 230, before.y + 210, Some(false));
+    assert_eq!(shown_at(&mut screen), content);
+    assert_eq!(stands(&comp).0, before);
+    assert_eq!(presses(), 1);
+    client.detach();
+}
+
+/// The preview of a snap is right below the window that is dragged, whether or not that is the
+/// topmost one still, and stays there when the windows are put in order again.
+// Mutation checks: put it above all; raise the dragged one alone, or none; leave it after a
+// reload, which raises them all.
+#[test]
+fn the_snap_preview_is_right_below_the_window_that_is_dragged() {
+    use icedtea_registry::{Registry, Store, Value};
+    let store = Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+    let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+    let ours = registry.clone();
+    let comp = Compositor::spawn_with(move |state| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        state.set_config_reload_sender(tx);
+        state.set_config_reload_receiver(rx);
+        state.registry = Some(ours);
+    });
+    let clients = ["first", "second"].map(|title| {
+        let client = TestClient::map_decorated_toplevel(&comp.socket, "harness.ssd", title);
+        comp.settle();
+        client
+    });
+    let frame = |title: &str| {
+        let windows = comp.snapshot().windows;
+        let found = windows.iter().find(|window| window.title == title);
+        found.expect("it is there").geometry
+    };
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (ow, oh) = comp.output_size();
+    let reload = || {
+        comp.send(icedtea_compositor::dbus::DbCommand::ReloadConfig);
+        let is_reload = |e: icedtea_contract::SeqEvent| matches!(e.event, Event::ConfigReloaded(_));
+        // It looks for what was read whenever something else has it wake up.
+        while !comp.events.try_iter().any(is_reload) {
+            comp.settle();
+        }
+    };
+    // The drag brings the first one forward, and then the second one comes above it.
+    for (raises, dragged, other) in [(true, "second", "first"), (false, "first", "second")] {
+        let path = "/org/icedtea/behavior/raise_on_focus";
+        registry.set(path, &Value::Bool(raises)).unwrap();
+        reload();
+        let (from, lies) = (frame(dragged), frame(other));
+        let mut point = |x: i32, y: i32, is_down| {
+            vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+            vp.frame();
+            if let Some(is_down) = is_down {
+                vp.button(GRAB_BTN_LEFT, is_down);
+                vp.frame();
+            }
+            comp.settle();
+        };
+        point(from.x + 5, from.y + 5, Some(true));
+        // The left half, with the window at its lower end.
+        let to = (1, oh - 100);
+        point(to.0, to.1, None);
+        if !raises {
+            let windows = comp.snapshot().windows;
+            let other = windows.iter().find(|window| window.title == other);
+            let id = other.expect("it is there").id;
+            comp.send(icedtea_compositor::dbus::DbCommand::Focus(id));
+            comp.settle();
+        }
+        let mut is_grey = |x: i32, y: i32| {
+            let rgb = screen.capture().rgb(x as usize, y as usize);
+            rgb.iter().all(|c| c.abs_diff(0x80) <= 2)
+        };
+        for _ in 0..2 {
+            assert!(is_grey(to.0 + 50, to.1 + 50), "it tints {dragged}");
+            let (x, y) = (lies.x + 20, lies.y + 60);
+            assert!(x < ow / 2 && y < to.1 - 10, "control: {lies:?}");
+            assert_eq!(is_grey(x, y), !raises, "{other}");
+            reload();
+        }
+        // To where there is no snap.
+        point(300, 200, Some(false));
+    }
+    for client in clients {
+        client.detach();
+    }
+}
+
 /// The other answer: a client this compositor treats as client-side
 /// decorated (`decoration::is_csd`'s app-id rule) is told **client-side**,
 /// and gets its whole frame rather than a content rect inset by a band it
@@ -1043,6 +1538,147 @@ fn an_unmapping_client_releases_focus_and_alt_tab() {
 
     first.detach();
     second.detach();
+}
+
+/// The windows of a workspace that is left are not focused any more for the bar.
+// Mutation check: tell of the focused window of each workspace.
+#[test]
+fn only_the_workspace_shown_has_a_focused_window() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_1: u32 = 2;
+    const KEY_2: u32 = 3;
+
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let focused = |vk: &mut VirtualKeyboardClient, digit: u32| {
+        vk.key_down(KEY_LEFTMETA);
+        vk.key_press(digit);
+        vk.key_up(KEY_LEFTMETA);
+        vk.pump();
+        let snapshot = comp.snapshot();
+        assert_eq!(snapshot.active_workspace, digit - KEY_1);
+        let focused = snapshot.windows.into_iter().filter(|w| w.focused);
+        focused.map(|w| w.title).collect::<Vec<String>>()
+    };
+    let one = TestClient::map_toplevel(&comp.socket, "one", "one");
+    assert_eq!(focused(&mut vk, KEY_2), Vec::<String>::new());
+    let two = TestClient::map_toplevel(&comp.socket, "two", "two");
+    assert_eq!(focused(&mut vk, KEY_2), ["two"]);
+    assert_eq!(focused(&mut vk, KEY_1), ["one"]);
+    one.detach();
+    two.detach();
+}
+
+/// A window that opens larger than was made room for is all on the output, and one that is
+/// larger than that is told to be no larger. One that fits stays where it was put.
+// Mutation checks: leave the size as it is; leave the place as it is.
+#[test]
+fn a_large_window_opens_on_the_output() {
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let first = TestClient::map_toplevel(&comp.socket, "first", "first");
+    let beside = TestClient::map_toplevel_drawn(
+        &comp.socket,
+        "beside",
+        "beside",
+        (width - 640, height - 400),
+    );
+    let mut larger = TestClient::map_toplevel_drawn(&comp.socket, "larger", "larger", (2000, 9));
+    assert!(
+        larger.wait_until(|c| c.last_configure().is_some_and(|(w, _)| w == width)),
+        "{:?}",
+        larger.last_configure()
+    );
+    let snapshot = comp.snapshot();
+    let frame = |app: &str| {
+        let window = snapshot.windows.iter().find(|w| w.app_id == app);
+        let frame = window.expect("a window").geometry;
+        (frame.x, frame.y, frame.width, frame.height)
+    };
+    assert_eq!(frame("first"), (0, 0, 640, 400));
+    assert_eq!(frame("beside"), (0, 0, width, height));
+    assert_eq!(frame("larger").0, 0);
+    first.detach();
+    beside.detach();
+    larger.detach();
+}
+
+/// So does a window that comes back larger. One that is no larger stays where the user has put
+/// it, over the edge too.
+// Mutation checks: leave it as it is; bring in any that comes back.
+#[test]
+fn a_window_that_comes_back_larger_is_on_the_output() {
+    let comp = Compositor::spawn();
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut client = TestClient::map_toplevel(&comp.socket, "again", "again");
+    let (width, height) = comp.output_size();
+    let frame = || comp.snapshot().windows[0].geometry;
+    let was = frame();
+
+    let (x, y) = (was.x + was.width / 2, was.y + was.height / 2);
+    let extent = (width as u32, height as u32);
+    pointer.motion_absolute(x.into(), y.into(), extent.0, extent.1);
+    let entered = client.wait_until(|c| c.last_pointer_serial().is_some());
+    assert!(entered, "the pointer is not on it");
+    let before = client.last_pointer_serial();
+    pointer.button(0x110, true);
+    assert!(client.wait_until(|c| c.last_pointer_serial() != before));
+    client.request_move(client.last_pointer_serial().expect("a press"));
+    pointer.motion_absolute((width - 100).into(), y.into(), extent.0, extent.1);
+    pointer.button(0x110, false);
+    comp.settle();
+    let put = frame();
+    assert!(
+        put.x + put.width > width,
+        "it is not over the edge: {put:?}"
+    );
+
+    client.pump();
+    client.unmap();
+    comp.settle();
+    client.remap();
+    comp.settle();
+    assert_eq!(frame(), put);
+
+    client.pump();
+    client.unmap();
+    comp.settle();
+    client.remap_drawn((width - 100, height - 100));
+    comp.settle();
+    let is = frame();
+    assert!(is.width >= width - 100, "{is:?}");
+    assert!(is.x >= 0 && is.x + is.width <= width, "{is:?}");
+    assert!(is.y >= 0 && is.y + is.height <= height, "{is:?}");
+    client.detach();
+}
+
+/// SUPER+Tab goes to the window used before this one, and back, whichever is the oldest.
+/// Those that it passes on the way further were not used.
+// Mutation checks: begin with the first entry; order them by age; leave the passed ones
+// in the order they were passed in.
+#[test]
+fn super_tab_goes_to_the_window_used_before() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_TAB: u32 = 15;
+
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let windows = ["a", "b", "c"].map(|it| TestClient::map_toplevel(&comp.socket, it, it));
+    for (tabs, expected) in [(1, "b"), (1, "c"), (2, "a"), (1, "c"), (3, "c"), (1, "a")] {
+        vk.key_down(KEY_LEFTMETA);
+        for _ in 0..tabs {
+            vk.key_press(KEY_TAB);
+        }
+        vk.key_up(KEY_LEFTMETA);
+        vk.pump();
+        let snapshot = comp.snapshot();
+        let focused = snapshot.windows.iter().filter(|w| w.focused);
+        let focused: Vec<&str> = focused.map(|w| w.title.as_str()).collect();
+        assert_eq!(focused, [expected], "after {tabs}");
+    }
+    for window in windows {
+        window.detach();
+    }
 }
 
 /// Task 20: a real `zwlr_layer_shell_v1` panel gets configured (mandatory --
@@ -1904,6 +2540,28 @@ fn screencopy_of_empty_output_is_the_wallpaper_color() {
     assert!((pb as i32 - eb).abs() <= 2, "B {pb} vs {eb}");
 }
 
+/// A picture of another shape than the output is cropped at the sides, and not squeezed.
+// Mutation checks: set no source box; take the left part of it.
+#[test]
+fn a_wallpaper_keeps_its_shape() {
+    let comp = Compositor::spawn_with(|state| {
+        // Green in the middle, as wide as it is high, and red beside that.
+        let picture = image::RgbaImage::from_fn(400, 100, |x, _| match x {
+            150..250 => image::Rgba([0, 255, 0, 255]),
+            _ => image::Rgba([255, 0, 0, 255]),
+        });
+        state.wallpaper.set_decoded(Some(picture));
+    });
+    let frame = icedtea_harness::ScreencopyClient::spawn(&comp.socket).capture();
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let green = (0..width).filter(|x| frame.rgb(*x, height / 2)[1] > 200);
+    let green: Vec<usize> = green.collect();
+    let (from, to) = (green[0], green[green.len() - 1]);
+    // It is blended at the edges.
+    assert!(green.len().abs_diff(height) <= 10, "{} wide", green.len());
+    assert!((from + to).abs_diff(width) <= 4, "from {from} to {to}");
+}
+
 /// M4.3 Success Criterion 3: a capture taken with a mapped toplevel reflects
 /// the toplevel's content — the image is no longer uniform and the toplevel's
 /// grey (0x80 from the harness shm buffer) appears in it.
@@ -1988,8 +2646,8 @@ fn session_lock_locks_isolates_input_and_unlocks() {
     let pre_lock_keys = app.key_events();
 
     // A3: the harness's lock-state read, sent straight onto `cmd_tx` as
-    // `DbCommand::SessionLocked` (the same command the production
-    // `IsLocked()` wire method forwards), must report false before any
+    // `DbCommand::LockScreen` (the same command the production
+    // `LockScreen()` wire method forwards), must report false before any
     // locker takes the lock. This path does NOT exercise zbus serialization
     // or dispatch -- that is covered by `dbus.rs`'s live-bus
     // `is_locked_and_session_lock_changed_round_trip_over_a_session_bus`.
@@ -2024,6 +2682,15 @@ fn session_lock_locks_isolates_input_and_unlocks() {
         "app received a keyboard key while the session was locked -- \
          input isolation broken"
     );
+    // Nor do the compositor's own bindings act on the desktop: this one closes
+    // the window that has the focus.
+    vk.key_down(125); // KEY_LEFTMETA
+    vk.key_press(16); // KEY_Q
+    vk.key_up(125);
+    vk.pump();
+    comp.settle();
+    app.pump();
+    assert!(!app.closed(), "a binding closed a window behind the lock");
 
     locker.unlock();
     // A3: the unlock transition reaches the in-process `SeqEvent` channel as
@@ -3122,6 +3789,7 @@ fn a_popup_grab_still_dismisses_on_a_click_outside_it() {
 /// cursor rectangle AND told that rectangle. Both sides of the seam: the
 /// popup's own `text_input_rectangle` event (via the IME double) and the
 /// compositor's `InputPopupPosition` oracle.
+// Mutation check: take a press on it for one outside.
 #[test]
 fn ime_popup_is_positioned_and_told_its_rectangle() {
     let comp = Compositor::spawn();
@@ -3165,6 +3833,22 @@ fn ime_popup_is_positioned_and_told_its_rectangle() {
         (100, 244),
         "popup must sit translated below the caret in output coordinates"
     );
+
+    // A press on its words is one for what is typed in, which may be a menu; one beside is not.
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (width, height) = comp.output_size();
+    for (x, expected) in [(150.0, 0), (230.0, 1)] {
+        vp.motion_absolute(x, 280.0, width as u32, height as u32);
+        vp.frame();
+        vp.button(0x110, true);
+        vp.button(0x110, false);
+        vp.frame();
+        vp.pump();
+        comp.settle();
+        let events = comp.events.try_iter();
+        let told = events.filter(|it| it.event == Event::PressedOutside);
+        assert_eq!(told.count(), expected, "at {x}");
+    }
 }
 
 /// Test 9: a keyboard grab intercepts physical keys -- non-vacuous in both
@@ -3462,6 +4146,211 @@ fn destroying_the_input_method_cascades_its_popups_away() {
         "the popup's scene node must be destroyed with the popup, not just \
          unrecorded; node {node:?} still resolves"
     );
+}
+
+/// An inhibitor is for the window that has the focus: another one that gets it has the
+/// shortcuts work. The way out of the session is not to be had in any case.
+// Mutation checks: count an inhibitor wherever the focus is; hold back what ends the session.
+#[test]
+fn an_inhibitor_does_not_outlast_the_focus_nor_hold_back_the_way_out() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_Q: u32 = 16;
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut holder = ShortcutsInhibitClient::spawn(&comp.socket);
+    assert!(holder.wait_until(|c| c.has_input_serial()));
+    holder.inhibit();
+    let has = |inhibited: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if comp.snapshot().shortcuts_inhibited == inhibited {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    };
+    assert!(has(true));
+    let mut other = TestClient::map_toplevel(&comp.socket, "other", "other");
+    assert!(other.wait_until(|c| c.has_input_serial()));
+    assert!(has(false), "the focus is elsewhere");
+    drop(other);
+    assert!(has(true), "and back");
+
+    vk.key_down(KEY_LEFTMETA);
+    vk.key_down(KEY_LEFTSHIFT);
+    vk.key_press(KEY_Q);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let is_up = || std::os::unix::net::UnixStream::connect(comp.socket_path()).is_ok();
+    while is_up() {
+        assert!(std::time::Instant::now() < deadline, "the session goes on");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Whoever shows whether the shortcuts are held back hears of each change, whatever it comes of,
+/// and the state agrees with that. The settings app holds them back too briefly for that.
+// Mutation checks: tell only as an inhibitor comes or goes, not as the focus moves; tell of the
+// settings app; have the state be another than what was told.
+#[test]
+fn it_is_told_whenever_the_shortcuts_are_held_back_or_not() {
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut settings =
+        ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
+    assert!(settings.wait_until(|c| c.has_input_serial()));
+    settings.inhibit();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !comp.holds_shortcuts_back() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!comp.snapshot().shortcuts_inhibited);
+
+    let next = || {
+        let is_it = |event: &Event| matches!(event, Event::ShortcutsInhibited(_));
+        let news = comp.wait_event(is_it);
+        let state = comp.snapshot().shortcuts_inhibited;
+        assert_eq!(news, Event::ShortcutsInhibited(state));
+        state
+    };
+    let mut holder = ShortcutsInhibitClient::spawn(&comp.socket);
+    assert!(holder.wait_until(|c| c.has_input_serial()));
+    holder.inhibit();
+    assert!(next(), "the first news is not of the settings app");
+    holder.destroy();
+    assert!(!next(), "it lets go of them");
+    holder.inhibit();
+    assert!(next());
+    let other = TestClient::map_toplevel(&comp.socket, "other", "other");
+    assert!(!next(), "the focus is elsewhere");
+    drop(other);
+    assert!(next(), "and back");
+    drop(holder);
+    assert!(!next(), "its client is gone");
+}
+
+/// Any program can say that it is the settings app. If it holds the shortcuts back for longer
+/// than it takes to record one, that is told too, though nothing else happens meanwhile. It
+/// does not help to let go of them for a moment. After a while it is another recording.
+// Mutation checks: do not have the loop wake for it; never tell of the settings app; count
+// anew after each pause, or after none.
+#[test]
+fn a_recording_that_does_not_end_is_told() {
+    let wait = |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds));
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut settings =
+        ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
+    assert!(settings.wait_until(|c| c.has_input_serial()));
+    settings.inhibit();
+    let since = std::time::Instant::now();
+    wait(7);
+    settings.destroy();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    settings.inhibit();
+    wait(1);
+    assert!(!comp.snapshot().shortcuts_inhibited, "not yet");
+    // Nothing wakes the compositor before it is time.
+    wait(4);
+    let is_it = |event: &Event| matches!(event, Event::ShortcutsInhibited(_));
+    assert_eq!(comp.wait_event(is_it), Event::ShortcutsInhibited(true));
+    // Anew it would be after 17.5 seconds.
+    assert!(since.elapsed().as_secs() < 16, "{:?}", since.elapsed());
+    assert!(comp.snapshot().shortcuts_inhibited);
+    settings.destroy();
+    assert_eq!(comp.wait_event(is_it), Event::ShortcutsInhibited(false));
+    wait(3);
+    settings.inhibit();
+    wait(1);
+    assert!(!comp.snapshot().shortcuts_inhibited, "that is another one");
+}
+
+/// Only the time that it records counts, and each shortcut that it got is the end of that.
+// Mutation checks: count the pauses; count on after a shortcut; take a letter for one.
+#[test]
+fn recording_one_shortcut_after_another_is_not_told() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_A: u32 = 30;
+    let wait = |millis| std::thread::sleep(std::time::Duration::from_millis(millis));
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut settings =
+        ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
+    assert!(settings.wait_until(|c| c.has_input_serial()));
+    let mut record = |millis, pause, has_modifier| {
+        settings.inhibit();
+        wait(millis);
+        if has_modifier {
+            vk.key_down(KEY_LEFTMETA);
+        }
+        vk.key_press(KEY_A);
+        if has_modifier {
+            vk.key_up(KEY_LEFTMETA);
+        }
+        comp.settle();
+        let is_told = comp.snapshot().shortcuts_inhibited;
+        settings.destroy();
+        wait(pause);
+        is_told
+    };
+    for i in 0..6 {
+        assert!(!record(2000, 300, true), "{i}");
+    }
+    // Seven seconds of twelve.
+    for i in 0..5 {
+        assert!(!record(1000, 1200, false), "{i}");
+    }
+    assert!(!record(2000, 300, false));
+    assert!(record(4000, 0, false), "with only letters it goes on");
+}
+
+/// The settings app gets the shortcut that ends the session as well, to record it. Who says it is
+/// that app keeps no user in with it: pressed again, it ends the session.
+// Mutation checks: let it through at once; keep it each time; keep it no more once it was,
+// whatever was done since; have the modifiers of the second time count as something done.
+#[test]
+fn the_way_out_of_the_session_is_recorded_but_not_barred() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_Q: u32 = 16;
+    const KEY_ENTER: u32 = 28;
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut settings =
+        ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
+    assert!(settings.wait_until(|c| c.has_input_serial()));
+    let press = |vk: &mut VirtualKeyboardClient| {
+        vk.key_down(KEY_LEFTMETA);
+        vk.key_down(KEY_LEFTSHIFT);
+        vk.key_press(KEY_Q);
+        vk.key_up(KEY_LEFTSHIFT);
+        vk.key_up(KEY_LEFTMETA);
+    };
+    for _ in 0..2 {
+        settings.inhibit();
+        let before = settings.key_events();
+        press(&mut vk);
+        assert!(settings.wait_until(|c| c.key_events() == before + 6));
+        settings.destroy();
+        // On the button for the next one.
+        vk.key_press(KEY_ENTER);
+        assert!(settings.wait_until(|c| c.key_events() == before + 8));
+    }
+    settings.inhibit();
+    let before = settings.key_events();
+    press(&mut vk);
+    assert!(settings.wait_until(|c| c.key_events() == before + 6));
+    let is_up = || std::os::unix::net::UnixStream::connect(comp.socket_path()).is_ok();
+    settings.destroy();
+    settings.inhibit();
+    press(&mut vk);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while is_up() {
+        assert!(std::time::Instant::now() < deadline, "the session goes on");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Task 4: a keyboard-shortcuts inhibitor blocks the compositor's own

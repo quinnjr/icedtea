@@ -153,7 +153,8 @@ standalone daemon crate, a small compositor-side D-Bus addition, and a new
    protocol round-trips) until it reports `true` or a bounded deadline
    (comfortably under 5s, e.g. 3s) elapses; either way, close the inhibitor
    fd to let sleep proceed — **never block indefinitely**: a broken locker
-   must not hang the whole machine's suspend. On `PrepareForSleep(false)`
+   must not hang the whole machine's suspend. `IsLocked()` is true only once no
+   screen shows the desktop any more. On `PrepareForSleep(false)`
    (resume): re-acquire a fresh delay inhibitor for the next sleep cycle
    (delay inhibitors are one-shot, consumed by closing the fd).
 6. **`org.icedtea.WM` gains a real, non-test `IsLocked() -> bool` method and
@@ -187,7 +188,9 @@ standalone daemon crate, a small compositor-side D-Bus addition, and a new
    Clipboard` conventions), with methods `Lock()`, `Suspend()`, `Hibernate()`,
    `PowerOff()`, `Reboot()`, `LogOut()`, and `IsLocked() -> bool` (mirrors
    `org.icedtea.WM`'s, kept for symmetry/convenience — either works since both
-   read the same underlying state). `LogOut()` forwards to `org.icedtea.WM`'s
+   read the same underlying state). (Since then: there is no `LogOut()`, as
+   `icedtea-session logout` calls the compositor itself, and the others take
+   until when they hold; see `2026-09-19-de-session-vm-design.md`.) `LogOut()` forwards to `org.icedtea.WM`'s
    existing `Quit()` (this daemon becomes a `WmProxy`-style client of
    `org.icedtea.WM`, `shell/src/wm_client.rs`'s pattern). This is exactly the
    backend the roadmap's **B1** app-launcher "power/session control row
@@ -271,19 +274,16 @@ policy or by an external `loginctl lock-session`:
   (`std::process::Command::new("sh").arg("-c").arg(cmd).spawn()`, matching how
   a configured shell command is conventionally launched) and start a
   background thread that `.wait()`s on the child.
-- **Child process exits** → treat as "the locker's job is done" (it is
-  trusted to have only exited after successfully authenticating an unlock,
-  exactly as `swaylock`/`gtklock` behave — they exit on successful unlock,
-  not before) → call `Session.Unlock()` so logind's own bookkeeping
+- **Child process exits** → ask the compositor whether it unlocked. If it did,
+  call `Session.Unlock()` so logind's own bookkeeping
   (`LockedHint` property, consumed by any future screensaver-aware app) stays
-  correct.
+  correct. If it did not, start another one: see "Locking" in
+  `2026-09-19-de-session-vm-design.md`.
 - **`Unlock` signal received** (e.g. an admin/PAM agent calls
-  `loginctl unlock-session` directly) → if the locker child is still running,
-  kill it (`Command`'s `Child::kill()`) so the display isn't left in a locked
-  visual state with a stale process; the actual Wayland-level unlock already
-  happened the moment that locker calls `ext_session_lock_v1.unlock()` and
-  exits — this branch only handles the unusual case of an *external* unlock
-  request while a locker is still up.
+  `loginctl unlock-session` directly) → nothing while the compositor is locked:
+  only the locker can unlock it, and killing that would take the way to unlock
+  away. A locker that is still running although the session is unlocked is
+  killed.
 
 `icedtea-session`'s own idle-timeout and pre-sleep policy (below) never spawn
 a locker directly — they call `Session.Lock()`, which round-trips through
@@ -459,8 +459,10 @@ RestrictAddressFamilies=AF_UNIX
 WantedBy=graphical-session.target
 ```
 
-Same shape as `clipboard/systemd/icedtea-clipboard.service` and
-`shell/systemd/icedtea-shell.service`; no `After=` on either of those since
+> The unit in use is `session/launch/units/icedtea-session.service`. It has none of
+> these restrictions: the locker inherits them, and could not check a password.
+
+Same shape as the clipboard's and the shell's; no `After=` on either of those since
 `icedtea-session` doesn't depend on them (only on the compositor's
 `org.icedtea.WM` being reachable, which — like the shell's dependency on the
 compositor — is handled by retry/backoff on connect failure rather than a
@@ -631,8 +633,7 @@ itself gated by a systemd unit boundary in this stack).
   second concurrent trigger a no-op rather than a second locker process;
   `policy.rs`'s pure decision function is exactly the place to unit-test this
   interleaving without needing real timing.
-- **A misbehaving `locker_command` that never exits** (crashes into a
-  zombie, or genuinely hangs) leaves `icedtea-session` waiting on `Child::wait()`
+- **A misbehaving `locker_command` that never exits** (genuinely hangs) leaves `icedtea-session` waiting on `Child::wait()`
   forever in its background thread, and — separately — leaves the visible
   screen locked with no automatic recovery. This is an accepted, *correct*
   failure mode for the locked-state half (a hung locker should not

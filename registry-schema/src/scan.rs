@@ -5,6 +5,12 @@
 //! `/desktop/mime/<type>/handlers`, `/desktop/scheme/<scheme>/handlers`,
 //! `/desktop/autostart/<id>`, plus the DE's own `/desktop/daemons/<name>` seed.
 //!
+//! The `.desktop` files are read by [`icedtea_desktop_entry`], as the Start
+//! menu and the compositor read them, so the three agree on what an app is and
+//! on which of its entries counts. Listed here is what they show and launch,
+//! if its `Exec` parses; whether its `TryExec` is installed is not looked at,
+//! as that changes without its entry.
+//!
 //! Three properties are load-bearing and pinned by tests:
 //!
 //! * **Idempotent** — a second run over unchanged inputs writes nothing (no
@@ -14,19 +20,28 @@
 //! * **A removed association is never resurrected** — an id in
 //!   `/desktop/mime/<type>/removed` is neither re-added nor kept.
 //!
+//! A run writes nothing until it knows all it is to write. A stored value that
+//! cannot be read is left as it is, with what depends on it, and so is an entry
+//! the registry cannot hold: the summary names them, and the rest goes on.
+//!
 //! Hostile input: `Exec` is parsed, never shell-evaluated, and the only MIME
 //! source read is the line-based `globs2` text index — there is no XML parser
 //! here, so entity-expansion/XXE surface simply does not exist. Every file is
 //! size-capped and every malformed entry is skipped with a warning.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+pub use icedtea_desktop_entry::app_dirs;
+use icedtea_desktop_entry::{self as entry, DesktopEntry, SHOW_IN_ENV};
+use icedtea_registry::limits::check_value;
 
 use icedtea_registry::{
-    Registry, RegistryError, Value, mime_handlers_path, mime_path, mime_removed_path, scheme_path,
+    Batch, Registry, RegistryError, Value, app_path, autostart_path, mime_path, scheme_path,
+    validate_path,
 };
 
-/// Largest `.desktop`/`globs2` file read, in bytes.
+/// Largest `globs2` file read, in bytes.
 const MAX_FILE_BYTES: u64 = 1 << 20;
 /// Largest accepted `Exec` argument list.
 const MAX_EXEC_ARGS: usize = 64;
@@ -56,39 +71,22 @@ pub struct AutostartEntry {
 }
 
 /// What one ingest run did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanSummary {
     pub apps: usize,
     pub handler_lists_changed: usize,
     pub autostart: usize,
     /// True when the run wrote nothing at all.
     pub unchanged: bool,
-}
-
-/// The XDG application directories, highest priority first.
-pub fn default_app_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(data_home).join("applications"));
-    } else if let Some(home) = std::env::home_dir() {
-        dirs.push(home.join(".local/share/applications"));
-    }
-    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
-        .map(|v| v.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
-    for dir in data_dirs.split(':').filter(|d| !d.is_empty()) {
-        dirs.push(PathBuf::from(dir).join("applications"));
-    }
-    dirs
+    /// What was left out, each with the reason.
+    pub skipped: Vec<String>,
 }
 
 /// The XDG autostart directories, highest priority first.
 pub fn default_autostart_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-        dirs.push(PathBuf::from(config_home).join("autostart"));
-    } else if let Some(home) = std::env::home_dir() {
-        dirs.push(home.join(".config/autostart"));
+    if let Some(config_home) = icedtea_registry::config_home() {
+        dirs.push(config_home.join("autostart"));
     }
     dirs.push(PathBuf::from("/etc/xdg/autostart"));
     dirs
@@ -96,88 +94,8 @@ pub fn default_autostart_dirs() -> Vec<PathBuf> {
 
 /// The shared-MIME-info `globs2` index files.
 fn default_globs_files() -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        files.push(PathBuf::from(data_home).join("mime/globs2"));
-    }
-    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
-        .map(|v| v.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
-    for dir in data_dirs.split(':').filter(|d| !d.is_empty()) {
-        files.push(PathBuf::from(dir).join("mime/globs2"));
-    }
-    files
-}
-
-/// A `[Desktop Entry]` group, the only group this scanner reads.
-#[derive(Debug, Default, Clone)]
-struct DesktopGroup {
-    entry_type: String,
-    name: String,
-    icon: String,
-    exec: String,
-    categories: Vec<String>,
-    mime_types: Vec<String>,
-    no_display: bool,
-    hidden: bool,
-    autostart_enabled: Option<bool>,
-}
-
-/// Parse the `[Desktop Entry]` group of a `.desktop` file. Localized keys
-/// (`Name[fr]`) are ignored in favour of the unlocalized form; a malformed line
-/// is skipped rather than failing the whole file.
-fn parse_desktop_entry(text: &str) -> Option<DesktopGroup> {
-    let mut group: Option<DesktopGroup> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            let in_entry = line == "[Desktop Entry]";
-            if in_entry {
-                group = Some(DesktopGroup::default());
-            } else if group.is_some() {
-                // A following group ends the one we care about.
-                break;
-            }
-            continue;
-        }
-        let Some(g) = group.as_mut() else {
-            continue;
-        };
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        // Ignore localized keys like `Name[fr]`.
-        if key.contains('[') {
-            continue;
-        }
-        match key {
-            "Type" => g.entry_type = value.to_string(),
-            "Name" => g.name = value.to_string(),
-            "Icon" => g.icon = value.to_string(),
-            "Exec" => g.exec = value.to_string(),
-            "Categories" => g.categories = split_list(value),
-            "MimeType" => g.mime_types = split_list(value),
-            "NoDisplay" => g.no_display = value.eq_ignore_ascii_case("true"),
-            "Hidden" => g.hidden = value.eq_ignore_ascii_case("true"),
-            "X-GNOME-Autostart-enabled" => {
-                g.autostart_enabled = Some(!value.eq_ignore_ascii_case("false"))
-            }
-            _ => {}
-        }
-    }
-    group
-}
-
-fn split_list(value: &str) -> Vec<String> {
-    value
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+    let dirs = entry::data_dirs().into_iter();
+    dirs.map(|dir| dir.join("mime/globs2")).collect()
 }
 
 /// Parse a desktop `Exec` value into argv: whitespace-separated, honoring
@@ -245,110 +163,48 @@ fn push_arg(args: &mut Vec<String>, current: &mut String) -> Option<()> {
     Some(())
 }
 
-/// Scan application directories, highest priority first. A later directory
-/// cannot shadow an id already found in an earlier one.
+/// Scan application directories, highest priority first, for the apps this
+/// desktop [shows](DesktopEntry::shown). Their names are untranslated.
 pub fn scan_applications(dirs: &[PathBuf]) -> Vec<AppEntry> {
-    let mut seen: HashMap<String, ()> = HashMap::new();
-    let mut apps = Vec::new();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if seen.contains_key(&id) {
-                continue;
-            }
-            let Some(group) = read_desktop(&path) else {
-                continue;
-            };
-            if group.entry_type != "Application" || group.no_display || group.hidden {
-                continue;
-            }
-            let Some(exec) = parse_exec(&group.exec) else {
-                tracing::debug!(path = %path.display(), "skipping .desktop with an unparsable Exec");
-                continue;
-            };
-            seen.insert(id.clone(), ());
-            apps.push(AppEntry {
-                id,
-                name: if group.name.is_empty() {
-                    group.exec.clone()
-                } else {
-                    group.name
-                },
-                icon: group.icon,
-                exec,
-                categories: group.categories,
-                mime_types: group.mime_types,
-            });
-        }
-    }
+    let mut apps = entry::scan_in(dirs, None);
+    apps.retain(DesktopEntry::shown);
     apps.sort_by(|a, b| a.id.cmp(&b.id));
-    apps
-}
-
-/// Scan autostart directories, highest priority first.
-pub fn scan_autostart(dirs: &[PathBuf]) -> Vec<AutostartEntry> {
-    let mut seen: HashMap<String, ()> = HashMap::new();
-    let mut out = Vec::new();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-            else {
-                continue;
+    apps.into_iter()
+        .filter_map(|app| {
+            let Some(exec) = parse_exec(&app.exec) else {
+                tracing::debug!(id = %app.id, "skipping an app with an unparsable Exec");
+                return None;
             };
-            if seen.contains_key(&id) {
-                continue;
-            }
-            let Some(group) = read_desktop(&path) else {
-                continue;
-            };
-            let Some(exec) = parse_exec(&group.exec) else {
-                continue;
-            };
-            seen.insert(id.clone(), ());
-            out.push(AutostartEntry {
-                id,
-                name: group.name,
-                icon: group.icon,
+            Some(AppEntry {
+                id: app.id,
+                name: app.name,
+                icon: app.icon.unwrap_or_default(),
                 exec,
-                enabled: group.autostart_enabled.unwrap_or(true),
-            });
-        }
-    }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
+                categories: app.categories,
+                mime_types: app.mime_types,
+            })
+        })
+        .collect()
 }
 
-fn read_desktop(path: &Path) -> Option<DesktopGroup> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_FILE_BYTES {
-        tracing::warn!(path = %path.display(), "skipping oversized .desktop");
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    parse_desktop_entry(&text)
+/// Scan autostart directories, highest priority first, for the entries that
+/// are for this desktop.
+pub fn scan_autostart(dirs: &[PathBuf]) -> Vec<AutostartEntry> {
+    let mut found = entry::scan_autostart(dirs, None);
+    found.retain(|entry| entry.is_for(SHOW_IN_ENV));
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found
+        .into_iter()
+        .filter_map(|entry| {
+            Some(AutostartEntry {
+                exec: parse_exec(&entry.exec)?,
+                name: entry.name,
+                id: entry.id,
+                icon: entry.icon.unwrap_or_default(),
+                enabled: entry.autostart.unwrap_or(true),
+            })
+        })
+        .collect()
 }
 
 /// Parse the `globs2` index (`weight:glob:mime:flags` per line) into
@@ -419,17 +275,11 @@ fn handler_target(claim: &str) -> Option<HandlerTarget> {
     None
 }
 
-fn handlers_path(target: &HandlerTarget) -> String {
+/// The path a target's `handlers` and `removed` lists are under.
+fn target_path(target: &HandlerTarget) -> String {
     match target {
-        HandlerTarget::Mime(mime) => mime_handlers_path(mime),
-        HandlerTarget::Scheme(scheme) => icedtea_registry::scheme_handlers_path(scheme),
-    }
-}
-
-fn removed_path(target: &HandlerTarget) -> String {
-    match target {
-        HandlerTarget::Mime(mime) => mime_removed_path(mime),
-        HandlerTarget::Scheme(scheme) => format!("{}/removed", scheme_path(scheme)),
+        HandlerTarget::Mime(mime) => mime_path(mime),
+        HandlerTarget::Scheme(scheme) => scheme_path(scheme),
     }
 }
 
@@ -488,149 +338,249 @@ fn handler_record(id: &str, source: &str) -> Value {
     ])
 }
 
+/// What a run is to write, once it knows all of it.
+struct Plan<'a> {
+    reg: &'a Registry,
+    sets: Vec<(String, Value)>,
+    unsets: Vec<String>,
+    skipped: Vec<String>,
+}
+
+impl Plan<'_> {
+    fn skip(&mut self, what: &str, why: impl std::fmt::Display) {
+        tracing::warn!(what, %why, "left out of the scan");
+        self.skipped.push(format!("{what}: {why}"));
+    }
+
+    /// The value at `path`, if there is one. `None` when it cannot be read: then
+    /// nothing is to be written there, as that would replace it. That the
+    /// registry does not answer is an error.
+    fn stored(&mut self, path: &str) -> Result<Option<Option<Value>>, RegistryError> {
+        match self.reg.get_stored(path) {
+            Ok(value) => Ok(Some(value)),
+            Err(RegistryError::Corrupt { path, reason }) => {
+                let mut why = format!("unreadable, {reason}; `registry unset {path}` clears it");
+                if path.ends_with("/removed") {
+                    why += ", and what was removed there comes back";
+                }
+                self.skip(&path, why);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The list at `path`, as `take` has it, or an empty one where there is none.
+    /// `None` when what is there is no such list, or cannot be read.
+    fn list<T>(
+        &mut self,
+        path: &str,
+        take: impl Fn(Value) -> Option<Vec<T>>,
+    ) -> Result<Option<Vec<T>>, RegistryError> {
+        let Some(stored) = self.stored(path)? else {
+            return Ok(None);
+        };
+        let Some(value) = stored else {
+            return Ok(Some(Vec::new()));
+        };
+        let tag = value.tag().name();
+        let list = take(value);
+        if list.is_none() {
+            let why = format!("a {tag} where a list belongs; `registry set {path}` to one");
+            self.skip(path, why);
+        }
+        Ok(list)
+    }
+
+    /// Whether the registry takes `value` at `path`. One it does not would have it
+    /// refuse all the others with it.
+    fn fits(&mut self, path: &str, value: &Value) -> bool {
+        let refused = validate_path(path).and_then(|()| check_value(value)).err();
+        if let Some(error) = &refused {
+            self.skip(path, error);
+        }
+        refused.is_none()
+    }
+
+    /// Write `desired`, which [fits](Self::fits), to `path` unless it is there.
+    fn set(&mut self, path: String, desired: Value) -> Result<(), RegistryError> {
+        if let Some(stored) = self.stored(&path)?
+            && stored.as_ref() != Some(&desired)
+        {
+            self.sets.push((path, desired));
+        }
+        Ok(())
+    }
+
+    /// Remove the vendor records under `root` that are not `present`: their
+    /// `.desktop` is gone.
+    fn unset_gone(&mut self, root: &str, present: &HashSet<String>) -> Result<(), RegistryError> {
+        for (path, _) in self.reg.list(root, false)? {
+            if !present.contains(&path)
+                && let Some(Some(Value::Record(row))) = self.stored(&path)?
+                && row_str(&row, "source").as_deref() == Some("vendor")
+            {
+                self.unsets.push(path);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Ingest `.desktop`, autostart, and `globs2` inputs into `reg`. Idempotent: a
-/// second run over unchanged inputs writes nothing.
+/// second run over unchanged inputs writes nothing. All is written as one commit, so
+/// after an error, which is that the registry does not answer, nothing is.
 pub fn ingest(
     reg: &Registry,
     app_dirs: &[PathBuf],
     autostart_dirs: &[PathBuf],
 ) -> Result<ScanSummary, RegistryError> {
-    let mut summary = ScanSummary::default();
-    let apps = scan_applications(app_dirs);
+    // What someone else writes meanwhile, such as the user's choice of an app, is
+    // not to be replaced by what follows from the value before it.
+    for _ in 0..MAX_PLANS {
+        let seq = reg.seq()?;
+        let (plan, summary) = plan(reg, app_dirs, autostart_dirs)?;
+        if summary.unchanged {
+            return Ok(summary);
+        }
+        let batch = Batch {
+            set: plan.sets,
+            unset: plan.unsets,
+            since: Some(seq),
+            ..Batch::default()
+        };
+        match reg.commit(&batch) {
+            Ok(_) => return Ok(summary),
+            Err(RegistryError::Stale) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(RegistryError::Unavailable(
+        "it is being changed all the time; scan again later".into(),
+    ))
+}
+
+/// How often a scan starts over because the registry was changed meanwhile.
+const MAX_PLANS: usize = 5;
+
+/// What there is to write for the inputs, given what `reg` holds now.
+fn plan<'a>(
+    reg: &'a Registry,
+    app_dirs: &[PathBuf],
+    autostart_dirs: &[PathBuf],
+) -> Result<(Plan<'a>, ScanSummary), RegistryError> {
+    let mut plan = Plan {
+        reg,
+        sets: Vec::new(),
+        unsets: Vec::new(),
+        skipped: Vec::new(),
+    };
 
     // Upsert each app record, and collect mime/scheme claims per handler list.
-    let mut claims: BTreeMap<HandlerTarget, Vec<String>> = BTreeMap::new();
-    let mut writes: Vec<(String, Value)> = Vec::new();
-    for app in &apps {
-        let path = icedtea_registry::app_path(&app.id);
-        let desired = app_record(app);
-        if reg.get(&path).ok().map(|(v, _)| v) != Some(desired.clone()) {
-            writes.push((path, desired));
-        }
-        for claim in &app.mime_types {
-            if let Some(target) = handler_target(claim) {
-                claims.entry(target).or_default().push(app.id.clone());
+    let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Also the lists there are that no app claims a place in any more.
+    for root in ["/desktop/mime", "/desktop/scheme"] {
+        for (path, _) in reg.list(root, true)? {
+            if let Some(target) = path.strip_suffix("/handlers") {
+                claims.insert(target.to_string(), Vec::new());
             }
         }
     }
-    // Remove vendor app records whose `.desktop` is gone.
-    let present: std::collections::HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
-    for (path, _) in reg.list("/apps", false).unwrap_or_default() {
-        let Some(id) = path.strip_prefix("/apps/") else {
-            continue;
-        };
-        if present.contains(id) {
+    let mut apps = 0;
+    let mut present = HashSet::new();
+    // These are there, though not as they are now. What is registered of them stays.
+    let mut too_big = HashSet::new();
+    for app in scan_applications(app_dirs) {
+        let path = app_path(&app.id);
+        let desired = app_record(&app);
+        present.insert(path.clone());
+        if !plan.fits(&path, &desired) {
+            too_big.insert(app.id);
             continue;
         }
-        if let Ok(Some(Value::Record(row))) = reg.get_stored(&path)
-            && row_str(&row, "source").as_deref() == Some("vendor")
-        {
-            writes.push((path, Value::Null));
+        apps += 1;
+        plan.set(path, desired)?;
+        for claim in &app.mime_types {
+            if let Some(target) = handler_target(claim) {
+                claims
+                    .entry(target_path(&target))
+                    .or_default()
+                    .push(app.id.clone());
+            }
         }
     }
-
-    // The mime-type index from globs2 (informational; not a handler list).
-    let mut glob_writes: Vec<(String, Value)> = Vec::new();
-    for (mime, globs) in scan_globs() {
-        let path = format!("{}/globs", mime_path(&mime));
-        let desired = str_list(&globs);
-        if reg.get(&path).ok().map(|(v, _)| v) != Some(desired.clone()) {
-            glob_writes.push((path, desired));
-        }
-    }
+    plan.unset_gone("/apps", &present)?;
 
     // Handler lists: merge, preserving order and the `removed` suppression.
+    let before = plan.sets.len();
     for (target, mut claimed) in claims {
         claimed.sort();
         claimed.dedup();
-        if merge_handler_list(reg, &target, &claimed)? {
-            summary.handler_lists_changed += 1;
+        merge_handler_list(&mut plan, &target, &claimed, &too_big)?;
+    }
+    let handler_lists_changed = plan.sets.len() - before;
+
+    // The mime-type index from globs2 (informational; not a handler list).
+    for (mime, globs) in scan_globs() {
+        let path = format!("{}/globs", mime_path(&mime));
+        let desired = str_list(&globs);
+        if plan.fits(&path, &desired) {
+            plan.set(path, desired)?;
         }
     }
 
     // Autostart.
-    let autostart = scan_autostart(autostart_dirs);
-    for entry in &autostart {
-        let path = format!("/desktop/autostart/{}", entry.id);
-        let desired = autostart_record(entry);
-        if reg.get(&path).ok().map(|(v, _)| v) != Some(desired.clone()) {
-            writes.push((path, desired));
+    let mut autostart = 0;
+    let mut present = HashSet::new();
+    for entry in scan_autostart(autostart_dirs) {
+        let path = autostart_path(&entry.id);
+        let desired = autostart_record(&entry);
+        present.insert(path.clone());
+        if plan.fits(&path, &desired) {
+            autostart += 1;
+            plan.set(path, desired)?;
         }
     }
-    let present: std::collections::HashSet<&str> =
-        autostart.iter().map(|a| a.id.as_str()).collect();
-    for (path, _) in reg.list("/desktop/autostart", false).unwrap_or_default() {
-        let Some(id) = path.strip_prefix("/desktop/autostart/") else {
-            continue;
-        };
-        if present.contains(id) {
-            continue;
-        }
-        if let Ok(Some(Value::Record(row))) = reg.get_stored(&path)
-            && row_str(&row, "source").as_deref() == Some("vendor")
-        {
-            writes.push((path, Value::Null));
-        }
-    }
+    plan.unset_gone("/desktop/autostart", &present)?;
 
-    seed_daemons(reg)?;
+    seed_daemons(&mut plan)?;
 
-    let unchanged =
-        writes.is_empty() && glob_writes.is_empty() && summary.handler_lists_changed == 0;
-    apply_writes(reg, writes)?;
-    apply_writes(reg, glob_writes)?;
-
-    summary.apps = apps.len();
-    summary.autostart = autostart.len();
-    summary.unchanged = unchanged;
-    Ok(summary)
-}
-
-/// Write a batch, where a `Value::Null` means "unset this path".
-fn apply_writes(reg: &Registry, writes: Vec<(String, Value)>) -> Result<(), RegistryError> {
-    let mut sets = Vec::new();
-    let mut unsets = Vec::new();
-    for (path, value) in writes {
-        match value {
-            Value::Null => unsets.push(path),
-            value => sets.push((path, value)),
-        }
-    }
-    if !sets.is_empty() {
-        reg.set_many(&sets)?;
-    }
-    if !unsets.is_empty() {
-        reg.unset_many(&unsets)?;
-    }
-    Ok(())
+    let summary = ScanSummary {
+        apps,
+        handler_lists_changed,
+        autostart,
+        unchanged: plan.sets.is_empty() && plan.unsets.is_empty(),
+        skipped: std::mem::take(&mut plan.skipped),
+    };
+    Ok((plan, summary))
 }
 
 /// Merge vendor claims into one handler list. Existing entries keep their
 /// position and source; a vendor entry no longer claimed (or now `removed`) is
-/// dropped; newly claimed ids are appended. Returns whether anything changed.
+/// dropped, unless it is of an app whose claims are not known (`kept`); newly
+/// claimed ids are appended.
 fn merge_handler_list(
-    reg: &Registry,
-    target: &HandlerTarget,
+    plan: &mut Plan<'_>,
+    target: &str,
     claimed: &[String],
-) -> Result<bool, RegistryError> {
-    let path = handlers_path(target);
-    let removed: Vec<String> = reg
-        .get(&removed_path(target))
-        .ok()
-        .and_then(|(v, _)| match v {
-            Value::StrList(list) => Some(list),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    let existing: Vec<BTreeMap<String, Value>> = reg
-        .get(&path)
-        .ok()
-        .and_then(|(v, _)| match v {
-            Value::RecordList(rows) => Some(rows),
-            _ => None,
-        })
-        .unwrap_or_default();
+    kept: &HashSet<String>,
+) -> Result<(), RegistryError> {
+    let path = format!("{target}/handlers");
+    // An app's claim can be too long to be one.
+    if !plan.fits(&path, &Value::Null) {
+        return Ok(());
+    }
+    let removed = plan.list(&format!("{target}/removed"), |value| match value {
+        Value::StrList(list) => Some(list),
+        _ => None,
+    })?;
+    let existing = plan.list(&path, |value| match value {
+        Value::RecordList(rows) => Some(rows),
+        _ => None,
+    })?;
+    let (Some(removed), Some(existing)) = (removed, existing) else {
+        return Ok(());
+    };
 
     let mut result: Vec<(String, String)> = existing
         .iter()
@@ -642,7 +592,8 @@ fn merge_handler_list(
         .collect();
 
     result.retain(|(id, source)| {
-        source != "vendor" || (claimed.contains(id) && !removed.contains(id))
+        let is_claimed = claimed.contains(id) || kept.contains(id);
+        source != "vendor" || (is_claimed && !removed.contains(id))
     });
     for id in claimed {
         if removed.contains(id) {
@@ -664,38 +615,30 @@ fn merge_handler_list(
             })
             .collect(),
     );
-    let current = Value::RecordList(existing);
-    if desired == current {
-        return Ok(false);
+    if desired != Value::RecordList(existing) && plan.fits(&path, &desired) {
+        plan.sets.push((path, desired));
     }
-    reg.set(&path, &desired)?;
-    Ok(true)
+    Ok(())
 }
 
 /// Seed the DE's own service registry if a name is absent (never overwrites a
 /// user edit).
-fn seed_daemons(reg: &Registry) -> Result<(), RegistryError> {
+fn seed_daemons(plan: &mut Plan<'_>) -> Result<(), RegistryError> {
     const DAEMONS: [(&str, &str); 4] = [
         ("clipboard", "org.icedtea.Clipboard"),
         ("notifications", "org.icedtea.Notifications"),
         ("session", "org.icedtea.Session"),
         ("registry", "org.icedtea.Registry"),
     ];
-    let mut writes = Vec::new();
     for (name, bus_name) in DAEMONS {
         let path = format!("/desktop/daemons/{name}");
-        if reg.get_stored(&path).ok().flatten().is_none() {
-            writes.push((
-                path,
-                record(&[
-                    ("bus_name", Value::Str(bus_name.to_string())),
-                    ("enabled", Value::Bool(true)),
-                ]),
-            ));
+        if plan.stored(&path)? == Some(None) {
+            let row = record(&[
+                ("bus_name", Value::Str(bus_name.to_string())),
+                ("enabled", Value::Bool(true)),
+            ]);
+            plan.sets.push((path, row));
         }
-    }
-    if !writes.is_empty() {
-        reg.set_many(&writes)?;
     }
     Ok(())
 }
@@ -703,6 +646,8 @@ fn seed_daemons(reg: &Registry) -> Result<(), RegistryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use icedtea_registry::{mime_handlers_path, mime_removed_path};
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     fn registry() -> Registry {
@@ -732,31 +677,6 @@ mod tests {
         );
         assert_eq!(parse_exec(""), None);
         assert_eq!(parse_exec("\"unbalanced"), None);
-    }
-
-    #[test]
-    fn desktop_parsing_reads_the_entry_group_only() {
-        let text = "\
-[Desktop Entry]
-Type=Application
-Name=Firefox
-Name[fr]=Firefox FR
-Icon=firefox
-Exec=firefox %u
-Categories=Network;WebBrowser;
-MimeType=text/html;x-scheme-handler/http;
-NoDisplay=false
-
-[Desktop Action new]
-Exec=firefox --new
-";
-        let group = parse_desktop_entry(text).unwrap();
-        assert_eq!(group.name, "Firefox");
-        assert_eq!(group.icon, "firefox");
-        assert_eq!(group.exec, "firefox %u");
-        assert_eq!(group.categories, vec!["Network", "WebBrowser"]);
-        assert_eq!(group.mime_types, vec!["text/html", "x-scheme-handler/http"]);
-        assert!(!group.no_display);
     }
 
     #[test]
@@ -890,6 +810,457 @@ Exec=firefox --new
         // And a second run still does not add it.
         ingest(&reg, std::slice::from_ref(&apps), &[]).unwrap();
         assert!(firefox_absent(&reg), "still suppressed on a re-scan");
+    }
+
+    const COMPLETE: &str = "Name=System\nExec=system\n";
+
+    /// What is listed of the app or autostart entry `x`, whose copies are
+    /// these, the user's first. `None` is an unreadable one, and one that
+    /// starts with `@` a symlink.
+    fn listed<T>(copies: &[Option<&str>], scan: impl Fn(&[PathBuf]) -> Vec<T>) -> Option<T> {
+        let root = tempfile::tempdir().unwrap();
+        let mut dirs = Vec::new();
+        for (at, copy) in copies.iter().enumerate() {
+            let dir = root.path().join(at.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("x.desktop");
+            match copy {
+                None => std::fs::create_dir(&file).unwrap(),
+                Some(body) => {
+                    let (file, body) = match body.strip_prefix('@') {
+                        Some(body) => {
+                            std::os::unix::fs::symlink(dir.join("target"), &file).unwrap();
+                            (dir.join("target"), body)
+                        }
+                        None => (file, *body),
+                    };
+                    std::fs::write(file, format!("[Desktop Entry]\n{body}")).unwrap();
+                }
+            }
+            dirs.push(dir);
+        }
+        let mut found = scan(&dirs);
+        assert!(found.len() < 2);
+        found.pop()
+    }
+
+    /// The first copy that says anything has the last word, also when it says
+    /// that the app is not to be seen, or cannot be run.
+    // Mutation check: give both kinds of dir the same reason to be off, or
+    // leave out `is_for`, and a case fails.
+    #[test]
+    fn the_first_copy_that_says_anything_counts() {
+        for (first, app, autostart) in [
+            (Some("Name=User\nExec=user\n"), Some("User"), Some("User")),
+            (
+                Some("Name[de]=User\nExec = user\n"),
+                Some("User"),
+                Some("User"),
+            ),
+            (Some("Name=User\nExec=\"user\n"), None, None),
+            (Some("Hidden=true\n"), None, None),
+            (Some("Name=User\nExec=user\nHidden=true\n"), None, None),
+            (
+                Some("Name=User\nExec=user\nHidden=true\nHidden=false\n"),
+                None,
+                None,
+            ),
+            (Some("NoDisplay=true\n"), None, Some("System")),
+            (
+                Some("Name=User\nExec=user\nNoDisplay=true\n"),
+                None,
+                Some("User"),
+            ),
+            (
+                Some("X-GNOME-Autostart-enabled=false\n"),
+                Some("System"),
+                None,
+            ),
+            // These say nothing.
+            (None, Some("System"), Some("System")),
+            (Some(""), Some("System"), Some("System")),
+            (Some("Name=User\n"), Some("System"), Some("System")),
+            (Some("@Name=User\nExec=user\n"), Some("User"), Some("User")),
+            (Some("Type=Link\nName=User\nExec=user\n"), None, None),
+            (
+                Some("Name=User\nExec=user\nOnlyShowIn=GNOME;\n"),
+                None,
+                None,
+            ),
+            (
+                Some("NoDisplay=true\nNotShowIn=icedtea;\nName=User\nExec=user\n"),
+                None,
+                None,
+            ),
+        ] {
+            let copies = [first, Some(COMPLETE)];
+            let found = listed(&copies, scan_applications).map(|app| app.name);
+            assert_eq!(found.as_deref(), app, "the app of {first:?}");
+            let found = listed(&copies, scan_autostart).map(|entry| entry.name);
+            assert_eq!(
+                found.as_deref(),
+                autostart,
+                "the autostart entry of {first:?}"
+            );
+        }
+        // The menu could not list this one.
+        assert_eq!(listed(&[Some("Exec=user\n")], scan_applications), None);
+    }
+
+    /// A translation is the user's; the registry has the name itself.
+    // Mutation check: scan in the process's locale.
+    #[test]
+    fn an_app_is_registered_with_all_it_says_and_its_untranslated_name() {
+        let body = "Name=Files\nName[de]=Dateien\nExec=files --new %U\nIcon=folder\n\
+                    Categories=System;Utility;\nMimeType=inode/directory;text/html;\n";
+        let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
+        assert_eq!(
+            listed(&[Some(body)], scan_applications),
+            Some(AppEntry {
+                id: "x".into(),
+                name: "Files".into(),
+                icon: "folder".into(),
+                exec: words(&["files", "--new"]),
+                categories: words(&["System", "Utility"]),
+                mime_types: words(&["inode/directory", "text/html"]),
+            })
+        );
+    }
+
+    /// Nor is anything read that is not a file: a pipe would never end.
+    // Mutation check: drop the `is_file` test and this hangs.
+    #[test]
+    fn a_pipe_is_no_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("x.desktop");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        assert_eq!(scan_applications(&[dir.path().to_path_buf()]), []);
+    }
+
+    /// Hiding an app takes back what it was registered for, also where it was
+    /// the only one, but not what the user registered it for.
+    // Mutation check: merge only the lists some app still claims a place in.
+    #[test]
+    fn a_hidden_app_handles_nothing_any_more() {
+        let root = tempfile::tempdir().unwrap();
+        let (user, system) = (root.path().join("user"), root.path().join("system"));
+        write_desktop(
+            &system,
+            "viewer",
+            "[Desktop Entry]\nName=Viewer\nExec=viewer\nMimeType=image/png;x-scheme-handler/view;\n",
+        );
+        let reg = registry();
+        let gif = mime_handlers_path("image/gif");
+        let Value::Record(own) = handler_record("viewer", "user") else {
+            unreachable!()
+        };
+        let own = Value::RecordList(vec![own]);
+        reg.set(&gif, &own).unwrap();
+        let dirs = [user.clone(), system];
+        ingest(&reg, &dirs, &[]).unwrap();
+        let png = mime_handlers_path("image/png");
+        let view = icedtea_registry::scheme_handlers_path("view");
+        let handlers = |path: &str| match reg.get(path).unwrap().0 {
+            Value::RecordList(rows) => rows.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((handlers(&png), handlers(&view)), (1, 1));
+
+        write_desktop(&user, "viewer", "[Desktop Entry]\nHidden=true\n");
+        let summary = ingest(&reg, &dirs, &[]).unwrap();
+        assert_eq!((summary.apps, summary.handler_lists_changed), (0, 2));
+        assert_eq!((handlers(&png), handlers(&view)), (0, 0));
+        assert_eq!(reg.get_stored("/apps/viewer").unwrap(), None);
+        assert_eq!(reg.get(&gif).unwrap().0, own);
+        assert!(ingest(&reg, &dirs, &[]).unwrap().unchanged);
+    }
+
+    /// Mutation check: write the handler lists, or anything else, as the scan gets
+    /// to them; or take any value that cannot be read for none.
+    #[test]
+    fn nothing_is_written_when_the_registry_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (apps, autostart) = (dir.path().join("apps"), dir.path().join("autostart"));
+        let body = "[Desktop Entry]\nName=New\nExec=new\nMimeType=text/html;image/png;\n";
+        write_desktop(&apps, "new", body);
+        write_desktop(&autostart, "new", body);
+        let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
+        let store = Arc::new(Mutex::new(store));
+        let reg = Registry::direct(store.clone());
+        let handlers = ["mine", "other"].map(|id| match handler_record(id, "user") {
+            Value::Record(row) => row,
+            _ => unreachable!(),
+        });
+        let own = [
+            (
+                mime_handlers_path("text/html"),
+                Value::RecordList(handlers.to_vec()),
+            ),
+            (
+                mime_removed_path("text/html"),
+                Value::StrList(vec!["new".into()]),
+            ),
+            (
+                "/desktop/daemons/clipboard".into(),
+                record(&[("bus_name", Value::Str("custom.Clip".into()))]),
+            ),
+        ];
+        reg.set_many(&own).unwrap();
+        let run = |failing: &str| {
+            let failing = failing.to_owned();
+            let reg = Registry::direct_failing(store.clone(), move |call, path| {
+                matches!(call, "get" | "get_stored" | "list") && path == failing
+            });
+            let dirs = [
+                std::slice::from_ref(&apps),
+                std::slice::from_ref(&autostart),
+            ];
+            ingest(&reg, dirs[0], dirs[1])
+        };
+        let seq = reg.seq().unwrap();
+        for failing in own.iter().map(|(path, _)| path.as_str()).chain([
+            "/apps",
+            "/apps/new",
+            "/desktop/mime",
+            "/desktop/autostart",
+            "/desktop/autostart/new",
+        ]) {
+            let error = run(failing).expect_err(failing);
+            assert!(matches!(error, RegistryError::Unavailable(_)), "{error}");
+            assert_eq!(reg.seq().unwrap(), seq, "without {failing}");
+            for (path, value) in &own {
+                assert_eq!(
+                    &reg.get(path).unwrap().0,
+                    value,
+                    "{path}, without {failing}"
+                );
+            }
+        }
+        run("").expect("nothing fails");
+        assert_eq!(reg.get(&own[0].0).unwrap().0, own[0].1);
+        assert!(run("").unwrap().unchanged);
+    }
+
+    /// An update that makes an app's entry one the registry cannot hold leaves it as
+    /// it was, with what it is registered for, until it is gone.
+    // Mutation check: take one that does not fit for gone, or its claims for given up.
+    #[test]
+    fn an_app_whose_new_entry_does_not_fit_stays_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = [dir.path().to_path_buf()];
+        let body = "[Desktop Entry]\nName=Old\nExec=old\nMimeType=a/b;\n";
+        write_desktop(&apps[0], "x", body);
+        let reg = registry();
+        ingest(&reg, &apps, &[]).unwrap();
+        let paths = ["/apps/x".to_string(), mime_handlers_path("a/b")];
+        let stored = || paths.clone().map(|path| reg.get_stored(&path).unwrap());
+        let before = stored();
+        assert!(before.iter().all(Option::is_some), "control");
+
+        let many = "a;".repeat(1 << 18);
+        write_desktop(&apps[0], "x", &format!("{body}Categories={many}\n"));
+        let summary = ingest(&reg, &apps, &[]).unwrap();
+        assert_eq!(summary.skipped.len(), 1, "{:?}", summary.skipped);
+        assert_eq!((summary.apps, summary.unchanged), (0, true));
+        assert_eq!(stored(), before);
+
+        std::fs::remove_file(apps[0].join("x.desktop")).unwrap();
+        ingest(&reg, &apps, &[]).unwrap();
+        assert_eq!(stored(), [None, Some(Value::RecordList(Vec::new()))]);
+    }
+
+    /// Whatever the user does just before the scan writes, it writes both what is new
+    /// and what is gone, or neither.
+    // Mutation check: commit without `since`, or in two parts.
+    #[test]
+    fn a_scan_is_one_commit_on_what_it_has_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |id: &str| {
+            let body = format!("[Desktop Entry]\nName={id}\nExec=x\nMimeType=a/b;\n");
+            write_desktop(dir.path(), id, &body);
+        };
+        let apps = [dir.path().to_path_buf()];
+        let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
+        let store = Arc::new(Mutex::new(store));
+        let user = Registry::direct(store.clone());
+        entry("old");
+        ingest(&user, &apps, &[]).unwrap();
+        std::fs::remove_file(dir.path().join("old.desktop")).unwrap();
+        entry("new");
+        let before = user.seq().unwrap();
+        let (other, done) = (user.clone(), AtomicBool::new(false));
+        let reg = Registry::direct_failing(store, move |call, _| {
+            if call == "commit" && !done.swap(true, Ordering::SeqCst) {
+                let removed = Value::StrList(vec!["new".into()]);
+                other.set(&mime_removed_path("a/b"), &removed).unwrap();
+            }
+            false
+        });
+        ingest(&reg, &apps, &[]).unwrap();
+        assert_eq!(user.seq().unwrap(), before + 2, "the user's and the scan's");
+        assert_eq!(user.get_stored("/apps/old").unwrap(), None);
+        assert!(user.get_stored("/apps/new").unwrap().is_some());
+        let handlers = user.get(&mime_handlers_path("a/b")).unwrap().0;
+        assert_eq!(handlers, Value::RecordList(Vec::new()), "it was removed");
+    }
+
+    /// Mutation check: write whatever was committed meanwhile.
+    #[test]
+    fn a_choice_made_during_a_scan_stays() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        write_desktop(
+            dir.path(),
+            "new",
+            "[Desktop Entry]\nName=New\nExec=new\nMimeType=a/b;\n",
+        );
+        let path = mime_handlers_path("a/b");
+        // How often the user changes the list just after the scan has read it.
+        let run = |changes: u32| {
+            let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
+            let store = Arc::new(Mutex::new(store));
+            let user = Registry::direct(store.clone());
+            let choose = |id: &str| {
+                let Value::Record(row) = handler_record(id, "user") else {
+                    unreachable!()
+                };
+                Value::RecordList(vec![row])
+            };
+            user.set(&path, &choose("before")).unwrap();
+            let (seen, at) = (AtomicU32::new(0), path.clone());
+            let other = user.clone();
+            // The scan reads the list and then `/desktop/daemons`.
+            let reg = Registry::direct_failing(store, move |call, path| {
+                if (call, path) == ("get_stored", "/desktop/daemons/session")
+                    && seen.fetch_add(1, Ordering::SeqCst) < changes
+                {
+                    other.set(&at, &choose("mine")).unwrap();
+                }
+                false
+            });
+            let result = ingest(&reg, &[dir.path().to_path_buf()], &[]);
+            let Value::RecordList(rows) = user.get(&path).unwrap().0 else {
+                panic!("expected a handler list");
+            };
+            let ids: Vec<_> = rows.iter().filter_map(|row| row_str(row, "id")).collect();
+            (result.is_ok(), ids.join(" "))
+        };
+        assert_eq!(run(0), (true, "before new".into()));
+        assert_eq!(run(1), (true, "mine new".into()));
+        assert_eq!(run(u32::MAX), (false, "mine".into()), "it gives up");
+    }
+
+    /// Mutation check: end the scan at one, take one for none, or do not say so.
+    #[test]
+    fn an_unreadable_value_is_left_alone_and_the_rest_is_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (apps, autostart) = (dir.path().join("apps"), dir.path().join("autostart"));
+        let body = "[Desktop Entry]\nName=New\nExec=new\nMimeType=a/one;a/two;a/three;\n";
+        write_desktop(&apps, "bad", body);
+        write_desktop(&apps, "new", body);
+        write_desktop(&autostart, "bad", body);
+        write_desktop(&autostart, "new", body);
+        let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
+        let wrong = mime_handlers_path("a/three");
+        store.set(&wrong, &Value::Str("mine".into())).unwrap();
+        // One of no known tag, an empty one, and one that is cut off.
+        let broken: [(&str, &[u8]); 6] = [
+            ("/apps/bad", &[0xEE, 1]),
+            ("/apps/gone", &[]),
+            ("/desktop/autostart/bad", &[]),
+            ("/desktop/daemons/clipboard", &[0xEE]),
+            (
+                &mime_handlers_path("a/one"),
+                &[Value::RecordList(vec![]).tag().as_u8()],
+            ),
+            (&mime_removed_path("a/two"), &[0xEE]),
+        ];
+        for (path, bytes) in broken {
+            store.set_raw(path, bytes).unwrap();
+        }
+        let reg = Registry::direct(Arc::new(Mutex::new(store)));
+        for unchanged in [false, true] {
+            let dirs = [
+                std::slice::from_ref(&apps),
+                std::slice::from_ref(&autostart),
+            ];
+            let summary = ingest(&reg, dirs[0], dirs[1]).unwrap();
+            assert_eq!(summary.unchanged, unchanged);
+            for (path, _) in broken {
+                let error = reg.get_stored(path).expect_err(path);
+                assert!(matches!(error, RegistryError::Corrupt { .. }), "{error}");
+                let clears = format!("`registry unset {path}` clears it");
+                let said = summary.skipped.iter().filter(|line| line.contains(&clears));
+                assert_eq!(said.count(), 1, "{path} in {:?}", summary.skipped);
+            }
+            assert_eq!(summary.skipped.len(), broken.len() + 1);
+            // Clearing these two loses what the user chose, so say so or better.
+            let said = |what: &str| summary.skipped.iter().any(|line| line.contains(what));
+            assert!(said("what was removed there comes back"));
+            assert!(said(&format!("`registry set {wrong}`")));
+        }
+        assert_eq!(reg.get(&wrong).unwrap().0, Value::Str("mine".into()));
+        for path in [
+            "/apps/new",
+            "/desktop/autostart/new",
+            "/desktop/daemons/session",
+        ] {
+            assert!(reg.get(path).is_ok(), "{path}");
+        }
+        let two = reg.get_stored(&mime_handlers_path("a/two")).unwrap();
+        assert_eq!(two, None, "what was removed there is not known");
+        // As the scan has it, once cleared.
+        reg.unset(broken[4].0).unwrap();
+        ingest(&reg, &[apps], &[autostart]).unwrap();
+        let Value::RecordList(rows) = reg.get(broken[4].0).unwrap().0 else {
+            panic!("expected a handler list");
+        };
+        assert_eq!(rows.len(), 2);
+    }
+
+    /// Mutation check: keep an id as it is in its path, or plan what the registry
+    /// does not take.
+    #[test]
+    fn an_app_of_any_name_is_registered_or_left_out_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (apps, autostart) = (dir.path().join("apps"), dir.path().join("autostart"));
+        let long = "x".repeat(200);
+        let body = format!("[Desktop Entry]\nName=New\nExec=new\nMimeType=a/b;a/{long};\n");
+        for dir in [&apps, &autostart] {
+            for id in ["Notepad++", "My App", "\u{e9}", "50%", &long, "plain"] {
+                write_desktop(dir, id, &body);
+            }
+        }
+        // Half the size of what is read, but more than a value may have.
+        let many = "a;".repeat(1 << 18);
+        write_desktop(&apps, "many", &format!("{body}Categories={many}\n"));
+        let reg = registry();
+        let dirs = [
+            std::slice::from_ref(&apps),
+            std::slice::from_ref(&autostart),
+        ];
+        let first = ingest(&reg, dirs[0], dirs[1]).unwrap();
+        assert_eq!((first.apps, first.autostart), (5, 5), "{:?}", first.skipped);
+        assert_eq!(first.skipped.len(), 4, "{:?}", first.skipped);
+        for path in [
+            "/apps/plain",
+            "/apps/Notepad%2B%2B",
+            "/apps/My%20App",
+            "/desktop/autostart/My%20App",
+        ] {
+            assert!(reg.get(path).is_ok(), "{path}");
+        }
+        let Value::RecordList(rows) = reg.get(&mime_handlers_path("a/b")).unwrap().0 else {
+            panic!("expected a handler list");
+        };
+        let ids: Vec<_> = rows.iter().filter_map(|row| row_str(row, "id")).collect();
+        assert_eq!(ids, ["50%", "My App", "Notepad++", "plain", "\u{e9}"]);
+        assert!(ingest(&reg, dirs[0], dirs[1]).unwrap().unchanged);
+        std::fs::remove_file(apps.join("My App.desktop")).unwrap();
+        ingest(&reg, dirs[0], dirs[1]).unwrap();
+        assert_eq!(reg.get_stored("/apps/My%20App").unwrap(), None);
     }
 
     #[test]

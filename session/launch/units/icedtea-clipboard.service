@@ -3,8 +3,13 @@ Description=icedtea clipboard daemon (org.icedtea.Clipboard)
 Documentation=https://github.com/quinnjr/icedtea
 After=icedtea-wayland-env.service
 Wants=icedtea-wayland-env.service
-StartLimitBurst=5
-StartLimitIntervalSec=60
+# Ends with the session: left behind, it would be restarted without a
+# compositor, and bring that up again where there is nobody logged in.
+PartOf=icedtea-session.target
+# Never given up on: the bus may be away for a while. RestartSec= keeps one that is
+# broken from being started all the time. It does not grow with RestartSteps=: systemd
+# counts all restarts of a session for that, however well the program ran in between.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -13,4 +18,8 @@ Environment=GDK_BACKEND=wayland
 ExecStartPre=/usr/bin/env icedtea-wait wayland
 ExecStart=/usr/bin/env icedtea-clipboard
 Restart=on-failure
-RestartSec=1
+# The compositor is gone. At a logout that is as it should be, but after a crash
+# there is another one.
+SuccessExitStatus=75
+RestartForceExitStatus=75
+RestartSec=2

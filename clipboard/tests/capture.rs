@@ -34,7 +34,7 @@ fn daemon_captures_a_copy_and_repastes_it() {
     let dconn = daemon_connection(&comp.socket);
     let snap = snapshot.clone();
     let daemon = std::thread::spawn(move || {
-        manager::run(dconn, History::new(50), cmd_rx, chg_tx, wake_read, snap);
+        manager::run(dconn, History::new(50), cmd_rx, chg_tx, wake_read, snap)
     });
 
     // A client copies two distinct payloads in turn. `app` must keep
@@ -126,6 +126,54 @@ fn daemon_captures_a_copy_and_repastes_it() {
         );
     }
 
+    // A second pick pastes as well: that it cancels the source of the first one says
+    // nothing about its own.
+    let second_id = {
+        let s = snapshot.lock().unwrap();
+        s.iter().find(|e| e.preview == "second").unwrap().id
+    };
+    let picked = Instant::now();
+    cmd_tx.send(Command::Activate(second_id)).unwrap();
+    {
+        use std::io::Write as _;
+        let mut w = &wake_write;
+        w.write_all(&[1]).unwrap();
+    }
+    loop {
+        let mut reader = DataControlClient::spawn(&comp.socket);
+        assert!(reader.wait_until(|c| c.has_offer()));
+        let pasted = reader.read_offer_blocking("text/plain;charset=utf-8");
+        if pasted == b"second" {
+            break;
+        }
+        assert!(
+            pasted == b"first" && picked.elapsed() < Duration::from_secs(5),
+            "the second pick pasted {:?}",
+            String::from_utf8_lossy(&pasted)
+        );
+    }
+
+    // A daemon that took its own offer for the copy of another client asks itself for
+    // it, and serves nobody until it gives up after two seconds.
+    assert!(
+        picked.elapsed() < Duration::from_secs(2),
+        "the second pick was served only after {:?}",
+        picked.elapsed()
+    );
+
+    // And a copy that replaces it is captured again. Not one of `app`, whose serial is
+    // older than the pick.
+    reader.set_clipboard("text/plain;charset=utf-8", b"third");
+    let end = Instant::now() + Duration::from_secs(5);
+    while snapshot.lock().unwrap()[0].preview != "third" {
+        reader.pump();
+        assert!(
+            Instant::now() < end,
+            "the copy after a pick was not captured"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     // Tear the daemon down cleanly (disconnecting it before the compositor).
     drop(reader);
     cmd_tx.send(Command::Quit).unwrap();
@@ -134,5 +182,41 @@ fn daemon_captures_a_copy_and_repastes_it() {
         let mut w = &wake_write;
         let _ = w.write_all(&[1]);
     }
-    let _ = daemon.join();
+    daemon
+        .join()
+        .expect("the daemon does not panic")
+        .expect("it was told to quit, which is no failure");
+}
+
+/// The socket of a compositor that is gone reports itself ready forever. The
+/// daemon gives up on it, so that its unit can start another, rather than ask
+/// again and again.
+#[test]
+fn the_daemon_fails_when_its_compositor_goes_away() {
+    let comp = Compositor::spawn();
+    let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Command>();
+    let (chg_tx, _chg_rx) = crossbeam_channel::unbounded();
+    let (wake_read, _wake_write) = UnixStream::pair().expect("wake pipe");
+    let dconn = daemon_connection(&comp.socket);
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ended = manager::run(
+            dconn,
+            History::new(50),
+            cmd_rx,
+            chg_tx,
+            wake_read,
+            Arc::default(),
+        );
+        let _ = ended_tx.send(ended);
+    });
+    assert!(
+        ended_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the daemon ended with its compositor still there"
+    );
+    drop(comp);
+    let ended = ended_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the daemon is still polling a dead connection");
+    assert!(ended.is_err(), "a lost connection is a failure");
 }

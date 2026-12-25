@@ -9,9 +9,8 @@
 //! and user chip, a left icon rail with power at its bottom, then the
 //! mode-dispatched content: the pinned grid + tiles, or the A–Z list).
 //!
-//! The power row invokes the `icedtea-session` CLI per `launcher::power_argv`
-//! (logout takes the compositor quit path); every failure surfaces as
-//! `status`, never silently.
+//! The power row invokes the `icedtea-session` CLI per `launcher::power_argv`;
+//! every failure surfaces as `status`, never silently.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -20,12 +19,11 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::SystemTime;
 
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
-    LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from, image_named, label,
-    scrolled_window, search_entry,
+    BoxExt, ImageExt, LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from,
+    image_named, label, scrolled_window, search_entry,
 };
 use icedtea_ui::view::{Cmd, InboxSender, PopupEvent, View};
 use icedtea_ui::widgets::{Orientation, Policy};
@@ -37,18 +35,77 @@ use unicode_width::UnicodeWidthChar;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
+use icedtea_registry::RegistryError;
+use icedtea_registry_schema::LauncherConfig;
+use icedtea_registry_schema::behavior::{DEFAULT_TERMINAL, terminal_argv};
+use icedtea_ui::icons::entry::{self, desktop_paths, fingerprint, try_exec_resolves};
+
+use crate::app_icon::{IconClient, IconWorker, Resolved, app_image, badge};
 use crate::compositor_client::CompositorCommands;
+use crate::launcher::menu_store::{Loaded, MenuStore, Saving};
 use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
-    RecencyStore, SHOW_IN_ENV, SearchProvider, SearchResult, SettingsProvider, TileStore,
-    default_dirs, desktop_paths, parse_entry_with_id, power_argv, power_error_message,
-    rank_results, resolve_taskbar_pins, run_power_command as core_run_power_command,
+    RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
+    power_argv, power_earlier_message, power_error_message, power_name, power_silent_message,
+    power_timeout_message, power_waiting_message, rank_results,
+    run_power_command as core_run_power_command,
 };
+use crate::panel::{LauncherCtl, clamp_label};
 
-/// The launcher's surface size: a Win10-Start-shaped menu. Fixed so the
+/// The launcher panel's size: a Win10-Start-shaped menu. Fixed so the
 /// layer surface never resizes under the compositor mid-session.
 pub const LAUNCHER_SIZE: (u32, u32) = (640, 600);
+
+/// The room the panel's drop shadow gets, on its right and on the side away
+/// from the bar. Transparent, and outside [`input_region`].
+pub const SHADOW_INSET: u32 = 24;
+
+/// The layer surface: the panel plus its [`SHADOW_INSET`].
+pub const SURFACE_SIZE: (u32, u32) = (
+    LAUNCHER_SIZE.0 + SHADOW_INSET,
+    LAUNCHER_SIZE.1 + SHADOW_INSET,
+);
+
+/// Where the surface takes pointer input, in surface pixels: the panel alone, so
+/// a click on the shadow reaches the window beneath it. The panel hugs the bar,
+/// so the inset is above it for a bottom bar and below it for a top one.
+#[must_use]
+pub fn input_region(bar_position: &str) -> Rect {
+    let inset = if bar_position == "top" {
+        0.0
+    } else {
+        SHADOW_INSET as f32
+    };
+    Rect::new(0.0, inset, LAUNCHER_SIZE.0 as f32, LAUNCHER_SIZE.1 as f32)
+}
+
+/// Where the keyboard focus lands on open: the search box, not the rail's
+/// first button, though the rail comes first.
+pub const AUTOFOCUS_ID: &str = "launcher_search";
+
+/// The rail's width: one column of 48 px icon buttons.
+pub const RAIL_PX: i32 = 48;
+
+/// A rail or search glyph, in px.
+const RAIL_ICON_PX: i32 = 18;
+
+/// A tile's app icon, in px.
+const TILE_ICON_PX: i32 = 32;
+
+/// A list row's app icon, in px.
+const ROW_ICON_PX: i32 = 24;
+
+/// A tile's height, in px, border and padding included.
+pub const TILE_HEIGHT_PX: i32 = 96;
+
+/// A tile's border and padding, both sides, in px (`.launcher-tile` in
+/// `style.css`). A size request floors the content box, so a tile asks for
+/// its size less this.
+const TILE_CHROME_PX: i32 = 26;
+
+/// The gap between tiles, both ways, in px.
+const TILE_GAP_PX: i32 = 8;
 
 /// The context menu's surface width: a narrow column of action rows.
 pub const MENU_WIDTH: u32 = 200;
@@ -57,25 +114,19 @@ pub const MENU_WIDTH: u32 = 200;
 /// click on an empty part of the popup is a click on the menu, which then
 /// stays open.
 fn menu_height(rows: usize) -> u32 {
-    8 + 36 * u32::try_from(rows).unwrap_or(1)
+    // The menu's 4px padding and 1px border, both ends, round 36px rows.
+    10 + 36 * u32::try_from(rows).unwrap_or(1)
 }
 
-/// One tile grid unit in px: a size-`n` tile requests `n` units of width.
-/// 96px keeps a 1x1 tile finger-sized without overflowing the 640px menu.
-pub const TILE_PX: i32 = 96;
+/// One tile grid column in px: a size-`n` tile requests `n` columns of
+/// width plus the gaps between them. Four columns and three gaps (528 px)
+/// fit the content column (640 - the rail - padding, with room for the
+/// scrollbar).
+pub const TILE_PX: i32 = 126;
 
-/// Columns in a tile row: the tiles pane sits beside the pinned list at the
-/// 640px menu width and fits two [`TILE_PX`] columns (measured, ~226px of
-/// tiles column). A tile's group `size` is its column span, so a size-2 tile
-/// fills a row and two size-1 tiles share one (spec §4's row-major grid).
-pub const TILE_COLUMNS: u32 = 2;
-
-/// Ceiling for a tile group's span in [`TILE_PX`] units. `size` is
-/// config-controlled (hand-editable redb), so the width product must clamp
-/// instead of wrapping (debug) or running off the surface (release):
-/// 1024 units is already an absurd menu, and `1024 * TILE_PX` sits far
-/// below `i32::MAX`, so the clamped product cannot overflow.
-pub const MAX_TILE_SPAN: u32 = 1024;
+/// Columns in a tile row. A tile's group `size` is its column span, so a
+/// size-2 tile takes half a row (spec §4's row-major grid).
+pub const TILE_COLUMNS: u32 = 4;
 
 /// The launcher's surface: corner-anchored `Layer::Top`, keyboard-exclusive,
 /// no exclusive zone.
@@ -104,7 +155,7 @@ pub fn spec(bar_position: &str) -> SurfaceSpec {
             exclusive_zone: 0,
             keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
         }),
-        size: LAUNCHER_SIZE,
+        size: SURFACE_SIZE,
         // A layer surface has no `namespace` field: `title` is the namespace.
         title: "icedtea-launcher".to_string(),
         app_id: "org.icedtea.Launcher".to_string(),
@@ -126,7 +177,7 @@ pub enum LauncherMsg {
     /// is a search all the same, and the box takes over from here.
     Typed(String),
     /// Arrow keys: Up/Down move within the filtered list, Left/Right jump
-    /// across panes (pinned / all-apps / tiles section starts).
+    /// across panes (pinned / tiles / all-apps section starts).
     MoveUp,
     MoveDown,
     MoveLeft,
@@ -152,8 +203,9 @@ pub enum LauncherMsg {
         target: String,
     },
     /// The app-row context menu's `Pin to Start` / `Unpin from Start` item:
-    /// toggles the [`PinStore`] and closes the menu.
-    TogglePin(String),
+    /// puts the app into the [`PinStore`] or takes it out, as the item says, whatever
+    /// became of the pin since, and closes the menu.
+    SetPinned(String, bool),
     /// Any other pointer button on an app row: inert by design.
     Ignore,
     /// A single-letter jump in the All-apps list (empty query only).
@@ -190,6 +242,9 @@ pub enum LauncherMsg {
     /// The keyboard focus moved, which takes over from the arrow keys'
     /// selection: Enter goes to whichever of the two was set last.
     FocusMoved,
+    /// The keyboard focus came to the row of an app or a result, which has the selection then:
+    /// Tab and the arrow keys go on from the same place.
+    RowFocused(Section, ProviderKind, String),
     /// The search box got or lost the keyboard focus.
     SearchFocused(bool),
     /// Dismiss the open context menu (Escape).
@@ -211,6 +266,17 @@ pub enum LauncherMsg {
     MenuPopupDismissed(PopupKey),
     /// The menu's popup could not be opened, so there is no menu.
     MenuPopupFailed,
+    /// The icons [`LauncherModel::open`] asked for.
+    IconsResolved(Resolved),
+    /// What the registry has of the menu, which took too long to wait for.
+    ConfigCame(std::sync::Arc<Loaded>),
+    /// From the store: whether what the menus change can be saved.
+    Saving(Saving),
+    /// From the store: what was the first is the second now, as a change is dropped or
+    /// something else has made one.
+    StoreChanged(std::sync::Arc<(LauncherConfig, LauncherConfig)>),
+    /// How the power action went that was asked for: well, or what to say of it.
+    PowerAnswered(PowerAction, Result<(), String>),
     /// Pin an app id to the taskbar.
     PinToTaskbar(String),
     /// Unpin an app id from the taskbar.
@@ -250,7 +316,9 @@ pub const SECTION_CAP: usize = 6;
 /// One derived section in the empty-query `Pinned` view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSection {
-    /// `"Recently added"` or `"Most used"`.
+    /// [`Section::Recent`] or [`Section::MostUsed`].
+    pub section: Section,
+    /// `"Recent"` or `"Most used"`.
     pub title: &'static str,
     /// Member app ids, best first.
     pub ids: Vec<String>,
@@ -263,6 +331,8 @@ pub enum MenuTarget {
     App { id: String },
     /// A tile; the id is the app id the tile renders.
     Tile { id: String },
+    /// The rail's Power button: the flyout of power actions.
+    Power,
 }
 
 /// The open right-click menu: what it targets and where it was opened.
@@ -317,7 +387,7 @@ impl TaskbarPins {
 /// `wm` is `Rc`, not `Arc`: like the panel's, it never crosses a thread —
 /// `update` runs on the launcher loop's thread, and so does `Cmd::Task`.
 pub struct LauncherModel {
-    index: DesktopIndex,
+    pub(crate) index: DesktopIndex,
     pins: PinStore,
     tiles: TileStore,
     recency: RecencyStore,
@@ -351,22 +421,34 @@ pub struct LauncherModel {
     taskbar_pins: TaskbarPins,
     /// Whether the search box has the keyboard focus, and so takes text itself.
     search_focused: bool,
+    /// The focus came to a row, which the panel is yet to hear of.
+    row_focused: bool,
+    /// Whether the bar, and so the panel, is at the top of the output: the
+    /// shadow's room ([`SHADOW_INSET`]) is then below the panel, not above.
+    pub bar_top: bool,
     selected: Option<usize>,
     /// Which pane the selection is in: an app can have a row in several, and
-    /// this is the one the arrows move from and the list scrolls to.
+    /// this is the one that is marked and that the arrows move from.
     selected_pane: Section,
-    /// Counts the keys that set the selection. Each scrolls to it, though it
+    /// The node id of the row that the list was last scrolled to: where a key, or a list
+    /// that came, put the selection. The pointer is on a row that is in view.
+    shown: Option<String>,
+    /// Counts what sets `shown`. Each scrolls to it, though it
     /// may be the row it already was and the list scrolled away since.
     selections: i64,
-    /// The icons the theme has, so a scan can drop the ones it has not.
-    /// `None`, where nothing has asked the theme, keeps every name.
-    pub icon_names: Option<std::collections::HashSet<String>>,
+    /// The terminal apps that need one open in: the compositor's setting, which
+    /// this only reads to explain a launch that failed.
+    pub terminal: String,
+    /// Resolves each scanned app's icon. `None` (unit tests) leaves them all
+    /// the generic one.
+    pub icons: Option<IconClient>,
     open: bool,
     status: Option<String>,
-    /// Logout needs a confirm press: the first `Power(Logout)` arms (with
-    /// an arming status), the second quits. Any other message or a fresh
-    /// [`LauncherModel::open`] disarms, so a stale arming never surprises.
-    logout_armed: bool,
+    /// Logout needs a confirm press: the first `Power(Logout)` arms, and the
+    /// flyout's row asks for the second, which quits. Any other message or a
+    /// fresh open disarms. Shared with the open flyout, whose view cannot
+    /// borrow the model.
+    logout_armed: Rc<Cell<bool>>,
     /// XDG dirs rescanned on [`LauncherModel::open`]. `pub` for the
     /// supervisor (production) and hermetic tmpdirs (tests).
     pub dirs: Vec<PathBuf>,
@@ -374,38 +456,63 @@ pub struct LauncherModel {
     /// tests) means no file results; `run_surface` fills it from the XDG
     /// user dirs + recent list (`FilesProvider::from_env`).
     pub files: Option<FilesProvider>,
-    scanned: (usize, Option<SystemTime>),
+    scanned: Option<u64>,
     wm: Rc<dyn CompositorCommands>,
     /// Fires after a close fold (successful launch, Escape): the supervisor
     /// resets the panel's `launcher_open` bit through it.
     pub on_close: Option<Rc<dyn Fn()>>,
-    /// How a power action is invoked. Defaults to [`run_power_command`];
-    /// tests override it so no test ever execs `icedtea-session`.
+    /// How a power action is invoked, on a thread of its own: the session daemon may take
+    /// its time. Defaults to [`run_power_command`]; tests override it so no test ever execs
+    /// `icedtea-session`.
     power_run: fn(&str, &[&str]) -> std::io::Result<()>,
+    /// Where that thread answers, with [`LauncherMsg::PowerAnswered`].
+    pub answers: Option<InboxSender<LauncherMsg>>,
+    /// The one that is under way, whichever menu it was asked for in, unless it is a lock.
+    power: PowerLine,
+    /// What was asked for in this one, and is not answered yet, a lock as well.
+    asked: Vec<PowerAction>,
+    /// Whether what the menus change can be saved.
+    saving: Saving,
+    /// What was refused of it. Only the next change by the user takes that away.
+    refused: Option<Saving>,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
     /// (the power row's pattern); tests inject a recorder so no test execs.
     file_open: FileOpener,
     /// Write-back for the pin/tile/recency stores. Called with
-    /// [`LauncherModel::snapshot`] on every close (successful launch,
-    /// power action, Escape); `run_surface` points it at the config DB,
+    /// [`LauncherModel::snapshot`] for each pin, and on every close (successful
+    /// launch, power action, Escape); `run_surface` points it at the config DB,
     /// so a reopened menu still shows the pins and recency. `None` (unit
     /// tests) means no write-back.
     pub on_persist: Option<Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)>>,
+    /// Whether the menu is open without what is stored, which is still to come.
+    pub waits_for_pins: bool,
+    /// What the stores were when they came from the registry. `None` until then, and what is
+    /// done here is added to what is stored. Shared with `on_persist`.
+    pub opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
 }
 
-/// Persist one launcher snapshot through the registry's scoped launcher save.
+/// The power action that is under way in this shell, of which there is one at a time, and the
+/// menu that is open, which hears how it went.
+type PowerLine = std::sync::Arc<std::sync::Mutex<PowerState>>;
+
+#[derive(Default)]
+struct PowerState {
+    waits_for: Option<PowerAction>,
+    answers: Option<InboxSender<LauncherMsg>>,
+}
+
+/// Persist what `launcher` has that differs from `opened`, the snapshot of when the menu
+/// was opened: most times nothing, as with Escape. Returns the paths that were left as they are,
+/// since what is stored there is damaged.
 ///
 /// The old lock/busy retry is gone by construction: the daemon is the sole
-/// writer, so a second writer cannot hold the file. The only failure left is
-/// the registry being unreachable, which the caller warn-and-drops.
+/// writer, so a second writer cannot hold the file.
 pub fn persist_launcher_config(
     registry: &icedtea_registry::Registry,
+    opened: &icedtea_registry_schema::LauncherConfig,
     launcher: &icedtea_registry_schema::LauncherConfig,
-) -> Result<(), String> {
-    launcher
-        .save(registry)
-        .map(|_| ())
-        .map_err(|err| format!("launcher write-back: {err}"))
+) -> Result<Vec<String>, RegistryError> {
+    launcher.save_changes(opened, registry)
 }
 
 /// The one real power invocation: `program` + `args` is exactly
@@ -414,20 +521,25 @@ pub fn persist_launcher_config(
 /// refusing) are failures, so a refusal surfaces as a launcher status line,
 /// never silently.
 ///
-/// A thin adapter over the core's bounded runner (internal ~30s bound, so
-/// a hung helper can never wedge the fold); kept under this name so the
+/// A thin adapter over the core's runner; kept under this name so the
 /// `power_run` call sites and tests never exec through another path.
 // The power row routes through the `icedtea-session` CLI to
 // `org.icedtea.Session`; this adapter maps its exit status to a launcher
 // result.
 fn run_power_command(program: &str, args: &[&str]) -> std::io::Result<()> {
-    let status = core_run_power_command(program, args)?;
-    if status.success() {
+    let (code, why) = core_run_power_command(program, args)?;
+    let is = |what: u8| code == Some(i32::from(what));
+    if is(0) {
         Ok(())
+    } else if is(icedtea_contract::SESSION_CLI_GAVE_UP) {
+        Err(std::io::ErrorKind::TimedOut.into())
+    } else if is(icedtea_contract::SESSION_CLI_NO_ANSWER) {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    } else if is(icedtea_contract::SESSION_CLI_EARLIER) {
+        Err(std::io::ErrorKind::ResourceBusy.into())
     } else {
-        Err(std::io::Error::other(format!(
-            "{program} exited with {status}"
-        )))
+        // What the notice says as well.
+        Err(std::io::Error::other(why))
     }
 }
 
@@ -525,14 +637,29 @@ fn open_exit_result(status: std::process::ExitStatus, path: &str) -> Result<(), 
     }
 }
 
-/// Which visual pane a row belongs to: the pinned rail, the All-apps list,
-/// or the tiles pane. One index space orders them Pinned → All → Tiled,
-/// which is what the Left/Right pane jumps navigate.
+/// Which pane a row belongs to. One app may have a row in each, and the focus and the
+/// selection are on one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+pub enum Section {
     Pinned,
-    All,
     Tiled,
+    Recent,
+    MostUsed,
+    /// The list of all apps, on the home view and the A–Z one, or all results.
+    All,
+}
+
+impl Section {
+    /// What the node ids of its apps' rows begin with.
+    fn prefix(self) -> &'static str {
+        match self {
+            Section::Pinned => "pinned",
+            Section::Tiled => "tile",
+            Section::Recent => "section_recent",
+            Section::MostUsed => "section_most_used",
+            Section::All => "app",
+        }
+    }
 }
 
 impl LauncherModel {
@@ -552,21 +679,132 @@ impl LauncherModel {
             menu_boxes: Rc::new(RefCell::new(HashMap::new())),
             taskbar_pins: TaskbarPins::default(),
             search_focused: false,
+            row_focused: false,
+            bar_top: false,
             selected: None,
             selected_pane: Section::All,
+            shown: None,
             selections: 0,
-            icon_names: None,
+            terminal: DEFAULT_TERMINAL.to_string(),
+            icons: None,
             open: false,
             status: None,
-            logout_armed: false,
+            logout_armed: Rc::default(),
             dirs: default_dirs(),
             files: None,
-            scanned: (0, None),
+            scanned: None,
             wm,
             on_close: None,
             power_run: run_power_command,
+            answers: None,
+            power: PowerLine::default(),
+            asked: Vec::new(),
+            saving: Saving::default(),
+            refused: None,
             file_open: Rc::new(xdg_open),
             on_persist: None,
+            waits_for_pins: false,
+            opened: Rc::default(),
+        }
+    }
+
+    /// Take what the registry has. What was pinned before it came is kept beside it, and is
+    /// a change to it.
+    pub fn config_came(&mut self, loaded: &Loaded) {
+        self.keep_selection(|menu| {
+            let early = menu.snapshot();
+            menu.reset(&loaded.launcher);
+            let mut joined = menu.snapshot();
+            joined.join(&early);
+            menu.seed(&joined);
+        });
+        self.waits_for_pins = false;
+        if let Some(terminal) = &loaded.terminal {
+            self.terminal.clone_from(terminal);
+        }
+        self.persist();
+        self.hear_of_saving(loaded.saving.clone());
+    }
+
+    fn hear_of_saving(&mut self, saving: Saving) {
+        if matches!(saving, Saving::Refused(_)) {
+            self.refused = Some(saving);
+            // There is nothing left of that.
+            self.saving = Saving::Works;
+        } else {
+            self.saving = saving;
+        }
+    }
+
+    /// Have each part that is still as it was `before` as it is `stored`. What was changed here
+    /// since is on its way there.
+    fn store_changed(&mut self, before: &LauncherConfig, stored: &LauncherConfig) {
+        let mut now = self.snapshot();
+        for take in LauncherConfig::PARTS {
+            let mut same = now.clone();
+            take(&mut same, before);
+            if same == now {
+                take(&mut now, stored);
+            }
+        }
+        self.keep_selection(|menu| menu.reset(&now));
+    }
+
+    /// Start over from `config`, which is in the registry.
+    fn reset(&mut self, config: &LauncherConfig) {
+        self.pins = PinStore::default();
+        self.tiles = TileStore::default();
+        self.recency = RecencyStore::default();
+        self.taskbar_pins = TaskbarPins::default();
+        self.seed(config);
+        *self.opened.borrow_mut() = Some(self.snapshot());
+    }
+
+    /// Do `change`, which may put the rows in another order, and leave selected what is, or
+    /// another copy of it if that one is gone.
+    fn keep_selection(&mut self, change: impl FnOnce(&mut Self)) {
+        // What Enter opens, which the user has seen by now.
+        let before = self.results();
+        let selected = self.selected.and_then(|i| before.get(i));
+        let is_top_hit = selected.is_none();
+        let opens = selected.or_else(|| self.top_hit(&before));
+        let opens = opens.map(|result| (result.kind, result.id.clone()));
+        change(self);
+        // The rows may be in another order now.
+        let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
+        let now = self.results().iter().position(is_it);
+        self.selected = now.filter(|at| !(is_top_hit && *at == 0));
+        self.settle();
+        self.show_selected();
+    }
+
+    /// Have the selection on a row that there is: that of the same app elsewhere if its own is
+    /// gone. All of them are in the last section.
+    fn settle(&mut self) {
+        let lines = self.lines(&self.results());
+        if let Some((line, _)) = place(self, &lines) {
+            self.selected_pane = lines[line].pane;
+        }
+    }
+
+    /// Scroll to the selection, if there is one.
+    fn show_selected(&mut self) {
+        self.shown = selected_node_id(self, &self.results());
+        self.selections += 1;
+    }
+
+    /// Nothing of another list is selected, nor is there anything to scroll to.
+    fn deselect(&mut self) {
+        self.selected = None;
+        self.shown = None;
+    }
+
+    /// Have the focus on the selection again after the rows were made anew, if it was: in the
+    /// search box or a menu it stays.
+    fn refocus(&self) -> Cmd<LauncherMsg> {
+        match self.search_focused || self.menu.is_some() {
+            true => Cmd::None,
+            false => self.focus_selected(),
         }
     }
 
@@ -578,11 +816,11 @@ impl LauncherModel {
             self.pins.pin(id);
         }
         for group in &config.tile_groups {
-            // Clamp at the boundary: `size` is hand-editable redb, so a 0
-            // (or absurd) span must never persist into the store — the tile
-            // width math assumes at least one unit.
+            // `size` is hand-editable redb: a 0 must never persist into the
+            // store. One too large is only cut down for the layout
+            // ([`tile_span`]), so what the user wrote is still there.
             self.tiles
-                .ingest(&group.name, &group.ids, group.size.clamp(1, MAX_TILE_SPAN));
+                .ingest(&group.name, &group.ids, group.size.max(1));
         }
         self.recency.restore(&config.recency);
         for id in &config.taskbar_pinned {
@@ -590,20 +828,14 @@ impl LauncherModel {
         }
     }
 
-    /// Open (or re-open) the menu: mtime-gated rescan, then a blank query,
-    /// no selection, no status. Steady-state opens do no I/O: the rescan
-    /// runs only when [`fingerprint`] moved (spec §Index).
+    /// Open (or re-open) the menu: fingerprint-gated rescan, then a blank query,
+    /// no selection, no status. Steady-state opens read no file: the rescan
+    /// runs only when [`fingerprint`] moved (spec §Index). The icons are those
+    /// last known, until [`LauncherMsg::IconsResolved`].
     pub fn open(&mut self) {
-        let current = fingerprint(&self.dirs);
+        let current = Some(fingerprint(&self.dirs));
         if self.scanned != current {
-            let mut entries = DesktopIndex::scan(&self.dirs);
-            if let Some(installed) = &self.icon_names {
-                // An icon the theme lacks would paint as a broken image; with
-                // none, `entry_icon` shows the app's initial instead.
-                for entry in &mut entries {
-                    entry.icon.take_if(|icon| !installed.contains(icon));
-                }
-            }
+            let entries = DesktopIndex::scan(&self.dirs);
             if entries.is_empty() {
                 // Nothing parseable came back: say how many `.desktop`
                 // files the scan read, so an empty menu points at its
@@ -618,12 +850,41 @@ impl LauncherModel {
             self.index = DesktopIndex::from_entries(entries);
             self.scanned = current;
         }
+        if let Some(icons) = &self.icons {
+            self.index.set_icons(|id| icons.known(id));
+            let apps = self.index.apps().iter().map(|app| app.id.clone());
+            icons.ask(apps.collect(), true);
+        }
         self.query.clear();
         self.mode = Mode::Pinned;
-        self.selected = None;
+        self.deselect();
         self.status = None;
-        self.logout_armed = false;
+        self.hear_of_power();
+        self.logout_armed.set(false);
         self.open = true;
+    }
+
+    /// This menu is the one to hear of the power action that is under way.
+    fn hear_of_power(&self) {
+        let mut power = self.power.lock().unwrap_or_else(|e| e.into_inner());
+        power.answers.clone_from(&self.answers);
+    }
+
+    /// The power action that is under way, if one is.
+    fn power_waits_for(&self) -> Option<PowerAction> {
+        let power = self.power.lock().unwrap_or_else(|e| e.into_inner());
+        power.waits_for
+    }
+
+    /// What there is to say: how the last thing went that was done here, or else what is so now.
+    #[must_use]
+    pub fn status_line(&self) -> Option<String> {
+        let waits_for = self.asked.last().copied();
+        let waits_for = waits_for.or_else(|| self.power_waits_for());
+        let status = self.status.clone();
+        status
+            .or_else(|| waits_for.map(power_waiting_message))
+            .or_else(|| self.refused.as_ref().unwrap_or(&self.saving).text())
     }
 
     /// The current filtered app list: the matcher over name + keywords +
@@ -695,7 +956,8 @@ impl LauncherModel {
         used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         vec![
             AppSection {
-                title: "Recently added",
+                section: Section::Recent,
+                title: "Recent",
                 ids: recent
                     .into_iter()
                     .take(SECTION_CAP)
@@ -703,6 +965,7 @@ impl LauncherModel {
                     .collect(),
             },
             AppSection {
+                section: Section::MostUsed,
                 title: "Most used",
                 ids: used
                     .into_iter()
@@ -781,45 +1044,78 @@ impl LauncherModel {
         rank_results(results)
     }
 
-    /// The keyboard's one index space, in visual order: the pinned rail's
-    /// rows, then every All row, then the tiles pane's rows (group and member
-    /// order — the exact order [`tiles_pane`] renders). A result can render
-    /// in several panes at once (a pinned tile appears three times), so one
-    /// result index may own several visual rows; each row carries its pane
-    /// and its result index.
-    fn visual_rows(&self, results: &[SearchResult]) -> Vec<(Section, usize)> {
-        let mut rows = Vec::new();
-        if self.mode() == Mode::AllApps {
-            // One pane, in the order the A–Z list shows it.
-            return self
-                .alphabet()
-                .iter()
-                .flat_map(|(_, ids)| ids)
-                .filter_map(|id| results.iter().position(|result| &result.id == id))
-                .map(|i| (Section::All, i))
-                .collect();
-        }
-        rows.extend(
+    /// The lines of tiles on show, in visual order: the pinned apps', then each
+    /// tile group's, packed as [`pack_tiles`] packs them.
+    fn tile_lines(&self, results: &[SearchResult]) -> Vec<Line> {
+        let app = |id: &str| {
             results
                 .iter()
-                .enumerate()
-                .filter(|(_, result)| {
-                    result.kind == ProviderKind::App && self.pins.is_pinned(&result.id)
-                })
-                .map(|(i, _)| (Section::Pinned, i)),
-        );
-        rows.extend((0..results.len()).map(|i| (Section::All, i)));
+                .position(|result| result.kind == ProviderKind::App && result.id == id)
+        };
+        let pinned = results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| {
+                result.kind == ProviderKind::App && self.pins.is_pinned(&result.id)
+            })
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let mut lines = grid_lines(Section::Pinned, 1, &pinned);
         for group in self.tiles.groups() {
-            for id in &group.ids {
-                if let Some(i) = results
+            let members: Vec<usize> = group.ids.iter().filter_map(|id| app(id)).collect();
+            lines.extend(grid_lines(Section::Tiled, group.size, &members));
+        }
+        lines
+    }
+
+    /// The keyboard's map of the view: every line a selection can be on, in
+    /// visual order. The tiles come first, then the sections and the All pane, lists with one
+    /// row a line. With nothing pinned the All pane is tiles itself ([`all_tiles`]), and
+    /// comes before the sections. An
+    /// app can be in several panes at once, so one result index may have
+    /// several places; the pane tells them apart.
+    fn lines(&self, results: &[SearchResult]) -> Vec<Line> {
+        let list = |pane: Section, rows: &mut dyn Iterator<Item = usize>| -> Vec<Line> {
+            rows.map(|i| Line {
+                pane,
+                grid: false,
+                cells: vec![(0, i)],
+            })
+            .collect()
+        };
+        if self.mode() == Mode::AllApps {
+            // One pane, in the order the A–Z list shows it.
+            return list(
+                Section::All,
+                &mut self
+                    .alphabet()
                     .iter()
-                    .position(|result| result.kind == ProviderKind::App && &result.id == id)
-                {
-                    rows.push((Section::Tiled, i));
-                }
+                    .flat_map(|(_, ids)| ids)
+                    .filter_map(|id| results.iter().position(|result| &result.id == id)),
+            );
+        }
+        let mut lines = self.tile_lines(results);
+        let tiled = self.mode() == Mode::Pinned && lines.is_empty();
+        if tiled {
+            let all: Vec<usize> = (0..results.len()).collect();
+            lines = grid_lines(Section::All, 1, &all);
+        }
+        if self.query.trim().is_empty() {
+            for AppSection { section, ids, .. } in self.sections() {
+                let at = |id: &String| results.iter().position(|result| &result.id == id);
+                lines.extend(list(section, &mut ids.iter().filter_map(at)));
             }
         }
-        rows
+        if !tiled {
+            lines.extend(list(Section::All, &mut (0..results.len())));
+        }
+        lines
+    }
+
+    /// Whether the Pinned view has a tile to show: a pinned app, or a member
+    /// of a tile group. A pin whose app is gone is not one.
+    fn has_tiles(&self, results: &[SearchResult]) -> bool {
+        !self.tile_lines(results).is_empty()
     }
 
     /// Activate one result by kind: an app launches, a settings page asks the
@@ -837,17 +1133,32 @@ impl LauncherModel {
     /// on failure (or an unknown id) a status line explains, and the menu
     /// stays open.
     fn launch(&mut self, id: &str) -> Cmd<LauncherMsg> {
-        let Some(name) = self.index.find(id).map(|entry| entry.name.clone()) else {
+        let Some(entry) = self.index.find(id) else {
             self.status = Some(format!("Unknown application: {id}"));
             return Cmd::None;
         };
         if self.wm.spawn_app(id) {
             self.recency.record(id);
-            self.close()
-        } else {
-            self.status = Some(format!("Could not launch {name}"));
-            Cmd::None
+            return self.close();
         }
+        self.status = Some(match self.missing_terminal(entry) {
+            Some(terminal) => format!(
+                "{} needs a terminal, and {terminal} is not installed",
+                entry.name
+            ),
+            None => format!("Could not launch {}", entry.name),
+        });
+        Cmd::None
+    }
+
+    /// The terminal the compositor tried to open `entry` in, when that not
+    /// being there is why it did not start.
+    fn missing_terminal(&self, entry: &DesktopEntry) -> Option<String> {
+        if !entry.terminal || !entry.launchable() {
+            return None;
+        }
+        let (program, _) = terminal_argv(&self.terminal)?;
+        (!try_exec_resolves(&program)).then_some(program)
     }
 
     /// Spawn the settings app through the same compositor path as an app.
@@ -891,7 +1202,13 @@ impl LauncherModel {
         match (self.file_open)(path) {
             Ok(()) => self.close(),
             Err(err) => {
-                self.status = Some(format!("Could not open {path}: {err}"));
+                // What is not found is never `path`, which it is for the program to look for.
+                self.status = Some(match err.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        format!("{XDG_OPEN_NAME}, which opens files and folders, is not installed")
+                    }
+                    _ => format!("Could not open {path}: {err}"),
+                });
                 Cmd::None
             }
         }
@@ -923,19 +1240,11 @@ impl LauncherModel {
     /// exactly as it opens a file). An unknown id is a status line, never a
     /// panic, and never a silent no-op.
     ///
-    /// The match mirrors [`DesktopIndex::scan`]'s predicate and first-dir
-    /// precedence: a `NoDisplay`/filtered user-dir copy is skipped so the
-    /// visible system copy the menu actually shows is the one opened. An id
-    /// whose every copy is filtered is not in the index, and reports like
-    /// an unknown id.
+    /// It is the copy the menu shows. An app that is hidden is not in the
+    /// index, and reports like an unknown id.
     fn open_file_location(&mut self, id: &str) -> Cmd<LauncherMsg> {
-        let Some(path) = desktop_paths(&self.dirs).into_iter().find(|path| {
-            path.file_stem().is_some_and(|stem| stem == id)
-                && std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|text| parse_entry_with_id(id, &text))
-                    .is_some_and(|entry| entry.visible_in(SHOW_IN_ENV))
-        }) else {
+        let found = entry::find(id, &self.dirs).filter(|(_, entry)| entry.shown());
+        let Some((path, _)) = found else {
             self.status = Some(format!("No .desktop file for {id}"));
             return Cmd::None;
         };
@@ -946,6 +1255,23 @@ impl LauncherModel {
         // Closes on success, like any other open: this surface holds the
         // keyboard exclusively, so the file manager could not be typed in.
         self.open_file(&dir)
+    }
+
+    /// Write back what the user has just changed. The store says so if it refuses this as well.
+    fn save(&mut self) {
+        self.refused = None;
+        self.persist();
+    }
+
+    /// Write back what was done so far. The session may end with the menu still open.
+    ///
+    /// Not before there is what is stored: what is done here is added to that, once.
+    fn persist(&self) {
+        if self.opened.borrow().is_some()
+            && let Some(persist) = &self.on_persist
+        {
+            persist(self.snapshot());
+        }
     }
 
     /// The pin/tile/recency stores as one persistable config section: what
@@ -985,7 +1311,9 @@ impl LauncherModel {
         self.menu_key = None;
         self.menu_pending.borrow_mut().take();
         self.menu_open.set(false);
-        if let Some(persist) = self.on_persist.clone() {
+        // Once: another `Close` may be in the queue, and without the stored settings what was
+        // done here would be added to them again.
+        if let Some(persist) = self.on_persist.take() {
             persist(self.snapshot());
         }
         match self.on_close.clone() {
@@ -995,10 +1323,13 @@ impl LauncherModel {
     }
 
     /// The result Enter opens when none is selected, and the one row marked as
-    /// such: the best match of a search. Without a search nothing ranks one app
+    /// such then: the best match of a search. Without a search nothing ranks one app
     /// over another, so there is none, on the home view or the A–Z list.
     fn top_hit<'a>(&self, results: &'a [SearchResult]) -> Option<&'a SearchResult> {
-        results.first().filter(|_| self.mode() == Mode::Results)
+        let is_selected = self.selected.is_some_and(|i| i < results.len());
+        results
+            .first()
+            .filter(|_| self.mode() == Mode::Results && !is_selected)
     }
 
     /// Launch the selection, else the [`top_hit`](Self::top_hit); nothing when
@@ -1045,16 +1376,22 @@ fn followed_by(first: Cmd<LauncherMsg>, second: Cmd<LauncherMsg>) -> Cmd<Launche
 /// never blocks longer than a local D-Bus round trip.
 pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
     // A logout press arms; anything else the user does disarms, so a stale
-    // arming can never surprise a later menu. The prompt goes with it. A moved
+    // arming can never surprise a later menu. A moved
     // focus and the search box's echo are not something the user did.
     let incidental = match &msg {
-        LauncherMsg::FocusMoved | LauncherMsg::SearchFocused(_) => true,
+        LauncherMsg::FocusMoved
+        | LauncherMsg::RowFocused(..)
+        | LauncherMsg::SearchFocused(_)
+        | LauncherMsg::IconsResolved(_)
+        | LauncherMsg::ConfigCame(_)
+        | LauncherMsg::Saving(_)
+        | LauncherMsg::StoreChanged(_)
+        | LauncherMsg::PowerAnswered(..) => true,
         LauncherMsg::SearchChanged(query) => *query == m.query,
         _ => false,
     };
-    if m.logout_armed && !incidental && !matches!(&msg, LauncherMsg::Power(PowerAction::Logout)) {
-        m.logout_armed = false;
-        m.status = None;
+    if !incidental && !matches!(&msg, LauncherMsg::Power(PowerAction::Logout)) {
+        m.logout_armed.set(false);
     }
     match msg {
         // The search box reports an edit twice, at once and debounced. The
@@ -1071,7 +1408,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 Mode::Results
             };
             m.query = query;
-            m.selected = None;
+            m.deselect();
             Cmd::None
         }
         LauncherMsg::Typed(text) => {
@@ -1084,7 +1421,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             move_vertical(m, matches!(msg, LauncherMsg::MoveUp))
         }
         LauncherMsg::MoveLeft | LauncherMsg::MoveRight => {
-            move_pane(m, matches!(msg, LauncherMsg::MoveRight))
+            move_across(m, matches!(msg, LauncherMsg::MoveRight))
         }
         LauncherMsg::ActivateResult { kind, id } => {
             // A menu's Open item folds this too: a failed launch must still
@@ -1100,7 +1437,9 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             // change). `TileStore::reorder` reports `false` for all three, so
             // the stale case is told apart by an endpoint no longer being
             // assigned to any group — only that case is worth a log.
-            if !m.tiles.reorder(&source, &target) && source != target {
+            if m.tiles.reorder(&source, &target) {
+                m.save();
+            } else if source != target {
                 let known = |id: &str| {
                     m.tiles
                         .groups()
@@ -1117,12 +1456,14 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             }
             Cmd::None
         }
-        LauncherMsg::TogglePin(id) => {
-            if m.pins.is_pinned(&id) {
-                m.pins.unpin(&id);
-            } else {
+        LauncherMsg::SetPinned(id, is_pinned) => {
+            if is_pinned {
                 m.pins.pin(&id);
+            } else {
+                m.pins.unpin(&id);
             }
+            m.settle();
+            m.save();
             m.close_menu()
         }
         // The tile menu's action. A tile lives in the `TileStore`, not the
@@ -1135,19 +1476,21 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.status = Some(format!("Unknown application: {id}"));
             } else {
                 m.tiles.remove(&id);
+                m.settle();
+                m.save();
             }
             m.close_menu()
         }
         LauncherMsg::AllAppsToggled => {
             m.mode = Mode::AllApps;
             m.query.clear();
-            m.selected = None;
+            m.deselect();
             Cmd::None
         }
         LauncherMsg::BackToPinned => {
             m.mode = Mode::Pinned;
             // It named a row of the list being left.
-            m.selected = None;
+            m.deselect();
             Cmd::None
         }
         LauncherMsg::ContextMenuOpened { target, at, node } => {
@@ -1175,7 +1518,17 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             Cmd::None
         }
         LauncherMsg::FocusMoved => {
-            m.selected = None;
+            if !std::mem::take(&mut m.row_focused) {
+                m.selected = None;
+            }
+            Cmd::None
+        }
+        LauncherMsg::RowFocused(pane, kind, id) => {
+            let results = m.results();
+            let mut results = results.iter();
+            m.selected = results.position(|result| result.kind == kind && result.id == id);
+            m.selected_pane = pane;
+            m.row_focused = true;
             Cmd::None
         }
         LauncherMsg::ContextMenuDismissed => m.close_menu(),
@@ -1249,12 +1602,18 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             }
             Cmd::None
         }
+        LauncherMsg::IconsResolved(found) => {
+            m.index.set_icons(|id| found.icon(id));
+            Cmd::None
+        }
         LauncherMsg::PinToTaskbar(id) => {
             m.taskbar_pins.pin(&id);
+            m.save();
             m.close_menu()
         }
         LauncherMsg::UnpinFromTaskbar(id) => {
             m.taskbar_pins.unpin(&id);
+            m.save();
             m.close_menu()
         }
         LauncherMsg::OpenFileLocation(id) => {
@@ -1277,161 +1636,248 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                         .find(id)
                         .is_some_and(|app| app.name.to_lowercase().starts_with(&needle))
                 });
-            m.selected = first.and_then(|id| m.filtered().iter().position(|app| app.id == id));
+            let at = first.and_then(|id| m.filtered().iter().position(|app| app.id == id));
+            if at.is_none() {
+                return Cmd::None;
+            }
+            m.selected = at;
             m.selected_pane = Section::All;
-            m.selections += 1;
-            Cmd::None
+            m.show_selected();
+            m.focus_selected()
         }
         // The rail's Files/Settings actions (spec §1): Files opens `$HOME`
         // through the file seam, Settings takes the settings spawn path.
         LauncherMsg::OpenHome => m.open_home(),
         LauncherMsg::OpenSettings => m.open_settings(),
         // Power actions: each calls the `icedtea-session` CLI per
-        // [`power_argv`], except logout, which takes the compositor quit
-        // path. A failed call surfaces as `m.status`, never silently;
-        // a success dismisses the menu (the session is going away, or the
-        // locker covers it).
+        // [`power_argv`]. A failed call surfaces as `m.status`, never silently;
+        // a success dismisses the menu, as the session is going away.
         LauncherMsg::Power(action) => handle_power(m, action),
+        LauncherMsg::PowerAnswered(action, answer) => {
+            let asked = m.asked.iter().position(|asked| *asked == action);
+            if let Some(asked) = asked {
+                m.asked.remove(asked);
+            }
+            match answer {
+                // Unless another menu has asked, and this one was opened for something else. The
+                // screen that locks closes any of them: see `panel::update`.
+                Ok(()) if asked.is_some() && action != PowerAction::Lock => return m.close(),
+                Ok(()) => {}
+                Err(text) => m.status = Some(text),
+            }
+            Cmd::None
+        }
+        LauncherMsg::ConfigCame(loaded) => {
+            m.config_came(&loaded);
+            m.refocus()
+        }
+        LauncherMsg::Saving(saving) => {
+            m.hear_of_saving(saving);
+            Cmd::None
+        }
+        LauncherMsg::StoreChanged(change) => {
+            m.store_changed(&change.0, &change.1);
+            m.refocus()
+        }
         LauncherMsg::Close => m.close(),
     }
 }
 
-/// One power action (extracted from [`update`]): the `icedtea-session` CLI
-/// route goes through [`power_argv`] and `power_run`, logout takes the
-/// compositor quit path.
-/// Logout needs a confirm press — the first arms with a status, the second
-/// quits — and a refused quit (`false`, a dead bus) is a logout-failed
-/// status, never a silent dismissal.
-fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> {
-    match power_argv(action) {
-        // The `icedtea-session` CLI owns the org.icedtea.Session call;
-        // `power_run` stays as the injection seam for tests.
-        Some((program, args)) => match (m.power_run)(program, args) {
-            Ok(()) => m.close(),
-            Err(err) => {
-                m.status = Some(power_error_message(action, &err.to_string()));
-                Cmd::None
-            }
-        },
-        // Logout: the compositor quit path, never a shell-out.
-        None => {
-            if !m.logout_armed {
-                m.logout_armed = true;
-                m.status = Some("Press Log out again to confirm".to_string());
-                return Cmd::None;
-            }
-            if m.wm.quit() {
-                m.close()
-            } else {
-                m.status = Some(power_error_message(
-                    action,
-                    "the compositor did not respond",
-                ));
-                Cmd::None
-            }
-        }
+/// What to say of `err`, which asking for `action` ended with.
+fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::TimedOut => power_timeout_message(action),
+        std::io::ErrorKind::WouldBlock => power_silent_message(action),
+        std::io::ErrorKind::ResourceBusy => power_earlier_message(action),
+        _ => power_error_message(action, &err.to_string()),
     }
 }
 
-/// Left/Right across panes (extracted from [`update`]): jump between the
-/// section starts of [`LauncherModel::visual_rows`] — pinned rail, then
-/// All-apps, then tiles — so the tiles pane is reachable even when every
-/// tile is also pinned. The selection stays a result index (what Up/Down,
-/// launch and highlight all address) plus the pane it landed in; every
-/// occurrence of an app shares one id, so all of them light together.
-fn move_pane(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
-    let results = m.results();
-    let rows = m.visual_rows(&results);
-    if rows.is_empty() {
-        m.selected = None;
+/// One power action (extracted from [`update`]), through [`power_argv`] and
+/// `power_run`, on a thread of its own.
+/// Logout needs a confirm press — the first arms, which the flyout's row
+/// shows, the second quits. A failure closes the
+/// flyout, which would cover the status with the bar at the top.
+fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> {
+    // A lock does no harm along with any other, or late. It waits for as long as it takes, and
+    // must not keep the user from logging out.
+    let is_lock = action == PowerAction::Lock;
+    if !is_lock && m.power_waits_for().is_some() {
+        // That may still be done, and this one with it. The status line says so.
+        m.status = None;
+        return m.close_menu();
+    }
+    if action == PowerAction::Logout && !m.logout_armed.replace(true) {
         return Cmd::None;
     }
-    let mut starts = vec![0usize];
-    for i in 1..rows.len() {
-        if rows[i].0 != rows[i - 1].0 {
-            starts.push(i);
+    m.logout_armed.set(false);
+    let (program, args) = power_argv(action);
+    // `power_run` stays as the injection seam for tests.
+    let run = m.power_run;
+    let power = PowerLine::clone(&m.power);
+    let ask = move || {
+        let answer = run(program, args).map_err(|err| power_failure(action, &err));
+        if let Err(text) = &answer {
+            tracing::warn!(%text, "a power action failed");
         }
-    }
-    let current = m
-        .selected
-        .and_then(|selected| {
-            rows.iter()
-                .position(|&row| row == (m.selected_pane, selected))
-                .or_else(|| rows.iter().position(|&(_, i)| i == selected))
-        })
-        .unwrap_or(0);
-    // Past the last pane on either side the selection stays where it is.
-    let own = starts.iter().rposition(|&s| s <= current).unwrap_or(0);
-    let landing = if right {
-        starts.get(own + 1)
-    } else {
-        own.checked_sub(1).and_then(|pane| starts.get(pane))
-    }
-    .copied()
-    .unwrap_or(current);
-    m.selected_pane = rows[landing].0;
-    m.selected = Some(rows[landing].1);
-    m.selections += 1;
-    Cmd::None
-}
-
-/// Up/Down within the selection's pane, clamped at both ends (extracted from
-/// [`update`]: pure selection fold, no behavior of its own). With nothing
-/// selected they enter the All pane, from its near end.
-fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
-    let results = m.results();
-    if m.selected.is_none() {
-        m.selected_pane = Section::All;
-    }
-    let pane: Vec<usize> = m
-        .visual_rows(&results)
-        .into_iter()
-        .filter(|(section, _)| *section == m.selected_pane)
-        .map(|(_, index)| index)
-        .collect();
-    let last = pane.len().saturating_sub(1);
-    let current = m
-        .selected
-        .and_then(|selected| pane.iter().position(|&index| index == selected));
-    let next = match (current, up) {
-        (Some(row), true) => row.saturating_sub(1),
-        (Some(row), false) => (row + 1).min(last),
-        (None, true) => last,
-        (None, false) => 0,
+        let mut power = power.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_lock {
+            power.waits_for = None;
+        }
+        // The menu may be gone by now.
+        if let Some(answers) = &power.answers {
+            let _ = answers.send(LauncherMsg::PowerAnswered(action, answer));
+        }
     };
-    m.selected = pane.get(next).copied();
-    m.selections += 1;
-    Cmd::None
+    let thread = std::thread::Builder::new().name("launcher-power".into());
+    m.hear_of_power();
+    // Held until it is noted, as the answer may come at once.
+    let mut power = m.power.lock().unwrap_or_else(|e| e.into_inner());
+    match thread.spawn(ask) {
+        Ok(_) => {
+            if !is_lock {
+                power.waits_for = Some(action);
+            }
+            m.asked.push(action);
+            m.status = None;
+        }
+        Err(err) => m.status = Some(power_error_message(action, &err.to_string())),
+    }
+    drop(power);
+    m.close_menu()
 }
 
-/// The `.desktop` world's fingerprint: the file count paired with the
-/// newest modification time over exactly the file set a scan would read
-/// ([`desktop_paths`], metadata only — no file reads, so a steady-state
-/// [`LauncherModel::open`] does no I/O). The count catches what mtime
-/// alone misses: a removal, or an add carrying an old mtime, leaves the
-/// newest stamp untouched while the set changed. `(0, None)` when no dir
-/// holds a `.desktop` file; any install, removal or edit moves the pair.
-fn fingerprint(dirs: &[PathBuf]) -> (usize, Option<SystemTime>) {
-    let paths = desktop_paths(dirs);
-    let mut skipped = 0usize;
-    let mut latest: Option<SystemTime> = None;
-    for path in &paths {
-        match std::fs::metadata(path).and_then(|md| md.modified()) {
-            Ok(modified) => {
-                latest = latest.max(Some(modified));
-            }
-            Err(_) => {
-                skipped += 1;
-                tracing::debug!(path = %path.display(), "launcher fingerprint: skipping entry without mtime");
-            }
-        }
+/// One line of the keyboard's map: a list row, or a row of tiles.
+#[derive(Debug, PartialEq, Eq)]
+struct Line {
+    pane: Section,
+    /// Whether the line is of a tile grid, and not a list's.
+    grid: bool,
+    /// Each cell's first column, and the result it shows.
+    cells: Vec<(u32, usize)>,
+}
+
+/// `members` as the lines [`pack_tiles`] makes of them.
+fn grid_lines(pane: Section, size: u32, members: &[usize]) -> Vec<Line> {
+    let span = tile_span(size);
+    members
+        .chunks(tiles_per_row(span))
+        .map(|row| Line {
+            pane,
+            grid: true,
+            cells: (0u32..)
+                .map(|i| i * span)
+                .zip(row.iter().copied())
+                .collect(),
+        })
+        .collect()
+}
+
+/// Where the selection is in `lines`: its line, and its place on it. The pane
+/// may have lost it to a new query; then its first place anywhere.
+fn place(m: &LauncherModel, lines: &[Line]) -> Option<(usize, usize)> {
+    let selected = m.selected?;
+    let find = |pane: Option<Section>| {
+        lines.iter().enumerate().find_map(|(at, line)| {
+            let cell = line.cells.iter().position(|&(_, i)| i == selected)?;
+            (pane.is_none() || pane == Some(line.pane)).then_some((at, cell))
+        })
+    };
+    find(Some(m.selected_pane)).or_else(|| find(None))
+}
+
+/// Where the arrow keys go on from: the selection, or the [top hit](LauncherModel::top_hit),
+/// which is marked already.
+fn place_marked(m: &LauncherModel, lines: &[Line]) -> Option<(usize, usize)> {
+    place(m, lines).or_else(|| {
+        m.top_hit(&m.results())?;
+        let first = lines.iter().position(|line| line.pane == Section::All)?;
+        Some((first, 0))
+    })
+}
+
+/// Select the cell at `(line, cell)` of `lines`, or nothing.
+fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> Cmd<LauncherMsg> {
+    let found = at.and_then(|(line, cell)| {
+        let line = lines.get(line)?;
+        Some((line.pane, line.cells.get(cell)?.1))
+    });
+    if let Some((pane, _)) = found {
+        m.selected_pane = pane;
     }
-    tracing::debug!(
-        count = paths.len(),
-        skipped,
-        "launcher fingerprint scanned the desktop file set"
-    );
-    (paths.len(), latest)
+    m.selected = found.map(|(_, index)| index);
+    m.show_selected();
+    // What is being typed goes on in the search box.
+    match m.search_focused && !m.query.is_empty() {
+        true => Cmd::None,
+        false => m.focus_selected(),
+    }
+}
+
+/// Left/Right (extracted from [`update`]). Among tiles they go one tile back
+/// or on, from line to line and, at the ends of a pane, into the next one. In
+/// a list, where there is nothing beside a row, they go to the start of the
+/// pane before or after it. The selection stays a result index (what launch
+/// addresses) plus the pane it is in, whose row of the app is the one marked.
+fn move_across(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
+    let lines = m.lines(&m.results());
+    let Some((line, cell)) = place_marked(m, &lines) else {
+        return select(m, &lines, Some((0, 0)));
+    };
+    let here = &lines[line];
+    let to = if here.grid {
+        if right && cell + 1 < here.cells.len() {
+            Some((line, cell + 1))
+        } else if right {
+            (line + 1 < lines.len()).then_some((line + 1, 0))
+        } else if cell > 0 {
+            Some((line, cell - 1))
+        } else {
+            line.checked_sub(1)
+                .map(|above| (above, lines[above].cells.len() - 1))
+        }
+    } else if right {
+        lines
+            .iter()
+            .skip(line)
+            .position(|other| other.pane != here.pane)
+            .map(|on| (line + on, 0))
+    } else {
+        lines[..line]
+            .iter()
+            .rfind(|other| other.pane != here.pane)
+            .and_then(|before| lines.iter().position(|other| other.pane == before.pane))
+            .map(|start| (start, 0))
+    };
+    // Past either end the selection stays where it is.
+    select(m, &lines, to.or(Some((line, cell))))
+}
+
+/// Up/Down (extracted from [`update`]). They go a line up or down in all that
+/// is shown, whatever pane that is in, and there to the cell nearest in
+/// column, the last one where that line is shorter. With nothing marked they
+/// start at the first line or the last.
+fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
+    let lines = m.lines(&m.results());
+    let Some((line, cell)) = place_marked(m, &lines) else {
+        let last = lines
+            .last()
+            .map(|line| (lines.len() - 1, line.cells.len() - 1));
+        return select(m, &lines, if up { last } else { Some((0, 0)) });
+    };
+    let next = if up {
+        line.checked_sub(1)
+    } else {
+        Some(line + 1)
+    };
+    let to = next
+        .and_then(|next| Some((next, lines.get(next)?)))
+        .map(|(next, other)| {
+            let column = lines[line].cells[cell].0;
+            let cell = other.cells.iter().rposition(|&(at, _)| at <= column);
+            (next, cell.unwrap_or(0))
+        });
+    select(m, &lines, to.or(Some((line, cell))))
 }
 
 /// The open context menu's body, as a popup view. Reads only the menu
@@ -1454,14 +1900,16 @@ fn context_menu_view(m: &LauncherModel) -> View<LauncherMsg> {
 /// open time. Same shape as the clipboard popover's cloned rows.
 struct MenuSnapshot {
     target: MenuTarget,
-    /// "Pin to Start" / "Unpin from Start", from the pin store.
-    pin_label: &'static str,
+    /// Whether the app is pinned to Start; drives the label and the message alike.
+    start_pinned: bool,
     /// Whether the app is currently pinned to the taskbar; drives both the
     /// label and which message the row fires.
     bar_pinned: bool,
     /// "Pin to taskbar" / "Unpin from taskbar"; `None` for a tile, and for an
     /// app the compositor would not launch from there.
     bar_label: Option<&'static str>,
+    /// The model's own: whether the next press on Log out does it.
+    logout_armed: Rc<Cell<bool>>,
 }
 
 /// Lift a click point in a row's border-box-local space into window-frame
@@ -1531,34 +1979,36 @@ pub fn menu_frame_hook(
 
 fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
     let target = &m.menu()?.target;
+    let logout_armed = Rc::clone(&m.logout_armed);
     match target {
         MenuTarget::App { id } => {
             let bar_pinned = m.taskbar_pins().is_pinned(id);
             Some(MenuSnapshot {
                 target: target.clone(),
-                pin_label: if m.pins.is_pinned(id) {
-                    "Unpin from Start"
-                } else {
-                    "Pin to Start"
-                },
+                start_pinned: m.pins.is_pinned(id),
                 bar_pinned,
                 bar_label: if bar_pinned {
                     Some("Unpin from taskbar")
                 } else {
-                    // The index has the first visible copy of the file; the
-                    // compositor goes on to another directory's when it would
-                    // refuse that one, and so does the pin.
-                    let launchable = m.index.find(id).is_none_or(DesktopEntry::launchable)
-                        || !resolve_taskbar_pins(std::slice::from_ref(id), &m.dirs).is_empty();
+                    let launchable = m.index.find(id).is_none_or(DesktopEntry::launchable);
                     launchable.then_some("Pin to taskbar")
                 },
+                logout_armed,
             })
         }
         MenuTarget::Tile { .. } => Some(MenuSnapshot {
             target: target.clone(),
-            pin_label: "Unpin from Start",
+            start_pinned: false,
             bar_pinned: false,
             bar_label: None,
+            logout_armed,
+        }),
+        MenuTarget::Power => Some(MenuSnapshot {
+            target: target.clone(),
+            start_pinned: false,
+            bar_pinned: false,
+            bar_label: None,
+            logout_armed,
         }),
     }
 }
@@ -1582,18 +2032,20 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
     let mut rows: Vec<View<LauncherMsg>> = Vec::new();
     match &snapshot.target {
         MenuTarget::App { id } => {
+            rows.push(menu_item(None, "Open").id("menu_open").on_click(
+                LauncherMsg::ActivateResult {
+                    kind: ProviderKind::App,
+                    id: id.clone(),
+                },
+            ));
+            let pin_label = match snapshot.start_pinned {
+                true => "Unpin from Start",
+                false => "Pin to Start",
+            };
             rows.push(
-                button("Open")
-                    .id("menu_open")
-                    .on_click(LauncherMsg::ActivateResult {
-                        kind: ProviderKind::App,
-                        id: id.clone(),
-                    }),
-            );
-            rows.push(
-                button(snapshot.pin_label)
+                menu_item(None, pin_label)
                     .id("menu_pin_start")
-                    .on_click(LauncherMsg::TogglePin(id.clone())),
+                    .on_click(LauncherMsg::SetPinned(id.clone(), !snapshot.start_pinned)),
             );
             let bar_msg = if snapshot.bar_pinned {
                 LauncherMsg::UnpinFromTaskbar(id.clone())
@@ -1601,21 +2053,26 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
                 LauncherMsg::PinToTaskbar(id.clone())
             };
             if let Some(bar_label) = snapshot.bar_label {
-                rows.push(button(bar_label).id("menu_pin_taskbar").on_click(bar_msg));
+                rows.push(
+                    menu_item(None, bar_label)
+                        .id("menu_pin_taskbar")
+                        .on_click(bar_msg),
+                );
             }
             rows.push(
-                button("Open file location")
+                menu_item(None, "Open file location")
                     .id("menu_file_location")
                     .on_click(LauncherMsg::OpenFileLocation(id.clone())),
             );
         }
         MenuTarget::Tile { id } => {
             rows.push(
-                button("Unpin from Start")
+                menu_item(None, "Unpin from Start")
                     .id("menu_unpin")
                     .on_click(LauncherMsg::UnpinFromStart(id.clone())),
             );
         }
+        MenuTarget::Power => rows.extend(power_rows(snapshot.logout_armed.get())),
     }
     box_(Orientation::Vertical, rows)
         .id("launcher_menu")
@@ -1631,15 +2088,16 @@ fn menu_root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
     matches!(ev.keysym, xkb::Keysym::Escape).then_some(LauncherMsg::ContextMenuDismissed)
 }
 
-/// The whole menu. `#launcher` is what `style.css`'s launcher rule names.
+/// The whole menu: a transparent `#launcher_surface` whose padding is the
+/// shadow's room ([`SHADOW_INSET`]), holding the `#launcher` panel. Every
+/// launcher rule in `style.css` is scoped under those two ids.
 ///
-/// Layout is the spec's Win10 Start shape: a top strip (search box + user
-/// chip), then the middle — the left icon rail (Files/Settings, then Power
-/// pinned at the bottom) beside the mode-dispatched content. The status line
-/// renders only while some failure owns one. The top hit carries
-/// `.suggested-action` (existing toolkit vocabulary — no new theme
-/// machinery); the keyboard selection carries `active`, the same class the
-/// bar uses for the same "this is the one" meaning.
+/// The panel is the rail beside one column: the search field, then the
+/// mode-dispatched content. The status line renders only while some failure
+/// owns one. The top hit carries `.suggested-action` (existing toolkit
+/// vocabulary — no new theme machinery); the keyboard selection carries
+/// `active`, the same class the bar uses for the same "this is the one"
+/// meaning.
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
     let menu_open = m.menu.is_some();
     let text_key: fn(&str) -> Option<LauncherMsg> = match m.mode() {
@@ -1648,28 +2106,60 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         Mode::Pinned | Mode::Results => typed,
     };
     let selected = m.selected.is_some();
-    box_(Orientation::Vertical, [top_strip(m), body(m)])
+    let panel = box_(Orientation::Horizontal, [left_rail(m), column(m)])
         .id("launcher")
-        // The panel is its whole surface, whatever the mode has to show.
+        // The panel is its whole surface, less the shadow's room.
         .halign(Align::Fill)
         .vexpand(true)
+        // The panel holds every control, so it sees every key first.
         .on_focus_in(LauncherMsg::FocusMoved)
-        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, text_key))
+        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, text_key));
+    let surface = box_(Orientation::Vertical, [panel])
+        .id("launcher_surface")
+        .halign(Align::Fill)
+        .vexpand(true);
+    if m.bar_top {
+        surface.class("bar-top")
+    } else {
+        surface
+    }
 }
 
-/// The search box across the width, with the user chip at its trailing edge.
-fn top_strip(m: &LauncherModel) -> View<LauncherMsg> {
-    box_(
-        Orientation::Horizontal,
-        [search_box(m).hexpand(true), user_chip()],
-    )
-    .id("launcher_top")
-    .halign(Align::Fill)
+/// Where Tab goes on from while the search box has the focus and the arrow keys go through what
+/// is found: from the selected row.
+#[must_use]
+pub fn tab_from(m: &LauncherModel) -> Option<String> {
+    let is_apart = m.search_focused && m.selected.is_some();
+    is_apart.then(|| selected_node_id(m, &m.results()))?
 }
 
-/// A display-only chip: the user's initial and login name (spec §1). The
-/// initial is a fixed-size circular badge (`#launcher_user_initial` +
-/// `.user-initial` in `shell/style.css`); there is no user menu in this pass.
+/// The column beside the rail: search, then content, then any status.
+fn column(m: &LauncherModel) -> View<LauncherMsg> {
+    let mut column = vec![search_box(m), content(m).halign(Align::Fill).vexpand(true)];
+    if let Some(status) = m.status_line() {
+        // Beside the power flyout, which is over the start of the column.
+        let is_power = |menu: &ContextMenu| menu.target == MenuTarget::Power;
+        let left = if m.menu.as_ref().is_some_and(is_power) {
+            MENU_WIDTH as i32
+        } else {
+            0
+        };
+        column.push(
+            label(&status)
+                .wrap(true)
+                .margin(0, 0, 0, left)
+                .id("launcher_status"),
+        );
+    }
+    box_(Orientation::Vertical, column)
+        .id("launcher_column")
+        .spacing(16)
+        .hexpand(true)
+        .valign(Align::Fill)
+}
+
+/// The user's avatar: their initial on a disc (spec §3). It opens Settings,
+/// where the account lives; its tooltip names the user.
 fn user_chip() -> View<LauncherMsg> {
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     let initial = user
@@ -1677,50 +2167,53 @@ fn user_chip() -> View<LauncherMsg> {
         .next()
         .map(|c| c.to_ascii_uppercase())
         .unwrap_or('U');
-    box_(
-        Orientation::Horizontal,
-        [
-            label(&initial.to_string())
-                .id("launcher_user_initial")
-                .class("user-initial"),
-            label(&user),
-        ],
+    button_from(
+        badge(&initial.to_string())
+            .id("launcher_user_initial")
+            .class("user-initial"),
     )
     .id("launcher_user")
+    .class("rail")
+    .tooltip(&user)
+    .accessible_name(&user)
+    .halign(Align::Fill)
+    .on_click(LauncherMsg::OpenSettings)
 }
 
-/// The middle: the left icon rail beside the content for the current mode.
-fn body(m: &LauncherModel) -> View<LauncherMsg> {
-    let mut column = vec![content(m).halign(Align::Fill).vexpand(true)];
-    if let Some(status) = &m.status {
-        // Beside the rail, not under it: there it would push the power
-        // buttons up, and the click confirming "Log out" would land on
-        // "Suspend".
-        column.push(label(status).wrap(true).id("launcher_status"));
-    }
-    let column = box_(Orientation::Vertical, column)
-        .id("launcher_column")
-        .hexpand(true)
-        .valign(Align::Fill);
-    box_(Orientation::Horizontal, [left_rail(m), column])
-        .id("launcher_body")
-        .halign(Align::Fill)
-        .vexpand(true)
-}
-
-/// The IME-capable search box (M6.1 Spec 2, the same `SearchEntry` the
-/// clipboard popover uses): per-keystroke `on_change` filtering — IME
-/// commits land as buffer writes — plus the debounced `on_search`, both
-/// folding [`LauncherMsg::SearchChanged`]; Enter launches the top hit.
+/// The search field: `edit-find-symbolic` leading the IME-capable search
+/// box (M6.1 Spec 2, the same `SearchEntry` the clipboard popover uses):
+/// per-keystroke `on_change` filtering — IME commits land as buffer writes
+/// — plus the debounced `on_search`, both folding
+/// [`LauncherMsg::SearchChanged`]; Enter launches the top hit. The field
+/// carries `.focused` while the box has the focus, for its accent
+/// underline.
 fn search_box(m: &LauncherModel) -> View<LauncherMsg> {
-    search_entry(&m.query)
-        .id("launcher_search")
-        .placeholder("Search applications")
-        .on_change(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
-        .on_search(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
-        .on_activate(LauncherMsg::SearchActivated)
-        .on_focus_in(LauncherMsg::SearchFocused(true))
-        .on_focus_out(LauncherMsg::SearchFocused(false))
+    let field = box_(
+        Orientation::Horizontal,
+        [
+            image_named("edit-find-symbolic")
+                .pixel_size(16)
+                .id("launcher_search_icon"),
+            search_entry(&m.query)
+                .id(AUTOFOCUS_ID)
+                .placeholder("Search applications")
+                .hexpand(true)
+                .valign(Align::Center)
+                .on_change(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
+                .on_search(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
+                .on_activate(LauncherMsg::SearchActivated)
+                .on_focus_in(LauncherMsg::SearchFocused(true))
+                .on_focus_out(LauncherMsg::SearchFocused(false)),
+        ],
+    )
+    .id("launcher_top")
+    .spacing(10)
+    .halign(Align::Fill);
+    if m.search_focused {
+        field.class("focused")
+    } else {
+        field
+    }
 }
 
 /// The mode-selected middle content.
@@ -1737,8 +2230,11 @@ fn content(m: &LauncherModel) -> View<LauncherMsg> {
 }
 
 /// The pinned view: a header (`Pinned` + the `All apps ›` toggle), then the
-/// empty-query sections (only when the query is empty and recency exists),
-/// then the old two-column body (pinned rail + tiles), re-housed.
+/// pinned apps and the tile groups as tile grids (`#launcher_content`), then
+/// the empty-query sections (only when the query is empty and recency
+/// exists), then the All list under a title of its own. With nothing pinned the apps are the tiles
+/// ([`all_tiles`]) and what the header names, and there is no list. In `Results` the same shape holds the
+/// matches.
 fn pinned_content(
     m: &LauncherModel,
     results: &[SearchResult],
@@ -1747,12 +2243,22 @@ fn pinned_content(
     let ids: Vec<&str> = results.iter().map(|result| result.id.as_str()).collect();
     // Spec §2: `Results` re-houses the ranked list, so the header names it
     // rather than claiming "Pinned" over search results.
-    let title = if m.mode() == Mode::Results {
-        "Results"
-    } else {
-        "Pinned"
+    // With nothing pinned the apps themselves are what there is to pick from,
+    // and they take the tiles' place rather than leave a list on its own.
+    let tiled = m.mode() == Mode::Pinned && !m.has_tiles(results);
+    let title = match (m.mode(), m.waits_for_pins) {
+        (Mode::Results, _) => "Results",
+        (_, false) if tiled => "Apps",
+        (_, false) => "Pinned",
+        (_, true) if tiled => "Apps \u{2014} your pins are not loaded yet",
+        (_, true) => "Pinned \u{2014} the others are not loaded yet",
     };
-    let mut header: Vec<View<LauncherMsg>> = vec![label(title).id("launcher_content_title")];
+    let mut header: Vec<View<LauncherMsg>> = vec![
+        label(title)
+            .id("launcher_content_title")
+            .valign(Align::Center),
+        header_spacer(),
+    ];
     // Spec §2: the `All apps ›` toggle is offered in `Pinned` only, never in
     // the search `Results` view.
     if m.mode() == Mode::Pinned {
@@ -1762,46 +2268,60 @@ fn pinned_content(
                 .on_click(LauncherMsg::AllAppsToggled),
         );
     }
-    let header = box_(Orientation::Horizontal, header).id("launcher_pinned_header");
-    let mut rows: Vec<View<LauncherMsg>> = Vec::new();
+    let header = box_(Orientation::Horizontal, header)
+        .id("launcher_pinned_header")
+        .halign(Align::Fill);
+    let mut rows: Vec<View<LauncherMsg>> = vec![
+        box_(
+            Orientation::Vertical,
+            if tiled {
+                vec![all_tiles(m, results)]
+            } else {
+                vec![pinned_tiles(m, results), tiles_pane(m, results, &ids)]
+            },
+        )
+        .id("launcher_content")
+        .halign(Align::Fill)
+        .spacing(TILE_GAP_PX),
+    ];
+    let section_title = |title: &str| {
+        label(title)
+            .id(&format!("launcher_section_{title}"))
+            .class("section-title")
+            .halign(Align::Start)
+    };
     if m.query.trim().is_empty() {
         for section in m.sections() {
-            rows.push(label(section.title).id(&format!("launcher_section_{}", section.title)));
-            // A per-section id prefix: the same app can list in both sections,
-            // so a shared `"section"` prefix would still emit a duplicate id.
-            let prefix = format!("section_{}", section.title.to_lowercase().replace(' ', "_"));
-            rows.extend(
-                section
-                    .ids
-                    .iter()
-                    .filter_map(|id| m.index.find(id))
-                    .map(|entry| app_row(entry, RowKind::Section(prefix.clone()), false, None)),
-            );
+            rows.push(section_title(section.title));
+            let entries = section.ids.iter().filter_map(|id| m.index.find(id));
+            rows.extend(entries.map(|entry| app_row(m, entry, section.section, results, None)));
         }
     }
-    rows.push(
-        box_(
-            Orientation::Horizontal,
-            [
-                left_rail_list(m, results, top),
-                tiles_pane(m, results, &ids),
-            ],
-        )
-        .id("launcher_content"),
-    );
+    if !tiled {
+        // In `Results` the header is the title of this list.
+        if m.query.trim().is_empty() {
+            rows.push(section_title("All apps"));
+        }
+        let all_rows: Vec<View<LauncherMsg>> = results
+            .iter()
+            .map(|result| result_row(m, result, results, top))
+            .collect();
+        if all_rows.is_empty() && m.mode() == Mode::Results {
+            rows.push(label("Nothing found").id("launcher_nothing"));
+        }
+        rows.push(box_(Orientation::Vertical, all_rows).id("launcher_all"));
+    }
     // Every app is listed here too (and every match, in `Results`), so this
     // scrolls for the same reason the A–Z list does.
-    let list = box_(Orientation::Vertical, rows).id("launcher_pinned_list");
-    content_column(
-        header,
-        scrolling(
-            m,
-            list,
-            "launcher_pinned_scroll",
-            selected_node_id(m, results),
-        ),
-    )
-    .id("launcher_pinned")
+    let list = box_(Orientation::Vertical, rows)
+        .id("launcher_pinned_list")
+        .spacing(12);
+    content_column(header, scrolling(m, list, "launcher_pinned_scroll")).id("launcher_pinned")
+}
+
+/// A flexible gap that pushes a row's other children to its edges.
+fn header_spacer() -> View<LauncherMsg> {
+    box_(Orientation::Horizontal, [] as [View<LauncherMsg>; 0]).hexpand(true)
 }
 
 /// A content view: its header, fixed, over the list that scrolls under it.
@@ -1811,19 +2331,18 @@ fn content_column(header: View<LauncherMsg>, list: View<LauncherMsg>) -> View<La
         .valign(Align::Fill)
 }
 
-/// The node id of the keyboard-selected row, in the pane the selection is in:
-/// one app can have a row in all three.
+/// The node id of the selected row, in the pane the selection is in:
+/// one app can have a row in each.
 fn selected_node_id(m: &LauncherModel, results: &[SearchResult]) -> Option<String> {
     let result = results.get(m.selected?)?;
-    Some(match (result.kind, m.selected_pane) {
-        (ProviderKind::App, Section::Pinned) => format!("pinned_{}", result.id),
-        (ProviderKind::App, Section::Tiled) => format!("tile_{}", result.id),
+    Some(match result.kind {
+        ProviderKind::App => format!("{}_{}", m.selected_pane.prefix(), result.id),
         _ => result_node_id(result.kind, &result.id),
     })
 }
 
 /// The node id of `id`'s row in the All pane, for every kind of result: apps
-/// by [`row_button`]'s `app_` prefix, the rest as [`result_button`] hashes
+/// by [`entry_button`]'s `app_` prefix, the rest as [`result_button`] hashes
 /// them.
 fn result_node_id(kind: ProviderKind, id: &str) -> String {
     match kind {
@@ -1833,20 +2352,16 @@ fn result_node_id(kind: ProviderKind, id: &str) -> String {
     }
 }
 
-/// `list` in a viewport filling the rest of its column, kept scrolled to the
-/// keyboard-selected result.
+/// `list` in a viewport filling the rest of its column, scrolled to the row
+/// that is [shown](LauncherModel::shown). To one that takes the focus otherwise than by the
+/// pointer it scrolls by itself.
 ///
 /// The lists are usually several pages long, so a selection that moved
 /// off-screen would look like nothing had happened.
 ///
 /// The views take turns in one scroller, so each names its content: a new
 /// view or query starts at the top.
-fn scrolling(
-    m: &LauncherModel,
-    list: View<LauncherMsg>,
-    id: &str,
-    selected: Option<String>,
-) -> View<LauncherMsg> {
+fn scrolling(m: &LauncherModel, list: View<LauncherMsg>, id: &str) -> View<LauncherMsg> {
     let scroller = scrolled_window(list)
         .id(id)
         .hscrollbar_policy(Policy::Never)
@@ -1854,8 +2369,8 @@ fn scrolling(
         .scroll_reset(&format!("{:?}:{}", m.mode(), m.query))
         .halign(Align::Fill)
         .vexpand(true);
-    match selected {
-        Some(node) => scroller.scroll_to(&node).scroll_request(m.selections),
+    match &m.shown {
+        Some(node) => scroller.scroll_to(node).scroll_request(m.selections),
         None => scroller,
     }
 }
@@ -1867,69 +2382,74 @@ fn scrolling(
 /// other panes.
 fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
     let results = m.results();
-    let selected = m.selected.and_then(|index| results.get(index));
     let header = box_(
         Orientation::Horizontal,
-        [button("\u{2039} Back")
-            .id("launcher_back")
-            .on_click(LauncherMsg::BackToPinned)],
+        [
+            button("\u{2039} Back")
+                .id("launcher_back")
+                .on_click(LauncherMsg::BackToPinned),
+            header_spacer(),
+        ],
     )
-    .id("launcher_allapps_header");
+    .id("launcher_allapps_header")
+    .halign(Align::Fill);
     let mut rows: Vec<View<LauncherMsg>> = Vec::new();
     rows.extend(m.alphabet().into_iter().flat_map(|(letter, ids)| {
-        let mut group = vec![label(&letter.to_string()).id(&format!("launcher_letter_{letter}"))];
-        group.extend(ids.iter().filter_map(|id| m.index.find(id)).map(|entry| {
-            let active = selected.is_some_and(|result| result.id == entry.id);
-            app_row(entry, RowKind::Index, active, None)
-        }));
+        let mut group = vec![
+            label(&letter.to_string())
+                .id(&format!("launcher_letter_{letter}"))
+                .class("section-title")
+                .halign(Align::Start),
+        ];
+        let entries = ids.iter().filter_map(|id| m.index.find(id));
+        group.extend(entries.map(|entry| app_row(m, entry, Section::All, &results, None)));
         group
     }));
     let list = box_(Orientation::Vertical, rows).id("launcher_allapps");
     // Spec §2: "a single scrollable A–Z list". Its letter jump is in
     // [`root_key`], to work wherever the focus is.
-    content_column(
-        header,
-        scrolling(
-            m,
-            list,
-            "launcher_allapps_scroll",
-            selected_node_id(m, &results),
-        ),
-    )
-    .id("launcher_allapps_view")
+    content_column(header, scrolling(m, list, "launcher_allapps_scroll"))
+        .id("launcher_allapps_view")
 }
 
-/// The left rail: Files and Settings at the top, Power pinned to the bottom
-/// so the power actions keep the panel's lower-left corner the way Win10's
-/// Start does.
+/// The left rail (spec §3): a 48 px column of icon buttons at its bottom —
+/// the user's avatar, Files, Settings, then Power — the way Win10's Start
+/// keeps them in the panel's lower-left corner.
 ///
-/// The [`rail_spacer`] is what pins Power: the toolkit's `Box` centres its
-/// children as a group (`justify_content: center`, `ui/src/layout.rs`), so
-/// without a flexible child the actions and power would sit stacked in the
-/// rail's vertical centre.
+/// The [`rail_spacer`] is what pushes them down: the toolkit's `Box`
+/// centres its children as a group (`justify_content: center`,
+/// `ui/src/layout.rs`), so without a flexible child the buttons would sit
+/// in the rail's vertical centre.
 fn left_rail(_m: &LauncherModel) -> View<LauncherMsg> {
     box_(
         Orientation::Vertical,
         [
+            rail_spacer(),
             box_(
                 Orientation::Vertical,
                 [
-                    rail_action("files", "Files", LauncherMsg::OpenHome),
-                    rail_action("settings", "Settings", LauncherMsg::OpenSettings),
+                    user_chip(),
+                    rail_action("files", "Files", "folder-symbolic", LauncherMsg::OpenHome),
+                    rail_action(
+                        "settings",
+                        "Settings",
+                        "preferences-system-symbolic",
+                        LauncherMsg::OpenSettings,
+                    ),
                 ],
             )
             .id("launcher_rail_actions")
             .halign(Align::Fill),
-            rail_spacer(),
             rail_power(),
         ],
     )
     .id("launcher_rail")
+    .width_request(RAIL_PX)
     .valign(Align::Fill)
 }
 
 /// A flexible gap that absorbs the rail's free vertical space, pushing the
-/// power row to the rail's bottom (`vexpand` is the plain-child growth prop,
+/// buttons to the rail's bottom (`vexpand` is the plain-child growth prop,
 /// `ui/src/widgets/mod.rs`).
 fn rail_spacer() -> View<LauncherMsg> {
     box_(Orientation::Vertical, [] as [View<LauncherMsg>; 0])
@@ -1937,47 +2457,76 @@ fn rail_spacer() -> View<LauncherMsg> {
         .vexpand(true)
 }
 
-/// One rail entry: an icon-led button folding `msg` on click (spec §1: Files
-/// opens `$HOME`, Settings opens the settings app).
-fn rail_action(id: &str, name: &str, msg: LauncherMsg) -> View<LauncherMsg> {
-    button(name)
+/// One rail entry: an icon-only button folding `msg` on click (spec §1:
+/// Files opens `$HOME`, Settings opens the settings app). Its tooltip is
+/// its name, for the eye and for the accessibility tree alike.
+fn rail_action(id: &str, name: &str, icon: &str, msg: LauncherMsg) -> View<LauncherMsg> {
+    button_from(image_named(icon).pixel_size(RAIL_ICON_PX))
         .id(&format!("launcher_rail_{id}"))
         .class("rail")
+        .tooltip(name)
         .halign(Align::Fill)
         .on_click(msg)
 }
 
-/// Pinned rail over the scrollable All-results list.
-fn left_rail_list(
+/// One app as a tile a column wide, in this pane.
+fn app_tile(
     m: &LauncherModel,
+    section: Section,
+    entry: &DesktopEntry,
     results: &[SearchResult],
-    top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let pinned_rows: Vec<View<LauncherMsg>> = results
+    let mut tile = entry_button(
+        section,
+        entry,
+        tile_content(section.prefix(), entry, 1),
+        MenuTarget::App {
+            id: entry.id.clone(),
+        },
+    )
+    .class("launcher-tile")
+    .width_request(TILE_PX - TILE_CHROME_PX)
+    .height_request(TILE_HEIGHT_PX - TILE_CHROME_PX);
+    if m.is_selected(section, ProviderKind::App, &entry.id, results) {
+        tile = tile.class("active");
+    }
+    tile
+}
+
+/// Every app as a tile grid, for want of a pinned one. The tiles are still the
+/// All pane's to the keyboard and to a menu.
+fn all_tiles(m: &LauncherModel, results: &[SearchResult]) -> View<LauncherMsg> {
+    let tiles = results
+        .iter()
+        .filter_map(|result| m.index.find(&result.id))
+        .map(|entry| app_tile(m, Section::All, entry, results))
+        .collect();
+    pack_tiles(
+        "launcher_all".to_string(),
+        |i| format!("launcher_all_row_{i}"),
+        1,
+        tiles,
+    )
+}
+
+/// The pinned apps as a tile grid (spec §3), in result order.
+fn pinned_tiles(m: &LauncherModel, results: &[SearchResult]) -> View<LauncherMsg> {
+    let tiles: Vec<View<LauncherMsg>> = results
         .iter()
         .filter(|result| result.kind == ProviderKind::App && m.pins.is_pinned(&result.id))
-        .map(|result| result_row(m, result, RowKind::Pinned, results, top))
+        .filter_map(|result| m.index.find(&result.id))
+        .map(|entry| app_tile(m, Section::Pinned, entry, results))
         .collect();
-    let all_rows: Vec<View<LauncherMsg>> = results
-        .iter()
-        .map(|result| result_row(m, result, RowKind::All, results, top))
-        .collect();
-    // The letter jump moved into the A–Z list (`all_apps`); the pinned view's
-    // All list is filtered through the search box instead.
-    let all = box_(Orientation::Vertical, all_rows).id("launcher_all");
-    box_(
-        Orientation::Vertical,
-        [
-            box_(Orientation::Vertical, pinned_rows).id("launcher_pinned_rows"),
-            all,
-        ],
+    pack_tiles(
+        "launcher_pinned_rows".to_string(),
+        |i| format!("launcher_pinned_row_{i}"),
+        1,
+        tiles,
     )
-    .id("launcher_left")
-    .valign(Align::Start)
 }
 
 /// The tiles pane: one group container per tile group, holding the member
-/// rows that match the filter. Spec §4's grouped, row-major grid: each
+/// tiles that match the filter. Spec §4's grouped, row-major grid: each
 /// tile's width follows its group's `size` in [`TILE_PX`] columns and
 /// [`tile_grid`] packs the members into rows of [`TILE_COLUMNS`].
 /// Tiles are drag sources and drop targets, so a drop reorders them.
@@ -2000,30 +2549,35 @@ fn tiles_pane(
                     tile_row(
                         entry,
                         group.size,
-                        m.selected_for(ProviderKind::App, &entry.id, results),
+                        m.is_selected(Section::Tiled, ProviderKind::App, &entry.id, results),
                     )
                 })
                 .collect();
             if members.is_empty() {
                 return None;
             }
+            let header = row_text(&group.name, WIDE_ROW_CHARS);
             Some(
                 box_(
                     Orientation::Vertical,
                     [
-                        label(&row_text(&group.name, NARROW_ROW_CHARS))
-                            .id(&format!("tile_group_header_{}", group.name)),
+                        in_full(label(&header), &[&header], &group.name)
+                            .id(&format!("tile_group_header_{}", group.name))
+                            .class("section-title")
+                            .halign(Align::Start),
                         tile_grid(&group.name, group.size, members),
                     ],
                 )
+                .spacing(6)
+                .halign(Align::Start)
                 .id(&format!("tile_group_{}", group.name)),
             )
         })
         .collect();
-    // At the top, beside the first rows: centred against a list several pages
-    // long, the tiles would open off-screen.
     box_(Orientation::Vertical, groups)
         .id("launcher_tiles")
+        .spacing(12)
+        .halign(Align::Fill)
         .valign(Align::Start)
 }
 
@@ -2031,81 +2585,91 @@ fn tiles_pane(
 /// occupies `size` of [`TILE_COLUMNS`] columns, and a tile that would
 /// overflow the current row starts a new one. `members` is in tile order, so
 /// the packing never reorders them. `size` is per group (`TileGroup`), so
-/// every member here shares the same span; a config-controlled span is
-/// clamped to at least one unit.
+/// every member here shares the same span ([`tile_span`]).
 fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<LauncherMsg> {
-    let span = size.clamp(1, MAX_TILE_SPAN);
+    pack_tiles(
+        format!("tile_grid_{name}"),
+        |i| format!("tile_row_{name}_{i}"),
+        size,
+        members,
+    )
+}
+
+/// How many of [`TILE_COLUMNS`] columns a tile of a group of `size` takes: at
+/// least one and at most all, whatever the config says.
+fn tile_span(size: u32) -> u32 {
+    size.clamp(1, TILE_COLUMNS)
+}
+
+/// How many tiles `span` columns wide a row has.
+fn tiles_per_row(span: u32) -> usize {
+    (TILE_COLUMNS / span) as usize
+}
+
+/// [`tile_grid`]'s packing under any ids: `grid_id` for the grid and
+/// `row_id(i)` for its `i`th row. Rows and tiles are [`TILE_GAP_PX`] apart.
+fn pack_tiles(
+    grid_id: String,
+    row_id: impl Fn(usize) -> String,
+    size: u32,
+    members: Vec<View<LauncherMsg>>,
+) -> View<LauncherMsg> {
+    let per_row = tiles_per_row(tile_span(size));
     let mut rows: Vec<Vec<View<LauncherMsg>>> = Vec::new();
-    let mut row: Vec<View<LauncherMsg>> = Vec::new();
-    let mut used = 0u32;
     for tile in members {
-        if !row.is_empty() && used.saturating_add(span) > TILE_COLUMNS {
-            rows.push(std::mem::take(&mut row));
-            used = 0;
+        match rows.last_mut() {
+            Some(row) if row.len() < per_row => row.push(tile),
+            _ => rows.push(vec![tile]),
         }
-        row.push(tile);
-        used = used.saturating_add(span);
-    }
-    if !row.is_empty() {
-        rows.push(row);
     }
     let rows: Vec<View<LauncherMsg>> = rows
         .into_iter()
         .enumerate()
-        .map(|(i, row)| box_(Orientation::Horizontal, row).id(&format!("tile_row_{name}_{i}")))
+        .map(|(i, row)| {
+            box_(Orientation::Horizontal, row)
+                .id(&row_id(i))
+                .spacing(TILE_GAP_PX)
+                .halign(Align::Start)
+        })
         .collect();
-    box_(Orientation::Vertical, rows).id(&format!("tile_grid_{name}"))
+    box_(Orientation::Vertical, rows)
+        .id(&grid_id)
+        .spacing(TILE_GAP_PX)
+        .halign(Align::Fill)
 }
-
-/// Where a row renders: the id prefix keeps probe ids unique across panes.
-#[derive(Clone)]
-enum RowKind {
-    Pinned,
-    All,
-    /// A row of the A–Z list: an `All` row with the whole column to itself.
-    Index,
-    /// A row inside a derived section. The prefix is per-section
-    /// (`section_recently_added` / `section_most_used`) because the same app
-    /// can list in both sections: one shared `"section"` prefix would still
-    /// emit a duplicate node id on the empty-query view.
-    Section(String),
-}
-
-impl RowKind {
-    /// How much of an app's name the row shows; see [`row_text`].
-    fn max_chars(&self) -> usize {
-        match self {
-            RowKind::Pinned | RowKind::All => NARROW_ROW_CHARS,
-            RowKind::Index | RowKind::Section(_) => WIDE_ROW_CHARS,
-        }
-    }
-}
-
-/// Characters of a name a row beside the tiles shows.
-const NARROW_ROW_CHARS: usize = 26;
 
 /// Characters of a name a row with the content column to itself shows.
 const WIDE_ROW_CHARS: usize = 48;
 
+/// Characters of a settings or file result's title, and of the subtitle
+/// beside it.
+const RESULT_TITLE_CHARS: usize = 32;
+const RESULT_SUBTITLE_CHARS: usize = 28;
+
 /// Characters of a name each unit of a tile's width shows.
-const TILE_UNIT_CHARS: usize = 7;
+const TILE_UNIT_CHARS: usize = 12;
+
+/// How wide `text` is, in the width of a narrow character: a full-width one is
+/// two, a control or combining one nothing.
+pub(crate) fn text_cells(text: &str) -> usize {
+    text.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
 
 /// `text` cut to `max` characters, with an ellipsis where it was longer. A
 /// full-width character counts as the two it is as wide as.
 ///
 /// A list is as wide as its widest row, so one unbounded name (a file's, say)
 /// would push the tiles, and every other row's centred text, off the panel.
-fn row_text(text: &str, max: usize) -> String {
-    let cells = |c: char| c.width().unwrap_or(0);
+pub(crate) fn row_text(text: &str, max: usize) -> String {
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
-    if text.chars().map(cells).sum::<usize>() <= max {
+    if text_cells(&text) <= max {
         return text;
     }
     let mut used = 1; // the ellipsis
     let mut out: String = text
         .chars()
         .take_while(|&c| {
-            used += cells(c);
+            used += c.width().unwrap_or(0);
             used <= max
         })
         .collect();
@@ -2113,56 +2677,123 @@ fn row_text(text: &str, max: usize) -> String {
     out
 }
 
-/// The icon for one entry: a themed `image` for a non-empty `Icon` name,
-/// else a single-letter text glyph so a missing icon is never an empty box.
-///
-/// `.desktop` files carry either a theme name or an absolute path; this
-/// pass renders the theme-name case (`image_named`) and falls back to the
-/// glyph for everything else, including an absolute path — decoding an
-/// arbitrary path through the toolkit is a separate concern with its own
-/// error path, and the glyph is always correct, never blank.
+/// `view`, which shows `full` as the texts `shown`, telling what they do not:
+/// where they are less, all of it is the tooltip; and there or where they are
+/// more than one, of which a screen reader would say the first, it is the
+/// accessible name. Whatever shortens a text ([`row_text`], [`tile_lines`])
+/// puts it through this.
+pub(crate) fn in_full<Msg: Clone + 'static>(
+    view: View<Msg>,
+    shown: &[&str],
+    full: &str,
+) -> View<Msg> {
+    // A line break stands for a space, or for nothing.
+    let solid = |c: &char| !c.is_whitespace();
+    let texts = shown.iter().flat_map(|text| text.chars());
+    let whole = texts.filter(solid).eq(full.chars().filter(solid));
+    if whole && shown.len() == 1 {
+        return view;
+    }
+    let full = clamp_label(full);
+    let view = view.accessible_name(&full);
+    if whole { view } else { view.tooltip(&full) }
+}
+
+/// `name` on at most two lines of `max` cells each, broken at a space where
+/// there is one, and cut where that is not enough.
+fn tile_lines(name: &str, max: usize) -> Vec<String> {
+    let name = clamp_label(name);
+    if text_cells(&name) <= max {
+        return vec![name];
+    }
+    let mut used = 0;
+    let fits = name
+        .char_indices()
+        .find(|(_, c)| {
+            used += c.width().unwrap_or(0);
+            used > max
+        })
+        .map_or(name.len(), |(at, _)| at);
+    // The space after a full first line is not part of either.
+    let space = name[..fits].rfind(' ').filter(|at| *at > 0);
+    let at = if name[fits..].starts_with(' ') {
+        fits
+    } else {
+        space.unwrap_or(fits)
+    };
+    let (first, rest) = name.split_at(at);
+    vec![
+        first.trim_end().to_owned(),
+        row_text(rest.trim_start(), max),
+    ]
+}
+
+/// The icon for one entry at `px`, as [`LauncherModel::open`] resolved it.
 ///
 /// `prefix` is the owning row's id namespace (`app`, `pinned`, `tile`,
 /// `section_…`): the same app renders in several panes at once, so the icon
 /// node must carry the row's prefix or the empty-query view repeats ids.
-fn entry_icon(prefix: &str, entry: &DesktopEntry) -> View<LauncherMsg> {
-    match entry.icon.as_deref() {
-        Some(name) if !name.is_empty() && !name.contains('/') => {
-            image_named(name).id(&format!("{prefix}_{}_image", entry.id))
-        }
-        _ => {
-            let glyph = entry
-                .name
-                .chars()
-                .next()
-                .map(|c| c.to_ascii_uppercase())
-                .unwrap_or('?');
-            label(&glyph.to_string()).id(&format!("{prefix}_{}_glyph", entry.id))
-        }
-    }
+pub(crate) fn entry_icon(prefix: &str, entry: &DesktopEntry, px: i32) -> View<LauncherMsg> {
+    app_image(entry.image.as_ref(), px).id(&format!("{prefix}_{}_image", entry.id))
 }
 
-/// One row button: click launches, right-click opens the row/tile context
+/// A list row's content: the 24 px icon, then the name. The second value is
+/// the name as shown.
+fn row_content(prefix: &str, entry: &DesktopEntry) -> (View<LauncherMsg>, Vec<String>) {
+    let shown = row_text(&entry.name, WIDE_ROW_CHARS);
+    let content = row_box(vec![
+        entry_icon(prefix, entry, ROW_ICON_PX),
+        label(&shown).valign(Align::Center),
+    ]);
+    (content, vec![shown])
+}
+
+/// A list row's children, 12 px apart from its left edge.
+fn row_box(mut children: Vec<View<LauncherMsg>>) -> View<LauncherMsg> {
+    // The filler keeps the rest left: a `Box` centres its children.
+    children.push(header_spacer());
+    box_(Orientation::Horizontal, children)
+        .spacing(12)
+        .halign(Align::Fill)
+        .hexpand(true)
+}
+
+/// A tile's content (spec §3): the 32 px icon top-left, the name
+/// bottom-left, on two lines if it needs them, `span` columns wide. The second
+/// value is the name as shown.
+fn tile_content(prefix: &str, entry: &DesktopEntry, span: u32) -> (View<LauncherMsg>, Vec<String>) {
+    let chars = (span.max(1) as usize * TILE_UNIT_CHARS).min(WIDE_ROW_CHARS);
+    let shown = tile_lines(&entry.name, chars);
+    let lines = shown.iter().map(|line| label(line).halign(Align::Start));
+    let content = box_(
+        Orientation::Vertical,
+        [
+            entry_icon(prefix, entry, TILE_ICON_PX).halign(Align::Start),
+            box_(Orientation::Vertical, [] as [View<LauncherMsg>; 0]).vexpand(true),
+            box_(Orientation::Vertical, lines).halign(Align::Start),
+        ],
+    )
+    .halign(Align::Fill)
+    .hexpand(true)
+    .valign(Align::Fill)
+    .vexpand(true);
+    (content, shown)
+}
+
+/// One entry button: click launches, right-click opens the row/tile context
 /// menu at the release point (`target` distinguishes an app row from a
 /// tile), any other button is inert. Exactly one handler
 /// (`on_pointer_up_with_button`) so a left release can never double-fire
-/// through a second `on_click` (M5-D5 §5). `width` is `Some` for tiles
-/// (group-size units), `None` for plain app rows.
+/// through a second `on_click` (M5-D5 §5).
 ///
-/// The content is the icon first, the name second (both view children of
-/// the button, not the `Label` prop, so the icon can lead the row).
-///
-/// Because neither `Label` nor `Icon` is a prop, `ButtonC` sets neither
-/// `.text-button` nor `.image-button`; the `.launcher-entry` class is what
-/// the launcher sheet targets to restore the Adwaita text-button inset and
-/// the icon/label gap (see `shell/style.css`). Without it every row and tile
-/// loses its horizontal padding and the icon abuts the name.
-fn row_button(
-    prefix: &str,
-    key: u64,
+/// `content` is the row's or tile's body and `shown` the name as it has it
+/// ([`in_full`]). The body is a view child of the button (not the `Label`
+/// prop, so the icon can lead), so `ButtonC` sets neither `.text-button` nor `.image-button`: the `.launcher-entry` class is what
+/// the launcher sheet styles instead.
+fn entry_button(
+    section: Section,
     entry: &DesktopEntry,
-    max_chars: usize,
-    width: Option<i32>,
+    (content, shown): (View<LauncherMsg>, Vec<String>),
     target: MenuTarget,
 ) -> View<LauncherMsg> {
     let id = entry.id.as_str();
@@ -2170,12 +2801,18 @@ fn row_button(
         kind: ProviderKind::App,
         id: entry.id.clone(),
     };
-    let node = format!("{prefix}_{id}");
-    let mut row = button_from(entry_icon(prefix, entry))
-        .child(label(&row_text(&entry.name, max_chars)))
+    let node = format!("{}_{id}", section.prefix());
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    in_full(button_from(content), &shown, &entry.name)
         .class("launcher-entry")
-        .key(key)
+        // Several panes share one parent and may list the same app.
+        .key(stable_key(&format!("{}:{id}", section.prefix())))
         .id(&node)
+        .on_focus_in(LauncherMsg::RowFocused(
+            section,
+            ProviderKind::App,
+            entry.id.clone(),
+        ))
         .on_activate(launch.clone())
         .on_pointer_up_with_button(move |x, y, pressed| {
             if pressed == BTN_RIGHT {
@@ -2189,33 +2826,22 @@ fn row_button(
             } else {
                 LauncherMsg::Ignore
             }
-        });
-    if let Some(width) = width {
-        row = row.width_request(width);
-    }
-    row
+        })
 }
 
-/// One app row: a [`row_button`] with the pane's id prefix, plus the
+/// One app row: an [`entry_button`] with the pane's id prefix, plus the
 /// top-hit and keyboard-selection classes.
 fn app_row(
+    m: &LauncherModel,
     entry: &DesktopEntry,
-    kind: RowKind,
-    selected: bool,
+    section: Section,
+    results: &[SearchResult],
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let prefix = match &kind {
-        RowKind::Pinned => "pinned",
-        RowKind::All | RowKind::Index => "app",
-        RowKind::Section(prefix) => prefix.as_str(),
-    };
-    let mut row = row_button(
-        prefix,
-        // Both derived sections share one parent and may list the same app.
-        stable_key(&format!("{prefix}:{}", entry.id)),
+    let mut row = entry_button(
+        section,
         entry,
-        kind.max_chars(),
-        None,
+        row_content(section.prefix(), entry),
         MenuTarget::App {
             id: entry.id.clone(),
         },
@@ -2223,25 +2849,24 @@ fn app_row(
     if top == Some(entry.id.as_str()) {
         row = row.class("suggested-action");
     }
-    if selected {
+    if m.is_selected(section, ProviderKind::App, &entry.id, results) {
         row = row.class("active");
     }
     row
 }
 
-/// Render one result in a pane: an app result uses its row button; a
+/// Render one result in the All pane: an app result uses its row button; a
 /// settings or file result uses a plain activation button.
 fn result_row(
     m: &LauncherModel,
     result: &SearchResult,
-    kind: RowKind,
     results: &[SearchResult],
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let selected = m.selected_for(result.kind, &result.id, results);
+    let selected = m.is_selected(Section::All, result.kind, &result.id, results);
     match result.kind {
         ProviderKind::App => match m.index.find(&result.id) {
-            Some(entry) => app_row(entry, kind, selected, top),
+            Some(entry) => app_row(m, entry, Section::All, results, top),
             None => label(&result.title),
         },
         ProviderKind::Settings => result_button("settings", result, selected, top),
@@ -2249,22 +2874,46 @@ fn result_row(
     }
 }
 
-/// One non-app result row: a plain button that activates its result. The
-/// node id is hashed (a file id is a path) and prefixed per provider so the
-/// `app_`/`pinned_` probes never collide with it.
+/// One non-app result row: a button that activates its result, dressed as an
+/// app row (24 px icon, then the title) with its subtitle — a file's
+/// directory — after it in secondary text. The node id is hashed (a file id
+/// is a path) and prefixed per provider so the `app_`/`pinned_` probes never
+/// collide with it.
 fn result_button(
     prefix: &str,
     result: &SearchResult,
     selected: bool,
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let id = result.id.clone();
-    let mut row = button(&row_text(&result.title, NARROW_ROW_CHARS))
+    let icon = match result.kind {
+        ProviderKind::Settings => "preferences-system-symbolic",
+        ProviderKind::App | ProviderKind::File => "text-x-generic-symbolic",
+    };
+    let title = row_text(&result.title, RESULT_TITLE_CHARS);
+    let mut content = vec![
+        image_named(icon).pixel_size(ROW_ICON_PX),
+        label(&title).valign(Align::Center),
+    ];
+    let (mut shown, mut full) = (vec![title], result.title.clone());
+    if let Some(subtitle) = &result.subtitle {
+        let cut = row_text(subtitle, RESULT_SUBTITLE_CHARS);
+        content.push(label(&cut).class("secondary").valign(Align::Center));
+        shown.extend([",".to_owned(), cut]);
+        full = format!("{full}, {subtitle}");
+    }
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    let mut row = in_full(button_from(row_box(content)), &shown, &full)
+        .class("launcher-entry")
         .key(stable_key(&format!("{prefix}:{}", result.id)))
         .id(&result_node_id(result.kind, &result.id))
+        .on_focus_in(LauncherMsg::RowFocused(
+            Section::All,
+            result.kind,
+            result.id.clone(),
+        ))
         .on_click(LauncherMsg::ActivateResult {
             kind: result.kind,
-            id,
+            id: result.id.clone(),
         });
     if top == Some(result.id.as_str()) {
         row = row.class("suggested-action");
@@ -2275,38 +2924,34 @@ fn result_button(
     row
 }
 
-/// One tile: an app row ([`row_button`]) carrying the group-size width, the
-/// app id as its drag payload, a `text/plain` drop target, and the
-/// keyboard-selection class so a pane jump into the tiles pane lights the
-/// tile, not just its All twin. `ButtonC` carries DnD, so the tile keeps the
-/// theme's button chrome and needs no bespoke `.tile` rule.
+/// One tile: an [`entry_button`] carrying the group-size width, the app id
+/// as its drag payload, a `text/plain` drop target, and the
+/// keyboard-selection class, which its All twin has not then.
 ///
 /// Left-click launches and right-click opens the tile's context menu through
 /// the same handlers an app row uses (with a `Tile` target); a drag's
 /// completing release is a drop/cancel, never a `PointerUp`, so a reorder
 /// never also launches.
 fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg> {
-    // Clamped width math: `size` is config-controlled (hand-editable
-    // redb), so a 0 span must still paint one unit and a huge span must
-    // clamp, never wrap (debug) or truncate the surface (release). The
-    // product below cannot overflow `i32` (see [`MAX_TILE_SPAN`]).
+    let span = tile_span(size);
     #[allow(
         clippy::cast_possible_wrap,
-        reason = "the span is capped at MAX_TILE_SPAN units, far below i32::MAX / TILE_PX"
+        reason = "the span is at most TILE_COLUMNS"
     )]
-    let width = size.clamp(1, MAX_TILE_SPAN) as i32 * TILE_PX;
+    let width = span as i32 * TILE_PX + (span as i32 - 1) * TILE_GAP_PX - TILE_CHROME_PX;
     let source = entry.id.clone();
     let target = entry.id.clone();
-    let mut row = row_button(
-        "tile",
-        stable_key(&format!("tile:{}", entry.id)),
+    let mut row = entry_button(
+        Section::Tiled,
         entry,
-        (size.max(1) as usize * TILE_UNIT_CHARS).min(NARROW_ROW_CHARS),
-        Some(width),
+        tile_content("tile", entry, span),
         MenuTarget::Tile {
             id: entry.id.clone(),
         },
     )
+    .class("launcher-tile")
+    .width_request(width)
+    .height_request(TILE_HEIGHT_PX - TILE_CHROME_PX)
     .drag_source(&source)
     .drop_accept("text/plain")
     .on_drop(move |payload: &str| LauncherMsg::ReorderTile {
@@ -2319,32 +2964,80 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     row
 }
 
-/// The rail's bottom block: lock / log out / suspend / restart / shut down,
-/// stacked so the rail stays a narrow column (spec §1) and the content keeps
-/// the panel's width.
-/// View-only: each button folds `LauncherMsg::Power`, which [`update`]
-/// routes through [`power_argv`] (the `icedtea-session` CLI via `power_run`,
-/// logout via the compositor quit path with a confirm press); every failure
-/// surfaces as `status`, never silently.
+/// The rail's Power button: it opens the power flyout ([`power_rows`]) the
+/// way a right-click opens a row's menu, anchored at the button's top-right
+/// corner.
 fn rail_power() -> View<LauncherMsg> {
-    let action = |name: &str, id: &str, action: PowerAction| {
-        button(name)
+    button_from(image_named("system-shutdown-symbolic").pixel_size(RAIL_ICON_PX))
+        .id("launcher_power")
+        .class("rail")
+        .tooltip("Power")
+        .halign(Align::Fill)
+        .on_click(LauncherMsg::ContextMenuOpened {
+            target: MenuTarget::Power,
+            at: (f64::from(RAIL_PX), 0.0),
+            node: "launcher_power".to_string(),
+        })
+}
+
+/// One item of a popup menu, across the menu's width: its icon, if it has one,
+/// then its name, from the left.
+fn menu_item(icon: Option<&str>, name: &str) -> View<LauncherMsg> {
+    let mut content: Vec<View<LauncherMsg>> = Vec::new();
+    if let Some(icon) = icon {
+        content.push(image_named(icon).pixel_size(16));
+    }
+    content.push(label(name).valign(Align::Center));
+    button_from(row_box(content)).halign(Align::Fill)
+}
+
+/// The power flyout's rows: lock / log out / suspend / restart / shut down,
+/// each an icon and a name. View-only: each folds `LauncherMsg::Power`,
+/// which [`update`] routes through [`power_argv`] (the `icedtea-session`
+/// CLI via `power_run`), logout with a confirm press, which its own row asks
+/// for once `logout_armed`; every failure
+/// surfaces as `status`, never silently.
+fn power_rows(logout_armed: bool) -> Vec<View<LauncherMsg>> {
+    [
+        (
+            "power_lock",
+            "system-lock-screen-symbolic",
+            PowerAction::Lock,
+        ),
+        (
+            "power_logout",
+            "system-log-out-symbolic",
+            PowerAction::Logout,
+        ),
+        (
+            "power_suspend",
+            "weather-clear-night-symbolic",
+            PowerAction::Suspend,
+        ),
+        (
+            "power_reboot",
+            "system-reboot-symbolic",
+            PowerAction::Reboot,
+        ),
+        (
+            "power_off",
+            "system-shutdown-symbolic",
+            PowerAction::PowerOff,
+        ),
+    ]
+    .into_iter()
+    .map(|(id, icon, action)| {
+        let confirm = logout_armed && action == PowerAction::Logout;
+        let name = match confirm {
+            true => "Confirm log out",
+            false => power_name(action),
+        };
+        let row = menu_item(Some(icon), name)
             .id(id)
-            .halign(Align::Fill)
-            .on_click(LauncherMsg::Power(action))
-    };
-    box_(
-        Orientation::Vertical,
-        [
-            action("Lock", "power_lock", PowerAction::Lock),
-            action("Log out", "power_logout", PowerAction::Logout),
-            action("Suspend", "power_suspend", PowerAction::Suspend),
-            action("Restart", "power_reboot", PowerAction::Reboot),
-            action("Shut down", "power_off", PowerAction::PowerOff),
-        ],
-    )
-    .halign(Align::Fill)
-    .id("launcher_power")
+            .on_click(LauncherMsg::Power(action));
+        if confirm { row.class("confirm") } else { row }
+    })
+    .collect()
 }
 
 /// The root key map: typing filters, arrows move within and across panes,
@@ -2357,7 +3050,7 @@ fn rail_power() -> View<LauncherMsg> {
 ///
 /// Precondition: some node must hold the keyboard focus — with an empty
 /// focus ring `App` drops keys before any view sees them. `run_surface` opts
-/// in to [`App::with_autofocus_first`](icedtea_ui::view::App), which focuses
+/// in to [`App::with_autofocus_id`](icedtea_ui::view::App), which focuses
 /// the search box on open.
 ///
 /// `menu_open` is captured at view time: an open context menu owns Escape
@@ -2410,15 +3103,26 @@ fn letter_jump(text: &str) -> Option<LauncherMsg> {
 }
 
 impl LauncherModel {
-    /// True when the `(kind, id)` row is the keyboard-selected one of
+    /// Give the selected row the keyboard focus.
+    fn focus_selected(&self) -> Cmd<LauncherMsg> {
+        selected_node_id(self, &self.results()).map_or(Cmd::None, Cmd::FocusId)
+    }
+
+    /// True when the `(kind, id)` row in `section` is the selected one of
     /// `results`. The kind is part of the match because the merged result
     /// list mixes apps, settings pages and files, and Up/Down select across
     /// all three: a settings or file row must light when the keyboard lands
     /// on it, exactly as Enter activates it.
-    fn selected_for(&self, kind: ProviderKind, id: &str, results: &[SearchResult]) -> bool {
-        self.selected
-            .and_then(|i| results.get(i))
-            .is_some_and(|result| result.kind == kind && result.id == id)
+    fn is_selected(
+        &self,
+        section: Section,
+        kind: ProviderKind,
+        id: &str,
+        results: &[SearchResult],
+    ) -> bool {
+        let selected = self.selected.and_then(|i| results.get(i));
+        let is_it = selected.is_some_and(|result| result.kind == kind && result.id == id);
+        is_it && self.selected_pane == section
     }
 }
 
@@ -2457,7 +3161,9 @@ fn reap(running: &mut Option<LiveMenu>) {
     let Some(menu) = running.take() else {
         return;
     };
-    if let Err(payload) = menu.handle.join() {
+    let ended = menu.handle.join();
+    icedtea_ui::icons::heap::closed();
+    if let Err(payload) = ended {
         // The payload is `Box<dyn Any>`: report a string one, note any
         // other, and free the slot either way.
         if let Some(msg) = payload.downcast_ref::<String>() {
@@ -2476,40 +3182,54 @@ fn reap(running: &mut Option<LiveMenu>) {
 /// lifecycle on its own thread, beside the panel's loop.
 ///
 /// The panel's `Msg::StartClicked` arm sends the new `launcher_open` bit
-/// down `rx`; this thread opens one surface per `true` (a child thread
-/// running [`run_surface`]) and dismisses it per `false`. The child's own
+/// down `rx`; this thread opens one surface per [`LauncherCtl::Open`] (a child
+/// thread running [`run_surface`]) and dismisses it per
+/// [`LauncherCtl::Close`]. The child's own
 /// close paths (Escape, successful launch) report back through the panel
 /// inbox as `panel::Msg::LauncherClosed`, which clears the bit — so a
-/// `false` that arrives with no live menu is simply late news, never an
+/// `Close` that arrives with no live menu is simply late news, never an
 /// error. Dropping the sender (panel teardown) ends this thread.
 ///
 /// Every failure here degrades to "the menu never opens", never a panic
 /// and never the panel: this runs on a foreign thread, so no
 /// `unwrap`/`expect` anywhere below — errors log and notify the panel shut.
 pub fn supervise(
-    rx: std::sync::mpsc::Receiver<bool>,
+    rx: std::sync::mpsc::Receiver<LauncherCtl>,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: String,
+    icons: IconWorker,
 ) {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
+    // The bar's pinned prefix tracks the launcher live, not just at login.
+    let pins_tx = panel_tx.clone();
+    let tell_bar = move |pins: &[String]| {
+        let pins = crate::launcher::resolve_taskbar_pins(pins, &crate::launcher::default_dirs());
+        // A dropped receiver means the panel is gone; ignore it, as `notify` does.
+        let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(pins));
+    };
+    let shared = Shared {
+        icons,
+        store: MenuStore::new(icedtea_registry_schema::connect_in_time, tell_bar),
+        power: PowerLine::default(),
+    };
     // The reap tick: a reopen that arrives while the old menu is still
-    // tearing down (a `true` during shutdown) cannot spawn yet — the slot
+    // tearing down (an `Open` during shutdown) cannot spawn yet — the slot
     // is held — so the intent waits in `pending_open` until a tick's reap
-    // frees the slot, then spawns. A `false` clears it: an explicit close
+    // frees the slot, then spawns. A `Close` clears it: an explicit close
     // cancels the reopen. Without the tick the intent could only fire on
     // the next message, and a reopen sent during shutdown would drop.
     const REAP_TICK: Duration = Duration::from_millis(50);
     let mut running: Option<LiveMenu> = None;
-    let mut pending_open = false;
+    let mut pending_open = None;
 
     loop {
         match rx.recv_timeout(REAP_TICK) {
-            Ok(want_open) => {
+            Ok(ctl) => {
                 reap(&mut running);
-                if !want_open {
-                    pending_open = false;
+                let LauncherCtl::Open(number) = ctl else {
+                    pending_open = None;
                     if let Some(menu) = &running {
                         // Ask the live menu to dismiss itself through its
                         // own close path: it notifies the panel and quits
@@ -2518,20 +3238,21 @@ pub fn supervise(
                         let _ = menu.stop.send(LauncherMsg::Close);
                     }
                     continue;
-                }
+                };
                 if running.is_some() {
-                    pending_open = true;
+                    pending_open = Some(number);
                     continue;
                 }
-                // This spawn consumes a fresh `true` or a waiting reopen.
-                pending_open = false;
-                spawn_menu(&panel_tx, &bar_position, &mut running);
+                // This spawn consumes a fresh `Open` or a waiting reopen.
+                pending_open = None;
+                spawn_menu(number, &panel_tx, &bar_position, &shared, &mut running);
             }
             Err(RecvTimeoutError::Timeout) => {
                 reap(&mut running);
-                if pending_open && running.is_none() {
-                    pending_open = false;
-                    spawn_menu(&panel_tx, &bar_position, &mut running);
+                if running.is_none()
+                    && let Some(number) = pending_open.take()
+                {
+                    spawn_menu(number, &panel_tx, &bar_position, &shared, &mut running);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -2545,31 +3266,42 @@ pub fn supervise(
     }
 }
 
+/// What the menus have in common, one after the other.
+#[derive(Clone)]
+struct Shared {
+    icons: IconWorker,
+    store: MenuStore,
+    power: PowerLine,
+}
+
 /// Spawn one launcher surface into `running`: the `supervise` loop's spawn
-/// step, shared by fresh `true`s and waiting reopens. Every failure here
+/// step, shared by fresh `Open`s and waiting reopens. Every failure here
 /// degrades to "the menu never opens", never a panic and never the panel:
 ///
 /// this runs on a foreign thread, so no `unwrap`/`expect` below — errors
 /// log and notify the panel shut.
 fn spawn_menu(
+    number: u64,
     panel_tx: &icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: &str,
+    shared: &Shared,
     running: &mut Option<LiveMenu>,
 ) {
     let (inbox, stop) = match icedtea_ui::view::Inbox::<LauncherMsg>::new() {
         Ok(pair) => pair,
         Err(err) => {
             tracing::warn!(%err, "the launcher inbox failed; Start does nothing");
-            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed);
+            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed(number));
             return;
         }
     };
     let position = bar_position.to_string();
+    let shared = shared.clone();
     let closed = panel_tx.clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     match std::thread::Builder::new()
         .name("launcher-surface".into())
-        .spawn(move || run_surface(&position, closed, inbox, done_tx))
+        .spawn(move || run_surface(number, &position, &shared, closed, inbox, done_tx))
     {
         Ok(handle) => {
             *running = Some(LiveMenu {
@@ -2580,7 +3312,7 @@ fn spawn_menu(
         }
         Err(err) => {
             tracing::warn!(%err, "the launcher thread failed to spawn");
-            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed);
+            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed(number));
         }
     }
 }
@@ -2604,6 +3336,38 @@ pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
     }
 }
 
+/// The model of the menu that is about to open. All menus of the shell have the same `power`,
+/// and what comes of it is sent to `answers`.
+fn model_of_menu(
+    wm: Rc<dyn CompositorCommands>,
+    bar_position: &str,
+    power: &PowerLine,
+    answers: InboxSender<LauncherMsg>,
+) -> LauncherModel {
+    let mut model = LauncherModel::new(wm);
+    model.bar_top = bar_position == "top";
+    model.answers = Some(answers);
+    model.power = PowerLine::clone(power);
+    model
+}
+
+/// What [`LauncherModel::on_persist`] does: it gives `store` what is new since the last time.
+fn write_back(
+    store: MenuStore,
+    opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
+) -> Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)> {
+    Rc::new(move |launcher| {
+        let before = opened
+            .borrow_mut()
+            .as_mut()
+            .map(|opened| std::mem::replace(opened, launcher.clone()));
+        match before {
+            Some(before) => store.save(&before, &launcher),
+            None => store.join(&launcher),
+        }
+    })
+}
+
 /// One launcher surface, start to dismissal (blocking, on its own thread).
 ///
 /// Builds the model with its own D-Bus proxy (a blocking connection per
@@ -2613,7 +3377,9 @@ pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
 /// the notification is idempotent, so the error exits and the post-`run`
 /// one can safely overlap.
 fn run_surface(
+    number: u64,
     bar_position: &str,
+    shared: &Shared,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     inbox: icedtea_ui::view::Inbox<LauncherMsg>,
     done: std::sync::mpsc::Sender<()>,
@@ -2621,10 +3387,15 @@ fn run_surface(
     use crate::compositor_client::CompositorProxy;
     use crate::panel::Offline;
 
+    let Shared {
+        icons,
+        store,
+        power,
+    } = shared;
     let notify = {
         let panel_tx = panel_tx.clone();
         Rc::new(move || {
-            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed);
+            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed(number));
         })
     };
     let wm: Rc<dyn CompositorCommands> = match CompositorProxy::new() {
@@ -2634,65 +3405,45 @@ fn run_surface(
             Rc::new(Offline)
         }
     };
-    let mut model = LauncherModel::new(wm);
-    // The launcher's pins/tiles/recency live in the registry; an unreachable
-    // daemon degrades to the defaults and no write-back, never a panic.
-    // That includes a daemon that answers but cannot be read: writing the
-    // defaults back over a config that only failed to load would erase it.
-    let loaded = icedtea_registry_schema::connect().and_then(|registry| {
-        icedtea_registry_schema::LauncherConfig::load(&registry).map(|config| (registry, config))
-    });
-    let (registry, launcher_config) = match loaded {
-        Ok((registry, config)) => (Some(registry), config),
-        Err(err) => {
-            tracing::warn!(%err, "launcher config unavailable; this session's pins are not saved");
-            (None, icedtea_registry_schema::LauncherConfig::default())
+    let mut model = model_of_menu(wm, bar_position, power, inbox.sender());
+    // The launcher's pins/tiles/recency live in the registry. If they are not here yet the menu
+    // opens without them, and has them once they come. Until then what is done is only added to
+    // them: the defaults over a config that only failed to load would erase it.
+    match store.load(inbox.sender()) {
+        Some(loaded) => model.config_came(&loaded),
+        None => {
+            tracing::warn!("the menu opens without its pins; they have yet to be read");
+            model.waits_for_pins = true;
         }
-    };
-    model.seed(&launcher_config);
-    model.icon_names = Some(icedtea_ui::icons::IconTheme::from_env().installed_names());
+    }
+    let icons_tx = inbox.sender();
+    model.icons = Some(icons.client(move |found| {
+        let _ = icons_tx.send(LauncherMsg::IconsResolved(found));
+    }));
     // The files provider is a runtime-only, bounded, read-only index of the
     // XDG user dirs + recent list. Unit tests leave `files` at `None`.
     model.files = Some(FilesProvider::from_env());
     model.on_close = Some(notify.clone());
-    // Write-back for the next open: pin/unpin + recency mutations reach the
-    // launcher keys on every close. Failures warn and drop — an unreachable
-    // registry must degrade to "the menu never persists", never a panic on
-    // this foreign thread, and never the panel.
-    let pins_tx = panel_tx.clone();
-    model.on_persist = Some(Rc::new(move |launcher| {
-        if let Some(registry) = &registry
-            && let Err(err) = persist_launcher_config(registry, &launcher)
-        {
-            tracing::warn!(
-                %err,
-                "launcher write-back failed; reopen may show stale pins/recency"
-            );
-        }
-        // The bar's pinned prefix tracks the launcher live, not just at
-        // login. Sent even when the write-back failed -- the session's pins
-        // are still what the bar should show -- but not when the config was
-        // never read: this list replaces the bar's, which has the saved pins
-        // this session knows nothing of. A dropped receiver means the panel
-        // is gone; ignore it, as `notify` does.
-        if registry.is_some() {
-            let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
-                crate::launcher::resolve_taskbar_pins(
-                    &launcher.taskbar_pinned,
-                    &crate::launcher::default_dirs(),
-                ),
-            ));
-        }
-    }));
+    // Write-back for the next open: pins reach the launcher keys as they are made,
+    // and what was launched on every close, on the thread of the store: the menu goes at once.
+    model.on_persist = Some(write_back(store.clone(), Rc::clone(&model.opened)));
     model.open();
+    store.look_again();
     let window = match icedtea_ui::window::Window::open(
         spec(bar_position),
         crate::style::sheet(),
         icedtea_ui::text::FontDatabase::new(),
     ) {
-        Ok(window) => window,
+        Ok(window) => {
+            // Only the panel takes input, and the shadow's room around it is
+            // see-through: the root's `.launcher-surface` drops the theme's
+            // window background (`style.css`).
+            window.set_input_region(Some(&[input_region(bar_position)]));
+            window.root().add_class("launcher-surface");
+            window
+        }
         Err(err) => {
-            tracing::error!(%err, "the launcher could not open its layer surface");
+            crate::note_end("opening the launcher", &err.into());
             let _ = done.send(());
             notify();
             return;
@@ -2712,9 +3463,12 @@ fn run_surface(
     let menu_open = Rc::clone(&model.menu_open);
     let menu_pending = Rc::clone(&model.menu_pending);
     let frame_tx = inbox.sender();
+    let mut on_frame = menu_frame_hook(menu_open, menu_pending, menu_boxes, frame_tx);
+    let mut is_shown = false;
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_inbox(inbox)
-        .with_autofocus_first(true)
+        .with_autofocus_id(AUTOFOCUS_ID)
+        .with_tab_from(tab_from)
         .with_popups_dismissed_by_press(true)
         // The menu popup's lifecycle: `Opened` records the key Escape and a
         // menu action close, `Dismissed` folds the outside-click that already
@@ -2726,18 +3480,19 @@ fn run_surface(
         // right-click cannot resolve its own window-frame anchor (the
         // handler's point is node-local); this hook does, then asks `update`
         // to open the popup.
-        .on_frame(menu_frame_hook(
-            menu_open,
-            menu_pending,
-            menu_boxes,
-            frame_tx,
-        ));
+        .on_frame(move |window| {
+            if !std::mem::replace(&mut is_shown, true) {
+                let _ = panel_tx.send(crate::panel::Msg::LauncherShown(number));
+            }
+            on_frame(window);
+        });
     if let Some(path) = probe_report {
         app = app.with_probe_report(path);
     }
     if let Err(err) = app.run(window) {
-        tracing::error!(%err, "the launcher event loop failed");
+        crate::note_end("the launcher", &err);
     }
+    store.look_again();
     // Completion first: the supervisor may open the next menu off this,
     // and it must never see a stale slot. Then the panel notification.
     let _ = done.send(());
@@ -2745,7 +3500,11 @@ fn run_surface(
 }
 
 #[cfg(test)]
+mod focus_model;
+
+#[cfg(test)]
 mod tests {
+    use icedtea_ui::icons::desktop::AppIcons;
     use icedtea_ui::view::{Kind, PropName};
 
     use super::*;
@@ -2760,11 +3519,10 @@ mod tests {
     /// `shell/tests/launcher.rs`, `shell/src/panel.rs`'s unit tests —
     /// threading genuinely differs, so no structural unification). Each
     /// must implement every [`CompositorCommands`] method: `focus_window`,
-    /// `close_window`, `set_workspace`, `spawn_app`, `quit`.
+    /// `close_window`, `set_workspace`, `spawn_app`.
     struct MockWm {
         spawns: RefCell<Vec<String>>,
         succeed: Cell<bool>,
-        quits: Cell<u32>,
     }
 
     impl MockWm {
@@ -2772,7 +3530,6 @@ mod tests {
             Self {
                 spawns: RefCell::new(Vec::new()),
                 succeed: Cell::new(true),
-                quits: Cell::new(0),
             }
         }
 
@@ -2780,7 +3537,6 @@ mod tests {
             Self {
                 spawns: RefCell::new(Vec::new()),
                 succeed: Cell::new(false),
-                quits: Cell::new(0),
             }
         }
     }
@@ -2793,10 +3549,15 @@ mod tests {
             self.spawns.borrow_mut().push(app_id.to_string());
             self.succeed.get()
         }
-        fn quit(&self) -> bool {
-            self.quits.set(self.quits.get() + 1);
-            self.succeed.get()
-        }
+    }
+
+    fn no_icons() -> IconWorker {
+        IconWorker::new(|| {
+            AppIcons::new(
+                Vec::new(),
+                icedtea_ui::icons::IconTheme::with_name_and_roots("none", Vec::new()),
+            )
+        })
     }
 
     /// A power runner that always succeeds, standing in for the real
@@ -2818,17 +3579,22 @@ mod tests {
         DesktopEntry {
             id: id.into(),
             name: name.into(),
+            generic_name: None,
             exec: id.into(),
             icon: None,
             categories: Vec::new(),
             keywords: Vec::new(),
             nodisplay: false,
+            hidden: false,
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
             wm_class: None,
             terminal: false,
             try_exec: None,
-            symlink: false,
+            application: true,
+            mime_types: Vec::new(),
+            autostart: None,
+            image: None,
         }
     }
 
@@ -2838,6 +3604,8 @@ mod tests {
     fn seeded() -> (LauncherModel, Rc<MockWm>) {
         let wm = Rc::new(MockWm::ok());
         let mut m = LauncherModel::new(wm.clone());
+        // Never the real one.
+        m.power_run = ok_power;
         m.index = DesktopIndex::from_entries(vec![
             entry("firefox", "Firefox"),
             entry("firetools", "Fire Tools"),
@@ -2870,6 +3638,18 @@ mod tests {
             Cmd::Quit => true,
             Cmd::Batch(list) => list.iter().any(|c| matches!(c, Cmd::Quit)),
             _ => false,
+        }
+    }
+
+    use icedtea_ui::icons::desktop::{AppIcon, GENERIC_APP_ICON};
+
+    /// The theme icon name an `image` view shows.
+    fn icon_name(v: &View<LauncherMsg>) -> Option<String> {
+        use icedtea_ui::css::value::image::IconRef;
+        use icedtea_ui::view::Prop;
+        match v.props.get(PropName::Icon) {
+            Some(Prop::Icon(IconRef::Theme { name })) => Some(name.to_string()),
+            _ => None,
         }
     }
 
@@ -2933,6 +3713,84 @@ mod tests {
         assert_eq!(LAUNCHER_SIZE, (640, 600));
     }
 
+    /// Spec §3: the surface is the panel plus the shadow's room, and only
+    /// the panel takes input. The room is above a panel over a bottom bar
+    /// and below one under a top bar.
+    // Mutation check: return the whole surface (or ignore the bar's side)
+    // and an assertion below fails.
+    #[test]
+    fn the_shadow_inset_is_outside_the_input_region() {
+        let inset = SHADOW_INSET as f32;
+        let (w, h) = (SURFACE_SIZE.0 as f32, SURFACE_SIZE.1 as f32);
+        assert_eq!(spec("bottom").size, SURFACE_SIZE);
+        for (position, panel_y) in [("bottom", inset), ("top", 0.0)] {
+            let Rect {
+                x,
+                y,
+                width,
+                height,
+            } = input_region(position);
+            assert_eq!((x, y), (0.0, panel_y), "{position}: the panel's corner");
+            assert_eq!(
+                (width, height),
+                (LAUNCHER_SIZE.0 as f32, LAUNCHER_SIZE.1 as f32),
+                "{position}: the panel's size"
+            );
+            assert!(x + width <= w - inset, "{position}: the right inset is out");
+            assert!(y + height <= h, "{position}: inside the surface");
+            assert_eq!(
+                h - height,
+                inset,
+                "{position}: one inset's height is not input"
+            );
+        }
+    }
+
+    /// Spec §3: pinned apps are tiles in a four-column grid, each with its
+    /// 32 px app icon; list rows carry 24 px icons.
+    // Mutation check: pack the pinned tiles into rows of 2 (or size their
+    // icons at the row size) and an assertion fails.
+    #[test]
+    fn pinned_apps_are_tiles_in_a_four_column_grid_with_32_px_icons() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let mut entries = Vec::new();
+        for n in 0..6 {
+            let mut app = entry(&format!("app{n}"), &format!("App {n}"));
+            app.image = Some(AppIcon::Named("utilities-terminal".to_string()));
+            entries.push(app);
+        }
+        m.index = DesktopIndex::from_entries(entries);
+        for n in 0..6 {
+            m.pins.pin(&format!("app{n}"));
+        }
+        let v = view(&m);
+        let grid = by_id(&v, "launcher_pinned_rows").expect("the pinned grid");
+        let per_row: Vec<usize> = grid.children.iter().map(|row| row.children.len()).collect();
+        assert_eq!(per_row, [4, 2], "four columns, then the rest");
+        let tile = by_id(&v, "pinned_app0").expect("a pinned tile");
+        assert!(classes(&v, "pinned_app0").contains(&"launcher-tile".to_string()));
+        assert_eq!(
+            tile.props.int(PropName::WidthRequest, 0),
+            i64::from(TILE_PX - TILE_CHROME_PX)
+        );
+        assert_eq!(
+            tile.props.int(PropName::HeightRequest, 0),
+            i64::from(TILE_HEIGHT_PX - TILE_CHROME_PX)
+        );
+        let icon = by_id(&v, "pinned_app0_image").expect("the tile's icon");
+        assert_eq!(icon_name(icon), Some("utilities-terminal".to_string()));
+        assert_eq!(
+            icon.props.int(PropName::IconSize, 0),
+            i64::from(TILE_ICON_PX)
+        );
+        let row_icon = by_id(&v, "app_app0_image").expect("the list row's icon");
+        assert_eq!(
+            row_icon.props.int(PropName::IconSize, 0),
+            i64::from(ROW_ICON_PX)
+        );
+    }
+
     #[test]
     fn the_view_is_three_regions_with_a_rail_and_power_at_its_bottom() {
         let wm = Rc::new(MockWm::ok());
@@ -2940,25 +3798,26 @@ mod tests {
         m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
         let v = view(&m);
         for id in [
+            "launcher_surface",
             "launcher",
             "launcher_top",
-            "launcher_body",
+            "launcher_column",
             "launcher_rail",
             "launcher_content",
         ] {
             assert!(has_id(&v, id), "the view must carry #{id}");
         }
         assert!(has_id(&v, "launcher_power"), "power lives in the rail");
+        let rail = by_id(&v, "launcher_rail").expect("#launcher_rail");
         assert!(
-            has_id(&v, "launcher_user"),
-            "the user chip is in the top strip"
+            by_id(rail, "launcher_user").is_some(),
+            "the avatar is in the rail"
         );
         // `has_id` walks the whole tree, so it would pass with Power as a
         // sibling of the rail. Scope to the rail: Power must be a descendant
         // of `#launcher_rail` and come *after* `#launcher_rail_actions` in
         // the rail's children order (the rail is a column; that order is
         // what pins Power under the actions).
-        let rail = by_id(&v, "launcher_rail").expect("#launcher_rail");
         assert!(
             by_id(rail, "launcher_power").is_some(),
             "power must be a descendant of #launcher_rail, not a sibling"
@@ -3041,15 +3900,16 @@ mod tests {
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive
         );
         assert_eq!(layer.exclusive_zone, 0);
-        assert_eq!(spec.size, LAUNCHER_SIZE);
+        assert_eq!(spec.size, SURFACE_SIZE);
     }
 
     #[test]
     fn a_fresh_launcher_renders_search_pinned_all_tiles_and_power() {
         let (m, _) = seeded();
         let v = view(&m);
-        assert_eq!(v.props.str(PropName::Id), Some("launcher"));
+        assert_eq!(v.props.str(PropName::Id), Some("launcher_surface"));
         for id in [
+            "launcher",
             "launcher_search",
             "launcher_pinned",
             "launcher_all",
@@ -3088,14 +3948,58 @@ mod tests {
     fn arrow_down_then_up_moves_the_active_selection() {
         let (mut m, _) = seeded();
         assert_eq!(m.selected, None);
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        assert_eq!(m.selected, Some(0));
+        // Pinned, a tile and in the list.
+        for _ in 0..3 {
+            let _ = update(&mut m, LauncherMsg::MoveDown);
+            assert_eq!(m.selected, Some(0));
+        }
         let _ = update(&mut m, LauncherMsg::MoveDown);
         assert_eq!(m.selected, Some(1));
         let v = view(&m);
         assert!(classes(&v, "app_firetools").contains(&"active".to_string()));
         let _ = update(&mut m, LauncherMsg::MoveUp);
         assert_eq!(m.selected, Some(0));
+    }
+
+    /// Down goes on from the top hit, which Enter opens without it, and one row at a time is
+    /// marked.
+    // Mutation checks: have it select the top hit; leave that marked beside the selected one.
+    #[test]
+    fn the_first_down_after_a_search_goes_to_the_second_result() {
+        let marked = |m: &LauncherModel| {
+            let (v, ids) = (view(m), ["app_firetools", "app_firefox"]);
+            let is_marked = |id: &&str| {
+                by_id(&v, id).is_some()
+                    && classes(&v, id)
+                        .iter()
+                        .any(|class| ["active", "suggested-action"].contains(&&**class))
+            };
+            ids.into_iter().filter(is_marked).collect::<Vec<_>>()
+        };
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        assert_eq!(marked(&m), ["app_firetools"]);
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(marked(&m), ["app_firefox"]);
+        let _ = update(&mut m, LauncherMsg::MoveUp);
+        assert_eq!(marked(&m), ["app_firetools"]);
+        let _ = update(&mut m, LauncherMsg::SearchChanged("firefox".into()));
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(marked(&m), ["app_firefox"], "the only one");
+    }
+
+    // Mutation check: leave the line out, or show it always.
+    #[test]
+    fn a_search_without_a_match_says_so() {
+        let (mut m, _) = seeded();
+        for (query, is_nothing) in [("", false), ("fire", false), ("zzzz", true)] {
+            let _ = update(&mut m, LauncherMsg::SearchChanged(query.into()));
+            assert_eq!(
+                by_id(&view(&m), "launcher_nothing").is_some(),
+                is_nothing,
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -3151,37 +4055,38 @@ mod tests {
 
     #[test]
     fn left_and_right_jump_across_panes() {
-        // Visual order mirrors the layout: the pinned rail's rows, then
-        // every All-apps row, then the tiles pane's rows. firefox is pinned
-        // AND tiled, so it owns a row in each pane: the visual rows are
-        // [(Pinned,0), (All,0..3), (Tiled,0)] with section starts {0, 1, 5}.
+        // Visual order mirrors the column: the pinned tiles, then the tile
+        // groups, then every All-apps row. firefox is pinned AND tiled, so
+        // it owns a row in each pane: the visual rows are
+        // [(Pinned,0), (Tiled,0), (All,0..3)] with section starts {0, 1, 2}.
         let (mut m, _) = seeded();
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        let _ = update(&mut m, LauncherMsg::MoveDown);
+        for _ in 0..4 {
+            let _ = update(&mut m, LauncherMsg::MoveDown);
+        }
         assert_eq!(m.selected, Some(1));
         let _ = update(&mut m, LauncherMsg::MoveLeft);
-        assert_eq!(
-            m.selected,
-            Some(0),
-            "Left jumps to the pinned section's app"
-        );
-        let _ = update(&mut m, LauncherMsg::MoveRight);
-        assert_eq!(
-            m.selected,
-            Some(0),
-            "Right steps from the rail into the All pane on the same app"
-        );
-        // Reach the tiles pane: from Music, Right jumps to the tile
-        // section, and the tile itself carries the selection.
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        assert_eq!(m.selected, Some(2));
-        let _ = update(&mut m, LauncherMsg::MoveRight);
-        assert_eq!(m.selected, Some(0), "Right jumps to the tiles section");
+        assert_eq!(m.selected, Some(0), "Left steps back to the tile groups");
         assert!(
             classes(&view(&m), "tile_firefox").contains(&"active".to_string()),
             "the tile lights with the selection, not just its All-apps twin"
         );
+        let _ = update(&mut m, LauncherMsg::MoveLeft);
+        assert_eq!(
+            m.selected,
+            Some(0),
+            "Left again reaches the pinned section's app"
+        );
+        let _ = update(&mut m, LauncherMsg::MoveLeft);
+        assert_eq!(m.selected, Some(0), "past the first pane it stays");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(
+            m.selected,
+            Some(0),
+            "Right twice reaches the All pane on its first row"
+        );
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(m.selected, Some(1), "and Down moves within it");
         // No rows, no selection — in either direction.
         let _ = update(&mut m, LauncherMsg::SearchChanged("zzzz".into()));
         let _ = update(&mut m, LauncherMsg::MoveLeft);
@@ -3278,43 +4183,15 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_an_icon_renders_an_image_and_a_fallback_still_renders() {
-        let wm = Rc::new(MockWm::ok());
-        let mut m = LauncherModel::new(wm);
+    fn a_row_shows_its_icon_and_the_generic_one_until_it_has_one() {
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
         let mut with_icon = entry("a", "Alpha");
-        with_icon.icon = Some("firefox".into());
-        let mut absolute_path = entry("c", "Gamma");
-        absolute_path.icon = Some("/usr/share/icons/hicolor/48x48/apps/x.png".into());
-        let mut empty_name = entry("d", "Delta");
-        empty_name.icon = Some(String::new());
-        m.index = DesktopIndex::from_entries(vec![
-            with_icon,
-            entry("b", "Beta"),
-            absolute_path,
-            empty_name,
-        ]);
+        with_icon.image = Some(AppIcon::Named("firefox".into()));
+        m.index = DesktopIndex::from_entries(vec![with_icon, entry("b", "Beta")]);
         let v = view(&m);
-        assert!(
-            has_id(&v, "app_a_image"),
-            "an icon name renders an image node"
-        );
-        assert_eq!(
-            by_id(&v, "app_a_image").map(|node| node.kind),
-            Some(icedtea_ui::view::Kind::Image),
-            "the themed-icon case renders a Kind::Image, not a label"
-        );
-        assert!(
-            has_id(&v, "app_b_glyph"),
-            "an entry with no icon renders a text glyph"
-        );
-        assert!(
-            has_id(&v, "app_c_glyph"),
-            "an absolute-path icon falls back to the glyph"
-        );
-        assert!(
-            has_id(&v, "app_d_glyph"),
-            "an empty icon name falls back to the glyph"
-        );
+        let shown = |id: &str| by_id(&v, id).and_then(icon_name);
+        assert_eq!(shown("app_a_image").as_deref(), Some("firefox"));
+        assert_eq!(shown("app_b_image").as_deref(), Some(GENERIC_APP_ICON));
         // The class the launcher sheet's inset/gap rule targets; dropping it
         // silently returns rows to the 9px base padding and zero icon gap.
         assert!(
@@ -3336,18 +4213,528 @@ mod tests {
         assert_eq!(m.selected, None, "no match, no selection");
     }
 
+    /// Spec §3: Power opens a flyout through the context-menu path; the
+    /// panel itself carries no power row any more.
+    // Mutation check: drop `MenuTarget::Power`'s rows from `menu_body` and
+    // the flyout lists nothing; point the click at another target and the
+    // first assertion fails.
     #[test]
-    fn power_row_renders_all_five_buttons() {
+    fn the_power_flyout_lists_five_actions_and_dispatches_each() {
+        use icedtea_ui::view::EventKind;
+        let (mut m, _) = seeded();
+        let v = view(&m);
+        let click = by_id(&v, "launcher_power")
+            .expect("the rail's Power button")
+            .handlers
+            .fire_unit(EventKind::Click)
+            .expect("Power folds a message");
+        assert!(
+            matches!(
+                &click,
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::Power,
+                    ..
+                }
+            ),
+            "Power opens the flyout: {click:?}"
+        );
+        assert!(
+            by_id(&v, "power_lock").is_none(),
+            "no power row in the panel: {:?}",
+            "power_lock"
+        );
+        let _ = update(&mut m, click);
+        let flyout = context_menu_view(&m);
+        let want = [
+            ("power_lock", PowerAction::Lock),
+            ("power_logout", PowerAction::Logout),
+            ("power_suspend", PowerAction::Suspend),
+            ("power_reboot", PowerAction::Reboot),
+            ("power_off", PowerAction::PowerOff),
+        ];
+        assert_eq!(flyout.children.len(), want.len(), "five rows, no more");
+        for (id, action) in want {
+            let msg = by_id(&flyout, id)
+                .unwrap_or_else(|| panic!("#{id} in the flyout"))
+                .handlers
+                .fire_unit(EventKind::Click);
+            assert!(
+                matches!(msg, Some(LauncherMsg::Power(got)) if got == action),
+                "#{id} dispatches {action:?}"
+            );
+        }
+    }
+
+    /// Spec §3: the rail is four icon buttons, each named by its tooltip
+    /// (the accessibility tree's name for an icon-only button).
+    // Mutation check: drop a `.tooltip` and its name is missing; swap an
+    // icon name and the icon assertion fails.
+    #[test]
+    fn the_rail_is_four_named_icon_buttons() {
         let (m, _) = seeded();
         let v = view(&m);
-        for id in [
-            "power_lock",
-            "power_logout",
-            "power_suspend",
-            "power_reboot",
-            "power_off",
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        for (id, name, icon) in [
+            ("launcher_user", user.as_str(), None),
+            ("launcher_rail_files", "Files", Some("folder-symbolic")),
+            (
+                "launcher_rail_settings",
+                "Settings",
+                Some("preferences-system-symbolic"),
+            ),
+            ("launcher_power", "Power", Some("system-shutdown-symbolic")),
         ] {
-            assert!(by_id(&v, id).is_some(), "#{id} renders at rest");
+            let button = by_id(&v, id).unwrap_or_else(|| panic!("#{id}"));
+            assert_eq!(button.kind, Kind::Button, "#{id} is a button");
+            assert_eq!(
+                button.props.str(PropName::Tooltip),
+                Some(name),
+                "#{id}'s name"
+            );
+            if icon.is_none() {
+                // Its own text is only the initial.
+                assert_eq!(button.props.str(PropName::AccessibleName), Some(name));
+            }
+            if let Some(icon) = icon {
+                assert_eq!(
+                    icon_name(&button.children[0]),
+                    Some(icon.to_string()),
+                    "#{id}'s icon"
+                );
+            }
+        }
+    }
+
+    /// Press it, and fold the answer once it comes. Returns what each led to.
+    fn press_power(
+        m: &mut LauncherModel,
+        action: PowerAction,
+    ) -> (Cmd<LauncherMsg>, Cmd<LauncherMsg>) {
+        let (inbox, answers) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        m.answers = Some(answers);
+        let pressed = update(m, LauncherMsg::Power(action));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let answer = loop {
+            assert!(std::time::Instant::now() < deadline, "no answer");
+            match inbox.try_recv() {
+                Some(answer) => break answer,
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        };
+        (pressed, update(m, answer))
+    }
+
+    /// The session daemon is asked on a thread of its own. The menu can be used meanwhile, but
+    /// for another power action, and says that it was given up.
+    // Mutation check: run it in `update`; do not look at what is under way; say "Could not" of a
+    // timeout.
+    #[test]
+    fn a_session_daemon_that_hangs_does_not_hold_up_the_menu() {
+        static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
+            RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+        let (mut m, _) = seeded();
+        m.open = true;
+        m.power_run = hangs;
+        let (inbox, answers) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        m.answers = Some(answers);
+        let start = std::time::Instant::now();
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::PowerOff));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        assert!(inbox.try_recv().is_none(), "it was waited for");
+        assert!(start.elapsed() < std::time::Duration::from_millis(600));
+        assert_eq!(
+            m.status_line(),
+            Some(power_waiting_message(PowerAction::Suspend))
+        );
+        let answer = loop {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            match inbox.try_recv() {
+                Some(answer) => break answer,
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        };
+        let _ = update(&mut m, answer);
+        assert!(m.open);
+        let status = m.status.clone().expect("a status line");
+        assert!(status.contains("suspend"), "{status}");
+        assert!(status.contains("given up"), "{status}");
+        assert!(!status.contains("Could not"), "{status}");
+        assert_eq!(RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The pins come while the menu is open, and something was pinned before.
+    // Mutation check: take the snapshot after the early pins are back, or set it at the start.
+    #[test]
+    fn pins_that_come_late_are_joined_by_those_made_before() {
+        let (mut m, _) = seeded();
+        m.pins = PinStore::default();
+        m.tiles = TileStore::default();
+        let opened = Rc::clone(&m.opened);
+        let _ = update(&mut m, LauncherMsg::SetPinned("early".into(), true));
+        assert!(
+            opened.borrow().is_none(),
+            "there is nothing to write back to"
+        );
+        let launcher = icedtea_registry_schema::LauncherConfig {
+            pinned: vec!["stored".to_string()],
+            taskbar_pinned: vec!["bar".to_string()],
+            ..Default::default()
+        };
+        let loaded = Loaded {
+            launcher: launcher.clone(),
+            terminal: Some("foot".to_string()),
+            ..Loaded::default()
+        };
+        let _ = update(&mut m, LauncherMsg::ConfigCame(std::sync::Arc::new(loaded)));
+        assert_eq!(m.snapshot().pinned, ["stored", "early"]);
+        assert_eq!(m.snapshot().taskbar_pinned, ["bar"]);
+        assert_eq!(m.terminal, "foot");
+        assert_eq!(opened.borrow().as_ref(), Some(&launcher));
+    }
+
+    // Mutation check: say nothing; say so of the results; never stop saying it.
+    #[test]
+    fn a_menu_that_waits_for_its_pins_says_so() {
+        let title = |m: &LauncherModel| {
+            let v = view(m);
+            let title = by_id(&v, "launcher_content_title").expect("a title");
+            title.props.str(PropName::Label).expect("text").to_string()
+        };
+        let (mut m, _) = seeded();
+        m.pins = PinStore::default();
+        m.tiles = TileStore::default();
+        m.waits_for_pins = true;
+        assert!(title(&m).starts_with("Apps ") && title(&m).contains("not loaded"));
+        m.recency.record("music");
+        let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
+        assert!(title(&m).starts_with("Pinned ") && title(&m).contains("not loaded"));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        assert_eq!(title(&m), "Results");
+        let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
+        let launcher = icedtea_registry_schema::LauncherConfig {
+            recency: [("music".to_string(), (4, 7))].into(),
+            ..Default::default()
+        };
+        m.config_came(&Loaded {
+            launcher,
+            ..Loaded::default()
+        });
+        assert_eq!(title(&m), "Pinned");
+        assert_eq!(m.snapshot().recency["music"], (5, 8), "both are counted");
+    }
+
+    /// The flyout is over the start of the column, where the status line begins.
+    // Mutation check: no margin.
+    #[test]
+    fn the_power_flyout_does_not_cover_the_status_line() {
+        let (mut m, _) = seeded();
+        m.status = Some("No answer to suspend. It may still happen.".into());
+        for is_open in [false, true] {
+            let menu = ContextMenu {
+                target: MenuTarget::Power,
+                anchor: (0.0, 0.0),
+            };
+            m.menu = is_open.then_some(menu);
+            let v = view(&m);
+            let status = by_id(&v, "launcher_status").expect("the status line");
+            let Some(icedtea_ui::view::Prop::Edges([_, _, _, left])) =
+                status.props.get(PropName::Margin)
+            else {
+                panic!("it has a margin");
+            };
+            assert_eq!(*left >= MENU_WIDTH as i32, is_open);
+        }
+    }
+
+    /// The menu opened with no pins, and they come while its context menu is up.
+    // Mutation check: go by how it is when the item is pressed.
+    #[test]
+    fn a_pin_item_does_what_it_says_whatever_came_meanwhile() {
+        use icedtea_ui::view::EventKind;
+        let label = |item: &View<LauncherMsg>| {
+            let mut texts = vec![item];
+            let mut found = Vec::new();
+            while let Some(view) = texts.pop() {
+                found.extend(view.props.str(PropName::Text).map(str::to_string));
+                found.extend(view.props.str(PropName::Label).map(str::to_string));
+                texts.extend(&view.children);
+            }
+            found.join(" ")
+        };
+        for is_pinned in [false, true] {
+            let (mut m, _) = seeded();
+            m.pins = PinStore::default();
+            if is_pinned {
+                m.pins.pin("music");
+            }
+            m.menu = Some(ContextMenu {
+                target: MenuTarget::App { id: "music".into() },
+                anchor: (0.0, 0.0),
+            });
+            let menu = context_menu_view(&m);
+            let item = by_id(&menu, "menu_pin_start").expect("the item");
+            let says = if is_pinned {
+                "Unpin from Start"
+            } else {
+                "Pin to Start"
+            };
+            assert_eq!(label(item), says);
+            let msg = item.handlers.fire_unit(EventKind::Click).expect("a click");
+            let launcher = icedtea_registry_schema::LauncherConfig {
+                pinned: vec!["music".to_string()],
+                ..Default::default()
+            };
+            let loaded = Loaded {
+                launcher,
+                ..Loaded::default()
+            };
+            let _ = update(&mut m, LauncherMsg::ConfigCame(std::sync::Arc::new(loaded)));
+            let _ = update(&mut m, msg);
+            assert_eq!(m.pins.is_pinned("music"), !is_pinned);
+        }
+    }
+
+    /// How often each app was opened comes with the pins, and puts the results in another order.
+    /// Enter opens what it would have before.
+    // Mutation checks: select nothing; keep the number of the row; do so only for what the
+    // arrows selected; mark the top hit as selected though it still is it.
+    #[test]
+    fn enter_opens_the_same_result_after_the_settings_came() {
+        let loaded = |app: &str| {
+            let launcher = icedtea_registry_schema::LauncherConfig {
+                recency: [(app.to_string(), (50, 1))].into(),
+                ..Default::default()
+            };
+            LauncherMsg::ConfigCame(std::sync::Arc::new(Loaded {
+                launcher,
+                ..Loaded::default()
+            }))
+        };
+        for down in [0, 1, 2] {
+            for favourite in ["firefox", "firetools"] {
+                let (mut m, wm) = seeded();
+                let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+                for _ in 0..down {
+                    let _ = update(&mut m, LauncherMsg::MoveDown);
+                }
+                let ids = |m: &LauncherModel| -> Vec<String> {
+                    m.results().into_iter().map(|it| it.id).collect()
+                };
+                let before = ids(&m);
+                assert_eq!(before.len(), 2, "{before:?}");
+                let at = m.selected.unwrap_or(0);
+                let had_none = m.selected.is_none();
+                let selections = m.selections;
+                let _ = update(&mut m, loaded(favourite));
+                assert_eq!(ids(&m)[0], favourite, "control");
+                assert_ne!(m.selections, selections, "the list scrolls to it");
+                if had_none {
+                    assert_eq!(m.selected.is_none(), before[0] == favourite);
+                }
+                let _ = update(&mut m, LauncherMsg::ActivateSelected);
+                assert_eq!(*wm.spawns.borrow(), [before[at].clone()]);
+            }
+        }
+        let (mut m, wm) = seeded();
+        let _ = update(&mut m, loaded("music"));
+        let _ = update(&mut m, LauncherMsg::ActivateSelected);
+        assert!(wm.spawns.borrow().is_empty(), "nothing was selected");
+    }
+
+    /// The menu was closed, and another one is open, while the session daemon has yet to answer.
+    /// That one says so, asks for nothing else, and hears how it went, without being closed for it.
+    // Mutation checks: have each menu know only of its own; answer only the menu that asked;
+    // close the one that is open; leave the line; never let go of it; log out all the same.
+    #[test]
+    fn there_is_one_power_action_at_a_time_in_all_menus() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        static MAY_END: AtomicU32 = AtomicU32::new(0);
+        fn slow(_: &str, args: &[&str]) -> std::io::Result<()> {
+            let run = RUNS.fetch_add(1, Ordering::SeqCst);
+            while MAY_END.load(Ordering::SeqCst) <= run {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            match args {
+                ["suspend"] => Ok(()),
+                _ => Err(std::io::Error::other("refused")),
+            }
+        }
+        let power = PowerLine::default();
+        let wm = Rc::new(MockWm::ok());
+        let open = || {
+            let (inbox, answers) = icedtea_ui::view::Inbox::new().expect("an inbox");
+            let mut m = model_of_menu(wm.clone(), "bottom", &power, answers);
+            m.power_run = slow;
+            m.dirs = Vec::new();
+            m.open();
+            (m, inbox)
+        };
+        let next = |inbox: &icedtea_ui::view::Inbox<LauncherMsg>| {
+            let start = std::time::Instant::now();
+            loop {
+                assert!(start.elapsed().as_secs() < 20, "no answer");
+                match inbox.try_recv() {
+                    Some(answer) => break answer,
+                    None => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        };
+        let (mut first, gone) = open();
+        assert_eq!(first.status_line(), None);
+        let _ = update(&mut first, LauncherMsg::Power(PowerAction::Suspend));
+        let _ = update(&mut first, LauncherMsg::Close);
+        drop((first, gone));
+
+        let (mut second, inbox) = open();
+        let waits = Some(power_waiting_message(PowerAction::Suspend));
+        assert_eq!(second.status_line(), waits);
+        let _ = update(&mut second, LauncherMsg::Power(PowerAction::PowerOff));
+        assert_eq!(second.status_line(), waits);
+        // Nor does the session end under it.
+        for _ in 0..2 {
+            let _ = update(&mut second, LauncherMsg::Power(PowerAction::Logout));
+            assert_eq!(second.status_line(), waits);
+        }
+        MAY_END.store(1, Ordering::SeqCst);
+        let cmd = update(&mut second, next(&inbox));
+        assert!(
+            second.open && !quits(&cmd),
+            "it was opened for something else"
+        );
+        assert_eq!(second.status_line(), None);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+        let _ = update(&mut second, LauncherMsg::Power(PowerAction::PowerOff));
+        drop((second, inbox));
+        let (mut third, inbox) = open();
+        MAY_END.store(2, Ordering::SeqCst);
+        let _ = update(&mut third, next(&inbox));
+        let status = third.status.clone().expect("a line");
+        assert!(status.contains("refused"), "{status}");
+        assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+        let (fourth, _inbox) = open();
+        assert_eq!(fourth.status_line(), None, "it is over");
+    }
+
+    /// A lock may wait for as long as the session daemon hangs. It is no reason not to log out,
+    /// and whatever else is waited for is none not to lock.
+    // Mutation checks: have a lock take the line; have it wait for the line.
+    #[test]
+    fn a_lock_that_waits_holds_up_nothing_and_waits_for_nothing() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LOCKS: AtomicU32 = AtomicU32::new(0);
+        fn hangs(_: &str, args: &[&str]) -> std::io::Result<()> {
+            if args == ["lock"] {
+                LOCKS.fetch_add(1, Ordering::SeqCst);
+            }
+            loop {
+                std::thread::park();
+            }
+        }
+        let (mut m, _) = seeded();
+        m.open = true;
+        m.power_run = hangs;
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Lock));
+        assert_eq!(m.power_waits_for(), None);
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        assert_eq!(m.power_waits_for(), Some(PowerAction::Suspend));
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Lock));
+        assert_eq!(m.power_waits_for(), Some(PowerAction::Suspend));
+        let start = std::time::Instant::now();
+        while LOCKS.load(Ordering::SeqCst) < 2 {
+            assert!(start.elapsed().as_secs() < 20, "it was not asked for");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The screen that locks closes the menu, and not the answer to who asked. That of anything
+    /// else does so in the menu that has asked, whatever became of a lock.
+    // Mutation checks: close with a lock; wait for that before closing; close any menu.
+    #[test]
+    fn a_lock_is_no_reason_of_the_menu_to_close_or_to_stay() {
+        use PowerAction::{Lock, Suspend};
+        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
+            loop {
+                std::thread::park();
+            }
+        }
+        for (asks, closes) in [(&[Lock, Suspend][..], true), (&[Lock], false)] {
+            for answer in [None, Some(Ok(())), Some(Err("refused".to_string()))] {
+                let (mut m, _) = seeded();
+                m.open = true;
+                m.power_run = hangs;
+                for ask in asks {
+                    let _ = update(&mut m, LauncherMsg::Power(*ask));
+                }
+                if let Some(answer) = answer {
+                    let says = answer.clone().err();
+                    let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, answer));
+                    assert!(m.open && !quits(&cmd));
+                    assert_eq!(m.status, says);
+                }
+                let cmd = update(&mut m, LauncherMsg::PowerAnswered(Suspend, Ok(())));
+                assert_eq!(quits(&cmd), closes, "{asks:?}");
+            }
+        }
+    }
+
+    /// The line says what is so: that the changes are not saved only as long as they are not, and
+    /// not in the place of a power action that is waited for. The user did none of that.
+    // Mutation checks: keep what was said; let it come first; have it disarm the log out.
+    #[test]
+    fn whether_the_pins_are_saved_is_said_for_as_long_as_it_is_so() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        let fails = Saving::Fails.text();
+        assert!(fails.is_some());
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
+        let _ = update(&mut m, LauncherMsg::Saving(Saving::Fails));
+        assert!(m.logout_armed.get(), "it asked for the second press");
+        assert_eq!(m.status_line(), fails);
+        m.power.lock().unwrap().waits_for = Some(PowerAction::Suspend);
+        let waits = Some(power_waiting_message(PowerAction::Suspend));
+        assert_eq!(m.status_line(), waits);
+        m.power.lock().unwrap().waits_for = None;
+        assert_eq!(m.status_line(), fails);
+        let _ = update(&mut m, LauncherMsg::Saving(Saving::Works));
+        assert_eq!(m.status_line(), None);
+        assert!(by_id(&view(&m), "launcher_status").is_none());
+    }
+
+    /// Whatever the registry does by itself, before the menu is there or while it is open.
+    // Mutation checks: drop what is refused when the settings come; have the next news take its
+    // place; keep it when the user changes something.
+    #[test]
+    fn a_refusal_is_said_until_the_user_changes_something() {
+        let refused = Saving::Refused("no room".to_string());
+        let loaded = |saving: &Saving| Loaded {
+            saving: saving.clone(),
+            ..Loaded::default()
+        };
+        for is_open in [false, true] {
+            let (mut m, _) = seeded();
+            m.on_persist = Some(Rc::new(|_| {}));
+            if is_open {
+                let _ = update(&mut m, LauncherMsg::Saving(refused.clone()));
+                let _ = update(
+                    &mut m,
+                    LauncherMsg::ConfigCame(loaded(&Saving::Works).into()),
+                );
+            } else {
+                m.config_came(&loaded(&refused));
+            }
+            for next in [Saving::Fails, Saving::Works, Saving::Fails] {
+                assert_eq!(m.status_line(), refused.text());
+                let _ = update(&mut m, LauncherMsg::Saving(next));
+            }
+            let _ = update(&mut m, LauncherMsg::PinToTaskbar("music".into()));
+            assert_eq!(m.status_line(), Saving::Fails.text());
         }
     }
 
@@ -3356,7 +4743,7 @@ mod tests {
         let (mut m, wm) = seeded();
         m.open = true;
         m.power_run = ok_power;
-        let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        let (_, cmd) = press_power(&mut m, PowerAction::Suspend);
         assert!(!m.open, "a successful power action dismisses the menu");
         assert!(quits(&cmd), "dismissal leaves the loop");
         assert!(m.status.is_none(), "no status line on success");
@@ -3371,12 +4758,17 @@ mod tests {
         let (mut m, _) = seeded();
         m.open = true;
         m.power_run = denied_power;
-        let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::Power,
+            anchor: (0.0, 0.0),
+        });
+        let (_, cmd) = press_power(&mut m, PowerAction::Suspend);
+        assert!(m.menu.is_none(), "the flyout is not in the status' way");
         assert!(m.open, "a failed power action keeps the menu open");
         assert!(!quits(&cmd));
         let status = m.status.clone().expect("a status line");
         assert!(
-            status.contains("Suspend") && status.contains("permission denied"),
+            status.contains("suspend") && status.contains("permission denied"),
             "names the action and the cause: {status}"
         );
         assert!(by_id(&view(&m), "launcher_status").is_some());
@@ -3415,6 +4807,60 @@ mod tests {
             run_power_command(&denied, &[]).is_err(),
             "exit 3 is a refusal"
         );
+        for (code, says) in [
+            (
+                icedtea_contract::SESSION_CLI_NO_ANSWER,
+                power_silent_message as fn(PowerAction) -> String,
+            ),
+            (icedtea_contract::SESSION_CLI_EARLIER, power_earlier_message),
+            (icedtea_contract::SESSION_CLI_GAVE_UP, power_timeout_message),
+        ] {
+            let late = stub(&dir, &format!("late-{code}.sh"), code);
+            let err = run_power_command(&late, &[]).expect_err("no answer");
+            let action = PowerAction::Suspend;
+            assert_eq!(power_failure(action, &err), says(action));
+        }
+        let fails = stub(&dir, "fails.sh", 1);
+        let answer = icedtea_contract::SESSION_CLI_ANSWER;
+        let no_answer = format!("{fails} exited with exit status: 1");
+        for (says, line) in [
+            (
+                format!("It may still lock.\n{answer}1 Nobody is there to do it.\nBye.\n"),
+                "Nobody is there to do it.",
+            ),
+            ("thread panicked\n".to_string(), &*no_answer),
+            (String::new(), &*no_answer),
+        ] {
+            let script = format!("#!/bin/sh\nprintf '%s' '{says}' >&2\nexit 1\n");
+            std::fs::write(&fails, script).expect("stub script");
+            let err = run_power_command(&fails, &[]).expect_err("it fails");
+            let shown = power_failure(PowerAction::PowerOff, &err);
+            assert_eq!(shown, format!("Could not shut down: {line}"));
+        }
+        // It says so before it tells the user, which nobody waits for.
+        let late = stub(&dir, "late.sh", 0);
+        let done = dir.join("told");
+        let code = icedtea_contract::SESSION_CLI_NO_ANSWER;
+        let script = format!(
+            "#!/bin/sh\necho '{answer}{code} ' >&2\nsleep 1\necho more >&2\n: > {}\nexit {code}\n",
+            done.display()
+        );
+        std::fs::write(&late, script).expect("stub script");
+        let err = run_power_command(&late, &[]).expect_err("no answer");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!done.exists(), "it was waited for");
+        let start = std::time::Instant::now();
+        while !done.exists() {
+            assert!(start.elapsed().as_secs() < 20, "it did not live to tell");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // It has a limit of its own, and the line is not free before it has ended.
+        let slow = stub(&dir, "slow.sh", 0);
+        let done = dir.join("done");
+        let script = format!("#!/bin/sh\nsleep 2\n: > {}\n", done.display());
+        std::fs::write(&slow, script).expect("stub script");
+        run_power_command(&slow, &[]).expect("it ends well");
+        assert!(done.exists(), "it was not waited for");
         assert!(
             run_power_command(&dir.join("no-such-binary").to_string_lossy(), &[]).is_err(),
             "a missing binary is an io failure, never a panic"
@@ -3459,6 +4905,236 @@ mod tests {
         );
     }
 
+    /// Each pin is stored as it is made: the session may end with the menu still open. What was
+    /// launched is counted once all the same, also in a menu that has no pins yet.
+    // Mutation checks: store with the close alone; store in a menu that has no pins yet; count
+    // from what the menu opened with each time.
+    #[test]
+    fn what_is_pinned_is_stored_before_the_menu_closes() {
+        type Do = fn() -> LauncherMsg;
+        type Is = fn(&icedtea_registry_schema::LauncherConfig) -> bool;
+        let id = || "music".to_string();
+        let cases: [(Do, Is); 5] = [
+            (
+                || LauncherMsg::SetPinned("music".into(), true),
+                |now| now.pinned.contains(&"music".to_string()),
+            ),
+            (
+                || LauncherMsg::SetPinned("music".into(), false),
+                |now| !now.pinned.contains(&"music".to_string()),
+            ),
+            (
+                || LauncherMsg::PinToTaskbar("music".into()),
+                |now| now.taskbar_pinned == ["music"],
+            ),
+            (
+                || LauncherMsg::UnpinFromTaskbar("music".into()),
+                |now| now.taskbar_pinned.is_empty(),
+            ),
+            (
+                || LauncherMsg::UnpinFromStart("firefox".into()),
+                |now| {
+                    let mut tiles = now.tile_groups.iter().flat_map(|group| &group.ids);
+                    !tiles.any(|tile| tile == "firefox")
+                },
+            ),
+        ];
+        let memory = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+        let memory = std::sync::Arc::new(std::sync::Mutex::new(memory.expect("a store")));
+        let registry = icedtea_registry::Registry::direct(memory);
+        let (mut m, _) = seeded();
+        m.snapshot().save(&registry).expect("save");
+        let (bar, told) = std::sync::mpsc::channel();
+        let store = {
+            let registry = registry.clone();
+            let tell_bar = move |pins: &[String]| drop(bar.send(pins.to_vec()));
+            MenuStore::new(move || Ok(registry.clone()), tell_bar)
+        };
+        let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        let stored = || {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(loaded) = store.load(tx.clone()) {
+                    break loaded.launcher;
+                }
+                assert!(start.elapsed().as_secs() < 20, "it does not answer");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut in_bar = stored().taskbar_pinned;
+        let soon = std::time::Duration::from_secs(20);
+        assert_eq!(told.recv_timeout(soon).as_ref(), Ok(&in_bar));
+        *m.opened.borrow_mut() = Some(m.snapshot());
+        m.on_persist = Some(write_back(store.clone(), m.opened.clone()));
+        for (msg, is_stored) in cases {
+            let _ = update(&mut m, msg());
+            let now = stored();
+            assert!(is_stored(&now), "{:?}: {now:?}", msg());
+            if now.taskbar_pinned != in_bar {
+                in_bar = now.taskbar_pinned;
+                assert_eq!(told.recv_timeout(soon).as_ref(), Ok(&in_bar));
+            }
+        }
+        let launch = || LauncherMsg::ActivateResult {
+            kind: ProviderKind::App,
+            id: "music".into(),
+        };
+        let _ = update(&mut m, launch());
+        assert_eq!(stored().recency["music"].0, 1);
+
+        // The next menu has nothing of that yet.
+        let (mut late, _) = seeded();
+        late.on_persist = Some(write_back(store.clone(), late.opened.clone()));
+        let _ = update(&mut late, LauncherMsg::SetPinned(id(), true));
+        assert!(!stored().pinned.contains(&id()), "it waits for the others");
+        let there = Loaded {
+            launcher: stored(),
+            ..Loaded::default()
+        };
+        let _ = update(&mut late, LauncherMsg::ConfigCame(there.into()));
+        assert!(stored().pinned.contains(&id()));
+        let _ = update(&mut late, launch());
+        assert_eq!(stored().recency["music"].0, 2);
+    }
+
+    /// The registry does not take a pin: one too many, or what it has of the pins is damaged. The
+    /// menu that is open and the bar go back to what is stored. What the user does next is saved,
+    /// and not refused with what they see no more of.
+    // Mutation checks: tell the menu nothing, or the bar; take what was left out for stored; have
+    // the menu drop what was changed since.
+    #[test]
+    fn a_change_that_is_dropped_is_gone_from_the_menu_and_the_bar() {
+        use icedtea_registry_schema::launcher::{PINNED, TASKBAR_PINNED, recency_path};
+        let full: Vec<String> = (0..icedtea_registry::limits::MAX_LIST_LEN)
+            .map(|i| format!("app{i}"))
+            .collect();
+        for damaged in [&[][..], &[PINNED, TASKBAR_PINNED]] {
+            let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+            let store = store.expect("a store");
+            let pins = match damaged {
+                [] => full.clone(),
+                _ => Vec::new(),
+            };
+            for path in damaged {
+                store.set_raw(path, &[250, 1]).expect("a damaged value");
+            }
+            let memory = std::sync::Arc::new(std::sync::Mutex::new(store));
+            let registry = icedtea_registry::Registry::direct(memory);
+            if damaged.is_empty() {
+                let config = LauncherConfig {
+                    pinned: full.clone(),
+                    taskbar_pinned: full.clone(),
+                    ..Default::default()
+                };
+                config.save(&registry).expect("save");
+            }
+            let stored = || LauncherConfig::load(&registry).expect("load");
+            let connect = registry.clone();
+            let bar = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let told = std::sync::Arc::clone(&bar);
+            let tell_bar = move |pins: &[String]| *told.lock().expect("the bar") = pins.to_vec();
+            let store = MenuStore::new(move || Ok(connect.clone()), tell_bar);
+            let (inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+            let wait_for = |what: &str, is_so: &mut dyn FnMut() -> bool| {
+                let start = std::time::Instant::now();
+                while !is_so() {
+                    assert!(start.elapsed().as_secs() < 20, "{what}");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            let mut loaded = None;
+            wait_for("no pins", &mut || {
+                loaded = store.load(tx.clone());
+                loaded.is_some()
+            });
+            while inbox.try_recv().is_some() {}
+            let (mut m, _) = seeded();
+            m.reset(&loaded.expect("the pins").launcher);
+            m.on_persist = Some(write_back(store.clone(), m.opened.clone()));
+
+            let hear = |m: &mut LauncherModel| {
+                let mut news = None;
+                wait_for("nobody is told", &mut || {
+                    news = inbox.try_recv();
+                    news.is_some()
+                });
+                let news = news.expect("news");
+                let has_changed = matches!(news, LauncherMsg::StoreChanged(_));
+                let _ = update(m, news);
+                has_changed
+            };
+            for pin in [
+                LauncherMsg::SetPinned("music".into(), true),
+                LauncherMsg::PinToTaskbar("music".into()),
+            ] {
+                let _ = update(&mut m, pin);
+                while !hear(&mut m) {}
+                let text = m.status_line().expect("it is said");
+                assert!(text.contains("cannot be saved"), "{text}");
+                assert_eq!(m.snapshot().pinned, pins);
+                assert_eq!(m.snapshot().taskbar_pinned, pins);
+                assert_eq!(
+                    m.snapshot(),
+                    m.opened.borrow().clone().expect("it is known")
+                );
+            }
+            wait_for("the bar still has it", &mut || {
+                *bar.lock().expect("the bar") == pins
+            });
+
+            // What was damaged is cleared, and what was full has room.
+            for path in damaged {
+                registry.unset(path).expect("unset");
+            }
+            let _ = update(&mut m, LauncherMsg::SetPinned("app0".into(), false));
+            let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
+            assert_eq!(m.status_line(), None, "that was of the change before");
+            wait_for("it is not saved", &mut || {
+                stored().pinned.last().is_some_and(|last| last == "music")
+            });
+
+            // The menu was changed again before it hears of it.
+            let before = m.snapshot();
+            let _ = update(&mut m, LauncherMsg::SetPinned("files".into(), false));
+            let now = m.snapshot();
+            let old = LauncherConfig {
+                pinned: vec!["old".into()],
+                ..before.clone()
+            };
+            let news = LauncherMsg::StoreChanged((old, LauncherConfig::default()).into());
+            let _ = update(&mut m, news);
+            assert_eq!(m.snapshot().pinned, now.pinned);
+        }
+
+        // Of the launches, all but the damaged one is stored.
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+        let store = store.expect("a store");
+        store.set_raw(&recency_path("bad"), &[250, 1]).expect("set");
+        let memory = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let registry = icedtea_registry::Registry::direct(memory);
+        let connect = registry.clone();
+        let store = MenuStore::new(move || Ok(connect.clone()), |_| {});
+        let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        let launched = LauncherConfig {
+            recency: ["bad", "good"].map(|id| (id.to_string(), (1, 1))).into(),
+            ..Default::default()
+        };
+        store.join(&launched);
+        let good = LauncherConfig {
+            recency: [("good".to_string(), (1, 1))].into(),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        while store
+            .load(tx.clone())
+            .is_none_or(|loaded| loaded.launcher != good)
+        {
+            assert!(start.elapsed().as_secs() < 20, "it is not dropped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(LauncherConfig::load(&registry).expect("load"), good);
+    }
+
     #[test]
     fn close_persists_pins_tiles_and_recency_for_reopen() {
         let (mut m, _) = seeded();
@@ -3468,7 +5144,7 @@ mod tests {
         m.on_persist = Some(Rc::new(move |cfg| probe.borrow_mut().push(cfg)));
         // One pin mutation, then one recorded launch whose success closes
         // the menu — the close is what writes back.
-        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
+        let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
         m.open = true;
         let _ = update(
             &mut m,
@@ -3477,8 +5153,10 @@ mod tests {
                 id: "firefox".into(),
             },
         );
+        // One that was sent before the menu was gone.
+        let _ = update(&mut m, LauncherMsg::Close);
         let snapshots = saved.borrow();
-        assert_eq!(snapshots.len(), 1, "one close, one write-back");
+        assert_eq!(snapshots.len(), 1, "one menu, one write-back");
         let cfg = &snapshots[0];
         assert!(
             cfg.pinned.contains(&"music".to_string()),
@@ -3500,30 +5178,21 @@ mod tests {
 
     #[test]
     fn power_logout_needs_a_confirm_press_then_quits_and_closes() {
-        let (mut m, wm) = seeded();
+        let (mut m, _) = seeded();
         m.open = true;
-        // First press arms: no quit, menu stays open, arming status shows.
+        m.power_run = ok_power;
+        // First press arms: no quit, and the menu stays open.
         let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert_eq!(wm.quits.get(), 0, "the first press only arms");
+        assert!(m.asked.is_empty(), "the first press only arms");
         assert!(m.open, "arming keeps the menu open");
         assert!(!quits(&cmd));
-        let status = m.status.clone().expect("an arming status");
-        assert!(
-            status.contains("again to confirm"),
-            "arming status: {status}"
-        );
-        assert!(by_id(&view(&m), "launcher_status").is_some());
+        assert!(m.logout_armed.get());
         // An intervening message disarms: the next press arms anew.
         let _ = update(&mut m, LauncherMsg::SearchChanged("x".into()));
         let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert_eq!(wm.quits.get(), 0, "disarmed by the typing; arms again");
-        // Second consecutive press quits through the compositor path.
-        let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert_eq!(wm.quits.get(), 1, "logout takes the compositor quit path");
-        assert!(
-            wm.spawns.borrow().is_empty(),
-            "no launch from the power row"
-        );
+        assert!(m.asked.is_empty(), "disarmed by the typing; arms again");
+        // Second consecutive press quits.
+        let (_, cmd) = press_power(&mut m, PowerAction::Logout);
         assert!(!m.open, "logout dismisses the menu");
         assert!(quits(&cmd), "dismissal leaves the loop");
     }
@@ -3531,16 +5200,19 @@ mod tests {
     #[test]
     fn power_logout_refused_quit_reports_a_status_line_and_stays_open() {
         let (mut m, _) = seeded();
-        let failing = Rc::new(MockWm::failing());
-        m.wm = failing.clone();
+        m.power_run = denied_power;
         m.open = true;
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::Power,
+            anchor: (0.0, 0.0),
+        });
         let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert_eq!(failing.quits.get(), 1, "the quit was attempted");
+        let (_, cmd) = press_power(&mut m, PowerAction::Logout);
+        assert!(m.menu.is_none(), "the flyout is not in the status' way");
         assert!(m.open, "a refused logout keeps the menu open");
         assert!(!quits(&cmd));
         let status = m.status.clone().expect("a status line");
-        assert!(status.contains("Log out"), "names the action: {status}");
+        assert!(status.contains("log out"), "names the action: {status}");
         assert!(by_id(&view(&m), "launcher_status").is_some());
     }
 
@@ -3617,8 +5289,8 @@ mod tests {
             .int(PropName::WidthRequest, 0);
         assert_eq!(
             width,
-            i64::from(2 * TILE_PX),
-            "tile width follows TileGroup.size"
+            i64::from(2 * TILE_PX + TILE_GAP_PX - TILE_CHROME_PX),
+            "tile width follows TileGroup.size, gap included"
         );
     }
 
@@ -3648,7 +5320,11 @@ mod tests {
             .expect("tile")
             .props
             .int(PropName::WidthRequest, 0);
-        assert_eq!(width, i64::from(TILE_PX), "a clamped tile is one unit wide");
+        assert_eq!(
+            width,
+            i64::from(TILE_PX - TILE_CHROME_PX),
+            "a clamped tile is one unit wide"
+        );
     }
 
     #[test]
@@ -3784,7 +5460,7 @@ mod tests {
         m.open = true;
         m.file_open = Rc::new(|_| {
             Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied,
                 "no registered handler",
             ))
         });
@@ -3914,27 +5590,26 @@ mod tests {
         let mut m = LauncherModel::new(wm);
         m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
         m.recency.record("a");
-        assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
+        assert!(by_id(&view(&m), "launcher_section_Recent").is_some());
         // A section row is not a top hit: it never carries `.suggested-action`.
         assert!(
-            !classes(&view(&m), "section_recently_added_a")
-                .contains(&"suggested-action".to_string()),
+            !classes(&view(&m), "section_recent_a").contains(&"suggested-action".to_string()),
             "section rows do not inherit the top-hit class"
         );
         // The reachable path: typing sets the query and enters `Results`, so
         // the sections disappear.
         let _ = update(&mut m, LauncherMsg::SearchChanged("al".into()));
         assert_eq!(m.mode(), Mode::Results, "typing enters Results");
-        assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
+        assert!(by_id(&view(&m), "launcher_section_Recent").is_none());
         // The query is the gate, not the mode: a directly-set query on Pinned
         // is equally section-free.
         m.mode = Mode::Pinned;
         m.query = "al".into();
-        assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
+        assert!(by_id(&view(&m), "launcher_section_Recent").is_none());
         // Clearing the query returns to Pinned with the sections back.
         let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
         assert_eq!(m.mode(), Mode::Pinned, "clearing the query leaves Results");
-        assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
+        assert!(by_id(&view(&m), "launcher_section_Recent").is_some());
     }
 
     #[test]
@@ -4064,7 +5739,7 @@ mod tests {
     }
 
     /// Important fix: a tile need not be pinned to Start, so the tile menu's
-    /// "Unpin from Start" must be an unconditional unpin, not `TogglePin`
+    /// "Unpin from Start" must be an unconditional unpin, not a toggle
     /// (which would *pin* a tiled-but-unpinned app).
     #[test]
     fn the_tile_menu_unpins_without_pinning() {
@@ -4212,9 +5887,15 @@ mod tests {
             anchor: (0.0, 0.0),
         });
         let label = |v: &View<LauncherMsg>, id: &str| {
-            by_id(v, id)
-                .and_then(|node| node.props.str(PropName::Label))
-                .map(str::to_string)
+            // The name leads and a filler takes the rest, as in the power menu.
+            let [content] = by_id(v, id)?.children.as_slice() else {
+                panic!("#{id} has one content row");
+            };
+            let [name, filler] = content.children.as_slice() else {
+                panic!("#{id} is a name from the left");
+            };
+            assert!(filler.props.bool(PropName::Hexpand, false), "#{id}");
+            name.props.str(PropName::Label).map(str::to_string)
         };
         // firefox is pinned to Start but not to the taskbar in `seeded`.
         let v = context_menu_view(&m);
@@ -4228,20 +5909,12 @@ mod tests {
         );
         // An app the bar could not launch can only be taken off it.
         m.index = DesktopIndex::from_entries(vec![DesktopEntry {
-            terminal: true,
+            try_exec: Some("icedtea-no-such-binary".into()),
             ..entry("firefox", "Firefox")
         }]);
-        m.dirs = vec![std::env::temp_dir().join(format!("icedtea-menu-{}", std::process::id()))];
         assert!(by_id(&context_menu_view(&m), "menu_pin_taskbar").is_none());
-        // Unless another directory has a copy it could.
-        std::fs::create_dir_all(&m.dirs[0]).unwrap();
-        std::fs::write(
-            m.dirs[0].join("firefox.desktop"),
-            "[Desktop Entry]\nName=Firefox\nExec=firefox\n",
-        )
-        .unwrap();
+        m.index = DesktopIndex::from_entries(vec![entry("firefox", "Firefox")]);
         let v = context_menu_view(&m);
-        std::fs::remove_dir_all(&m.dirs[0]).unwrap();
         assert_eq!(
             label(&v, "menu_pin_taskbar").as_deref(),
             Some("Pin to taskbar")
@@ -4431,7 +6104,8 @@ mod tests {
         // With no menu open, the launcher root still maps Escape to Close.
         m.menu = None;
         let closed = view(&m);
-        let msg = closed
+        let msg = by_id(&closed, "launcher")
+            .expect("the panel")
             .handlers
             .fire_key(EventKind::KeyPressed, &event)
             .expect("the root key map");
@@ -4659,7 +6333,7 @@ mod tests {
         m.open = true;
         m.file_open = Rc::new(|_| {
             Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied,
                 "no registered handler",
             ))
         });
@@ -4713,18 +6387,18 @@ mod tests {
             },
         );
         assert!(m.menu.is_some());
-        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
+        let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
         assert!(
             m.menu.is_none(),
             "the menu's Pin to Start / Unpin from Start closes it"
         );
         assert!(m.pins.is_pinned("music"), "the pin took effect");
-        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
-        assert!(!m.pins.is_pinned("music"), "the toggled unpin took effect");
+        let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), false));
+        assert!(!m.pins.is_pinned("music"), "the unpin took effect");
     }
 
     #[test]
-    fn open_file_location_skips_a_hidden_user_copy_for_the_visible_system_copy() {
+    fn open_file_location_opens_the_copy_the_menu_shows() {
         let base = std::env::temp_dir().join(format!(
             "icedtea-launcher-locate-shadow-{}",
             std::process::id()
@@ -4736,7 +6410,7 @@ mod tests {
         std::fs::create_dir_all(&system).expect("system dir");
         std::fs::write(
             user.join("browser.desktop"),
-            "[Desktop Entry]\nName=Browser (user)\nExec=browser\nNoDisplay=true\n",
+            "[Desktop Entry]\nName=Browser (user)\n",
         )
         .expect("user fixture");
         std::fs::write(
@@ -4753,8 +6427,7 @@ mod tests {
             sink.borrow_mut().push(path.to_string());
             Ok(())
         });
-        // Sanity: the index shows the visible system copy, not the hidden
-        // user copy, so that is the file the menu's icon belongs to.
+        // The user's copy names no program, so the menu has the system's.
         assert!(
             DesktopIndex::scan(&m.dirs)
                 .iter()
@@ -4764,14 +6437,23 @@ mod tests {
         assert_eq!(
             opened.borrow().as_slice(),
             [system.to_string_lossy().into_owned()],
-            "the visible system copy's directory opens, not the hidden user copy"
+            "the system copy's directory opens"
         );
+        // One that hides the app is not passed over.
+        std::fs::write(
+            user.join("browser.desktop"),
+            "[Desktop Entry]\nName=Browser (user)\nExec=browser\nNoDisplay=true\n",
+        )
+        .expect("user fixture");
+        let _ = update(&mut m, LauncherMsg::OpenFileLocation("browser".into()));
+        assert_eq!(opened.borrow().len(), 1);
+        assert!(m.status.is_some(), "no such app in the menu");
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
     fn opening_rescans_only_when_the_app_dirs_changed() {
-        // The spec's mtime-gated rescan: steady-state opens do no I/O.
+        // The spec's gated rescan: steady-state opens read no file.
         let dir = std::env::temp_dir().join(format!("icedtea-launcher-fp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(
@@ -4803,41 +6485,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("temp dir");
     }
 
+    /// Mutation check: have the fingerprint be the newest time and the count.
     #[test]
-    fn fingerprint_moves_on_removal_even_when_the_newest_mtime_survives() {
-        // The stale-index bug: mtime alone misses a removal (or an add
-        // carrying an old mtime) whenever the newest stamp survives the
-        // change. The count half of the fingerprint catches it.
+    fn an_update_that_keeps_its_time_is_read() {
         let dir =
             std::env::temp_dir().join(format!("icedtea-launcher-fprem-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-        std::fs::write(
-            dir.join("a.desktop"),
-            "[Desktop Entry]\nName=App A\nExec=a\n",
-        )
-        .expect("fixture");
-        std::fs::write(
-            dir.join("b.desktop"),
-            "[Desktop Entry]\nName=App B\nExec=b\n",
-        )
-        .expect("fixture");
-        let before = fingerprint(std::slice::from_ref(&dir));
-        assert_eq!(before.0, 2, "two files fingerprinted");
-        // Remove the older file: the newest mtime (b's) is untouched, so
-        // only the count moves the fingerprint.
-        std::fs::remove_file(dir.join("a.desktop")).expect("fixture");
-        let after = fingerprint(std::slice::from_ref(&dir));
-        assert_eq!(after.0, 1, "one file left");
-        assert_eq!(
-            after.1, before.1,
-            "the newest mtime survived, pinning the stale-index scenario"
-        );
-        assert_ne!(after, before, "the count moves the fingerprint on removal");
-        // And the open path rescans on it: the removed app is gone.
+        // As Flatpak and Nix do it: every file has the same time.
+        let write = |id: &str, name: &str| {
+            let new = dir.join("new");
+            let entry = format!("[Desktop Entry]\nName={name}\nExec={id}\n");
+            std::fs::write(&new, entry).expect("fixture");
+            let file = std::fs::File::options().write(true).open(&new);
+            let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            file.and_then(|file| file.set_modified(then))
+                .expect("a time");
+            std::fs::rename(&new, dir.join(format!("{id}.desktop"))).expect("fixture");
+        };
+        write("a", "App A");
+        write("b", "App B");
         let wm = Rc::new(MockWm::ok());
         let mut m = LauncherModel::new(wm);
         m.dirs = vec![dir.clone()];
+        m.open();
+        let name = |m: &LauncherModel, id: &str| m.index.find(id).map(|app| app.name.clone());
+        assert_eq!(name(&m, "b").as_deref(), Some("App B"));
+        write("b", "New B");
+        m.open();
+        assert_eq!(name(&m, "b").as_deref(), Some("New B"));
+        // One that goes leaves the others as they were.
+        std::fs::remove_file(dir.join("a.desktop")).expect("fixture");
         m.open();
         assert_eq!(m.index.apps().len(), 1);
         assert!(m.index.find("b").is_some());
@@ -4870,8 +6548,9 @@ mod tests {
 
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let handle = std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle =
+            std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
         drop(tx);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !handle.is_finished() && Instant::now() < deadline {
@@ -4889,9 +6568,10 @@ mod tests {
 
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let handle = std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string()));
-        tx.send(false).expect("control channel");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle =
+            std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
+        tx.send(LauncherCtl::Close).expect("control channel");
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             !handle.is_finished(),
@@ -4950,7 +6630,7 @@ mod tests {
         }
         let sections = m.sections();
         assert_eq!(sections.len(), 2, "two headers once recency exists");
-        assert_eq!(sections[0].title, "Recently added");
+        assert_eq!(sections[0].title, "Recent");
         assert_eq!(sections[1].title, "Most used");
         let most_used: Vec<&str> = sections[1].ids.iter().map(String::as_str).collect();
         assert_eq!(
@@ -5070,7 +6750,7 @@ mod tests {
         m.open = true;
         m.file_open = Rc::new(|_| {
             Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied,
                 "no registered handler",
             ))
         });
@@ -5081,6 +6761,23 @@ mod tests {
             "the failure surfaces: {status}"
         );
         assert!(!quits(&cmd), "a failed open leaves the menu up");
+    }
+
+    /// It is the program that is missing, and not the folder.
+    // Mutation check: say it like any other failure.
+    #[test]
+    fn a_missing_opener_is_named_and_not_the_folder() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        m.file_open = Rc::new(|path| open_detached("/nonexistent/xdg-open", path));
+        let dir = std::env::temp_dir().display().to_string();
+        let _ = m.open_file(&dir);
+        let status = m.status.clone().expect("a status line");
+        assert!(
+            status.contains("xdg-open") && status.contains("not installed"),
+            "{status}"
+        );
+        assert!(!status.contains(&dir), "{status}");
     }
 
     /// The unset/empty `$HOME` guard is where the "no home" judgement is
@@ -5145,6 +6842,16 @@ mod tests {
                 .map(str::to_string)
         };
         assert_eq!(title(&m).as_deref(), Some("Pinned"));
+        // All apps are the tiles as long as none is pinned, which are not called pinned.
+        let mut none = seeded().0;
+        (none.pins, none.tiles) = (PinStore::default(), TileStore::default());
+        assert_eq!(title(&none).as_deref(), Some("Apps"));
+        let _ = update(&mut none, LauncherMsg::SetPinned("music".into(), true));
+        assert_eq!(title(&none).as_deref(), Some("Pinned"));
+        assert!(
+            by_id(&view(&none), "app_firefox").is_some(),
+            "the others are listed"
+        );
         let _ = update(&mut m, LauncherMsg::SearchChanged("mus".into()));
         assert_eq!(m.mode(), Mode::Results);
         assert_eq!(title(&m).as_deref(), Some("Results"));
@@ -5217,17 +6924,48 @@ mod tests {
         let small = by_id(&v, "tile_a").expect("tile_a");
         assert_eq!(
             small.props.float(PropName::WidthRequest, 0.0),
-            f64::from(TILE_PX),
+            f64::from(TILE_PX - TILE_CHROME_PX),
             "a size-1 tile is one column"
         );
         let wide = by_id(&v, "tile_grid_Wide").expect("the Wide grid");
-        assert_eq!(wide.children.len(), 1, "a size-2 tile fills its own row");
+        assert_eq!(wide.children.len(), 1, "a size-2 tile takes half a row");
         let big = by_id(&v, "tile_big").expect("tile_big");
         assert_eq!(
             big.props.float(PropName::WidthRequest, 0.0),
-            f64::from(TILE_PX) * 2.0,
-            "a size-2 tile spans two columns"
+            f64::from(2 * TILE_PX + TILE_GAP_PX - TILE_CHROME_PX),
+            "a size-2 tile spans two columns and the gap between them"
         );
+    }
+
+    /// A tile is never wider than the grid, whatever `size` the config has for
+    /// its group, and the config keeps it.
+    // Mutation check: cap `tile_span` at more than TILE_COLUMNS, or `size` in
+    // `seed`.
+    #[test]
+    fn a_tile_is_at_most_as_wide_as_the_grid() {
+        for size in [4, 5, 1024, u32::MAX] {
+            let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+            m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha"), entry("b", "Beta")]);
+            let config = icedtea_registry_schema::LauncherConfig {
+                tile_groups: vec![icedtea_registry_schema::TileGroup {
+                    name: "Huge".into(),
+                    ids: vec!["a".into(), "b".into()],
+                    size,
+                }],
+                ..Default::default()
+            };
+            m.seed(&config);
+            let v = view(&m);
+            let tile = by_id(&v, "tile_a").expect("a tile");
+            assert_eq!(
+                tile.props.float(PropName::WidthRequest, 0.0),
+                f64::from(4 * TILE_PX + 3 * TILE_GAP_PX - TILE_CHROME_PX),
+                "{size}"
+            );
+            let rows = &by_id(&v, "tile_grid_Huge").expect("a grid").children;
+            assert_eq!(rows.len(), 2, "{size}: a row each");
+            assert_eq!(m.snapshot().tile_groups, config.tile_groups);
+        }
     }
 
     /// Spec §1 / Minor 5: the user chip's initial is a badge, not a bare
@@ -5254,16 +6992,18 @@ mod tests {
     fn the_selection_knows_which_pane_it_is_in() {
         let (mut m, _) = seeded();
         let at = |m: &LauncherModel| selected_node_id(m, &m.results()).expect("a selection");
-        let _ = update(&mut m, LauncherMsg::MoveDown);
+        for _ in 0..3 {
+            let _ = update(&mut m, LauncherMsg::MoveDown);
+        }
         assert_eq!(at(&m), "app_firefox");
         let _ = update(&mut m, LauncherMsg::MoveLeft);
-        assert_eq!(at(&m), "pinned_firefox");
+        assert_eq!(at(&m), "tile_firefox");
+        let _ = update(&mut m, LauncherMsg::MoveLeft);
+        assert_eq!(at(&m), "pinned_firefox", "Left must not stick on the tiles");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(at(&m), "tile_firefox");
         let _ = update(&mut m, LauncherMsg::MoveRight);
         assert_eq!(at(&m), "app_firefox");
-        let _ = update(&mut m, LauncherMsg::MoveRight);
-        assert_eq!(at(&m), "tile_firefox", "Right must not stick on the list");
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        assert_eq!(at(&m), "tile_firefox", "one tile: Down stays in its pane");
     }
 
     /// The index is ordered by desktop id, the A–Z list by name.
@@ -5293,7 +7033,7 @@ mod tests {
         let v = view(&m);
         let key = |id: &str| by_id(&v, id).expect("a section row").key.clone();
         let (recent, used) = (
-            key("section_recently_added_firefox"),
+            key("section_recent_firefox"),
             key("section_most_used_firefox"),
         );
         assert!(recent.is_some() && recent != used, "{recent:?} / {used:?}");
@@ -5306,6 +7046,78 @@ mod tests {
         assert!(by_id(&view(&m), "tile_firefox").is_none());
         assert!(m.tiles.groups().is_empty(), "the emptied group goes too");
         assert!(m.pins.is_pinned("firefox"));
+    }
+
+    #[test]
+    fn a_tile_has_two_lines_for_a_name() {
+        let lines = |name| tile_lines(name, 12);
+        assert_eq!(lines("Files"), ["Files"]);
+        assert_eq!(lines("Text Editor"), ["Text Editor"]);
+        assert_eq!(
+            lines("LibreOffice Writer Writer"),
+            ["LibreOffice", "Writer Writ\u{2026}"]
+        );
+        assert_eq!(lines("Document Viewer"), ["Document", "Viewer"]);
+        assert_eq!(lines("Twelve cells x"), ["Twelve cells", "x"]);
+        assert_eq!(lines("Thunderbirdmailer"), ["Thunderbirdm", "ailer"]);
+        assert_eq!(lines("日本語版日本語版"), ["日本語版日本", "語版"]);
+        assert_eq!(lines("a\nb"), ["ab"]);
+        assert_eq!(lines(""), [""]);
+    }
+
+    /// Wherever a name is cut its tooltip and accessible name are all of it;
+    /// one that is only broken in two is still read as one.
+    // Mutation check: drop `in_full` from any of its callers and that one
+    // fails.
+    #[test]
+    fn a_cut_name_is_told_in_full() {
+        let long = "An application with a name that goes on well past what any row of this menu has room for";
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        m.index = DesktopIndex::from_entries(vec![
+            entry("long", long),
+            entry("two", "Document Viewer"),
+            entry("short", "Files"),
+        ]);
+        for id in ["long", "two", "short"] {
+            m.pins.pin(id);
+        }
+        m.tiles.ingest(long, &["long".to_string()], 2);
+        let v = view(&m);
+        let told = |v: &View<LauncherMsg>, id: &str| {
+            let node = by_id(v, id).unwrap_or_else(|| panic!("no {id}"));
+            let tooltip = node.props.str(PropName::Tooltip).map(str::to_owned);
+            let name = node.props.str(PropName::AccessibleName);
+            (tooltip, name.map(str::to_owned))
+        };
+        let both = |text: &str| (Some(text.to_owned()), Some(text.to_owned()));
+        let header = format!("tile_group_header_{long}");
+        for id in ["pinned_long", "tile_long", "app_long", header.as_str()] {
+            assert_eq!(told(&v, id), both(long), "{id}");
+        }
+        let two = Some("Document Viewer".to_owned());
+        assert_eq!(told(&v, "pinned_two"), (None, two), "shown whole");
+        for id in ["pinned_short", "app_two"] {
+            assert_eq!(told(&v, id), (None, None), "{id}");
+        }
+        for (title, subtitle, expected) in [
+            (long, "/tmp", both(&format!("{long}, /tmp"))),
+            ("a.txt", long, both(&format!("a.txt, {long}"))),
+            ("a.txt", "/tmp", (None, Some("a.txt, /tmp".to_owned()))),
+        ] {
+            let result = SearchResult {
+                kind: ProviderKind::File,
+                id: "f".into(),
+                title: title.into(),
+                subtitle: Some(subtitle.into()),
+                score: 0,
+                weight: 0,
+            };
+            let row = result_button("file", &result, false, None);
+            assert_eq!(
+                told(&row, &result_node_id(ProviderKind::File, "f")),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -5356,7 +7168,7 @@ mod tests {
         let _ = update(&mut m, LauncherMsg::SearchChanged("fi".into()));
         let _ = update(&mut m, LauncherMsg::MoveDown);
         let _ = update(&mut m, LauncherMsg::SearchChanged("fi".into()));
-        assert_eq!(m.selected, Some(0));
+        assert_eq!(m.selected, Some(1));
         let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
         let _ = update(&mut m, LauncherMsg::AllAppsToggled);
         let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
@@ -5377,25 +7189,224 @@ mod tests {
         assert!(m.sections().is_empty(), "no bare headers");
     }
 
+    /// The menu's own scan and the resolver's agree, and an icon installed
+    /// between two opens shows in the second.
+    // Mutation check: do not look for changes when asking, or drop the
+    // `IconsResolved` fold, and the last assertion sees the generic icon.
     #[test]
-    fn an_icon_the_theme_lacks_becomes_a_letter() {
-        let dir = std::env::temp_dir().join(format!("icedtea-icons-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        for id in ["here", "gone"] {
-            std::fs::write(
-                dir.join(format!("{id}.desktop")),
-                format!("[Desktop Entry]\nName={id}\nExec=true\nIcon={id}\n"),
-            )
-            .expect("fixture");
-        }
+    fn opening_the_menu_resolves_every_icon_again_when_they_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theme = dir.path().join("hicolor/48x48/apps");
+        std::fs::create_dir_all(&theme).expect("a theme");
+        std::fs::write(
+            dir.path().join("hicolor/index.theme"),
+            "[Icon Theme]\nDirectories=48x48/apps\n[48x48/apps]\nSize=48\n",
+        )
+        .expect("the theme's index");
+        std::fs::write(
+            dir.path().join("late.desktop"),
+            "[Desktop Entry]\nName=Late\nExec=true\nIcon=late\n",
+        )
+        .expect("an entry");
         let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
-        m.dirs = vec![dir.clone()];
-        m.icon_names = Some(["here".to_string()].into());
+        m.dirs = vec![dir.path().to_path_buf()];
+        let dirs = m.dirs.clone();
+        let (client, answer) = crate::app_icon::test_client(move || {
+            AppIcons::new(
+                dirs.clone(),
+                icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", dirs.clone()),
+            )
+        });
+        m.icons = Some(client);
         m.open();
-        std::fs::remove_dir_all(&dir).expect("cleanup");
-        let v = view(&m);
-        assert!(by_id(&v, "app_here_image").is_some());
-        assert!(by_id(&v, "app_gone_glyph").is_some());
+        let _ = update(&mut m, LauncherMsg::IconsResolved(answer()));
+        let shown = |m: &LauncherModel| by_id(&view(m), "app_late_image").and_then(icon_name);
+        assert_eq!(shown(&m).as_deref(), Some(GENERIC_APP_ICON));
+        std::fs::write(
+            theme.join("late.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
+        )
+        .expect("install the icon");
+        m.open();
+        let _ = update(&mut m, LauncherMsg::IconsResolved(answer()));
+        assert_eq!(shown(&m).as_deref(), Some("late"));
+    }
+
+    /// Tiles move the selection in two dimensions, from pane to pane at their
+    /// edges; a list keeps Up and Down to itself.
+    // Mutation check: step Down by one tile, wrap Right within the line, or
+    // pick the first tile of a shorter line, and a step below lands elsewhere.
+    #[test]
+    fn the_arrows_go_through_tiles_as_they_are_laid_out() {
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        let ids: Vec<String> = (0..10).map(|n| format!("a{n}")).collect();
+        m.index = DesktopIndex::from_entries(ids.iter().map(|id| entry(id, id)).collect());
+        let walk = |m: &mut LauncherModel, from: &str, steps: &[(LauncherMsg, &str)]| {
+            let mut at = from.to_string();
+            for (msg, want) in steps {
+                let _ = update(m, msg.clone());
+                let now = selected_node_id(m, &m.results()).expect("a selection");
+                assert_eq!(&now, want, "{msg:?} from {at}");
+                at = now;
+            }
+        };
+        use LauncherMsg::{MoveDown as D, MoveLeft as L, MoveRight as R, MoveUp as U};
+        // Nothing pinned: every app in one grid, two lines of four and one of
+        // two.
+        walk(
+            &mut m,
+            "nothing",
+            &[
+                (D, "app_a0"),
+                (R, "app_a1"),
+                (R, "app_a2"),
+                (D, "app_a6"),
+                (D, "app_a9"),
+                (D, "app_a9"),
+                (R, "app_a9"),
+                (U, "app_a5"),
+                (L, "app_a4"),
+                (L, "app_a3"),
+                (R, "app_a4"),
+                (U, "app_a0"),
+                (U, "app_a0"),
+                (L, "app_a0"),
+            ],
+        );
+        // Five pinned, then a group of three tiles two columns wide.
+        for id in &ids[..5] {
+            m.pins.pin(id);
+        }
+        m.tiles.ingest("Wide", &ids[5..8], 2);
+        m.selected = None;
+        walk(
+            &mut m,
+            "nothing",
+            &[
+                (R, "pinned_a0"),
+                (R, "pinned_a1"),
+                (R, "pinned_a2"),
+                (R, "pinned_a3"),
+                (D, "pinned_a4"),
+                (R, "tile_a5"),
+                (L, "pinned_a4"),
+                (U, "pinned_a0"),
+                (L, "pinned_a0"),
+                (D, "pinned_a4"),
+                (D, "tile_a5"),
+                (R, "tile_a6"),
+                (D, "tile_a7"),
+                (U, "tile_a5"),
+                (D, "tile_a7"),
+                (D, "app_a0"),
+                (D, "app_a1"),
+                (R, "app_a1"),
+                (U, "app_a0"),
+                (U, "tile_a7"),
+                (D, "app_a0"),
+                (L, "tile_a5"),
+            ],
+        );
+    }
+
+    /// Tab and the arrow keys have one position: an arrow key takes the focus along, and what Tab
+    /// comes to is what the arrow keys go on from. A search is typed on while they go through
+    /// its results.
+    // Mutation checks: leave the focus where it is; do not select what has it; have the panel
+    // drop that; take the focus from a search; have Tab go on from the search box.
+    #[test]
+    fn tab_and_the_arrow_keys_share_one_position() {
+        use icedtea_ui::view::EventKind;
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        let ids: Vec<String> = (0..10).map(|n| format!("a{n}")).collect();
+        m.index = DesktopIndex::from_entries(ids.iter().map(|id| entry(id, id)).collect());
+        for id in &ids[..5] {
+            m.pins.pin(id);
+        }
+        let at = |m: &LauncherModel| selected_node_id(m, &m.results());
+        let focused = |cmd: Cmd<LauncherMsg>| match cmd {
+            Cmd::FocusId(id) => Some(id),
+            _ => None,
+        };
+        // As it opens.
+        let _ = update(&mut m, LauncherMsg::SearchFocused(true));
+        let cmd = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(focused(cmd).as_deref(), Some("pinned_a0"));
+        // The focus comes to a row of the view, as by Tab.
+        let come_to = |m: &mut LauncherModel, id: &str| {
+            let v = view(m);
+            let row = by_id(&v, id).expect("the row");
+            let _ = update(m, LauncherMsg::SearchFocused(false));
+            for msg in [
+                row.handlers.fire_unit(EventKind::FocusIn),
+                Some(LauncherMsg::FocusMoved),
+            ] {
+                let _ = update(m, msg.expect("it says so"));
+            }
+            assert_eq!(at(m).as_deref(), Some(id));
+        };
+        come_to(&mut m, "pinned_a2");
+        let cmd = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(focused(cmd).as_deref(), Some("pinned_a3"));
+        // The same app in another pane.
+        come_to(&mut m, "app_a2");
+        let _ = update(&mut m, LauncherMsg::FocusMoved);
+        assert_eq!(at(&m), None, "to something that is no row");
+
+        let _ = update(&mut m, LauncherMsg::SearchFocused(true));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("a".to_string()));
+        for _ in 0..2 {
+            assert_eq!(focused(update(&mut m, LauncherMsg::MoveDown)), None);
+        }
+        let selected = at(&m).expect("a selection");
+        assert_eq!(tab_from(&m), Some(selected.clone()));
+        come_to(&mut m, &selected);
+        assert_eq!(tab_from(&m), None, "and on from there");
+    }
+
+    /// The menu says when an app cannot start for want of a terminal.
+    // Mutation check: always say "Could not launch", take a blank setting as it
+    // is, or do not look at `launchable`.
+    #[test]
+    fn a_terminal_app_without_a_terminal_says_so() {
+        let mut m = LauncherModel::new(Rc::new(MockWm::failing()));
+        let mut vim = entry("vim", "Vim");
+        vim.terminal = true;
+        // This one would not start in any terminal.
+        let mut gone = entry("gone", "Gone");
+        gone.terminal = true;
+        gone.try_exec = Some("icedtea-no-such-program".into());
+        m.index = DesktopIndex::from_entries(vec![vim, gone, entry("files", "Files")]);
+        let mut status = |id: &str, terminal: &str| {
+            m.terminal = terminal.into();
+            let _ = m.launch(id);
+            m.status.take().expect("a status")
+        };
+        assert_eq!(
+            status("vim", "icedtea-no-such-terminal -e"),
+            "Vim needs a terminal, and icedtea-no-such-terminal is not installed"
+        );
+        assert_eq!(
+            status("vim", "'/no such/term' -e"),
+            "Vim needs a terminal, and /no such/term is not installed"
+        );
+        // Without a setting the compositor tries the default one, which may
+        // be installed here.
+        let default = if try_exec_resolves(DEFAULT_TERMINAL) {
+            "Could not launch Vim".to_string()
+        } else {
+            format!("Vim needs a terminal, and {DEFAULT_TERMINAL} is not installed")
+        };
+        for blank in ["", " ", "''"] {
+            assert_eq!(status("vim", blank), default);
+        }
+        assert_eq!(status("vim", "sh"), "Could not launch Vim");
+        for (id, name) in [("files", "Files"), ("gone", "Gone")] {
+            assert_eq!(
+                status(id, "icedtea-no-such-terminal"),
+                format!("Could not launch {name}")
+            );
+        }
     }
 
     /// Enter must not launch a row chosen in a list that is gone, or before
@@ -5511,15 +7522,44 @@ mod tests {
         assert!(m.menu.is_some() && m.menu_open.get());
     }
 
-    /// The prompt says what the next press does: a click elsewhere moves the
-    /// focus and leaves both, anything else takes both away.
+    /// The flyout that is open asks for the second press, in the row that was
+    /// pressed. A click elsewhere moves the focus and leaves both, anything
+    /// else takes both away.
+    // Mutation check: give the popup the state of when it opened, or drop
+    // `power_rows`' relabelling, and the first press shows nothing.
     #[test]
-    fn the_logout_prompt_is_there_exactly_while_it_is_armed() {
-        let (mut m, wm) = seeded();
+    fn the_flyout_asks_for_the_second_press_exactly_while_it_is_armed() {
+        let (mut m, _) = seeded();
         let logout = || LauncherMsg::Power(PowerAction::Logout);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::Power,
+                at: (0.0, 0.0),
+                node: "launcher_power".into(),
+            },
+        );
+        let Cmd::OpenPopup { view: flyout, .. } = update(&mut m, LauncherMsg::MenuAnchorReady)
+        else {
+            panic!("no flyout");
+        };
+        fn name_of(v: &View<LauncherMsg>) -> Option<&str> {
+            let own = v.props.str(PropName::Label);
+            own.or_else(|| v.children.iter().find_map(name_of))
+        }
+        let asks = || {
+            let flyout = flyout();
+            let row = by_id(&flyout, "power_logout").expect("the row");
+            let name = name_of(row).expect("its name");
+            let asks = classes(&flyout, "power_logout").contains(&"confirm".to_string());
+            assert_eq!(name, if asks { "Confirm log out" } else { "Log out" });
+            asks
+        };
+        assert!(!asks());
         let _ = update(&mut m, logout());
+        assert!(asks());
         let _ = update(&mut m, LauncherMsg::MoveDown);
-        assert!(m.status.is_none(), "{:?}", m.status);
+        assert!(!asks());
         let _ = update(&mut m, logout());
         for msg in [
             LauncherMsg::FocusMoved,
@@ -5528,9 +7568,9 @@ mod tests {
         ] {
             let _ = update(&mut m, msg);
         }
-        assert!(m.status.is_some());
-        assert_eq!(wm.quits.get(), 0);
+        assert!(asks());
+        assert!(m.asked.is_empty());
         let _ = update(&mut m, logout());
-        assert_eq!(wm.quits.get(), 1);
+        assert_eq!(m.asked, [PowerAction::Logout]);
     }
 }

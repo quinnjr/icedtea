@@ -16,6 +16,8 @@ pub struct Window {
     pub maximized: bool,
     pub minimized: bool,
     pub fullscreen: bool,
+    /// Whether it is the focused window of its workspace, which need not be the one
+    /// shown. What others are told is [`WindowManager::to_info`].
     pub focused: bool,
     /// Whether this window's client currently has a mapped buffer attached.
     /// `true` from `add_window` (the model row is only ever created on a
@@ -61,6 +63,9 @@ pub struct WindowManager {
     /// Invariant: every WindowId in self.windows is in focus_mru (guaranteed because
     /// add_window always calls focus, and remove_window prunes from focus_mru).
     focus_mru: Vec<WindowId>,
+    /// All windows as they are painted, the topmost last. That is not the order of
+    /// focus where a focused window is not raised (`behavior.raise_on_focus`).
+    stack: Vec<WindowId>,
 }
 
 impl WindowManager {
@@ -93,6 +98,7 @@ impl WindowManager {
             seq: 0,
             pending_events: Vec::new(),
             focus_mru: Vec::new(),
+            stack: Vec::new(),
         }
     }
 
@@ -138,6 +144,7 @@ impl WindowManager {
             attention: false,
         };
         self.windows.insert(id, window.clone());
+        self.stack.push(id);
         self.emit(Event::WindowOpened(self.to_info(&self.windows[&id])));
         self.focus(id);
         id
@@ -152,8 +159,34 @@ impl WindowManager {
         }
         // Prune from focus MRU to prevent unbounded growth.
         self.focus_mru.retain(|&wid| wid != id);
+        self.stack.retain(|&wid| wid != id);
         self.emit(Event::WindowClosed(id));
         Some(window)
+    }
+
+    /// Note that `id` is painted above all others now. See `State::raise`.
+    pub fn raise(&mut self, id: WindowId) {
+        if self.windows.contains_key(&id) {
+            self.stack.retain(|&other| other != id);
+            self.stack.push(id);
+        }
+    }
+
+    /// The topmost visible window but `id`, and all others painted above it, the topmost last.
+    pub fn from_the_top_one(&self, id: WindowId) -> Vec<WindowId> {
+        let top = self.painted_windows().map(|w| w.id).find(|w| *w != id);
+        let others = self.stack.iter().copied().filter(|w| *w != id);
+        others.skip_while(|w| Some(*w) != top).collect()
+    }
+
+    /// The windows that are visible, as they are painted, the topmost first.
+    pub fn painted_windows(&self) -> impl Iterator<Item = &Window> {
+        let windows = self
+            .stack
+            .iter()
+            .rev()
+            .filter_map(|id| self.windows.get(id));
+        windows.filter(|w| self.is_visible(w))
     }
 
     pub fn get(&self, id: WindowId) -> Option<&Window> {
@@ -437,7 +470,7 @@ impl WindowManager {
         self.emit(Event::WindowUpdated {
             id,
             update: WindowUpdate {
-                focused: Some(true),
+                focused: Some(ws == self.active_workspace),
                 minimized: was_minimized.then_some(false),
                 attention: cleared_attention.then_some(false),
                 ..Default::default()
@@ -510,9 +543,29 @@ impl WindowManager {
         if !self.workspace_exists(id) {
             return false;
         }
+        self.show_workspace(id);
+        true
+    }
+
+    /// Make `id` the workspace shown, whose focused window is the only one there is for
+    /// all others.
+    fn show_workspace(&mut self, id: u32) {
+        let hidden = self.focused_window().map(|w| w.id);
         self.active_workspace = id;
         self.emit(Event::WorkspaceSet { id, active: true });
-        true
+        let shown = self.focused_window().map(|w| w.id);
+        if hidden != shown {
+            let changed = [hidden.zip(Some(false)), shown.zip(Some(true))];
+            for (id, focused) in changed.into_iter().flatten() {
+                self.emit(Event::WindowUpdated {
+                    id,
+                    update: WindowUpdate {
+                        focused: Some(focused),
+                        ..Default::default()
+                    },
+                });
+            }
+        }
     }
 
     pub fn active_workspace(&self) -> u32 {
@@ -534,9 +587,9 @@ impl WindowManager {
             .collect()
     }
 
-    /// The windows that should actually be drawn and hit-tested right now:
-    /// the active workspace's non-minimized windows, topmost (most recently
-    /// focused) first.
+    /// The windows that should actually be drawn right now: the active
+    /// workspace's non-minimized windows, most recently focused first. That
+    /// is not what is on top, see [`Self::painted_windows`].
     ///
     /// Review finding I1: rendering and click-to-focus both consumed the raw
     /// `windows()` MRU list -- every window on *every* workspace, minimized
@@ -559,11 +612,11 @@ impl WindowManager {
     }
 
     /// The topmost visible window containing `point` (output logical
-    /// coordinates), i.e. what a click at that point acts on. Used by the
+    /// coordinates), i.e. what a click at that point acts on: the one that is
+    /// seen there, which need not be the one focused last. Used by the
     /// backend's click-to-focus path (review finding I1).
     pub fn window_at(&self, point: (i32, i32)) -> Option<&Window> {
-        self.visible_windows()
-            .into_iter()
+        self.painted_windows()
             .find(|w| w.geometry.contains(point.0, point.1))
     }
 
@@ -652,7 +705,7 @@ impl WindowManager {
             maximized: w.maximized,
             minimized: w.minimized,
             fullscreen: w.fullscreen,
-            focused: w.focused,
+            focused: w.focused && w.workspace == self.active_workspace,
             attention: w.attention,
         }
     }
@@ -689,12 +742,22 @@ impl WindowManager {
         }
     }
 
+    /// The visible windows, the one used last first.
     pub fn alt_tab_entries(&self) -> Vec<WindowId> {
-        self.windows_in_workspace(self.active_workspace)
-            .into_iter()
-            .filter(|w| !w.minimized && w.mapped)
-            .map(|w| w.id)
-            .collect()
+        self.visible_windows().iter().map(|w| w.id).collect()
+    }
+
+    /// Of `entries`, only the one that has the focus now was used. Those that it was
+    /// cycled through on the way there go back to their order.
+    pub fn end_cycling(&mut self, entries: &[WindowId]) {
+        let focused = self.focused_window().map(|w| w.id);
+        let mut order = entries.to_vec();
+        order.retain(|id| self.windows.contains_key(id));
+        order.sort_by_key(|id| Some(*id) != focused);
+        let slots = self.focus_mru.iter_mut();
+        for (slot, id) in slots.filter(|id| entries.contains(id)).zip(order) {
+            *slot = id;
+        }
     }
 
     /// The id the next `add_window` call will assign.
@@ -801,11 +864,7 @@ impl WindowManager {
         // emits -- otherwise subscribers keep showing the vanished workspace
         // until a manual switch.
         if self.active_workspace >= new_len {
-            self.active_workspace = 0;
-            self.emit(Event::WorkspaceSet {
-                id: 0,
-                active: true,
-            });
+            self.show_workspace(0);
         }
     }
 
@@ -891,6 +950,54 @@ mod tests {
         assert_eq!(snap.workspaces.len(), 2);
     }
 
+    /// For everybody else at most one window is focused, the one of the workspace shown,
+    /// whether they ask or follow the events.
+    // Mutation checks: say it of a window on another workspace, in the event or in the
+    // answer; do not say it, or that it is over, when the workspace changes.
+    #[test]
+    fn others_see_the_focus_of_the_workspace_shown() {
+        let mut m = mgr();
+        let a = m.add_window("a", "a", 1, GEO);
+        let b = m.add_window("b", "b", 2, GEO);
+        let mut told = std::collections::BTreeSet::from([a]);
+        let mut check = |m: &mut WindowManager, expected: Option<WindowId>, what: &str| {
+            for event in m.pending_events.drain(..) {
+                match event.event {
+                    Event::WindowUpdated { id, update } if update.focused == Some(true) => {
+                        told.insert(id);
+                    }
+                    Event::WindowUpdated { id, update } if update.focused == Some(false) => {
+                        told.remove(&id);
+                    }
+                    Event::WindowClosed(id) => {
+                        told.remove(&id);
+                    }
+                    _ => {}
+                }
+            }
+            let windows = m.snapshot().windows;
+            let asked: Vec<_> = windows.iter().filter(|w| w.focused).map(|w| w.id).collect();
+            assert_eq!(asked, Vec::from_iter(expected), "{what}");
+            assert_eq!(Vec::from_iter(told.clone()), asked, "{what}, by the events");
+        };
+        check(&mut m, Some(b), "two windows");
+        m.set_active_workspace(1);
+        check(&mut m, None, "an empty workspace");
+        let c = m.add_window("c", "c", 3, GEO);
+        check(&mut m, Some(c), "a window on it");
+        m.focus(a).unwrap();
+        check(&mut m, Some(c), "a focus on the other one");
+        m.set_active_workspace(0);
+        check(&mut m, Some(a), "back");
+        m.set_active_workspace(0);
+        check(&mut m, Some(a), "to where it was");
+        m.set_active_workspace(1);
+        m.set_workspace_names(vec!["only".to_string()]);
+        check(&mut m, Some(a), "the workspace is gone");
+        m.remove_window(a);
+        check(&mut m, None, "the window is gone");
+    }
+
     #[test]
     fn alt_tab_skips_minimized() {
         let mut m = mgr();
@@ -968,7 +1075,7 @@ mod tests {
     }
 
     /// I1: only the active workspace's non-minimized windows are drawn and
-    /// hit-tested, topmost (MRU) first.
+    /// hit-tested.
     #[test]
     fn visible_windows_filters_by_workspace_and_minimized() {
         let mut m = mgr();
@@ -1006,13 +1113,28 @@ mod tests {
         let mut m = mgr();
         let a = m.add_window("a", "a", 1, GEO);
         let b = m.add_window("b", "b", 2, GEO);
-        // Both cover (10, 10); `b` is MRU head, so it wins while visible.
+        // Both cover (10, 10); `b` was painted last, so it wins while visible.
         assert_eq!(m.window_at((10, 10)).map(|w| w.id), Some(b));
         m.set_workspace(b, 1).unwrap();
         assert_eq!(m.window_at((10, 10)).map(|w| w.id), Some(a));
         m.set_minimized(a, true).unwrap();
         assert!(m.window_at((10, 10)).is_none());
         assert!(m.window_at((10_000, 10_000)).is_none());
+    }
+
+    /// With `raise_on_focus` off a window has the focus below another, which is the
+    /// one that is seen and clicked.
+    // Mutation check: go by `visible_windows`.
+    #[test]
+    fn window_at_is_the_one_on_top_whatever_has_the_focus() {
+        let mut m = mgr();
+        let a = m.add_window("a", "a", 1, GEO);
+        let b = m.add_window("b", "b", 2, GEO);
+        m.focus(a).unwrap();
+        assert_eq!(m.visible_windows()[0].id, a);
+        assert_eq!(m.window_at((10, 10)).map(|w| w.id), Some(b));
+        m.raise(a);
+        assert_eq!(m.window_at((10, 10)).map(|w| w.id), Some(a));
     }
 
     /// Task 6: minimizing (or otherwise hiding) the sole window on a

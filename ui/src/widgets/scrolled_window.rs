@@ -29,6 +29,7 @@ use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::scrollbar::ScrollbarC;
 use crate::widgets::types::Policy;
 use crate::widgets::{Orientation, Universal, local_rect, prop_bool, prop_u16};
+use crate::window::StyleMap;
 use crate::window::focus::FocusCause;
 use crate::window::pointer::{BTN_LEFT, Kinetic, Scroll, ScrollSource};
 
@@ -103,6 +104,10 @@ pub struct ScrolledWindowC {
     drag: Option<(bool, f32)>,
     /// The `scroll_to` id not yet brought into view.
     reveal: Option<std::rc::Rc<str>>,
+    /// The number of the last [`FocusRing::part_to_show`] seen to.
+    ///
+    /// [`FocusRing::part_to_show`]: crate::window::focus::FocusRing::part_to_show
+    part_shown: usize,
     /// The `scroll_to` id itself, for `scroll_request` to ask for again.
     scroll_to: Option<std::rc::Rc<str>>,
     /// A frame is owed: the offset or extent moved after the last layout.
@@ -239,6 +244,7 @@ impl ScrolledWindowC {
                     propagate(self.policy.0, self.content.propagate_natural_width),
                     propagate(self.policy.1, self.content.propagate_natural_height),
                 ),
+                fit_width: self.policy.0 == Policy::Never,
                 min_content: (
                     self.content.min_width.unwrap_or(0.0),
                     self.content.min_height.unwrap_or(0.0),
@@ -319,6 +325,23 @@ impl ScrolledWindowC {
             self.dirty = true;
         }
         true
+    }
+
+    /// Bring `node`, somewhere in the content, into view. `false` while the
+    /// layout does not have it yet.
+    ///
+    /// For a widget with one of these inside it. What takes the focus in a
+    /// scrolled window of the application's comes into view by itself.
+    pub(crate) fn show<Msg: Clone + 'static>(
+        &mut self,
+        node: &Node,
+        cx: &EventCx<'_, Msg>,
+    ) -> bool {
+        self.adopt_extent(cx.tree);
+        let before = self.offset;
+        let shown = self.shown_extent(cx.tree).is_some() && self.reveal_node(cx.tree, node);
+        self.settle(before, cx);
+        shown
     }
 
     /// The bar under `local`, with its trough in this node's own space.
@@ -408,7 +431,7 @@ impl ScrolledWindowC {
     ///
     /// The bars' `range > trough > slider` are real nodes, so the theme paints
     /// them; only the slider's length and position come from here.
-    fn place_sliders(&self, tree: &LayoutTree) {
+    fn place_sliders(&self, tree: &LayoutTree, styles: &StyleMap) {
         for (vertical, bar, node) in [
             (true, &self.vbar, &self.vbar_node),
             (false, &self.hbar, &self.hbar_node),
@@ -431,9 +454,19 @@ impl ScrolledWindowC {
                 Rect::new(0.0, 0.0, trough.width, trough.height),
                 orientation,
             );
-            // A size request floors the content box; take the chrome off.
+            // A size request floors the content box; take the chrome off. The
+            // theme's own margin counts too: `rect` is where the slider's
+            // margin box goes, as GTK places it, and the layout adds that
+            // margin to the one set here.
+            let theme_margin = styles
+                .get(&crate::view::node_addr(&bar.slider))
+                .map_or([None; 4], |style| style.margin(trough.width))
+                .map(|side| side.unwrap_or(0.0));
             let chrome = |a: usize, b: usize| {
-                slider.border[a] + slider.border[b] + slider.padding[a] + slider.padding[b]
+                [slider.border, slider.padding, theme_margin]
+                    .iter()
+                    .map(|side| side[a] + side[b])
+                    .sum::<f32>()
             };
             let (margin, request) = if vertical {
                 (
@@ -774,6 +807,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
                 _ => None,
             },
+            part_shown: 0,
             dirty: true,
             root: node.clone(),
             hbar_node: None,
@@ -854,11 +888,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        // Capture visits the outermost container first: acting there would
-        // take the wheel away from a scroller nested inside this one.
-        if cx.phase == Phase::Capture {
-            return Vec::new();
-        }
         self.adopt_extent(cx.tree);
         let scroll = match ev {
             Event::Scroll(scroll) => scroll,
@@ -957,6 +986,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 self.dirty = true;
             }
         }
+        if let Some((number, part)) = cx.focus.part_to_show()
+            && number != self.part_shown
+            && self.root.is_ancestor_of(&part)
+            && self.shown_extent(cx.tree).is_some()
+        {
+            self.part_shown = number;
+            self.reveal_node(cx.tree, &part);
+        }
         if let Some(delta) = self.kinetic.sample(now) {
             self.scroll_by(delta, now);
             self.kinetic_active = true;
@@ -977,20 +1014,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             self.hovering_until = None;
         }
         let out = self.settle(before, cx);
-        self.place_sliders(cx.tree);
+        self.place_sliders(cx.tree, cx.styles);
         out
     }
 
     fn next_deadline(&self, now: Duration) -> Option<Duration> {
         let kinetic = (self.kinetic_active || self.dirty).then_some(Duration::ZERO);
-        let spring = self.spring_started.map(|s| {
-            let end = s + SPRING;
-            if now >= end {
-                Duration::ZERO
-            } else {
-                end - now
-            }
-        });
+        let spring = self.spring_started.map(|_| Duration::ZERO);
         let hover = self.hovering_until.map(|until| {
             if now >= until {
                 Duration::ZERO
@@ -1122,6 +1152,63 @@ mod tests {
         c.on_event(&Event::Scroll(Headless::scroll(0.0, 50.0)), &mut cx);
         assert_eq!(ScrolledWindowC::offset_of(c.as_ref()).1, 50.0);
         assert_eq!(ScrolledWindowC::visible_bars_of(c.as_ref()), (false, false));
+    }
+
+    /// The slider's margin box, not its border box, is what fills its share
+    /// of the trough: a theme's margin keeps it off the ends, and a page
+    /// scrolled right down still shows all of it.
+    ///
+    /// Mutation check: leave `theme_margin` out of `chrome` and the slider is
+    /// 20px longer, its end cut off by the trough's.
+    #[test]
+    fn a_themed_slider_margin_comes_out_of_its_length() {
+        use crate::view::builders::{box_, widget};
+        use crate::view::{App, Cmd, ScriptStep};
+        let red = |margin: &str| {
+            let app = App::new(
+                (),
+                |_: &mut (), _: ()| Cmd::None,
+                |_: &()| {
+                    widget::<()>(Kind::ScrolledWindow)
+                        .prop(PropName::VscrollbarPolicy, Prop::Enum(0))
+                        .prop(PropName::OverlayScrolling, Prop::Bool(false))
+                        .vexpand(true)
+                        .child(
+                            box_(
+                                crate::widgets::Orientation::Vertical,
+                                Vec::<crate::view::View<()>>::new(),
+                            )
+                            .id("tall"),
+                        )
+                },
+            )
+            .with_sheet(crate::css::cascade::CompiledSheet::compile(&format!(
+                "#tall {{ min-height: 400px; min-width: 20px; }}
+             slider {{ background-color: #ff0000; min-width: 8px; margin: {margin}; }}",
+            )));
+            let frames = app
+                .run_offscreen(
+                    (100, 200),
+                    std::rc::Rc::new(crate::anim::ManualClock::new()),
+                    vec![
+                        ScriptStep::Capture,
+                        ScriptStep::Advance(Duration::from_millis(16)),
+                        ScriptStep::Advance(Duration::from_millis(16)),
+                        ScriptStep::Capture,
+                    ],
+                )
+                .expect("runs");
+            let rows: Vec<u32> = (0..200)
+                .filter(|&y| (0..100).any(|x| frames.pixel(1, x, y) == Some((255, 0, 0, 255))))
+                .collect();
+            (
+                *rows.first().expect("a slider"),
+                *rows.last().expect("a slider"),
+            )
+        };
+        let (top, bottom) = red("0");
+        assert_eq!(red("10px 0"), (top + 10, bottom - 10));
+        assert_eq!(top, 0);
     }
 
     #[test]

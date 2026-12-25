@@ -15,6 +15,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("registry: {err}");
+            if let RegistryError::Corrupt { path, .. } = &err {
+                eprintln!("registry: `registry unset {path}` clears it");
+            }
             ExitCode::FAILURE
         }
     }
@@ -64,12 +67,24 @@ fn run(args: &[String]) -> Result<(), RegistryError> {
         }
         "dump" => {
             let prefix = arg(args, 1)?;
-            let rows = registry.dump(prefix)?;
-            let mut map = BTreeMap::new();
-            for (path, value) in rows {
-                map.insert(path, value);
+            let map: BTreeMap<_, _> = registry.dump(prefix)?.into_iter().collect();
+            print_json(&serde_json::to_value(&map).unwrap_or(serde_json::Value::Null))?;
+            let mut left_out = 0;
+            for (path, _) in registry.list(prefix, true)? {
+                // It may only be new since.
+                if !map.contains_key(&path)
+                    && let Err(err) = registry.get_stored(&path)
+                {
+                    eprintln!("registry: left out {path}: {err}");
+                    left_out += 1;
+                }
             }
-            print_json(&serde_json::to_value(map).unwrap_or(serde_json::Value::Null))?;
+            if left_out > 0 {
+                eprintln!(
+                    "registry: the dump is without {left_out} of the values, which cannot be read"
+                );
+                std::process::exit(1);
+            }
         }
         "spec" => {
             let path = arg(args, 1)?;
@@ -85,6 +100,9 @@ fn run(args: &[String]) -> Result<(), RegistryError> {
             let prefix = arg(args, 1)?.to_string();
             println!("watching {prefix} (ctrl-c to stop)");
             registry.watch(prefix, |changes, seq| {
+                if changes.is_empty() {
+                    eprintln!("registry: some changes may have been missed");
+                }
                 for (path, present) in changes {
                     println!(
                         "{seq}\t{}\t{}",
@@ -100,9 +118,12 @@ fn run(args: &[String]) -> Result<(), RegistryError> {
         "scan" => {
             let summary = icedtea_registry_schema::scan::ingest(
                 &registry,
-                &icedtea_registry_schema::scan::default_app_dirs(),
+                &icedtea_registry_schema::scan::app_dirs(),
                 &icedtea_registry_schema::scan::default_autostart_dirs(),
             )?;
+            for skipped in &summary.skipped {
+                eprintln!("registry: left out {skipped}");
+            }
             println!(
                 "apps: {}\thandler lists changed: {}\tautostart: {}\tunchanged: {}",
                 summary.apps, summary.handler_lists_changed, summary.autostart, summary.unchanged

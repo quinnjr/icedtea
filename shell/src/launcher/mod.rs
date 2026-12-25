@@ -3,12 +3,13 @@
 //! No Wayland imports here by design — the view renders what this module
 //! returns, and every behavior is unit-testable without a compositor.
 
-pub mod entry;
+pub mod menu_store;
 pub mod provider;
 pub mod recent;
 
-pub use entry::{
-    DesktopEntry, Locale, parse_entry, parse_entry_with_id, parse_entry_with_id_and_locale,
+pub use icedtea_ui::icons::entry::{
+    DesktopEntry, Locale, SHOW_IN_ENV, app_dirs as default_dirs, parse_entry, parse_entry_with_id,
+    parse_entry_with_id_and_locale,
 };
 pub use provider::{
     AppsProvider, FileEntry, FilesProvider, ProviderKind, SearchProvider, SearchResult,
@@ -17,27 +18,15 @@ pub use provider::{
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use icedtea_ui::icons::desktop::AppIcon;
+use icedtea_ui::icons::entry::{find, scan};
+
+use icedtea_contract::SESSION_CLI_ANSWER;
 use icedtea_registry_schema::{TileGroup, default_tile_size};
-
-/// Desktop name this launcher shows up as for `OnlyShowIn`/`NotShowIn`.
-// SYNC: mirrored in compositor/src/state.rs; launcher_parity test is the sync gate.
-pub const SHOW_IN_ENV: &str = "icedtea";
-
-/// Default XDG application directories scanned for `.desktop` files, in
-/// precedence order: the user dir first, then the system dir.
-/// [`DesktopIndex::scan`] keeps the first dir's copy of a duplicated app id,
-/// so a user override shadows the system entry (same order as the
-/// compositor's lookup).
-pub fn default_dirs() -> Vec<PathBuf> {
-    let user = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".local/share/applications");
-    vec![user, PathBuf::from("/usr/share/applications")]
-}
 
 /// Cap on distinct apps tracked by [`RecencyStore`]; oldest prune first.
 pub const MAX_RECENCY_ENTRIES: usize = 200;
@@ -46,37 +35,6 @@ pub const MAX_RECENCY_ENTRIES: usize = 200;
 /// `DECAY_WINDOW` launches old scores about half of a fresh one of the same
 /// launch count. Fixed and integer-only so the ordering is deterministic.
 pub const DECAY_WINDOW: u64 = 32;
-
-/// Every `*.desktop` path under `dirs`, in dir order. Unreadable dirs are
-/// skipped, never fatal; `read_dir` errors on individual entries are
-/// flattened away and only the `.desktop` extension is kept.
-///
-/// Split out (not inlined in [`DesktopIndex::scan`]) so the fingerprint
-/// half of the contract can hash exactly the file set a scan would read.
-pub(crate) fn desktop_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for dir in dirs {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("desktop") {
-                out.push(path);
-            }
-        }
-    }
-    out
-}
-
-/// Read and parse one `.desktop` file.
-fn read_entry(id: &str, path: &Path) -> Option<DesktopEntry> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut entry = parse_entry_with_id(id, &text)?;
-    entry.symlink = path.is_symlink();
-    Some(entry)
-}
 
 /// Index of visible desktop entries.
 #[derive(Debug, Default)]
@@ -95,33 +53,22 @@ impl DesktopIndex {
         }
     }
 
-    /// Scan `dirs` for `*.desktop` files and return the visible entries,
-    /// sorted by app id for a deterministic order. Unreadable files and
-    /// unparseable content are skipped, never fatal. An app id appearing in
-    /// more than one dir is kept once — the first dir in `dirs` order wins
-    /// (the user dir precedes the system dir in [`default_dirs`], so the
-    /// user entry shadows the system's), matching the first-hit-wins
-    /// compositor lookup.
+    /// The apps under `dirs` that show here, sorted by id for a deterministic
+    /// order. [`scan`] says which copy counts of an app that several dirs have.
     pub fn scan(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
-        use std::collections::HashSet;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut apps = Vec::new();
-        for path in desktop_paths(dirs) {
-            let id = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("");
-            if id.is_empty() || seen.contains(id) {
-                continue;
-            }
-            let visible = read_entry(id, &path).filter(|entry| entry.visible_in(SHOW_IN_ENV));
-            if let Some(entry) = visible {
-                seen.insert(id.to_string());
-                apps.push(entry);
-            }
-        }
+        let mut apps = scan(dirs);
+        apps.retain(DesktopEntry::shown);
         apps.sort_by(|a, b| a.id.cmp(&b.id));
         apps
+    }
+
+    /// Give each app the icon `icon` has for its id, keeping the others'.
+    pub fn set_icons(&mut self, icon: impl Fn(&str) -> Option<AppIcon>) {
+        for app in &mut self.apps {
+            if let Some(image) = icon(&app.id) {
+                app.image = Some(image);
+            }
+        }
     }
 
     /// Visible entries in index order.
@@ -226,8 +173,8 @@ impl RecencyStore {
 
 /// Fuzzy matcher over one index.
 ///
-/// Scoring per field (name, each keyword, exec basename), best field wins:
-/// exact 300 > prefix 200 > word-boundary 100 > substring 25.
+/// The best of the scores of the name ([`name_score`]), the command ([`command_score`]),
+/// the generic name and each keyword ([`keyword_score`]) counts.
 /// Ties break on the adaptive recency weight
 /// ([`RecencyStore::adaptive_score`]), then case-insensitive name, then id.
 #[derive(Debug, Clone, Copy)]
@@ -279,39 +226,78 @@ impl<'a> Matcher<'a> {
     }
 }
 
-/// Score one lowercased field against a lowercased query:
-/// exact 300 > prefix 200 > word-boundary 100 > substring 25 > no hit 0.
+/// Which of `scores` one lowercased field has against a lowercased query, for: all of
+/// it, its start, the start of a word in it, the middle of one. Else 0.
 /// Words break on any non-alphanumeric character.
-fn field_score(field: &str, query: &str) -> u32 {
+fn field_score(field: &str, query: &str, scores: [u32; 4]) -> u32 {
+    let [exact, start, word, middle] = scores;
     if field == query {
-        300
+        exact
     } else if field.starts_with(query) {
-        200
+        start
     } else if field
         .split(|c: char| !c.is_alphanumeric())
         .any(|word| !word.is_empty() && word.starts_with(query))
     {
-        100
+        word
     } else if field.contains(query) {
-        25
+        middle
     } else {
         0
     }
 }
 
+/// The score of what the menu shows a result as. It counts before what is not shown, but
+/// for a query that is all of an app's command, or in the middle of a word.
+fn name_score(name: &str, query: &str) -> u32 {
+    field_score(name, query, [EXACT, 400, 300, 100])
+}
+
+/// The score of a file's name. Unless the query is all of it, an app that has it for a keyword or
+/// generic name is what is meant.
+fn file_score(name: &str, query: &str) -> u32 {
+    field_score(name, query, [EXACT, 240, 220, 100])
+}
+
+/// All of a name, or of an app's command.
+const EXACT: u32 = 600;
+
+/// The score of an app's keyword or generic name, where a whole word is worth more than the
+/// start of a file's name.
+fn keyword_score(keyword: &str, query: &str) -> u32 {
+    let is_whole = keyword.match_indices(query).any(|(at, _)| {
+        let (before, after) = (&keyword[..at], &keyword[at + query.len()..]);
+        !before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric)
+    });
+    let score = field_score(keyword, query, KEYWORD);
+    if is_whole { score.max(245) } else { score }
+}
+
+const KEYWORD: [u32; 4] = [250, 200, 200, 50];
+
+/// The score of an app's command: that of a keyword, unless the query is all of it. An
+/// argument makes it another command, like that of `thunar --bulk-rename`, and the version
+/// in one like `gimp-3.0` does not.
+fn command_score(entry: &DesktopEntry, query: &str) -> u32 {
+    let program = entry.exec_basename().to_lowercase();
+    let has_version = |c: char| c.is_ascii_digit() || c == '.';
+    let unversioned = program.trim_end_matches(has_version).strip_suffix('-');
+    let is_all = program == query || unversioned == Some(query);
+    if is_all && entry.display_exec().split_whitespace().nth(1).is_none() {
+        return EXACT;
+    }
+    field_score(&program, query, KEYWORD)
+}
+
 /// Best field score for one entry against a lowercased, non-empty query:
-/// the maximum of the display name, every keyword, and the exec basename.
+/// the best of the display name, the command, the generic name and the keywords.
 /// Shared by [`Matcher`] and the provider seam so app scoring stays one rule.
 pub(crate) fn entry_score(entry: &DesktopEntry, normalized: &str) -> u32 {
-    let mut best = field_score(&entry.name.to_lowercase(), normalized);
-    for keyword in &entry.keywords {
-        best = best.max(field_score(&keyword.to_lowercase(), normalized));
+    let mut best = name_score(&entry.name.to_lowercase(), normalized);
+    for keyword in entry.keywords.iter().chain(&entry.generic_name) {
+        best = best.max(keyword_score(&keyword.to_lowercase(), normalized));
     }
-    let basename = entry.exec_basename().to_lowercase();
-    if !basename.is_empty() {
-        best = best.max(field_score(&basename, normalized));
-    }
-    best
+    best.max(command_score(entry, normalized))
 }
 
 /// Rank `query` against `index` with no recency signal.
@@ -355,6 +341,8 @@ impl PinStore {
 pub struct TaskbarPin {
     /// The desktop file id, which is what launches it.
     pub id: String,
+    /// What the app calls itself, for the button's label.
+    pub name: String,
     /// The app id its windows report when that is not the desktop file id.
     pub wm_class: Option<String>,
 }
@@ -374,28 +362,26 @@ impl From<&str> for TaskbarPin {
     fn from(id: &str) -> Self {
         Self {
             id: id.to_string(),
+            name: id.to_string(),
             wm_class: None,
         }
     }
 }
 
-/// Pair each pinned id with its desktop file's `StartupWMClass`, reading only
+/// Pair each pinned id with its desktop file's `Name` and `StartupWMClass`, reading only
 /// the pinned apps' files.
 ///
 /// A pin whose app is gone, or that the compositor would refuse to launch, is
 /// left out: its button could not do anything. The saved list keeps it, so the
 /// pin is back when the app is.
 pub fn resolve_taskbar_pins(ids: &[String], dirs: &[PathBuf]) -> Vec<TaskbarPin> {
-    let paths = desktop_paths(dirs);
     ids.iter()
         .filter_map(|id| {
-            let entry = paths
-                .iter()
-                .filter(|path| path.file_stem().is_some_and(|stem| stem == id.as_str()))
-                .filter_map(|path| read_entry(id, path))
-                .find(|entry| entry.visible_in(SHOW_IN_ENV) && entry.launchable())?;
+            let (_, entry) =
+                find(id, dirs).filter(|(_, entry)| entry.shown() && entry.launchable())?;
             Some(TaskbarPin {
                 id: id.clone(),
+                name: entry.name,
                 wm_class: entry.wm_class,
             })
         })
@@ -434,16 +420,24 @@ impl TileStore {
     }
 
     /// Restore one persisted group whole (config seeding): replaces any
-    /// group of the same name, keeping its stored tile `size`.
+    /// group of the same name, keeping its stored tile `size`. An app is a tile once, in
+    /// the first group that has it.
     pub fn ingest(&mut self, group: &str, ids: &[String], size: u32) {
+        let others = self.groups.iter().filter(|slot| slot.name != group);
+        let mut members: Vec<String> = Vec::new();
+        for id in ids {
+            if !members.contains(id) && !others.clone().any(|slot| slot.ids.contains(id)) {
+                members.push(id.clone());
+            }
+        }
         if let Some(slot) = self.groups.iter_mut().find(|slot| slot.name == group) {
-            slot.ids = ids.to_vec();
+            slot.ids = members;
             slot.size = size;
             return;
         }
         self.groups.push(TileGroup {
             name: group.to_string(),
-            ids: ids.to_vec(),
+            ids: members,
             size,
         });
     }
@@ -567,22 +561,21 @@ fn is_executable(path: &Path) -> bool {
 
 /// The exact CLI invocation a [`PowerAction`] runs: program plus subcommand.
 ///
-/// `Logout` is `None`: it takes the compositor quit path (no CLI). Every
-/// other action calls the A3 `icedtea-session` helper, which forwards to
-/// `org.icedtea.Session` over the session bus. The program is the absolute
+/// Each action calls the A3 `icedtea-session` helper, which forwards to
+/// `org.icedtea.Session`, or for `Logout` to the compositor, over the session bus. The program is the absolute
 /// path resolved once by [`session_cli_program`] (falling back to the bare
 /// name only when the binary is not installed), so a privileged action never
 /// depends on the `PATH` in effect at click time.
 #[must_use]
-pub fn power_argv(action: PowerAction) -> Option<(&'static str, &'static [&'static str])> {
-    let program = session_cli_program();
-    match action {
-        PowerAction::Lock => Some((program, &["lock"])),
-        PowerAction::Logout => None,
-        PowerAction::Suspend => Some((program, &["suspend"])),
-        PowerAction::Reboot => Some((program, &["reboot"])),
-        PowerAction::PowerOff => Some((program, &["poweroff"])),
-    }
+pub fn power_argv(action: PowerAction) -> (&'static str, &'static [&'static str]) {
+    let args: &[&str] = match action {
+        PowerAction::Lock => &["lock"],
+        PowerAction::Logout => &["logout"],
+        PowerAction::Suspend => &["suspend"],
+        PowerAction::Reboot => &["reboot"],
+        PowerAction::PowerOff => &["poweroff"],
+    };
+    (session_cli_program(), args)
 }
 
 /// The launcher status line for a failed [`PowerAction`]: it names the
@@ -590,52 +583,122 @@ pub fn power_argv(action: PowerAction) -> Option<(&'static str, &'static [&'stat
 /// never silent (spec §Spawn+power). Tested as a pure mapping, not via exec.
 #[must_use]
 pub fn power_error_message(action: PowerAction, detail: &str) -> String {
-    let name = match action {
-        PowerAction::Lock => "Lock",
-        PowerAction::Logout => "Log out",
-        PowerAction::Suspend => "Suspend",
-        PowerAction::Reboot => "Reboot",
-        PowerAction::PowerOff => "PowerOff",
-    };
+    let name = power_name(action).to_lowercase();
     format!("Could not {name}: {detail}")
 }
 
-/// Run one [`power_argv`] command with an internal ~30s bound, so a slow
-/// or hung helper can never wedge the caller: the child is polled to exit,
-/// killed (and reaped) on timeout, and a timed-out [`std::io::Error`] is
-/// returned.
+/// What the menu calls it, on its button and in its status line.
+pub(crate) fn power_name(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => "Lock",
+        PowerAction::Logout => "Log out",
+        PowerAction::Suspend => "Suspend",
+        PowerAction::Reboot => "Restart",
+        PowerAction::PowerOff => "Shut down",
+    }
+}
+
+/// What to say if there was no answer in time: it is not done any more.
+#[must_use]
+pub fn power_timeout_message(action: PowerAction) -> String {
+    let name = power_name(action).to_lowercase();
+    format!("No answer to {name}. It was given up")
+}
+
+/// What to say if logind has it and does not say, or the daemon has ended with it.
+#[must_use]
+pub fn power_silent_message(action: PowerAction) -> String {
+    let name = power_name(action).to_lowercase();
+    format!("No answer to {name}. It may still happen")
+}
+
+/// What to say if an earlier one of the same kind still waits, as of a key.
+#[must_use]
+pub fn power_earlier_message(action: PowerAction) -> String {
+    let name = power_name(action);
+    format!("{name} was asked for before, and still waits")
+}
+
+/// What to say as long as there is no answer.
+#[must_use]
+pub fn power_waiting_message(action: PowerAction) -> String {
+    let name = power_name(action);
+    format!("{name}: waiting for the session\u{2026}")
+}
+
+/// Run one [`power_argv`] command until it says what it exits with, and why, or does so. It has a
+/// limit of its own, but for a lock. What else it says goes where our own log goes.
+///
+/// It has the user to tell after its answer, and nobody is to wait for that but the thread that
+/// runs it. Without such a thread nothing is asked.
 ///
 /// The sibling view calls this instead of spawning directly, so the
-/// argv contract ([`power_argv`]) and the execution bound live together in
+/// argv contract ([`power_argv`]) and the execution live together in
 /// the unit-testable core.
 pub(crate) fn run_power_command(
     program: &str,
     args: &[&str],
-) -> std::io::Result<std::process::ExitStatus> {
-    use std::time::{Duration, Instant};
-    const BOUND: Duration = Duration::from_secs(30);
-    const POLL: Duration = Duration::from_millis(50);
-    let mut child = std::process::Command::new(program).args(args).spawn()?;
-    let deadline = Instant::now() + BOUND;
-    loop {
-        match child.try_wait()? {
-            Some(status) => return Ok(status),
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("{program} did not exit within {}s", BOUND.as_secs()),
-                ));
-            }
-            None => std::thread::sleep(POLL),
+) -> std::io::Result<(Option<i32>, String)> {
+    let mut command = std::process::Command::new(program);
+    command.args(args).stderr(std::process::Stdio::piped());
+    let program = program.to_string();
+    let (tell, answer) = std::sync::mpsc::channel();
+    let mut run = move |tell: &std::sync::mpsc::Sender<_>| {
+        let mut child = command.spawn()?;
+        let mut said = child.stderr.take().map(std::io::BufReader::new);
+        while let Some(answer) = said.as_mut().and_then(pass_on_until_answered) {
+            let _ = tell.send(Ok(answer));
         }
+        let status = child.wait()?;
+        Ok((status.code(), format!("{program} exited with {status}")))
+    };
+    std::thread::Builder::new()
+        .name("launcher-power-run".into())
+        .spawn(move || {
+            let last = run(&tell);
+            let _ = tell.send(last);
+        })?;
+    answer.recv().map_err(std::io::Error::other)?
+}
+
+/// Write what comes from `said` to our own stderr, until there is the
+/// [answer](SESSION_CLI_ANSWER) or no more.
+fn pass_on_until_answered(said: &mut impl std::io::BufRead) -> Option<(Option<i32>, String)> {
+    let mut line = Vec::new();
+    while said.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        let text = String::from_utf8_lossy(&line);
+        let answer = text.trim_end().strip_prefix(SESSION_CLI_ANSWER);
+        let answer = answer.and_then(|answer| answer.split_once(' ').or(Some((answer, ""))));
+        if let Some((Ok(code), why)) = answer.map(|(code, why)| (code.parse(), why)) {
+            return Some((Some(code), why.to_string()));
+        }
+        let _ = std::io::stderr().write_all(&line);
+        line.clear();
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mutation check: have any of them as it is on the button.
+    #[test]
+    fn an_action_is_in_lower_case_within_a_sentence() {
+        let says = [
+            power_error_message(PowerAction::PowerOff, "no"),
+            power_timeout_message(PowerAction::PowerOff),
+            power_silent_message(PowerAction::Logout),
+            power_earlier_message(PowerAction::Logout),
+        ];
+        let wanted = [
+            "Could not shut down: no",
+            "No answer to shut down. It was given up",
+            "No answer to log out. It may still happen",
+            "Log out was asked for before, and still waits",
+        ];
+        assert_eq!(says, wanted);
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -644,17 +707,22 @@ mod tests {
         DesktopEntry {
             id: id.into(),
             name: name.into(),
+            generic_name: None,
             exec: id.into(),
             icon: None,
             categories: Vec::new(),
             keywords: Vec::new(),
             nodisplay: false,
+            hidden: false,
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
             wm_class: None,
             terminal: false,
             try_exec: None,
-            symlink: false,
+            application: true,
+            mime_types: Vec::new(),
+            autostart: None,
+            image: None,
         }
     }
 
@@ -686,6 +754,41 @@ mod tests {
         assert_eq!(rank(&idx, "fire")[0].name, "x Firefox");
     }
 
+    /// What the menu shows comes before what it does not, the start of a word before any
+    /// middle of one, and only then what is used most.
+    // Mutation checks: have a keyword count as much as a name; go by the use first.
+    #[test]
+    fn rank_prefers_the_name_to_the_keywords() {
+        let mut bulk = entry("Bulk Rename", "thunar-bulk-rename");
+        bulk.keywords = vec!["files".into(), "manager".into()];
+        let mut preferences = entry("Thunar Preferences", "thunar-settings");
+        preferences.keywords = vec!["settings-manager".into()];
+        let idx = DesktopIndex::from_entries(vec![
+            bulk,
+            preferences,
+            entry("Profile editor", "profiles"),
+            entry("Thunar File Manager", "thunar"),
+            entry("icedtea Settings", "org.icedtea.Settings"),
+        ]);
+        let mut used = RecencyStore::default();
+        for id in ["thunar-bulk-rename", "thunar-settings", "profiles"] {
+            used.record(id);
+            used.record(id);
+        }
+        used.record("thunar");
+        let rank = |query: &str| -> Vec<&str> {
+            let all = Matcher::new(&idx).with_recency(&used).rank(query);
+            all.into_iter().map(|app| app.name.as_str()).collect()
+        };
+        assert_eq!(
+            rank("file"),
+            ["Thunar File Manager", "Bulk Rename", "Profile editor"]
+        );
+        assert_eq!(rank("settings"), ["icedtea Settings", "Thunar Preferences"]);
+        // All of its command.
+        assert_eq!(rank("profiles"), ["Profile editor"]);
+    }
+
     #[test]
     fn parse_reads_all_key_types() {
         let e = parse_entry(
@@ -706,9 +809,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_locale_name_wins_over_plain_name() {
-        let e = parse_entry("[Desktop Entry]\nName=Files\nName[de]=Dateien\nExec=files\n").unwrap();
-        assert_eq!(e.name, "Dateien");
+    fn parse_takes_a_name_from_either_key() {
+        let e = parse_entry("[Desktop Entry]\nName[de]=Dateien\nExec=files\n").unwrap();
+        assert_eq!(e.name, "Dateien", "for want of a plain one");
         let e = parse_entry("[Desktop Entry]\nName=Files\nExec=files\n").unwrap();
         assert_eq!(e.name, "Files");
     }
@@ -770,9 +873,10 @@ mod tests {
 
     #[test]
     fn locale_selection_follows_the_documented_precedence_table() {
-        // Rule (entry.rs): exact `$LANG` (full value, then without the
-        // codeset/modifier, then the bare language) → each `$LANGUAGE`
-        // entry in order → first `Name[xx]` in file order → plain `Name`.
+        // Rule (desktop-entry): each `$LANGUAGE` entry in order, then the
+        // locale of messages (each as its full value, then without the
+        // codeset/modifier, then the bare language) → plain `Name` → first
+        // `Name[xx]` in file order.
         let text = "[Desktop Entry]\nName=Files\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n";
         let plain = "[Desktop Entry]\nName=Files\nExec=files\n";
         let locale = |lang: Option<&str>, language: &[&str]| Locale {
@@ -799,15 +903,22 @@ mod tests {
                 "Dateien",
             ),
             (
-                "no exact match anywhere falls back to the first variant",
-                Some(locale(Some("es"), &[])),
+                "LANGUAGE is before LANG, and of a country is its language",
+                Some(locale(Some("de_DE.UTF-8"), &["fr_CH"])),
                 text,
                 "Fichiers",
             ),
             (
-                "no locale falls back to the first variant",
-                None,
+                "no exact match anywhere falls back to plain Name",
+                Some(locale(Some("es"), &[])),
                 text,
+                "Files",
+            ),
+            ("no locale falls back to plain Name", None, text, "Files"),
+            (
+                "an empty plain Name is none: the first variant that says one",
+                Some(locale(Some("es"), &[])),
+                "[Desktop Entry]\nName[it]=\nName=\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n",
                 "Fichiers",
             ),
             (
@@ -821,22 +932,6 @@ mod tests {
             let e = parse_entry_with_id_and_locale("files", input, loc.as_ref()).unwrap();
             assert_eq!(e.name, *expected, "{desc}");
         }
-    }
-
-    #[test]
-    fn locale_falls_back_to_first_variant_then_plain_name() {
-        let text = "[Desktop Entry]\nName=Files\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n";
-        let es = Locale {
-            lang: Some("es".into()),
-            language: vec![],
-        };
-        let e = parse_entry_with_id_and_locale("files", text, Some(&es)).unwrap();
-        assert_eq!(e.name, "Fichiers", "no exact match: first variant wins");
-        let e = parse_entry_with_id_and_locale("files", text, None).unwrap();
-        assert_eq!(e.name, "Fichiers", "no locale: first variant wins");
-        let plain = "[Desktop Entry]\nName=Files\nExec=files\n";
-        let e = parse_entry_with_id_and_locale("files", plain, Some(&es)).unwrap();
-        assert_eq!(e.name, "Files");
     }
 
     #[test]
@@ -1194,11 +1289,12 @@ mod tests {
     fn power_argv_matches_the_session_cli_contract() {
         for (action, subcommand) in [
             (PowerAction::Lock, "lock"),
+            (PowerAction::Logout, "logout"),
             (PowerAction::Suspend, "suspend"),
             (PowerAction::Reboot, "reboot"),
             (PowerAction::PowerOff, "poweroff"),
         ] {
-            let (program, args) = power_argv(action).expect("a session-CLI invocation");
+            let (program, args) = power_argv(action);
             assert_eq!(
                 args,
                 [subcommand].as_slice(),
@@ -1214,11 +1310,6 @@ mod tests {
                  or the bare name when not, got {program:?}"
             );
         }
-        assert_eq!(
-            power_argv(PowerAction::Logout),
-            None,
-            "logout takes the compositor quit path, never a shell-out"
-        );
     }
 
     /// The resolution rule: the first executable of the name wins, an
@@ -1258,17 +1349,14 @@ mod tests {
     #[test]
     fn power_error_names_the_action_and_the_cause() {
         for (action, name) in [
-            (PowerAction::Lock, "Lock"),
-            (PowerAction::Logout, "Log out"),
-            (PowerAction::Suspend, "Suspend"),
-            (PowerAction::Reboot, "Reboot"),
-            (PowerAction::PowerOff, "PowerOff"),
+            (PowerAction::Lock, "lock"),
+            (PowerAction::Logout, "log out"),
+            (PowerAction::Suspend, "suspend"),
+            (PowerAction::Reboot, "restart"),
+            (PowerAction::PowerOff, "shut down"),
         ] {
             let msg = power_error_message(action, "permission denied");
-            assert!(
-                msg.contains(name) && msg.contains("permission denied"),
-                "{action:?}: status line must name the action and the cause, got {msg:?}"
-            );
+            assert_eq!(msg, format!("Could not {name}: permission denied"));
         }
     }
 
@@ -1290,14 +1378,6 @@ mod tests {
     }
 
     #[test]
-    fn default_dirs_lists_the_two_xdg_locations_user_first() {
-        let dirs = default_dirs();
-        assert_eq!(dirs.len(), 2);
-        assert!(dirs[0].ends_with(".local/share/applications"));
-        assert!(dirs[1].ends_with("usr/share/applications"));
-    }
-
-    #[test]
     fn a_taskbar_pin_owns_windows_by_id_or_startup_wm_class() {
         let dir = tmpdir();
         std::fs::write(
@@ -1311,6 +1391,7 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(pins.len(), 1, "an uninstalled app has no button");
+        assert_eq!(pins[0].name, "Code", "not its id");
         for app_id in ["code", "Code", "Code-URL"] {
             assert!(pins[0].owns(app_id), "{app_id}");
         }
@@ -1331,8 +1412,22 @@ mod tests {
         write("terminal", "Terminal=true\n");
         write("missing", "TryExec=icedtea-no-such-binary\n");
         write("odd name", "");
+        write("odd\nname", "");
         std::os::unix::fs::symlink(dir.join("plain.desktop"), dir.join("link.desktop")).unwrap();
-        let ids = ["plain", "terminal", "missing", "odd name", "link"].map(String::from);
+        write("other", "");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o666);
+        std::fs::set_permissions(dir.join("other.desktop"), mode).unwrap();
+        std::os::unix::fs::symlink(dir.join("other.desktop"), dir.join("bad.desktop")).unwrap();
+        let ids = [
+            "plain",
+            "terminal",
+            "missing",
+            "odd name",
+            "odd\nname",
+            "link",
+            "bad",
+        ]
+        .map(String::from);
         let pins = resolve_taskbar_pins(&ids, std::slice::from_ref(&dir));
         let index = DesktopIndex::from_entries(DesktopIndex::scan(std::slice::from_ref(&dir)));
         let launchable = ids
@@ -1341,7 +1436,11 @@ mod tests {
             .collect::<Vec<_>>();
         std::fs::remove_dir_all(&dir).unwrap();
         let pinned: Vec<&str> = pins.iter().map(|pin| pin.id.as_str()).collect();
-        assert_eq!(pinned, ["plain"]);
-        assert_eq!(launchable, ["plain"], "the index agrees");
+        assert_eq!(pinned, ["plain", "terminal", "odd name", "link"]);
+        assert_eq!(
+            launchable,
+            ["plain", "terminal", "odd name", "link"],
+            "the index agrees"
+        );
     }
 }

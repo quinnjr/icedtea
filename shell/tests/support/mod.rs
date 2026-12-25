@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 use icedtea_contract::{
     ClipEntry, ClipKind, Rectangle, Snapshot, WindowId, WindowInfo, WorkspaceInfo,
 };
-use icedtea_harness::{CapturedFrame, Compositor, ScreencopyClient, VirtualPointerClient};
+use icedtea_harness::{
+    CapturedFrame, Compositor, OutputChange, OutputManagerClient, ScreencopyClient,
+    VirtualPointerClient,
+};
 use icedtea_shell::clip_client::ClipCommands;
 use icedtea_shell::compositor_client::CompositorCommands;
 use icedtea_shell::panel::{self, Msg, PanelModel};
@@ -68,7 +71,7 @@ const POLL: Duration = Duration::from_millis(50);
 /// `shell/src/launcher_view.rs`'s unit tests, `shell/src/panel.rs`'s unit
 /// tests — threading genuinely differs, so no structural unification).
 /// Each must implement every `CompositorCommands` method: `focus_window`,
-/// `close_window`, `set_workspace`, `spawn_app`, `quit`.
+/// `close_window`, `set_workspace`, `spawn_app`.
 #[derive(Clone, Default)]
 pub struct MockWm {
     pub calls: Arc<Mutex<Vec<(String, u32)>>>,
@@ -99,13 +102,6 @@ impl CompositorCommands for MockWm {
             .lock()
             .expect("wm spawn calls")
             .push(app_id.to_string());
-        true
-    }
-    fn quit(&self) -> bool {
-        self.calls
-            .lock()
-            .expect("wm calls")
-            .push(("quit".into(), 0));
         true
     }
 }
@@ -173,11 +169,61 @@ impl Drop for TempDir {
     }
 }
 
+/// Wait until `commits` has stood still for much longer than a frame takes, and
+/// return it.
+///
+/// How long that is is measured, as a debug build can take seconds to paint the
+/// launcher: a pause between two frames is not the end of them.
+///
+/// # Panics
+///
+/// If it never does: whatever counts there repaints with nothing to show.
+#[must_use]
+pub fn settled(commits: &AtomicU64) -> u64 {
+    let start = Instant::now();
+    let (mut seen, mut at) = (commits.load(Ordering::Relaxed), start);
+    let mut slowest = Duration::from_millis(200);
+    loop {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = commits.load(Ordering::Relaxed);
+        if now != seen {
+            slowest = slowest.max(at.elapsed());
+            (seen, at) = (now, Instant::now());
+        } else if seen > 0 && at.elapsed() > slowest * 3 {
+            return seen;
+        }
+        assert!(
+            start.elapsed() < timeout() * 2,
+            "still committing: {seen} so far"
+        );
+    }
+}
+
+/// Wait for a commit past the `before` there were, then until it is settled:
+/// for something that changes what is shown, which a busy host may take longer
+/// to get to than [`settled`] waits for another frame.
+///
+/// # Panics
+///
+/// If nothing is committed, or it never settles.
+#[must_use]
+pub fn settled_past(commits: &AtomicU64, before: u64) -> u64 {
+    let start = Instant::now();
+    while commits.load(Ordering::Relaxed) == before {
+        assert!(start.elapsed() < timeout(), "nothing was committed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    settled(commits)
+}
+
 /// One compositor, one running panel, one pointer and one screencopy client.
 pub struct Panel {
     pub wm: MockWm,
     pub clip: MockClip,
+    /// How many clicks on the clipboard button the panel has heard of.
+    clip_clicks: Arc<AtomicU64>,
     tx: InboxSender<Msg>,
+    commits: Arc<AtomicU64>,
     pointer: VirtualPointerClient,
     screencopy: ScreencopyClient,
     report: PathBuf,
@@ -203,7 +249,23 @@ impl Panel {
     /// never publishes its first report.
     #[must_use]
     pub fn spawn(theme: Theme) -> Panel {
+        Self::spawn_scaled(theme, 1.0)
+    }
+
+    /// [`Self::spawn`], on an output of that scale.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::spawn`] does.
+    #[must_use]
+    pub fn spawn_scaled(theme: Theme, scale: f64) -> Panel {
         let compositor = Compositor::spawn();
+        let _ = compositor.output_size();
+        if scale != 1.0 {
+            let socket = &compositor.socket;
+            let name = &OutputManagerClient::outputs(socket)[0].name;
+            OutputManagerClient::apply(socket, name, OutputChange::Scale(scale));
+        }
         // The panel connects by the compositor's *absolute* socket path, not
         // by a bare `$WAYLAND_DISPLAY` name resolved against the process
         // environment. That path already lives under the harness's private
@@ -223,10 +285,12 @@ impl Panel {
 
         let wm = MockWm::default();
         let clip = MockClip::default();
-        let (handshake_tx, handshake_rx) = mpsc::channel::<InboxSender<Msg>>();
+        let (handshake_tx, handshake_rx) = mpsc::channel::<(InboxSender<Msg>, Arc<AtomicU64>)>();
 
         let thread_wm = wm.clone();
         let thread_clip = clip.clone();
+        let clip_clicks = Arc::<AtomicU64>::default();
+        let clicked = Arc::clone(&clip_clicks);
         let thread_report = report.clone();
         let panel_thread = std::thread::spawn(move || {
             let window = match icedtea_ui::window::Window::open_at_path(
@@ -245,7 +309,7 @@ impl Panel {
             };
             let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
             let width_tx = tx.clone();
-            if handshake_tx.send(tx).is_err() {
+            if handshake_tx.send((tx, window.commits())).is_err() {
                 return;
             }
             let model = PanelModel::new(
@@ -265,7 +329,13 @@ impl Panel {
             // The popover's own probe lines go beside the probe report (which
             // `App::run` owns, append-only, for the window's own lines).
             let popup_report = thread_report.with_extension("popups");
-            let _ = App::new(model, panel::update, panel::view)
+            let update = move |model: &mut PanelModel, msg: Msg| {
+                if matches!(msg, Msg::ClipButtonClicked) {
+                    clicked.fetch_add(1, Ordering::SeqCst);
+                }
+                panel::update(model, msg)
+            };
+            let _ = App::new(model, update, panel::view)
                 .with_inbox(inbox)
                 .on_popup(|ev| match ev {
                     PopupEvent::Opened(key) => Some(Msg::PopoverOpened(key)),
@@ -283,7 +353,7 @@ impl Panel {
                 .run(window);
         });
 
-        let tx = handshake_rx
+        let (tx, commits) = handshake_rx
             .recv_timeout(timeout())
             .expect("the panel never opened its window");
         let screencopy = ScreencopyClient::spawn(&socket);
@@ -292,7 +362,9 @@ impl Panel {
         let mut panel = Panel {
             wm,
             clip,
+            clip_clicks,
             tx,
+            commits,
             pointer,
             screencopy,
             report,
@@ -305,7 +377,17 @@ impl Panel {
             _panel: panel_thread,
             compositor,
         };
-        let _ = panel.wait_for("alloc bar ");
+        // Settled, not merely shown: the first frame lays the bar out before
+        // it knows how wide the output is, and a gate that reads a button's
+        // place from that one clicks where the button no longer is.
+        panel.wait_until(
+            |lines| {
+                let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+                bar.and_then(|line| line.split_whitespace().nth(4)?.parse::<f32>().ok())
+                    .is_some_and(|width| (width - output.0 as f32).abs() <= 2.0)
+            },
+            "the bar spanned the output",
+        );
 
         // The panel's own chrome colour, sampled *inside* the layer surface —
         // never a point outside it. `output.0 - 3, output.1 - 3` (the bottom
@@ -339,6 +421,12 @@ impl Panel {
         panel.background =
             pixel(&frame, sample_x, sample_y).expect("the background probe is inside the frame");
         panel
+    }
+
+    /// How many buffers the panel has committed.
+    #[must_use]
+    pub fn commits(&self) -> &AtomicU64 {
+        &self.commits
     }
 
     /// Push a message onto the panel's inbox — what a D-Bus worker does.
@@ -552,26 +640,41 @@ impl Panel {
         panic!("{what} within 3 click attempts");
     }
 
-    /// Click the clipboard button until its popover shows `row`, for the same
-    /// reason as [`click_until_calls`](Self::click_until_calls).
+    /// Click the clipboard button and wait until its popover shows `row`.
+    ///
+    /// A click can miss, for the same reason as in
+    /// [`click_until_calls`](Self::click_until_calls), but only one that did is
+    /// made again: a long history takes seconds to draw, and a second click
+    /// would close it.
     ///
     /// # Panics
     ///
     /// If no attempt opens it within budget.
     pub fn open_clipboard(&mut self, row: &str) {
-        let prefix = format!("popup {row} ");
+        // The bar moves its buttons once, when it learns the output's width.
+        let width = self.output.0 as f32;
+        self.wait_until(
+            |lines| {
+                let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+                bar.and_then(|l| l.split_whitespace().nth(4)?.parse::<f32>().ok())
+                    .is_some_and(|w| (w - width).abs() <= 2.0)
+            },
+            "the bar spans the output",
+        );
+        let before = self.clip_clicks.load(Ordering::SeqCst);
         for _ in 0..3 {
             let (x, y) = self.point("clip");
             self.click(x, y);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + timeout();
             while Instant::now() < deadline {
-                if self.popup_report().iter().any(|l| l.starts_with(&prefix)) {
+                if self.clip_clicks.load(Ordering::SeqCst) > before {
+                    self.wait_for(&format!("popup {row} "));
                     return;
                 }
                 std::thread::sleep(POLL);
             }
         }
-        panic!("the popover did not show {row} within 3 click attempts");
+        panic!("no click reached the clipboard button within 3 attempts");
     }
 
     /// The `ClipCommands` counterpart.
@@ -704,6 +807,24 @@ impl Panel {
         self.pointer.frame();
         self.pointer.pump();
         std::thread::sleep(Duration::from_millis(25));
+        self.pointer.pump();
+    }
+
+    /// Rest the pointer on a point of the output.
+    pub fn hover(&mut self, x: i32, y: i32) {
+        let (w, h) = self.output;
+        self.pointer
+            .motion_absolute(f64::from(x), f64::from(y), w, h);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
+    /// Turn the wheel by one notch, down, over a point of the output.
+    pub fn wheel(&mut self, x: i32, y: i32) {
+        self.hover(x, y);
+        std::thread::sleep(Duration::from_millis(100));
+        self.pointer.axis_discrete(0, 1);
+        self.pointer.frame();
         self.pointer.pump();
     }
 
@@ -887,4 +1008,20 @@ pub fn clip_entry(id: u64, preview: &str) -> ClipEntry {
         pinned: false,
         source_app: None,
     }
+}
+
+/// Write `frame` to `path` as a picture that ImageMagick reads.
+///
+/// # Panics
+///
+/// If it cannot be written.
+pub fn write_ppm(frame: &CapturedFrame, path: &Path) {
+    let mut out = format!("P6 {} {} 255\n", frame.width, frame.height).into_bytes();
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            let (r, g, b) = pixel(frame, x, y).unwrap_or_default();
+            out.extend([r, g, b]);
+        }
+    }
+    std::fs::write(path, out).expect("write the picture");
 }

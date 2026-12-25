@@ -28,12 +28,22 @@ One new surface in the existing shell process (the panel's own pattern:
   (the default), top-left when `top`. `Layer::Top`, no exclusive zone
   (overlay — never pushes windows around).
 - **Focus:** takes keyboard focus on open; closes on Escape, on
-  successful launch, or on Start-button toggle. There is deliberately no
-  close-on-focus-loss path: as an exclusive-keyboard layer-shell surface
-  the launcher receives no focus-loss event a client can observe, so
-  focus loss cannot be a close trigger. A compositor-driven unmap or
-  kill is covered by the supervisor's done-channel reap, which frees the
-  menu slot exactly as a self-dismissal would.
+  successful launch, on Start-button toggle, and on a press anywhere
+  else. As an exclusive-keyboard layer-shell surface the launcher
+  receives no focus-loss event a client can observe, so the compositor
+  tells of the press: it emits `PressedOutside` for a pointer button that
+  goes down on a window or the empty desktop, on any output, and the
+  panel closes the menu. The press does what it does besides. The bar is
+  the shell's own, and closes the menu itself for a press anywhere on it
+  but the Start button, whose click toggles. A press on a notification
+  card, on a panel of another program above the windows (a dock, an
+  on-screen keyboard: `wlr` does not say whose a layer surface is) or on
+  the words of an input method leaves the menu open, and so do the wheel
+  and a drag that begins in the menu. A touch outside does not
+  close it yet: `wlr` does not say where a touch was. A
+  compositor-driven unmap or kill is covered by the supervisor's
+  done-channel reap, which frees the menu slot exactly as a
+  self-dismissal would.
 - **Start button:** joins the bar's left end and toggles the launcher.
   The bar keeps its existing rest-state gates; the launcher gets its own
   open/closed/rest gates.
@@ -53,16 +63,20 @@ never its own setting. One knob, two surfaces follow.
 ## Index + stores
 
 - **Index:** XDG `.desktop` scan (system + user dirs), honoring
-  `NoDisplay`, `OnlyShowIn`/`NotShowIn`, localized `Name`,   `Exec`
+  `NoDisplay`, `OnlyShowIn`/`NotShowIn`, `Hidden`, `Type`, localized `Name`, `Exec`
   (field codes stripped for display via the shell's `display_exec`;
   verified against the compositor lookup path — `lookup_app_exec`
   strips field codes via `strip_exec_field_codes` before spawn,
   mirroring the display rule with `%%` unescaped),
-  `Icon`, `Categories`. Rescanned on open with an mtime cache so
+  `Icon`, `Categories`. Rescanned on open with a cache (by `icedtea_desktop_entry::fingerprint`) so
   steady-state opens do no I/O.
-- **Matcher:** fuzzy match over name + keywords + exec basename;
-  Lucene-style scoring is overkill — substring + word-boundary +
-  prefix bonuses, ranked with recent/frequent as tiebreak signal.
+- **Matcher:** fuzzy match over name + generic name + keywords + exec
+  basename; Lucene-style scoring is overkill. In this order: all of the
+  name or of the command (without arguments; its version does not count),
+  the start of the name, the start of a word in it, all of a keyword or
+  the generic name, some of one or of the command, the middle of a word;
+  ranked with recent/frequent as tiebreak signal. Files go by their name
+  in the same way, and come after the apps of the same rank.
 - **Stores** (config schema additions beside `bar_position`):
   pinned app-id list (ordered), tile groups (ordered ids + sizes),
   recency/frequency counts (capped, pruned).
@@ -137,7 +151,7 @@ a D-Bus method, a config table, or a dependency, and pin/unpin is untouched.
 A minimal seam: `launcher::provider::SearchProvider` (`kind` + `search`) over
 `SearchResult { kind, id, title, subtitle, score, weight }`, with
 `ProviderKind = App | Settings | File` and a pure `rank_results` that sorts by
-score desc, weight desc, kind tie-rank (App, Settings, File), then
+score desc, files last, weight desc, kind tie-rank (App, Settings, File), then
 case-insensitive title, then id — so every provider merges into one
 deterministic ranked list. A non-empty search query renders that list in the
 All pane; the pinned rail and tiles stay app-only.
@@ -197,7 +211,7 @@ at equal count; a stale single-use decays to 0) and the matcher ordering.
   word-boundary bonuses, recency tiebreak, and a ranking unit-test
   corpus drawn from the real system set.
 - **Stale index** — apps installed while the shell runs. Mitigation:
-  mtime-gated rescan on every open (cheap when nothing changed).
+  fingerprint-gated rescan on every open (cheap when nothing changed).
 - **Power-row failure modes** — `icedtea-session` absent, or the
   session daemon unreachable / logind refusing.
   Mitigation: failure as status line, never silent.

@@ -2,6 +2,7 @@
 name = "icedtea-shell"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
@@ -21,9 +22,18 @@ jiff.workspace = true
 unicode-width = "0.2.3"
 
 [dev-dependencies]
+tempfile = "3"
+# A descriptor for a helper to inherit (`tests/icon_helper.rs`).
+rustix = "1.1.7"
 icedtea-harness = { path = "../harness" }
+# Its service on the bus, for the shell to hear the harness's compositor.
+icedtea-compositor = { path = "../compositor" }
+# The table of app icons the taskbar and the Start menu are tested against.
+icedtea-icons = { path = "../icons" }
 icedtea-clipboard = { path = "../clipboard" }
 icedtea-notifications = { path = "../notifications" }
+# Its warnings, which have to fit on a card.
+icedtea-session = { path = "../session" }
 serde.workspace = true
 # The page table and app id in `launcher::provider` mirror this crate; the
 # `settings_pages_and_app_id_stay_in_sync_with_icedtea_settings` test is the

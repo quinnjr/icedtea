@@ -10,7 +10,7 @@ use crate::css::cascade::CompiledSheet;
 use crate::css::computed::ResolveEnv;
 use crate::css::node::Node;
 use crate::dnd::{DragOutcome, DragPayload, DragSession, DragTransition, SeatDragRequest};
-use crate::icons::IconTheme;
+use crate::icons::{IconEnv, IconTheme};
 use crate::layout::{Container, LayoutError, LayoutTree, Measure};
 use crate::paint::{ImageCache, PaintCx};
 use crate::text::FontDatabase;
@@ -28,6 +28,8 @@ use crate::window::pointer::{ImplicitGrab, hit_chain};
 use crate::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use crate::window::selection::Clipboard;
 use crate::window::{InputEvent, SurfaceError, SurfaceTarget};
+
+mod tooltip;
 
 /// The borrows one dispatch pass needs, minus the per-node ones.
 pub struct Dispatch<'a, Msg> {
@@ -178,6 +180,8 @@ fn fire_pointer_handlers<Msg: Clone + 'static>(
 
 /// The focus half of [`fire_pointer_handlers`]: `on_focus_in`/`on_focus_out`,
 /// on the node the focus moved to or from and on every container around it.
+/// `on_hover` rides along for the same reason: the pointer entering or leaving
+/// a node reaches every container around it, whatever its controllers do.
 fn fire_focus_handlers<Msg: Clone + 'static>(
     event: &Event,
     handlers: &Handlers<Msg>,
@@ -185,13 +189,15 @@ fn fire_focus_handlers<Msg: Clone + 'static>(
     match event {
         Event::FocusIn { .. } => handlers.fire_unit(EventKind::FocusIn),
         Event::FocusOut => handlers.fire_unit(EventKind::FocusOut),
+        Event::PointerEnter { .. } => handlers.fire_bool(EventKind::Hover, true),
+        Event::PointerLeave => handlers.fire_bool(EventKind::Hover, false),
         _ => None,
     }
 }
 
 /// The point `event` carries, in the node's own border-box space, if it
 /// carries one at all.
-fn event_local(event: &Event) -> Option<(f32, f32)> {
+pub(crate) fn event_local(event: &Event) -> Option<(f32, f32)> {
     match event {
         Event::PointerEnter { local } | Event::PointerMotion { local } => Some(*local),
         Event::PointerDown { local, .. } | Event::PointerUp { local, .. } => Some(*local),
@@ -239,6 +245,8 @@ fn deliver_reporting<Msg: Clone + 'static>(
     }
     let mut out = Vec::new();
     let mut handled = false;
+    // How many nodes, from the root, a taken release has yet to reach.
+    let mut unreleased = 0;
     let last = path.len() - 1;
     // P0-D8's bubble pass, and the capture pass before it, hand the *same*
     // `Event` to every node on the path — and `local` is relative to the node
@@ -286,6 +294,9 @@ fn deliver_reporting<Msg: Clone + 'static>(
                 node: own,
                 ..
             } = instance;
+            if phase == Phase::Capture && !controller.captures(event) {
+                continue;
+            }
             let mut ecx = EventCx {
                 node: own,
                 handlers,
@@ -325,9 +336,21 @@ fn deliver_reporting<Msg: Clone + 'static>(
             // the target and a handled target never lets it bubble.
             if ecx.handled && !matches!(event, Event::PointerCancel) {
                 handled = true;
+                let release = matches!(event, Event::PointerUp { button, .. }
+                    if *button == crate::window::layer::BTN_LEFT);
+                if release && phase != Phase::Capture {
+                    unreleased = index;
+                }
                 break 'phases;
             }
         }
+    }
+    // The nodes a taken release never bubbled to may have seen its press (a
+    // button holding a label whose link was clicked): the press is over for
+    // them too.
+    if unreleased > 0 {
+        let (msgs, _) = deliver_reporting(roots, &path[..unreleased], &Event::PointerCancel, cx);
+        out.extend(msgs);
     }
     (out, handled)
 }
@@ -500,6 +523,14 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
+impl AppError {
+    /// See [`SurfaceError::is_disconnect`].
+    #[must_use]
+    pub fn is_disconnect(&self) -> bool {
+        matches!(self, Self::Surface(err) if err.is_disconnect())
+    }
+}
+
 impl From<SurfaceError> for AppError {
     fn from(value: SurfaceError) -> Self {
         AppError::Surface(value)
@@ -597,6 +628,10 @@ pub struct App<M, Msg> {
     /// launcher surface boot sets this (via
     /// [`App::with_autofocus_first`]).
     autofocus_first: bool,
+    /// The node autofocus prefers, from [`App::with_autofocus_id`].
+    autofocus_id: Option<Rc<str>>,
+    /// Opt-in, see [`App::with_root_width_capped`].
+    root_width_capped: bool,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
     /// Observes the live window once per rendered frame (M5-D5's `on_frame`).
@@ -605,6 +640,10 @@ pub struct App<M, Msg> {
         reason = "one boxed closure, at most one per app"
     )]
     frame_hook: Option<Box<dyn FnMut(&crate::window::Window)>>,
+    /// Whether the compositor's shortcuts are for the app, as the model is.
+    shortcuts_hook: Option<fn(&M) -> bool>,
+    /// Where Tab goes on from, if not from the focus. See [`App::with_tab_from`].
+    tab_hook: Option<fn(&M) -> Option<String>>,
     /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
     /// threshold is offered to it and, on [`crate::dnd::SeatDragResult::Accepted`],
     /// the compositor owns the rest of the drag. `None` (the default, and
@@ -631,6 +670,15 @@ struct Runtime<Msg> {
     focus: FocusRing,
     grab: ImplicitGrab,
     hovered: Option<Node>,
+    /// `hovered` and its ancestors as they were when the pointer entered it,
+    /// outermost first: when it leaves the tree, the ones still in it are
+    /// owed the leave ([`leaving`]).
+    hovered_path: Vec<Node>,
+    /// The path to the node the pointer's grab began on, for when that node goes
+    /// while the button is down.
+    grab_path: Vec<Node>,
+    /// Whether the pointer is on the surface, over a node or not.
+    pointer_inside: bool,
     /// The node the last `Event::FocusIn` was delivered to.
     ///
     /// `FocusRing` records who holds the focus but not that the change has
@@ -673,6 +721,8 @@ struct Runtime<Msg> {
     /// where that payload is built and kept: without it the command opened a
     /// surface and dropped the view (contract §10 P5-D34).
     popups: Vec<PopupSurface<Msg>>,
+    /// The hover tooltip.
+    tip: tooltip::Tip<Msg>,
     /// The next offscreen [`PopupKey`] to mint. A windowed run takes its keys
     /// from `Window::open_popup` instead.
     next_popup_key: u64,
@@ -687,6 +737,10 @@ struct Runtime<Msg> {
     /// C4 opt-in, copied from [`App::with_autofocus_first`]: whether the
     /// `KeyboardEnter`-when-empty arm below may focus the first widget.
     autofocus_first: bool,
+    /// The node autofocus prefers, from [`App::with_autofocus_id`].
+    autofocus_id: Option<Rc<str>>,
+    /// The node that Tab goes on from, as [`App::with_tab_from`] has it now.
+    tab_from: Option<String>,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
 }
@@ -743,7 +797,7 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
     fn measure(
         &mut self,
         node: &Node,
-        _style: &crate::css::computed::ComputedStyle,
+        style: &crate::css::computed::ComputedStyle,
         known: taffy::Size<Option<f32>>,
         available: taffy::Size<taffy::AvailableSpace>,
     ) -> taffy::Size<f32> {
@@ -768,11 +822,11 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
             .iter_mut()
             .find_map(|root| root.find_mut(node))
         {
-            Some(instance) => instance.controller.measure(room, &mut cx),
+            Some(instance) => instance.controller.measure_styled(room, style, &mut cx),
             // No instance owns this node: a recycling view's pooled row, which
             // is a bare `Node` by design. Its text lives on the row-binding
             // side table instead (`widgets::measure_row`).
-            None => crate::widgets::measure_row(node, room, &mut cx),
+            None => crate::widgets::measure_row(node, style, room, &mut cx),
         };
         match measured {
             Some((w, h)) => taffy::Size {
@@ -806,7 +860,22 @@ impl<Msg: Clone + 'static> NodePainter for ControllerPainter<'_, Msg> {
             .iter_mut()
             .find_map(|root| root.find_mut(node))
         {
-            Some(instance) => instance.controller.paint(canvas, alloc, style, cx),
+            Some(instance) => {
+                let drew = instance.controller.paint(canvas, alloc, style, cx);
+                let shown = node
+                    .states()
+                    .contains(crate::css::node::PseudoStates::FOCUS)
+                    && node.tree_focus_visible();
+                let ring = if shown {
+                    instance.controller.focus_ring(alloc)
+                } else {
+                    None
+                };
+                if let Some(ring) = ring {
+                    crate::paint::outline::paint_focus_ring(canvas, ring, style, cx);
+                }
+                drew || ring.is_some()
+            }
             // A pooled row, for `ControllerMeasure::measure`'s reason.
             None => crate::widgets::paint_row(node, canvas, alloc, style, cx),
         }
@@ -833,7 +902,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             popup_hook: None,
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
+            shortcuts_hook: None,
+            tab_hook: None,
             autofocus_first: false,
+            autofocus_id: None,
+            root_width_capped: false,
             press_dismisses_popups: false,
             drag_seat: None,
         }
@@ -919,6 +992,23 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         self
     }
 
+    /// Have the keys that are shortcuts of the compositor's while `wanted` says so, and the window
+    /// has the keyboard ([`crate::window::Window::keep_shortcuts`]).
+    #[must_use]
+    pub fn with_shortcuts_while(mut self, wanted: fn(&M) -> bool) -> Self {
+        self.shortcuts_hook = Some(wanted);
+        self
+    }
+
+    /// Have Tab go on, or back, from the node of the id that `from` tells rather than from the
+    /// one with the focus: for a search box that keeps the focus while the arrow keys go through
+    /// what is found. If that leads to the one with the focus, it hears again that it has it.
+    #[must_use]
+    pub fn with_tab_from(mut self, from: fn(&M) -> Option<String>) -> Self {
+        self.tab_hook = Some(from);
+        self
+    }
+
     /// Write `probe <label> <x> <y>` and `alloc <id> <x> <y> <w> <h>` lines to
     /// `path`, once per frame in which they change.
     ///
@@ -931,6 +1021,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         self
     }
 
+    /// Opt in to a root exactly as wide as the surface: content wider than it
+    /// wraps or ellipsizes inside instead of widening the layout (see
+    /// [`crate::layout::LayoutTree::set_root_width_capped`] for why it is
+    /// not the default). The notification stack sets it; its cards must fit.
+    #[must_use]
+    pub fn with_root_width_capped(mut self, on: bool) -> Self {
+        self.root_width_capped = on;
+        self
+    }
+
     /// Opt in to open-time focus landing: a `KeyboardEnter` that finds an
     /// empty focus ring focuses the first focusable node in reading order,
     /// so typing reaches (e.g.) the launcher's search box with no prior
@@ -940,6 +1040,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_autofocus_first(mut self, on: bool) -> Self {
         self.autofocus_first = on;
+        self
+    }
+
+    /// [`App::with_autofocus_first`], landing on the focusable node named
+    /// `id` rather than the first one: for a surface whose main widget is
+    /// not first in reading order (the launcher's search box, after its
+    /// rail). While no such node is laid out, the first one takes it.
+    #[must_use]
+    pub fn with_autofocus_id(mut self, id: &str) -> Self {
+        self.autofocus_first = true;
+        self.autofocus_id = Some(Rc::from(id));
         self
     }
 
@@ -1011,7 +1122,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // Same body as `run`'s per-frame pass, minus the surface: build the
         // view from the model, reconcile it into instances, restyle the
         // whole tree, then lay out against `size` as the available space.
-        let App { model, view, .. } = self;
+        let App {
+            model,
+            view,
+            root_width_capped,
+            ..
+        } = self;
         let env = ResolveEnv::default();
         let root = Node::with_classes(Kind::Window.css_name(), Kind::Window.base_classes());
         let mut instances: Vec<Instance<Msg>> = Vec::new();
@@ -1019,6 +1135,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut styles = StyleMap::new();
         let mut anims = Animations::new();
         let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(root_width_capped);
         {
             let mut cx = BuildCx {
                 sheet: &sheet,
@@ -1161,7 +1278,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             .take()
             .unwrap_or_else(|| CompiledSheet::compile(crate::BUNDLED_ADWAITA_LIGHT));
         let mut fonts = self.fonts.take().unwrap_or_default();
-        let mut icons = self.icons.take().unwrap_or_else(IconTheme::from_env);
+        // No frame comes after the last one: icons are drawn on the spot.
+        let mut icons = self
+            .icons
+            .take()
+            .unwrap_or_else(|| IconTheme::from_icon_env(&IconEnv::from_env()));
         let mut clipboard = Clipboard::offscreen();
         let dyn_clock: Rc<dyn Clock> = clock.clone();
 
@@ -1173,12 +1294,19 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             styles: StyleMap::new(),
             anims: Animations::new(),
             containers: HashMap::new(),
-            layout: LayoutTree::new(),
+            layout: {
+                let mut layout = LayoutTree::new();
+                layout.set_root_width_capped(self.root_width_capped);
+                layout
+            },
             focus: <FocusRing as Default>::default(),
             grab: ImplicitGrab::default(),
             dnd: None,
             seat: self.drag_seat.take(),
             hovered: None,
+            hovered_path: Vec::new(),
+            grab_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -1193,8 +1321,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
+            autofocus_id: self.autofocus_id.clone(),
+            tab_from: None,
             press_dismisses_popups: self.press_dismisses_popups,
         };
 
@@ -1237,6 +1368,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 ScriptStep::Capture => capture = true,
                 ScriptStep::Message(msg) => rt.queue.push_back(msg),
                 ScriptStep::Event(ev) => {
+                    rt.tip.on_input(&ev);
                     if let InputEvent::PopupDone(key) = &ev {
                         close_popup(&mut rt, *key);
                         if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(*key)) {
@@ -1308,6 +1440,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         positioner,
                         view,
                     } => {
+                        rt.tip.hide();
                         let key = PopupKey(rt.next_popup_key);
                         rt.next_popup_key += 1;
                         let root = Node::with_classes("popup", &["background"]);
@@ -1375,6 +1508,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 &dyn_clock,
                 &mut surface,
             )?;
+            let theme = tooltip::Theme {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &dyn_clock,
+            };
+            tooltip::update_offscreen(&mut rt, &mut surface, size, theme)?;
 
             if capture {
                 frames.frames.push(read_rgba(&surface, size));
@@ -1598,6 +1738,35 @@ fn open_popup<Msg: Clone + 'static>(
             .allocation(node)
             .map_or(positioner.anchor_rect, |a| a.border_box),
     };
+    // The compositor places the real surface from the positioner's gravity;
+    // offscreen there is no compositor, so this is the one placement a menu
+    // positioner always means -- under the anchor's bottom-left corner.
+    let origin = (anchor_rect.x, anchor_rect.y + anchor_rect.height);
+    let size = positioner.size;
+    let env = &rt.env;
+    let surface = popup_surface(
+        key, root, origin, size, view, env, sheet, fonts, icons, clock,
+    );
+    rt.popups.push(surface);
+}
+
+/// The retained tree of one popup surface, `view` built into it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the build's five borrows, and what `open_popup` was given"
+)]
+fn popup_surface<Msg: Clone + 'static>(
+    key: PopupKey,
+    root: Node,
+    origin: (f32, f32),
+    size: (u32, u32),
+    view: &Rc<dyn Fn() -> View<Msg>>,
+    env: &ResolveEnv,
+    sheet: &CompiledSheet,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clock: &Rc<dyn Clock>,
+) -> PopupSurface<Msg> {
     let mut surface = PopupSurface {
         key,
         root,
@@ -1606,21 +1775,20 @@ fn open_popup<Msg: Clone + 'static>(
         anims: Animations::new(),
         containers: HashMap::new(),
         layout: LayoutTree::new(),
-        // The compositor places the real surface from the positioner's
-        // gravity; offscreen there is no compositor, so this is the one
-        // placement a menu positioner always means -- under the anchor's
-        // bottom-left corner.
-        origin: (anchor_rect.x, anchor_rect.y + anchor_rect.height),
-        size: positioner.size,
+        origin,
+        size,
         view: Rc::clone(view),
     };
+    // A popup is as large as whoever opened it said. What does not fit has to
+    // wrap or be shortened: laid out wider, it is cut off at the surface edge.
+    surface.layout.set_root_width_capped(true);
     let described = view();
     let mut cx = BuildCx {
         sheet,
         fonts,
         icons,
         clock,
-        env: &rt.env,
+        env,
     };
     reconcile(
         &surface.root,
@@ -1635,7 +1803,7 @@ fn open_popup<Msg: Clone + 'static>(
         },
     );
     containers_of(&surface.instances, &mut surface.containers);
-    rt.popups.push(surface);
+    surface
 }
 
 /// The longest input that arrived together puts off a paint.
@@ -1656,18 +1824,26 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
                 .iter()
                 .any(|popup| popup.root.is_ancestor_of(node))
         };
-        if rt.hovered.as_ref().is_some_and(closing) {
+        // The pointer may be in it and over nothing, so the surface counts too.
+        let inside = match rt.pointer_target {
+            SurfaceTarget::Popup(key) => rt.popups[index..].iter().any(|p| p.key == key),
+            SurfaceTarget::Window => false,
+        };
+        if inside || rt.hovered.as_ref().is_some_and(closing) {
             rt.hovered = None;
+            rt.pointer_inside = false;
         }
         // So does a button held on it, whose release will never arrive: the
         // grab would send everything after it to the dead node.
-        if rt.grab.target().is_some_and(|node| closing(&node)) {
+        // By the whole path: the node itself may be gone already.
+        if rt.grab.target().is_some() && rt.grab_path.iter().any(closing) {
             rt.grab = ImplicitGrab::default();
         }
         if rt.dnd.as_ref().is_some_and(|drag| closing(&drag.source)) {
             rt.dnd = None;
         }
         rt.popups.truncate(index);
+        crate::icons::heap::closed();
     }
 }
 
@@ -1901,7 +2077,7 @@ pub fn is_hidden(tree: &crate::layout::LayoutTree, node: &Node) -> bool {
 /// Whether the pressed widget, or one between it and `source`, is moving
 /// something of its own: the press is its drag, not the source's.
 fn drags_itself<Msg: Clone + 'static>(rt: &Runtime<Msg>, source: &Node) -> bool {
-    let Some(pressed) = rt.grab.target() else {
+    let Some(pressed) = held(rt) else {
         return false;
     };
     path_to(&rt.instances, &pressed)
@@ -1917,6 +2093,22 @@ fn focus_in_tree<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
     let inside = |node: &Node| rt.root.is_ancestor_of(node);
     let below = || rt.focused_below.clone().filter(inside);
     rt.focus.focus().filter(inside).or_else(below)
+}
+
+/// Where an autofocusing app's focus lands: the node it named, else the
+/// first focusable one.
+fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
+    rt.autofocus_id
+        .as_deref()
+        .and_then(|id| {
+            rt.root.descendants().find(|node| {
+                node.id().is_some_and(|got| got.as_str() == id)
+                    && crate::window::focus::is_focusable(node, &rt.layout)
+                    && !is_insensitive(node)
+                    && !is_hidden(&rt.layout, node)
+            })
+        })
+        .or_else(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
 }
 
 /// Move the focus off a node that is gone: the row an action removed, or the
@@ -1938,13 +2130,15 @@ fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
             .window_focus
             .take()
             .filter(|node| rt.root.is_ancestor_of(node))
-            .or_else(|| {
-                rt.autofocus_first
-                    .then(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
-                    .flatten()
-            });
+            .or_else(|| rt.autofocus_first.then(|| autofocus_target(rt)).flatten());
         rt.focus.set_focus(next.as_ref(), FocusCause::Programmatic);
     }
+}
+
+/// Whether `key` presses what has the focus.
+fn presses(key: &crate::window::keyboard::KeyEvent) -> bool {
+    let binding = window_binding(key);
+    matches!(binding, Some(Binding::Activate | Binding::ActivateDefault))
 }
 
 /// Whether `node` is insensitive, itself or through a container.
@@ -2105,12 +2299,12 @@ fn route<Msg: Clone + 'static>(
             // `App::with_autofocus_first(true)` — the B1 launcher — lands
             // focus here. Every other window keeps the neutral behavior
             // (no focus stolen on enter).
-            if rt.autofocus_first && *target == SurfaceTarget::Window && rt.focus.focus().is_none()
+            if rt.autofocus_first
+                && *target == SurfaceTarget::Window
+                && rt.focus.focus().is_none()
+                && let Some(node) = autofocus_target(rt)
             {
-                let next = navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward);
-                if let Some(node) = next {
-                    rt.focus.set_focus(Some(&node), FocusCause::Programmatic);
-                }
+                rt.focus.set_focus(Some(&node), FocusCause::Programmatic);
             }
             *target
         }
@@ -2151,9 +2345,63 @@ fn route<Msg: Clone + 'static>(
     out
 }
 
+/// The node that whatever becomes of the press that began the grab is for: the
+/// one that was pressed, or the innermost around it that is still in the tree. A
+/// text that went while the button around it is held leaves the press to that
+/// button. `None` while nothing is pressed.
+fn held<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<Node> {
+    let pressed = rt.grab.target()?;
+    let alive = |node: &&Node| !path_to(&rt.instances, node).is_empty();
+    let left = rt.grab_path.iter().rev().find(alive).cloned();
+    Some(left.unwrap_or(pressed))
+}
+
+/// End the press on what the view just applied disabled, and the drag it armed:
+/// it would go on acting on motion and time until the release.
+fn cancel_disabled_press<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) {
+    let popup = match rt.pointer_target {
+        SurfaceTarget::Window => None,
+        SurfaceTarget::Popup(key) => match rt.popups.iter().position(|p| p.key == key) {
+            Some(index) => Some(index),
+            None => return,
+        },
+    };
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+    if let Some(node) = held(rt).filter(is_insensitive) {
+        if rt.dnd.as_ref().is_some_and(|d| !d.session.is_dragging()) {
+            rt.dnd = None;
+        }
+        let path = path_to(&rt.instances, &node);
+        let mut cx = Dispatch {
+            styles: &rt.styles,
+            tree: &rt.layout,
+            focus: &mut rt.focus,
+            clipboard,
+            icons,
+            fonts,
+            clock,
+            env: &rt.env,
+            cmds: &mut rt.cmds,
+        };
+        let msgs = deliver(&mut rt.instances, &path, &Event::PointerCancel, &mut cx);
+        rt.queue.extend(msgs);
+    }
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+}
+
 /// The node an event at `(x, y)` is aimed at, and the point in its own space.
 fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node, (f32, f32))> {
-    if let Some(target) = rt.grab.target() {
+    if let Some(target) = held(rt) {
         let local = rt
             .layout
             .allocation(&target)
@@ -2177,9 +2425,29 @@ fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node,
         .map(|hit| (hit.node.clone(), hit.local))
 }
 
+/// The pointer is now over `node`.
+fn enter<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, node: Node) {
+    rt.hovered_path = path_to(&rt.instances, &node);
+    rt.hovered = Some(node);
+}
+
+/// The pointer has left the hovered node: the node to tell. A node that is no
+/// longer in the tree cannot hear of it, but the ancestors that outlived it
+/// (the card whose text was replaced under the pointer) heard the enter
+/// through it, and would wait for the leave for ever: it goes to the innermost
+/// of those, and on up from there. `None` when there is nothing to tell.
+fn leaving<Msg: Clone + 'static>(rt: &mut Runtime<Msg>) -> Option<Node> {
+    rt.hovered.take()?;
+    let path = std::mem::take(&mut rt.hovered_path);
+    path.into_iter()
+        .rev()
+        .find(|node| !path_to(&rt.instances, node).is_empty())
+}
+
 /// Bring the hover up to date with a new layout under a pointer that did not
-/// move: content scrolled, or a row was added or removed. Returns whether the
-/// hovered node changed, in which case the styles need another pass.
+/// move: content scrolled, or a row was added or removed. Returns whether what is
+/// hovered changed, in which case the styles need another pass. (A press on what
+/// was disabled meanwhile is for [`cancel_disabled_press`].)
 fn rehover<Msg: Clone + 'static>(
     rt: &mut Runtime<Msg>,
     fonts: &mut FontDatabase,
@@ -2187,23 +2455,32 @@ fn rehover<Msg: Clone + 'static>(
     clipboard: &mut Clipboard,
     clock: &Rc<dyn Clock>,
 ) -> bool {
-    let Some(old) = rt.hovered.clone() else {
-        return false;
-    };
     // A popup's nodes live in its own tree, and a press keeps its target.
-    if rt.pointer_target != SurfaceTarget::Window || rt.grab.target().is_some() {
+    if !rt.pointer_inside
+        || rt.pointer_target != SurfaceTarget::Window
+        || rt.grab.target().is_some()
+    {
         return false;
     }
     let (x, y) = rt.last_pointer;
     let target = aim(rt, x, y);
-    let Some((new, local)) = target.filter(|(new, _)| !new.ptr_eq(&old)) else {
-        return false;
+    let same = match (rt.hovered.as_ref(), target.as_ref()) {
+        (Some(old), Some((new, _))) => old.ptr_eq(new),
+        (None, None) => true,
+        _ => false,
     };
-    rt.hovered = Some(new.clone());
-    for (node, ev) in [
-        (old, Event::PointerLeave),
-        (new, Event::PointerEnter { local }),
-    ] {
+    if same {
+        return false;
+    }
+    let mut pending = Vec::new();
+    if let Some(old) = leaving(rt) {
+        pending.push((old, Event::PointerLeave));
+    }
+    if let Some((new, local)) = target {
+        pending.push((new.clone(), Event::PointerEnter { local }));
+        enter(rt, new);
+    }
+    for (node, ev) in pending {
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -2271,13 +2548,14 @@ fn route_surface<Msg: Clone + 'static>(
                 (None, None) => true,
                 _ => false,
             };
+            rt.pointer_inside = true;
             if !same {
-                if let Some(old) = rt.hovered.take() {
+                if let Some(old) = leaving(rt) {
                     pending.push((old, Event::PointerLeave));
                 }
                 if let Some((node, local)) = target.clone() {
                     pending.push((node.clone(), Event::PointerEnter { local }));
-                    rt.hovered = Some(node);
+                    enter(rt, node);
                 }
             }
             if let Some((node, local)) = target {
@@ -2300,7 +2578,7 @@ fn route_surface<Msg: Clone + 'static>(
                     DragTransition::BeganDragging => {
                         // The press is over for everything it reached, not
                         // just the source: no release will follow it.
-                        let pressed = rt.grab.target().unwrap_or_else(|| drag.source.clone());
+                        let pressed = held(rt).unwrap_or_else(|| drag.source.clone());
                         pending.push((pressed, Event::PointerCancel));
                         pending.push((drag.source.clone(), Event::DragStart));
                         // §7: offer the drag to the compositor seat. The
@@ -2353,7 +2631,8 @@ fn route_surface<Msg: Clone + 'static>(
             }
         }
         InputEvent::PointerLeave => {
-            if let Some(old) = rt.hovered.take() {
+            rt.pointer_inside = false;
+            if let Some(old) = leaving(rt) {
                 pending.push((old, Event::PointerLeave));
             }
         }
@@ -2369,7 +2648,9 @@ fn route_surface<Msg: Clone + 'static>(
             let (x, y) = rt.last_pointer;
             if let Some((node, local)) = aim(rt, x, y) {
                 if *pressed {
-                    rt.grab.press(*button, &node);
+                    if rt.grab.press(*button, &node) {
+                        rt.grab_path = path_to(&rt.instances, &node);
+                    }
                     // M6: arm a drag before `node` moves into `pending`. One
                     // drag at a time — a press while one is tracked is only
                     // a press — and only `BTN_LEFT` arms.
@@ -2415,14 +2696,17 @@ fn route_surface<Msg: Clone + 'static>(
                             .as_ref()
                             .is_some_and(|drag| drag.session.is_dragging());
                     if !ends_drag {
-                        pending.push((
-                            node,
+                        // What was disabled while it was held does nothing.
+                        let release = if is_insensitive(&node) {
+                            Event::PointerCancel
+                        } else {
                             Event::PointerUp {
                                 button: *button,
                                 local,
                                 serial: *serial,
-                            },
-                        ));
+                            }
+                        };
+                        pending.push((node, release));
                     }
                     // M6: settling the drag slot. Armed-only is a click, so
                     // the slot just clears; a finished drag drops onto the
@@ -2451,10 +2735,9 @@ fn route_surface<Msg: Clone + 'static>(
         }
         InputEvent::Scroll(scroll) => {
             // Aimed afresh: the list may have changed under a still pointer,
-            // and the node last hovered may be gone. `hovered` still says
-            // whether the pointer is on the surface at all.
+            // and the node last hovered may be gone.
             let (x, y) = rt.last_pointer;
-            if rt.hovered.is_some()
+            if rt.pointer_inside
                 && let Some((node, _)) = aim(rt, x, y)
             {
                 pending.push((node, Event::Scroll(*scroll)));
@@ -2505,13 +2788,31 @@ fn route_surface<Msg: Clone + 'static>(
             if let Some(dir) = tab {
                 // Wrapping at the end of the ring, as `window-probe` does:
                 // the second `navigate` starts over from no focus at all.
-                let next = navigate(&rt.root, &rt.layout, rt.focus.focus().as_ref(), dir)
+                let told = rt.tab_from.as_deref().and_then(|id| {
+                    let mut nodes = rt.root.descendants();
+                    nodes.find(|node| node.id().is_some_and(|have| have.as_str() == id))
+                });
+                let is_told = told.is_some();
+                let from = told.or_else(|| rt.focus.focus());
+                let next = navigate(&rt.root, &rt.layout, from.as_ref(), dir)
                     .or_else(|| navigate(&rt.root, &rt.layout, None, dir));
-                if next.is_some() {
-                    rt.focus.set_focus(next.as_ref(), FocusCause::Keyboard);
+                if let Some(next) = &next {
+                    // It comes back to the one with the focus from where the app told.
+                    if is_told && rt.focused.as_ref().is_some_and(|had| had.ptr_eq(next)) {
+                        rt.focused = None;
+                        rt.focus.note_moved_within();
+                    }
+                    rt.focus.set_focus(Some(next), FocusCause::Keyboard);
                 }
             } else if let Some(node) = rt.focus.focus().filter(|_| !unfocused_popup) {
-                pending.push((node, Event::Key(key.clone())));
+                // One that was disabled while it had the focus is not to act on
+                // a key. What it is in may: a window's shortcuts still work.
+                let on = std::iter::once(node.clone())
+                    .chain(node.ancestors())
+                    .find(|node| !is_insensitive(node))
+                    // Nor is what it is in to be pressed in its place.
+                    .filter(|on| on.ptr_eq(&node) || !presses(key));
+                pending.extend(on.map(|node| (node, Event::Key(key.clone()))));
             } else if unfocused_popup && let Some(root) = rt.instances.first() {
                 pending.push((root.node.clone(), Event::Key(key.clone())));
             }
@@ -2561,12 +2862,12 @@ fn route_surface<Msg: Clone + 'static>(
             }
         }
         InputEvent::ImeCommit(text) => {
-            if let Some(node) = rt.focus.focus() {
+            if let Some(node) = rt.focus.focus().filter(|node| !is_insensitive(node)) {
                 pending.push((node, Event::ImeCommit(text.clone())));
             }
         }
         InputEvent::ImeDelete { before, after } => {
-            if let Some(node) = rt.focus.focus() {
+            if let Some(node) = rt.focus.focus().filter(|node| !is_insensitive(node)) {
                 pending.push((
                     node,
                     Event::ImeDelete {
@@ -2604,18 +2905,21 @@ fn route_surface<Msg: Clone + 'static>(
             && !unfocused_popup
             && !key.repeat
             // A button that its own action greyed out still has the focus.
-            && !is_insensitive(&node)
-            && matches!(
-                window_binding(key),
-                Some(Binding::Activate | Binding::ActivateDefault)
-            )
+            && !cx.focus.focus().is_some_and(|node| is_insensitive(&node))
+            && presses(key)
         {
-            out.extend(deliver(
+            let (msgs, used) = deliver_reporting(
                 &mut rt.instances,
                 std::slice::from_ref(&node),
                 &Event::Activate,
                 &mut cx,
-            ));
+            );
+            let idle = !used && msgs.is_empty();
+            out.extend(msgs);
+            if idle && window_binding(key) == Some(Binding::ActivateDefault) {
+                let event = Event::ActivateDefault;
+                out.extend(deliver(&mut rt.instances, &path, &event, &mut cx));
+            }
         }
         // Up and Down go through a popup's rows the same way, as in a menu.
         if let Event::Key(key) = &ev
@@ -2699,6 +3003,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         rt.cmds.push(cmd);
         folded = true;
     }
+    let mut focus = None;
     for cmd in std::mem::take(&mut rt.cmds)
         .into_iter()
         .flat_map(Cmd::flatten)
@@ -2718,18 +3023,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
             Cmd::Focus(node) => rt
                 .focus
                 .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
-            Cmd::FocusId(id) => {
-                let node = rt
-                    .root
-                    .descendants()
-                    .find(|node| node.id().is_some_and(|have| have.as_str() == id));
-                match node {
-                    Some(node) => rt
-                        .focus
-                        .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
-                    None => tracing::warn!(%id, "no widget to focus"),
-                }
-            }
+            Cmd::FocusId(id) => focus = Some(id),
             Cmd::Quit | Cmd::CloseWindow => rt.quit = true,
             // Outside `update`, after every queued message has been folded
             // (M5-D3). Not window-bound, so it is never returned to `run`.
@@ -2747,13 +3041,30 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         }
     }
     if folded {
+        rt.tab_from = app.tab_hook.and_then(|from| from(&app.model));
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
+        cancel_disabled_press(rt, fonts, icons, clipboard, clock);
+    }
+    // It may name what only the new view has.
+    if let Some(id) = focus {
+        // The popup on top first: it is what the user is looking at.
+        let popups = rt.popups.iter().rev().map(|popup| &popup.root);
+        let node = popups
+            .chain([&rt.root])
+            .flat_map(Node::descendants)
+            .find(|node| node.id().is_some_and(|have| have.as_str() == id));
+        match node {
+            Some(node) => rt
+                .focus
+                .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
+            None => tracing::warn!(%id, "no widget to focus"),
+        }
     }
     unhandled
 }
 
-/// The shortest of the four things that could want the next frame.
+/// The shortest of the three things that could want the next frame.
 ///
 /// `Duration::ZERO` is a legitimate "now" -- an interpolating transition or
 /// an already-due timer -- and must never be read as "spin".
@@ -2761,14 +3072,143 @@ fn frame_deadline<T>(
     window: Option<Duration>,
     animation: Option<Duration>,
     timers: &[(Duration, T)],
-    controllers: Option<Duration>,
     now: Duration,
 ) -> Option<Duration> {
     let soonest_timer = timers.iter().map(|(at, _)| at.saturating_sub(now)).min();
-    [window, animation, soonest_timer, controllers]
+    [window, animation, soonest_timer]
         .into_iter()
         .flatten()
         .min()
+}
+
+/// What decides when the loop paints, and how long it may sleep.
+///
+/// A paint asks for a `wl_surface.frame` callback, and the callback wakes the
+/// loop: painting on every wakeup is therefore a loop that never sleeps. So a
+/// wakeup has to give a reason. There are three: something happened
+/// ([`FramePump::changed`]), something is due to move, or the last frame moved
+/// the layout, which controllers only get to see on their next tick.
+#[derive(Debug, Default, Clone, Copy)]
+struct FramePump {
+    /// There is something on screen that is out of date. Outlives a paint that
+    /// was deferred for want of a buffer.
+    dirty: bool,
+    /// The last frame was painted for a reason, so one more is owed: its
+    /// layout is what the controllers' next tick reads (a scrollbar's slider,
+    /// a list's row height), and an animation that ended with it still has its
+    /// end to show. Repeats for as long as the layout keeps moving.
+    settle: bool,
+    /// The surface whose `wl_surface.frame` callback the next frame of an
+    /// animation waits for. All surfaces are painted together, and the callback
+    /// of each would make the loop run once for every one of them per refresh.
+    /// And when that was committed.
+    awaiting_frame: Option<(SurfaceTarget, Duration)>,
+    /// When the first thing on screen that moves by itself, an animation or a
+    /// controller, has something new to show.
+    due_at: Option<Duration>,
+}
+
+/// How long an animation waits for a frame callback that does not come, as it
+/// does not for a surface nobody can see, before it moves on without.
+const FRAME_LOST: Duration = Duration::from_millis(100);
+
+impl FramePump {
+    /// How long the loop may sleep for what is animating: `soonest` is how long
+    /// until the first of it changes, `Duration::ZERO` being "on the next
+    /// frame".
+    fn wait(&self, soonest: Option<Duration>) -> Option<Duration> {
+        let soonest = if self.settle {
+            Some(Duration::ZERO)
+        } else {
+            soonest
+        };
+        match soonest {
+            // The callback is the wakeup. Nor would a paint that found no
+            // buffer find one by being repeated: its release wakes the loop.
+            Some(Duration::ZERO) if self.awaiting_frame.is_some() || self.dirty => Some(FRAME_LOST),
+            other => other,
+        }
+    }
+
+    /// Something happened that the screen may not show yet.
+    fn changed(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Whether this wakeup, at `now`, is one to update and paint for.
+    ///
+    /// What moves, and what is owed, waits for the frame callback: until then a
+    /// wakeup is for something else.
+    fn begin(&mut self, now: Duration) -> bool {
+        let is_early = |(_, at): (_, Duration)| now < at.saturating_add(FRAME_LOST);
+        if !self.dirty && self.awaiting_frame.is_some_and(is_early) {
+            return false;
+        }
+        let due = self.due_at.is_some_and(|at| now >= at);
+        // Nothing is owed for a frame that was itself only owed.
+        let owed = std::mem::take(&mut self.settle);
+        let reason = self.dirty || due;
+        self.settle = reason;
+        self.dirty = reason || owed;
+        self.dirty
+    }
+
+    /// The frame of `now` was drawn; `committed` says whether it got a buffer, and
+    /// `moving` which surface has the animation, if any.
+    fn painted(&mut self, committed: bool, moving: SurfaceTarget, now: Duration) {
+        if committed {
+            self.awaiting_frame = Some((moving, now));
+        }
+        self.dirty = !committed;
+    }
+
+    /// The compositor is ready for another frame of `target`.
+    fn frame_done(&mut self, target: SurfaceTarget) {
+        if self.awaiting_frame.is_some_and(|(of, _)| of == target) {
+            self.awaiting_frame = None;
+        }
+    }
+}
+
+/// The surface to pace the frames by: one that moves, the window first.
+fn moving_surface<Msg: Clone + 'static>(rt: &Runtime<Msg>, now: Duration) -> SurfaceTarget {
+    let moves = |anims: &Animations, instances| {
+        anims.next_deadline(now).is_some() || next_controller_deadline(instances, now).is_some()
+    };
+    if moves(&rt.anims, &rt.instances) {
+        return SurfaceTarget::Window;
+    }
+    rt.popups
+        .iter()
+        .find(|popup| moves(&popup.anims, &popup.instances))
+        .map_or(SurfaceTarget::Window, |popup| {
+            SurfaceTarget::Popup(popup.key)
+        })
+}
+
+/// When the first of the animations on the app's surfaces has something to show
+/// that was not there at `shown`, the time of the last frame: `shown` itself
+/// for one that was running then.
+///
+/// Asked of the last frame rather than of now, when one may be over that no
+/// frame has shown the end of: a transition of no length after a delay is never
+/// running at all.
+fn animations_due<'a>(
+    surfaces: impl Iterator<Item = &'a Animations>,
+    shown: Duration,
+) -> Option<Duration> {
+    surfaces
+        .filter_map(|anims| anims.next_deadline(shown))
+        .min()
+        .map(|wait| shown.saturating_add(wait))
+}
+
+/// Where every node of every surface is, to tell whether a frame moved any.
+fn geometry<Msg>(rt: &Runtime<Msg>) -> Vec<Option<crate::layout::Allocation>> {
+    std::iter::once((&rt.root, &rt.layout))
+        .chain(rt.popups.iter().map(|popup| (&popup.root, &popup.layout)))
+        .flat_map(|(root, layout)| root.descendants().map(|node| layout.allocation(&node)))
+        .collect()
 }
 
 /// Append `lines` to `path`, under a `frame <n>` marker, when they differ
@@ -2873,10 +3313,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             .unwrap_or_else(|| std::mem::take(window.fonts()));
         // The window already selected a theme from the environment; take it
         // rather than building a second one, so the two never disagree.
-        let mut icons = self
-            .icons
-            .take()
-            .unwrap_or_else(|| window.take_icon_theme());
+        // It wakes the window when an icon comes.
+        if let Some(icons) = self.icons.take() {
+            window.set_icon_theme(icons);
+        }
+        let mut icons = window.take_icon_theme();
         let clock: Rc<dyn Clock> = Rc::clone(window.clock());
 
         let mut rt = Runtime {
@@ -2886,12 +3327,19 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             styles: StyleMap::new(),
             anims: Animations::new(),
             containers: HashMap::new(),
-            layout: LayoutTree::new(),
+            layout: {
+                let mut layout = LayoutTree::new();
+                layout.set_root_width_capped(self.root_width_capped);
+                layout
+            },
             focus: <FocusRing as Default>::default(),
             grab: ImplicitGrab::default(),
             dnd: None,
             seat: self.drag_seat.take(),
             hovered: None,
+            hovered_path: Vec::new(),
+            grab_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -2906,8 +3354,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
+            autofocus_id: self.autofocus_id.clone(),
+            tab_from: None,
             press_dismisses_popups: self.press_dismisses_popups,
         };
 
@@ -2946,33 +3397,59 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // `Window::open`, so the window never paints its first frame. A
         // zero-duration wait on the first iteration only turns that block
         // into an immediate, empty poll -- the rest of the iteration runs
-        // exactly as it would after any other real wakeup, restyles and
-        // paints once, and `paint_with`'s own `wl_surface.frame` request
-        // arms every iteration after this one.
+        // exactly as it would after any other real wakeup, and paints: the
+        // window has shown nothing yet, which is reason enough.
         let mut first_iteration = true;
+        let mut pump = FramePump::default();
+        pump.changed();
+        let mut shown_geometry = Vec::new();
         // Input that waits for what came before it: see below.
         let mut backlog: VecDeque<InputEvent> = VecDeque::new();
         // When the last paint was done.
         let mut last_paint = Duration::ZERO;
+        // The time that what is on screen was animated to.
+        let mut shown_at = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
             let now = clock.now();
+            let controllers = std::iter::once(&rt.instances)
+                .chain(rt.popups.iter().map(|popup| &popup.instances))
+                .filter_map(|instances| next_controller_deadline(instances, now))
+                .min();
+            pump.due_at = [
+                controllers.map(|wait| now.saturating_add(wait)),
+                animations_due(
+                    std::iter::once(&rt.anims).chain(rt.popups.iter().map(|popup| &popup.anims)),
+                    shown_at,
+                ),
+                rt.tip.deadline(now).map(|wait| now.saturating_add(wait)),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let mut wait = frame_deadline(
                 window.next_deadline(),
-                rt.anims.next_deadline(now),
+                pump.wait(pump.due_at.map(|at| at.saturating_sub(now))),
                 &rt.timers,
-                std::iter::once(&rt.instances)
-                    .chain(rt.popups.iter().map(|popup| &popup.instances))
-                    .filter_map(|instances| next_controller_deadline(instances, now))
-                    .min(),
                 now,
             );
-            if std::mem::take(&mut first_iteration) {
-                wait = Some(wait.unwrap_or(Duration::ZERO));
-            }
-            if !backlog.is_empty() {
+            // What the last pass left for this one is not to be slept on.
+            if std::mem::take(&mut first_iteration)
+                || !(backlog.is_empty() && rt.queue.is_empty() && rt.cmds.is_empty())
+            {
                 wait = Some(Duration::ZERO);
             }
             let events = window.pump(wait)?;
+            if window.repaint_due() {
+                pump.changed();
+            }
+            for event in &events {
+                match event {
+                    InputEvent::Frame { target, .. } => pump.frame_done(*target),
+                    // Its messages, if any, are the news.
+                    InputEvent::FdReady(_) => {}
+                    _ => pump.changed(),
+                }
+            }
 
             // M5-D2 §3: inbox first, then `on_fd`, then the input batch.
             drain_inbox(&self, &mut rt);
@@ -2995,6 +3472,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 // HiDPI: the output scale is what icons rasterise at.
                 if let InputEvent::ScaleChanged(factor) = event {
                     icons.set_scale(u32::try_from(*factor).unwrap_or(1));
+                }
+                if let Some(key) = rt.tip.on_input(event) {
+                    window.close_popup(key);
+                }
+                if let InputEvent::PopupDone(key) = event
+                    && rt.tip.is(*key)
+                {
+                    rt.tip.hide();
+                    window.close_popup(*key);
+                    continue;
                 }
                 if let InputEvent::PopupDone(key) = event {
                     // The compositor has already destroyed the surface; drop
@@ -3046,6 +3533,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             };
             rt.queue.extend(due);
 
+            if !(backlog.is_empty() && rt.queue.is_empty() && rt.cmds.is_empty()) {
+                pump.changed();
+            }
+            // Woken for nothing, as by the callback of the last frame there
+            // was a reason for: go back to sleep, and leave what is on screen.
+            if !pump.begin(now) {
+                continue;
+            }
+            shown_at = now;
+
             let ticked = tick_surfaces(
                 &mut rt,
                 now,
@@ -3080,36 +3577,42 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         anchor,
                         positioner,
                         view,
-                    } => match window.open_popup(anchor.clone(), positioner) {
-                        Ok(key) => {
-                            // The payload builds into the popup surface's own
-                            // root, which `Window` created and owns.
-                            if let Some(root) = window.popup_root(key) {
-                                open_popup(
-                                    &mut rt,
-                                    key,
-                                    root,
-                                    &anchor,
-                                    &positioner,
-                                    &view,
-                                    &sheet,
-                                    &mut fonts,
-                                    &mut icons,
-                                    &clock,
-                                );
-                                window.popup_mark_dirty(key);
+                    } => {
+                        // It would be the new popup's parent.
+                        if let Some(key) = rt.tip.hide() {
+                            window.close_popup(key);
+                        }
+                        match window.open_popup(anchor.clone(), positioner) {
+                            Ok(key) => {
+                                // The payload builds into the popup surface's own
+                                // root, which `Window` created and owns.
+                                if let Some(root) = window.popup_root(key) {
+                                    open_popup(
+                                        &mut rt,
+                                        key,
+                                        root,
+                                        &anchor,
+                                        &positioner,
+                                        &view,
+                                        &sheet,
+                                        &mut fonts,
+                                        &mut icons,
+                                        &clock,
+                                    );
+                                    window.popup_mark_dirty(key);
+                                }
+                                if let Some(msg) = popup_msg(&self, PopupEvent::Opened(key)) {
+                                    rt.queue.push_back(msg);
+                                }
                             }
-                            if let Some(msg) = popup_msg(&self, PopupEvent::Opened(key)) {
-                                rt.queue.push_back(msg);
+                            Err(error) => {
+                                tracing::warn!(?error, "opening a popup failed");
+                                if let Some(msg) = popup_msg(&self, PopupEvent::OpenFailed) {
+                                    rt.queue.push_back(msg);
+                                }
                             }
                         }
-                        Err(error) => {
-                            tracing::warn!(?error, "opening a popup failed");
-                            if let Some(msg) = popup_msg(&self, PopupEvent::OpenFailed) {
-                                rt.queue.push_back(msg);
-                            }
-                        }
-                    },
+                    }
                     Cmd::ClosePopup(key) => {
                         close_popup(&mut rt, key);
                         window.close_popup(key);
@@ -3127,6 +3630,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     }
                     other => tracing::debug!(?other, "command not applicable to a window"),
                 }
+            }
+            // All that was asked for with it is done by now. Another frame would even show a
+            // window that has yet to have its first, and give it the keyboard.
+            if rt.quit {
+                break;
+            }
+            if let Some(wanted) = self.shortcuts_hook {
+                window.keep_shortcuts(wanted(&self.model));
             }
             {
                 repair_focus(&mut rt);
@@ -3207,6 +3718,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 write_probe_report(path, &lines, &mut reported, &mut probe_frame);
             }
 
+            let now_geometry = geometry(&rt);
+            if now_geometry != shown_geometry {
+                shown_geometry = now_geometry;
+                pump.settle = true;
+            }
+
             let styles = &rt.styles;
             let layout = &rt.layout;
             let anims = &mut rt.anims;
@@ -3216,7 +3733,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let env = &rt.env;
             let fonts_ref = &mut fonts;
             let icons_ref = &mut icons;
-            window.paint_with(|surface| {
+            let mut committed = window.paint_with(|surface| {
                 let mut cx = PaintCx {
                     env,
                     colors: &sheet.colors,
@@ -3253,7 +3770,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 let popup = &mut rt.popups[index];
                 let fonts_ref = &mut fonts;
                 let icons_ref = &mut icons;
-                window.paint_popup_with(key, |surface| {
+                committed &= window.paint_popup_with(key, |surface| {
                     let mut cx = PaintCx {
                         env,
                         colors: &sheet.colors,
@@ -3282,7 +3799,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 })?;
             }
 
+            let theme = tooltip::Theme {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &clock,
+            };
+            tooltip::update(&mut rt, &mut window, theme)?;
+
             last_paint = clock.now();
+            pump.painted(committed, moving_surface(&rt, now), now);
 
             if let Some(hook) = self.frame_hook.as_mut() {
                 // `Window::probe_points`/`allocation` read `Window`'s own
@@ -3625,6 +4151,91 @@ mod tests {
         );
     }
 
+    /// A press counts once, and one on a button in the bar is the button's.
+    ///
+    /// Mutation check: have `deliver` ask no `captures`, or `HeaderBarC` not
+    /// look for what is under the press.
+    #[test]
+    fn a_header_bar_is_maximized_by_two_presses_on_itself() {
+        let sheet = CompiledSheet::compile("* { padding: 4px; }");
+        let mut fonts = crate::text::FontDatabase::probe_only();
+        let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
+        let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
+        let env = ResolveEnv::default();
+        for (on, presses, want) in [
+            (0, 1, false),
+            (0, 2, true),
+            (1, 1, false),
+            (1, 2, false),
+            (2, 1, false),
+            (2, 2, true),
+        ] {
+            let root = Node::new("window");
+            let mut instances: Vec<Instance<Msg>> = Vec::new();
+            let mut cx = BuildCx {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &clock,
+                env: &env,
+            };
+            let children = [Kind::Button, Kind::Label].map(widget);
+            let bar = children
+                .into_iter()
+                .fold(widget(Kind::HeaderBar), View::child);
+            reconcile(&root, &mut instances, vec![bar], &mut cx);
+            let (mut styles, mut anims) = (StyleMap::new(), Animations::new());
+            let zero = Duration::ZERO;
+            crate::view::render::restyle_tree(&root, &sheet, &env, &mut styles, &mut anims, zero);
+            let direction = crate::layout::BoxDirection::Column;
+            let column =
+                |addr: &crate::view::NodeAddr| (*addr, crate::layout::Container::Box { direction });
+            let containers: HashMap<_, _> = styles.keys().map(column).collect();
+            let mut layout = LayoutTree::new();
+            let mut measure = crate::layout::FixedMeasure(taffy::Size {
+                width: 60.0,
+                height: 32.0,
+            });
+            crate::view::render::layout_tree(
+                &root,
+                &styles,
+                &containers,
+                &mut layout,
+                &env,
+                (Some(200.0), Some(200.0)),
+                &mut measure,
+            )
+            .expect("the tree lays out");
+            let bar = &instances[0];
+            let target = [&bar.node, &bar.children[0].node, &bar.children[1].node][on].clone();
+            let mut cmds: Vec<Cmd<Msg>> = Vec::new();
+            let mut focus = <FocusRing as Default>::default();
+            let mut clipboard = crate::window::selection::Clipboard::offscreen();
+            let mut cx = Dispatch {
+                styles: &styles,
+                tree: &layout,
+                focus: &mut focus,
+                clipboard: &mut clipboard,
+                icons: &mut icons,
+                fonts: &mut fonts,
+                clock: &clock,
+                env: &env,
+                cmds: &mut cmds,
+            };
+            let path = path_to(&instances, &target);
+            let press = Event::PointerDown {
+                button: crate::window::layer::BTN_LEFT,
+                local: (6.0, 6.0),
+                serial: 1,
+            };
+            for _ in 0..presses {
+                deliver(&mut instances, &path, &press, &mut cx);
+            }
+            let maximized = matches!(cmds[..], [Cmd::ToggleMaximized]);
+            assert_eq!(maximized, want, "{presses} on child {on}: {cmds:?}");
+        }
+    }
+
     /// A `Runtime` over `root`/`instances` with everything else empty.
     fn runtime<Msg>(root: Node, instances: Vec<Instance<Msg>>) -> Runtime<Msg> {
         Runtime {
@@ -3640,6 +4251,9 @@ mod tests {
             dnd: None,
             seat: None,
             hovered: None,
+            hovered_path: Vec::new(),
+            grab_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -3654,8 +4268,11 @@ mod tests {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: false,
+            autofocus_id: None,
+            tab_from: None,
             press_dismisses_popups: false,
         }
     }
@@ -3971,6 +4588,73 @@ mod tests {
             ))
     }
 
+    /// A repaint costs one style for each node, however often the layout has a
+    /// node measured, and never a pass over the whole surface for a box on it.
+    ///
+    /// A popover of thirty such rows once took four seconds to repaint.
+    // Mutation check: resolve the style in `measure_row`, build every layout in
+    // `Layouts::fit`, or clip in `paint_layer`, `paint_outset`, `paint_inset` or
+    // `paint_borders`.
+    #[test]
+    fn repainting_a_list_of_rows_repeats_no_work() {
+        const ROWS: usize = 10;
+        let sheet = "window { background-color: #ffffff; }
+            button {
+                border: 1px solid #000000; border-bottom: 2px solid #ff0000;
+                border-radius: 5px; padding: 3px;
+                background-image: linear-gradient(#ffffff, #aaaaaa), image(#dddddd);
+                box-shadow: 0 1px 4px #000000, 0 1px #888888, inset 0 1px 3px #ffffff,
+                            inset 0 1px #eeeeee;
+            }";
+        let counts = || {
+            (
+                crate::css::computed::RESOLVES.get(),
+                crate::text::LAYOUTS_BUILT.get(),
+                crate::paint::geometry::SURFACE_CLIPS.get(),
+            )
+        };
+        let view = |_: &Model| {
+            (0..ROWS).fold(
+                crate::view::builders::box_::<Count>(
+                    crate::widgets::Orientation::Vertical,
+                    Vec::new(),
+                ),
+                |list, row| {
+                    list.child(crate::view::builders::box_(
+                        crate::widgets::Orientation::Horizontal,
+                        vec![
+                            crate::view::builders::button(&format!("button {row}")),
+                            crate::view::builders::label(&format!("a label for row {row}")),
+                        ],
+                    ))
+                },
+            )
+        };
+        let run = |frames: usize| {
+            let before = counts();
+            App::new(Model { n: 0 }, update, view)
+                .with_sheet(CompiledSheet::compile(sheet))
+                .with_fonts(crate::text::FontDatabase::probe_only())
+                .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                    "hicolor",
+                    vec![],
+                ))
+                .run_offscreen(
+                    (200, 400),
+                    Rc::new(crate::anim::ManualClock::new()),
+                    (0..frames).map(|_| ScriptStep::Capture).collect(),
+                )
+                .expect("the offscreen loop runs");
+            let after = counts();
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+        };
+        let (one, two) = (run(1), run(2));
+        // The window, the list, and a row, a button, its label and a label.
+        assert_eq!(two.0 - one.0, 2 + ROWS * 4, "styles resolved");
+        assert_eq!(two.1 - one.1, 0, "paragraphs laid out");
+        assert_eq!(two.2, 0, "clips over the whole surface");
+    }
+
     #[test]
     fn a_scripted_message_folds_through_update_and_reaches_the_view() {
         let clock = Rc::new(crate::anim::ManualClock::new());
@@ -3991,6 +4675,143 @@ mod tests {
         let a: Vec<Option<(u8, u8, u8, u8)>> = (0..80).map(|x| frames.pixel(0, x, 20)).collect();
         let b: Vec<Option<(u8, u8, u8, u8)>> = (0..80).map(|x| frames.pixel(1, x, 20)).collect();
         assert_ne!(a, b, "the label did not repaint after the model changed");
+    }
+
+    /// `with_autofocus_id` lands on the named widget past an earlier
+    /// focusable one, and on the first one when the name is not there.
+    // Mutation check: ignore the id in `autofocus_target` and the first run
+    // focuses "first".
+    #[test]
+    fn autofocus_by_id_skips_earlier_widgets() {
+        use crate::layout::Align;
+        use crate::view::builders::{box_, button};
+        use crate::widgets::Orientation;
+        let focused = |id: &str| {
+            let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            App::new(
+                (),
+                move |(): &mut (), msg: &'static str| {
+                    sink.borrow_mut().push(msg);
+                    Cmd::None
+                },
+                |(): &()| {
+                    box_(
+                        Orientation::Vertical,
+                        [
+                            button("a").id("first").on_focus_in("first"),
+                            button("b").id("second").on_focus_in("second"),
+                        ],
+                    )
+                    .halign(Align::Fill)
+                },
+            )
+            .with_autofocus_id(id)
+            .with_fonts(crate::text::FontDatabase::probe_only())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                vec![],
+            ))
+            .run_offscreen(
+                (200, 120),
+                Rc::new(crate::anim::ManualClock::new()),
+                vec![
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::keyboard_enter(1)),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("the offscreen loop runs");
+            log.borrow().clone()
+        };
+        assert_eq!(focused("second"), ["second"]);
+        assert_eq!(focused("absent"), ["first"]);
+    }
+
+    /// Tab and Shift+Tab go on from the node that the app tells, and from the focus while it tells
+    /// none, or one that is not there.
+    // Mutation check: go on from the focus always, or never; do not tell the one that has it, or
+    // have its ring go when the key is let go.
+    #[test]
+    fn tab_goes_on_from_the_node_that_the_app_tells() {
+        use crate::view::builders::{box_, button};
+        use crate::widgets::Orientation;
+        use crate::window::keyboard::{KeyEvent, Mods};
+        use xkbcommon::xkb::Keysym;
+        type Model = (Option<String>, Vec<&'static str>);
+        let run = |told: Option<&str>, keysym: Keysym| {
+            let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            let key = KeyEvent {
+                keysym,
+                base: keysym,
+                keycode: 0,
+                utf8: None,
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            };
+            let release = KeyEvent {
+                pressed: false,
+                ..key.clone()
+            };
+            let frames = App::new(
+                (told.map(str::to_string), Vec::new()),
+                move |_: &mut Model, msg: &'static str| {
+                    sink.borrow_mut().push(msg);
+                    Cmd::None
+                },
+                |_: &Model| {
+                    let of = |id: &'static str| button(id).id(id).on_focus_in(id);
+                    box_(Orientation::Vertical, ["a", "b", "c", "d"].map(of))
+                },
+            )
+            .with_autofocus_id("b")
+            .with_tab_from(|model| model.0.clone())
+            .with_sheet(CompiledSheet::compile(
+                "button { background-color: #000; } button:focus-visible { background-color: #fff; }",
+            ))
+            .with_fonts(crate::text::FontDatabase::probe_only())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                vec![],
+            ))
+            .run_offscreen(
+                (200, 240),
+                Rc::new(crate::anim::ManualClock::new()),
+                vec![
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::keyboard_enter(1)),
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::Key(key)),
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::Key(release)),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("the offscreen loop runs");
+            let shown = |frame: usize| -> Vec<_> {
+                let all = (0..240).flat_map(|y| (0..200).map(move |x| (x, y)));
+                all.map(|(x, y)| frames.pixel(frame, x, y)).collect()
+            };
+            // From when it had the keyboard to when the key is let go.
+            (log.take(), shown(1) == shown(3))
+        };
+        let all = |told: Option<&str>, keysym: Keysym| run(told, keysym).0;
+        let next = |told: Option<&str>, keysym: Keysym| {
+            all(told, keysym).pop().expect("something has the focus")
+        };
+        assert_eq!(next(Some("c"), Keysym::Tab), "d");
+        assert_eq!(next(Some("d"), Keysym::ISO_Left_Tab), "c");
+        assert_eq!(next(None, Keysym::Tab), "c");
+        assert_eq!(next(Some("gone"), Keysym::Tab), "c");
+        // "b" had it already.
+        assert_eq!(all(Some("c"), Keysym::ISO_Left_Tab), ["b", "b"]);
+        assert!(run(Some("c"), Keysym::ISO_Left_Tab).1, "its ring stays");
+        assert!(!run(None, Keysym::a).1, "control: a letter hides it");
     }
 
     /// B1 launcher open-time focus, pinned at the framework level behind
@@ -4165,9 +4986,9 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_deadline_folds_animations_timers_and_controllers() {
+    fn the_frame_deadline_folds_the_window_animations_and_timers() {
         // `App::run`'s wait is `min(window deadline, animation deadline,
-        // timer deadline, controller deadline)`. The pure computation is
+        // timer deadline)`, controllers being animations here. The pure computation is
         // exercised here; the socket half is Task 18's e2e.
         let now = Duration::from_millis(100);
         assert_eq!(
@@ -4175,7 +4996,6 @@ mod tests {
                 Some(Duration::from_millis(16)),
                 Some(Duration::from_millis(8)),
                 &[(Duration::from_millis(150), ())],
-                Some(Duration::from_millis(30)),
                 now,
             ),
             Some(Duration::from_millis(8))
@@ -4183,11 +5003,131 @@ mod tests {
         // A timer already due is "now", not "spin": ZERO is a legitimate
         // answer and the loop must not treat it as an error.
         assert_eq!(
-            frame_deadline(None, None, &[(Duration::from_millis(50), ())], None, now),
+            frame_deadline(None, None, &[(Duration::from_millis(50), ())], now),
             Some(Duration::ZERO)
         );
         // Nothing pending: block until an event arrives.
-        assert_eq!(frame_deadline::<()>(None, None, &[], None, now), None);
+        assert_eq!(frame_deadline::<()>(None, None, &[], now), None);
+    }
+
+    #[test]
+    fn a_frame_nobody_has_a_reason_for_is_not_painted() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        pump.changed();
+        assert!(pump.begin(now), "the change is painted");
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(pump.begin(now), "and the layout it left is settled");
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(!pump.begin(now), "and that is all");
+        assert_eq!(pump.wait(None), None, "with nothing left to wake up for");
+    }
+
+    #[test]
+    fn an_animation_is_paced_by_the_frame_callback_and_painted_to_its_end() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
+        pump.due_at = Some(now);
+        assert!(pump.begin(now));
+        pump.painted(true, SurfaceTarget::Window, now);
+        assert_eq!(
+            pump.wait(Some(Duration::ZERO)),
+            Some(FRAME_LOST),
+            "the callback wakes the loop, not a zero wait"
+        );
+        // It ends between two frames: the end is still to be shown.
+        pump.due_at = None;
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(pump.begin(now));
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(!pump.begin(now));
+    }
+
+    /// As by the callback of another surface, or a message that says nothing.
+    #[test]
+    fn a_wakeup_for_nothing_does_not_paint_an_animation_ahead_of_its_frame() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump {
+            due_at: Some(now),
+            ..FramePump::default()
+        };
+        assert!(pump.begin(now));
+        pump.painted(true, SurfaceTarget::Window, now);
+        let soon = now + Duration::from_millis(5);
+        assert!(!pump.begin(soon), "its frame is not over");
+        assert!(!pump.begin(soon), "nor is what is owed for it");
+        // What happened is shown at once.
+        pump.changed();
+        assert!(pump.begin(soon));
+        pump.painted(true, SurfaceTarget::Window, soon);
+        assert!(!pump.begin(soon));
+        let mut lost = pump;
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(pump.begin(soon), "the next frame");
+        assert!(lost.begin(soon + FRAME_LOST), "no callback comes");
+    }
+
+    /// The callbacks of the others come at the same refresh, or at that of
+    /// another monitor.
+    #[test]
+    fn only_the_surface_that_moves_paces_an_animation() {
+        let popup = SurfaceTarget::Popup(PopupKey(1));
+        for (moving, other) in [
+            (SurfaceTarget::Window, popup),
+            (popup, SurfaceTarget::Window),
+        ] {
+            let mut pump = FramePump::default();
+            pump.changed();
+            pump.begin(Duration::ZERO);
+            pump.painted(true, moving, Duration::ZERO);
+            pump.frame_done(other);
+            assert_eq!(pump.wait(Some(Duration::ZERO)), Some(FRAME_LOST));
+            pump.frame_done(moving);
+            assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
+        }
+    }
+
+    /// However long the frame before it took to paint.
+    #[test]
+    fn the_end_of_an_animation_is_due_though_it_is_over() {
+        let sheet = CompiledSheet::compile(
+            "button { color: #000; transition: color 0s 300ms; } button.on { color: #f00; }",
+        );
+        let env = ResolveEnv::default();
+        let button = Node::new("button");
+        let mut styles = crate::view::render::StyleMap::new();
+        let mut anims = Animations::new();
+        let toggled = Duration::from_secs(1);
+        for (class, now) in [(None, Duration::ZERO), (Some("on"), toggled)] {
+            if let Some(class) = class {
+                button.add_class(class);
+            }
+            crate::view::render::restyle_tree(&button, &sheet, &env, &mut styles, &mut anims, now);
+        }
+        let end = toggled + Duration::from_millis(300);
+        assert_eq!(anims.next_deadline(end), None, "it never runs");
+        let mut pump = FramePump {
+            due_at: animations_due(std::iter::once(&anims), toggled),
+            ..FramePump::default()
+        };
+        assert_eq!(pump.due_at, Some(end));
+        assert!(!pump.begin(end - Duration::from_millis(1)));
+        assert!(pump.begin(end + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_paint_that_found_no_buffer_is_owed_until_one_is_free() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        pump.changed();
+        assert!(pump.begin(now));
+        pump.painted(false, SurfaceTarget::Window, now);
+        assert_ne!(pump.wait(None), Some(Duration::ZERO), "without spinning");
+        assert!(pump.begin(now), "still owed");
     }
 
     #[test]
@@ -4240,6 +5180,740 @@ mod tests {
             whole(1),
             "the click never incremented the counter"
         );
+    }
+
+    /// `on_hover` on a container reports the pointer entering it through a
+    /// child and leaving the surface: the notification stack pauses a card's
+    /// timer on exactly this.
+    ///
+    /// Mutation check: drop the two `Hover` arms from `fire_focus_handlers`;
+    /// nothing is recorded and this test fails. Restore.
+    #[test]
+    fn a_container_hears_the_pointer_enter_and_leave_through_its_child() {
+        let seen: Rc<std::cell::RefCell<Vec<bool>>> = Rc::default();
+        let app = App::new(
+            Rc::clone(&seen),
+            |m: &mut Rc<std::cell::RefCell<Vec<bool>>>, hovered: bool| {
+                m.borrow_mut().push(hovered);
+                Cmd::None
+            },
+            |_m: &Rc<std::cell::RefCell<Vec<bool>>>| {
+                crate::view::builders::box_(
+                    crate::widgets::types::Orientation::Horizontal,
+                    [crate::view::builders::button("in")],
+                )
+                .hexpand(true)
+                .vexpand(true)
+                .on_hover(|hovered| hovered)
+            },
+        );
+        app.run_offscreen(
+            (80, 40),
+            Rc::new(crate::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                    x: 40.0,
+                    y: 20.0,
+                    serial: 1,
+                    target: crate::window::SurfaceTarget::Window,
+                }),
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerLeave),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("runs");
+        assert_eq!(*seen.borrow(), vec![true, false]);
+    }
+
+    /// A press on a link reaches the button around its label; the release is
+    /// the link's own.
+    ///
+    /// Mutation check: drop the `PointerCancel` in `deliver_reporting` and the
+    /// button stays `:active`.
+    #[test]
+    fn a_button_is_not_left_pressed_when_a_link_in_it_takes_the_release() {
+        use crate::widgets::label::LabelExt as _;
+        const LINK: &str = "<a href=\"https://example.org\">WWWWWWWWWWWWWWWWWWWW</a>";
+        link_takes_the_release(|| crate::view::builders::label(LINK).markup(true));
+        // The same from spans that the caller made.
+        link_takes_the_release(|| {
+            let (text, spans) = crate::text::parse_markup(LINK);
+            crate::view::builders::label(&text).spans(spans)
+        });
+    }
+
+    fn link_takes_the_release(link: impl Fn() -> View<&'static str> + 'static) {
+        use crate::view::builders::button_from;
+        let clicks: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+        let app = App::new(
+            Rc::clone(&clicks),
+            |m: &mut Rc<std::cell::RefCell<Vec<&'static str>>>, msg: &'static str| {
+                m.borrow_mut().push(msg);
+                Cmd::None
+            },
+            move |_: &Rc<std::cell::RefCell<Vec<&'static str>>>| {
+                button_from(link().on_activate_link(|uri| {
+                    assert_eq!(uri, "https://example.org");
+                    "link"
+                }))
+                .on_click("button")
+            },
+        )
+        .with_sheet(CompiledSheet::compile(
+            "button { background-color: #ffffff; min-width: 80px; min-height: 40px; }
+             button:active { background-color: #ff0000; }",
+        ));
+        let press = |pressed| {
+            ScriptStep::Event(crate::window::InputEvent::PointerButton {
+                button: crate::window::layer::BTN_LEFT,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let frames = app
+            .run_offscreen(
+                (80, 40),
+                Rc::new(crate::anim::ManualClock::new()),
+                vec![
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                        x: 40.0,
+                        y: 20.0,
+                        serial: 1,
+                        target: crate::window::SurfaceTarget::Window,
+                    }),
+                    ScriptStep::Capture,
+                    press(true),
+                    ScriptStep::Capture,
+                    press(false),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("runs");
+        assert_eq!(*clicks.borrow(), vec!["link"], "the link's click alone");
+        let corner = |frame: usize| frames.pixel(frame, 1, 1);
+        assert_ne!(corner(1), corner(2), "the button takes the press");
+        assert_eq!(corner(1), corner(3), "and lets it go");
+    }
+
+    /// Presses, releases and new views, on a surface of 200x40.
+    fn pressed_through<M: 'static>(
+        model: M,
+        view: impl Fn(&M) -> View<Pressed> + 'static,
+        show: impl Fn(&mut M) + 'static,
+        script: &[Step],
+    ) -> Vec<&'static str> {
+        let clicks: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+        let log = Rc::clone(&clicks);
+        let app = App::new(
+            model,
+            move |m: &mut M, msg: Pressed| {
+                match msg {
+                    Pressed::Click(what) => log.borrow_mut().push(what),
+                    Pressed::Show => show(m),
+                }
+                Cmd::None
+            },
+            view,
+        )
+        .with_sheet(CompiledSheet::compile(
+            "button { min-width: 20px; min-height: 20px; }",
+        ));
+        let button = |pressed| crate::window::InputEvent::PointerButton {
+            button: crate::window::layer::BTN_LEFT,
+            pressed,
+            serial: 2,
+            time_ms: 0,
+        };
+        let motion =
+            |x, y| ScriptStep::Event(crate::window::InputEvent::PointerMotion { x, y, time_ms: 0 });
+        let mut steps = vec![
+            ScriptStep::Capture,
+            ScriptStep::Event(crate::window::InputEvent::pointer_enter(0.0, 0.0, 1)),
+        ];
+        for step in script {
+            steps.push(match *step {
+                Step::To(x) => motion(x, 20.0),
+                Step::At(x, y) => motion(x, y),
+                Step::Down => ScriptStep::Event(button(true)),
+                Step::Up => ScriptStep::Event(button(false)),
+                Step::Show => ScriptStep::Message(Pressed::Show),
+                Step::Wait => ScriptStep::Advance(Duration::from_secs(1)),
+            });
+            steps.push(ScriptStep::Capture);
+        }
+        app.run_offscreen((200, 40), Rc::new(crate::anim::ManualClock::new()), steps)
+            .expect("runs");
+        clicks.take()
+    }
+
+    #[derive(Clone)]
+    enum Pressed {
+        Click(&'static str),
+        Show,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// Halfway down the surface.
+        To(f64),
+        At(f64, f64),
+        Down,
+        Up,
+        Show,
+        /// Long enough for a held button to repeat.
+        Wait,
+    }
+
+    /// A button that a new layout moves is still the one that was pressed: for
+    /// a pointer that follows it, and for one that stays where it was. A press
+    /// is over with its node, but not with a node inside it.
+    ///
+    /// Mutation check: have `ButtonC` leave out `stayed`, or take any release
+    /// for one; or have `aim` go by the pressed node alone.
+    #[test]
+    fn a_press_stays_with_its_button_whatever_the_next_view_moves() {
+        use crate::view::builders::{box_, button, button_from, label};
+        use crate::widgets::types::Orientation::Horizontal;
+        use Step::{Down, Show, To, Up};
+        // One button at the left end of the row, and then at the right end of
+        // it; or in its place another; or the same without its text.
+        let row = |then: &'static str| {
+            move |shown: &bool| {
+                let pressed = |text: bool| {
+                    let text = text.then(|| label("WW"));
+                    button_from(box_(Horizontal, text))
+                        .key("first")
+                        .on_click(Pressed::Click("first"))
+                };
+                let other = || button("WW").key("other").on_click(Pressed::Click("other"));
+                let filler = || label("").key("filler").hexpand(true);
+                let row = match (*shown, then) {
+                    (false, _) => vec![pressed(true), filler()],
+                    (_, "moved") => vec![other(), filler(), pressed(true)],
+                    (_, "replaced") => vec![other(), filler()],
+                    _ => vec![pressed(false), filler()],
+                };
+                box_(Horizontal, row)
+                    .halign(crate::layout::Align::Fill)
+                    .vexpand(true)
+            }
+        };
+        let run = |then, script: &[Step]| {
+            pressed_through(false, row(then), |shown| *shown = true, script)
+        };
+        assert_eq!(run("moved", &[To(10.0), Down, Up]), ["first"]);
+        assert_eq!(run("moved", &[To(10.0), Down, Show, Up]), ["first"]);
+        assert_eq!(
+            run("moved", &[To(10.0), Down, Show, To(190.0), Up]),
+            ["first"]
+        );
+        assert!(run("moved", &[To(10.0), Down, Show, To(100.0), Up]).is_empty());
+        assert!(run("moved", &[To(10.0), Down, To(100.0), Up]).is_empty());
+        assert!(run("moved", &[To(100.0), Down, Show, To(10.0), Up]).is_empty());
+        assert!(run("replaced", &[To(10.0), Down, Show, Up]).is_empty());
+        let after = [To(10.0), Down, Show, Up, Down, Up];
+        assert_eq!(run("replaced", &after), ["other"]);
+        assert_eq!(run("without text", &[To(10.0), Down, Show, Up]), ["first"]);
+    }
+
+    /// A press on what is disabled before the release, itself or around it,
+    /// does nothing, and is over.
+    ///
+    /// Mutation check: drop both `cancel_disabled_press` and the
+    /// `is_insensitive` at the release.
+    #[test]
+    fn a_press_ends_when_its_widget_is_disabled() {
+        use crate::view::builders::{box_, button, label, switch};
+        use crate::widgets::label::LabelExt as _;
+        use Step::{Down, Show, To, Up};
+        type Part = fn() -> View<Pressed>;
+        let parts: [Part; 3] = [
+            || button("WWWW").on_click(Pressed::Click("part")),
+            || {
+                switch(false)
+                    .width_request(40)
+                    .height_request(40)
+                    .on_toggle(|_| Pressed::Click("part"))
+            },
+            || {
+                label("<a href='a'>WWWW</a>")
+                    .markup(true)
+                    .valign(crate::layout::Align::Center)
+                    .on_activate_link(|_| Pressed::Click("part"))
+            },
+        ];
+        for part in parts {
+            for around in [false, true] {
+                let view = move |on: &bool| {
+                    let part = part();
+                    let filler = label("").hexpand(true);
+                    let part = if around { part } else { part.sensitive(*on) };
+                    let row = box_(
+                        crate::widgets::types::Orientation::Horizontal,
+                        [part, filler],
+                    )
+                    .halign(crate::layout::Align::Fill)
+                    .vexpand(true);
+                    if around { row.sensitive(*on) } else { row }
+                };
+                let run = |script: &[Step]| pressed_through(true, view, |on| *on = !*on, script);
+                assert_eq!(run(&[To(10.0), Down, Up]), ["part"]);
+                assert!(run(&[To(10.0), Down, Show, Up]).is_empty());
+                let again = [To(10.0), Down, Show, Up, Show, Down, Up];
+                assert_eq!(run(&again), ["part"], "that press is over");
+            }
+        }
+    }
+
+    /// What a press keeps doing while it is held stops as its widget is
+    /// disabled, not only at the release, and does not go on once it is enabled
+    /// again.
+    ///
+    /// Mutation check: drop the `PointerCancel` in `cancel_disabled_press`, or
+    /// (for the drag) leave `rt.dnd` armed there.
+    #[test]
+    fn a_held_widget_stops_acting_as_it_is_disabled() {
+        use crate::view::builders::button;
+        use crate::widgets::{scale::scale, spin_button::spin_button};
+        use Step::{At, Down, Show, To, Up, Wait};
+        type Part = fn() -> View<Pressed>;
+        let run = |part: Part, script: &[Step]| {
+            let view = move |on: &bool| part().sensitive(*on);
+            pressed_through(true, view, |on| *on = !*on, script)
+        };
+        let slider: Part = || scale(0.0, 100.0).on_value_changed(|_| Pressed::Click("moved"));
+        assert_eq!(run(slider, &[To(100.0), Down, To(150.0)]).len(), 2);
+        let script = [To(100.0), Down, Show, To(150.0), Show, To(50.0), Up];
+        assert_eq!(run(slider, &script).len(), 1);
+
+        let spin: Part =
+            || spin_button(50.0, 0.0, 100.0).on_value_changed(|_| Pressed::Click("stepped"));
+        // Where a stepper is.
+        let x = (0..50)
+            .map(|at| f64::from(at) * 4.0 + 1.0)
+            .find(|x| !run(spin, &[At(*x, 10.0), Down, Up]).is_empty())
+            .expect("a stepper");
+        assert_eq!(run(spin, &[At(x, 10.0), Down, Wait]).len(), 2);
+        assert_eq!(run(spin, &[At(x, 10.0), Down, Show, Wait, Up]).len(), 1);
+
+        let source: Part = || {
+            button("WWWW")
+                .drag_source("dragged")
+                .on_drag_start(Pressed::Click("dragged"))
+        };
+        assert_eq!(run(source, &[To(100.0), Down, To(150.0)]), ["dragged"]);
+        assert!(run(source, &[To(100.0), Down, Show, To(150.0), Up]).is_empty());
+    }
+
+    /// The release cancels the press on a node that is insensitive by then,
+    /// however it became so.
+    ///
+    /// Mutation check: have the release deliver nothing to such a node.
+    #[test]
+    fn a_release_cancels_the_press_on_an_insensitive_node() {
+        use crate::css::node::PseudoStates;
+        let (sheet, mut fonts, mut icons, clock, _env, root, instances) = tree();
+        let node = instances[0].children[0].node.clone();
+        let mut rt = runtime(root, instances);
+        let mut clipboard = crate::window::selection::Clipboard::offscreen();
+        // Held already, so that nothing needs a place on the surface.
+        rt.grab.press(crate::window::layer::BTN_LEFT, &node);
+        rt.grab_path = path_to(&rt.instances, &node);
+        let mut button = |rt: &mut Runtime<Msg>, pressed| {
+            let event = InputEvent::PointerButton {
+                button: crate::window::layer::BTN_LEFT,
+                pressed,
+                serial: 1,
+                time_ms: 0,
+            };
+            route(
+                rt,
+                &event,
+                &sheet,
+                &mut fonts,
+                &mut icons,
+                &mut clipboard,
+                &clock,
+            )
+        };
+        button(&mut rt, true);
+        assert!(node.states().contains(PseudoStates::ACTIVE));
+        node.set_state(PseudoStates::DISABLED, true);
+        assert_eq!(button(&mut rt, false), []);
+        assert!(!node.states().contains(PseudoStates::ACTIVE));
+    }
+
+    /// A link is opened by a press and a release on it, not by a release that
+    /// happens to end there.
+    ///
+    /// Mutation check: leave the pressed link out of `LabelC::on_event`, or
+    /// have it go by the link's place in the text.
+    #[test]
+    fn a_link_opens_only_if_the_press_was_on_it_too() {
+        use crate::view::builders::label;
+        use crate::widgets::label::LabelExt as _;
+        use Step::{Down, Show, To, Up};
+        const TEXT: &str = "WWWW<a href='a'>WWWW</a><a href='b'>WWWW</a>";
+        const LONGER: &str = "WWWW<a href='b'>WWWW</a><a href='a'>WWWW</a>";
+        let run = |script: &[Step]| {
+            let view = |text: &&'static str| {
+                label(text)
+                    .markup(true)
+                    .halign(crate::layout::Align::Start)
+                    .on_activate_link(|uri| {
+                        Pressed::Click(match uri {
+                            "a" => "a",
+                            _ => "b",
+                        })
+                    })
+            };
+            pressed_through(TEXT, view, |text| *text = LONGER, script)
+        };
+        // Where each of them is.
+        let found: Vec<(f64, &str)> = (0..50)
+            .map(|at| f64::from(at) * 4.0 + 1.0)
+            .filter_map(|x| Some((x, *run(&[To(x), Down, Up]).first()?)))
+            .collect();
+        let at = |link: &str| {
+            let places: Vec<_> = found.iter().filter(|(_, l)| *l == link).collect();
+            places[places.len() / 2].0
+        };
+        let (a, b) = (at("a"), at("b"));
+        let text = found[0].0 - 10.0;
+        assert!(run(&[To(text), Down, To(a), Up]).is_empty());
+        assert!(run(&[To(a), Down, To(b), Up]).is_empty());
+        assert!(run(&[To(a), Down, To(text), Up]).is_empty());
+        assert_eq!(run(&[To(a), Down, To(b), To(a), Up]), ["a"]);
+        // Another text in between: the link counts, not its place.
+        assert!(run(&[To(a), Down, Show, Up]).is_empty());
+        assert_eq!(run(&[To(a), Down, Show, To(b), Up]), ["a"]);
+    }
+
+    /// The title of an expander is clicked by a press and a release on it.
+    ///
+    /// Mutation check: have `ExpanderC` go by the one alone.
+    #[test]
+    fn an_expander_goes_by_a_press_and_a_release_on_its_title() {
+        use crate::view::builders::{expander, label};
+        use crate::widgets::expander::ExpanderExt as _;
+        use Step::{At, Down, Up};
+        let run = |script: &[Step]| {
+            let view = |_: &()| {
+                expander("", label("WWWWWWWW").key("inside"))
+                    .expanded(true)
+                    .width_request(100)
+                    .on_expanded(|_| Pressed::Click("title"))
+            };
+            pressed_through((), view, |_| (), script)
+        };
+        let title = (0..40)
+            .map(f64::from)
+            .rfind(|y| !run(&[At(100.0, *y), Down, Up]).is_empty())
+            .expect("the title can be clicked");
+        let (title, inside) = (At(100.0, title), At(100.0, title + 6.0));
+        assert!(run(&[inside, Down, title, Up]).is_empty());
+        assert!(run(&[title, Down, inside, Up]).is_empty());
+        assert_eq!(run(&[title, Down, inside, title, Up]), ["title"]);
+    }
+
+    /// A popup that closes under the pointer takes the pointer with it, also
+    /// when that was over none of its nodes: its place in the popup says
+    /// nothing about the window.
+    ///
+    /// Mutation check: have `close_popup` look at the hovered node alone, or
+    /// at no popup but the one it closes.
+    #[test]
+    fn a_popup_that_closes_takes_the_pointer_with_it() {
+        let popup = |key: u64| PopupSurface::<()> {
+            key: PopupKey(key),
+            root: Node::new("popover"),
+            instances: Vec::new(),
+            styles: StyleMap::new(),
+            anims: Animations::new(),
+            containers: HashMap::new(),
+            layout: LayoutTree::new(),
+            origin: (0.0, 0.0),
+            size: (1, 1),
+            view: Rc::new(|| crate::view::builders::label("")),
+        };
+        for (target, closes, inside) in [
+            (SurfaceTarget::Popup(PopupKey(2)), 2, false),
+            (SurfaceTarget::Popup(PopupKey(2)), 1, false),
+            (SurfaceTarget::Popup(PopupKey(1)), 2, true),
+            (SurfaceTarget::Window, 1, true),
+        ] {
+            let mut rt = runtime::<()>(Node::new("window"), Vec::new());
+            rt.popups = vec![popup(1), popup(2)];
+            rt.pointer_target = target;
+            rt.pointer_inside = true;
+            close_popup(&mut rt, PopupKey(closes));
+            assert_eq!(rt.pointer_inside, inside, "{target:?} {closes}");
+        }
+    }
+
+    /// The hovered node is replaced under a still pointer: the container that
+    /// outlives it hears the leave, whether the pointer is then over another
+    /// node or over nothing, and hears the next enter.
+    ///
+    /// Mutation check: have `leaving` return the old node itself; the `false`
+    /// of each step is missing and this test fails. Restore.
+    #[test]
+    fn a_container_hears_the_leave_when_its_hovered_child_is_replaced() {
+        #[derive(Clone)]
+        enum Msg {
+            Hover(bool),
+            Show(u8),
+        }
+        let seen: Rc<std::cell::RefCell<Vec<bool>>> = Rc::default();
+        let app = App::new(
+            (0u8, Rc::clone(&seen)),
+            |m: &mut (u8, Rc<std::cell::RefCell<Vec<bool>>>), msg: Msg| {
+                match msg {
+                    Msg::Hover(on) => m.1.borrow_mut().push(on),
+                    Msg::Show(step) => m.0 = step,
+                }
+                Cmd::None
+            },
+            |m: &(u8, Rc<std::cell::RefCell<Vec<bool>>>)| {
+                use crate::view::builders::{box_, button};
+                use crate::widgets::types::Orientation::Horizontal;
+                // Step 0 and 1 fill the card with two different nodes; step 2
+                // empties the card, and moves another node under the pointer.
+                let filled = |key: u64| {
+                    button("in")
+                        .key(key)
+                        .hexpand(true)
+                        .halign(crate::layout::Align::Fill)
+                };
+                let card = box_(
+                    Horizontal,
+                    match m.0 {
+                        0 => vec![filled(1)],
+                        1 => vec![filled(2)],
+                        _ => Vec::new(),
+                    },
+                )
+                .key("card")
+                .hexpand(m.0 < 2)
+                .on_hover(Msg::Hover);
+                let mut row = vec![card];
+                if m.0 == 2 {
+                    row.push(filled(3));
+                }
+                box_(Horizontal, row)
+                    .halign(crate::layout::Align::Fill)
+                    .vexpand(true)
+            },
+        );
+        app.run_offscreen(
+            (80, 40),
+            Rc::new(crate::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                    x: 40.0,
+                    y: 20.0,
+                    serial: 1,
+                    target: crate::window::SurfaceTarget::Window,
+                }),
+                ScriptStep::Capture,
+                ScriptStep::Message(Msg::Show(1)),
+                ScriptStep::Capture,
+                ScriptStep::Capture,
+                ScriptStep::Message(Msg::Show(2)),
+                ScriptStep::Capture,
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("runs");
+        assert_eq!(*seen.borrow(), vec![true, false, true, false]);
+    }
+
+    /// A label is shaped with its node's own font: size and weight from CSS,
+    /// its own or inherited, change its box.
+    ///
+    /// Mutation check: have `ControllerMeasure::measure` call `measure`
+    /// instead of `measure_styled`; every label is the same size. Restore.
+    #[test]
+    fn a_label_is_as_big_as_its_css_font() {
+        use crate::view::builders::{box_, label};
+        let app = App::new(
+            (),
+            |_m: &mut (), _msg: ()| Cmd::None,
+            |_m: &()| {
+                let row = |class: &str| {
+                    box_(
+                        crate::widgets::types::Orientation::Horizontal,
+                        [label("the same words").id(class)],
+                    )
+                    .class(class)
+                };
+                box_(
+                    crate::widgets::types::Orientation::Vertical,
+                    ["plain", "small", "big", "bold"].map(row),
+                )
+            },
+        );
+        let sheet = CompiledSheet::compile(
+            "label { font-size: 16px } #small { font-size: 0.5em } \
+             #big { font-size: 32px } #bold { font-weight: bold }",
+        );
+        let probe = app
+            .probe(
+                (600, 400),
+                sheet,
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", Vec::new()),
+                Rc::new(ManualClock::new()),
+            )
+            .expect("probe lays out");
+        let rows = &probe.instances()[0].children;
+        let size = |row: usize| {
+            let node = &rows[row].children[0].node;
+            let b = probe.allocation(node).expect("laid out").border_box;
+            (b.width, b.height)
+        };
+        let (plain, small, big, bold) = (size(0), size(1), size(2), size(3));
+        assert!(
+            small.0 < plain.0 * 0.7 && small.1 < plain.1,
+            "{small:?} {plain:?}"
+        );
+        assert!(
+            big.0 > plain.0 * 1.6 && big.1 > plain.1 * 1.6,
+            "{big:?} {plain:?}"
+        );
+        assert!(bold.0 > plain.0, "{bold:?} {plain:?}");
+    }
+
+    /// Whatever is typed into is laid out in the font of its node, and once: not
+    /// for every width the layout tries, nor again in the next frame.
+    // Mutation check: build every layout in `Layouts::fit`, or drop one of the
+    // `measure_styled`s.
+    #[test]
+    fn an_edited_text_is_shaped_in_its_css_font_and_only_when_it_changes() {
+        use crate::view::builders::{
+            editable_label, entry, password_entry, search_entry, spin_button, text_view,
+        };
+        type Widget = fn() -> View<()>;
+        let widgets: [(&str, Widget); 6] = [
+            ("entry", || entry("some text")),
+            ("search", || search_entry("some text")),
+            ("password", || password_entry("some text")),
+            ("spin", || spin_button(1234.0, 0.0, 9999.0)),
+            ("editable", || editable_label("some text")),
+            ("text", || {
+                text_view("some text that is long enough to wrap")
+                    .prop(PropName::Wrap, crate::view::Prop::Enum(1))
+            }),
+        ];
+        for (name, widget) in widgets {
+            let app = || {
+                App::new(
+                    (),
+                    |(): &mut (), (): ()| Cmd::None,
+                    move |(): &()| {
+                        crate::view::builders::box_(
+                            crate::widgets::Orientation::Vertical,
+                            vec![crate::view::builders::box_(
+                                crate::widgets::Orientation::Horizontal,
+                                vec![widget().id("it")],
+                            )],
+                        )
+                    },
+                )
+            };
+            let icons = || IconTheme::with_name_and_roots("hicolor", Vec::new());
+            let height = |size: u32| {
+                let sheet = CompiledSheet::compile(&format!("window {{ font-size: {size}px; }}"));
+                let clock = Rc::new(ManualClock::new());
+                let probe = app()
+                    .probe((200, 400), sheet, FontDatabase::new(), icons(), clock)
+                    .expect("probe lays out");
+                let it = probe
+                    .root()
+                    .descendants()
+                    .find(|node| node.id().is_some_and(|id| id.as_str() == "it"))
+                    .expect("the widget");
+                probe.allocation(&it).expect("laid out").border_box.height
+            };
+            assert!(height(40) > height(20) * 1.5, "{name} ignores its font");
+
+            let built = |frames: usize| {
+                let before = crate::text::LAYOUTS_BUILT.get();
+                app()
+                    .with_sheet(CompiledSheet::compile("window { font-size: 20px; }"))
+                    .with_fonts(FontDatabase::new())
+                    .with_icons(icons())
+                    .run_offscreen(
+                        (200, 400),
+                        Rc::new(ManualClock::new()),
+                        (0..frames).map(|_| ScriptStep::Capture).collect(),
+                    )
+                    .expect("the offscreen loop runs");
+                crate::text::LAYOUTS_BUILT.get() - before
+            };
+            assert_eq!(built(3), built(1), "{name} is shaped again every frame");
+        }
+    }
+
+    /// So is what is typed into: a text view and every kind of entry. What is
+    /// typed later is shaped in the same font, before there is a new layout.
+    ///
+    /// Mutation check: drop `measure_styled` from any of them, or have `reshape`
+    /// go back to the initial style.
+    #[test]
+    fn a_text_field_is_as_big_as_its_css_font() {
+        use crate::view::builders::{box_, widget};
+        use crate::view::{Kind, Prop, PropName};
+        const KINDS: [Kind; 6] = [
+            Kind::TextView,
+            Kind::Entry,
+            Kind::SearchEntry,
+            Kind::PasswordEntry,
+            Kind::SpinButton,
+            Kind::EditableLabel,
+        ];
+        let app = App::new(
+            (),
+            |_m: &mut (), _msg: ()| Cmd::None,
+            |_m: &()| {
+                let column = |class: &str| {
+                    let field = |kind| widget(kind).prop(PropName::Text, Prop::Str("12345".into()));
+                    box_(
+                        crate::widgets::types::Orientation::Vertical,
+                        KINDS.map(|kind| field(kind).halign(crate::layout::Align::Start)),
+                    )
+                    .class(class)
+                };
+                box_(
+                    crate::widgets::types::Orientation::Horizontal,
+                    ["plain", "big"].map(column),
+                )
+            },
+        );
+        let sheet = CompiledSheet::compile(".plain { font-size: 16px } .big { font-size: 64px }");
+        let probe = app
+            .probe(
+                (2000, 1000),
+                sheet,
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", Vec::new()),
+                Rc::new(ManualClock::new()),
+            )
+            .expect("probe lays out");
+        let columns = &probe.instances()[0].children;
+        let height = |column: usize, at: usize| {
+            let node = &columns[column].children[at].node;
+            probe.allocation(node).expect("laid out").border_box.height
+        };
+        for (at, kind) in KINDS.into_iter().enumerate() {
+            let (plain, big) = (height(0, at), height(1, at));
+            assert!(big > plain * 1.6, "{kind:?}: {big} {plain}");
+        }
     }
 
     /// `probe` must run the *same* pipeline `run` does — view, reconcile,

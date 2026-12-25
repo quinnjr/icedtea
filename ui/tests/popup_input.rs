@@ -276,6 +276,73 @@ fn a_click_on_the_window_still_reaches_the_window_after_a_popup_opened() {
     );
 }
 
+/// A press on what a popup's next view disables is over, as in the window: it
+/// does not count again once that is enabled again.
+///
+/// Mutation check: leave the popup's tree out of `cancel_disabled_press`.
+#[test]
+fn a_press_in_a_popup_ends_as_its_button_is_disabled() {
+    let run = |toggles: usize| {
+        let picked: Rc<RefCell<Vec<u32>>> = Rc::default();
+        let sink = picked.clone();
+        let on = Rc::new(std::cell::Cell::new(true));
+        let app = App::new(
+            (),
+            move |(): &mut (), msg: Msg| match msg {
+                Msg::Open => {
+                    let on = on.clone();
+                    Cmd::OpenPopup {
+                        anchor: PopupAnchorPoint::Rect(Rect::new(0.0, 0.0, 40.0, 20.0)),
+                        positioner: Positioner::menu(Rect::new(0.0, 0.0, 40.0, 20.0), (80, 40)),
+                        view: Rc::new(move || {
+                            let row = button::<Msg>("row").on_click(Msg::Picked(7));
+                            box_(Orientation::Vertical, [row.sensitive(on.get())])
+                        }),
+                    }
+                }
+                Msg::Picked(0) => {
+                    on.set(!on.get());
+                    Cmd::None
+                }
+                Msg::Picked(id) => {
+                    sink.borrow_mut().push(id);
+                    Cmd::None
+                }
+                Msg::Opened(_) | Msg::Dismissed(_) => Cmd::None,
+            },
+            |(): &()| box_(Orientation::Horizontal, []),
+        )
+        .with_sheet(sheet())
+        .with_fonts(FontDatabase::probe_only());
+        let button = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: BTN_LEFT,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let mut script = vec![
+            ScriptStep::Message(Msg::Open),
+            ScriptStep::Advance(Duration::from_millis(16)),
+            ScriptStep::Event(InputEvent::PointerEnter {
+                x: 40.0,
+                y: 10.0,
+                serial: 1,
+                target: SurfaceTarget::Popup(PopupKey::from_raw(0)),
+            }),
+            button(true),
+        ];
+        script.extend((0..toggles).map(|_| ScriptStep::Message(Msg::Picked(0))));
+        script.push(button(false));
+        app.run_offscreen((200, 60), Rc::new(ManualClock::new()), script)
+            .expect("offscreen run");
+        picked.take()
+    };
+    assert_eq!(run(0), [7]);
+    assert!(run(2).is_empty());
+}
+
 #[test]
 fn an_open_popup_is_rebuilt_from_the_model_every_fold() {
     let clock = Rc::new(ManualClock::new());
@@ -464,4 +531,103 @@ fn a_popup_button_stops_looking_pressed_after_a_key_press() {
     };
     assert!(popup(0) != popup(1), "the key press shows");
     assert!(popup(0) == popup(2), "and wears off");
+}
+
+/// A spin button is not told that the focus is in a popup. It may be scrolled over
+/// meanwhile. What comes after is no part of the notch from before.
+// Mutation check: forget that part at `FocusOut` only, or when it is scrolled over only.
+#[test]
+fn a_notch_begun_before_a_popup_took_the_focus_is_over() {
+    for meanwhile in [Some(1.0), None] {
+        turn_around_a_popup(meanwhile);
+    }
+}
+
+fn turn_around_a_popup(meanwhile: Option<f32>) {
+    use icedtea_ui::layout::Align::Fill;
+    use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+    use icedtea_ui::window::pointer::{Scroll, ScrollSource};
+    use xkbcommon::xkb::keysyms;
+    let wheel = |dy| {
+        ScriptStep::Event(InputEvent::Scroll(Scroll {
+            dx: 0.0,
+            dy,
+            source: ScrollSource::Wheel,
+            stop: false,
+            time_ms: 0,
+        }))
+    };
+    let press = |pressed| {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed,
+            serial: 1,
+            time_ms: 0,
+        })
+    };
+    let keyboard = |target| ScriptStep::Event(InputEvent::KeyboardEnter { serial: 1, target });
+    let popup = PopupKey::from_raw(0);
+    let values = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&values);
+    let app = App::new(
+        (),
+        move |(): &mut (), msg: Msg| match msg {
+            Msg::Open => Cmd::OpenPopup {
+                anchor: PopupAnchorPoint::Rect(Rect::new(0.0, 0.0, 40.0, 20.0)),
+                positioner: Positioner::menu(Rect::new(0.0, 0.0, 40.0, 20.0), (80, 40)),
+                view: Rc::new(|| box_(Orientation::Vertical, [button::<Msg>("row")])),
+            },
+            Msg::Picked(value) => {
+                sink.borrow_mut().push(value);
+                Cmd::None
+            }
+            _ => Cmd::None,
+        },
+        |()| {
+            let spin = icedtea_ui::widgets::spin_button::spin_button(50.0, 0.0, 100.0)
+                .halign(Fill)
+                .height_request(60)
+                .on_value_changed(|value| Msg::Picked(value as u32));
+            box_(Orientation::Vertical, [spin]).halign(Fill)
+        },
+    )
+    .with_sheet(sheet())
+    .with_fonts(FontDatabase::probe_only());
+    app.run_offscreen(
+        (200, 60),
+        Rc::new(ManualClock::new()),
+        vec![
+            ScriptStep::Advance(Duration::from_millis(16)),
+            keyboard(SurfaceTarget::Window),
+            ScriptStep::Event(InputEvent::pointer_enter(20.0, 30.0, 1)),
+            press(true),
+            press(false),
+            wheel(30.0),
+            ScriptStep::Message(Msg::Open),
+            ScriptStep::Advance(Duration::from_millis(16)),
+            keyboard(SurfaceTarget::Popup(popup)),
+            ScriptStep::Event(InputEvent::Key(KeyEvent {
+                keycode: 0,
+                keysym: keysyms::KEY_Tab.into(),
+                base: keysyms::KEY_Tab.into(),
+                utf8: None,
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            })),
+            meanwhile.map_or(ScriptStep::Advance(Duration::from_millis(16)), wheel),
+            ScriptStep::Event(InputEvent::PopupDone(popup)),
+            keyboard(SurfaceTarget::Window),
+            ScriptStep::Advance(Duration::from_millis(16)),
+            wheel(40.0),
+            ScriptStep::Message(Msg::Picked(0)),
+            wheel(20.0),
+            ScriptStep::Advance(Duration::from_millis(16)),
+        ],
+    )
+    .expect("offscreen run");
+    assert_eq!(*values.borrow(), [0, 49], "{meanwhile:?}");
 }

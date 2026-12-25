@@ -4,17 +4,18 @@
 //! names, the `(y tag, ay payload)` wire shape, the `Changed` signal, and the
 //! bus-name-conflict exit are otherwise only checked by hand.
 //!
-//! The child is given a temp `XDG_CONFIG_HOME`, so it owns its own
-//! `registry.redb`. The test **skips** when the session bus is unavailable or
-//! when another registry daemon already owns the name (in which case talking to
-//! it could mutate a real user's settings).
+//! The child has a bus and a temp `XDG_CONFIG_HOME` of the test's own, so nothing here
+//! gets at a real user's settings. Skipped (visibly) only without a `dbus-daemon`.
+
+#[path = "../../session/tests/support/mod.rs"]
+mod private_bus;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use icedtea_registry::{Registry, Value};
+use icedtea_registry::{Batch, Registry, RegistryError, Value};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,15 +42,6 @@ fn daemon_binary() -> PathBuf {
     target_profile_dir().join("icedtea-registryd")
 }
 
-/// True when a registry daemon already answers on the session bus. If so, this
-/// test must not run: its writes could land in a real user's store.
-fn daemon_already_serving() -> bool {
-    match Registry::connect() {
-        Ok(registry) => registry.seq().is_ok(),
-        Err(_) => false,
-    }
-}
-
 fn wait_until_ready() -> Option<Registry> {
     let deadline = Instant::now() + BOOT_TIMEOUT;
     while Instant::now() < deadline {
@@ -65,18 +57,22 @@ fn wait_until_ready() -> Option<Registry> {
 
 #[test]
 fn live_set_get_watch_and_spec() {
-    // Skip visibly when there is no session bus at all.
-    if Registry::connect().is_err() {
-        eprintln!("skipping live_registry: no session bus available");
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
         return;
-    }
-    if daemon_already_serving() {
-        eprintln!("skipping live_registry: a registry daemon already owns the name");
-        return;
-    }
+    };
+    private_bus::point_session_bus_at(&bus.address);
 
     let config_home = tempfile::tempdir().expect("tempdir");
+    // One value that the daemon cannot read from the start.
+    let db = config_home.path().join("damaged.redb");
+    let damaged = icedtea_registry_schema::behavior::TERMINAL;
+    icedtea_registry::Store::open(&db, icedtea_registry_schema::schema())
+        .and_then(|store| store.set_raw(damaged, &[250, 1]))
+        .expect("a store with a damaged value");
     let child = Command::new(daemon_binary())
+        .arg("--db")
+        .arg(&db)
         .env("XDG_CONFIG_HOME", config_home.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -178,6 +174,109 @@ fn live_set_get_watch_and_spec() {
             break;
         }
     }
+
+    // A replace is one commit and one signal, which names what it removed.
+    let before = registry.seq().expect("seq");
+    let seq = registry
+        .replace(
+            &["/apps/icedtea-registry-test".to_string()],
+            &[("/apps/icedtea-registry-test/thing".into(), Value::Uint(2))],
+        )
+        .expect("replace");
+    assert_eq!(seq, before + 1);
+    let (mut changes, _seq) = rx
+        .recv_timeout(SIGNAL_TIMEOUT)
+        .expect("a Changed signal for the replace");
+    changes.sort();
+    assert_eq!(
+        changes,
+        [
+            ("/apps/icedtea-registry-test/other".to_string(), false),
+            ("/apps/icedtea-registry-test/thing".to_string(), true),
+        ]
+    );
+
+    // Nobody waits for one who hears of the changes and takes long over it.
+    // Mutation check: watch on the connection of the calls.
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    let (done, is_done) = mpsc::channel();
+    let slow = "/apps/icedtea-registry-slow";
+    registry
+        .watch(slow.to_string(), move |_, _| {
+            let _ = may_go_on.recv();
+        })
+        .expect("watch");
+    let caller = registry.clone();
+    std::thread::spawn(move || {
+        for number in 0..200 {
+            caller
+                .set(&format!("{slow}/thing"), &Value::Uint(number))
+                .expect("set");
+        }
+        let _ = done.send(());
+    });
+    is_done
+        .recv_timeout(Duration::from_secs(60))
+        .expect("an answer to each");
+    drop(go_on);
+
+    // A second daemon leaves the name alone, and cleanly: its unit restarts
+    // what failed. The same user's, so it is after the same file.
+    let status = Command::new(daemon_binary())
+        .env("XDG_CONFIG_HOME", config_home.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run a second icedtea-registryd");
+    assert_eq!(status.code(), Some(0));
+
+    // One of what is not allowed is none at all.
+    let root = "/apps/icedtea-registry-test".to_string();
+    let entry = |name: &str| (format!("{root}/{name}"), Value::Uint(2));
+    let before = registry.seq().expect("seq");
+    let seq = registry
+        .replace(std::slice::from_ref(&root), &[entry("other"), entry("new")])
+        .expect("replace");
+    assert_eq!(seq, before + 1);
+    let left = registry.list(&root, true).expect("list");
+    let left: Vec<_> = left.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(left, [entry("new").0, entry("other").0]);
+    registry
+        .replace(std::slice::from_ref(&root), &[entry("a b")])
+        .expect_err("no such path");
+    assert_eq!(registry.list(&root, true).expect("list").len(), 2);
+
+    // A save over the bus learns which value it is that it has to leave alone.
+    let mut config = icedtea_registry_schema::Config::load(&registry).expect("it loads");
+    let opened = config.clone();
+    config.workspace_names = vec!["one".to_string()];
+    let terminal = std::mem::replace(&mut config.behavior.terminal, "mine".to_string());
+    let left = config
+        .save_changes(&[&opened], &registry)
+        .expect("the rest is saved");
+    assert_eq!(left, [damaged]);
+    let all = icedtea_registry_schema::damaged(&registry).expect("it answers");
+    assert_eq!(all, [damaged]);
+    let saved = icedtea_registry_schema::Config::load(&registry).expect("it loads");
+    config.behavior.terminal = terminal;
+    assert_eq!(saved, config);
+    registry.get_stored(damaged).expect_err("left as it was");
+
+    // A commit on what is no longer so is told from one that failed, and does nothing.
+    let seq = registry.seq().expect("seq");
+    let mut batch = Batch {
+        set: vec![entry("last")],
+        unset: vec![entry("new").0],
+        since: Some(seq - 1),
+        ..Batch::default()
+    };
+    assert_eq!(registry.commit(&batch), Err(RegistryError::Stale));
+    assert_eq!(registry.seq(), Ok(seq));
+    batch.since = Some(seq);
+    assert_eq!(registry.commit(&batch), Ok(seq + 1));
+    let left = registry.list(&root, true).expect("list");
+    let left: Vec<_> = left.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(left, [entry("last").0, entry("other").0]);
 
     // Clean up the test's own keys.
     let _ = registry.reset("/apps/icedtea-registry-test");

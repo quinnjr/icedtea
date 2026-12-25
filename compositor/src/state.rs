@@ -13,19 +13,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::PoisonError;
 
 use std::time::Instant;
 
 use icedtea_contract::{AltTabState, Event, Rectangle, SeqEvent, WindowId};
+use icedtea_icons::entry;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
+use icedtea_registry_schema::behavior::{parse_spawn_argv, terminal_argv};
+use icedtea_registry_schema::displays;
 // `SeatHandler` for the M7 test-hook arms in `handle_command`, which drive
 // the real touch/gesture notifications (`touch_cancelled`,
 // `gesture_began/ended`) on the loop thread.
 use wlr::SeatHandler;
 
+use crate::arrangement::{Arrangement, Asked};
 use crate::input;
 use crate::layout::{self, SnapZone};
+use crate::lock::LockKey;
 use crate::render::{self, WallpaperState};
 use crate::window::WindowManager;
 
@@ -72,6 +78,20 @@ pub struct OutputSurface {
     /// Defaults to `1.0` for the unit-test outputs built through [`Self::new`];
     /// `new_output` records the real applied scale on a live output.
     pub scale: f64,
+    /// Where clients were last told that it is, and how large it was then. They repeat that place
+    /// of an output that they do not mean to move.
+    pub told: Rectangle,
+    /// `geometry`, `usable` and the gap at the edges as they were when the windows were last
+    /// placed by them, see [`State::settle_windows`]. `None` for an output that has no windows yet.
+    pub settled: Option<(Rectangle, Rectangle, i32)>,
+}
+
+/// What a window that is maximized or snapped goes back to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Floating {
+    pub geometry: Rectangle,
+    /// Where it is snapped to, unless it is maximized.
+    pub snapped: Option<SnapZone>,
 }
 
 impl OutputSurface {
@@ -85,7 +105,14 @@ impl OutputSurface {
             usable: geometry,
             name: String::new(),
             scale: 1.0,
+            told: geometry,
+            settled: None,
         }
+    }
+
+    /// Where clients were last told that it is.
+    fn told_at(&self) -> (i32, i32) {
+        (self.told.x, self.told.y)
     }
 }
 
@@ -232,6 +259,24 @@ pub struct PopupEntry {
     /// `Wayland::popup_geometry`'s doc for why that is the right reading for
     /// `popup_at_point`.
     pub geometry: Rectangle,
+}
+
+/// How little of an output at `place` a window at `frame` has, to compare outputs by. The least is
+/// that its center is on it, next that more of it is, and then that it is nearer.
+fn remoteness(frame: Rectangle, place: Rectangle) -> (i64, i128) {
+    let center = (frame.x + frame.width / 2, frame.y + frame.height / 2);
+    if place.contains(center.0, center.1) {
+        return (i64::MIN, 0);
+    }
+    // How far the two reach into each other; less than 0 is a gap.
+    let reach = |at: i32, size: i32, from: i32, all: i32| {
+        let [at, size, from, all] = [at, size, from, all].map(i64::from);
+        (at + size).min(from + all) - at.max(from)
+    };
+    let x = reach(frame.x, frame.width, place.x, place.width);
+    let y = reach(frame.y, frame.height, place.y, place.height);
+    let gap = |reach: i64| i128::from(reach.min(0)).pow(2);
+    (-(x.max(0) * y.max(0)), gap(x) + gap(y))
 }
 
 /// Shrink `rect` by one layer entry's positive exclusive zone along
@@ -401,8 +446,33 @@ enum LowerStep {
     Background,
 }
 
+/// Why an output is off.
+///
+/// In the order in which they are tried when no output is on, see
+/// [`State::settle_stand_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OffReason {
+    /// It was powered off, and is powered on again.
+    PoweredOff,
+    /// It could not be switched on.
+    Failed,
+    /// The user disabled it in the settings. Only they enable it again.
+    Disabled,
+}
+
+/// An output that is off.
+#[derive(Debug, Clone)]
+pub(crate) struct OffOutput {
+    /// Its connector.
+    pub(crate) name: String,
+    pub(crate) why: OffReason,
+    /// Where clients are told that it is. One that enables it there has not said where it
+    /// wants it.
+    told: (i32, i32),
+}
+
 /// Verdict of [`State::resolve_unique_disabled`] -- the name->id lookup a
-/// re-enable performs against `disabled_outputs` (review finding #13).
+/// re-enable performs against `off_outputs` (review finding #13).
 enum DisabledLookup<K> {
     /// No disabled output carries this connector name.
     None,
@@ -418,7 +488,7 @@ enum DisabledLookup<K> {
 /// `created` wallpaper nodes it just made, plus the background rect.
 ///
 /// **The contract: the background rect is lowered LAST.** `lower_*_to_bottom`
-/// moves its target to the very bottom of the root's children, so the last
+/// moves its target to the very bottom of the band's children, so the last
 /// call wins the bottom. Lowering a wallpaper node last (what the code did
 /// before finding C1) buried it under the opaque background rect and the
 /// wallpaper was never visible; lowering the background last leaves it at
@@ -438,6 +508,9 @@ fn wallpaper_lower_plan(created: usize, has_background: bool) -> Vec<LowerStep> 
     }
     plan
 }
+
+/// Where a hidden bar is: off every output there can be.
+const NOWHERE: (i32, i32) = (-1_000_000, -1_000_000);
 
 /// One axis of a layer surface's placement: its size along that axis and
 /// its position, from the two anchors on that axis, the client's
@@ -655,8 +728,8 @@ pub enum PointerEvent {
 /// `associate` and reparented above `Band::Toplevel` on map.
 #[derive(Debug, Clone, Copy)]
 struct OverrideRedirectSurface {
-    /// The pop-up's client-requested absolute geometry, refreshed on every
-    /// `request_configure`. `x`/`y` drive the scene-node placement; the size is
+    /// The pop-up's client-requested absolute geometry when it mapped, or as it was moved with
+    /// its window since. `x`/`y` drive the scene-node placement; the size is
     /// kept so a later reposition can be re-clamped if needed.
     geometry: Rectangle,
 }
@@ -714,6 +787,35 @@ enum TestAction {
     },
 }
 
+/// What a toplevel that has yet to map was told it will open as.
+struct Opening {
+    frame: icedtea_contract::Rectangle,
+    app_id: String,
+    fullscreen: bool,
+}
+
+/// What of a window decides where it is, as long as the pointer holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    id: WindowId,
+    geometry: Rectangle,
+    workspace: u32,
+    is_visible: bool,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    is_snapped: bool,
+}
+
+/// What a maximized or snapped window was before it was dragged off its place.
+#[derive(Clone, Copy)]
+struct Loosened {
+    was: Held,
+    floating: Option<Floating>,
+}
+
+/// How far the pointer has to go until a maximized or snapped window follows it.
+const LOOSEN_AFTER: i32 = 8;
+
 pub struct State {
     pub window_manager: WindowManager,
     pub config: Config,
@@ -759,27 +861,21 @@ pub struct State {
     /// results in at least one `frame` callback, not just that it compiles
     /// and doesn't panic.
     pub frames: u64,
-    /// Saved window geometries before fullscreen toggle, keyed by window ID.
-    /// Used to restore non-fullscreen geometry when exiting fullscreen.
-    ///
-    /// Kept separate from `snap_saved_geometry` (Task 11 review #2): both
-    /// `toggle_fullscreen` and `snap` used to share one `saved_geometry` map
-    /// keyed only by `WindowId`, so snapping a window and then
-    /// fullscreening it clobbered the pre-snap geometry with the snapped
-    /// one, and `snap_restore` after unfullscreening silently restored
-    /// nothing (it returns `Some(())` on a missing entry). Two independent
-    /// save slots per window means each feature's restore point survives
-    /// the other feature running in between.
+    /// Where a fullscreen window is once it no longer is, keyed by window ID. It
+    /// may be maximized or snapped there, and what changes that meanwhile
+    /// changes this; see [`Self::place`].
     pub fullscreen_saved_geometry: HashMap<WindowId, icedtea_contract::Rectangle>,
-    /// Saved window geometry before a `snap`, keyed by window ID. Used by
-    /// `snap_restore`. See `fullscreen_saved_geometry`'s doc for why this is
-    /// a separate map.
-    pub snap_saved_geometry: HashMap<WindowId, icedtea_contract::Rectangle>,
-    /// Saved window geometry before a maximize, keyed by window ID. Its own
-    /// slot for the same reason `fullscreen_saved_geometry` and
-    /// `snap_saved_geometry` are separate: maximizing a snapped window must
-    /// not clobber snap's restore point (review finding I5).
-    pub maximized_saved_geometry: HashMap<WindowId, icedtea_contract::Rectangle>,
+    /// Where a window was when it last floated, for as long as it is maximized
+    /// or snapped, in whatever order it became so. One that is neither has no
+    /// entry, and one that has an entry and is not maximized is snapped. It is
+    /// what every way back goes to: unmaximize, `snap:restore`, and a drag off
+    /// its place, which keeps the size of it.
+    pub floating: HashMap<WindowId, Floating>,
+    /// The boxes of the outputs that are gone, until their windows are on others.
+    gone_outputs: Vec<Rectangle>,
+    /// The output that each window was on as they were last placed. Outputs that change one after
+    /// the other lie over each other in between, and their boxes do not tell it then.
+    window_outputs: HashMap<WindowId, u32>,
     /// Alt-tab cycling state, driven by `apply_action("cycle:alt_tab")` and
     /// ended by `end_alt_tab` (see its doc for the chosen end condition --
     /// driving this from a real keyboard filter is task 5's job).
@@ -791,6 +887,11 @@ pub struct State {
     /// resize request will start one again once task 5 wires the inbound
     /// half of that protocol back up.
     pub resize: input::ResizeMachine,
+    /// The window that is dragged or resized, as it was taken hold of; see
+    /// [`Self::end_stale_grab`].
+    held: Option<Held>,
+    /// Set by the drag that is under way, if it had to: see [`Self::loosen`].
+    loosened: Option<Loosened>,
     /// Set by `apply_action("quit")`; the event loop (task 5 reintroduces
     /// one) checks this each iteration and calls `stop()` once true.
     pub quitting: bool,
@@ -806,6 +907,10 @@ pub struct State {
     /// worst a race the moment the lock is released. `session_lock_changed`
     /// clears it and restores focus to the MRU toplevel.
     pub session_locked: bool,
+    /// What this compositor does itself about a lock: see [`crate::lock`].
+    pub(crate) lock_screen: crate::lock::LockScreen,
+    /// The name of the Wayland socket, for clients that outlive a compositor.
+    pub(crate) socket: Option<String>,
     /// Last known pointer position in output logical coordinates. Task 5's
     /// input plumbing updates this on every pointer-motion event;
     /// button-only events (which carry no position of their own) read it
@@ -820,6 +925,11 @@ pub struct State {
     /// request only while a real button-down backs it, never on the
     /// client's claim alone.
     pub pointer_pressed: bool,
+    /// Every button that is held.
+    held_buttons: HashSet<u32>,
+    /// Where the pointer last was, by its own events or as it was moved with its output. wlroots
+    /// moves it by itself when the layout changes, before anything tells of that.
+    pointer_at: Option<(f64, f64)>,
     /// M7: whether any touch point is currently down. Set by the touch
     /// notification handlers (`touch_down` sets, `touch_up` re-derives
     /// from `Runtime::touch_state`, `touch_cancelled` clears) and by the
@@ -853,9 +963,8 @@ pub struct State {
     /// `handle_command`'s `SpawnApp` arm (the B1 launcher path). The
     /// compositor keeps its OWN index copy -- resolved at spawn time from
     /// these roots -- so no argv ever crosses D-Bus (see `apply_action`'s
-    /// doc for the hardening rationale). Defaults to the two XDG locations,
-    /// mirroring `icedtea-shell`'s `launcher::default_dirs` (duplicated, not
-    /// shared: this crate must not depend on the shell crate); tests point
+    /// doc for the hardening rationale). They are the Start menu's
+    /// ([`entry::app_dirs`], which says why they are trusted); tests point
     /// it at a temp dir via `set_app_dirs`.
     app_dirs: Vec<PathBuf>,
     /// Set by `set_config_reload_sender` once the caller has somewhere to
@@ -865,17 +974,17 @@ pub struct State {
     /// `Config` back over this from a worker thread so the redb I/O + JSON
     /// parse never blocks the caller's loop; `None` before that wiring
     /// exists is a no-op (nothing to reload into).
-    config_reload_tx: Option<crossbeam_channel::Sender<Config>>,
+    config_reload_tx: Option<crossbeam_channel::Sender<Option<Config>>>,
     /// Paired receiving half of `config_reload_tx`, drained once per turn by
     /// `drain_config_reload`. `None` until `set_config_reload_receiver`
     /// wires it -- tests that only exercise the sender side (the reload
     /// tests below) never set this.
-    config_reload_rx: Option<crossbeam_channel::Receiver<Config>>,
+    config_reload_rx: Option<crossbeam_channel::Receiver<Option<Config>>>,
     /// Which model output index each library output id maps to.
     ///
     /// Kept because `OutputHandler::destroyed` is given only an id, and the
     /// model's geometry map is keyed by index.
-    output_ids: HashMap<wlr::OutputId, u32>,
+    pub(crate) output_ids: HashMap<wlr::OutputId, u32>,
     /// The last commit observed per live output: the staged-field mask plus
     /// wlroots' commit timestamp, written by both
     /// `OutputHandler::output_committed` (applied) and
@@ -940,24 +1049,63 @@ pub struct State {
     /// and `frame` takes it before acting so a rejection still consumes the
     /// entry rather than retrying forever. `None` almost all the time.
     pending_test_action: Option<TestAction>,
-    /// Connector name -> the live `wlr::OutputId` of an output that is
-    /// currently *disabled* and therefore has NO entry in `self.outputs` /
-    /// `self.output_ids`. Populated both by `new_output`'s persisted-disabled
-    /// branch (an output that boots disabled is never inserted into the active
-    /// set) and by `output_configuration_applied`'s disable branch. It exists
-    /// solely so a later re-enable can recover the id: the applied-config
-    /// handler is handed only `Vec<AppliedHead>` (owned name + geometry, no
-    /// id/handle), so without this map a re-enabled head could not be mapped
-    /// back to a `wlr::OutputId` and would be left enabled-but-untracked
-    /// (rendering nothing until restart). `destroyed` prunes it (a disabled
-    /// output can be unplugged).
+    /// The outputs that are off, each with why. They have no entry in
+    /// `self.outputs` / `self.output_ids`: every output is in one or the other,
+    /// but for one without a renderer.
     ///
-    /// Review finding #15: keyed by the always-unique [`wlr::OutputId`] (the
-    /// value carries the connector name for the re-enable name->id match)
-    /// rather than by name. Two unnamed disabled outputs both key under `""`
-    /// under the old name-keyed map, so the second insert dropped the first
-    /// id and it could never be rehydrated; a unique id key keeps both.
-    disabled_outputs: HashMap<wlr::OutputId, String>,
+    /// Keyed by the always-unique [`wlr::OutputId`] and not by name: two unnamed
+    /// ones would be one (review finding #15). The name is for
+    /// `output_configuration_applied`, which is handed no id. `destroyed` prunes
+    /// this.
+    pub(crate) off_outputs: HashMap<wlr::OutputId, OffOutput>,
+    /// Where the outputs are to each other, on and off.
+    arrangement: Arrangement,
+    /// What clients have asked for before the saved displays were read, if it says where any is to
+    /// be. That is applied to those once they are, in order: each is about the outputs that were
+    /// on then.
+    asked_unread: Vec<Vec<Asked>>,
+    /// See [`Self::settle_stand_in`]: the outputs that the user disabled and that are
+    /// on all the same, as there is no other or as they could not be switched off.
+    stand_in: Vec<wlr::OutputId>,
+    /// Whether outputs came or went since that was looked at.
+    outputs_changed: bool,
+    /// Whether an output has another size, for which wlroots may have moved others, since that
+    /// was last looked at. See [`State::follow_moved_outputs`].
+    outputs_moved: bool,
+    /// When to try again to light an output, if none is on and none could be lit, or to
+    /// switch off one that is not to be on, and how long that was waited for.
+    relight: Option<(std::time::Instant, std::time::Duration)>,
+    /// The outputs that got another mode or transform in this turn of the loop.
+    /// wlroots drops from a commit what is so already.
+    reshaped: Vec<wlr::OutputId>,
+    /// Whether the saved displays are known. Until then `config.displays` has only
+    /// what was changed since the start, and none of it is saved.
+    pub(crate) displays_loaded: bool,
+    /// The displays that were changed here, each with the number of the save that has it last.
+    /// They are as in `config.displays`, whatever is read of them, until a read begins when
+    /// the registry is known to have that save: see [`Self::forget_saved_displays`].
+    changed_displays: HashMap<String, u64>,
+    /// How many saves `display_saver` was sent, and which of those the registry has of each
+    /// display.
+    display_saves: (u64, StoredDisplays),
+    /// The worker that writes displays, once one was changed: see
+    /// [`Self::spawn_config_save`].
+    display_saver: Option<crossbeam_channel::Sender<Vec<icedtea_registry_schema::DisplayConfig>>>,
+    /// Whether a worker loads the settings, and if so, whether they were asked for again since:
+    /// there is one at a time, or what an older one has read could come last.
+    loading: Option<bool>,
+    /// Whether [`Self::light_output`] is to fail, which it does for no headless
+    /// output by itself.
+    #[doc(hidden)]
+    pub cannot_light_for_test: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether [`Self::disable_output`] is to fail.
+    cannot_disable_for_test: bool,
+    /// The name of an output that gets no frame, as one whose commits all fail.
+    #[doc(hidden)]
+    pub stuck_output_for_test: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// What a test does from inside the loop: there are no outputs outside of it.
+    #[cfg(test)]
+    in_loop: Option<InLoop>,
     /// The scene rect painted behind everything, once boot has made one.
     background: Option<wlr::RectId>,
     /// The fd source SIGINT/SIGTERM write to. Compared in `fd_ready` so that
@@ -1033,7 +1181,7 @@ pub struct State {
     /// rather than an eager field because the overwhelming majority of this
     /// crate's `State`s -- every unit test -- never rasterize anything at
     /// all, and must not pay for a font scan to construct a model.
-    fonts: std::cell::OnceCell<(cosmic_text::FontSystem, cosmic_text::SwashCache)>,
+    pub(crate) fonts: std::cell::OnceCell<(cosmic_text::FontSystem, cosmic_text::SwashCache)>,
     /// Per-window memo of the last title raster: the inputs it was made
     /// from, the pixels that came out, and the generation that names them.
     ///
@@ -1074,6 +1222,9 @@ pub struct State {
     /// dies unmapped (`forget_toplevel`), so this never outgrows the set of
     /// unmapped toplevels.
     pending_decorations: HashMap<crate::wayland::ToplevelKey, Option<bool>>,
+    /// The toplevels between their initial commit and their mapping, with what
+    /// each was last told: the only unmapped ones that may be sent a configure.
+    opening: HashMap<crate::wayland::ToplevelKey, Opening>,
     /// Every live wlr-layer-shell surface's model-side bookkeeping, keyed
     /// by the library's own id. Populated at `new_layer_surface`, kept
     /// current on every `layer_surface_commit`, and removed only at
@@ -1081,6 +1232,12 @@ pub struct State {
     /// (see `layer_surface_unmapped`'s doc, mirroring the toplevel
     /// unmapped/mapped distinction `Window::mapped` already draws).
     pub layers: HashMap<wlr::LayerSurfaceId, LayerEntry>,
+    /// The name of the output that a surface was on before it went to another one because that
+    /// was gone. It goes back there.
+    layer_homes: HashMap<wlr::LayerSurfaceId, String>,
+    /// The bars that are out of sight under a fullscreen window
+    /// ([`State::sync_hidden_bars`]).
+    hidden_bars: HashSet<wlr::LayerSurfaceId>,
     /// The keyboard-interactive layer surface currently holding seat
     /// keyboard focus, if any. Tracked separately from the model's own
     /// window focus because a layer surface has no `WindowId` at all --
@@ -1088,6 +1245,18 @@ pub struct State {
     /// check before calling `sync_seat_focus` to hand focus back to
     /// whatever the model says is focused.
     layer_focus: Option<wlr::LayerSurfaceId>,
+    /// The active keyboard shortcuts inhibitors, each with what had the keyboard when it came:
+    /// see [`Self::keyboard_root`].
+    inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
+    /// Whether the clients were told that the shortcuts are held back.
+    told_inhibited: bool,
+    /// How the settings app records a shortcut, or did, see [`Self::tell_of_inhibitors`]; and
+    /// when the loop wakes for that at the latest.
+    recording: Option<Recording>,
+    recording_wake: Option<std::time::Instant>,
+    /// The last thing the user did was to press the shortcut that ends the session, and
+    /// [`Self::keeps_quit`] had the settings app get it.
+    quit_was_kept: bool,
     /// Source of [`LayerEntry::sequence`]. Monotonic and never reused, the
     /// same shape as `next_title_generation`.
     next_layer_sequence: u64,
@@ -1135,15 +1304,17 @@ pub struct State {
     /// [`Self::sync_seat_focus`] could do nothing, for a grab. It is to be
     /// called again when that is over.
     seat_sync_owed: bool,
-    /// Rasterized button-glyph pixels, keyed by `(button index, width,
-    /// height, fg)`. Unlike `title_rasters` this needs no per-window entry
-    /// or generation counter: a glyph's pixels are a pure function of that
-    /// key (the text for each index is fixed, the cell size is always
-    /// `BUTTON_WIDTH x TITLE_BAR_HEIGHT`, and `fg` never varies with the
-    /// window), so in practice this map holds exactly three entries for the
-    /// whole process's life -- one rasterization per button, ever. `None` is
-    /// a cached negative, the same convention `title_rasters` uses.
-    button_glyph_cache: HashMap<ButtonGlyphKey, Option<Vec<u8>>>,
+    /// Rasterized button symbols. Unlike `title_rasters` this needs no
+    /// per-window entry: the pixels are a pure function of the key, so it
+    /// holds one entry per symbol and text color, shared by every window.
+    /// A palette change empties it.
+    button_glyph_cache: HashMap<ButtonGlyphKey, ButtonGlyphEntry>,
+    /// The icon theme behind the title bars' icons, and the worker that reads
+    /// it. A palette change makes it read the theme again.
+    title_icons: crate::icons::TitleIcons,
+    /// The fd source the worker nudges after each answer; its write half is
+    /// `title_icons`'.
+    icon_wake_source: Option<wlr::SourceId>,
     /// The title-bar button, if any, the pointer currently sits over --
     /// `(window, button index)`, `decoration::button_at`'s own index order.
     /// Recomputed on every pointer motion (`update_ssd_hover`); scene-only
@@ -1233,16 +1404,26 @@ pub struct State {
 /// exactly -- a reload that changed some unrelated part of the config
 /// re-uses the raster, while one that changed `palette.foreground`
 /// invalidates it even if the reload someday stops destroying every window.
-type TitleRasterKey = (String, i32, [u8; 4]);
+///
+/// The app icon is drawn into the same raster, so it is part of the key.
+type TitleRasterKey = (String, crate::icons::Shown, i32, [u8; 4]);
 
 /// A rasterized title's pixels: `(width, height, premultiplied RGBA)`.
 type TitlePixels = (i32, i32, Vec<u8>);
 
-/// What a cached button-glyph raster depends on: which button
-/// (`decoration::button_rects`' index), the cell it was shaped into, and the
-/// (constant) glyph color -- see `button_glyph_cache`'s own doc for why that
-/// is the whole key, with no per-window component.
-type ButtonGlyphKey = (usize, i32, i32, [u8; 4]);
+/// What a cached button raster depends on: the symbol's icon name, the cell
+/// it was drawn into, and the text color -- see `button_glyph_cache`'s own
+/// doc for why there is no per-window component.
+type ButtonGlyphKey = (&'static str, i32, i32, [u8; 4]);
+
+/// One button symbol's memoized raster; the fields are `TitleRasterEntry`'s.
+struct ButtonGlyphEntry {
+    /// Which icon it shows ([`crate::icons::Shown::serial`]); `None` is the
+    /// font's glyph.
+    icon: Option<u64>,
+    generation: u64,
+    pixels: Option<Vec<u8>>,
+}
 
 /// One window's memoized title raster.
 struct TitleRasterEntry {
@@ -1259,21 +1440,29 @@ struct TitleRasterEntry {
 /// Left inset of the title text inside the band, in pixels.
 const TITLE_PAD_X: i32 = 8;
 
-/// The three button glyphs, `decoration::button_rects`' own order: an
-/// en-dash for minimize (the universal "make this go away downward" mark),
-/// a hollow square for maximize (an unfilled window outline), and a
-/// multiplication-x for close. Plain Unicode rather than an icon font or an
-/// embedded bitmap -- the same reasoning `rasterize_title` already commits
-/// to for text -- so `cosmic-text`'s ordinary font-fallback path draws them,
-/// with no new asset for this crate to ship or a machine to be missing.
-const BUTTON_GLYPHS: [&str; 3] = ["\u{2013}", "\u{25A1}", "\u{2715}"];
+/// The cell of a title bar's buttons that each symbol is rasterized into. All
+/// three rects share one size (`BUTTON_WIDTH x TITLE_BAR_HEIGHT`).
+fn button_cell(bar: Rectangle) -> (i32, i32) {
+    let cell = crate::decoration::button_rects(bar)[0];
+    (cell.width.max(1), cell.height.max(1))
+}
 
-/// The glyph color painted into every button, regardless of which button or
-/// which window: white reads against both the semi-transparent foreground
-/// chip (minimize/maximize) and the opaque accent close button, for every
-/// palette this config format can express -- one fewer color the config
-/// would otherwise need a field for.
-const BUTTON_GLYPH_FG: [u8; 4] = [255, 255, 255, 255];
+/// The button symbols' icon names, `decoration::button_rects`' own order;
+/// for a maximized window the middle one restores.
+fn button_icons(maximized: bool) -> [&'static str; 3] {
+    let middle = if maximized {
+        "window-restore-symbolic"
+    } else {
+        "window-maximize-symbolic"
+    };
+    ["window-minimize-symbolic", middle, "window-close-symbolic"]
+}
+
+/// What each button shows when the icon theme has no symbol for it: an
+/// en-dash for minimize, a hollow square for maximize and a
+/// multiplication-x for close. Plain Unicode, so `cosmic-text`'s ordinary
+/// font fallback draws them on a machine with no icon theme at all.
+const BUTTON_GLYPHS: [&str; 3] = ["\u{2013}", "\u{25A1}", "\u{2715}"];
 
 /// `color` at `alpha`, premultiplied -- every channel scaled, not just the
 /// alpha one, because the wlroots scene graph composites premultiplied
@@ -1284,126 +1473,120 @@ fn premultiply(color: [f32; 4], alpha: f32) -> [f32; 4] {
     [color[0] * a, color[1] * a, color[2] * a, a]
 }
 
-/// Word-splits a `"spawn"` action's command string into a program plus its
-/// argument vector, for a direct (no-shell) `Command::new(program).args(..)`
-/// exec. This intentionally does NOT implement shell semantics: no pipes,
-/// redirection, `$VAR` expansion, or globbing -- only whitespace splitting
-/// with single/double-quote grouping (a backslash inside a quoted or bare
-/// word escapes the following character; an unterminated quote consumes the
-/// rest of the string literally, matching a simple shlex-style reader).
-/// Returns `None` when the command is empty or splits to zero words (e.g.
-/// all whitespace).
-fn parse_spawn_argv(cmd: &str) -> Option<(String, Vec<String>)> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else if c == '\\' && q == '"' {
-                    // Backslash escapes inside double quotes (matches
-                    // common shell behavior); single quotes are literal.
-                    if let Some(&next) = chars.peek() {
-                        current.push(next);
-                        chars.next();
-                    } else {
-                        current.push(c);
-                    }
-                } else {
-                    current.push(c);
-                }
-            }
-            None => {
-                if c == '\'' || c == '"' {
-                    quote = Some(c);
-                    in_word = true;
-                } else if c == '\\' {
-                    if let Some(&next) = chars.peek() {
-                        current.push(next);
-                        chars.next();
-                        in_word = true;
-                    }
-                } else if c.is_whitespace() {
-                    if in_word {
-                        words.push(std::mem::take(&mut current));
-                        in_word = false;
-                    }
-                } else {
-                    current.push(c);
-                    in_word = true;
-                }
-            }
-        }
-    }
-    if in_word || quote.is_some() {
-        words.push(current);
-    }
-    let mut words = words.into_iter();
-    // Review finding (LOW): an all-quotes input like `""` splits to one
-    // *empty* word rather than zero words, so a bare `words.next()?` would
-    // return `Some("")` instead of taking the "empty or unparseable
-    // command" `None` path that `apply_action`'s `"spawn"` arm logs and
-    // ignores. Filtering the empty program out here routes `""` / `"" ""`
-    // through that same `None` path.
-    let program = words.next().filter(|p| !p.is_empty())?;
-    Some((program, words.collect()))
-}
-
-/// The two XDG locations `State::app_dirs` defaults to, mirroring
-/// `icedtea-shell`'s `launcher::default_dirs` (duplicated, not shared: this
-/// crate must not depend on the shell crate). `pub` for the cross-crate
-/// parity test (`tests/launcher_parity.rs`), which pins the duplication
-/// against drift -- see that file.
-///
-/// Trusted-writer boundary: the `SpawnApp` path execs `Exec` lines read from
-/// these roots, so anyone who can write to either root can run code as this
-/// process's user. That is exactly the XDG installer's own trust model (both
-/// roots are writable only by the user and root), and `lookup_app_exec`
-/// additionally refuses symlinks so a planted link cannot smuggle in a file
-/// from outside the roots -- but nothing here re-verifies ownership or
-/// permissions at read time, so these roots must never be pointed at a
-/// world-writable or network-mounted dir.
-pub fn default_app_dirs() -> Vec<PathBuf> {
-    let user = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".local/share/applications");
-    vec![user, PathBuf::from("/usr/share/applications")]
-}
-
-/// Desktop environment name the `SpawnApp` resolver shows up as for
-/// `OnlyShowIn`/`NotShowIn`, mirroring `icedtea-shell`'s
-/// `launcher::SHOW_IN_ENV`.
-// SYNC: mirrored in shell/src/launcher/mod.rs; launcher_parity test is the sync gate
-const SHOW_IN_ENV: &str = "icedtea";
-
-/// Whether a `.desktop` `TryExec` value names a binary that is actually
-/// present: a value containing `/` must be an executable file at that path,
-/// a bare name is searched on `PATH` (executable bit required either way).
-/// The freedesktop spec uses this to skip entries whose program is not
-/// installed; the `SpawnApp` path honors it the same way so a stale desktop
-/// file resolves to nothing instead of reaching `Command::spawn`. An empty
-/// value constrains nothing.
-fn try_exec_resolves(prog: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let is_executable_file = |path: &std::path::Path| -> bool {
-        std::fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+/// How well `color` shows on an opaque `background`
+/// ([`icedtea_icons::Rgba::contrast_on`]).
+fn contrast(color: [u8; 4], background: [f32; 4]) -> f32 {
+    let [r, g, b, a] = color.map(|channel| f32::from(channel) / 255.0);
+    let [on_r, on_g, on_b, _] = background;
+    let behind = icedtea_icons::Rgba {
+        r: on_r,
+        g: on_g,
+        b: on_b,
+        a: 1.0,
     };
-    let prog = prog.trim();
-    if prog.is_empty() {
+    icedtea_icons::Rgba { r, g, b, a }.contrast_on(behind)
+}
+
+/// The first of `wanted` that has [`icedtea_icons::GRAPHIC_CONTRAST`] on
+/// `background`, or else black or white: one of them has at least 4.5 on any
+/// color there is.
+fn legible_on(background: [f32; 4], wanted: [[u8; 4]; 2]) -> [u8; 4] {
+    let shows = |color: &[u8; 4]| contrast(*color, background) >= icedtea_icons::GRAPHIC_CONTRAST;
+    wanted.into_iter().find(shows).unwrap_or_else(|| {
+        let [black, white] = [[0, 0, 0, 255], [255; 4]];
+        if contrast(black, background) > contrast(white, background) {
+            black
+        } else {
+            white
+        }
+    })
+}
+
+/// Whether an action may run while the session is locked: by what it does, not by
+/// the key that it is bound to. Whoever presses that need not be the user.
+///
+/// These neither open a window, nor show or read any content, nor lose any work.
+/// Some programs can do nothing else. The others are known by the first of their
+/// arguments that is not an option, which says what they do. Whatever else there
+/// is, a script that sets the volume included, is not known to be safe, and does
+/// not run. Nor does `icedtea-session poweroff|reboot|logout`, which ends every app.
+/// An option that is not listed here may take what follows for its value, so it is
+/// not known to be safe either.
+fn is_safe_while_locked(action: &str) -> bool {
+    /// They set the volume or the brightness, whatever they are told.
+    const SAFE: [&str; 4] = ["amixer", "pamixer", "brightnessctl", "light"];
+    /// Each with its options that take a value, those that take none, and what it
+    /// may do.
+    type SafeTo = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    const SAFE_TO: [SafeTo; 4] = [
+        (
+            "icedtea-session",
+            &[],
+            &[],
+            &["lock", "suspend", "hibernate"],
+        ),
+        ("wpctl", &[], &[], &["set-volume", "set-mute"]),
+        (
+            "pactl",
+            &["-s", "--server", "-n", "--client-name"],
+            &[],
+            &[
+                "set-sink-volume",
+                "set-sink-mute",
+                "set-source-volume",
+                "set-source-mute",
+            ],
+        ),
+        (
+            "playerctl",
+            &["-p", "--player", "-i", "--ignore-player"],
+            &["-a", "--all-players", "-s", "--no-messages"],
+            &["play", "pause", "play-pause", "stop", "next", "previous"],
+        ),
+    ];
+    let Some((program, args)) = action.strip_prefix("spawn:").and_then(parse_spawn_argv) else {
+        return false;
+    };
+    if SAFE.contains(&program.as_str()) {
         return true;
     }
-    if prog.contains('/') {
-        return is_executable_file(std::path::Path::new(prog));
-    }
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(prog)))
+    SAFE_TO.iter().any(|(safe, with_value, flags, verbs)| {
+        let mut args = args.iter().map(String::as_str);
+        let verb = loop {
+            match args.next() {
+                Some(option) if with_value.contains(&option) => {
+                    args.next();
+                }
+                Some(option) if flags.contains(&option) => {}
+                Some(option) if option.starts_with("--") && option.contains('=') => {}
+                // Any other option is no verb either.
+                verb => break verb,
+            }
+        };
+        *safe == program && verb.is_some_and(|verb| verbs.contains(&verb))
     })
+}
+
+/// Run `program` on its own.
+///
+/// `wait` must run for every child or it stays a zombie, and not on the main loop,
+/// which a long-lived app would stall.
+fn spawn_reaped(program: &str, args: &[String]) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(program).args(args).spawn()?;
+    let reaper = std::thread::Builder::new()
+        .name("spawn-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(err) = reaper {
+        tracing::warn!(%err, program, "nobody waits for its end");
+    }
+    Ok(())
 }
 
 /// Field codes stripped from an `Exec` value before spawn: the freedesktop
@@ -1445,106 +1628,59 @@ fn strip_exec_field_codes(raw: &str) -> String {
     stripped.replace(ESCAPED, "%")
 }
 
-/// Parse one `.desktop` file's text down to its raw `Exec` value, mirroring
-/// the Task 1 entry rules (`shell/src/launcher/entry.rs`): requires a
-/// `[Desktop Entry]` group with a non-empty `Name` (any `Name[locale]`
-/// variant counts) and a non-empty `Exec` (first occurrence of each plain
-/// key wins); honors `NoDisplay=true` and the `OnlyShowIn`/`NotShowIn`
-/// gating against [`SHOW_IN_ENV`]. Returns `None` for anything hidden or
-/// malformed -- the `SpawnApp` caller must then spawn nothing.
-/// `pub` for the cross-crate parity test (`tests/launcher_parity.rs`).
-pub fn parse_desktop_exec(text: &str) -> Option<String> {
-    let mut in_entry_group = false;
-    let mut seen_entry_group = false;
-    let mut locale_name: Option<String> = None;
-    let mut values: HashMap<String, String> = HashMap::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_entry_group = line == "[Desktop Entry]";
-            seen_entry_group = seen_entry_group || in_entry_group;
-            continue;
-        }
-        if !in_entry_group {
-            continue;
-        }
-        let (raw_key, value) = match line.split_once('=') {
-            Some(pair) => pair,
-            None => continue,
+/// What launching one `.desktop` entry takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchEntry {
+    /// The `Exec` value.
+    pub exec: String,
+    /// Whether the program runs in a terminal (`Terminal=true`).
+    pub terminal: bool,
+}
+
+/// How long after a failed save the displays are saved again.
+const SAVE_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The number of the last save of each display that the registry has.
+type StoredDisplays = std::sync::Arc<std::sync::Mutex<HashMap<String, u64>>>;
+
+/// Have `save` write each of the `changes`, in their order, until the compositor is gone.
+/// What it does not take, as while the daemon is restarted, is written with the next one,
+/// or `again` later. It returns the paths that it left alone, as they cannot be read: these are
+/// not `stored`.
+fn save_displays(
+    changes: &crossbeam_channel::Receiver<Vec<icedtea_registry_schema::DisplayConfig>>,
+    mut save: impl FnMut(
+        &[icedtea_registry_schema::DisplayConfig],
+    ) -> Result<Vec<String>, icedtea_registry::RegistryError>,
+    again: std::time::Duration,
+    stored: &StoredDisplays,
+) {
+    use crossbeam_channel::RecvTimeoutError;
+    let mut received = 0;
+    let mut unsaved: Vec<icedtea_registry_schema::DisplayConfig> = Vec::new();
+    loop {
+        let changed = match unsaved.is_empty() {
+            true => changes.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            false => changes.recv_timeout(again),
         };
-        let key = raw_key.trim();
-        let value = value.trim();
-        if let Some(open) = key.find('[')
-            && key.ends_with(']')
-            && key[..open] == *"Name"
-            && locale_name.is_none()
-            && !value.is_empty()
-        {
-            locale_name = Some(value.to_string());
-            continue;
+        match changed {
+            Ok(changed) => {
+                received += 1;
+                State::keep_changed_displays(&mut unsaved, &changed);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
-        values
-            .entry(key.to_string())
-            .or_insert_with(|| value.to_string());
+        match save(&unsaved) {
+            Ok(left) => {
+                let mut names: Vec<_> = unsaved.drain(..).map(|display| display.name).collect();
+                names.retain(|name| !left.contains(&displays::output_root(name)));
+                let mut stored = stored.lock().unwrap_or_else(PoisonError::into_inner);
+                stored.extend(names.into_iter().map(|name| (name, received)));
+            }
+            Err(err) => tracing::error!(%err, "the displays are yet to be saved"),
+        }
     }
-    if !seen_entry_group {
-        return None;
-    }
-    locale_name
-        .or_else(|| values.get("Name").cloned())
-        .filter(|name| !name.is_empty())?;
-    let exec = values
-        .get("Exec")
-        .cloned()
-        .filter(|exec| !exec.is_empty())?;
-    if values
-        .get("NoDisplay")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        return None;
-    }
-    let listed = |key: &str| -> Vec<&str> {
-        values
-            .get(key)
-            .map(|v| {
-                v.split(';')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let only_show_in = listed("OnlyShowIn");
-    if !only_show_in.is_empty() && !only_show_in.contains(&SHOW_IN_ENV) {
-        return None;
-    }
-    if listed("NotShowIn").contains(&SHOW_IN_ENV) {
-        return None;
-    }
-    // No terminal routing in v1: a `Terminal=true` entry cannot be honored
-    // (there is no terminal emulator to host it), so refuse -- with a warn,
-    // since this is a real app the user asked for -- rather than spawn its
-    // program detached from any terminal.
-    if values
-        .get("Terminal")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        tracing::warn!("SpawnApp: refusing Terminal=true entry (no terminal routing in v1)");
-        return None;
-    }
-    // A `TryExec` binary that is not installed means the entry is stale --
-    // skip it (silently: stale files are routine, not suspicious) rather
-    // than hand `Command::spawn` a program that is not there.
-    if values
-        .get("TryExec")
-        .is_some_and(|prog| !try_exec_resolves(prog))
-    {
-        return None;
-    }
-    Some(exec)
 }
 
 impl State {
@@ -1568,15 +1704,22 @@ impl State {
             turns: 0,
             frames: 0,
             fullscreen_saved_geometry: HashMap::new(),
-            snap_saved_geometry: HashMap::new(),
-            maximized_saved_geometry: HashMap::new(),
+            floating: HashMap::new(),
+            gone_outputs: Vec::new(),
+            window_outputs: HashMap::new(),
             alt_tab: input::AltTabMachine::new(),
             drag: input::DragMachine::new(),
             resize: input::ResizeMachine::new(),
+            held: None,
+            loosened: None,
             quitting: false,
             session_locked: false,
+            lock_screen: Default::default(),
+            socket: None,
             pointer_location: (0, 0),
             pointer_pressed: false,
+            held_buttons: HashSet::new(),
+            pointer_at: None,
             // M7 input mirrors, feeding `Snapshot.cursor_visible` /
             // `cursor_pos` / `touch_active` (see each field's doc).
             // `cursor_visible: false` is the truthful boot state: the
@@ -1588,7 +1731,7 @@ impl State {
             cursor_visible: false,
             cursor_pos: None,
             registry: None,
-            app_dirs: default_app_dirs(),
+            app_dirs: entry::app_dirs(),
             config_reload_tx: None,
             config_reload_rx: None,
             output_ids: HashMap::new(),
@@ -1598,7 +1741,24 @@ impl State {
             commit_log: Vec::new(),
             last_request: HashMap::new(),
             pending_test_action: None,
-            disabled_outputs: HashMap::new(),
+            off_outputs: HashMap::new(),
+            arrangement: Arrangement::default(),
+            asked_unread: Vec::new(),
+            stand_in: Vec::new(),
+            outputs_changed: false,
+            outputs_moved: false,
+            relight: None,
+            reshaped: Vec::new(),
+            #[cfg(test)]
+            in_loop: None,
+            displays_loaded: true,
+            changed_displays: Default::default(),
+            display_saves: Default::default(),
+            display_saver: None,
+            loading: None,
+            cannot_disable_for_test: false,
+            cannot_light_for_test: Default::default(),
+            stuck_output_for_test: Default::default(),
             background: None,
             shutdown_source: None,
             cmd_rx: None,
@@ -1612,9 +1772,19 @@ impl State {
             wallpaper_nodes: HashMap::new(),
             fonts: std::cell::OnceCell::new(),
             title_rasters: HashMap::new(),
+            title_icons: crate::icons::TitleIcons::from_env(),
+            icon_wake_source: None,
             next_title_generation: 0,
             pending_decorations: HashMap::new(),
+            opening: HashMap::new(),
             layers: HashMap::new(),
+            layer_homes: HashMap::new(),
+            hidden_bars: HashSet::new(),
+            inhibitors: HashMap::new(),
+            told_inhibited: false,
+            recording: None,
+            recording_wake: None,
+            quit_was_kept: false,
             layer_focus: None,
             next_layer_sequence: 0,
             popups: HashMap::new(),
@@ -1642,7 +1812,7 @@ impl State {
     /// sender goes to the worker thread `spawn_config_reload` spins up, and
     /// the loop drains the receiver itself (via `drain_config_reload`) now
     /// that there is no event-source abstraction to do it.
-    pub fn set_config_reload_sender(&mut self, tx: crossbeam_channel::Sender<Config>) {
+    pub fn set_config_reload_sender(&mut self, tx: crossbeam_channel::Sender<Option<Config>>) {
         self.config_reload_tx = Some(tx);
     }
 
@@ -1650,7 +1820,7 @@ impl State {
     /// somewhere to read from. Separate from `set_config_reload_sender`
     /// because the tests wire only the sender and read the receiver
     /// themselves.
-    pub fn set_config_reload_receiver(&mut self, rx: crossbeam_channel::Receiver<Config>) {
+    pub fn set_config_reload_receiver(&mut self, rx: crossbeam_channel::Receiver<Option<Config>>) {
         self.config_reload_rx = Some(rx);
     }
 
@@ -1662,9 +1832,16 @@ impl State {
         let Some(rx) = self.config_reload_rx.as_ref() else {
             return;
         };
-        let pending: Vec<Config> = rx.try_iter().collect();
-        for cfg in pending {
+        let Ok(loaded) = rx.try_recv() else {
+            return;
+        };
+        let is_asked_again = self.loading.take() == Some(true);
+        if let Some(cfg) = loaded {
             let _ = self.apply_reloaded_config(cfg);
+        }
+        // It may have been read before what the other request was for.
+        if is_asked_again {
+            self.spawn_config_reload();
         }
     }
 
@@ -1719,7 +1896,7 @@ impl State {
     }
 
     /// Creates/updates one wallpaper buffer node per output from the
-    /// decoded image, stretched to fill (`render::wallpaper_dest`); removes
+    /// decoded image, cropped to fill (`render::wallpaper_source`); removes
     /// nodes for outputs that are gone. Idempotent -- calling this again
     /// with nothing changed just re-sets each node's position/size and
     /// re-lowers it, which are all no-ops on an already-correct scene.
@@ -1783,16 +1960,24 @@ impl State {
         // lowered inline because the lowering *order* is the whole
         // correctness question here -- see `wallpaper_lower_plan`.
         let mut created: Vec<wlr::BufferId> = Vec::new();
+        let size = img.dimensions();
+        let put = |node: wlr::BufferId, on: Rectangle| {
+            runtime.set_buffer_position(node, on.x, on.y);
+            runtime.set_buffer_dest_size(node, on.width, on.height);
+            let source = render::wallpaper_source(size, on);
+            if let Some(node) = runtime.buffer_node(node) {
+                runtime.set_scene_buffer_source_box(node, Some(source));
+            }
+        };
         for (index, surface) in &self.outputs {
-            let dest = render::wallpaper_dest(surface.geometry);
             if let Some(&node) = self.wallpaper_nodes.get(index) {
-                runtime.set_buffer_position(node, dest.x, dest.y);
-                runtime.set_buffer_dest_size(node, dest.width, dest.height);
+                put(node, surface.geometry);
             } else {
-                match runtime.add_buffer(width, height, rgba) {
-                    Ok(node) => {
-                        runtime.set_buffer_position(node, dest.x, dest.y);
-                        runtime.set_buffer_dest_size(node, dest.width, dest.height);
+                // In a band, not at the scene's root: a locked session hides the
+                // bands.
+                match runtime.add_buffer_in_band(wlr::Band::Background, width, height, rgba) {
+                    Some(node) => {
+                        put(node, surface.geometry);
                         created.push(node);
                         self.wallpaper_nodes.insert(*index, node);
                     }
@@ -1801,10 +1986,9 @@ impl State {
                     // and no trace of why -- named with the output index so
                     // a multi-output setup's log points at the one output
                     // actually missing its wallpaper.
-                    Err(err) => {
+                    None => {
                         tracing::warn!(
                             output = index,
-                            ?err,
                             "failed to create wallpaper buffer node for output"
                         );
                     }
@@ -1814,7 +1998,7 @@ impl State {
         // Review finding C1: every wallpaper node used to be lowered inline
         // right here, *after* `lib.rs::run()` had already lowered the
         // opaque background rect at boot -- and `lower_*_to_bottom` moves
-        // its target to the very bottom of the root's children, so the
+        // its target to the very bottom of the band's children, so the
         // most recently lowered node wins the bottom. That put every
         // wallpaper node *underneath* the full-output opaque rect and the
         // wallpaper was never visible at all. The background rect goes
@@ -1867,22 +2051,21 @@ impl State {
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
         };
+        let accent = render::hex_to_rgba(&self.config.appearance.palette.accent);
+        let color = premultiply(accent, 0.35);
         match self.snap_preview {
             Some(rect) => match self.snap_preview_rect {
                 Some(id) => {
+                    runtime.set_rect_color(id, color);
                     runtime.set_rect_position(id, rect.x, rect.y);
                     runtime.set_rect_size(id, rect.width, rect.height);
                 }
                 None => {
-                    let color = premultiply(
-                        render::hex_to_rgba(&self.config.appearance.palette.accent),
-                        0.35,
-                    );
-                    if let Ok(id) =
-                        runtime.add_rect_in_band(wlr::Band::Overlay, rect.width, rect.height, color)
-                    {
+                    let band = wlr::Band::Toplevel;
+                    if let Ok(id) = runtime.add_rect_in_band(band, rect.width, rect.height, color) {
                         runtime.set_rect_position(id, rect.x, rect.y);
                         self.snap_preview_rect = Some(id);
+                        self.restack_snap_preview();
                     }
                 }
             },
@@ -1891,6 +2074,24 @@ impl State {
                     runtime.remove_rect(id);
                 }
             }
+        }
+    }
+
+    /// Put the preview of a snap right below the window that is dragged. The windows stay in
+    /// their order.
+    fn restack_snap_preview(&mut self) {
+        let runtime = self.wayland.runtime();
+        let (Some(rect), Some(dragged)) = (self.snap_preview_rect, self.drag.window_id()) else {
+            return;
+        };
+        if let Some(runtime) = runtime {
+            runtime.raise_rect(rect);
+        }
+        let painted = self.window_manager.painted_windows().map(|w| w.id);
+        let mut above: Vec<WindowId> = painted.take_while(|id| *id != dragged).collect();
+        above.push(dragged);
+        for id in above.into_iter().rev() {
+            self.raise(id);
         }
     }
 
@@ -1913,6 +2114,7 @@ impl State {
     /// `handle_pointer_motion` read.
     pub fn create_output(&mut self, index: u32, geometry: icedtea_contract::Rectangle) {
         self.outputs.insert(index, OutputSurface::new(geometry));
+        self.outputs_changed = true;
     }
 
     /// The output whose box contains the pointer; falls back to the lowest
@@ -1940,9 +2142,8 @@ impl State {
         self.outputs.keys().min().copied()
     }
 
-    /// The output whose box contains `geometry`'s frame center, falling
-    /// back to [`Self::output_for_pointer`] (whose own fallback is the
-    /// lowest index) when no output's box contains it.
+    /// The output that a window at `geometry` belongs to by what it shows
+    /// there: see [`remoteness`]. `None` without any output.
     ///
     /// Review finding J1: `arrange_layers` used to re-home every
     /// maximized window through `output_for_pointer` alone, which is a
@@ -1955,20 +2156,12 @@ impl State {
     /// maximized window is being re-laid-out, and using it teleported a
     /// maximized window on output 1 onto output 0's `usable` rect the
     /// moment a panel on output 1 committed while the pointer merely
-    /// happened to be sitting over output 0. A window's own frame center
-    /// is what actually names its output; mirrors
-    /// `migrate_windows_from`'s identical containment test.
+    /// happened to be sitting over output 0. The window's own frame
+    /// is what actually names its output, as in [`Self::followed`].
     fn output_for_window(&self, geometry: Rectangle) -> Option<u32> {
-        let cx = geometry.x + geometry.width / 2;
-        let cy = geometry.y + geometry.height / 2;
-        let hit = self
-            .outputs
-            .iter()
-            .find(|(_, out)| out.geometry.contains(cx, cy));
-        if let Some((&idx, _)) = hit {
-            return Some(idx);
-        }
-        self.output_for_pointer()
+        let outputs = self.outputs.iter();
+        let nearest = outputs.min_by_key(|(on, out)| (remoteness(geometry, out.geometry), **on));
+        nearest.map(|(on, _)| *on)
     }
 
     /// Finding 4, maintainability: the `usable` rect of whatever output
@@ -1986,9 +2179,9 @@ impl State {
     }
 
     /// Recompute every output's `usable` rect from its layer surfaces'
-    /// exclusive zones, then re-sync every maximized window whose target
-    /// rect actually changed so maximize immediately tracks the new
-    /// usable area.
+    /// exclusive zones, then have the windows follow what changed of any
+    /// output: see [`Self::settle_windows`]. A panel that redraws its clock
+    /// changes nothing, and costs no window a `configure` (review finding M4).
     ///
     /// Reset-then-fold: every output's `usable` starts back at `geometry`
     /// (a panel that shrank its zone, moved output, unmapped, or was
@@ -1999,34 +2192,9 @@ impl State {
     /// `fold_exclusive_zone` -- `exclusive <= 0` reserves nothing, per
     /// wlr-layer-shell's own definition (see [`LayerEntry::exclusive`]'s
     /// doc).
-    ///
-    /// Fullscreen windows are deliberately never touched here at all --
-    /// not filtered out after the fact, never in the affected set to
-    /// begin with -- because fullscreen geometry is defined to keep
-    /// `geometry`, never `usable` (`set_fullscreen_target`'s own doc), so
-    /// no exclusive-zone change this method makes could ever be relevant
-    /// to one; re-syncing them on every panel commit was pure waste
-    /// (review finding M4).
-    ///
-    /// A maximized window's target is only applied -- `set_geometry` +
-    /// `sync_window_to_scene` -- when it actually differs from the
-    /// window's current geometry (review finding M4): `set_geometry`
-    /// emits `WindowUpdated` unconditionally, so without this guard a
-    /// panel redrawing its clock once a second produced one D-Bus signal
-    /// and one client `configure` per maximized window, per panel frame,
-    /// with byte-identical geometry.
-    ///
-    /// Each maximized window's output is its own frame center's, not a
-    /// single pointer-derived one (review finding J1) -- see
-    /// `output_for_window`'s own doc for the multi-output regression this
-    /// closes.
-    ///
-    /// Windows are collected into a `Vec` before any is synced (review
-    /// pattern this crate already follows elsewhere, e.g.
-    /// `migrate_windows_from`): `sync_window_to_scene` reads `self`
-    /// broadly, so mutating `window_manager` while still mid-iteration
-    /// over it would not borrow-check.
     pub fn arrange_layers(&mut self) {
+        self.fit_background();
+        self.place_lock_notice();
         for output in self.outputs.values_mut() {
             output.usable = output.geometry;
         }
@@ -2063,41 +2231,7 @@ impl State {
             self.configure_layer(id);
         }
 
-        let gap = self.config.appearance.snap_gap;
-        // N11: a maximized window that is minimized, or sitting on a
-        // workspace that is not the active one, is not on screen -- this
-        // sweep re-syncing it anyway did no visible harm by itself (nothing
-        // draws it), but it still emitted a `WindowUpdated` and warped its
-        // stored geometry to whatever `usable` happens to be *right now* on
-        // an output the user cannot see, which is wrong the moment the
-        // window is later shown again (unminimized, or its workspace
-        // switched to) with a panel layout that has since changed underfoot
-        // with no configure of its own. `continue` for both up front, same
-        // "not actually visible" test `windows_in_workspace` already uses.
-        let active_workspace = self.window_manager.active_workspace();
-        let affected: Vec<WindowId> = self
-            .window_manager
-            .windows()
-            .filter(|w| w.maximized && !w.minimized && w.workspace == active_workspace)
-            .map(|w| w.id)
-            .collect();
-        for id in affected {
-            let Some(w) = self.window_manager.get(id) else {
-                continue;
-            };
-            let Some(output_idx) = self.output_for_window(w.geometry) else {
-                continue;
-            };
-            let Some(output_geo) = self.outputs.get(&output_idx).map(|o| o.usable) else {
-                continue;
-            };
-            let target = layout::maximized_geometry(output_geo, gap);
-            if target == w.geometry {
-                continue;
-            }
-            let _ = self.window_manager.set_geometry(id, target);
-            self.sync_window_to_scene(id);
-        }
+        self.settle_windows();
         self.emit_pending();
 
         // Every output's `usable` rect was just recomputed, and that rect *is*
@@ -2280,6 +2414,26 @@ impl State {
     /// What the model has focused, popups aside.
     fn model_focus(&self) -> (Option<WindowId>, Option<wlr::LayerSurfaceId>) {
         (self.focused_id(), self.layer_focus)
+    }
+
+    /// The window or layer surface that has the keyboard, itself or with a popup of its own.
+    /// `None` if none does: an X11 menu can have it as well.
+    fn keyboard_root(&self) -> Option<PopupRoot> {
+        if self.focus_before_popup.is_some() {
+            return self.focus_before_popup;
+        }
+        if self.menu_with_keyboard().is_some() {
+            return None;
+        }
+        let layer = self.layer_focus.filter(|_| {
+            layer_holds_keyboard_focus(self.layer_focus, &self.layers)
+                && !self.promoted_window_has_keyboard()
+        });
+        let window = self.focused_id();
+        let window = window.filter(|&id| self.window_manager.is_visible_id(id));
+        layer
+            .map(PopupRoot::Layer)
+            .or(window.map(PopupRoot::Window))
     }
 
     /// Drop `popup` from the model. A no-op, panic-free, on a key this
@@ -2835,13 +2989,104 @@ impl State {
             return;
         };
         runtime.configure_layer_surface(id, w, h);
-        runtime.set_layer_surface_position(id, x, y);
+        if !self.hidden_bars.contains(&id) {
+            runtime.set_layer_surface_position(id, x, y);
+        }
+    }
+
+    /// The bars to hide, as far as `behavior.hide_bar_on_fullscreen` says so: those on
+    /// an output where the topmost window is fullscreen, or is a dialog of an X11 window
+    /// there that is.
+    ///
+    /// A dialog of a Wayland window brings the bar back, as wlr does not say which
+    /// window it belongs to. So does that of an X11 window which names its window only
+    /// once it is mapped, until something else changes, as wlr does not tell of that.
+    ///
+    /// A bar is a surface of the top layer that windows make room for. So
+    /// neither a notification nor a menu is one, and whatever is on the overlay
+    /// layer stays over everything.
+    fn bars_to_hide(&self) -> HashSet<wlr::LayerSurfaceId> {
+        if !self.config.behavior.hide_bar_on_fullscreen {
+            return HashSet::new();
+        }
+        let mut covered: HashMap<u32, bool> = HashMap::new();
+        for window in self.window_manager.painted_windows() {
+            if let Some(output) = self.output_for_window(window.geometry) {
+                covered
+                    .entry(output)
+                    .or_insert_with(|| self.is_of_fullscreen(window, output));
+            }
+        }
+        self.layers
+            .iter()
+            .filter(|(_, e)| e.mapped && e.layer == wlr::Layer::Top && e.exclusive > 0)
+            .filter(|(_, e)| covered.get(&e.output) == Some(&true))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Whether `window`, or an X11 window that it is a dialog of, over however many
+    /// others, [covers](Self::covers) `output`.
+    fn is_of_fullscreen(&self, window: &crate::window::Window, output: u32) -> bool {
+        // As deep as anyone nests them: clients may name each other as parents.
+        const DEEPEST: usize = 8;
+        if self.covers(window, output) {
+            return true;
+        }
+        let Some(runtime) = self.wayland.runtime() else {
+            return false;
+        };
+        let mut x11 = self.xwayland_windows.iter();
+        let surface = x11.find(|(_, id)| **id == window.id).map(|(id, _)| *id);
+        // One in between need not be a window that is managed here.
+        std::iter::successors(surface, |id| runtime.xwayland_surface_parent(*id))
+            .take(DEEPEST)
+            .filter_map(|id| self.window_manager.get(*self.xwayland_windows.get(&id)?))
+            .any(|window| self.covers(window, output))
+    }
+
+    /// Whether `window` is fullscreen on `output`, and to be seen.
+    fn covers(&self, window: &crate::window::Window, output: u32) -> bool {
+        window.fullscreen
+            && self.window_manager.is_visible(window)
+            && self.output_for_window(window.geometry) == Some(output)
+    }
+
+    /// Hide and show the bars after whatever has changed.
+    ///
+    /// A hidden one is put where there is no output, which takes the pointer off
+    /// it too and stops its frames. It keeps its room, so that no window is laid
+    /// out anew for it.
+    fn sync_hidden_bars(&mut self) {
+        let hide = self.bars_to_hide();
+        if hide == self.hidden_bars {
+            return;
+        }
+        let changed: Vec<_> = hide
+            .symmetric_difference(&self.hidden_bars)
+            .copied()
+            .collect();
+        self.hidden_bars = hide;
+        for id in changed {
+            let hidden = self.hidden_bars.contains(&id);
+            let placed = self.layers.get(&id).and_then(|e| e.last_configured);
+            if let (Some((_, _, x, y)), Some(rt)) = (placed, self.wayland.runtime()) {
+                let (x, y) = if hidden { NOWHERE } else { (x, y) };
+                rt.set_layer_surface_position(id, x, y);
+            }
+            if hidden {
+                // Its menus went with it, and may hold the keyboard.
+                for popup in self.popup_chain(PopupRoot::Layer(id)) {
+                    self.popups_dismissed += self.wayland.dismiss_popup(popup);
+                }
+            }
+        }
     }
 
     /// Re-home every [`LayerEntry`] whose `output` no longer names a live
     /// output (the [`NO_OUTPUT`] sentinel, or an index a since-removed
     /// output left behind) onto a surviving one -- the layer analogue of
-    /// [`Self::migrate_windows_from`], but pull rather than push: this
+    /// [`Self::settle_windows`] -- this
     /// scans every entry rather than only the ones a specific removed
     /// output owned, so the same sweep also recovers a surface that had
     /// no output *at all* when it was announced (review finding M5) the
@@ -2873,7 +3118,9 @@ impl State {
         let orphaned: Vec<wlr::LayerSurfaceId> = self
             .layers
             .iter()
-            .filter(|(_, entry)| !self.outputs.contains_key(&entry.output))
+            .filter(|(id, entry)| {
+                !self.outputs.contains_key(&entry.output) || self.home_of_layer(id).is_some()
+            })
             .map(|(&id, _)| id)
             .collect();
         if orphaned.is_empty() {
@@ -2889,13 +3136,13 @@ impl State {
         for id in &orphaned {
             // Each entry re-homes to the output its own last-known
             // placement's frame center actually sits over (mirrors
-            // `migrate_windows_from`'s per-window containment test) --
+            // `followed`'s per-window containment test) --
             // *not* a single pointer-derived survivor for the whole batch
             // (M2: an unrelated panel commit elsewhere no longer decides
             // where a status bar on a hot-removed display ends up). A
             // surface with no placement yet (`last_configured: None`,
             // never configured) falls back to the lowest surviving index,
-            // same as `migrate_windows_from`'s own fallback.
+            // same as `followed`'s own fallback.
             let geometry =
                 self.layers
                     .get(id)
@@ -2914,7 +3161,12 @@ impl State {
                     .find(|(_, out)| out.geometry.contains(cx, cy))
                     .map(|(&idx, _)| idx)
             });
-            let Some(survivor) = hit.or_else(|| self.outputs.keys().min().copied()) else {
+            let home = self.home_of_layer(id);
+            if home.is_some() {
+                self.layer_homes.remove(id);
+            }
+            let survivor = home.or(hit).or_else(|| self.outputs.keys().min().copied());
+            let Some(survivor) = survivor else {
                 continue;
             };
             if let Some(entry) = self.layers.get_mut(id) {
@@ -2928,6 +3180,14 @@ impl State {
             self.configure_layer(*id);
         }
         self.arrange_layers();
+    }
+
+    /// The output that this surface had to leave, if it is back.
+    fn home_of_layer(&self, id: &wlr::LayerSurfaceId) -> Option<u32> {
+        let name = self.layer_homes.get(id).filter(|name| !name.is_empty())?;
+        let mut outputs = self.outputs.iter();
+        let (index, _) = outputs.find(|(_, output)| output.name == *name)?;
+        Some(*index)
     }
 
     /// The live `wlr::OutputId` behind this crate's own `u32` index, the
@@ -3021,78 +3281,242 @@ impl State {
         }
     }
 
-    /// Hot-remove semantics: every window whose frame center sat inside the
-    /// dead output's box (`dead`, captured by the caller before the entry
-    /// left `self.outputs`) is moved onto the surviving output with the
-    /// lowest index (clamped into its box, or centered if it does not fit
-    /// -- see the centering branch's own comment for F, task 8) and
-    /// re-synced. Called from `OutputHandler::destroyed`.
+    /// Have the windows of `output`, which is no more, go to another one as soon as the layout
+    /// is settled and there is one.
+    pub fn output_is_gone(&mut self, output: &OutputSurface) {
+        let settled = output.settled.map(|(geometry, ..)| geometry);
+        self.gone_outputs.push(settled.unwrap_or(output.geometry));
+        for (id, entry) in &self.layers {
+            if entry.output != NO_OUTPUT && !self.outputs.contains_key(&entry.output) {
+                let home = self.layer_homes.entry(*id);
+                home.or_insert_with(|| output.name.clone());
+            }
+        }
+    }
+
+    /// Have the windows follow their outputs, once any of those is another one than when this
+    /// was last done.
     ///
-    /// With no surviving output, this is a deliberate no-op: there is
-    /// nowhere to move a window to, and leaving geometry alone (rather than
-    /// clamping into an empty rect, which would collapse every affected
-    /// window to a single point) is the only choice that doesn't invent a
-    /// placement nothing asked for.
-    pub fn migrate_windows_from(&mut self, dead: Rectangle) {
-        let Some(survivor_idx) = self.outputs.keys().min().copied() else {
+    /// A window belongs to the output that its center is on, or else to the one that shows most of
+    /// it, or that is nearest. It keeps its place on it wherever that goes, or on the first one if
+    /// it is gone. If that is smaller, or the title bar would be
+    /// out of reach, it is brought in. One that is maximized, snapped or fullscreen is laid out
+    /// anew, and what it goes back to follows like any other window.
+    fn settle_windows(&mut self) {
+        let gap = self.config.appearance.snap_gap;
+        let is_settled = |o: &OutputSurface| o.settled == Some((o.geometry, o.usable, gap));
+        let all_settled = self.gone_outputs.is_empty() && self.outputs.values().all(is_settled);
+        if self.outputs.is_empty() || all_settled {
             return;
-        };
-        let Some(survivor) = self.outputs.get(&survivor_idx).map(|o| o.geometry) else {
-            return;
-        };
-
-        let affected: Vec<WindowId> = self
-            .window_manager
-            .windows()
-            .filter(|w| {
-                let cx = w.geometry.x + w.geometry.width / 2;
-                let cy = w.geometry.y + w.geometry.height / 2;
-                dead.contains(cx, cy)
-            })
-            .map(|w| w.id)
-            .collect();
-
-        for id in affected {
-            let Some(w) = self.window_manager.get(id) else {
+        }
+        self.cancel_grab();
+        let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
+        let before = ids
+            .iter()
+            .filter_map(|id| Some((*id, self.window_manager.get(*id)?.geometry)));
+        let before: HashMap<WindowId, Rectangle> = before.collect();
+        let mut window_outputs = HashMap::new();
+        for id in ids {
+            let (Some(w), Some(below)) = (self.window_manager.get(id), self.placement(id)) else {
                 continue;
             };
-            let geometry = w.geometry;
-
-            // Preserve the window's offset from the dead output's origin,
-            // clamped so the frame fits inside the survivor's box. A frame
-            // wider/taller than the survivor itself is centered instead
-            // (task 8, F: a `max` bound below its `min` bound would panic
-            // `clamp`, and pinning it to the survivor's own origin drew it
-            // hard against one corner with all the overflow bleeding off a
-            // single edge -- centering spreads the unavoidable overflow
-            // symmetrically, which is what every other oversized-window
-            // placement in this crate already does). The subtraction below
-            // is total, not `clamp`ed -- an oversized frame legitimately
-            // produces a negative offset, and there is no bound to violate.
-            let new_x = if geometry.width >= survivor.width {
-                survivor.x + (survivor.width - geometry.width) / 2
-            } else {
-                (survivor.x + (geometry.x - dead.x))
-                    .clamp(survivor.x, survivor.x + survivor.width - geometry.width)
+            let (shown, is_maximized, is_fullscreen) = (w.geometry, w.maximized, w.fullscreen);
+            let floating = self.floating.get(&id).copied();
+            let was_on = self.window_outputs.get(&id).copied();
+            let Some((on, moved)) = self.followed(below, was_on) else {
+                continue;
             };
-            let new_y = if geometry.height >= survivor.height {
-                survivor.y + (survivor.height - geometry.height) / 2
-            } else {
-                (survivor.y + (geometry.y - dead.y))
-                    .clamp(survivor.y, survivor.y + survivor.height - geometry.height)
+            window_outputs.insert(id, on);
+            let output = &self.outputs[&on];
+            let place = match floating.map(|floating| floating.snapped) {
+                None if !is_maximized => moved,
+                // Its client may draw it smaller than its zone. That is no reason to ask again.
+                _ if is_settled(output) && moved == below => below,
+                Some(Some(zone)) => layout::snapped_geometry(output.usable, zone, gap),
+                _ => layout::maximized_geometry(output.usable, gap),
             };
-
-            self.window_manager.set_geometry(
-                id,
-                Rectangle {
-                    x: new_x,
-                    y: new_y,
-                    ..geometry
-                },
-            );
-            self.sync_window_to_scene(id);
+            if place != below {
+                self.place(id, place);
+            }
+            if is_fullscreen && let Some((on, _)) = self.followed(shown, was_on) {
+                let output = self.outputs[&on].geometry;
+                if output != shown {
+                    self.window_manager.set_geometry(id, output);
+                }
+            }
+            if let Some(floating) = floating
+                && let Some((_, geometry)) = self.followed(floating.geometry, was_on)
+            {
+                self.floating.insert(
+                    id,
+                    Floating {
+                        geometry,
+                        ..floating
+                    },
+                );
+            }
+            if self.window_manager.get(id).map(|w| w.geometry) != Some(shown) {
+                self.sync_window_to_scene(id);
+            }
+        }
+        self.window_outputs = window_outputs;
+        self.move_x11_popups(&before);
+        self.gone_outputs.clear();
+        for output in self.outputs.values_mut() {
+            output.settled = Some((output.geometry, output.usable, gap));
         }
         self.emit_pending();
+    }
+
+    /// How large the X11 menu at `was` is now: such a window may resize itself, and `wlr` tells
+    /// neither that nor how large it is. But it knows what is drawn. `None` if there are several
+    /// at that place, and it cannot be told which is this one.
+    fn drawn_size(runtime: &wlr::Runtime, was: Rectangle) -> Option<(i32, i32)> {
+        let mut drawn = Vec::new();
+        // The band itself is hidden while the session is locked, and wlroots goes through nothing
+        // that is hidden. What is in it is not.
+        let band = runtime.band_node(wlr::Band::Top);
+        let trees = band.and_then(|band| runtime.node_children(band));
+        for tree in trees.unwrap_or_default() {
+            runtime.for_each_buffer(tree, |node, x, y| {
+                if (x, y) == (was.x, was.y) {
+                    drawn.push(node);
+                }
+            });
+        }
+        let size = |node: wlr::NodeId| {
+            runtime.with_node(node, |node| node.try_as_buffer()?.dest_size())?
+        };
+        let mut sizes: Vec<(i32, i32)> = drawn.into_iter().filter_map(size).collect();
+        sizes.dedup();
+        let known = (was.width, was.height);
+        if sizes.is_empty() || sizes.contains(&known) {
+            return Some(known);
+        }
+        sizes.pop().filter(|_| sizes.is_empty())
+    }
+
+    /// Have the menus of X11 windows go along with these, which were where they are in `before`.
+    /// One that does not say whose it is goes along with its output. One whose size is not known
+    /// stays: it can only be moved by giving it a size as well.
+    fn move_x11_popups(&mut self, before: &HashMap<WindowId, Rectangle>) {
+        let Some(runtime) = self.wayland.runtime().cloned() else {
+            return;
+        };
+        let window_of = |popup: wlr::XwaylandSurfaceId| {
+            // A menu of a menu is the window's as well.
+            let above = |sid: &_| runtime.xwayland_surface_parent(*sid);
+            std::iter::successors(above(&popup), above)
+                .take(1 + self.override_redirect.len())
+                .find_map(|sid| self.xwayland_windows.get(&sid))
+        };
+        let place = |popup: wlr::XwaylandSurfaceId, was: Rectangle| {
+            let window = window_of(popup).and_then(|id| {
+                let is = self.window_manager.get(*id)?.geometry;
+                Some((is, before.get(id)?))
+            });
+            match window {
+                Some((is, before)) => Some(Rectangle {
+                    x: was.x + is.x - before.x,
+                    y: was.y + is.y - before.y,
+                    ..was
+                }),
+                None => {
+                    let (on, on_was) = self.output_of(was, None)?;
+                    let is = self.outputs[&on].geometry;
+                    let (x, y) = (was.x + is.x - on_was.x, was.y + is.y - on_was.y);
+                    let is_smaller = is.width < on_was.width || is.height < on_was.height;
+                    let (x, y) = match is_smaller {
+                        true => Self::clamp_top_left(x, y, was.width, was.height, is),
+                        false => (x, y),
+                    };
+                    Some(Rectangle { x, y, ..was })
+                }
+            }
+        };
+        let popups = self.override_redirect.iter();
+        let places = popups.filter_map(|(sid, popup)| {
+            let (width, height) = Self::drawn_size(&runtime, popup.geometry)?;
+            let was = Rectangle {
+                width,
+                height,
+                ..popup.geometry
+            };
+            let is = place(*sid, was)?;
+            Some((*sid, is, (is.x, is.y) != (was.x, was.y)))
+        });
+        let places: Vec<_> = places.collect();
+        for (sid, is, is_moved) in places {
+            let Some(popup) = self.override_redirect.get_mut(&sid).filter(|_| is_moved) else {
+                continue;
+            };
+            popup.geometry = is;
+            runtime.set_xwayland_surface_position(sid, is.x, is.y);
+            let (x, y, width, height) = (is.x, is.y, is.width, is.height);
+            runtime.configure_xwayland_surface(
+                sid,
+                wlr::Box2D {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            );
+        }
+    }
+
+    /// The output that a window at `frame` belongs to, which `was_on` that one if it is there yet,
+    /// and where that was when the window was placed.
+    fn output_of(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
+        let first = *self.outputs.keys().min()?;
+        // Where they were when the window was placed. One that was not there yet does not count,
+        // unless there is no other.
+        let there = self.outputs.iter().map(|(on, output)| {
+            let settled = output.settled.map(|(geometry, ..)| geometry);
+            let kind = if settled.is_some() { 0 } else { 2 };
+            (kind, *on, settled.unwrap_or(output.geometry))
+        });
+        let gone = self.gone_outputs.iter().map(|was| (1, first, *was));
+        let (_, on, was) = there.chain(gone).min_by_key(|(kind, on, was)| {
+            let is_new = *kind == 2;
+            (
+                is_new,
+                remoteness(frame, *was),
+                *kind,
+                Some(*on) != was_on,
+                *on,
+            )
+        })?;
+        Some((on, was))
+    }
+
+    /// The output that a window at `frame` belongs to, as [`Self::output_of`] has it, and where
+    /// it is on it now.
+    fn followed(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
+        let (on, was) = self.output_of(frame, was_on)?;
+        let OutputSurface {
+            geometry: is,
+            usable,
+            ..
+        } = self.outputs[&on];
+        let (x, y) = (frame.x + is.x - was.x, frame.y + is.y - was.y);
+        let place = Rectangle { x, y, ..frame };
+        let is_smaller = is.width < was.width || is.height < was.height;
+        if !is_smaller && self.is_in_reach(place) {
+            return Some((on, place));
+        }
+        let (x, y) = Self::clamp_top_left(x, y, frame.width, frame.height, usable);
+        Some((on, Rectangle { x, y, ..frame }))
+    }
+
+    /// Whether enough of the title bar of a window at `frame` is where the pointer gets to it.
+    fn is_in_reach(&self, frame: Rectangle) -> bool {
+        let bar = crate::decoration::title_bar_rect(frame);
+        self.outputs.values().map(|o| o.usable).any(|on| {
+            let shows = (bar.x + bar.width).min(on.x + on.width) - bar.x.max(on.x);
+            let is_beside = shows < bar.width.min(2 * bar.height);
+            !is_beside && bar.y >= on.y && bar.y + bar.height <= on.y + on.height
+        })
     }
 
     /// Drain `window_manager.pending_events` onto `dbus_tx`. Must be called
@@ -3102,7 +3526,11 @@ impl State {
     /// produced (review finding I2); `apply_reloaded_config` pushes
     /// `apply_config`'s events through `WindowManager::push_event` for the
     /// same reason, so there is exactly one queue and one counter.
+    ///
+    /// Whatever has changed the windows ends here, so the bars follow them
+    /// from here as well.
     pub fn emit_pending(&mut self) {
+        self.sync_hidden_bars();
         for ev in self.window_manager.pending_events.drain(..) {
             let _ = self.dbus_tx.send(ev);
         }
@@ -3162,6 +3590,7 @@ impl State {
     /// `forget_window` calls `sync_focus_change(None)` explicitly for exactly
     /// that reason.
     pub fn sync_window_to_scene(&mut self, id: WindowId) {
+        self.end_stale_grab();
         // While the session is locked, the crate already refuses normal
         // toplevel focus and routes input to lock surfaces only (see
         // `session_locked`'s doc); suspend this model's own layout/focus
@@ -3182,6 +3611,7 @@ impl State {
             // (review finding M1): the row vanished without going through
             // it, so the raster it left behind has to be collected here.
             self.title_rasters.remove(&id);
+            self.title_icons.forget_window(id);
             if self.ssd_hover.is_some_and(|(hid, _)| hid == id) {
                 self.ssd_hover = None;
             }
@@ -3191,8 +3621,72 @@ impl State {
             return;
         };
         let (geo, fullscreen, maximized, focused) =
-            (w.geometry, w.fullscreen, w.maximized, w.focused);
-        let minimized = w.minimized;
+            (self.shown_geometry(w), w.fullscreen, w.maximized, w.focused);
+        let (minimized, mapped) = (w.minimized, w.mapped);
+        let visible = self.window_manager.is_visible(w);
+        // Re-review finding New-4: the model's geometry is the *frame*; an
+        // SSD window's client owns only the band below the title bar.
+        let ssd = crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, fullscreen);
+        let content = crate::decoration::content_rect(geo, ssd);
+        self.sync_decoration(id);
+
+        self.wayland.set_visible(id, visible);
+        if !mapped {
+            // Its client took it off the screen and need not have told us it
+            // wants it back: wlroots aborts on a configure until it has.
+            // `initial_commit` and `mapped` catch up then.
+            self.sync_seat_focus();
+            return;
+        }
+        // Reflect the minimized flag to the client (X11 `_NET_WM_STATE_HIDDEN`;
+        // a no-op for xdg, whose hide is carried entirely by `set_visible`), so
+        // a WM-initiated minimize is observable to an X11 app, not just a scene
+        // hide the client never learns about.
+        self.wayland.set_minimized(id, minimized);
+        if visible {
+            self.wayland.set_position(id, content.x, content.y);
+            // Ledger item 28 / recommendation 4: `behavior.raise_on_focus`
+            // decides whether a focus change alone may restack. With it off a
+            // focused window is still activated and configured, it just keeps
+            // its place in the stack.
+            //
+            // LEDGER DECISION (task 8): the pre-port smithay code also raised
+            // on *any* geometry change, with no `raise_on_focus` check at
+            // all -- `Space::map_element` was both the move and the raise in
+            // one call, so every move restacked whether or not the mover was
+            // the focused window. That does not return here. It was an
+            // artifact of `map_element`'s API shape, not a documented
+            // behavior the seam owes: a pure move not restacking is the
+            // better floating-WM behavior, and it is what `raise_on_focus`'s
+            // own name promises -- a knob that says "raise on focus," not
+            // "raise on focus or move." Reintroducing moved-implies-raise
+            // would make the knob lie for drag-move, which is by far the most
+            // common source of geometry changes.
+            if focused && self.config.behavior.raise_on_focus {
+                self.raise(id);
+                self.sync_hidden_bars();
+            }
+        }
+        self.wayland
+            .configure(id, content, focused && visible, maximized, fullscreen);
+
+        // Keyboard focus is the other half of "focus reached the client".
+        self.sync_seat_focus();
+
+        // A window that moved or resized moved its popups' constraint box
+        // with it. Reactive popups asked to be re-placed when that happens;
+        // the rest are left where the client put them.
+        self.reconstrain_popups(PopupRoot::Window(id));
+    }
+
+    /// Paint (or hide) the title bar of `id`, and nothing else: the client is
+    /// told nothing, and the focus stays where it is.
+    fn sync_decoration(&mut self, id: WindowId) {
+        let Some(w) = self.window_manager.get(id) else {
+            return;
+        };
+        let (geo, fullscreen, maximized, focused) =
+            (self.shown_geometry(w), w.fullscreen, w.maximized, w.focused);
         let visible = self.window_manager.is_visible(w);
         // Re-review finding New-4: the model's geometry is the *frame*; an
         // SSD window's client owns only the band below the title bar.
@@ -3211,30 +3705,14 @@ impl State {
         // or fullscreen window's title is never drawn, and shaping it would
         // be pure waste on the most common client kind there is.
         let decorated = ssd && visible;
-        // All three button rects share one size (`BUTTON_WIDTH x
-        // TITLE_BAR_HEIGHT`); index 0 stands in for the cell every glyph is
-        // rasterized into.
-        let button_cell = crate::decoration::button_rects(bar)[0];
-        let (gw, gh) = (button_cell.width.max(1), button_cell.height.max(1));
+        let (gw, gh) = button_cell(bar);
+        let button_fg = self.button_fg(id, focused);
         if decorated {
             let title = w.title.clone();
             self.ensure_title_raster(id, title, bar, focused);
-            self.ensure_button_glyphs(gw, gh);
+            self.ensure_button_glyphs(gw, gh, button_fg, maximized);
         }
-        // Whichever button this window currently shows pressed, or failing
-        // that hovered -- a press implies the pointer is over that same
-        // button, so it always takes precedence when both happen to be set.
-        let pressed = self.ssd_press.filter(|(hid, _)| *hid == id);
-        let active_button = pressed
-            .or_else(|| self.ssd_hover.filter(|(hid, _)| *hid == id))
-            .map(|(_, idx)| {
-                let state = if pressed.is_some() {
-                    crate::wayland::ButtonState::Pressed
-                } else {
-                    crate::wayland::ButtonState::Hover
-                };
-                (idx, state)
-            });
+        let active_button = self.active_button(id);
         // Field-wise borrow so the seam can read the memos' pixels in place:
         // the alternative is cloning them into owned buffers on every sync
         // -- i.e. on every pointer motion of a drag -- to hand across a call
@@ -3264,16 +3742,14 @@ impl State {
                 if !decorated {
                     return None;
                 }
-                let key = (i, gw, gh, BUTTON_GLYPH_FG);
-                button_glyph_cache
-                    .get(&key)
-                    .and_then(|entry| entry.as_ref())
-                    .map(|pixels| crate::wayland::GlyphRaster {
-                        width: gw,
-                        height: gh,
-                        fg: BUTTON_GLYPH_FG,
-                        pixels,
-                    })
+                let key = (button_icons(maximized)[i], gw, gh, button_fg[i]);
+                let entry = button_glyph_cache.get(&key)?;
+                Some(crate::wayland::GlyphRaster {
+                    width: gw,
+                    height: gh,
+                    generation: entry.generation,
+                    pixels: entry.pixels.as_ref()?,
+                })
             });
         wayland.sync_ssd(
             id,
@@ -3287,46 +3763,6 @@ impl State {
             button_glyph_px,
             active_button,
         );
-
-        self.wayland.set_visible(id, visible);
-        // Reflect the minimized flag to the client (X11 `_NET_WM_STATE_HIDDEN`;
-        // a no-op for xdg, whose hide is carried entirely by `set_visible`), so
-        // a WM-initiated minimize is observable to an X11 app, not just a scene
-        // hide the client never learns about.
-        self.wayland.set_minimized(id, minimized);
-        if visible {
-            self.wayland.set_position(id, content.x, content.y);
-            // Ledger item 28 / recommendation 4: `behavior.raise_on_focus`
-            // decides whether a focus change alone may restack. With it off a
-            // focused window is still activated and configured, it just keeps
-            // its place in the stack.
-            //
-            // LEDGER DECISION (task 8): the pre-port smithay code also raised
-            // on *any* geometry change, with no `raise_on_focus` check at
-            // all -- `Space::map_element` was both the move and the raise in
-            // one call, so every move restacked whether or not the mover was
-            // the focused window. That does not return here. It was an
-            // artifact of `map_element`'s API shape, not a documented
-            // behavior the seam owes: a pure move not restacking is the
-            // better floating-WM behavior, and it is what `raise_on_focus`'s
-            // own name promises -- a knob that says "raise on focus," not
-            // "raise on focus or move." Reintroducing moved-implies-raise
-            // would make the knob lie for drag-move, which is by far the most
-            // common source of geometry changes.
-            if focused && self.config.behavior.raise_on_focus {
-                self.wayland.raise(id);
-            }
-        }
-        self.wayland
-            .configure(id, content, focused && visible, maximized, fullscreen);
-
-        // Keyboard focus is the other half of "focus reached the client".
-        self.sync_seat_focus();
-
-        // A window that moved or resized moved its popups' constraint box
-        // with it. Reactive popups asked to be re-placed when that happens;
-        // the rest are left where the client put them.
-        self.reconstrain_popups(PopupRoot::Window(id));
     }
 
     /// The three title-bar button colors, in `decoration::button_rects`'
@@ -3347,6 +3783,54 @@ impl State {
         let accent = crate::render::hex_to_rgba(&self.config.appearance.palette.accent);
         let chip = premultiply(fg, 0.4);
         [chip, chip, accent]
+    }
+
+    /// Whichever button window `id` currently shows pressed, or failing that
+    /// hovered -- a press implies the pointer is over that same button, so it
+    /// always takes precedence when both happen to be set.
+    fn active_button(&self, id: WindowId) -> Option<(usize, crate::wayland::ButtonState)> {
+        let of = |button: Option<(WindowId, usize)>| {
+            button.filter(|(hid, _)| *hid == id).map(|(_, index)| index)
+        };
+        let pressed = of(self.ssd_press).map(|at| (at, crate::wayland::ButtonState::Pressed));
+        pressed.or_else(|| of(self.ssd_hover).map(|at| (at, crate::wayland::ButtonState::Hover)))
+    }
+
+    /// The colors of the button symbols of window `id`, in the buttons' order:
+    /// the text's, but the close button's is one that shows on that button.
+    fn button_fg(&self, id: WindowId, focused: bool) -> [[u8; 4]; 3] {
+        let fg = self.title_fg(focused);
+        let mut close = self.button_colors()[2];
+        if let Some((2, state)) = self.active_button(id) {
+            close = crate::wayland::shift_button_color(close, state);
+        }
+        // A pressed one lets the band through.
+        let band = crate::render::hex_to_rgba(&self.config.appearance.palette.background);
+        let button = std::array::from_fn(|i| close[i] + band[i] * (1.0 - close[3]));
+        [fg, fg, legible_on(button, [fg, self.title_fg(true)])]
+    }
+
+    /// The color of a title bar's text and most of its button symbols.
+    fn title_fg(&self, focused: bool) -> [u8; 4] {
+        // Unfocused windows get the same text at 60% strength rather than a
+        // second palette color: the config has one foreground, and dimming
+        // it is the least surprising way to say "this window is not the
+        // active one" in a title bar that is otherwise identical.
+        //
+        // Dimmed via `fg`'s alpha byte, not its RGB channels: `text::
+        // rasterize_title` folds `fg[3]` back into the glyph coverage itself
+        // (M3), so a reduced alpha here really does draw a translucent
+        // glyph instead of the RGB-blend approximation M2 needed while that
+        // premultiply ignored `fg[3]`.
+        let palette = crate::render::hex_to_rgba(&self.config.appearance.palette.foreground);
+        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let alpha = if focused { 255 } else { (255.0 * 0.6) as u8 };
+        [
+            to_u8(palette[0]),
+            to_u8(palette[1]),
+            to_u8(palette[2]),
+            alpha,
+        ]
     }
 
     /// Make sure window `id`'s memoized title raster matches `title`, the
@@ -3379,27 +3863,13 @@ impl State {
         let width = (bar.width - 3 * crate::decoration::BUTTON_WIDTH).max(1);
         let height = bar.height.max(1);
 
-        // Unfocused windows get the same text at 60% strength rather than a
-        // second palette color: the config has one foreground, and dimming
-        // it is the least surprising way to say "this window is not the
-        // active one" in a title bar that is otherwise identical.
-        //
-        // Dimmed via `fg`'s alpha byte, not its RGB channels: `text::
-        // rasterize_title` folds `fg[3]` back into the glyph coverage itself
-        // (M3), so a reduced alpha here really does draw a translucent
-        // glyph instead of the RGB-blend approximation M2 needed while that
-        // premultiply ignored `fg[3]`.
-        let palette = crate::render::hex_to_rgba(&self.config.appearance.palette.foreground);
-        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let alpha = if focused { 255 } else { (255.0 * 0.6) as u8 };
-        let fg = [
-            to_u8(palette[0]),
-            to_u8(palette[1]),
-            to_u8(palette[2]),
-            alpha,
-        ];
+        let fg = self.title_fg(focused);
 
-        let key: TitleRasterKey = (title, width, fg);
+        let icon = match self.window_manager.get(id) {
+            Some(w) => self.title_icons.app_icon(id, &w.app_id, fg),
+            None => crate::icons::Shown::Missing,
+        };
+        let key: TitleRasterKey = (title, icon, width, fg);
         if self
             .title_rasters
             .get(&id)
@@ -3420,9 +3890,26 @@ impl State {
         let Some((fonts, swash)) = self.fonts.get_mut() else {
             return;
         };
-        let pixels =
-            crate::text::rasterize_title(fonts, swash, &key.0, width, height, TITLE_PAD_X, fg)
-                .map(|pixels| (width, height, pixels));
+        // The text follows the icon at the inset the icon has from the edge,
+        // one that is still to come included.
+        let pad_x = if key.1 == crate::icons::Shown::Missing {
+            TITLE_PAD_X
+        } else {
+            TITLE_PAD_X + crate::icons::ICON_PX + TITLE_PAD_X
+        };
+        let text = crate::text::rasterize_title(fonts, swash, &key.0, width, height, pad_x, fg);
+        let pixels = match &key.1 {
+            crate::icons::Shown::Icon(icon, _) => {
+                // An untitled window still has its icon.
+                let mut band =
+                    text.unwrap_or_else(|| vec![0; (width as usize) * (height as usize) * 4]);
+                let y = (height - crate::icons::ICON_PX) / 2;
+                crate::icons::blit(&mut band, (width, height), icon, (TITLE_PAD_X, y));
+                Some(band)
+            }
+            _ => text,
+        }
+        .map(|pixels| (width, height, pixels));
         // A fresh generation for fresh pixels: this is what tells the seam
         // its title node is out of date (M2). Bumped on a negative result
         // too -- "the title now shapes to nothing" is a change the seam has
@@ -3439,36 +3926,98 @@ impl State {
         );
     }
 
-    /// Make sure every `BUTTON_GLYPHS` entry has a rasterized `width x
-    /// height` @ `BUTTON_GLYPH_FG` entry in `button_glyph_cache`, shaping
-    /// only the ones that are missing.
-    ///
-    /// No per-window key, unlike `ensure_title_raster`: a button glyph's
-    /// pixels depend only on its index, the cell size, and the (constant)
-    /// glyph color, none of which vary per window -- so the cache this fills
-    /// is shared by every decorated window in the compositor, and steady
-    /// -state calls here are a `contains_key` check per index, not a shape.
-    fn ensure_button_glyphs(&mut self, width: i32, height: i32) {
-        for (i, glyph) in BUTTON_GLYPHS.iter().enumerate() {
-            let key = (i, width, height, BUTTON_GLYPH_FG);
-            if self.button_glyph_cache.contains_key(&key) {
+    /// Make sure every symbol of a title bar's buttons has a `width x height`
+    /// raster in its color of `fg` in `button_glyph_cache`, drawing only what
+    /// is not there: the theme's icon centered in the cell, or the font glyph
+    /// where the theme has none, or not yet.
+    fn ensure_button_glyphs(&mut self, width: i32, height: i32, fg: [[u8; 4]; 3], maximized: bool) {
+        let symbols = button_icons(maximized).into_iter().zip(BUTTON_GLYPHS);
+        for ((name, glyph), fg) in symbols.zip(fg) {
+            let key = (name, width, height, fg);
+            let icon = self.title_icons.icon(name, fg);
+            let serial = icon.serial();
+            let known = self.button_glyph_cache.get(&key);
+            if known.is_some_and(|entry| entry.icon == serial) {
                 continue;
             }
-            self.fonts.get_or_init(|| {
-                (
-                    cosmic_text::FontSystem::new(),
-                    cosmic_text::SwashCache::new(),
-                )
-            });
-            // Same panic-free spelling as `ensure_title_raster`'s: `get_mut`
-            // cannot miss right after `get_or_init`.
-            let Some((fonts, swash)) = self.fonts.get_mut() else {
-                return;
+            let pixels = if let crate::icons::Shown::Icon(icon, _) = icon {
+                let mut cell = vec![0; (width as usize) * (height as usize) * 4];
+                let px = crate::icons::ICON_PX;
+                let corner = ((width - px) / 2, (height - px) / 2);
+                crate::icons::blit(&mut cell, (width, height), &icon, corner);
+                Some(cell)
+            } else {
+                self.fonts.get_or_init(|| {
+                    (
+                        cosmic_text::FontSystem::new(),
+                        cosmic_text::SwashCache::new(),
+                    )
+                });
+                // Same panic-free spelling as `ensure_title_raster`'s:
+                // `get_mut` cannot miss right after `get_or_init`.
+                let Some((fonts, swash)) = self.fonts.get_mut() else {
+                    return;
+                };
+                crate::text::rasterize_glyph(fonts, swash, glyph, width, height, fg)
             };
-            let pixels =
-                crate::text::rasterize_glyph(fonts, swash, glyph, width, height, BUTTON_GLYPH_FG);
-            self.button_glyph_cache.insert(key, pixels);
+            let generation = self.next_title_generation;
+            self.next_title_generation += 1;
+            let entry = ButtonGlyphEntry {
+                icon: serial,
+                generation,
+                pixels,
+            };
+            self.button_glyph_cache.insert(key, entry);
         }
+    }
+
+    /// Take in the icons the worker has found since, and draw the title bars
+    /// that show another now.
+    pub fn drain_title_icons(&mut self) {
+        // What is locked away is drawn when it comes back
+        // (`session_lock_changed`).
+        if !self.title_icons.drain() || self.session_locked {
+            return;
+        }
+        // All of them before any is drawn: they share the button symbols.
+        let visible = self.window_manager.visible_windows();
+        let mut ids: Vec<WindowId> = visible.iter().map(|w| w.id).collect();
+        ids.retain(|id| self.wayland.is_backed(*id) && self.title_bar_is_stale(*id));
+        // Only the title bars: an icon is no reason to configure a client, to
+        // move the focus or to restack anything.
+        for id in ids {
+            self.sync_decoration(id);
+        }
+    }
+
+    /// Whether the title bar drawn for `id` shows an icon or a symbol that is
+    /// no longer the one to show. Asks for those that are out of date.
+    fn title_bar_is_stale(&mut self, id: WindowId) -> bool {
+        let Some(w) = self.window_manager.get(id) else {
+            return false;
+        };
+        let (app_id, maximized) = (w.app_id.clone(), w.maximized);
+        let bar = crate::decoration::title_bar_rect(w.geometry);
+        let fg = self.title_fg(w.focused);
+        let button_fg = self.button_fg(id, w.focused);
+        let Some(drawn) = self.title_rasters.get(&id) else {
+            return false;
+        };
+        let icon = self.title_icons.app_icon(id, &app_id, fg);
+        let (width, height) = button_cell(bar);
+        let symbols = button_icons(maximized).into_iter().zip(button_fg);
+        drawn.key.1 != icon
+            || symbols.into_iter().any(|(name, fg)| {
+                let icon = self.title_icons.icon(name, fg).serial();
+                let drawn = self.button_glyph_cache.get(&(name, width, height, fg));
+                drawn.is_none_or(|drawn| drawn.icon != icon)
+            })
+    }
+
+    /// Wire the pipe [`crate::icons::TitleIcons`]' worker wakes the loop with.
+    pub fn set_icon_wake(&mut self, write: std::os::unix::net::UnixStream, id: wlr::SourceId) {
+        self.title_icons.set_wake(write);
+        self.icon_wake_source = Some(id);
     }
 
     /// The active workspace's focused window id, if any. Callers capture this
@@ -3694,13 +4243,19 @@ impl State {
         for id in &ids {
             self.sync_window_to_scene(*id);
         }
-        // Review finding #1: a managed X11 window's SSD nodes are `Band::Toplevel`
-        // siblings that `sync_ssd` rebuilds at the *top* of the band on every
-        // sync (unlike an xdg toplevel, whose decoration rides its own per-window
-        // scene tree). Re-syncing every window therefore leaves whichever window
-        // was synced last with its title bar above the others — including above
-        // the focused window, whose own sync ran earlier in MRU order. Restack
-        // the band to the model's stacking order once all nodes exist: raise each
+        self.restack();
+        self.sync_seat_focus();
+    }
+
+    /// Put the title bars back into the windows' stacking order, after more
+    /// than one was synced.
+    fn restack(&mut self) {
+        // Review finding #1: a managed X11 window's SSD nodes are siblings of
+        // its content in `Band::Toplevel` (unlike an xdg toplevel, whose
+        // decoration rides its own per-window scene tree). `sync_ssd` keeps
+        // them, and puts a new one right above that content, but a window that
+        // is shown, raised or decorated on its own may leave the band in an
+        // order that is not the model's. Restack it once all nodes exist: raise each
         // visible window bottom-to-top (reverse MRU), which lifts its content and
         // decoration nodes together, so the focused window (MRU top) ends up on
         // top with its decoration intact and no window's title bar floats over a
@@ -3710,15 +4265,31 @@ impl State {
         // mode is the per-window-subtree follow-up).
         if self.config.behavior.raise_on_focus {
             for id in self.stacking_order_bottom_to_top() {
-                self.wayland.raise(id);
+                self.raise(id);
             }
+            self.sync_hidden_bars();
+            self.restack_snap_preview();
         }
-        self.sync_seat_focus();
     }
 
-    /// The visible windows in bottom-to-top stacking order — reverse focus-MRU,
-    /// since [`WindowManager::windows`] yields most-recently-focused first (the
-    /// top of the stack). This is the order [`sync_scene`](Self::sync_scene)
+    /// Raise `id` above all other windows. Nothing else does, so that the model knows
+    /// the order they are painted in.
+    fn raise(&mut self, id: WindowId) {
+        self.wayland.raise(id);
+        self.window_manager.raise(id);
+    }
+
+    /// Raise `id` as the user has asked for the window itself, by its title bar or its
+    /// taskbar entry, and not only for its content: whether the focus raises is no matter.
+    fn bring_forward(&mut self, id: WindowId) {
+        self.raise(id);
+        self.sync_hidden_bars();
+        self.restack_snap_preview();
+    }
+
+    /// The visible windows from bottom to top as they are to be stacked where the
+    /// focus raises — reverse focus-MRU, since [`WindowManager::windows`] yields
+    /// most-recently-focused first. This is the order [`sync_scene`](Self::sync_scene)
     /// re-raises them in so each window's content and SSD nodes end up stacked in
     /// MRU order, with the focused window on top (review finding #1). Minimized
     /// and off-workspace windows are skipped — raising a hidden window would
@@ -3726,7 +4297,7 @@ impl State {
     fn stacking_order_bottom_to_top(&self) -> Vec<WindowId> {
         // Reuse the one visibility+ordering predicate (`visible_windows`, which
         // exists so this filter lives in exactly one place — review finding I1);
-        // it yields MRU order (top first), so reverse for bottom-to-top.
+        // it yields MRU order, so reverse for bottom-to-top.
         let mut ids: Vec<WindowId> = self
             .window_manager
             .visible_windows()
@@ -3755,11 +4326,12 @@ impl State {
     /// moves: an action right after a close must not no-op on a dangling
     /// focus pointer).
     fn forget_window(&mut self, id: WindowId) {
+        self.title_icons.forget_window(id);
         self.wayland.forget(id);
         self.window_manager.remove_window(id);
         self.fullscreen_saved_geometry.remove(&id);
-        self.snap_saved_geometry.remove(&id);
-        self.maximized_saved_geometry.remove(&id);
+        self.floating.remove(&id);
+        self.end_stale_grab();
         // The scene nodes went with `wayland.forget` above; this is their
         // CPU-side memo, and a window's title pixels must not outlive it
         // (ids are never reused, so a stale entry would simply leak).
@@ -3814,6 +4386,8 @@ impl State {
     /// transient-parent aware), not the plain cascade.
     fn add_managed_x11(&mut self, surface: &wlr::XwaylandSurface<'_>) {
         let sid = surface.id();
+        // Before the window is synced: that sets the same state to the window's.
+        let requested = surface.requested();
         let app_id = surface
             .class()
             .or_else(|| surface.instance())
@@ -3853,15 +4427,24 @@ impl State {
             .add_window(&app_id, &title, pid, geometry);
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
+        self.raise(window_id);
+        self.keep_back_behind_lock(window_id, previous);
         self.sync_window_to_scene(window_id);
         self.sync_focus_change(previous);
+        // What the client asked for before it was mapped, in `mapped`'s order.
+        if requested.maximized {
+            self.set_maximized_target(window_id, true);
+        }
+        if requested.fullscreen {
+            self.set_fullscreen_target(window_id, true);
+        }
         self.emit_pending();
     }
 
     /// Clamp a frame's top-left so the window — its SSD title bar included —
     /// stays reachable on an output, mirroring the map-time placement clamp
-    /// (review finding #9). The output is the one the frame's own center falls
-    /// on, falling back to the pointer's output and finally a default, so a
+    /// (review finding #9). The output is the one the frame belongs to
+    /// ([`Self::output_for_window`]), or a default without any, so a
     /// self-configuring X11 client cannot drive its only drag handle off-screen.
     /// A frame already fully on its output is returned unchanged.
     fn clamp_frame_onto_output(&self, frame: Rectangle) -> Rectangle {
@@ -3870,13 +4453,11 @@ impl State {
         // window's frame — its SSD title bar included — clear of panels'
         // exclusive zones, so a self-configuring X11 client must land in the same
         // area or its only drag handle ends up under a top panel (review finding
-        // #9's own goal). Output chosen by the frame's center, falling back to the
-        // pointer's usable area and finally a default.
+        // #9's own goal).
         let clamp_geo = self
             .output_for_window(frame)
             .and_then(|idx| self.outputs.get(&idx))
             .map(|o| o.usable)
-            .or_else(|| self.usable_geo_for_pointer())
             .unwrap_or(Rectangle {
                 x: 0,
                 y: 0,
@@ -4108,6 +4689,8 @@ impl State {
         if w.fullscreen == target {
             return Some(());
         }
+        self.let_go_of(id);
+        let w = self.window_manager.get(id)?;
         // H1: resolved via the window's own frame center
         // (`output_for_window`), not the pointer -- this is reached from
         // client requests and `DbCommand::Fullscreen`, neither of which
@@ -4144,21 +4727,25 @@ impl State {
         self.set_maximized_target(id, target)
     }
 
-    /// Set maximized to an explicit `target`, computing and applying real
-    /// geometry (the output rect inset by `snap_gap`) with its own restore
-    /// slot, mirroring `set_fullscreen_target`.
+    /// Set maximized to an explicit `target`: the output rect inset by
+    /// `snap_gap`, or where the window last floated.
     ///
     /// Review finding I5: `toggle_maximized` used to flip a flag and emit,
     /// with no geometry and no configure -- the maximize button, the
     /// `MaximizeWindow` D-Bus method, and the client's own
     /// `xdg_toplevel.set_maximized` were all visual no-ops.
     pub fn set_maximized_target(&mut self, id: WindowId, target: bool) -> Option<()> {
+        if self.window_manager.get(id)?.maximized == target {
+            return Some(());
+        }
+        // It may be maximized again by this.
+        self.let_go_of(id);
         let w = self.window_manager.get(id)?;
         if w.maximized == target {
             return Some(());
         }
         // Maximize honors the usable area (panels' exclusive zones carve
-        // into it); fullscreen, just below, deliberately keeps the full
+        // into it); fullscreen, just above, deliberately keeps the full
         // `geometry` instead.
         //
         // H1: resolved via the window's own frame center
@@ -4169,19 +4756,52 @@ impl State {
             .output_for_window(geometry)
             .and_then(|idx| self.outputs.get(&idx))
             .map(|o| o.usable)?;
-        self.window_manager.set_maximized(id, target)?;
         if target {
-            let current = self.window_manager.get(id)?.geometry;
-            self.maximized_saved_geometry.insert(id, current);
+            self.unfloat(id, None);
+            self.window_manager.set_maximized(id, true)?;
             let gap = self.config.appearance.snap_gap;
-            self.window_manager
-                .set_geometry(id, layout::maximized_geometry(output_geo, gap))?;
-        } else if let Some(saved) = self.maximized_saved_geometry.remove(&id) {
-            self.window_manager.set_geometry(id, saved)?;
+            self.place(id, layout::maximized_geometry(output_geo, gap));
+        } else {
+            self.float(id);
         }
         self.sync_window_to_scene(id);
         self.emit_pending();
         Some(())
+    }
+
+    /// Where window `id` is, or will be once it is no longer fullscreen.
+    fn placement(&self, id: WindowId) -> Option<Rectangle> {
+        let w = self.window_manager.get(id)?;
+        let below = self.fullscreen_saved_geometry.get(&id);
+        Some(below.copied().unwrap_or(w.geometry))
+    }
+
+    /// Have [`Self::placement`] be `geometry`.
+    fn place(&mut self, id: WindowId, geometry: Rectangle) {
+        match self.fullscreen_saved_geometry.get_mut(&id) {
+            Some(below) => *below = geometry,
+            None => {
+                self.window_manager.set_geometry(id, geometry);
+            }
+        }
+    }
+
+    /// Remember where window `id` floats, if it does, as it is about not to.
+    fn unfloat(&mut self, id: WindowId, snapped: Option<SnapZone>) {
+        if let Some(geometry) = self.placement(id) {
+            let floating = Floating { geometry, snapped };
+            self.floating.entry(id).or_insert(floating).snapped = snapped;
+        }
+    }
+
+    /// Have window `id` neither maximized nor snapped, where it last floated.
+    fn float(&mut self, id: WindowId) {
+        if self.window_manager.get(id).is_some_and(|w| w.maximized) {
+            self.window_manager.set_maximized(id, false);
+        }
+        if let Some(floating) = self.floating.remove(&id) {
+            self.place(id, floating.geometry);
+        }
     }
 
     /// Apply a client-requested maximize/unmaximize for `toplevel`, reporting
@@ -4191,6 +4811,9 @@ impl State {
     /// failed precondition such as no known output) tells the caller to
     /// answer with a bare configure instead, so the request is never left
     /// unanswered.
+    ///
+    /// Refused behind the lock, where nobody sees who covers the desktop. The
+    /// way back is not.
     ///
     /// Wired to `ToplevelHandler::request_maximize`.
     pub fn reconcile_maximized(
@@ -4205,6 +4828,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.maximized != target);
+        let changes = changes && !(target && self.session_locked);
         changes && self.set_maximized_target(id, target).is_some()
     }
 
@@ -4223,11 +4847,11 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.fullscreen != target);
+        let changes = changes && !(target && self.session_locked);
         changes && self.set_fullscreen_target(id, target).is_some()
     }
 
-    /// Synchronously reload the config from `self.config_path` (falling
-    /// back to `icedtea_registry_schema::default_db_path()` when unset) and apply it.
+    /// Synchronously reload the config from `self.registry` and apply it.
     /// Returns the events `apply_config` produced (which already includes a
     /// trailing `Event::ConfigReloaded` -- see that method's doc -- so
     /// nothing is pushed again here).
@@ -4257,6 +4881,7 @@ impl State {
         let Some(registry) = self.registry.clone() else {
             return Vec::new();
         };
+        self.forget_saved_displays();
         match Config::load(&registry) {
             Ok(cfg) => self.apply_reloaded_config(cfg),
             Err(err) => {
@@ -4276,13 +4901,61 @@ impl State {
     /// some unrelated later mutation to flush the queue. Returns the same
     /// events, for callers (like `reload_config_from_disk`'s test) that want
     /// to inspect what was produced.
-    pub fn apply_reloaded_config(&mut self, cfg: Config) -> Vec<Event> {
+    ///
+    /// The first config that could be read brings the saved displays. They apply to
+    /// the outputs that are on, but for those that were changed before. Of a later one only the
+    /// places do, if they are others than what is known. One that was changed here and not saved
+    /// when it was read stays as it is.
+    pub fn apply_reloaded_config(&mut self, mut cfg: Config) -> Vec<Event> {
+        let changed = match std::mem::replace(&mut self.displays_loaded, true) {
+            true => None,
+            false => Some(std::mem::take(&mut self.config.displays)),
+        };
+        let asked_unread = std::mem::take(&mut self.asked_unread);
+        if let Some(changed) = &changed {
+            self.arrangement.reload(&cfg.displays);
+            for asked in &asked_unread {
+                self.arrangement.ask(asked);
+            }
+            Self::keep_changed_displays(&mut cfg.displays, changed);
+        } else {
+            let mut ours = self.config.displays.clone();
+            ours.retain(|display| self.changed_displays.contains_key(&display.name));
+            Self::keep_changed_displays(&mut cfg.displays, &ours);
+        }
+        // Whoever saved one without a place has nothing against where it is.
+        let mut replaced = Vec::new();
+        if changed.is_none() {
+            for saved in cfg
+                .displays
+                .iter_mut()
+                .filter(|saved| saved.place.is_none())
+            {
+                let mut known = self.config.displays.iter();
+                let known = known.find(|known| known.name == saved.name);
+                saved.place = known.and_then(|known| known.place);
+                if saved.place.is_some() {
+                    replaced.push(saved.name.clone());
+                }
+            }
+        }
+        // Any other place than what is known is not from here.
+        let is_as_known = |saved: &icedtea_registry_schema::DisplayConfig| {
+            let mut known = self.config.displays.iter();
+            saved.place.is_none()
+                || known.any(|known| (&known.name, known.place) == (&saved.name, saved.place))
+        };
+        let is_moved = changed.is_none() && !cfg.displays.iter().all(is_as_known);
+        if is_moved {
+            self.arrangement.reload(&cfg.displays);
+        }
         // Captured before `apply_config` overwrites `self.config` -- this is
         // the only way to tell whether the wallpaper *path* changed rather
         // than merely being reapplied. Resolved through the same fallback the
         // boot path uses, so a clear (Some -> None) is compared and spawned as
         // the installed default, not as `None` (which would go flat).
         let old_wallpaper = self.resolved_wallpaper();
+        let old_gap = self.config.appearance.snap_gap;
 
         let events = self.apply_config(cfg);
         // Review finding I2: these used to be extended onto a separate
@@ -4310,6 +4983,10 @@ impl State {
         {
             runtime.set_rect_color(bg, render::wallpaper_color(&self.config.appearance));
         }
+        self.sync_snap_preview();
+        if self.config.appearance.snap_gap != old_gap {
+            self.arrange_layers();
+        }
         let new_wallpaper = self.resolved_wallpaper();
         if new_wallpaper != old_wallpaper {
             // Carried-forward obligation (task 7 review): clear the decoded
@@ -4328,7 +5005,87 @@ impl State {
         self.sync_scene();
 
         self.emit_pending();
+        if is_moved && let Some(runtime) = self.wayland.runtime().cloned() {
+            self.settle_outputs(&runtime);
+        }
+        self.spawn_config_save(&replaced);
+        if let Some(changed) = changed {
+            self.apply_saved_displays(&changed);
+            let mut names: Vec<String> = changed.into_iter().map(|display| display.name).collect();
+            let is_asked = !names.is_empty() || !asked_unread.is_empty();
+            if let Some(runtime) = self.wayland.runtime().cloned().filter(|_| is_asked) {
+                // They may have got another mode just now.
+                let asked = self.asked(&runtime, &[]);
+                self.arrangement.ask(&asked);
+                names.extend(self.save_the_others(&runtime, &[]));
+                names.extend(self.save_places(&asked));
+            }
+            self.spawn_config_save(&names);
+        }
         events
+    }
+
+    /// Put what was `changed` before `saved` was known over it.
+    fn keep_changed_displays(
+        saved: &mut Vec<icedtea_registry_schema::DisplayConfig>,
+        changed: &[icedtea_registry_schema::DisplayConfig],
+    ) {
+        for change in changed {
+            match saved.iter_mut().find(|saved| saved.name == change.name) {
+                // It was disabled, and nothing else was said of it.
+                Some(saved) if !change.enabled && change.width <= 0 => saved.enabled = false,
+                Some(saved) => *saved = change.clone(),
+                None => saved.push(change.clone()),
+            }
+        }
+    }
+
+    /// Have the outputs be as they were saved, but for those that were `changed`.
+    /// One that is off stays off.
+    fn apply_saved_displays(&mut self, changed: &[icedtea_registry_schema::DisplayConfig]) {
+        let Some(runtime) = self.wayland.runtime().cloned() else {
+            return;
+        };
+        let displays = self.config.displays.iter();
+        let saved: HashMap<String, bool> = displays
+            .filter(|saved| !changed.iter().any(|change| change.name == saved.name))
+            .map(|saved| (saved.name.clone(), saved.enabled))
+            .collect();
+        for off in self.off_outputs.values_mut() {
+            if saved.get(&off.name) == Some(&false) {
+                off.why = OffReason::Disabled;
+            }
+        }
+        let mut lit: Vec<(String, wlr::OutputId, u32, bool)> = self
+            .output_ids
+            .iter()
+            .filter_map(|(id, index)| {
+                let name = &self.outputs.get(index)?.name;
+                Some((name.clone(), *id, *index, *saved.get(name)?))
+            })
+            .collect();
+        // The first one stands in if all are disabled, as in `settle_stand_in`.
+        lit.sort_by(|a, b| b.0.cmp(&a.0));
+        for (name, id, index, is_enabled) in lit {
+            if !is_enabled && self.outputs.len() > 1 {
+                match self.disable_output(&runtime, id) {
+                    Some(Ok(())) => self.output_went_off(id, name, OffReason::Disabled),
+                    Some(Err(err)) => {
+                        tracing::error!(%err, %name, "cannot switch off the disabled output");
+                        self.stand_in.push(id);
+                        self.relight_later(std::time::Instant::now(), None);
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if !is_enabled {
+                self.stand_in.push(id);
+            }
+            // If that fails it is on still, as it was.
+            let _ = self.relight_output(&runtime, index, &name);
+        }
+        self.settle_outputs(&runtime);
     }
 
     /// Spawn the off-loop worker thread shared by both async reload
@@ -4340,7 +5097,11 @@ impl State {
     /// it up on the next turn once it arrives. A no-op if `config_reload_tx`
     /// hasn't been wired yet (only possible before `set_config_reload_sender`
     /// has run).
-    fn spawn_config_reload(&self) {
+    fn spawn_config_reload(&mut self) {
+        if let Some(asked_again) = &mut self.loading {
+            *asked_again = true;
+            return;
+        }
         let Some(tx) = self.config_reload_tx.clone() else {
             return;
         };
@@ -4358,115 +5119,464 @@ impl State {
             .config_reload_wake
             .as_ref()
             .and_then(|w| w.try_clone().ok());
+        let is_first = !self.displays_loaded;
+        self.forget_saved_displays();
+        self.loading = Some(false);
         std::thread::spawn(move || {
-            // A failed load (the registry is unreachable) sends nothing so the
-            // render loop keeps its current `self.config`; only a real result is
-            // shipped and woken on. There is no file lock to retry against — the
-            // daemon serializes writers — so the old `LoadOutcome::Locked`
-            // backoff is gone.
-            match Config::load(&registry) {
-                Ok(cfg) => {
-                    let _ = tx.send(cfg);
-                    if let Some(wake) = wake {
-                        crate::backend::wake(&wake);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "config reload failed; keeping current config");
-                }
+            // After a failed load (the registry is unreachable) the render loop
+            // keeps its current `self.config`. The first one is tried until it
+            // succeeds: no display is saved without it.
+            let load = || Config::load(&registry);
+            let loaded = if is_first {
+                Some(icedtea_registry_schema::loading::until_it_works(load))
+            } else {
+                load()
+                    .inspect_err(|err| {
+                        tracing::warn!(%err, "config reload failed; keeping current config");
+                    })
+                    .ok()
+            };
+            let _ = tx.send(loaded);
+            if let Some(wake) = wake {
+                crate::backend::wake(&wake);
             }
         });
     }
 
-    /// Persist `self.config` to the redb file off the render loop, the write
-    /// sibling of [`Self::spawn_config_reload`]. Called from
-    /// `OutputHandler::output_configuration_applied` after it has upserted the
-    /// applied heads into `config.displays`: the handler runs on the render
-    /// thread underneath a wlroots `extern "C"` frame, so it must never block
-    /// on redb I/O. A cloned `Config` and the db path move onto a worker
-    /// thread that opens the database and writes; failures are logged, never
-    /// propagated (a persist failure must not take down the compositor).
+    /// Before the settings are read: what is stored by now of the displays is in there.
+    fn forget_saved_displays(&mut self) {
+        let stored = self.display_saves.1.lock();
+        let stored = stored.unwrap_or_else(PoisonError::into_inner);
+        self.changed_displays
+            .retain(|name, save| stored.get(name).is_none_or(|stored| stored < save));
+    }
+
+    /// Persist what `config.displays` has for the outputs `names`, off the render loop:
+    /// `output_configuration_applied` runs underneath a wlroots `extern "C"` frame, so
+    /// it must never wait for the registry.
     ///
-    /// Unlike the reload path this needs no channel back: nothing on the
-    /// render loop consumes the result. `config_path` `None` (the default
-    /// boot) resolves to `icedtea_registry_schema::default_db_path`, exactly as
-    /// `spawn_config_reload` does.
-    fn spawn_config_save(&self) {
-        let config = self.config.clone();
+    /// Only those: what is known here of the others may be older than what is stored.
+    /// One worker writes them all, in the order they come in ([`save_displays`]).
+    ///
+    /// Before the saved displays are known this does nothing: the changes are saved
+    /// once they are, see [`Self::apply_reloaded_config`].
+    fn spawn_config_save(&mut self, names: &[impl AsRef<str>]) {
+        if !self.displays_loaded {
+            return;
+        }
         let Some(registry) = self.registry.clone() else {
             return;
         };
-        std::thread::spawn(move || Self::save_config_to(&registry, &config));
-    }
-
-    /// The synchronous body [`Self::spawn_config_save`] runs on its worker
-    /// thread: write the displays section through the registry. Failures are
-    /// logged, never propagated -- a persist failure must not take the
-    /// compositor down. Split out so it can be exercised deterministically in a
-    /// test.
-    ///
-    /// Scoped by construction (review findings #2/#5): this writes only the
-    /// displays keys, never the appearance/keybindings/workspaces the settings
-    /// app owns, so a display apply can never revert an unrelated edit.
-    fn save_config_to(registry: &Registry, config: &Config) {
-        if let Err(err) = config.save_displays(registry) {
-            tracing::error!(%err, "failed to persist display config");
+        let displays = self.config.displays.iter();
+        let changed: Vec<_> = displays
+            .filter(|display| names.iter().any(|name| name.as_ref() == display.name))
+            .cloned()
+            .collect();
+        if changed.is_empty() {
+            return;
         }
+        self.display_saves.0 += 1;
+        for display in &changed {
+            let save = self.display_saves.0;
+            self.changed_displays.insert(display.name.clone(), save);
+        }
+        let stored = &self.display_saves.1;
+        let saver = self.display_saver.get_or_insert_with(|| {
+            let (saver, changes) = crossbeam_channel::unbounded();
+            let save = move |displays: &[_]| {
+                icedtea_registry_schema::DisplayConfig::save_all(&registry, displays)
+            };
+            let stored = std::sync::Arc::clone(stored);
+            std::thread::spawn(move || save_displays(&changes, save, SAVE_AGAIN, &stored));
+            saver
+        });
+        let _ = saver.send(changed);
     }
 
-    /// Apply a persisted [`icedtea_contract::DisplayConfig`] to a live output,
-    /// committing mode, scale, transform, and layout position INDEPENDENTLY
-    /// (review finding #7).
+    /// Switch an output on, wherever that is asked for: a hotplug, a power
+    /// request, or a locker that has to cover it. Returns the scale it has then.
     ///
-    /// Enabling is the one hard prerequisite -- an output that cannot be enabled
-    /// cannot come up at all -- so its failure is the only one that propagates
-    /// (via `?`), letting `new_output`'s caller fall back rather than leave the
-    /// output dark. The mode, scale, transform, and position are each applied on
-    /// their own and merely logged on failure: a persisted mode wlroots can no
-    /// longer honor (a panel swapped, a link that renegotiated a different set
-    /// of modes) must NOT throw away the still-valid scale/transform/position by
-    /// short-circuiting the whole apply. A config with a zero width or height
-    /// means "no explicit mode" -- keep the preferred one but still honor
-    /// scale/transform/position.
-    fn apply_display_config(
+    /// First of all it is lit, in its preferred mode, or else in any other that it
+    /// takes: nothing that was saved is worth a dark screen. wlroots wants it
+    /// enabled before a custom mode is set, too. Then comes what was saved for it,
+    /// each part on its own: a mode that a new panel does not have is no reason to
+    /// drop a scale that is still good. One without a size has no saved mode.
+    ///
+    /// # Errors
+    ///
+    /// When no mode lights it.
+    pub(crate) fn light_output(&self, output: &wlr::Output<'_>, name: &str) -> wlr::Result<f64> {
+        let cannot_light = &self.cannot_light_for_test;
+        if cannot_light.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(wlr::Error::Operation("not lit, for a test"));
+        }
+        if let Err(err) = output.enable_with_preferred_mode() {
+            tracing::error!(%err, %name, "the preferred mode does not light the output; trying the others");
+            let lit = output.modes().iter().any(|mode| {
+                let mut state = output.state();
+                state.set_enabled(true);
+                state.set_custom_mode(mode.width, mode.height, mode.refresh_mhz);
+                state.commit().is_ok()
+            });
+            if !lit {
+                return Err(err);
+            }
+        }
+        let saved = self.config.displays.iter().find(|d| d.name == name);
+        let Some(saved) = saved else {
+            return Ok(1.0);
+        };
+        if saved.width > 0
+            && saved.height > 0
+            && let Err(err) = output.set_mode(saved.width, saved.height, saved.refresh_mhz)
+        {
+            tracing::warn!(%err, %name, "the saved mode was refused");
+        }
+        let mut scale = Self::guarded_scale(saved.scale);
+        if let Err(err) = output.set_scale(scale) {
+            tracing::warn!(%err, %name, "the saved scale was refused");
+            scale = 1.0;
+        }
+        if let Err(err) = output.set_transform(Self::transform_from_i32(saved.transform)) {
+            tracing::warn!(%err, %name, "the saved transform was refused");
+        }
+        Ok(f64::from(scale))
+    }
+
+    /// Put the outputs where they are in the [arrangement](Arrangement), and know what they are
+    /// like now. Returns whether anything has changed.
+    fn place_outputs(&mut self, runtime: &wlr::Runtime) -> bool {
+        let mut ids: Vec<(u32, wlr::OutputId)> = self
+            .output_ids
+            .iter()
+            .map(|(id, index)| (*index, *id))
+            .collect();
+        ids.sort_by_key(|(index, _)| *index);
+        ids.retain(|(index, _)| self.outputs.contains_key(index));
+        let on: Vec<(&str, (i32, i32))> = ids
+            .iter()
+            .filter_map(|(index, id)| {
+                let output = self.outputs.get(index)?;
+                let known = (output.geometry.width, output.geometry.height);
+                let size = runtime.output_layout_box(*id);
+                let size = size.map_or(known, |(_, _, width, height)| (width, height));
+                Some((&*output.name, size))
+            })
+            .collect();
+        let sizes: Vec<_> = on.iter().map(|(_, size)| *size).collect();
+        let places = self.arrangement.places(&on);
+        let at = self
+            .pointer_at
+            .unwrap_or_else(|| runtime.pointer_position());
+        let under = ids.iter().filter_map(|(index, _)| {
+            let output = self.outputs.get(index)?;
+            let was = output.told;
+            let (dx, dy) = (at.0 - f64::from(was.x), at.1 - f64::from(was.y));
+            let is_on = (0.0..f64::from(was.width)).contains(&dx)
+                && (0.0..f64::from(was.height)).contains(&dy);
+            // One that has only come now has yet to get its place.
+            is_on.then_some((output.settled.is_none(), *index, was, (dx, dy)))
+        });
+        let under = under.min_by_key(|(is_new, index, ..)| (*is_new, *index));
+        let mut has_changed = false;
+        for ((index, id), ((x, y), (width, height))) in
+            ids.iter().zip(places.into_iter().zip(sizes))
+        {
+            let is = runtime.output_layout_box(*id);
+            if is.is_none_or(|(is_x, is_y, ..)| (is_x, is_y) != (x, y)) {
+                has_changed = true;
+                if runtime.set_output_position(*id, x, y).is_none() {
+                    tracing::warn!(x, y, "the output cannot be placed");
+                }
+            }
+            if let Some(output) = self.outputs.get_mut(index) {
+                let geometry = icedtea_contract::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+                has_changed |= output.geometry != geometry;
+                output.geometry = geometry;
+                output.told = geometry;
+            }
+        }
+        // The pointer stays where it is on its output, or as near as that still goes.
+        if let Some((_, index, was, (dx, dy))) = under
+            && let Some(is) = self.outputs.get(&index).map(|output| output.told)
+            && (has_changed || is != was)
+        {
+            let to = |at: i32, long: i32, by: f64| {
+                let is_on = by < f64::from(long);
+                f64::from(at) + if is_on { by } else { f64::from(long - 1) }
+            };
+            runtime.warp_cursor(to(is.x, is.width, dx), to(is.y, is.height, dy));
+        }
+        let is_at = runtime.pointer_position();
+        if self.pointer_at.is_some_and(|at| at != is_at) {
+            self.pointer_at = Some(is_at);
+            self.pointer_location = (is_at.0 as i32, is_at.1 as i32);
+            self.note_cursor_at(self.pointer_location);
+        }
+        has_changed
+    }
+
+    /// Tell the clients of the output manager what the outputs are like. One that is off is
+    /// where it would be if it were switched on: so a client that repeats that means it.
+    fn tell_outputs(&mut self, runtime: &wlr::Runtime) {
+        let on = self.outputs.values();
+        let on = on.map(|output| {
+            (
+                &*output.name,
+                (output.geometry.width, output.geometry.height),
+            )
+        });
+        let mut all: Vec<(&str, (i32, i32))> = on.collect();
+        for (id, off) in &mut self.off_outputs {
+            off.told = (0, 0);
+            let is = runtime.output_layout_box(*id);
+            let size = is.map(|(_, _, width, height)| (width, height));
+            let mut saved = self.config.displays.iter();
+            let saved = saved.find(|saved| saved.name == off.name);
+            let known = saved.map(crate::arrangement::saved_size);
+            let known = known.or_else(|| self.arrangement.size(&off.name));
+            if let Some(size) = size.or(known) {
+                all.push((&off.name, size));
+                let mut places = self.arrangement.places(&all);
+                let (to_x, to_y) = places.pop().unwrap_or_default();
+                all.pop();
+                // The others may go along then. Next to where they are now, so that a client
+                // that says as much of all does not mean another place.
+                let is = self.outputs.values().map(OutputSurface::told_at);
+                let first = is.zip(places).min();
+                let by = first.map_or((0, 0), |(is, would)| (is.0 - would.0, is.1 - would.1));
+                off.told = (to_x + by.0, to_y + by.1);
+            }
+            let (x, y) = off.told;
+            // Nothing is there, and the pointer is not to get there. One that is powered off
+            // stays: a client can only have it powered on while it is told of it.
+            if off.why == OffReason::Disabled {
+                let _ = runtime.remove_from_layout(*id, x, y);
+            } else if is.is_some_and(|(is_x, is_y, ..)| (is_x, is_y) != (x, y)) {
+                let _ = runtime.set_output_position(*id, x, y);
+            }
+        }
+        runtime.update_output_manager_state();
+    }
+
+    /// The outputs that are on with `heads`, and where those have them.
+    fn asked(&self, runtime: &wlr::Runtime, heads: &[wlr::AppliedHead]) -> Vec<Asked> {
+        let on = self.output_ids.iter().filter_map(|(id, index)| {
+            let output = self.outputs.get(index)?;
+            Some((*id, &output.name, output.told_at(), true))
+        });
+        let off = self.off_outputs.iter();
+        let off = off.map(|(id, off)| (*id, &off.name, off.told, false));
+        let is_any_moved = self.outputs.values().any(|output| {
+            let mut heads = heads.iter().filter(|head| head.enabled);
+            let head = heads.find(|head| head.name.as_ref() == Some(&output.name));
+            head.is_some_and(|head| (head.x, head.y) != output.told_at())
+        });
+        let known: Vec<_> = on.chain(off).collect();
+        let size_of = |id: wlr::OutputId| {
+            let size = runtime.output_layout_box(id);
+            size.map(|(_, _, width, height)| (width, height))
+        };
+        let all = heads;
+        let asked = known.iter().filter_map(|&(id, name, told, is_on)| {
+            let mut heads = heads.iter();
+            let head = heads.find(|head| head.name.as_ref() == Some(name));
+            if !head.map_or(is_on, |head| head.enabled) {
+                return None;
+            }
+            let size = size_of(id).or(head.map(|head| (head.width, head.height)))?;
+            // No client is told where one is that is off, and some then say 0,0. They do not
+            // mean it if another one is there.
+            let is_blind = |(x, y): (i32, i32)| {
+                let is_in_the_way = |other: &wlr::AppliedHead| {
+                    let mut known = known.iter();
+                    let of = known.find(|(_, name, ..)| other.name.as_ref() == Some(*name));
+                    let long = of.and_then(|(id, ..)| size_of(*id));
+                    let long = long.unwrap_or((other.width, other.height));
+                    other.enabled
+                        && other.name.as_ref() != Some(name)
+                        && other.x < size.0
+                        && other.y < size.1
+                        && other.x + long.0 > 0
+                        && other.y + long.1 > 0
+                };
+                !is_on && !is_any_moved && (x, y) == (0, 0) && all.iter().any(is_in_the_way)
+            };
+            Some(Asked {
+                name: name.clone(),
+                size,
+                told,
+                place: head
+                    .map(|head| (head.x, head.y))
+                    .filter(|place| !is_blind(*place)),
+            })
+        });
+        let mut asked: Vec<Asked> = asked.collect();
+        asked.sort_by(|a, b| a.name.cmp(&b.name));
+        asked
+    }
+
+    /// Have the saved displays be where the outputs are to each other with those `on` like that.
+    /// Returns those that this has changed.
+    fn save_places(&mut self, on: &[Asked]) -> Vec<String> {
+        let arrangement = self.arrangement.sized(on);
+        let mut changed = Vec::new();
+        for display in &mut self.config.displays {
+            if let Some((x, y)) = arrangement.place(&display.name)
+                && Some((x, y)) != display.place
+            {
+                display.place = Some((x, y));
+                changed.push(display.name.clone());
+            }
+        }
+        changed
+    }
+
+    /// Have all outputs that are here be saved, now that one is: how they are to each other can
+    /// only be saved of all. Returns those that were not.
+    fn save_the_others(
+        &mut self,
         runtime: &wlr::Runtime,
-        output: &wlr::Output<'_>,
-        cfg: &icedtea_contract::DisplayConfig,
-    ) -> wlr::Result<()> {
-        // A backend's outputs arrive disabled and modeless, and wlroots
-        // requires an output to be *enabled* before a custom mode can be
-        // committed (wlr_output.h: "The output needs to be enabled."). Enable
-        // with a valid preferred baseline first, then override with the
-        // persisted custom mode below. Two commits, but the output is enabled
-        // for both. This is the only setter allowed to abort the apply.
-        output.enable_with_preferred_mode()?;
-        let name = output.name().unwrap_or_default();
-        if cfg.width > 0
-            && cfg.height > 0
-            && let Err(err) = output.set_mode(cfg.width, cfg.height, cfg.refresh_mhz)
-        {
-            tracing::warn!(?err, %name, "persisted mode rejected; keeping preferred mode, still applying scale/transform/position");
+        heads: &[wlr::AppliedHead],
+    ) -> Vec<String> {
+        let is_saved =
+            |state: &Self, name: &str| state.config.displays.iter().any(|saved| saved.name == name);
+        let on = self.outputs.values();
+        let on = on.map(|output| (&output.name, output.scale, true));
+        let off = self.off_outputs.values();
+        let off = off.map(|off| (&off.name, 1.0, off.why != OffReason::Disabled));
+        let mut others: Vec<_> = on
+            .chain(off)
+            .filter(|(name, ..)| !name.is_empty() && !is_saved(self, name))
+            .map(|(name, scale, enabled)| (name.clone(), scale, enabled))
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, scale, enabled) in &others {
+            let is_it = |head: &&wlr::AppliedHead| head.name.as_ref() == Some(name);
+            if let Some(head) = heads.iter().filter(|head| head.enabled).find(is_it) {
+                self.upsert_displays_from_heads(std::slice::from_ref(head));
+                continue;
+            }
+            // In its preferred mode, see below.
+            self.config
+                .displays
+                .push(icedtea_registry_schema::DisplayConfig {
+                    name: name.clone(),
+                    enabled: *enabled,
+                    width: 0,
+                    height: 0,
+                    refresh_mhz: 0,
+                    place: None,
+                    scale: *scale,
+                    transform: 0,
+                });
         }
-        // Guard the persisted/echoed-back scale exactly as the settings
-        // head_rect path does (review finding #12): a `scale <= 0` or
-        // non-finite value would otherwise reach wlroots and yield degenerate
-        // geometry. Fall back to 1.0 for any unusable value.
-        if let Err(err) = output.set_scale(Self::guarded_scale(cfg.scale)) {
-            tracing::warn!(?err, %name, "persisted scale rejected");
+        // One without a mode has its preferred one. But how large it is counts for where the
+        // others are.
+        let on = self.output_ids.iter().filter_map(|(id, index)| {
+            let output = self.outputs.get(index)?;
+            Some((*id, &output.name))
+        });
+        let off = self.off_outputs.iter().map(|(id, off)| (*id, &off.name));
+        let mut changed: Vec<String> = others.into_iter().map(|(name, ..)| name).collect();
+        for (id, name) in on.chain(off) {
+            let mut displays = self.config.displays.iter_mut();
+            let saved = displays.find(|saved| saved.name == *name && saved.width <= 0);
+            let (Some(saved), Some(output)) = (saved, runtime.output(id)) else {
+                continue;
+            };
+            let modes = output.modes();
+            let mode = modes.iter().find(|mode| mode.preferred).or(modes.first());
+            let (width, height) = output.size();
+            let is = (width > 0 && height > 0).then_some((width, height, 0));
+            let mode = mode
+                .map(|mode| (mode.width, mode.height, mode.refresh_mhz))
+                .or(is);
+            if let Some(mode) = mode {
+                (saved.width, saved.height, saved.refresh_mhz) = mode;
+                changed.push(name.clone());
+            }
         }
-        if let Err(err) = output.set_transform(Self::transform_from_i32(cfg.transform)) {
-            tracing::warn!(?err, %name, "persisted transform rejected");
+        changed
+    }
+
+    /// Take an output that is lit into the active set.
+    ///
+    /// The layout has its real box. `fallback` is for one that is not in it yet.
+    fn adopt_output(
+        &mut self,
+        runtime: &wlr::Runtime,
+        id: wlr::OutputId,
+        name: String,
+        scale: f64,
+        fallback: icedtea_contract::Rectangle,
+    ) {
+        // A counter and not `outputs.len()`, which would hand out an index again
+        // that someone still knows an output by (review finding M2).
+        let index = self.next_output_index;
+        self.next_output_index += 1;
+        let geometry = runtime
+            .output_layout_box(id)
+            .map_or(fallback, |(x, y, width, height)| {
+                icedtea_contract::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            });
+        // wlroots moves one that it was not told a place of whenever another one is placed.
+        // And one that was disabled is not in the layout, see `tell_outputs`.
+        let _ = runtime.set_output_position(id, geometry.x, geometry.y);
+        self.create_output(index, geometry);
+        self.arrangement.learn(&self.config.displays);
+        self.arrangement
+            .add(&name, (geometry.width, geometry.height));
+        if let Some(surface) = self.outputs.get_mut(&index) {
+            surface.name = name;
+            surface.scale = scale;
         }
-        // `set_output_position` returns `None` on a stale output id; log it and
-        // move on rather than discarding the mode/scale/transform we just
-        // applied.
-        if runtime
-            .set_output_position(output.id(), cfg.x, cfg.y)
-            .is_none()
-        {
-            tracing::warn!(%name, "persisted layout position rejected (stale output id)");
+        self.off_outputs.remove(&id);
+        self.output_ids.insert(id, index);
+        // Nothing else asks for the first frame of one that has nothing to draw
+        // (review finding I1).
+        let _ = runtime.schedule_frame(id);
+    }
+
+    /// Have the desktop follow the outputs that wlroots has moved, as another one is wider now.
+    fn follow_moved_outputs(&mut self) {
+        if !std::mem::take(&mut self.outputs_moved) {
+            return;
         }
-        Ok(())
+        let Some(runtime) = self.wayland.runtime().cloned() else {
+            return;
+        };
+        if self.place_outputs(&runtime) {
+            self.fit_outputs();
+        }
+        self.tell_outputs(&runtime);
+    }
+
+    /// Have everything on the desktop fit the outputs there are now, once those are in place.
+    fn settle_outputs(&mut self, runtime: &wlr::Runtime) {
+        self.place_outputs(runtime);
+        self.fit_outputs();
+        self.tell_outputs(runtime);
+    }
+
+    /// Have everything on the desktop fit the outputs as they are.
+    fn fit_outputs(&mut self) {
+        // A panel that comes here takes its space before the windows do.
+        self.resolve_orphaned_layers();
+        self.arrange_layers();
+        self.sync_wallpaper_nodes();
+        self.sync_scene();
+        self.emit_pending();
     }
 
     /// The largest output scale the compositor will honour. Real HiDPI outputs
@@ -4527,33 +5637,211 @@ impl State {
         }
     }
 
-    /// Whether `new_output` honoring the currently-booting output's persisted
-    /// "disabled" would strand the session at zero active outputs -- keyed off
-    /// LIVE outputs, never the persisted enabled bools (review findings #1/#5).
+    /// Take an output that is off, and is to stay so, out of the active set, and
+    /// record why it is off. Its windows go to one that is on.
+    fn output_went_off(&mut self, id: wlr::OutputId, name: String, why: OffReason) {
+        let index = self.output_ids.remove(&id);
+        let dead = index.and_then(|index| self.outputs.remove(&index));
+        let told = dead.as_ref().map_or((0, 0), OutputSurface::told_at);
+        self.off_outputs.insert(id, OffOutput { name, why, told });
+        self.stand_in.retain(|other| *other != id);
+        self.forget_commits(id);
+        if let Some(dead) = dead {
+            self.output_is_gone(&dead);
+        }
+    }
+
+    /// The commit-observation record covers exactly the live set: drop the entries
+    /// of an output that left it rather than leaking them.
+    fn forget_commits(&mut self, id: wlr::OutputId) {
+        self.last_commit.remove(&id);
+        self.last_damage.remove(&id);
+        self.last_request.remove(&id);
+        self.commit_log.retain(|(oid, _)| *oid != id);
+        self.damage_log.retain(|(oid, _)| *oid != id);
+    }
+
+    /// Light an output that is off while there is no other, as on a laptop that was
+    /// undocked: one that was powered off, or else one that could not be switched on
+    /// before, or else one that the user disabled. That last one goes off again once
+    /// there is another. What is saved for it stays as it is.
     ///
-    /// The earlier version of this guard read the persisted config
-    /// (`config.displays.iter().any(|d| d.enabled)`). That is finding #1's bug:
-    /// a persisted-enabled connector that is physically ABSENT (undocked laptop,
-    /// unplugged external) still counted as "something else is enabled", so the
-    /// only PRESENT output -- persisted disabled -- got honored and disabled,
-    /// leaving zero active outputs and a black screen with no recovery. `self.
-    /// outputs` is the set that has actually come up active this boot; if it is
-    /// non-empty, another PRESENT output is already live and honoring the
-    /// disable is safe. If it is empty, disabling would strand the session, so
-    /// `new_output` force-enables this output instead.
-    ///
-    /// RESIDUAL LIMITATION: wlroots delivers `new_output` per connector during
-    /// boot with no "enumeration complete" signal, and the backend exposes no
-    /// list of present-but-not-yet-arrived outputs. So if a persisted-disabled
-    /// connector enumerates BEFORE its persisted-enabled peer has come up,
-    /// `self.outputs` is momentarily empty and this returns `true` -- the
-    /// disabled output boots active. That is self-correcting: once the peer is
-    /// live, an output-management apply can disable this one via
-    /// `output_configuration_applied`'s own last-output guard. The invariant
-    /// held unconditionally is the one that matters -- the compositor never
-    /// lands at zero active outputs.
-    fn boot_disable_would_strand(&self) -> bool {
-        self.outputs.is_empty()
+    /// Nothing tells when all outputs were announced. But those that are there at
+    /// the start, or that come or go together, do so in one turn of the loop, and
+    /// this is called at the end of each. If none can be lit it is tried again for as
+    /// long as that is so: the user has no other way to get their screen back.
+    fn settle_stand_in(&mut self) {
+        let now = std::time::Instant::now();
+        let waited = self.relight.filter(|(at, _)| now >= *at);
+        if !std::mem::take(&mut self.outputs_changed) && waited.is_none() {
+            return;
+        }
+        self.relight = None;
+        let Some(runtime) = self.wayland.runtime().cloned() else {
+            return;
+        };
+        if !self.stand_in.is_empty() && self.outputs.len() > 1 {
+            let mut has_failed = false;
+            for id in self.stand_in.clone() {
+                if self.outputs.len() < 2 {
+                    break;
+                }
+                let index = self.output_ids.get(&id);
+                let name = index.and_then(|index| self.outputs.get(index).map(|o| o.name.clone()));
+                match (self.disable_output(&runtime, id), name) {
+                    (Some(Ok(())), Some(name)) => {
+                        tracing::info!(%name, "another output is on; switching off the disabled one");
+                        self.output_went_off(id, name, OffReason::Disabled);
+                        self.settle_outputs(&runtime);
+                    }
+                    // It is on, and still not to be.
+                    (Some(Err(err)), _) => {
+                        tracing::error!(%err, "cannot switch off the output");
+                        has_failed = true;
+                    }
+                    _ => self.stand_in.retain(|other| *other != id),
+                }
+            }
+            if has_failed {
+                self.relight_later(now, waited.map(|(_, delay)| delay));
+            }
+        } else if self.outputs.is_empty() {
+            let mut off: Vec<(OffReason, String, wlr::OutputId)> = self
+                .off_outputs
+                .iter()
+                .map(|(id, off)| (off.why, off.name.clone(), *id))
+                .collect();
+            off.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            for (why, name, id) in off {
+                match self.light_and_adopt(&runtime, id, &name) {
+                    Some(Ok(())) => {
+                        tracing::warn!(%name, ?why, "no other output is on; switching this one on");
+                        self.stand_in
+                            .extend((why == OffReason::Disabled).then_some(id));
+                        self.settle_outputs(&runtime);
+                        break;
+                    }
+                    Some(Err(err)) => tracing::error!(%err, %name, "cannot light the output"),
+                    None => {}
+                }
+            }
+            if self.outputs.is_empty() && !self.off_outputs.is_empty() {
+                self.relight_later(now, waited.map(|(_, delay)| delay));
+            }
+        }
+    }
+
+    /// Switch off an output. `None` if it is gone.
+    fn disable_output(&self, runtime: &wlr::Runtime, id: wlr::OutputId) -> Option<wlr::Result<()>> {
+        let output = runtime.output(id)?;
+        Some(match self.cannot_disable_for_test {
+            true => Err(wlr::Error::Operation("not disabled, for a test")),
+            false => output.disable(),
+        })
+    }
+
+    /// Have [`Self::settle_stand_in`] try again, after twice as long as it `waited`.
+    fn relight_later(&mut self, now: std::time::Instant, waited: Option<std::time::Duration>) {
+        const FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
+        let delay = waited.map_or(FIRST, |waited| (waited * 2).min(LONGEST));
+        self.relight = Some((now + delay, delay));
+        self.wake_in(delay);
+    }
+
+    /// Have the loop turn after that time.
+    fn wake_in(&self, delay: std::time::Duration) {
+        // Any wakeup makes it.
+        let wake = self.config_reload_wake.as_ref();
+        if let Some(wake) = wake.and_then(|wake| wake.try_clone().ok()) {
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                crate::backend::wake(&wake);
+            });
+        }
+    }
+
+    /// Light an output that is off and take it in. `None` if it is gone.
+    fn light_and_adopt(
+        &mut self,
+        runtime: &wlr::Runtime,
+        id: wlr::OutputId,
+        name: &str,
+    ) -> Option<wlr::Result<()>> {
+        let lit = runtime
+            .output(id)
+            .map(|output| self.light_output(&output, name))?;
+        Some(lit.map(|scale| {
+            let fallback = icedtea_contract::Rectangle {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            };
+            self.adopt_output(runtime, id, name.to_string(), scale, fallback);
+        }))
+    }
+
+    /// `wlr` has switched off the last output there is, as a client asked. Light it
+    /// again. Returns it if that failed.
+    fn relight_output(
+        &mut self,
+        runtime: &wlr::Runtime,
+        index: u32,
+        name: &str,
+    ) -> Option<wlr::OutputId> {
+        let found = self.output_ids.iter().find(|(_, i)| **i == index);
+        let id = found.map(|(id, _)| *id)?;
+        let lit = runtime
+            .output(id)
+            .map(|output| self.light_output(&output, name));
+        match lit {
+            Some(Ok(scale)) => {
+                if let Some(surface) = self.outputs.get_mut(&index) {
+                    surface.scale = scale;
+                    if let Some((x, y, width, height)) = runtime.output_layout_box(id) {
+                        surface.geometry = icedtea_contract::Rectangle {
+                            x,
+                            y,
+                            width,
+                            height,
+                        };
+                        surface.usable = surface.geometry;
+                    }
+                }
+                let _ = runtime.schedule_frame(id);
+            }
+            Some(Err(err)) => {
+                tracing::error!(%err, %name, "cannot light the last output again");
+                return Some(id);
+            }
+            None => {}
+        }
+        None
+    }
+
+    /// Whether `head` says anything of its output that is not so already. What is saved, or
+    /// known of that, does not count: it need not be what the output is like. Nor does its
+    /// place, see [`Arrangement::ask`].
+    fn is_news(&self, runtime: &wlr::Runtime, head: &wlr::AppliedHead) -> bool {
+        let Some(name) = head.name.as_deref() else {
+            return false;
+        };
+        let Some((index, output)) = self.outputs.iter().find(|(_, o)| o.name == name) else {
+            return head.enabled;
+        };
+        let id = self.output_ids.iter().find(|(_, i)| *i == index);
+        // The model has learned of that already. Nothing else tells of a mode or a transform.
+        if id.is_some_and(|(id, _)| self.reshaped.contains(id)) {
+            return true;
+        }
+        let is_as_large = id
+            .and_then(|(id, _)| runtime.output_layout_box(*id))
+            .is_none_or(|(_, _, width, height)| {
+                (width, height) == (output.geometry.width, output.geometry.height)
+            });
+        let is_scaled = (output.scale - f64::from(head.scale)).abs() < 1e-3;
+        !(head.enabled && is_as_large && is_scaled)
     }
 
     /// Whether disabling the active output at `index` right now would strand
@@ -4568,7 +5856,7 @@ impl State {
 
     /// Remove and return the [`wlr::OutputId`] of the currently-disabled
     /// output whose connector `name` matches, if the match is UNAMBIGUOUS
-    /// (review findings #13/#15). `disabled_outputs` is keyed by the unique id
+    /// (review findings #13/#15). `off_outputs` is keyed by the unique id
     /// with the name as its value, so this is the name->id reverse lookup the
     /// re-enable path in `output_configuration_applied` needs. Keying by id (not
     /// name) is what keeps two unnamed disabled outputs -- both named `""` --
@@ -4587,11 +5875,12 @@ impl State {
     /// `AppliedHead` carries only a name, no id). This is inherent -- there is
     /// no other key to disambiguate on -- and self-clears once one of them is
     /// unplugged (`destroyed` prunes it) or renamed. The output simply stays in
-    /// `disabled_outputs` until then; it is never lost.
+    /// `off_outputs` until then; it is never lost.
     fn take_disabled_output(&mut self, name: &str) -> Option<wlr::OutputId> {
-        match Self::resolve_unique_disabled(&self.disabled_outputs, name) {
+        let off = self.off_outputs.iter();
+        match Self::resolve_unique_disabled(off.map(|(id, off)| (*id, off.name.as_str())), name) {
             DisabledLookup::Unique(oid) => {
-                self.disabled_outputs.remove(&oid);
+                self.off_outputs.remove(&oid);
                 Some(oid)
             }
             DisabledLookup::Ambiguous => {
@@ -4611,14 +5900,14 @@ impl State {
     /// (two+ ids share the name). Generic over the id type so it can be unit
     /// tested without a [`wlr::OutputId`], which cannot be constructed outside
     /// the wlr crate.
-    fn resolve_unique_disabled<K: Copy>(
-        disabled: &HashMap<K, String>,
+    fn resolve_unique_disabled<'a, K: Copy>(
+        disabled: impl IntoIterator<Item = (K, &'a str)>,
         name: &str,
     ) -> DisabledLookup<K> {
         let mut matches = disabled
-            .iter()
-            .filter(|(_, n)| n.as_str() == name)
-            .map(|(id, _)| *id);
+            .into_iter()
+            .filter(|(_, n)| *n == name)
+            .map(|(id, _)| id);
         let Some(first) = matches.next() else {
             return DisabledLookup::None;
         };
@@ -4640,79 +5929,38 @@ impl State {
             let Some(name) = head.name.as_deref() else {
                 continue;
             };
-            let entry = icedtea_registry_schema::DisplayConfig {
+            let saved = self.config.displays.iter_mut().find(|d| d.name == name);
+            // One that is off has neither mode nor place. What it had is for when it
+            // is enabled.
+            if let Some(saved) = saved
+                && !head.enabled
+            {
+                saved.enabled = false;
+                continue;
+            }
+            // What it has now is not the user's choice if theirs is yet to be read: see
+            // `keep_changed_displays`.
+            let has_mode = head.enabled || self.displays_loaded;
+            let mut entry = icedtea_registry_schema::DisplayConfig {
                 name: name.to_string(),
                 enabled: head.enabled,
-                width: head.width,
-                height: head.height,
+                width: if has_mode { head.width } else { 0 },
+                height: if has_mode { head.height } else { 0 },
                 refresh_mhz: head.refresh_mhz,
-                x: head.x,
-                y: head.y,
+                place: Some((head.x, head.y)),
                 scale: head.scale as f64,
                 transform: Self::transform_to_i32(head.transform),
             };
             if let Some(existing) = self.config.displays.iter_mut().find(|d| d.name == name) {
+                // The same but for its precision is no change.
+                if existing.scale as f32 == head.scale {
+                    entry.scale = existing.scale;
+                }
                 *existing = entry;
             } else {
                 self.config.displays.push(entry);
             }
         }
-    }
-
-    /// Re-home any window whose frame center now sits outside every output's
-    /// box -- the aftermath of an output shrinking under an applied
-    /// output-management config. Each stranded window is clamped into the
-    /// lowest-index (survivor) output, mirroring
-    /// [`Self::migrate_windows_from`]'s placement. A no-op with no outputs.
-    fn reclaim_offscreen_windows(&mut self) {
-        let Some(survivor_idx) = self.outputs.keys().min().copied() else {
-            return;
-        };
-        let Some(survivor) = self.outputs.get(&survivor_idx).map(|o| o.geometry) else {
-            return;
-        };
-
-        let stranded: Vec<WindowId> = self
-            .window_manager
-            .windows()
-            .filter(|w| {
-                let cx = w.geometry.x + w.geometry.width / 2;
-                let cy = w.geometry.y + w.geometry.height / 2;
-                !self.outputs.values().any(|o| o.geometry.contains(cx, cy))
-            })
-            .map(|w| w.id)
-            .collect();
-
-        for id in stranded {
-            let Some(w) = self.window_manager.get(id) else {
-                continue;
-            };
-            let geometry = w.geometry;
-            let new_x = if geometry.width >= survivor.width {
-                survivor.x + (survivor.width - geometry.width) / 2
-            } else {
-                geometry
-                    .x
-                    .clamp(survivor.x, survivor.x + survivor.width - geometry.width)
-            };
-            let new_y = if geometry.height >= survivor.height {
-                survivor.y + (survivor.height - geometry.height) / 2
-            } else {
-                geometry
-                    .y
-                    .clamp(survivor.y, survivor.y + survivor.height - geometry.height)
-            };
-            self.window_manager.set_geometry(
-                id,
-                Rectangle {
-                    x: new_x,
-                    y: new_y,
-                    ..geometry
-                },
-            );
-            self.sync_window_to_scene(id);
-        }
-        self.emit_pending();
     }
 
     /// Spawn the wallpaper decode worker and wire up the receiving end of
@@ -4955,84 +6203,58 @@ impl State {
         self.app_dirs = dirs;
     }
 
-    /// Resolve `app_id` to its launch-ready `Exec` string via the server-side
-    /// index copy: the first `<root>/<app_id>.desktop` across `app_dirs`,
-    /// parsed with the Task 1 entry rules ([`parse_desktop_exec`]) and
-    /// stripped of freedesktop field codes ([`strip_exec_field_codes`]) so
-    /// the caller can hand it straight to `parse_spawn_argv`. Returns `None`
-    /// for an unknown, hidden, or malformed id -- the `SpawnApp` caller must
-    /// then spawn nothing and reply `false`.
+    /// What launching `app_id` takes, from the compositor's own look at the
+    /// `.desktop` files under `app_dirs`: [`entry::find`] says which counts,
+    /// and only one the Start menu shows and that is installed will do. The
+    /// field codes are [stripped](strip_exec_field_codes), so the `Exec` is
+    /// ready for `parse_spawn_argv`. `None` for any other id: the `SpawnApp`
+    /// caller must then spawn nothing and reply `false`.
     ///
-    /// `app_id` is restricted to file-stem characters (`A-Za-z0-9`, `-_.`),
-    /// so an untrusted D-Bus caller cannot smuggle a path (`../…`, absolute
-    /// paths, separators) into the join below and make the compositor read
-    /// -- and exec -- an arbitrary desktop file.
+    /// `app_id` comes from the bus. Only a [plain](entry::is_plain_id) one is
+    /// looked up, so it cannot name a file outside `app_dirs` (`../…`).
     ///
-    /// Main-loop cost note (review): this runs synchronously on the
-    /// `handle_command` path, but the work is bounded -- at most
-    /// `app_dirs.len()` (two in production) single-file reads of small
-    /// (~hundreds of bytes) `.desktop` files, with unreadable roots
-    /// skipped fast (`continue`, no retry/backoff) and an early return on
-    /// the first resolving hit. No directory scan, no recursion. IF
-    /// profiling ever shows this stalling the loop (e.g. a root on a hung
-    /// network FS), the follow-up is a cached id->exec index refreshed on
-    /// a worker thread -- do NOT inline more I/O here meanwhile.
-    /// Deliberately, failed lookups are uncached too: a negative-result
-    /// cache would need an invalidation story (installs/uninstalls land at
-    /// any time) that belongs to that same cached-index design, not to a
-    /// bolt-on here.
-    fn lookup_app_exec(&self, app_id: &str) -> Option<String> {
-        // `NAME_MAX` (255) bound: `<app_id>.desktop` must fit in one path
-        // component, so anything longer can never resolve -- reject it
-        // before touching the filesystem rather than after a failed join.
-        if app_id.is_empty()
-            || app_id.len() > 255
-            || app_id == "."
-            || app_id == ".."
-            || !app_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        {
+    /// This runs on the main loop, but is bounded: one read per dir (two in
+    /// production) of a file of at most [`entry::MAX_ENTRY_BYTES`], and no
+    /// directory is listed. If a dir on a hung network file system ever stalls
+    /// it, the answer is an index read by a worker thread, not a cache here.
+    fn lookup_app_exec(&self, app_id: &str) -> Option<LaunchEntry> {
+        if !entry::is_plain_id(app_id) {
             return None;
         }
-        let file_name = format!("{app_id}.desktop");
-        for root in &self.app_dirs {
-            // Unreadable roots are skipped, never fatal -- same leniency as
-            // the launcher's own scan (`continue`, not `?`: one missing root
-            // must not veto the roots after it).
-            let path = root.join(&file_name);
-            // `O_NOFOLLOW`-style open: never resolve a symlink here.
-            // `symlink_metadata` does not follow the final component, so a
-            // planted `<app_id>.desktop` symlink pointing outside the
-            // trusted roots (at an attacker-chosen file whose `Exec` line
-            // this process would then run) is refused instead of read.
-            // Skips *every* symlink, not just escaping ones: a legitimate
-            // install is a real file, and distinguishing "escapes" from
-            // "points inside" buys nothing once the link itself is
-            // untrusted. (TOCTOU between this check and the read below is
-            // accepted: swapping a real file for a link in the gap still
-            // requires write access to the root, which is already the
-            // trusted-writer boundary `default_app_dirs` documents.)
-            let is_link = match std::fs::symlink_metadata(&path) {
-                Ok(meta) => meta.is_symlink(),
-                Err(_) => continue,
-            };
-            if is_link {
-                tracing::warn!(%app_id, "SpawnApp: refusing symlinked desktop file");
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            // First readable hit wins: `app_dirs` order is the shadowing
-            // order, and a hit that parses to hidden/malformed keeps
-            // looking -- a user overlay shadows a system file only when it
-            // itself resolves.
-            if let Some(exec) = parse_desktop_exec(&text) {
-                return Some(strip_exec_field_codes(&exec));
-            }
+        let (_, entry) = entry::find(app_id, &self.app_dirs)?;
+        (entry.shown() && entry.launchable()).then(|| LaunchEntry {
+            exec: strip_exec_field_codes(&entry.exec),
+            terminal: entry.terminal,
+        })
+    }
+
+    /// The program and arguments that launch `entry`: its own, or the
+    /// configured terminal's (`behavior.terminal`) with its own after them.
+    /// Every word stays one argument; no shell reads any of it.
+    fn launch_argv(&self, entry: &LaunchEntry) -> Option<(String, Vec<String>)> {
+        let (program, args) = parse_spawn_argv(&entry.exec)?;
+        if !entry.terminal {
+            return Some((program, args));
         }
-        None
+        let (terminal, mut words) = terminal_argv(&self.config.behavior.terminal)?;
+        words.push(program);
+        words.extend(args);
+        Some((terminal, words))
+    }
+
+    /// What a `spawn:` action's `command` runs. `terminal`, the default
+    /// Super+Return's, is the configured terminal and no program's name: on
+    /// its own, so without the option that takes a command.
+    fn spawn_argv(&self, command: &str) -> Option<(String, Vec<String>)> {
+        if command.trim() != "terminal" {
+            return parse_spawn_argv(command);
+        }
+        let (terminal, mut words) = terminal_argv(&self.config.behavior.terminal)?;
+        let takes_command = |word: &String| matches!(word.as_str(), "-e" | "-x" | "--");
+        if words.last().is_some_and(takes_command) {
+            words.pop();
+        }
+        Some((terminal, words))
     }
 
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
@@ -5052,6 +6274,7 @@ impl State {
                 // happened.
                 self.release_layer_focus();
                 self.sync_focus_change(previous);
+                self.bring_forward(id);
             }
             DbCommand::Close(id) => self.request_close(id),
             DbCommand::Minimize(id, value) => {
@@ -5080,7 +6303,8 @@ impl State {
                     .map(|rt| rt.input_method_active())
                     .unwrap_or(false);
                 snapshot.keyboard_layout = self.keyboard_layout_name();
-                snapshot.shortcuts_inhibited = self.shortcuts_inhibited();
+                // Any change since is told of after this turn.
+                snapshot.shortcuts_inhibited = self.told_inhibited;
                 // M7 input mirrors live on `State` (the window model has no
                 // runtime to read them from -- see `snapshot()`'s own doc).
                 // Pure reads: no model mutation happens here, so the early
@@ -5099,7 +6323,13 @@ impl State {
                 self.spawn_config_reload();
                 return Some(());
             }
-            DbCommand::Quit => self.quitting = true,
+            DbCommand::Quit(until, reply) if until.left().is_some() => {
+                self.quitting = true;
+                let _ = reply.send(());
+            }
+            DbCommand::Quit(..) => {
+                tracing::warn!("not logging out, as that was asked for long ago");
+            }
             DbCommand::SpawnApp { app_id, reply } => {
                 // SECURITY (hardening rationale, see `apply_action`'s doc):
                 // the raw `"spawn"` action execs a caller-supplied command
@@ -5112,32 +6342,18 @@ impl State {
                 // config keybinding. An unknown id or an unparseable `Exec`
                 // replies `false` having spawned nothing.
                 let ok = match self.lookup_app_exec(&app_id) {
-                    Some(exec) => match parse_spawn_argv(&exec) {
-                        Some((program, args)) => {
-                            match std::process::Command::new(&program).args(&args).spawn() {
-                                Ok(child) => {
-                                    // Reaped on a tiny detached thread: `wait`
-                                    // must run for every child or it stays a
-                                    // zombie, and it must not run here or a
-                                    // long-lived app stalls the main loop.
-                                    let _ = std::thread::Builder::new()
-                                        .name(format!("spawn-reaper-{app_id}"))
-                                        .spawn(move || {
-                                            let mut child = child;
-                                            let _ = child.wait();
-                                        });
-                                    true
-                                }
-                                Err(e) => {
-                                    tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
-                                    false
-                                }
+                    Some(entry) => match self.launch_argv(&entry) {
+                        Some((program, args)) => match spawn_reaped(&program, &args) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
+                                false
                             }
-                        }
+                        },
                         None => {
                             tracing::warn!(
                                 %app_id,
-                                "SpawnApp: unparseable Exec; spawning nothing"
+                                "SpawnApp: unparseable Exec or terminal; spawning nothing"
                             );
                             false
                         }
@@ -5247,17 +6463,37 @@ impl State {
                 let _ = reply.send(pos);
                 return Some(());
             }
+            DbCommand::HoldsShortcutsBack { reply } => {
+                let _ = reply.send(self.shortcuts_inhibited());
+                return Some(());
+            }
             DbCommand::PopupsDismissed { reply } => {
                 let _ = reply.send(self.popups_dismissed);
                 return Some(());
             }
             DbCommand::SessionLocked { reply } => {
-                let locked = self
-                    .wayland
-                    .runtime()
-                    .map(|rt| rt.is_session_locked())
-                    .unwrap_or(false);
-                let _ = reply.send(locked);
+                let _ = reply.send(self.is_locked());
+                return Some(());
+            }
+            DbCommand::LockScreen { reply } => {
+                let _ = reply.send((self.session_locked, self.lock_screen_state()));
+                return Some(());
+            }
+            DbCommand::LockCount { reply } => {
+                let _ = reply.send(self.lock_screen.count());
+                return Some(());
+            }
+            DbCommand::OwnLock { expected, reply } => {
+                self.expect_own_lock(expected);
+                let _ = reply.send(());
+                return Some(());
+            }
+            DbCommand::LockerDamaged(is_damaged) => {
+                self.set_locker_damaged(is_damaged);
+                return Some(());
+            }
+            DbCommand::WaylandDisplay { reply } => {
+                let _ = reply.send(self.socket.clone());
                 return Some(());
             }
             DbCommand::InputMethodActive { reply } => {
@@ -5690,7 +6926,12 @@ impl State {
                     if entries.is_empty() {
                         return None;
                     }
+                    // The first press goes to the window before this one, not to this one.
+                    let is_on_it = entries.first().copied() == self.focused_id();
                     self.alt_tab.start(entries);
+                    if is_on_it {
+                        self.alt_tab.step(true);
+                    }
                 } else {
                     self.alt_tab.step(true);
                 }
@@ -5722,9 +6963,11 @@ impl State {
             // ignored rather than spawning anything.
             "spawn" => {
                 let cmd = arg?;
-                match parse_spawn_argv(&cmd) {
+                match self.spawn_argv(&cmd) {
                     Some((program, args)) => {
-                        std::process::Command::new(program).args(args).spawn().ok();
+                        if let Err(err) = spawn_reaped(&program, &args) {
+                            tracing::warn!(%err, program, "could not run what a key is bound to");
+                        }
                     }
                     None => {
                         tracing::warn!("spawn action: empty or unparseable command: {cmd:?}");
@@ -5803,6 +7046,7 @@ impl State {
         if !self.alt_tab.is_active() {
             return;
         }
+        self.settle_cycling();
         let entries = self.alt_tab.entries().to_vec();
         let idx = self.alt_tab.index();
         self.alt_tab.end();
@@ -5812,6 +7056,23 @@ impl State {
             index: idx,
         }));
         self.emit_pending();
+    }
+
+    /// The window that an alt-tab session came to is brought forward, and of all those on
+    /// the way there neither the order of use nor the stacking keeps anything.
+    fn settle_cycling(&mut self) {
+        let entries = self.alt_tab.entries().to_vec();
+        self.window_manager.end_cycling(&entries);
+        if self.config.behavior.raise_on_focus {
+            for id in self.stacking_order_bottom_to_top() {
+                self.raise(id);
+            }
+        }
+        // Another one may have the focus by now, by a click or as this one is gone.
+        let chosen = entries.get(self.alt_tab.index()).copied();
+        if let Some(id) = chosen.filter(|id| self.focused_id() == Some(*id)) {
+            self.bring_forward(id);
+        }
     }
 
     /// The modifier flags `SeatHandler::key` should watch for alt-tab's end
@@ -5839,10 +7100,86 @@ impl State {
     /// never drives an inhibitor itself (clients do), so polling is the whole
     /// source of truth here. No runtime (every model-only unit test) reads as
     /// uninhibited.
+    ///
+    /// An inhibitor counts while what had the keyboard when it came has it, and not while a
+    /// popup of something else does. `wlr` keeps it active wherever the focus goes, and does not
+    /// say what it is of.
     fn shortcuts_inhibited(&self) -> bool {
-        self.wayland
-            .runtime()
-            .is_some_and(|rt| rt.shortcuts_inhibited())
+        let holder = self.keyboard_root();
+        holder.is_some()
+            && self.inhibitors.values().any(|of| *of == holder)
+            && self
+                .wayland
+                .runtime()
+                .is_some_and(|rt| rt.shortcuts_inhibited())
+    }
+
+    /// Tell of it if the shortcuts are held back now, or not any more. That can come of all
+    /// that moves the keyboard, and so this is to be called after each turn of the loop.
+    ///
+    /// Not while the settings app records one: the bar would have its badge for a moment. But
+    /// any program can say that it is that one, so that is only for a while.
+    fn tell_of_inhibitors(&mut self) {
+        let now = std::time::Instant::now();
+        let is_recording = self.is_recording_a_shortcut();
+        self.recording = match self.recording.take() {
+            Some(it) if it.is_on == is_recording => Some(it),
+            // It has what it was for. The next one is another.
+            Some(it) if it.is_on && it.has_shortcut => None,
+            Some(it) if it.is_on => Some(Recording {
+                before: it.before + (now - it.since),
+                since: now,
+                is_on: false,
+                ..it
+            }),
+            Some(it) if now < it.since + RECORDING_PAUSES => Some(Recording {
+                since: now,
+                is_on: true,
+                ..it
+            }),
+            _ => is_recording.then_some(Recording {
+                before: std::time::Duration::ZERO,
+                since: now,
+                is_on: true,
+                has_shortcut: false,
+            }),
+        };
+        let recording = self.recording.as_ref().filter(|it| it.is_on);
+        let until = recording.map(|it| it.since + RECORDING_TAKES.saturating_sub(it.before));
+        let until = until.filter(|until| now < *until);
+        if let Some(until) = until
+            && self.recording_wake.is_none_or(|at| at <= now)
+        {
+            self.recording_wake = Some(until);
+            self.wake_in(until - now);
+        }
+        let inhibited = self.shortcuts_inhibited() && until.is_none();
+        if inhibited != self.told_inhibited {
+            self.told_inhibited = inhibited;
+            self.emit(Event::ShortcutsInhibited(inhibited));
+            self.emit_pending();
+        }
+    }
+
+    /// Whether the settings app has the keyboard and holds back the shortcuts: it records one.
+    fn is_recording_a_shortcut(&self) -> bool {
+        let Some(PopupRoot::Window(id)) = self.keyboard_root() else {
+            return false;
+        };
+        let window = self.window_manager.get(id);
+        window.is_some_and(|window| window.app_id == icedtea_contract::SETTINGS_APP_ID)
+            && self.shortcuts_inhibited()
+    }
+
+    /// Whether the shortcut that ends the session, which was just pressed, is for the client.
+    ///
+    /// No inhibitor has it, or a program could keep the user from it, but for the settings app,
+    /// which has to be able to record it. Any program can say that it is that one, so whoever
+    /// presses it twice, with no other key, click or touch between, gets out.
+    fn keeps_quit(&mut self) -> bool {
+        let is_first = !std::mem::replace(&mut self.quit_was_kept, false);
+        self.quit_was_kept = is_first && self.is_recording_a_shortcut();
+        self.quit_was_kept
     }
 
     /// Human-readable name of the live keyboard's layout (M8), or `None`
@@ -5877,10 +7214,8 @@ impl State {
         (!name.is_empty()).then(|| name.to_string())
     }
 
-    /// Snap `id` to `zone` on the (first) output, saving its pre-snap
-    /// geometry so `snap_restore` can undo it.
-    /// Snap `id` to `zone` on the (first) output, saving its pre-snap
-    /// geometry so `snap_restore` can undo it. A no-op returning `None` when
+    /// Snap `id` to `zone` on the (first) output. It is no longer maximized
+    /// then. A no-op returning `None` when
     /// `behavior.snap_enabled` is off (review finding I3: the flag had no
     /// consumers, so a user who disabled snapping still got snapping from
     /// both the `snap:*` actions and the drag machine).
@@ -5890,24 +7225,23 @@ impl State {
         }
         let output_geo = self.usable_geo_for_pointer()?;
         let gap = self.config.appearance.snap_gap;
-        let current = self.window_manager.get(id)?.geometry;
-        self.snap_saved_geometry.entry(id).or_insert(current);
-        self.window_manager
-            .set_geometry(id, layout::snapped_geometry(output_geo, zone, gap))?;
+        self.let_go_of(id);
+        self.unfloat(id, Some(zone));
+        if self.window_manager.get(id)?.maximized {
+            self.window_manager.set_maximized(id, false);
+        }
+        self.place(id, layout::snapped_geometry(output_geo, zone, gap));
         self.sync_window_to_scene(id);
         Some(())
     }
 
-    /// Restore `id`'s geometry as it was before its most recent `snap`, if
-    /// any was saved. Deliberately *not* gated on `snap_enabled`: a window
+    /// Have `id` float where it last did, if it is snapped or maximized.
+    /// Deliberately *not* gated on `snap_enabled`: a window
     /// snapped before the flag was turned off must still be restorable.
     pub fn snap_restore(&mut self, id: WindowId) -> Option<()> {
-        if let Some(orig) = self.snap_saved_geometry.remove(&id) {
-            let snapped = self.window_manager.get(id)?.geometry;
-            let restored = layout::restored_geometry(orig, snapped);
-            self.window_manager.set_geometry(id, restored)?;
-            self.sync_window_to_scene(id);
-        }
+        self.let_go_of(id);
+        self.float(id);
+        self.sync_window_to_scene(id);
         Some(())
     }
 
@@ -5925,65 +7259,74 @@ impl State {
     /// the M3 rewrite: a `SUPER+SHIFT+r` / D-Bus `ReloadConfig` no longer
     /// abandons every client to a permanently-invisible, unmodelled limbo.
     ///
-    /// A reload does still cancel *transient* UI state, because it can be
-    /// mid-interaction: `drag`, `resize`, `snap_preview`, and any alt-tab
-    /// session are reset. Resetting an active alt-tab is a state change with
-    /// no natural event, so the terminal `AltTabState{active: false, ..}` is
-    /// appended to `events` (rather than via `end_alt_tab()`, which would
-    /// flush on its own) so a shell overlay rendered from the last
-    /// `active: true` gets its dismiss signal in order with the reload's
-    /// other events.
+    /// Anybody may cause a reload at any time, by a change of any setting, so
+    /// only what differs from the config in use is applied. What the user is in
+    /// the middle of goes on, unless it goes by a setting that changed: a drag
+    /// with its snap preview and a resize by those of snapping, and an alt-tab
+    /// session by the keybindings and the workspaces. A drag is taken back
+    /// then, and a resize leaves the size that it has reached. The end of an
+    /// alt-tab session is a state change with no natural event, so the terminal
+    /// `AltTabState{active: false, ..}` is appended to `events` (rather than via
+    /// `end_alt_tab()`, which would flush on its own) so a shell overlay
+    /// rendered from the last `active: true` gets its dismiss signal in order
+    /// with the reload's other events.
     ///
     /// The workspace list is reconciled in place by
     /// [`WindowManager::set_workspace_names`]: names are renamed/extended/
     /// truncated, and a window on a now-removed workspace index migrates to
-    /// workspace 0. One `WorkspaceList` (and one `ConfigReloaded`) is emitted.
+    /// workspace 0. One `WorkspaceList` is emitted if they changed, and one
+    /// `ConfigReloaded` always: whoever asked for the reload waits for it.
     pub fn apply_config(&mut self, cfg: Config) -> Vec<Event> {
         let mut events: Vec<Event> = Vec::new();
 
-        // A reload can land mid-interaction: drop any in-flight drag/resize
-        // and clear the snap preview. Unlike the old behavior, this does NOT
-        // close the windows those interactions referenced -- the rows stay.
-        self.drag = input::DragMachine::new();
-        self.resize = input::ResizeMachine::new();
-        // Resetting an active alt-tab session is a state change with no
-        // natural event, so emit the terminal `AltTabState{active: false}`
-        // here (appended to `events` so it drains in order with the reload's
-        // `WorkspaceList`/`ConfigReloaded`, instead of `end_alt_tab()`
-        // jumping the queue via its own flush).
-        if self.alt_tab.is_active() {
+        let snapping = |cfg: &Config| (cfg.behavior.snap_enabled, cfg.appearance.snap_gap);
+        if snapping(&cfg) != snapping(&self.config) {
+            self.end_resize();
+            self.cancel_grab();
+        }
+        let has_other_keys = cfg.keybindings != self.config.keybindings;
+        let has_other_workspaces = cfg.workspace_names != self.config.workspace_names;
+        if self.alt_tab.is_active() && (has_other_keys || has_other_workspaces) {
             events.push(Event::AltTabState(AltTabState {
                 active: false,
                 entries: self.alt_tab.entries().to_vec(),
                 index: self.alt_tab.index(),
             }));
+            self.settle_cycling();
+            self.alt_tab = input::AltTabMachine::new();
         }
-        self.alt_tab = input::AltTabMachine::new();
-        self.snap_preview = None;
-        self.sync_snap_preview();
 
         // Review finding I4: revalidate keybindings against the new config.
-        input::warn_about_keybindings(&cfg.keybindings);
-        // Reconcile the workspace list in place -- no window row is dropped;
-        // a window on a removed workspace index migrates to workspace 0.
-        self.window_manager
-            .set_workspace_names(cfg.workspace_names.clone());
-
-        // Mirrors review finding I6 (`forget_window`'s same guard): a
-        // truncated/clamped active workspace can leave migrated windows
-        // sitting visible with no `focused_window`, since
-        // `set_workspace_names` clears each migrated window's own
-        // `focused` flag but never re-picks a successor. Belt-and-braces --
-        // a no-op when focus is already valid -- picking the MRU candidate
-        // here (rather than a manual seat call) lets the existing
-        // `apply_reloaded_config`/`sync_scene` path carry it to the seat.
-        if self.window_manager.focused_window().is_none() {
-            let active = self.window_manager.active_workspace();
-            self.window_manager.refocus_after_hide(active);
+        if has_other_keys {
+            input::warn_about_keybindings(&cfg.keybindings);
         }
+        if has_other_workspaces {
+            // Reconcile the workspace list in place -- no window row is dropped;
+            // a window on a removed workspace index migrates to workspace 0.
+            self.window_manager
+                .set_workspace_names(cfg.workspace_names.clone());
 
-        events.push(Event::WorkspaceList(self.window_manager.workspace_info()));
+            // Mirrors review finding I6 (`forget_window`'s same guard): a
+            // truncated/clamped active workspace can leave migrated windows
+            // sitting visible with no `focused_window`, since
+            // `set_workspace_names` clears each migrated window's own
+            // `focused` flag but never re-picks a successor. Belt-and-braces --
+            // a no-op when focus is already valid -- picking the MRU candidate
+            // here (rather than a manual seat call) lets the existing
+            // `apply_reloaded_config`/`sync_scene` path carry it to the seat.
+            if self.window_manager.focused_window().is_none() {
+                let active = self.window_manager.active_workspace();
+                self.window_manager.refocus_after_hide(active);
+            }
+            events.push(Event::WorkspaceList(self.window_manager.workspace_info()));
+        }
         events.push(Event::ConfigReloaded(cfg.appearance.clone().into()));
+        // A new palette is a theme change, and the icon theme may have
+        // changed with it. Other reloads keep every raster.
+        if self.config.appearance.palette != cfg.appearance.palette {
+            self.title_icons.refresh();
+            self.button_glyph_cache.clear();
+        }
         self.config = cfg;
         events
     }
@@ -5993,6 +7336,15 @@ impl State {
     pub fn handle_key(&mut self, mods: input::Modifiers, keysym: u32) -> Option<()> {
         let action = input::match_action(&self.config.keybindings, mods, keysym)?;
         self.apply_action(&action)
+    }
+
+    /// [`Self::handle_key`], for the actions that a locked session allows.
+    /// Returns whether there was one.
+    fn handle_key_while_locked(&mut self, mods: input::Modifiers, keysym: u32) -> bool {
+        let action = input::match_action(&self.config.keybindings, mods, keysym);
+        action
+            .filter(|action| is_safe_while_locked(action))
+            .is_some_and(|action| self.apply_action(&action).is_some())
     }
 
     /// Dispatch a pointer event (output logical coordinates) through the
@@ -6051,6 +7403,32 @@ impl State {
         above.then_some(None)
     }
 
+    /// Whether a press at `(x, y)` is on none of the surfaces that the shell and its like have
+    /// above the windows. See [`Event::PressedOutside`].
+    fn is_outside_layers(&self, x: f64, y: f64) -> bool {
+        let Some(rt) = self.wayland.runtime().filter(|_| !self.session_locked) else {
+            return false;
+        };
+        if let Some(popup) = rt.popup_at(x, y) {
+            let entry = self.popups.get(&crate::wayland::PopupKey::new(popup));
+            return !entry.is_some_and(|entry| matches!(entry.root, PopupRoot::Layer(_)));
+        }
+        let layer = rt.layer_surface_at(x, y);
+        let layer = layer.and_then(|id| self.layers.get(&id));
+        // The words that an input method offers are for what is typed, also in a menu.
+        let is_on_words = self.input_popup_nodes.iter().any(|(popup, node)| {
+            let (Some(at), Some(size)) = (rt.node_position(*node), rt.input_popup_size(*popup))
+            else {
+                return false;
+            };
+            let is_in = |at: i32, long: i32, to: f64| {
+                (0.0..f64::from(long)).contains(&(to - f64::from(at)))
+            };
+            is_in(at.0, size.0, x) && is_in(at.1, size.1, y)
+        });
+        !is_on_words && !layer.is_some_and(|entry| layer_is_above_windows(entry.layer))
+    }
+
     /// Pointer button press at `pointer` (output logical coordinates) on
     /// window `id`: focuses the window (click-to-focus), then, if the press
     /// hits the title bar's move area, begins a drag; otherwise applies
@@ -6101,9 +7479,11 @@ impl State {
         // through unconverted here; only the drag `grab_offset` below is a
         // genuine window-relative offset.
         let action = self.decoration_action_for(id, pointer)?;
+        if action != crate::decoration::DecorationAction::None {
+            self.bring_forward(id);
+        }
         if action == crate::decoration::DecorationAction::Move {
-            let grab_offset = (pointer.0 - geo.x, pointer.1 - geo.y);
-            self.drag.begin(id, grab_offset);
+            self.begin_drag(id, geo, pointer);
         } else {
             // A button action: give it its pressed color for the span of
             // applying it. Not a model mutation -- `ssd_press` is scene-only
@@ -6124,6 +7504,166 @@ impl State {
         }
         self.emit_pending();
         Some(())
+    }
+
+    fn begin_drag(&mut self, id: WindowId, frame: Rectangle, pointer: (i32, i32)) {
+        let grab_offset = (pointer.0 - frame.x, pointer.1 - frame.y);
+        self.drag.begin(id, grab_offset);
+        self.held = self.held_as_it_is(id);
+        self.loosened = None;
+    }
+
+    /// Have the window that is dragged float, if it is maximized or snapped: it gets the size
+    /// back that it had before, with the pointer at the same part of its title bar. Not for a
+    /// click, though: returns whether the window goes along with `pointer`.
+    fn loosen(&mut self, id: WindowId, pointer: (i32, i32)) -> bool {
+        let Some(was) = self.held_as_it_is(id) else {
+            return false;
+        };
+        if !(was.is_maximized || was.is_snapped) {
+            return true;
+        }
+        let (frame, (x, y)) = (was.geometry, self.drag.grab_offset());
+        let (right, down) = (pointer.0 - frame.x - x, pointer.1 - frame.y - y);
+        if right.abs().max(down.abs()) < LOOSEN_AFTER {
+            return false;
+        }
+        let loosened = Loosened {
+            was,
+            floating: self.floating.remove(&id),
+        };
+        let Rectangle { width, height, .. } = loosened.floating.map_or(frame, |to| to.geometry);
+        let grab_offset = (x * width / frame.width.max(1), y.min(height - 1));
+        self.drag.begin(id, grab_offset);
+        let (x, y) = self.drag.move_to(pointer);
+        if was.is_maximized {
+            self.window_manager.set_maximized(id, false);
+        }
+        let geometry = Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        self.window_manager.set_geometry(id, geometry);
+        self.held = self.held_as_it_is(id);
+        self.loosened = Some(loosened);
+        self.sync_window_to_scene(id);
+        true
+    }
+
+    /// What must stay as it is of window `id` for as long as the pointer holds it.
+    fn held_as_it_is(&self, id: WindowId) -> Option<Held> {
+        let w = self.window_manager.get(id)?;
+        Some(Held {
+            id,
+            geometry: w.geometry,
+            workspace: w.workspace,
+            is_visible: self.window_manager.is_visible(w),
+            is_fullscreen: w.fullscreen,
+            is_maximized: w.maximized,
+            is_snapped: self.floating.get(&id).is_some_and(|f| f.snapped.is_some()),
+        })
+    }
+
+    /// A drag or a resize is over once something else decides where its window is, or whether
+    /// it is there at all: a key, its client, a command. What that says of it counts, and all
+    /// else of it is as before the grab.
+    ///
+    /// Whatever changes a window has it synced, and so this is asked there, but for one that
+    /// is gone.
+    fn end_stale_grab(&mut self) {
+        let grabbed = self.drag.window_id().or(self.resize.window_id());
+        let Some(held) = self.held.filter(|held| grabbed == Some(held.id)) else {
+            return;
+        };
+        let is = self.held_as_it_is(held.id);
+        if is == Some(held) {
+            return;
+        }
+        let place = |held: Held| {
+            let is_free = !(held.is_fullscreen || held.is_maximized || held.is_snapped);
+            (held.geometry, is_free)
+        };
+        if is.map(place) == Some(place(held)) {
+            // It is only out of sight.
+            self.cancel_grab();
+        } else {
+            self.end_grab();
+        }
+    }
+
+    /// Have a resize be done with the size that it has reached. `None` if there is none.
+    fn end_resize(&mut self) -> Option<()> {
+        let (id, before) = self.resize.start()?;
+        self.resize.end();
+        if self.window_manager.get(id)?.geometry != before {
+            // Its size is the user's choice now, snapped or not.
+            self.floating.remove(&id);
+        }
+        self.sync_window_to_scene(id);
+        self.emit_pending();
+        Some(())
+    }
+
+    /// End a drag or a resize of window `id`, as something else is about to place it.
+    fn let_go_of(&mut self, id: WindowId) {
+        if self.drag.window_id().or(self.resize.window_id()) == Some(id) {
+            self.cancel_grab();
+        }
+    }
+
+    fn end_grab(&mut self) {
+        self.drag.cancel();
+        self.resize.end();
+        self.snap_preview = None;
+        self.sync_snap_preview();
+    }
+
+    /// Have the window that is dragged or resized as it was before. Returns whether there is one.
+    fn cancel_grab(&mut self) -> bool {
+        let resized = self.resize.start();
+        let Some(id) = self.drag.window_id().or(resized.map(|(id, _)| id)) else {
+            return false;
+        };
+        self.end_grab();
+        let mut before = resized.map(|(_, geometry)| geometry);
+        if let Some(loosened) = self.loosened.take().filter(|_| resized.is_none()) {
+            before = Some(loosened.was.geometry);
+            self.window_manager
+                .set_maximized(id, loosened.was.is_maximized);
+            let floating = loosened.floating.map(|floating| (id, floating));
+            self.floating.extend(floating);
+        }
+        if let Some(geometry) = before {
+            self.window_manager.set_geometry(id, geometry);
+        }
+        self.sync_window_to_scene(id);
+        self.emit_pending();
+        true
+    }
+
+    /// The frame of `w` as it is on the screen.
+    fn shown_geometry(&self, w: &crate::window::Window) -> Rectangle {
+        let (x, y) = self
+            .drag
+            .position_of(w.id)
+            .unwrap_or((w.geometry.x, w.geometry.y));
+        Rectangle { x, y, ..w.geometry }
+    }
+
+    /// Have the pointer take the window along that it drags. Only the scene is told, not the
+    /// client: an X11 one learns its place when it is let go of.
+    fn move_dragged(&mut self, id: WindowId, pointer: (i32, i32)) {
+        self.drag.move_to(pointer);
+        let Some(w) = self.window_manager.get(id) else {
+            return;
+        };
+        let ssd =
+            crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, w.fullscreen);
+        let content = crate::decoration::content_rect(self.shown_geometry(w), ssd);
+        self.sync_decoration(id);
+        self.wayland.set_position(id, content.x, content.y);
     }
 
     /// Recompute which title-bar button, if any, `pointer` (output logical
@@ -6166,6 +7706,13 @@ impl State {
     /// `arrange_layers_leaves_layer_focus_alone_and_unmap_clears_it`
     /// documents for a live keyboard device.
     fn begin_client_move(&mut self, id: WindowId) {
+        if !self.client_grab_requests_allowed() {
+            tracing::debug!(
+                ?id,
+                "refusing a client move request while the session is locked"
+            );
+            return;
+        }
         if !self.pointer_pressed {
             return;
         }
@@ -6177,7 +7724,8 @@ impl State {
         if self.window_at_point(pointer) != Some(id) {
             return;
         }
-        let Some(geo) = self.window_manager.get(id).map(|w| w.geometry) else {
+        let w = self.window_manager.get(id).filter(|w| !w.fullscreen);
+        let Some(geo) = w.map(|w| w.geometry) else {
             return;
         };
         // Baseline behavior: an interactive move raises and focuses, the
@@ -6187,20 +7735,11 @@ impl State {
             return;
         }
         self.sync_focus_change(previous);
-        let grab_offset = (pointer.0 - geo.x, pointer.1 - geo.y);
-        self.drag.begin(id, grab_offset);
+        self.bring_forward(id);
+        self.begin_drag(id, geo, pointer);
         self.emit_pending();
     }
 
-    /// Same guards as [`Self::begin_client_move`], for `xdg_toplevel.resize`:
-    /// maps the client's `wlr::Edges` onto `input::ResizeEdges`
-    /// ([`resize_edges_from_wlr`]) and begins the existing `ResizeMachine`
-    /// grab.
-    ///
-    /// Finding 6, testing: same untested-success-path limitation as
-    /// `begin_client_move` -- see its doc. `resize_edges_from_wlr` is
-    /// exactly the part of this method that stays testable without a live
-    /// pointer.
     /// Reframe `window_id` around `drawn`, the window geometry its client
     /// committed, when that differs from the frame's content size -- see
     /// `ToplevelHandler::surface_committed` for why and when. The frame
@@ -6241,11 +7780,58 @@ impl State {
             "the client drew a different size than configured; reframing"
         );
         self.window_manager.set_geometry(window_id, frame);
+        if self.drag.window_id() == Some(window_id) {
+            self.held = self.held_as_it_is(window_id);
+        }
         self.sync_window_to_scene(window_id);
         self.emit_pending();
     }
 
+    /// Have a window that opens larger than was made room for be all on its output, which has
+    /// this much room, and no larger than that.
+    fn fit_on_output(&mut self, id: WindowId, usable: Option<Rectangle>) {
+        let (Some(w), Some(usable)) = (self.window_manager.get(id), usable) else {
+            return;
+        };
+        if w.maximized || w.fullscreen {
+            return;
+        }
+        let frame = w.geometry;
+        let (width, height) = (
+            frame.width.min(usable.width),
+            frame.height.min(usable.height),
+        );
+        let (x, y) = Self::clamp_top_left(frame.x, frame.y, width, height, usable);
+        let fitting = Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        if fitting != frame {
+            self.window_manager.set_geometry(id, fitting);
+            self.sync_window_to_scene(id);
+            self.emit_pending();
+        }
+    }
+
+    /// Same guards as [`Self::begin_client_move`], for `xdg_toplevel.resize`:
+    /// maps the client's `wlr::Edges` onto `input::ResizeEdges`
+    /// ([`resize_edges_from_wlr`]) and begins the existing `ResizeMachine`
+    /// grab.
+    ///
+    /// Finding 6, testing: same untested-success-path limitation as
+    /// `begin_client_move` -- see its doc. `resize_edges_from_wlr` is
+    /// exactly the part of this method that stays testable without a live
+    /// pointer.
     fn begin_client_resize(&mut self, id: WindowId, edges: wlr::Edges) {
+        if !self.client_grab_requests_allowed() {
+            tracing::debug!(
+                ?id,
+                "refusing a client resize request while the session is locked"
+            );
+            return;
+        }
         if !self.pointer_pressed {
             return;
         }
@@ -6257,16 +7843,19 @@ impl State {
         if self.window_at_point(pointer) != Some(id) {
             return;
         }
-        let Some(geo) = self.window_manager.get(id).map(|w| w.geometry) else {
+        let w = self.window_manager.get(id);
+        let w = w.filter(|w| !w.fullscreen && !w.maximized);
+        let Some(geo) = w.map(|w| w.geometry) else {
             return;
         };
         self.resize
             .begin(id, resize_edges_from_wlr(edges), geo, pointer);
+        self.held = self.held_as_it_is(id);
     }
 
     /// Pointer motion at `pointer` (output logical coordinates) during an
-    /// in-progress drag: updates the snap-zone preview (rendering consumes
-    /// `self.snap_preview`).
+    /// in-progress drag: takes the window along, and updates the snap-zone preview
+    /// (rendering consumes `self.snap_preview`).
     fn handle_pointer_motion(&mut self, pointer: (i32, i32)) -> Option<()> {
         let over = self.window_at_point(pointer);
         self.handle_pointer_motion_with_hit(pointer, over)
@@ -6277,7 +7866,7 @@ impl State {
     ///
     /// Finding F12: the real `SeatHandler::pointer_motion` needs that answer
     /// for its own cursor-shape tracking anyway, and `window_at_point` walks
-    /// and *allocates* (`visible_windows` builds a `Vec`) -- so it is
+    /// the windows -- so it is
     /// computed once there and threaded through here rather than recomputed
     /// inside `update_ssd_hover`. `handle_pointer_motion` stays as the
     /// compute-it-yourself entry point for `handle_pointer`'s public
@@ -6292,18 +7881,26 @@ impl State {
         // e.g. `self.drag.window_id()?` failing (no drag in progress, the
         // ordinary case whenever the pointer merely moves over a title bar)
         // must not skip it.
-        self.update_ssd_hover(pointer, over);
+        // The model does not know where a window is that is dragged, and there is nothing to
+        // press meanwhile.
+        let is_dragged = self.drag.window_id().is_some();
+        self.update_ssd_hover(pointer, over.filter(|_| !is_dragged));
         // An interactive resize (started by the client's `resize_request`)
         // takes precedence: it owns the pointer until the button is
         // released.
         if let Some(id) = self.resize.window_id() {
             let geometry = self.resize.geometry_for(pointer)?;
             self.window_manager.set_geometry(id, geometry)?;
+            self.held = self.held_as_it_is(id);
             self.sync_window_to_scene(id);
             self.emit_pending();
             return Some(());
         }
-        self.drag.window_id()?;
+        let id = self.drag.window_id()?;
+        if !self.loosen(id, pointer) {
+            return Some(());
+        }
+        self.move_dragged(id, pointer);
         let output_geo = self.usable_geo_for_pointer()?;
         let threshold = self.config.appearance.snap_gap.max(1) * 4;
         // Review finding I3: with snapping disabled the drag machine is
@@ -6326,36 +7923,30 @@ impl State {
     /// ends the drag, either snapping the window to the previewed zone or
     /// moving it to `pointer - grab_offset`.
     fn handle_pointer_release(&mut self, pointer: (i32, i32)) -> Option<()> {
-        if self.resize.window_id().is_some() {
-            let final_geometry = self.resize.geometry_for(pointer);
-            let id = self.resize.end()?;
-            if let Some(geometry) = final_geometry {
-                self.window_manager.set_geometry(id, geometry)?;
-            }
-            self.sync_window_to_scene(id);
-            self.emit_pending();
-            return Some(());
+        if let Some(id) = self.resize.window_id() {
+            let geometry = self.resize.geometry_for(pointer)?;
+            self.window_manager.set_geometry(id, geometry);
+            return self.end_resize();
         }
         let id = self.drag.window_id()?;
-        let grab_offset = self.drag.grab_offset();
+        if !self.loosen(id, pointer) {
+            self.end_grab();
+            return Some(());
+        }
+        let (x, y) = self.drag.move_to(pointer);
         self.snap_preview = None;
         self.sync_snap_preview();
         match self.drag.end() {
             input::DragResult::Snapped(zone) => {
+                // It did not float in between.
+                let floating = self.loosened.take().and_then(|loosened| loosened.floating);
+                self.floating.extend(floating.map(|to| (id, to)));
                 self.snap(id, zone)?;
             }
             input::DragResult::Moved => {
                 let geo = self.window_manager.get(id)?.geometry;
-                let new_pos = (pointer.0 - grab_offset.0, pointer.1 - grab_offset.1);
-                self.window_manager.set_geometry(
-                    id,
-                    Rectangle {
-                        x: new_pos.0,
-                        y: new_pos.1,
-                        width: geo.width,
-                        height: geo.height,
-                    },
-                )?;
+                self.window_manager
+                    .set_geometry(id, Rectangle { x, y, ..geo })?;
                 self.sync_window_to_scene(id);
             }
             input::DragResult::Restored => {}
@@ -6407,6 +7998,9 @@ impl State {
         let previous = self.focused_id();
         let id = self.window_manager.add_window(app_id, title, pid, geometry);
         self.wayland.bind(id, toplevel);
+        // It has its place since it was created, below those that were since.
+        self.raise(id);
+        self.keep_back_behind_lock(id, previous);
         // Any decoration preference this client stated before it had a model
         // row (the normal ordering -- see `pending_decorations`) lands now.
         // The client itself was already answered at `initial_commit`, with
@@ -6426,6 +8020,104 @@ impl State {
         self.emit_pending();
     }
 
+    /// Window `id`, which has just opened on top, takes neither the keyboard nor the place on
+    /// top from those that had them while the session is locked: what the user types after the
+    /// unlock goes where they were. It goes right below the one on top, and all others stay.
+    fn keep_back_behind_lock(&mut self, id: WindowId, previous: Option<WindowId>) {
+        if !self.session_locked {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.window_manager.focus(previous);
+        }
+        for above in self.window_manager.from_the_top_one(id) {
+            self.raise(above);
+        }
+    }
+
+    /// The decoration preference of a toplevel that is not mapped: parked if
+    /// it never was, its window's if it was.
+    fn opening_decorations(&self, key: crate::wayland::ToplevelKey) -> Option<bool> {
+        match self.wayland.window_for(key) {
+            Some(id) => self.window_manager.get(id)?.client_decorations_requested,
+            None => self.pending_decorations.get(&key).copied().flatten(),
+        }
+    }
+
+    /// Stage the size and state `toplevel` will have once `mapped` has run, so
+    /// that the client's very first buffer is already the right one instead of
+    /// being resized a frame later. That is what it asked for if it was never
+    /// mapped, and its window's if it was.
+    ///
+    /// The size is that of the content, not of the frame.
+    fn stage_opening(&mut self, toplevel: &wlr::Toplevel<'_>) {
+        let key = crate::wayland::ToplevelKey::new(toplevel.id());
+        let window = self
+            .wayland
+            .window_for(key)
+            .and_then(|id| self.window_manager.get(id));
+        let (frame, maximized, fullscreen) = match window {
+            Some(w) => (w.geometry, w.maximized, w.fullscreen),
+            None => {
+                let output = self
+                    .output_for_pointer()
+                    .and_then(|idx| self.outputs.get(&idx));
+                let requested = toplevel.requested();
+                let placeholder = icedtea_contract::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: PLACEHOLDER_SIZE.0,
+                    height: PLACEHOLDER_SIZE.1,
+                };
+                let frame = match output {
+                    Some(output) if requested.fullscreen => output.geometry,
+                    Some(output) if requested.maximized => {
+                        layout::maximized_geometry(output.usable, self.config.appearance.snap_gap)
+                    }
+                    _ => placeholder,
+                };
+                // Without an output `mapped` grants neither.
+                let granted = output.is_some();
+                (
+                    frame,
+                    granted && requested.maximized,
+                    granted && requested.fullscreen,
+                )
+            }
+        };
+        let opening = Opening {
+            frame,
+            app_id: toplevel.app_id().unwrap_or_default(),
+            fullscreen,
+        };
+        self.stage_opening_size(key, &opening);
+        if let Some(runtime) = self.wayland.runtime() {
+            runtime.set_toplevel_maximized(toplevel.id(), maximized);
+            runtime.set_toplevel_fullscreen(toplevel.id(), fullscreen);
+        }
+        self.opening.insert(key, opening);
+    }
+
+    /// Stage the size of what `opening` leaves for the content, which is less
+    /// under a title bar.
+    fn stage_opening_size(&self, key: crate::wayland::ToplevelKey, opening: &Opening) {
+        let requested = self.opening_decorations(key);
+        let ssd = crate::decoration::has_ssd(&opening.app_id, requested, opening.fullscreen);
+        let content = crate::decoration::content_rect(opening.frame, ssd);
+        if let Some(runtime) = self.wayland.runtime() {
+            runtime.set_toplevel_size(key.0, content.width, content.height);
+        }
+    }
+
+    /// [`Self::stage_opening`] again, for a client that changes its mind
+    /// before it maps. Not before its initial commit, when wlroots aborts on a
+    /// configure and `initial_commit` is still to come.
+    fn restage_opening(&mut self, key: crate::wayland::ToplevelKey, toplevel: &wlr::Toplevel<'_>) {
+        if self.opening.contains_key(&key) {
+            self.stage_opening(toplevel);
+        }
+    }
+
     /// A client destroyed its toplevel.
     ///
     /// Named `forget_toplevel` rather than `toplevel_destroyed` (task 8):
@@ -6442,6 +8134,7 @@ impl State {
         // mapping still had a decoration preference parked for it, and
         // nothing else would ever come to collect it.
         self.pending_decorations.remove(&toplevel);
+        self.opening.remove(&toplevel);
         let Some(id) = self.wayland.window_for(toplevel) else {
             return;
         };
@@ -6475,11 +8168,26 @@ impl State {
     /// The topmost model window at `point` (frame space), or `None`.
     ///
     /// The model is the authority on this rather than the scene: the scene
-    /// knows nothing about workspaces or minimization, and `visible_windows`
-    /// is already MRU-ordered, which is a correct topmost-first order for
-    /// click-to-focus (review finding I1).
+    /// knows nothing about workspaces or minimization. It goes by the order
+    /// that the windows are painted in, not by that of focus: with
+    /// `raise_on_focus` off, the focused one may be covered.
     pub fn window_at_point(&self, point: (i32, i32)) -> Option<WindowId> {
         self.window_manager.window_at(point).map(|w| w.id)
+    }
+
+    /// Have the background cover all outputs, which is known once they have a
+    /// mode and changes with them.
+    fn fit_background(&self) {
+        let (Some(rect), Some(rt)) = (self.background, self.wayland.runtime()) else {
+            return;
+        };
+        let areas = || self.outputs.values().map(|output| output.geometry);
+        let left = areas().map(|area| area.x).min().unwrap_or(0);
+        let top = areas().map(|area| area.y).min().unwrap_or(0);
+        let right = areas().map(|area| area.x + area.width).max().unwrap_or(0);
+        let bottom = areas().map(|area| area.y + area.height).max().unwrap_or(0);
+        rt.set_rect_size(rect, right - left, bottom - top);
+        rt.set_rect_position(rect, left, top);
     }
 
     pub fn set_background(&mut self, rect: wlr::RectId) {
@@ -6573,9 +8281,9 @@ impl State {
     /// session unlocks -- the same hole finding F1 closed for
     /// `request_activate` and click-to-focus.
     ///
-    /// Split out of the two handlers, rather than inlined, so the policy has
-    /// one name and one definition. It is deliberately *not* unit tested:
-    /// with no `wlr::Runtime` attached both handlers bottom out in
+    /// Asked in `begin_client_move`/`begin_client_resize` themselves, so that it
+    /// holds for xdg and X11 clients alike. It is deliberately *not* unit tested:
+    /// with no `wlr::Runtime` attached both bottom out in
     /// `begin_client_move`'s own `pointer_position` guard (see its doc's
     /// "finding 6, testing" note), so a unit test can only ever re-state
     /// this one-line predicate back to itself -- it stays green with both
@@ -6740,6 +8448,24 @@ impl State {
 /// without bound.
 const COMMIT_LOG_CAP: usize = 64;
 
+/// For how long the settings app can hold back the shortcuts to record one before the user is
+/// told that something does.
+const RECORDING_TAKES: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The settings app records a shortcut, or has stopped a moment ago.
+struct Recording {
+    /// How long it did, but for the last time.
+    before: std::time::Duration,
+    /// Since when it does, or does not.
+    since: std::time::Instant,
+    is_on: bool,
+    /// Whether a key was pressed with a modifier. Without one it may be mere typing.
+    has_shortcut: bool,
+}
+
+/// A pause that is shorter than this does not end a recording, or a program could make one in time.
+const RECORDING_PAUSES: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl State {
     /// Push one commit-family delivery onto `commit_log`, dropping the
     /// oldest entry past the cap so the log stays bounded over a session.
@@ -6769,207 +8495,76 @@ impl wlr::OutputHandler for State {
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
         };
+        let name = output.name().unwrap_or_default();
+        let saved = self.config.displays.iter().find(|d| d.name == name);
+        let is_disabled = saved.is_some_and(|saved| !saved.enabled);
         // Renderer before enable: the DRM backend's enabling commit needs a
         // framebuffer, which wlroots can only allocate once the output has
         // its renderer/allocator. Nested backends tolerate either order,
         // which is how enable-first survived until the first real-DRM boot.
         if let Err(err) = runtime.init_output(output) {
+            // Nor would it have one later, so it is not known as one that can be lit.
             tracing::error!(?err, "could not give output a renderer");
             return;
         }
+        // Off until it is known to be on.
+        let off = OffOutput {
+            name: name.clone(),
+            why: match is_disabled {
+                true => OffReason::Disabled,
+                false => OffReason::Failed,
+            },
+            told: (0, 0),
+        };
+        self.off_outputs.insert(output.id(), off);
+        self.outputs_changed = true;
 
-        // Apply any persisted `DisplayConfig` for this connector before the
+        // The saved `DisplayConfig` of this connector is applied before the
         // geometry/scene sequence below reads the output's resulting box.
-        // The name (`wlr::Output::name()`) is the stable key the settings
-        // client and this lookup share; `None` (an unnamed output) matches
-        // no persisted entry and takes the default preferred-mode path.
-        let name = output.name().unwrap_or_default();
-        let display_cfg = self
-            .config
-            .displays
-            .iter()
-            .find(|d| d.name == name)
-            .cloned();
-        // The scale actually committed on this output, mirrored into
-        // `OutputSurface::scale` below so the M4 HiDPI DPI-hint export can read
-        // it off the model without a live handler. Every arm that ends in the
-        // preferred-mode default leaves this at the `1.0` identity; only a
-        // successfully-applied persisted config raises it.
-        let mut applied_scale = 1.0f64;
-        match &display_cfg {
-            Some(cfg) if cfg.enabled => {
-                // On ANY setter error the output must not be left dark:
-                // fall back to the preferred mode with wlroots' own auto
-                // layout position, exactly the no-config path.
-                let contract_cfg = icedtea_contract::DisplayConfig::from(cfg.clone());
-                if let Err(err) = Self::apply_display_config(&runtime, output, &contract_cfg) {
-                    tracing::error!(?err, %name, "persisted display config failed; using preferred mode");
-                    if let Err(err) = output.enable_with_preferred_mode() {
-                        tracing::error!(?err, "could not enable output");
-                        return;
-                    }
-                    // A partial apply may have committed a scale/transform
-                    // before the failing setter; reset both to the identity so
-                    // the preferred-mode fallback is a clean default state
-                    // rather than a mix of persisted and preferred values.
-                    if let Err(err) = output.set_scale(1.0) {
-                        tracing::warn!(?err, %name, "could not reset scale on fallback");
-                    }
-                    if let Err(err) = output.set_transform(wlr::Transform::Normal) {
-                        tracing::warn!(?err, %name, "could not reset transform on fallback");
-                    }
-                } else {
-                    // The persisted config committed cleanly, so the scale it
-                    // asked for (guarded the same way `apply_display_config`
-                    // guards it) is what is now live on the output.
-                    applied_scale = Self::guarded_scale(cfg.scale) as f64;
-                }
+        //
+        // One that is saved as disabled stays dark. But the output of a nested or
+        // headless backend, which nobody sees by itself, has no modes to choose
+        // from, and one that never had any cannot be enabled by a client that names
+        // none, as `wlr-randr --on` does: that is lit for a moment.
+        let mut scale = None;
+        if !is_disabled || output.modes().is_empty() {
+            match self.light_output(output, &name) {
+                Ok(lit) => scale = Some(lit),
+                Err(err) => tracing::error!(%err, %name, "could not enable output"),
             }
-            Some(_) if !self.boot_disable_would_strand() => {
-                // Persisted as disabled AND at least one other output is already
-                // LIVE this boot (review finding #1: keyed off `self.outputs`,
-                // not persisted enabled bools), so honoring this cannot strand
-                // the session at zero outputs: honor it and stop.
-                //
-                // Crucially, a disabled output is modeless (`size()` is 0x0 and
-                // `output_layout_box` is `None`), so it must NOT fall through to
-                // the create_output/geometry/scene block below: inserting a 0x0
-                // phantom into `self.outputs` would make it a survivor
-                // candidate for `outputs.keys().min()` and collapse new-window
-                // placement to the origin. Mirror `output_configuration_applied`'s
-                // disabled branch, which likewise keeps disabled heads out of
-                // the active set. Still re-advertise so bound managers see the
-                // new (disabled) head.
-                if let Err(err) = output.disable() {
-                    // Review finding #12: the disable FAILED, so the output is
-                    // physically still enabled. Recording it disabled and
-                    // returning surfaceless would leave an enabled-but-untracked
-                    // output rendering nothing. Instead, give it a valid mode and
-                    // fall through to the geometry/scene block below, tracking it
-                    // as the live output it actually is. Do NOT insert it into
-                    // `disabled_outputs`.
-                    tracing::error!(?err, %name, "could not disable output per persisted config; keeping it live");
-                    if let Err(err) = output.enable_with_preferred_mode() {
-                        tracing::error!(?err, "could not enable output after failed disable");
-                        return;
+        }
+        if is_disabled {
+            // It may be on from before us.
+            match output.disable() {
+                Ok(()) => scale = None,
+                // It is on, then, and has to show something (review finding #12).
+                Err(err) => {
+                    tracing::error!(%err, %name, "could not disable output per persisted config; keeping it live");
+                    if scale.is_none() {
+                        scale = self.light_output(output, &name).ok();
                     }
-                    // fall through (no return): treat as an enabled output.
-                } else {
-                    // Record the id (keyed by the unique `OutputId`, value = its
-                    // connector name) so a later re-enable
-                    // (`output_configuration_applied`, which is handed no id) can
-                    // recover it and rehydrate the output into the active set. Do
-                    // NOT create a surface / add to `self.outputs` -- it stays out
-                    // of the active set exactly as the doc above requires.
-                    self.disabled_outputs.insert(output.id(), name.clone());
-                    runtime.update_output_manager_state();
-                    return;
-                }
-            }
-            Some(_) => {
-                // Persisted as disabled, but honoring it would leave ZERO active
-                // outputs (`self.outputs` is empty -> `outputs.keys().min()` is
-                // `None` -> window placement/migrate/reclaim early-return -> a
-                // black screen with no way to recover, review findings #1/#5).
-                // This fires for an all-disabled persisted config AND for the
-                // undocked-laptop case where the only present connector is the
-                // persisted-disabled one and the persisted-enabled peer is
-                // absent. Treat it as a config that cannot be honored and enable
-                // this output with its preferred mode instead, falling through to
-                // the geometry/scene block below like the `None` arm.
-                // `output_configuration_applied`'s interactive path has its own
-                // last-output guard for the live-reconfigure case.
-                tracing::warn!(
-                    %name,
-                    "honoring persisted disable would leave zero active outputs; enabling this output to avoid a black screen with no recovery"
-                );
-                if let Err(err) = output.enable_with_preferred_mode() {
-                    tracing::error!(?err, "could not enable output");
-                    return;
-                }
-            }
-            None => {
-                if let Err(err) = output.enable_with_preferred_mode() {
-                    tracing::error!(?err, "could not enable output");
-                    return;
                 }
             }
         }
+        let Some(scale) = scale else {
+            // It has no box, and stays out of the active set: a 0x0 phantom there
+            // would take new windows. See `settle_stand_in` for if it is the only one.
+            self.tell_outputs(&runtime);
+            return;
+        };
 
         let (width, height) = output.size();
-        // `next_output_index` is a monotonic counter, not `outputs.len()`
-        // (review finding M2): `len()` recomputes the same index a
-        // just-removed output had the moment a new one is added, colliding
-        // with whatever the model (or a client-facing consumer) still
-        // remembers about the old one.
-        let index = self.next_output_index;
-        self.next_output_index += 1;
-        // The layout box is the output's real position (and, once placed,
-        // its mode-derived size) in the shared multi-output coordinate
-        // space; a `None` -- the output not yet in the layout, or a
-        // 0x0-mode output, see `output_layout_box`'s own doc -- falls back
-        // to the single-output-at-origin behavior this replaced.
-        let geometry = runtime
-            .output_layout_box(output.id())
-            .map(|(x, y, w, h)| icedtea_contract::Rectangle {
-                x,
-                y,
-                width: w,
-                height: h,
-            })
-            .unwrap_or(icedtea_contract::Rectangle {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            });
-        self.create_output(index, geometry);
-        // Record the connector name so the applied-config handler can map an
-        // `AppliedHead` back to this index and `destroyed`/persist can look
-        // it up (see `OutputSurface::name`), and the committed scale so the M4
-        // HiDPI DPI-hint export can read it (see `OutputSurface::scale`).
-        if let Some(surface) = self.outputs.get_mut(&index) {
-            surface.name = name;
-            surface.scale = applied_scale;
-        }
-        self.output_ids.insert(output.id(), index);
-        // A new output needs its own wallpaper node (if a decode has
-        // already landed) at this output's own size -- nothing else calls
-        // `sync_wallpaper_nodes` when the output set grows.
-        self.sync_wallpaper_nodes();
-
-        // The background covers the whole output. Sized here rather than at
-        // creation because the mode is not known until now.
-        if let Some(rect) = self.background {
-            runtime.set_rect_size(rect, width, height);
-            runtime.set_rect_position(rect, 0, 0);
-        }
-
-        // Existing windows (there are none at boot, but a hotplugged output
-        // is the same code path) need their geometry pushed at the new size.
-        self.sync_scene();
-        self.emit_pending();
-
-        // Review finding M5b: a layer surface announced before any output
-        // existed (parked under the `NO_OUTPUT` sentinel), or left behind
-        // by an output `destroyed` with no survivor at the time, gets its
-        // first (or next) real home and configure the moment any output
-        // -- this one -- exists.
-        self.resolve_orphaned_layers();
-
-        // Review finding I1: nothing else owns the first frame -- it used to
-        // arrive only incidentally, whenever the background rect's own
-        // damage happened to trigger one. `schedule_frame` (public since
-        // 0.20.1) asks wlroots to fire `OutputHandler::frame` for this
-        // output on its own, so a freshly enabled output that draws nothing
-        // still gets a `frame` callback and a first commit.
-        output.schedule_frame();
-
-        // Re-advertise the manager state so every bound
-        // `zwlr_output_manager_v1` client sees the new head (and any layout
-        // shift the connect caused) with a bumped serial. A no-op when no
-        // manager was created (`lib.rs::run` degrades gracefully).
-        runtime.update_output_manager_state();
+        let fallback = icedtea_contract::Rectangle {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        self.adopt_output(&runtime, output.id(), name, scale, fallback);
+        // It needs its own wallpaper node, the windows and panels that had no
+        // output (review finding M5b) come to it, and every client of the
+        // output manager is to see it.
+        self.settle_outputs(&runtime);
 
         // M7: refresh the input mirrors against the new output set. The
         // cursor<->layout attachment itself is crate-owned (`create_seat`
@@ -7103,62 +8698,53 @@ impl wlr::OutputHandler for State {
                 }
             }
         }
+        // It would show what is not to be seen. It is asked for again once locked.
+        if self.lock_is_missing() {
+            return;
+        }
         let Some(runtime) = self.wayland.runtime() else {
             return;
         };
+        let stuck = self.stuck_output_for_test.lock();
+        if stuck.is_ok_and(|stuck| stuck.is_some() && stuck.as_deref() == output.name().as_deref())
+        {
+            return;
+        }
         // A rejected commit is routine — wlroots rejects one when nothing
         // changed — so it is logged at debug and never escalated.
-        if let Err(err) = runtime.commit_output(output) {
-            tracing::debug!(?err, "scene commit rejected");
+        match runtime.commit_output(output) {
+            Ok(_) => self.output_painted(output.id()),
+            Err(err) => tracing::debug!(?err, "scene commit rejected"),
         }
     }
 
     fn destroyed(&mut self, id: wlr::OutputId) {
-        // A disabled output (tracked only in `disabled_outputs`, never in
-        // `output_ids`/`outputs`) can be unplugged too. `destroyed` gets only
-        // the id; the map is keyed by that id now (review finding #15), so a
-        // single `remove` drops the entry -- otherwise a stale id mapping would
-        // outlive the physical output and a reconnected connector reusing the
-        // name could rehydrate a dead id.
-        self.disabled_outputs.remove(&id);
-        // The commit-observation record covers exactly the live set: drop the
-        // dead id's entry (if any) with the rest of its model state rather
-        // than leaking one entry per unplugged output.
-        self.last_commit.remove(&id);
-        self.last_damage.remove(&id);
-        self.last_request.remove(&id);
-        self.commit_log.retain(|(oid, _)| *oid != id);
-        self.damage_log.retain(|(oid, _)| *oid != id);
+        // One that is off can be unplugged too. A reconnected connector of the
+        // same name must not find the dead id.
+        let off = self.off_outputs.remove(&id);
+        let mut name = off.map(|off| off.name);
+        self.outputs_changed = true;
+        self.stand_in.retain(|other| *other != id);
+        self.forget_commits(id);
         // `remove` on an unknown id, not indexing: this can name an output
         // this handler was never told about (see the library's own docs), and
         // a panic here aborts.
-        if let Some(index) = self.output_ids.remove(&id) {
-            if let Some(dead) = self.outputs.remove(&index) {
-                // Every window whose frame center sat on the dead output
-                // moves onto the survivor before anything else notices the
-                // output is gone.
-                self.migrate_windows_from(dead.geometry);
-            }
-            // The gone output's wallpaper node (if any) must go with it --
-            // nothing else calls `sync_wallpaper_nodes` when the output set
-            // shrinks, and a stale node would otherwise sit in the scene
-            // pointing at nothing.
-            self.sync_wallpaper_nodes();
-
-            // Review finding M5a: every layer surface `entry.output ==
-            // index` owned is now orphaned exactly like `dead`'s windows
-            // were -- re-home them onto a survivor (or leave them parked,
-            // with no survivor, for `resolve_orphaned_layers`'s own doc's
-            // self-heal via the next `new_output`) so a bar on an
-            // undocked external display keeps being configured instead of
-            // going silent forever.
-            self.resolve_orphaned_layers();
+        if let Some(index) = self.output_ids.remove(&id)
+            && let Some(dead) = self.outputs.remove(&index)
+        {
+            self.output_is_gone(&dead);
+            name = Some(dead.name);
         }
-        // Re-advertise even when the id was unknown-to-us: the output is gone
-        // from wlroots' layout regardless, and a bound manager client must
-        // see the shrunk head set. A no-op when no manager exists.
-        if let Some(runtime) = self.wayland.runtime() {
-            runtime.update_output_manager_state();
+        if let Some(name) = name
+            && !self.config.displays.iter().any(|saved| saved.name == name)
+        {
+            self.arrangement.forget(&name);
+        }
+        // Its panels and windows go to one that is left, and so do those that come next. Even
+        // when the id was unknown to us: the output is gone from wlroots' layout regardless,
+        // and a bound manager client must see the shrunk head set.
+        if let Some(runtime) = self.wayland.runtime().cloned() {
+            self.settle_outputs(&runtime);
         }
     }
 
@@ -7173,6 +8759,13 @@ impl wlr::OutputHandler for State {
             return;
         };
 
+        let asked = self.asked(&runtime, &heads);
+        let has_moved = self.arrangement.ask(&asked);
+        let is_moved = |name: &str| {
+            let asked = asked.iter().find(|asked| asked.name == name);
+            has_moved && asked.is_some_and(Asked::is_moved)
+        };
+
         // Review finding #5 (interactive guard): whether any head in THIS
         // batch is being enabled. A disable that would empty `self.outputs` is
         // only safe to honor when some other head in the same atomic apply is
@@ -7180,13 +8773,23 @@ impl wlr::OutputHandler for State {
         // thing standing between the session and an unrecoverable black screen.
         let batch_enables = heads.iter().any(|h| h.enabled);
 
-        // Review finding #6: connector names whose disable we REFUSED below
-        // (kept the output live). Their `AppliedHead` reports enabled=false with
-        // a 0x0 mode, so persisting it would both flip the record to disabled
-        // and wipe the saved mode/scale/transform/position. We skip them in the
-        // upsert instead, leaving their existing (enabled, full-mode) persisted
-        // entry untouched.
-        let mut refused_disables: Vec<String> = Vec::new();
+        // A client has to say something of every output, so it repeats what is told of those
+        // that it does not mean. So what is stored are the heads that say something new of
+        // what is on now. If none does, that is what the client means: keep it all like this.
+        // But not before it is known what was saved: what is on now is not what it was meant
+        // to be then.
+        let mut stored: Vec<&str> = heads
+            .iter()
+            .filter(|head| {
+                self.is_news(&runtime, head) || head.name.as_deref().is_some_and(is_moved)
+            })
+            .filter_map(|head| head.name.as_deref())
+            .collect();
+        let keeps_all =
+            stored.is_empty() && !asked.iter().any(Asked::is_moved) && self.displays_loaded;
+        if keeps_all {
+            stored = heads.iter().filter_map(|h| h.name.as_deref()).collect();
+        }
 
         for head in &heads {
             let Some(head_name) = head.name.as_deref() else {
@@ -7201,58 +8804,30 @@ impl wlr::OutputHandler for State {
             {
                 Some(index) => index,
                 None => {
-                    // Not in the active set. If this head is being ENABLED and
-                    // we still track it as a disabled output (found by name ->
-                    // its unique id), rehydrate it: a fresh index + surface,
-                    // its id re-mapped, and drop it from `disabled_outputs`. It
-                    // then rides the geometry/arrange/scene sequence after this
-                    // loop like any enabled head. If the name is in neither map
-                    // there is nothing we can do without an id -- skip it.
-                    if head.enabled
-                        && let Some(oid) = self.take_disabled_output(head_name)
-                    {
-                        let index = self.next_output_index;
-                        self.next_output_index += 1;
-                        let geometry = runtime
-                            .output_layout_box(oid)
-                            .map(|(x, y, w, h)| icedtea_contract::Rectangle {
-                                x,
-                                y,
-                                width: w,
-                                height: h,
-                            })
-                            .or_else(|| {
-                                (head.width > 0 && head.height > 0).then_some(
-                                    icedtea_contract::Rectangle {
-                                        x: head.x,
-                                        y: head.y,
-                                        width: head.width,
-                                        height: head.height,
-                                    },
-                                )
-                            })
-                            .unwrap_or(icedtea_contract::Rectangle {
-                                x: 0,
-                                y: 0,
-                                width: 1920,
-                                height: 1080,
-                            });
-                        self.create_output(index, geometry);
-                        if let Some(surface) = self.outputs.get_mut(&index) {
-                            surface.name = head_name.to_string();
+                    // It was off. If it is being enabled, `wlr` has lit it: take
+                    // it in. If not, it stays off. It may only be powered off, and is
+                    // disabled from now on if that is what the client means.
+                    if !head.enabled {
+                        let mut off = self.off_outputs.values_mut();
+                        let off = off.find(|off| off.name == head_name);
+                        if let Some(off) = off.filter(|_| keeps_all) {
+                            off.why = OffReason::Disabled;
                         }
-                        self.output_ids.insert(oid, index);
-                        // First-frame parity with `new_output` (review finding
-                        // #13): `new_output` calls `output.schedule_frame()`
-                        // (review finding I1) so a freshly enabled output that
-                        // draws nothing still gets a `frame` callback and a
-                        // first commit. This rehydrate branch has only the
-                        // re-mapped `oid`, so use the id-keyed
-                        // `Runtime::schedule_frame` sibling to give the
-                        // re-enabled output the same one-time kick rather than
-                        // leaving it blank until some incidental damage repaints
-                        // it.
-                        let _ = runtime.schedule_frame(oid);
+                    } else if let Some(oid) = self.take_disabled_output(head_name) {
+                        let has_mode = head.width > 0 && head.height > 0;
+                        let (width, height) = match has_mode {
+                            true => (head.width, head.height),
+                            false => (1920, 1080),
+                        };
+                        let fallback = icedtea_contract::Rectangle {
+                            x: head.x,
+                            y: head.y,
+                            width,
+                            height,
+                        };
+                        let scale = f64::from(head.scale);
+                        let name = head_name.to_string();
+                        self.adopt_output(&runtime, oid, name, scale, fallback);
                     }
                     continue;
                 }
@@ -7261,6 +8836,14 @@ impl wlr::OutputHandler for State {
             let old_geometry = self.outputs.get(&index).map(|o| o.geometry);
 
             if head.enabled {
+                let mut stand_in = self.stand_in.iter().copied();
+                if let Some(id) = stand_in.find(|id| self.output_ids.get(id) == Some(&index)) {
+                    if !stored.contains(&head_name) {
+                        continue;
+                    }
+                    // The user wants it like this, and so wants it.
+                    self.stand_in.retain(|other| *other != id);
+                }
                 // Re-derive from the layout box wlroots just committed; fall
                 // back to the head's own reported mode/position, then to the
                 // prior box, so the output is never collapsed to nothing.
@@ -7288,16 +8871,14 @@ impl wlr::OutputHandler for State {
                     .or(old_geometry);
                 if let (Some(surface), Some(geometry)) = (self.outputs.get_mut(&index), geometry) {
                     surface.geometry = geometry;
+                    surface.scale = f64::from(head.scale);
                     // `arrange_layers`/exclusive zones recompute `usable`;
                     // reset it to the full box for now, exactly as a fresh
                     // `create_output` does.
                     surface.usable = geometry;
                 }
-                // A shrunken output can strand windows -- but `reclaim` judges
-                // containment against `self.outputs`, whose LATER heads still
-                // hold their pre-apply geometry until this loop reaches them
-                // (review finding #10). So it runs exactly once, after the
-                // whole batch has been re-derived, not per enabled head here.
+                // The windows follow once the whole batch has been re-derived
+                // (review finding #10), not per enabled head here.
             } else {
                 // Disabled. Guard (review finding #5): never let a config
                 // empty the active set. Refuse this disable when it would drop
@@ -7305,8 +8886,7 @@ impl wlr::OutputHandler for State {
                 // apply is enabling to replace it -- an empty `self.outputs`
                 // collapses window placement/migrate/reclaim to an early return
                 // and leaves a black screen with no way to recover. The head
-                // simply stays active; the persisted (disabled) record is
-                // caught again by `new_output`'s all-disabled boot guard.
+                // is lit again: `wlr` has switched it off by now.
                 if self.disable_would_strand_session(index, batch_enables) {
                     tracing::warn!(
                         %head_name,
@@ -7316,80 +8896,62 @@ impl wlr::OutputHandler for State {
                     // not record enabled=false (0x0 mode) for the output we just
                     // kept live -- that would lose its saved mode/scale/
                     // transform/position on the next boot.
-                    refused_disables.push(head_name.to_string());
+                    stored.retain(|name| *name != head_name);
+                    if let Some(id) = self.relight_output(&runtime, index, head_name) {
+                        let why = match self.stand_in.contains(&id) {
+                            true => OffReason::Disabled,
+                            false => OffReason::Failed,
+                        };
+                        self.output_went_off(id, head_name.to_string(), why);
+                        // Have it tried again.
+                        self.outputs_changed = true;
+                    }
                     continue;
                 }
-                // Drop it from the active set (mirroring `destroyed`) and
-                // migrate its windows onto a survivor. Before dropping the id,
-                // record it keyed by that id (value = this head's name) in
-                // `disabled_outputs` so a later re-enable (handed no id) can
-                // rehydrate it -- see that map's doc and the enable branch
-                // above.
-                self.outputs.remove(&index);
-                if let Some(oid) = self
-                    .output_ids
-                    .iter()
-                    .find(|(_, i)| **i == index)
-                    .map(|(id, _)| *id)
-                {
-                    self.disabled_outputs.insert(oid, head_name.to_string());
-                    self.output_ids.remove(&oid);
-                }
-                if let Some(old) = old_geometry {
-                    self.migrate_windows_from(old);
+                let found = self.output_ids.iter().find(|(_, i)| **i == index);
+                if let Some(id) = found.map(|(id, _)| *id) {
+                    self.output_went_off(id, head_name.to_string(), OffReason::Disabled);
                 }
             }
         }
 
-        // Now that EVERY head has been re-derived (review finding #10), re-home
-        // windows stranded off every output's box exactly once, judging
-        // containment against the fully-updated `self.outputs` rather than a
-        // half-updated one. Running it per enabled head inside the loop judged
-        // against later heads' stale pre-apply geometry.
-        self.reclaim_offscreen_windows();
-
-        // Recompute panel exclusive zones and maximized-window rects against
-        // the re-derived geometry. `resolve_orphaned_layers` below early-returns
-        // when nothing was orphaned, so a pure reposition/resize (which orphans
-        // no layer) would otherwise leave `usable` stuck at the full box and
-        // exclusive zones / maximized windows stale. Mirrors the
-        // create_output -> arrange_layers -> sync sequence `new_output` runs.
-        self.arrange_layers();
-
-        // Re-run the scene sequence a hotplug runs, so windows and layers
-        // settle onto the re-derived geometry.
-        self.sync_wallpaper_nodes();
-        self.sync_scene();
-        self.emit_pending();
-        self.resolve_orphaned_layers();
-
-        // Persist: upsert each applied head into `config.displays`, then
-        // write off-loop. Review finding #6: skip any head whose disable we
-        // refused -- persisting its enabled=false/0x0 record would corrupt the
-        // saved config; its existing (enabled, full-mode) entry is left intact.
+        // Persist: upsert these heads into `config.displays`, then write off-loop.
+        let is_stored = |head: &wlr::AppliedHead| {
+            let name = head.name.as_deref();
+            name.is_some_and(|name| stored.contains(&name))
+        };
         let heads_to_persist: Vec<wlr::AppliedHead> = heads
             .iter()
-            .filter(|h| match h.name.as_deref() {
-                Some(name) => !refused_disables.iter().any(|r| r == name),
-                None => true,
-            })
+            .filter(|head| is_stored(head))
             .cloned()
             .collect();
         self.upsert_displays_from_heads(&heads_to_persist);
-        self.spawn_config_save();
+        let mut saved: Vec<String> = stored.iter().map(|name| (*name).to_string()).collect();
+        if !self.displays_loaded {
+            // A tool may insist on what it wants whenever it is told of anything else.
+            let is_again = self.asked_unread.last().is_some_and(|last| {
+                let what = |it: &Asked| (it.name.clone(), it.size, it.place);
+                last.iter().map(what).eq(asked.iter().map(what))
+            });
+            if asked.iter().any(Asked::is_moved) && !is_again {
+                self.asked_unread.push(asked);
+            }
+        } else if !stored.is_empty() {
+            saved.extend(self.save_the_others(&runtime, &heads));
+            saved.extend(self.save_places(&asked));
+        }
+        self.spawn_config_save(&saved);
 
-        // The trait doc REQUIRES this once the layout is settled and
-        // persisted, so other bound managers see the fresh state + serial.
-        runtime.update_output_manager_state();
+        // Now that every head has been re-derived (review finding #10).
+        self.settle_outputs(&runtime);
     }
 
     /// A client requested an output power mode: power the output off
     /// ([`wlr::PowerMode::Off`]) or back on ([`wlr::PowerMode::On`]).
     /// Off mirrors `output_configuration_applied`'s disable branch for this
-    /// id (model-side only: drop from the active set, record in
-    /// `disabled_outputs` keyed by id, migrate windows, run the settle
-    /// sequence); On mirrors its re-enable path via `take_disabled_output`
-    /// by connector name, rehydrating the output into the active set. The
+    /// id. On lights what was powered off, or could not be lit before, and not
+    /// what the user disabled: that idle tools power on every output they know of
+    /// is not the user's wish. The
     /// strand guard is honored with `batch_enables = false`: a lone power
     /// request names no batch enabling to replace the output, so powering
     /// off the last active output is refused exactly like the interactive
@@ -7414,7 +8976,6 @@ impl wlr::OutputHandler for State {
                     return;
                 };
                 let head_name = surface.name.clone();
-                let old_geometry = surface.geometry;
                 if self.disable_would_strand_session(index, false) {
                     tracing::warn!(
                         %head_name,
@@ -7422,81 +8983,35 @@ impl wlr::OutputHandler for State {
                     );
                     return;
                 }
-                self.outputs.remove(&index);
-                self.disabled_outputs.insert(output, head_name);
-                self.output_ids.remove(&output);
-                // The observation record covers exactly the live set: drop
-                // the victim id's entries with the rest of its model state,
-                // mirroring `destroyed`, rather than leaking one entry per
-                // powered-off output. (The power test sources the victim id
-                // from `last_commit` *before* Off, so this pruning does not
-                // disturb it.)
-                self.last_commit.remove(&output);
-                self.last_damage.remove(&output);
-                self.last_request.remove(&output);
-                self.commit_log.retain(|(oid, _)| *oid != output);
-                self.damage_log.retain(|(oid, _)| *oid != output);
-                self.migrate_windows_from(old_geometry);
-                // Settle exactly as `output_configuration_applied` does
-                // after its batch: reclaim, exclusive zones, scene,
-                // re-advertise.
-                self.reclaim_offscreen_windows();
-                self.arrange_layers();
-                self.sync_wallpaper_nodes();
-                self.sync_scene();
-                self.emit_pending();
-                self.resolve_orphaned_layers();
-                runtime.update_output_manager_state();
+                // `wlr` only passes the request on.
+                if let Some(Err(err)) = runtime.output(output).map(|out| out.disable()) {
+                    tracing::error!(%err, %head_name, "cannot power off the output");
+                    return;
+                }
+                self.output_went_off(output, head_name, OffReason::PoweredOff);
+                self.settle_outputs(&runtime);
             }
             wlr::PowerMode::On => {
                 let Some(runtime) = self.wayland.runtime().cloned() else {
                     return;
                 };
-                // An id that is not currently disabled has nothing to
-                // re-enable. `take_disabled_output`'s `None` covers both the
-                // no-match and the ambiguous same-name case (which it already
-                // warned about) -- either way there is nothing safe to
-                // rehydrate.
-                let Some(head_name) = self.disabled_outputs.get(&output).cloned() else {
+                let Some(OffOutput { name, why, .. }) = self.off_outputs.get(&output).cloned()
+                else {
                     return;
                 };
-                let Some(oid) = self.take_disabled_output(&head_name) else {
+                if why == OffReason::Disabled {
+                    tracing::info!(%name, "not powering on an output that the user disabled");
                     return;
-                };
-                let index = self.next_output_index;
-                self.next_output_index += 1;
-                // No `AppliedHead` here, so the head-dims middle fallback the
-                // applied path uses is unavailable: layout box straight to
-                // the same 1920x1080 last resort.
-                let geometry = runtime
-                    .output_layout_box(oid)
-                    .map(|(x, y, w, h)| icedtea_contract::Rectangle {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    })
-                    .unwrap_or(icedtea_contract::Rectangle {
-                        x: 0,
-                        y: 0,
-                        width: 1920,
-                        height: 1080,
-                    });
-                self.create_output(index, geometry);
-                if let Some(surface) = self.outputs.get_mut(&index) {
-                    surface.name = head_name;
                 }
-                self.output_ids.insert(oid, index);
-                // First-frame parity with `new_output`, as the applied
-                // path's rehydrate branch does.
-                let _ = runtime.schedule_frame(oid);
-                self.reclaim_offscreen_windows();
-                self.arrange_layers();
-                self.sync_wallpaper_nodes();
-                self.sync_scene();
-                self.emit_pending();
-                self.resolve_orphaned_layers();
-                runtime.update_output_manager_state();
+                match self.light_and_adopt(&runtime, output, &name) {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => {
+                        tracing::error!(%err, %name, "cannot power on the output");
+                        return;
+                    }
+                    None => return,
+                }
+                self.settle_outputs(&runtime);
             }
             _ => {}
         }
@@ -7521,6 +9036,11 @@ impl wlr::OutputHandler for State {
     ) {
         self.last_commit.insert(output.id(), (fields, when));
         self.record_commit(output.id(), CommitEvent::Commit { fields, when });
+        if fields.contains(wlr::CommittedFields::MODE)
+            || fields.contains(wlr::CommittedFields::TRANSFORM)
+        {
+            self.reshaped.push(output.id());
+        }
         if !fields.contains(wlr::CommittedFields::MODE) {
             return;
         }
@@ -7559,17 +9079,11 @@ impl wlr::OutputHandler for State {
         // Mirror the settle sequence `output_configuration_applied` runs
         // after re-deriving: a mode change can shrink an output and strand
         // windows, so reclaim against the fully-updated geometry, recompute
-        // exclusive zones, and re-run the scene sequence a hotplug runs.
-        self.reclaim_offscreen_windows();
-        self.arrange_layers();
-        self.sync_wallpaper_nodes();
-        self.sync_scene();
-        self.emit_pending();
-        self.resolve_orphaned_layers();
-        // The layout moved under a live output: re-advertise so bound
-        // managers see the fresh state, as the applied-config handler does
-        // once its own layout is settled.
-        runtime.update_output_manager_state();
+        // exclusive zones, and re-run the scene sequence a hotplug runs. The other outputs are
+        // looked at once this turn is over: this may be a part of what a client applies, and
+        // where they are is yet to be compared to what clients were told before.
+        self.outputs_moved = true;
+        self.fit_outputs();
     }
 
     /// An output state is about to commit: record the staged-field mask plus
@@ -7663,13 +9177,43 @@ impl wlr::FdHandler for State {
         if Some(source) == self.wallpaper_wake_source {
             let _ = rustix::io::read(fd, &mut buf);
             self.drain_wallpaper();
+            return;
         }
+        if Some(source) == self.icon_wake_source {
+            let _ = rustix::io::read(fd, &mut buf);
+            self.drain_title_icons();
+        }
+        if self.lock_screen.is_timer(source) {
+            let _ = rustix::io::read(fd, &mut buf);
+            self.lock_timer_fired();
+        }
+    }
+}
+
+impl State {
+    /// Whether this compositor was to come up locked and did not.
+    pub(crate) fn lock_is_missing(&self) -> bool {
+        self.lock_screen.boot_lock_is_missing()
     }
 }
 
 impl wlr::LoopHandler for State {
     fn should_stop(&mut self) -> bool {
         self.turns += 1;
+        // The request was the first thing the loop had to serve. No client got
+        // to do anything yet, and none may.
+        if self.lock_is_missing() {
+            return true;
+        }
+        #[cfg(test)]
+        if !self.output_ids.is_empty()
+            && let Some(then) = self.in_loop.take()
+        {
+            then(self);
+        }
+        self.reshaped.clear();
+        self.follow_moved_outputs();
+        self.settle_stand_in();
         // Not called from C — this is the one handler that may panic safely —
         // but it is still not a place to. `fd_ready`'s `cmd_wake_source` and
         // `config_reload_wake_source` arms above are what actually pull the
@@ -7685,11 +9229,25 @@ impl wlr::LoopHandler for State {
         // result that arrived while something unrelated woke the loop must
         // not sit past this turn just because it wasn't *this* wake source.
         self.drain_wallpaper();
+        self.drain_title_icons();
+        self.tell_of_inhibitors();
         self.quitting
     }
 }
 
 impl wlr::ToplevelHandler for State {
+    fn surface_mapped(&mut self, id: wlr::SurfaceId) {
+        self.lock_surface_mapped(id);
+    }
+
+    fn surface_unmapped(&mut self, id: wlr::SurfaceId) {
+        self.lock_surface_gone(id);
+    }
+
+    fn surface_destroyed(&mut self, id: wlr::SurfaceId) {
+        self.lock_surface_gone(id);
+    }
+
     fn new_toplevel(&mut self, toplevel: &wlr::Toplevel<'_>) {
         // Nothing is created in the model yet: at this point the client has
         // sent no buffer and no size, and it may never map at all. The model
@@ -7700,18 +9258,8 @@ impl wlr::ToplevelHandler for State {
     }
 
     fn initial_commit(&mut self, toplevel: &wlr::Toplevel<'_>) {
-        // xdg-shell requires a configure here. Staging the model's
-        // placeholder size means the client's very first buffer is already
-        // the right size, rather than being resized one frame later --
-        // except the size the client must be told is the *content* size,
-        // not the model's frame size: `mapped`/`new_toplevel` hasn't run
-        // yet, so there is no model window and no `client_decorations_requested`
-        // to read, but a window's default SSD-or-not answer only depends on
-        // `app_id` (`decoration::has_ssd`'s `requested: None` case), which
-        // `Toplevel::app_id` already has at this point. Skipping
-        // `content_rect` here would configure a default (SSD) window's
-        // client one `TITLE_BAR_HEIGHT` too tall -- the exact one-frame-late
-        // resize this comment already claims not to have.
+        // xdg-shell requires a configure here; `stage_opening` has what is in
+        // it.
         let key = crate::wayland::ToplevelKey::new(toplevel.id());
         let app_id = toplevel.app_id().unwrap_or_default();
         // Review finding L1: this is also the first -- and only -- moment
@@ -7724,7 +9272,7 @@ impl wlr::ToplevelHandler for State {
         // an earlier `set_decoration_mode` is staged rather than sent, and
         // staging is last-write-wins, so this overwrites the provisional
         // answer instead of adding a second configure after it.
-        let requested = self.pending_decorations.get(&key).copied().flatten();
+        let requested = self.opening_decorations(key);
         let ssd = crate::decoration::has_ssd(&app_id, requested, false);
         self.wayland.set_decoration_mode(
             key,
@@ -7734,22 +9282,13 @@ impl wlr::ToplevelHandler for State {
                 wlr::DecorationMode::ClientSide
             },
         );
-        let Some(runtime) = self.wayland.runtime() else {
-            return;
-        };
-        let placeholder = icedtea_contract::Rectangle {
-            x: 0,
-            y: 0,
-            width: PLACEHOLDER_SIZE.0,
-            height: PLACEHOLDER_SIZE.1,
-        };
-        let content = crate::decoration::content_rect(placeholder, ssd);
-        runtime.set_toplevel_size(toplevel.id(), content.width, content.height);
+        self.stage_opening(toplevel);
     }
 
     fn mapped(&mut self, toplevel: &wlr::Toplevel<'_>) {
         let id = toplevel.id();
         let key = crate::wayland::ToplevelKey::new(id);
+        self.opening.remove(&key);
         if let Some(window_id) = self.wayland.window_for(key) {
             // Remapped after an unmap: the model row survived, so this is a
             // visibility change rather than a new window. Task 14: the
@@ -7759,7 +9298,17 @@ impl wlr::ToplevelHandler for State {
             tracing::info!(?id, ?window_id, "toplevel remapped");
             self.window_manager.set_mapped(window_id, true);
             self.sync_window_to_scene(window_id);
+            let was = self.window_manager.get(window_id).map(|w| w.geometry);
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
+            let is = self.window_manager.get(window_id).map(|w| w.geometry);
+            // One that is no larger stays where the user has put it.
+            if let (Some(was), Some(is)) = (was, is)
+                && (is.width > was.width || is.height > was.height)
+            {
+                let on = self.output_for_window(was);
+                let usable = on.and_then(|on| self.outputs.get(&on)).map(|on| on.usable);
+                self.fit_on_output(window_id, usable);
+            }
             self.emit_pending();
             return;
         }
@@ -7768,13 +9317,27 @@ impl wlr::ToplevelHandler for State {
         let pid = toplevel.pid().unwrap_or(0);
         tracing::info!(?id, %app_id, %title, pid, "toplevel mapped");
         self.new_toplevel(key, &app_id, &title, pid);
+        // What the client asked for before there was a window to do it to.
+        // First of all, while the window's size is still the one it was
+        // placed with: that is the one it goes back to. And maximized before
+        // fullscreen, which goes back to that in turn.
+        let requested = toplevel.requested();
+        // It starts like that, also behind the lock: it was configured so.
+        let window = self.wayland.window_for(key);
+        if let Some(window_id) = window.filter(|_| requested.maximized) {
+            self.set_maximized_target(window_id, true);
+        }
+        if let Some(window_id) = window.filter(|_| requested.fullscreen) {
+            self.set_fullscreen_target(window_id, true);
+        }
         // The map commit is the client's answer to the initial configure,
         // already acked, and an idle client may not commit again: frame
         // what it mapped with now. The configure `new_toplevel` just
         // scheduled has not gone out yet, so the reframe's size replaces
         // it rather than following it.
-        if let Some(window_id) = self.wayland.window_for(key) {
+        if let Some(window_id) = window {
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
+            self.fit_on_output(window_id, self.usable_geo_for_pointer());
         }
     }
 
@@ -7849,6 +9412,7 @@ impl wlr::ToplevelHandler for State {
             // request gets a configure" contract is honored either way.
             // Nothing to do here.
         }
+        self.restage_opening(key, toplevel);
     }
 
     fn request_fullscreen(&mut self, toplevel: &wlr::Toplevel<'_>, fullscreen: bool) {
@@ -7857,10 +9421,11 @@ impl wlr::ToplevelHandler for State {
             // Same contract as `request_maximize` above: dispatch already
             // answers with a bare configure when the model didn't change.
         }
+        self.restage_opening(key, toplevel);
     }
 
-    /// Re-review: gated on the lock, like `request_activate` and the F1
-    /// click-to-focus path. `begin_client_move` runs both
+    /// Re-review: gated on the lock in `begin_client_move`, like
+    /// `request_activate` and the F1 click-to-focus path. That one runs both
     /// `WindowManager::focus` and `sync_focus_change`, so an
     /// `xdg_toplevel.move` arriving from a background client behind the lock
     /// screen would re-pick who owns the keyboard the instant the session
@@ -7871,19 +9436,12 @@ impl wlr::ToplevelHandler for State {
     /// `a_locked_session_refuses_a_client_move_request` (in
     /// `compositor/tests/compat_protocols.rs`), which drives this handler
     /// from a real client holding a real implicit pointer grab. Deleting the
-    /// gate below turns it red. The
+    /// gate there turns it red. The
     /// `client_grab_requests_allowed`-only unit test could not: with no
     /// runtime attached, `begin_client_move` returns at its
     /// `pointer_pressed`/`runtime()`/`window_at_point` guards long before
     /// `focus`, so a unit test cannot tell a refusal from those.
     fn request_move(&mut self, id: wlr::ToplevelId) {
-        if !self.client_grab_requests_allowed() {
-            tracing::debug!(
-                ?id,
-                "refusing a client move request while the session is locked"
-            );
-            return;
-        }
         let key = crate::wayland::ToplevelKey::new(id);
         let Some(window_id) = self.wayland.window_for(key) else {
             return;
@@ -7891,15 +9449,6 @@ impl wlr::ToplevelHandler for State {
         self.begin_client_move(window_id);
     }
 
-    /// Locked-session gate, for the same reason as `Self::request_move`.
-    ///
-    /// The reason is *nearly* the same: `begin_client_resize` does not
-    /// focus, it only starts a `ResizeMachine` grab. What a hidden client
-    /// gains without this gate is therefore the geometry, not the keyboard
-    /// -- it resizes itself behind the lock screen off pointer motion the
-    /// user believes the lock surface is consuming.
-    /// `a_locked_session_refuses_a_client_resize_request` asserts exactly
-    /// that geometry, since focus would say nothing here.
     /// A toplevel's commit: frame the window the client actually drew.
     ///
     /// The compositor configures a size, but the client chooses what it
@@ -7932,15 +9481,16 @@ impl wlr::ToplevelHandler for State {
         self.adopt_drawn_size(window_id, toplevel.window_geometry());
     }
 
+    /// Locked-session gate, for the same reason as `Self::request_move`.
+    ///
+    /// The reason is *nearly* the same: `begin_client_resize` does not
+    /// focus, it only starts a `ResizeMachine` grab. What a hidden client
+    /// gains without this gate is therefore the geometry, not the keyboard
+    /// -- it resizes itself behind the lock screen off pointer motion the
+    /// user believes the lock surface is consuming.
+    /// `a_locked_session_refuses_a_client_resize_request` asserts exactly
+    /// that geometry, since focus would say nothing here.
     fn request_resize(&mut self, id: wlr::ToplevelId, edges: wlr::Edges) {
-        if !self.client_grab_requests_allowed() {
-            tracing::debug!(
-                ?id,
-                ?edges,
-                "refusing a client resize request while the session is locked"
-            );
-            return;
-        }
         let key = crate::wayland::ToplevelKey::new(id);
         let Some(window_id) = self.wayland.window_for(key) else {
             return;
@@ -7966,12 +9516,13 @@ impl wlr::ToplevelHandler for State {
     /// run -- has its preference parked in `pending_decorations` and is
     /// still answered here, because a request must never be left unanswered
     /// (the dispatch layer would otherwise impose its own blanket
-    /// server-side default). That answer is made from the preference alone:
-    /// there is no app-id to read from a bare `ToplevelId`. It is only
-    /// provisional, and it is *staged* rather than sent while the surface is
-    /// uninitialized, so `initial_commit` -- which has both the app-id and
-    /// the parked preference -- overwrites it before anything reaches the
-    /// client (review finding L1).
+    /// server-side default). Before the initial commit that answer is made
+    /// from the preference alone: there is no app-id to read from a bare
+    /// `ToplevelId`. It is only provisional, and it is *staged* rather than
+    /// sent while the surface is uninitialized, so `initial_commit` -- which
+    /// has both the app-id and the parked preference -- overwrites it before
+    /// anything reaches the client (review finding L1). After it, `opening`
+    /// has the app-id, and the size goes with the answer.
     fn request_decoration_mode(
         &mut self,
         id: wlr::ToplevelId,
@@ -7987,9 +9538,13 @@ impl wlr::ToplevelHandler for State {
         };
         let key = crate::wayland::ToplevelKey::new(id);
         let window = self.wayland.window_for(key);
-        let (app_id, fullscreen) = match window.and_then(|w| self.window_manager.get(w)) {
-            Some(w) => (w.app_id.clone(), w.fullscreen),
-            None => (String::new(), false),
+        let app_id = match window.and_then(|w| self.window_manager.get(w)) {
+            Some(w) => w.app_id.clone(),
+            None => self
+                .opening
+                .get(&key)
+                .map(|opening| opening.app_id.clone())
+                .unwrap_or_default(),
         };
         match window {
             Some(window) => {
@@ -8001,13 +9556,20 @@ impl wlr::ToplevelHandler for State {
             }
         }
 
-        let ssd = crate::decoration::has_ssd(&app_id, requested, fullscreen);
+        // Whether it is fullscreen is left out, as in `initial_commit`: nobody
+        // draws a title bar then, and the client is not asked again when it no
+        // longer is.
+        let ssd = crate::decoration::has_ssd(&app_id, requested, false);
         let mode = if ssd {
             wlr::DecorationMode::ServerSide
         } else {
             wlr::DecorationMode::ClientSide
         };
         self.wayland.set_decoration_mode(key, mode);
+        // Its first frame has a title bar over it, or none, by this answer.
+        if let Some(opening) = self.opening.get(&key) {
+            self.stage_opening_size(key, opening);
+        }
 
         // The band may have to appear or vanish, and the client's content
         // rect changes with it. A window that isn't in the model yet has
@@ -8223,6 +9785,8 @@ impl wlr::ToplevelHandler for State {
             self.sync_seat_focus();
         }
         self.layers.remove(&id);
+        self.layer_homes.remove(&id);
+        self.hidden_bars.remove(&id);
         self.arrange_layers();
     }
 
@@ -8483,6 +10047,13 @@ impl wlr::ToplevelHandler for State {
         // a resize while an interactive grab owns the window, so a client
         // configure cannot fight a drag/resize in progress.
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
+            // Not mapped yet. It gets what it asks for, where it asks for it, and
+            // is placed when it maps, with the size it then has. Without an answer
+            // it would neither have that size nor be told so, and a client that
+            // waits for the answer before it maps waits in vain (xterm: 5 s).
+            if let Some(rt) = self.wayland.runtime() {
+                rt.configure_xwayland_surface(id, geometry);
+            }
             return;
         };
         if self.drag.window_id() == Some(window_id) || self.resize.window_id() == Some(window_id) {
@@ -8542,9 +10113,13 @@ impl wlr::ToplevelHandler for State {
         // restore slot and the reflect-back configure all come from
         // `set_maximized_target` -> `sync_window_to_scene`, whose seam pushes
         // `set_xwayland_surface_maximized` back to the client.
+        // Behind the lock as in `reconcile_maximized`.
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
             return;
         };
+        if maximized && self.session_locked {
+            return;
+        }
         self.set_maximized_target(window_id, maximized);
     }
 
@@ -8552,6 +10127,9 @@ impl wlr::ToplevelHandler for State {
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
             return;
         };
+        if fullscreen && self.session_locked {
+            return;
+        }
         self.set_fullscreen_target(window_id, fullscreen);
     }
 
@@ -8559,6 +10137,10 @@ impl wlr::ToplevelHandler for State {
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
             return;
         };
+        // It hands the focus to another window.
+        if self.session_locked {
+            return;
+        }
         self.set_minimized_and_reconcile(window_id, minimized);
     }
 
@@ -9014,6 +10596,13 @@ impl State {
 }
 
 impl wlr::SeatHandler for State {
+    fn shortcuts_inhibitor_toggled(&mut self, id: wlr::ShortcutsInhibitorId, active: bool) {
+        match active {
+            true => self.inhibitors.insert(id, self.keyboard_root()),
+            false => self.inhibitors.remove(&id),
+        };
+    }
+
     fn key(&mut self, event: &wlr::KeyEvent<'_>) -> bool {
         let m = event.modifiers();
         let mods = to_model_modifiers(m.logo(), m.ctrl(), m.alt(), m.shift());
@@ -9037,6 +10626,24 @@ impl wlr::SeatHandler for State {
             return false;
         }
 
+        // The keys are the lock screen's, but for the way out of it and for what
+        // is bound to something that is safe.
+        if self.session_locked {
+            return match self.lock_key(mods, event.keysym()) {
+                LockKey::Taken => true,
+                LockKey::LogOut => {
+                    self.quitting = true;
+                    true
+                }
+                LockKey::Pass => self.handle_key_while_locked(mods, event.keysym()),
+            };
+        }
+
+        // Not a binding, and so not for an inhibitor to have: the pointer is ours meanwhile.
+        if event.keysym() == xkbcommon::xkb::keysyms::KEY_Escape && self.cancel_grab() {
+            return true;
+        }
+
         // M8: while a shortcuts inhibitor is active the compositor's own
         // bindings are skipped entirely -- every key goes to the focused
         // client, which is what inhibition promises. Polled, not event-gated
@@ -9044,7 +10651,18 @@ impl wlr::SeatHandler for State {
         // arm only ever sees lifecycle birth/destroy. Returning `false`, not
         // `true`: the key is not consumed, it is rerouted -- swallowing it
         // here would starve the very client that asked for it.
-        if self.shortcuts_inhibited() {
+        // But for the way out of the session: see `keeps_quit`.
+        let action = input::match_action(&self.config.keybindings, mods, event.keysym());
+        let is_quit = action.as_deref() == Some("quit");
+        if !is_quit && !input::is_a_modifier(event.keysym()) {
+            self.quit_was_kept = false;
+        }
+        if self.shortcuts_inhibited() && (!is_quit || self.keeps_quit()) {
+            if let Some(recording) = self.recording.as_mut().filter(|it| it.is_on) {
+                let is_shortcut = !input::is_a_modifier(event.keysym())
+                    && !mods.difference(input::Modifiers::SHIFT).is_empty();
+                recording.has_shortcut |= is_shortcut;
+            }
             return false;
         }
 
@@ -9062,6 +10680,7 @@ impl wlr::SeatHandler for State {
         // the layout origin are the same space. `as i32` truncates toward
         // zero, which is what a pixel index wants.
         let pointer = (x as i32, y as i32);
+        self.pointer_at = Some((x, y));
         self.pointer_location = pointer;
         // M7 shell mirror: every motion is an observed cursor position (see
         // `note_cursor_at` for the visibility half). Positions arrive
@@ -9108,9 +10727,17 @@ impl wlr::SeatHandler for State {
         // clears it (spuriously rejecting a legit move grab), and a lone
         // right-click press wrongly sets it. "Left button held" is the only
         // reading that matches the grab semantics throughout this file.
+        // The press of a button while another one is held goes to where that was pressed.
+        let is_first = pressed && self.held_buttons.is_empty();
+        if pressed {
+            self.held_buttons.insert(button);
+        } else {
+            self.held_buttons.remove(&button);
+        }
         if button == BTN_LEFT {
             self.pointer_pressed = pressed;
         }
+        self.quit_was_kept = false;
 
         // Recorded before the `BTN_LEFT` gate below, not after: this is the
         // same `pointer_location` `pointer_motion` updates, and a
@@ -9121,10 +10748,15 @@ impl wlr::SeatHandler for State {
         // `pointer_location` correct for whatever left-click/drag comes
         // next.
         let pointer = (x as i32, y as i32);
+        self.pointer_at = Some((x, y));
         self.pointer_location = pointer;
         // M7 shell mirror, same as `pointer_motion`'s: a button event
         // observes the cursor too.
         self.note_cursor_at(pointer);
+        if is_first && self.is_outside_layers(x, y) {
+            self.emit(Event::PressedOutside);
+            self.emit_pending();
+        }
 
         if button != BTN_LEFT {
             return;
@@ -9136,9 +10768,8 @@ impl wlr::SeatHandler for State {
             // crate -- and must not start model drags or refocus windows.
             if !self.pointer_locked_for_focus() {
                 // The model answers "what is under the pointer", not the scene:
-                // the scene knows nothing about workspaces or minimization, and
-                // `window_at_point` is already MRU-ordered, which is a correct
-                // topmost-first order (review finding I1).
+                // the scene knows nothing about workspaces or minimization
+                // (review finding I1).
                 // It does not know of what else is above the windows, though.
                 let unmoved = self.focus_at_popup == self.model_focus();
                 match self.press_above_windows(x, y) {
@@ -9178,6 +10809,7 @@ impl wlr::SeatHandler for State {
     /// wlr gap -- deliberately not worked around here.)
     fn touch_down(&mut self, _id: wlr::TouchId) {
         self.touch_active = true;
+        self.quit_was_kept = false;
     }
 
     /// A popup's or drag's grab is over: what had to wait for that is due. The
@@ -9277,6 +10909,21 @@ impl wlr::SeatHandler for State {
         tracing::debug!("tablet pad notification with no per-pad state to read; ignoring");
     }
 
+    fn session_lock_requested(&mut self, request: &wlr::SessionLockRequest) -> bool {
+        let asker = crate::lock::Asker::of(request);
+        let may = self.may_lock(asker);
+        if !may {
+            tracing::warn!(pid = ?request.pid(), ?asker, "refusing to let a client lock");
+        }
+        may
+    }
+
+    fn session_lock_presented(&mut self, presented: bool) {
+        if presented {
+            self.lock_presented();
+        }
+    }
+
     /// Track `wlr::Runtime::is_session_locked` locally so this model stops
     /// fighting the crate's own focus refusal while locked (see
     /// `session_locked`'s doc on the struct field). On `locked = true`,
@@ -9289,8 +10936,23 @@ impl wlr::SeatHandler for State {
     /// changed it while locked, since the crate refused it) back out to
     /// the seat and scene in one go.
     fn session_lock_changed(&mut self, locked: bool) {
+        if locked {
+            self.enter_lock();
+            self.boot_lock_arrived();
+            self.end_alt_tab();
+        } else {
+            self.leave_lock();
+        }
         self.session_locked = locked;
-        self.emit(Event::SessionLockChanged(locked));
+        if locked {
+            // Not told again if another locker takes over.
+            let runtime = self.wayland.runtime();
+            if runtime.is_some_and(|rt| rt.session_lock_is_presented()) {
+                self.lock_presented();
+            }
+        } else {
+            self.emit(Event::SessionLockChanged(false));
+        }
         // Findings F5/F15, still needed after `wlr` 0.20.26: the crate drops
         // a named shape on a pointer-*focus* change, and a lock engaging (or
         // releasing) under a stationary pointer is not one -- no pointer
@@ -9299,10 +10961,9 @@ impl wlr::SeatHandler for State {
         // own I-beam rides back onto the desktop.
         self.apply_cursor_shape(wlr::CursorShape::Default);
         if !locked {
-            match self.focused_id() {
-                Some(id) => self.sync_window_to_scene(id),
-                None => self.sync_seat_focus(),
-            }
+            // Every window, not only the focused one: whatever changed about
+            // any of them meanwhile (a title, an icon) was not shown.
+            self.sync_scene();
         }
         // Same emit-then-flush pattern as `gesture_began`/`apply_switch_toggle`:
         // `emit` only queues, so the signal reaches `dbus_tx` (and the shell)
@@ -9616,6 +11277,48 @@ impl wlr::SeatHandler for State {
 }
 
 #[cfg(test)]
+type InLoop = Box<dyn FnOnce(&mut State)>;
+
+/// Run `then` on a compositor that has announced this many headless outputs, and
+/// `before` when it is about to.
+#[cfg(test)]
+pub(crate) fn with_headless_outputs(
+    outputs: u32,
+    before: impl FnOnce(&mut State),
+    then: impl FnOnce(&mut State, &wlr::Runtime) + 'static,
+) {
+    static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = ENVIRONMENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime_dir = tempfile::tempdir().expect("tempdir");
+    // SAFETY: whoever else sets these in a test does so with the lock held.
+    unsafe {
+        std::env::set_var("WLR_BACKENDS", "headless");
+        std::env::set_var("WLR_RENDERER", "pixman");
+        std::env::set_var("WLR_HEADLESS_OUTPUTS", outputs.to_string());
+        std::env::set_var("XDG_RUNTIME_DIR", runtime_dir.path());
+    }
+    let display = wlr::Display::new().expect("display");
+    let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
+    let runtime = wlr::Runtime::new().expect("runtime");
+    runtime.init_graphics(&display, &backend).expect("graphics");
+    runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
+    runtime.create_seat(&display, "seat0").expect("seat0");
+    drop(guard);
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+    state.wayland.attach(runtime.clone());
+    before(&mut state);
+    let within = runtime.clone();
+    state.in_loop = Some(Box::new(move |state| then(state, &within)));
+    backend
+        .run_all(&display, &mut state, &runtime, wlr::Until::Turns(3))
+        .expect("run_all");
+    assert!(state.in_loop.is_none(), "it was not run");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use icedtea_contract::Rectangle;
@@ -9851,112 +11554,6 @@ mod tests {
         assert_eq!(state.window_manager.get(id).unwrap().geometry.width, 640);
     }
 
-    // These pin `parse_spawn_argv` as a direct argv builder, not a shell
-    // invocation: it must never see `sh -c` semantics (no pipes, no `$VAR`
-    // expansion) and must split quoted words correctly. A revert to
-    // `Command::new("sh").arg("-c").arg(cmd)` -- or a naive
-    // `cmd.split_whitespace()` that ignores quoting -- fails these.
-    #[test]
-    fn parse_spawn_argv_splits_program_and_args() {
-        assert_eq!(
-            parse_spawn_argv("firefox --new-window https://example.com"),
-            Some((
-                "firefox".to_string(),
-                vec![
-                    "--new-window".to_string(),
-                    "https://example.com".to_string()
-                ],
-            ))
-        );
-    }
-
-    #[test]
-    fn parse_spawn_argv_handles_quoted_arguments() {
-        // A double-quoted argument with an embedded space must survive as
-        // one argv element, not two -- the exact case `sh -c` would have
-        // handled via shell quoting, and a naive whitespace split would
-        // shatter into `["My", "Documents"]`.
-        assert_eq!(
-            parse_spawn_argv(r#"nautilus "My Documents""#),
-            Some(("nautilus".to_string(), vec!["My Documents".to_string()],))
-        );
-        // Single quotes too.
-        assert_eq!(
-            parse_spawn_argv("echo 'hello world'"),
-            Some(("echo".to_string(), vec!["hello world".to_string()]))
-        );
-    }
-
-    #[test]
-    fn parse_spawn_argv_collapses_extra_whitespace() {
-        assert_eq!(
-            parse_spawn_argv("  ls   -la   /tmp  "),
-            Some((
-                "ls".to_string(),
-                vec!["-la".to_string(), "/tmp".to_string()],
-            ))
-        );
-    }
-
-    #[test]
-    fn parse_spawn_argv_rejects_empty_or_whitespace_only() {
-        assert_eq!(parse_spawn_argv(""), None);
-        assert_eq!(parse_spawn_argv("   "), None);
-    }
-
-    #[test]
-    fn parse_spawn_argv_does_not_expand_shell_metacharacters() {
-        // `$HOME`, `;`, `|`, `&&` etc. must come through as literal argv
-        // text -- there is no shell here to interpret them. This is the
-        // regression test for the `sh -c` removal: if `apply_action`
-        // reverted to shelling out, this string would run two commands
-        // instead of passing `rm;`, `-rf`, `/;`, `$HOME` as literal
-        // (harmless, since no such program exists) arguments to a program
-        // named `echo`.
-        assert_eq!(
-            parse_spawn_argv("echo $HOME; rm -rf /"),
-            Some((
-                "echo".to_string(),
-                vec![
-                    "$HOME;".to_string(),
-                    "rm".to_string(),
-                    "-rf".to_string(),
-                    "/".to_string(),
-                ],
-            ))
-        );
-    }
-
-    // Review finding (LOW): an all-quotes input like `""` used to set
-    // `in_word = true` on the opening quote and push one empty-string word,
-    // so `program` came back as `""` -- distinct from the intended "empty or
-    // unparseable command" `None` path (which `apply_action`'s `"spawn"` arm
-    // logs and ignores) -- and would instead reach
-    // `Command::new("").args([]).spawn()`, which fails at spawn time with no
-    // warning logged. An empty program must be treated the same as no words
-    // at all.
-    #[test]
-    fn parse_spawn_argv_rejects_empty_program_from_all_quotes() {
-        assert_eq!(parse_spawn_argv(r#""""#), None);
-        assert_eq!(parse_spawn_argv("''"), None);
-        assert_eq!(parse_spawn_argv(r#"""  """#), None);
-    }
-
-    // Review: an empty `Name[xx]` variant must not shadow a valid plain
-    // `Name` -- before the `!value.is_empty()` guard the empty variant won
-    // (`Some("")`), failed the non-empty filter, and poisoned the entry.
-    #[test]
-    fn parse_desktop_exec_empty_locale_name_does_not_shadow_plain_name() {
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName[de]=\nName=Files\nExec=files\n"),
-            Some("files".to_string())
-        );
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName[de]=\nExec=files\n"),
-            None
-        );
-    }
-
     // Review: field codes must be stripped (not exec'd literally) and `%%`
     // unescaped, mirroring the shell's `display_exec` rule -- minus the
     // whitespace collapsing, which would corrupt quoted multi-space args.
@@ -9981,68 +11578,84 @@ mod tests {
         assert_eq!(strip_exec_field_codes("foo \"a  b\" %f"), "foo \"a  b\" ");
     }
 
-    // Review: `Terminal=true` has no terminal to route to in v1, so the
-    // entry refuses (with a warn); `Terminal=false` (or absent) resolves.
-    #[test]
-    fn parse_desktop_exec_refuses_terminal_entries() {
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=true\n"),
-            None
-        );
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=TRUE\n"),
-            None
-        );
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=false\n"),
-            Some("t".to_string())
-        );
+    /// What `text` parses to when its program needs no terminal.
+    fn plain(exec: &str) -> Option<LaunchEntry> {
+        Some(LaunchEntry {
+            exec: exec.to_string(),
+            terminal: false,
+        })
     }
 
-    // Review: `TryExec` gates on the binary being installed (absolute path
-    // or `PATH` search); a stale entry resolves to nothing.
+    // Mutation check: drop the `terminal` branch of `launch_argv`, join its
+    // words into one, or take a blank setting as it is, and the argv differs.
     #[test]
-    fn parse_desktop_exec_honors_try_exec() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("myapp");
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fn a_terminal_app_is_handed_to_the_terminal_word_by_word() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let entry = LaunchEntry {
+            exec: "vim \"a b\" $HOME;x".into(),
+            terminal: true,
+        };
+        let argv = |state: &State| {
+            let (program, args) = state.launch_argv(&entry)?;
+            Some([vec![program], args].concat())
+        };
+        assert_eq!(argv(&state).unwrap(), ["foot", "vim", "a b", "$HOME;x"]);
+        state.config.behavior.terminal = "'/opt/my term' -e".into();
+        assert_eq!(
+            argv(&state).unwrap(),
+            ["/opt/my term", "-e", "vim", "a b", "$HOME;x"]
+        );
+        for blank in ["", " ", "''"] {
+            state.config.behavior.terminal = blank.into();
+            assert_eq!(argv(&state).unwrap(), ["foot", "vim", "a b", "$HOME;x"]);
         }
-        let present = format!(
-            "[Desktop Entry]\nName=A\nExec=a\nTryExec={}\n",
-            exe.display()
-        );
+    }
+
+    /// Super+Return opens the configured terminal, from the binding every
+    /// installed config has already; any other command is what it says.
+    // Mutation check: hand `terminal` to `parse_spawn_argv` as it is, or keep
+    // the trailing `-e`, and an assertion fails.
+    #[test]
+    fn the_terminal_binding_opens_the_configured_terminal() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let binding = &state.config.keybindings["spawn:terminal"];
+        assert_eq!(binding.key, "KEY_Return");
+        let mut opens = |setting: &str, command: &str| {
+            state.config.behavior.terminal = setting.into();
+            let (program, args) = state.spawn_argv(command)?;
+            Some([vec![program], args].concat().join("|"))
+        };
+        let mut terminal = |setting| opens(setting, "terminal");
+        assert_eq!(terminal("foot").as_deref(), Some("foot"));
+        assert_eq!(terminal("alacritty -e").as_deref(), Some("alacritty"));
         assert_eq!(
-            parse_desktop_exec(&present),
-            Some("a".to_string()),
-            "installed TryExec binary resolves"
+            terminal("'/opt/my term' --title x --").as_deref(),
+            Some("/opt/my term|--title|x")
         );
-        assert_eq!(
-            parse_desktop_exec(
-                "[Desktop Entry]\nName=A\nExec=a\nTryExec=/nonexistent-icedtea-bin\n"
-            ),
-            None,
-            "missing absolute TryExec skips the entry"
-        );
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName=A\nExec=a\nTryExec=icedtea-no-such-binary\n"),
-            None,
-            "missing PATH TryExec skips the entry"
-        );
-        let not_exe = dir.path().join("notexe");
-        std::fs::write(&not_exe, "x").unwrap();
-        let present_not_exe = format!(
-            "[Desktop Entry]\nName=A\nExec=a\nTryExec={}\n",
-            not_exe.display()
-        );
-        assert_eq!(
-            parse_desktop_exec(&present_not_exe),
-            None,
-            "present-but-not-executable TryExec skips the entry"
-        );
+        for blank in ["", " ", "''"] {
+            assert_eq!(terminal(blank).as_deref(), Some("foot"), "the default");
+        }
+        assert_eq!(opens("foot", "kitty -e").as_deref(), Some("kitty|-e"));
+        assert_eq!(opens("foot", "terminal x").as_deref(), Some("terminal|x"));
+    }
+
+    // Mutation check: call `parse_spawn_argv` in `apply_action`'s `"spawn"`
+    // arm again and nothing is written.
+    #[test]
+    fn the_terminal_action_runs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.config.behavior.terminal = format!("mkdir '{}'", marker.display());
+        assert_eq!(state.apply_action("spawn:terminal"), Some(()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < deadline, "it did not run");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     // Review: overlong ids can never resolve (`NAME_MAX`) and are rejected
@@ -10058,51 +11671,8 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         state.set_app_dirs(vec![dir.path().to_path_buf()]);
-        assert_eq!(state.lookup_app_exec("ok"), Some("ok".to_string()));
+        assert_eq!(state.lookup_app_exec("ok"), plain("ok"));
         assert_eq!(state.lookup_app_exec(&"a".repeat(256)), None);
-    }
-
-    // Review: a symlinked `<app_id>.desktop` is refused, never followed --
-    // a planted link must not redirect the read (and the exec) outside the
-    // trusted roots. A real file next to it still resolves, stripped.
-    #[test]
-    #[cfg(unix)]
-    fn lookup_app_exec_refuses_symlinked_desktop_files() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("good.desktop"),
-            "[Desktop Entry]\nName=G\nExec=good %f %%\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("target.desktop"),
-            "[Desktop Entry]\nName=T\nExec=evil\n",
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            dir.path().join("target.desktop"),
-            dir.path().join("link.desktop"),
-        )
-        .unwrap();
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut state = State::new(default_config(), tx);
-        state.set_app_dirs(vec![dir.path().to_path_buf()]);
-        assert_eq!(state.lookup_app_exec("link"), None);
-        assert_eq!(
-            state.lookup_app_exec("good"),
-            Some("good  %".to_string()),
-            "real file resolves with field codes stripped and %% unescaped"
-        );
-    }
-
-    // Cross-agent contract C6: user dir shadows system (user-first order,
-    // matching the shell side; the parity test pins the equality).
-    #[test]
-    fn default_app_dirs_lists_user_before_system() {
-        let dirs = default_app_dirs();
-        assert_eq!(dirs.len(), 2);
-        assert!(dirs[0].ends_with(".local/share/applications"));
-        assert!(dirs[1].ends_with("usr/share/applications"));
     }
 
     // Review finding (HIGH, lex-review testing): every test above drives
@@ -10461,6 +12031,55 @@ mod tests {
         assert!(state.window_manager.get(a).unwrap().focused);
     }
 
+    /// Where nothing has the focus, the window used last is the one to go to. What is
+    /// opened while the keys are held was used after all others, and what is closed is
+    /// not brought back. A reload that ends it all does as the keys do.
+    // Mutation checks: always step at the start; put the entries at the front of the
+    // order; keep one that is gone; do not settle the order at a reload.
+    #[test]
+    fn cycling_settles_the_order_of_use() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let mut add = |app: &str| state.window_manager.add_window(app, app, 1, DEFAULT_GEO);
+        let (a, b, c, d) = (add("a"), add("b"), add("c"), add("d"));
+        let order = |state: &State| state.window_manager.alt_tab_entries();
+        let cycle = |state: &mut State| state.apply_action("cycle:alt_tab").unwrap();
+
+        cycle(&mut state);
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(b));
+        state.window_manager.remove_window(c);
+        state.end_alt_tab();
+        assert_eq!(order(&state), [b, d, a]);
+
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(d));
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(a));
+        let e = state.window_manager.add_window("e", "e", 1, DEFAULT_GEO);
+        state.end_alt_tab();
+        assert_eq!(order(&state), [e, b, d, a]);
+
+        cycle(&mut state);
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(d));
+        let mut cfg = default_config();
+        cfg.keybindings.clear();
+        state.apply_config(cfg);
+        assert_eq!(order(&state), [d, e, b, a]);
+
+        for id in [d, e, b, a] {
+            state.window_manager.set_minimized(id, true).unwrap();
+        }
+        state.window_manager.refocus_after_hide(0);
+        assert_eq!(state.focused_id(), None);
+        state.window_manager.set_minimized(b, false).unwrap();
+        state.window_manager.set_minimized(a, false).unwrap();
+        assert_eq!(state.focused_id(), None);
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(b));
+    }
+
     #[test]
     fn handle_key_dispatches_bound_action() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -10519,6 +12138,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state.snap_preview, None);
+        // Where its button to close it is by the model, which has yet to hear of the move.
+        let pointer = (735, 105);
+        let geo = state.window_manager.get(id).unwrap().geometry;
+        assert!(crate::decoration::button_at(geo, pointer).is_some());
+        state
+            .handle_pointer(PointerEvent::Motion { pointer })
+            .unwrap();
+        assert_eq!(state.ssd_hover, None);
         state
             .handle_pointer(PointerEvent::Release {
                 pointer: (400, 400),
@@ -10572,6 +12199,511 @@ mod tests {
         assert_eq!(state.snap_preview, None);
     }
 
+    /// Whatever else decides where a window is, or whether it is there, ends the drag or the
+    /// resize of it, and has the last word. All else leaves them be.
+    // Mutation checks: ask it only when a window is synced, or only when one is closed; put the
+    // window back where it was before; leave out any of what is held; hold the window as it was before a step of the resize or before its
+    // client drew it; leave the preview.
+    #[test]
+    fn a_grab_ends_when_something_else_places_its_window() {
+        use wlr::ToplevelHandler as _;
+        type Change = fn(&mut State, WindowId, WindowId);
+        let ends: [(&str, Change); 14] = [
+            ("fullscreen", |state, id, _| {
+                state.set_fullscreen_target(id, true).unwrap();
+            }),
+            ("maximized", |state, id, _| {
+                state.set_maximized_target(id, true).unwrap();
+            }),
+            // It is where it was, by chance.
+            ("fullscreen in place", |state, id, _| {
+                state.window_manager.set_fullscreen(id, true).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("maximized in place", |state, id, _| {
+                state.window_manager.set_maximized(id, true).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("snapped in place", |state, id, _| {
+                let geometry = state.window_manager.get(id).unwrap().geometry;
+                let snapped = Some(SnapZone::Left);
+                state.floating.insert(id, Floating { geometry, snapped });
+                state.sync_window_to_scene(id);
+            }),
+            ("snapped", |state, id, _| {
+                state.snap(id, SnapZone::Right).unwrap();
+            }),
+            ("minimized", |state, id, _| {
+                state.set_minimized_and_reconcile(id, true).unwrap();
+            }),
+            ("taken along to another workspace", |state, id, _| {
+                state.move_to_workspace(id, 1).unwrap();
+            }),
+            ("left on its workspace", |state, _, _| {
+                state.switch_workspace(1).unwrap();
+            }),
+            ("unmapped", |state, _, _| {
+                state.unmapped(wlr::ToplevelId::dangling_nth_for_test(1));
+            }),
+            ("unmapped behind another", |state, _, other| {
+                state.handle_command(crate::dbus::DbCommand::Focus(other));
+                state.unmapped(wlr::ToplevelId::dangling_nth_for_test(1));
+            }),
+            ("placed", |state, id, _| {
+                let geometry = state.window_manager.get(id).unwrap().geometry;
+                let x = geometry.x + 1;
+                let geometry = Rectangle { x, ..geometry };
+                state.window_manager.set_geometry(id, geometry).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("closed", |state, _, _| {
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(1));
+            }),
+            ("closed as the last one", |state, _, _| {
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(2));
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(1));
+            }),
+        ];
+        let stays: [(&str, Change); 4] = [
+            ("nothing", |_, _, _| {}),
+            ("the focus", |state, _, other| {
+                state.handle_command(crate::dbus::DbCommand::Focus(other));
+            }),
+            ("another window", |state, _, other| {
+                state.set_maximized_target(other, true).unwrap();
+            }),
+            ("all synced", |state, _, _| state.sync_scene()),
+        ];
+        let cases = ends.iter().map(|case| (case, true));
+        for ((name, change), is_over) in cases.chain(stays.iter().map(|case| (case, false))) {
+            for resizes in [false, true] {
+                let case = format!("{name}, resizes: {resizes}");
+                let (mut state, _rx) = state_with_output(1000, 800);
+                let key = crate::wayland::ToplevelKey::for_test(1);
+                state.new_toplevel(crate::wayland::ToplevelKey::for_test(2), "b", "B", 1);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                let other = crate::wayland::ToplevelKey::for_test(2);
+                let other = state.wayland.window_for(other).unwrap();
+                let geometry = Rectangle {
+                    x: 100,
+                    y: 100,
+                    width: 400,
+                    height: 300,
+                };
+                state.window_manager.set_geometry(id, geometry).unwrap();
+                let press = (120, 105);
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                assert_eq!(state.drag.window_id(), Some(id), "{case}");
+                if resizes {
+                    state.drag.cancel();
+                    let edges = input::ResizeEdges {
+                        right: true,
+                        ..Default::default()
+                    };
+                    state.resize.begin(id, edges, geometry, press);
+                }
+                // Its client draws it smaller than it was told, which is not heeded in a resize.
+                let drawn = wlr::Box2D {
+                    x: 0,
+                    y: 0,
+                    width: 300,
+                    height: 200,
+                };
+                state.adopt_drawn_size(id, drawn);
+                for pointer in [(300, 300), (2, 400)] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                }
+                assert_eq!(state.snap_preview.is_some(), !resizes, "{case}: control");
+
+                let before = state.window_manager.get(id).unwrap().geometry;
+                change(&mut state, id, other);
+                if *name == "placed" {
+                    let x = before.x + 1;
+                    let geometry = state.window_manager.get(id).unwrap().geometry;
+                    assert_eq!(geometry, Rectangle { x, ..before }, "{case}");
+                }
+                assert_eq!(state.snap_preview.is_none(), is_over || resizes, "{case}");
+                let grabbed = state.drag.window_id().or(state.resize.window_id());
+                assert_eq!(grabbed, (!is_over).then_some(id), "{case}");
+                let placed = state.window_manager.get(id).cloned();
+                if let Some(w) = placed.as_ref().filter(|_| is_over) {
+                    assert_eq!(state.shown_geometry(w), w.geometry, "{case}");
+                }
+                for pointer in [(310, 300), (320, 310)] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                }
+                let pointer = (330, 320);
+                state.handle_pointer(PointerEvent::Release { pointer });
+                let now = state.window_manager.get(id).cloned();
+                let geometry = |w: Option<&crate::window::Window>| w.map(|w| w.geometry);
+                let has_moved = geometry(now.as_ref()) != geometry(placed.as_ref());
+                assert_eq!(has_moved, !is_over, "{case}");
+                assert_eq!(state.snap_preview, None, "{case}");
+            }
+        }
+    }
+
+    /// A drag or a resize that is cancelled leaves the window as it was, and the release of the
+    /// button does nothing.
+    // Mutation checks: leave the size, or the place on the screen, or the preview; go on with
+    // the grab; say that there was one each time.
+    #[test]
+    fn a_cancelled_grab_leaves_the_window_as_it_was() {
+        for resizes in [false, true] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            let key = crate::wayland::ToplevelKey::for_test(1);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let before = state.window_manager.get(id).unwrap().geometry;
+            let pointer = (before.x + 20, before.y + 5);
+            assert!(!state.cancel_grab());
+            if resizes {
+                let edges = input::ResizeEdges {
+                    left: true,
+                    ..Default::default()
+                };
+                state.resize.begin(id, edges, before, pointer);
+            } else {
+                state.handle_pointer(PointerEvent::Press { id, pointer });
+            }
+            for pointer in [(400, 300), (2, 400)] {
+                state.handle_pointer(PointerEvent::Motion { pointer });
+            }
+            let shown = |state: &State| {
+                let w = state.window_manager.get(id).unwrap();
+                (state.shown_geometry(w), w.geometry)
+            };
+            assert_ne!(shown(&state).0, before, "control");
+            assert_eq!(state.snap_preview.is_some(), !resizes, "control");
+            assert!(state.cancel_grab());
+            assert_eq!(shown(&state), (before, before));
+            assert_eq!(state.snap_preview, None);
+            let pointer = (2, 400);
+            state.handle_pointer(PointerEvent::Release { pointer });
+            assert_eq!(shown(&state), (before, before));
+            assert!(!state.cancel_grab());
+        }
+    }
+
+    /// A maximized or snapped window that is dragged gets the size back from before, with the
+    /// pointer at the same part of its title bar, and goes along from there. A click leaves it
+    /// as it is, and so does a drag that is cancelled.
+    // Mutation checks: loosen it at once, or never; keep the size, or the pointer's distance to
+    // its left edge; keep it maximized or snapped; take the drag for ended by that; restore less
+    // than all when it is cancelled; go by the last drag then.
+    #[test]
+    fn a_window_that_is_dragged_off_its_place_floats_again() {
+        type Place = fn(&mut State, WindowId);
+        let places: [(&str, Place); 3] = [
+            ("maximized", |state, id| {
+                state.set_maximized_target(id, true).unwrap();
+            }),
+            ("snapped", |state, id| {
+                state.snap(id, SnapZone::Right).unwrap();
+            }),
+            ("both", |state, id| {
+                state.snap(id, SnapZone::Right).unwrap();
+                state.set_maximized_target(id, true).unwrap();
+            }),
+        ];
+        for (name, place) in places {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            let key = crate::wayland::ToplevelKey::for_test(1);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let floating = Rectangle {
+                x: 100,
+                y: 100,
+                width: 300,
+                height: 200,
+            };
+            state.window_manager.set_geometry(id, floating).unwrap();
+            place(&mut state, id);
+            let is = |state: &State| {
+                let from = state.floating.get(&id).copied();
+                (state.held_as_it_is(id).unwrap(), from)
+            };
+            let placed = is(&state);
+            let frame = placed.0.geometry;
+            let press = (frame.x + frame.width / 2, frame.y + 10);
+            let near = (press.0 + LOOSEN_AFTER - 1, press.1 - LOOSEN_AFTER + 1);
+
+            state.handle_pointer(PointerEvent::Press { id, pointer: press });
+            state.handle_pointer(PointerEvent::Motion { pointer: near });
+            assert_eq!(state.snap_preview, None, "{name}");
+            state.handle_pointer(PointerEvent::Release { pointer: near });
+            assert_eq!(is(&state), placed, "{name}: a click");
+            assert_eq!(state.drag.window_id(), None, "{name}: a click");
+
+            for is_cancelled in [true, false] {
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                let to = (press.0 - 100, press.1 + 200);
+                for pointer in [(press.0, press.1 + LOOSEN_AFTER), to] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                    let w = state.window_manager.get(id).unwrap();
+                    let shown = Rectangle {
+                        x: pointer.0 - 150,
+                        y: pointer.1 - 10,
+                        ..floating
+                    };
+                    assert_eq!(state.shown_geometry(w), shown, "{name}");
+                }
+                if is_cancelled {
+                    assert!(state.cancel_grab());
+                    assert_eq!(is(&state), placed, "{name}: cancelled");
+                    continue;
+                }
+                state.handle_pointer(PointerEvent::Release { pointer: to });
+                let now = is(&state);
+                let geometry = Rectangle {
+                    x: to.0 - 150,
+                    y: to.1 - 10,
+                    ..floating
+                };
+                assert_eq!(now.0.geometry, geometry, "{name}");
+                assert!(!now.0.is_maximized && !now.0.is_snapped, "{name}");
+                assert_eq!(now.1, None, "{name}");
+                // The next one had no place to be taken off.
+                let press = (geometry.x + 20, geometry.y + 5);
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                state.handle_pointer(PointerEvent::Motion {
+                    pointer: (400, 500),
+                });
+                assert!(state.cancel_grab());
+                assert_eq!(is(&state), now, "{name}: cancelled later");
+            }
+        }
+    }
+
+    /// Where a window is, and where it floats, after any few of the things that place it. This
+    /// is the rule, and not how the code goes about it: a window floats, or is maximized or
+    /// snapped; it comes back to where it last floated; and it is fullscreen over any of that. A
+    /// drag or resize that does not end by the release never was, but for a resize that ends by a
+    /// setting.
+    // Mutation checks: remember anew at each of them, or at the snap of a drag that took it off
+    // its place; stay maximized when snapped; place a fullscreen window at once; keep a resized
+    // one snapped; leave the grab as it is for a key, for another setting, or when hidden.
+    #[test]
+    fn a_window_comes_back_to_where_it_last_floated() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Place {
+            Floats,
+            Maximized(Rectangle),
+            Snapped(Rectangle),
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Release,
+            Escape,
+            Setting,
+            Hide,
+            Maximize,
+            Snap,
+            Fullscreen,
+            Restore,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Maximize,
+            Snap,
+            Restore,
+            Fullscreen,
+            DragToEdge,
+            Drag(Then),
+            Resize(Then),
+        }
+        const ACTS: [Act; 21] = [
+            Act::Maximize,
+            Act::Snap,
+            Act::Restore,
+            Act::Fullscreen,
+            Act::DragToEdge,
+            Act::Drag(Then::Release),
+            Act::Drag(Then::Escape),
+            Act::Drag(Then::Setting),
+            Act::Drag(Then::Hide),
+            Act::Drag(Then::Maximize),
+            Act::Drag(Then::Snap),
+            Act::Drag(Then::Fullscreen),
+            Act::Drag(Then::Restore),
+            Act::Resize(Then::Release),
+            Act::Resize(Then::Escape),
+            Act::Resize(Then::Hide),
+            Act::Resize(Then::Maximize),
+            Act::Resize(Then::Snap),
+            Act::Resize(Then::Fullscreen),
+            Act::Resize(Then::Restore),
+            // Keeps the size that it has by then.
+            Act::Resize(Then::Setting),
+        ];
+        const OUTPUT: Rectangle = Rectangle {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+        const TO: (i32, i32) = (500, 400);
+        let start = Rectangle {
+            x: 100,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+
+        for run in 0..ACTS.len().pow(3) {
+            let acts = [0, 1, 2].map(|i| ACTS[run / ACTS.len().pow(i) % ACTS.len()]);
+            let (mut state, _rx) = state_with_output(OUTPUT.width, OUTPUT.height);
+            let key = crate::wayland::ToplevelKey::for_test(1);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            state.window_manager.set_geometry(id, start).unwrap();
+            let (mut place, mut floating, mut is_fullscreen) = (Place::Floats, start, false);
+
+            for (step, act) in acts.into_iter().enumerate() {
+                let case = format!("{:?}", &acts[..=step]);
+                let maximized = |state: &State| {
+                    let gap = state.config.appearance.snap_gap;
+                    Place::Maximized(layout::maximized_geometry(OUTPUT, gap))
+                };
+                let snapped = |state: &State, zone| {
+                    let gap = state.config.appearance.snap_gap;
+                    Place::Snapped(layout::snapped_geometry(OUTPUT, zone, gap))
+                };
+                let frame = match place {
+                    Place::Floats => floating,
+                    Place::Maximized(frame) | Place::Snapped(frame) => frame,
+                };
+                let press = (frame.x + frame.width / 2, frame.y + 10);
+                let is_maximized = matches!(place, Place::Maximized(_));
+                let then = match act {
+                    Act::Maximize => {
+                        state.toggle_maximized(id).unwrap();
+                        place = match place {
+                            Place::Maximized(_) => Place::Floats,
+                            _ => maximized(&state),
+                        };
+                        None
+                    }
+                    Act::Snap => {
+                        state.snap(id, SnapZone::Right).unwrap();
+                        place = snapped(&state, SnapZone::Right);
+                        None
+                    }
+                    Act::Restore => {
+                        state.snap_restore(id).unwrap();
+                        place = Place::Floats;
+                        None
+                    }
+                    Act::Fullscreen => {
+                        state.toggle_fullscreen(id).unwrap();
+                        is_fullscreen = !is_fullscreen;
+                        None
+                    }
+                    // There is no title bar, and a client may do neither.
+                    Act::DragToEdge | Act::Drag(_) | Act::Resize(_) if is_fullscreen => None,
+                    Act::Resize(_) if is_maximized => None,
+                    Act::DragToEdge => {
+                        let edge = (2, 400);
+                        state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                        state.handle_pointer(PointerEvent::Motion { pointer: TO });
+                        state.handle_pointer(PointerEvent::Motion { pointer: edge });
+                        state.handle_pointer(PointerEvent::Release { pointer: edge });
+                        place = snapped(&state, SnapZone::Left);
+                        None
+                    }
+                    Act::Drag(then) => {
+                        state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                        for pointer in [(480, 390), TO] {
+                            state.handle_pointer(PointerEvent::Motion { pointer });
+                        }
+                        assert_eq!(state.drag.window_id(), Some(id), "{case}");
+                        Some((then, TO))
+                    }
+                    Act::Resize(then) => {
+                        let edges = input::ResizeEdges {
+                            right: true,
+                            ..Default::default()
+                        };
+                        let pointer = (press.0 + 40, press.1);
+                        state.resize.begin(id, edges, frame, press);
+                        state.held = state.held_as_it_is(id);
+                        state.handle_pointer(PointerEvent::Motion { pointer });
+                        assert_ne!(state.window_manager.get(id).unwrap().geometry, frame);
+                        Some((then, pointer))
+                    }
+                };
+                if let Some((then, pointer)) = then {
+                    let resizes = matches!(act, Act::Resize(_));
+                    let mut is_let_go = false;
+                    match then {
+                        Then::Release => is_let_go = true,
+                        Then::Escape => assert!(state.cancel_grab(), "{case}"),
+                        Then::Setting => {
+                            let mut config = state.config.clone();
+                            config.appearance.snap_gap += 1;
+                            state.apply_config(config);
+                            is_let_go = resizes;
+                        }
+                        Then::Hide => {
+                            state.set_minimized_and_reconcile(id, true).unwrap();
+                            state.set_minimized_and_reconcile(id, false).unwrap();
+                        }
+                        Then::Maximize => {
+                            state.set_maximized_target(id, true).unwrap();
+                            if !is_maximized {
+                                place = maximized(&state);
+                            }
+                        }
+                        Then::Snap => {
+                            state.snap(id, SnapZone::Right).unwrap();
+                            place = snapped(&state, SnapZone::Right);
+                        }
+                        Then::Fullscreen => {
+                            state.toggle_fullscreen(id).unwrap();
+                            is_fullscreen = true;
+                        }
+                        Then::Restore => {
+                            state.snap_restore(id).unwrap();
+                            place = Place::Floats;
+                        }
+                    }
+                    let grabbed = state.drag.window_id().or(state.resize.window_id());
+                    let goes_on = matches!(then, Then::Release);
+                    assert_eq!(grabbed.is_some(), goes_on, "{case}");
+                    state.handle_pointer(PointerEvent::Release { pointer });
+                    if is_let_go {
+                        place = Place::Floats;
+                        floating = if resizes {
+                            let width = frame.width + 40;
+                            Rectangle { width, ..frame }
+                        } else {
+                            let left = frame.width / 2 * floating.width / frame.width;
+                            Rectangle {
+                                x: TO.0 - left,
+                                y: TO.1 - 10,
+                                ..floating
+                            }
+                        };
+                    }
+                }
+
+                let w = state.window_manager.get(id).unwrap();
+                let (is, shown) = match place {
+                    Place::Floats => ((false, false), floating),
+                    Place::Maximized(frame) => ((true, false), frame),
+                    Place::Snapped(frame) => ((false, true), frame),
+                };
+                let shown = if is_fullscreen { OUTPUT } else { shown };
+                assert_eq!(state.shown_geometry(w), shown, "{case}");
+                assert_eq!(w.geometry, shown, "{case}");
+                assert_eq!(w.fullscreen, is_fullscreen, "{case}");
+                let held = state.held_as_it_is(id).unwrap();
+                assert_eq!((held.is_maximized, held.is_snapped), is, "{case}");
+            }
+        }
+    }
+
     // --- Review fix-round tests (task-11-review.md) ---
 
     /// Important #1: a session's entry list is frozen at `start()` and used
@@ -10585,20 +12717,20 @@ mod tests {
         let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
         let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
         let c = state.window_manager.add_window("c", "c", 3, DEFAULT_GEO);
-        // `alt_tab_entries()` is id-ordered: [a, b, c]. First cycle starts
-        // the session and focuses entries[0] = a.
+        // `alt_tab_entries()` is in the order of use: [c, b, a]. First cycle
+        // starts the session and focuses entries[1] = b.
         state.apply_action("cycle:alt_tab").unwrap();
         assert!(state.alt_tab.is_active());
-        assert!(state.window_manager.get(a).unwrap().focused);
+        assert!(state.window_manager.get(b).unwrap().focused);
 
         // Churn mid-session: a window in the frozen entry list disappears.
-        state.window_manager.remove_window(b);
+        state.window_manager.remove_window(a);
 
         // Stepping must not panic even though the stored entries still
-        // reference the now-gone `b` (index 1); `WindowManager::focus`
+        // reference the now-gone `a` (index 2); `WindowManager::focus`
         // quietly no-ops on a missing id instead of this call failing.
-        state.apply_action("cycle:alt_tab").unwrap(); // steps to index 1 (b, gone)
-        state.apply_action("cycle:alt_tab").unwrap(); // steps to index 2 (c)
+        state.apply_action("cycle:alt_tab").unwrap(); // steps to index 2 (a, gone)
+        state.apply_action("cycle:alt_tab").unwrap(); // steps to index 0 (c)
         assert!(state.alt_tab.is_active());
         assert_eq!(
             state.alt_tab.entries().len(),
@@ -10832,51 +12964,138 @@ mod tests {
         assert!(state.window_manager.get(a).is_none());
     }
 
-    /// Important #3 (adjacent staleness bugs on the reload seam): a reload
-    /// mid-drag/mid-alt-tab must not leave `drag`/`alt_tab`/`snap_preview`
-    /// referencing windows that `apply_config` is about to discard.
+    /// What the user is in the middle of ends only with a change of the settings that it goes
+    /// by. Anybody may save any other at any time.
+    // Mutation checks: end each of them always, or never; go by the bindings or the
+    // workspaces only.
     #[test]
-    fn apply_config_resets_drag_alt_tab_and_snap_preview() {
+    fn a_reload_ends_only_what_goes_by_a_setting_that_changed() {
+        type Change = fn(&mut Config);
+        let cases: [(&str, Change, bool, bool); 7] = [
+            ("nothing", |_| {}, true, true),
+            (
+                "others",
+                |cfg| {
+                    cfg.appearance.wallpaper = Some("/other.png".into());
+                    cfg.appearance.palette.accent = "#ffffff".into();
+                    cfg.behavior.raise_on_focus = !cfg.behavior.raise_on_focus;
+                    cfg.launcher.pinned.push("other".into());
+                },
+                true,
+                true,
+            ),
+            ("displays", |cfg| cfg.displays.clear(), true, true),
+            ("snap", |cfg| cfg.behavior.snap_enabled ^= true, false, true),
+            ("gap", |cfg| cfg.appearance.snap_gap += 1, false, true),
+            ("keys", |cfg| cfg.keybindings.clear(), true, false),
+            (
+                "workspaces",
+                |cfg| cfg.workspace_names.push("more".into()),
+                true,
+                false,
+            ),
+        ];
+        for ((name, change, drags, cycles), resizes) in cases
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(default_config(), tx);
+            state.outputs.insert(
+                0,
+                OutputSurface::new(Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 800,
+                }),
+            );
+            state.arrange_layers();
+            let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
+            let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
+
+            if resizes {
+                let right = input::ResizeEdges {
+                    right: true,
+                    ..Default::default()
+                };
+                state.resize.begin(a, right, DEFAULT_GEO, (5, 5));
+            } else {
+                state.drag.begin(a, (5, 5));
+                state.snap_preview = Some(Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 500,
+                    height: 800,
+                });
+            }
+            state.alt_tab.start(vec![a, b]);
+
+            let mut cfg = state.config.clone();
+            change(&mut cfg);
+            let events = state.apply_reloaded_config(cfg.clone());
+
+            assert_eq!(state.config, cfg, "{name}");
+            let (resized, drags) = (drags && resizes, drags && !resizes);
+            assert_eq!(state.drag.window_id().is_some(), drags, "{name}");
+            assert_eq!(state.snap_preview.is_some(), drags, "{name}");
+            assert_eq!(state.resize.window_id().is_some(), resized, "{name}");
+            assert_eq!(state.alt_tab.is_active(), cycles, "{name}");
+            let ended = |event: &Event| {
+                matches!(event, Event::AltTabState(AltTabState { active: false, .. }))
+            };
+            assert_eq!(events.iter().any(ended), !cycles, "{name}");
+            let is_reload = |event: &&Event| matches!(event, Event::ConfigReloaded(_));
+            assert_eq!(events.iter().filter(is_reload).count(), 1, "{name}");
+        }
+    }
+
+    /// A reload that read an output before the change that was made here has been saved does not
+    /// take that back. It would come up at the next hotplug. Of all others, and of that one from
+    /// then on, it tells what somebody else has stored.
+    // Mutation checks: take all that is stored, or none of it; forget it once it is saved, or
+    // never.
+    #[test]
+    fn a_reload_does_not_take_back_a_display_that_was_changed_here() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let hangs = std::sync::Arc::new(AtomicBool::new(true));
+        let is_held = std::sync::Arc::clone(&hangs);
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
-        state.outputs.insert(
-            0,
-            OutputSurface::new(Rectangle {
-                x: 0,
-                y: 0,
-                width: 1000,
-                height: 800,
-            }),
-        );
-        let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
-        let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
-
-        state.drag.begin(a, (5, 5));
-        state.alt_tab.start(vec![a, b]);
-        state.snap_preview = Some(Rectangle {
-            x: 0,
-            y: 0,
-            width: 500,
-            height: 800,
-        });
-        assert!(state.drag.window_id().is_some());
-        assert!(state.alt_tab.is_active());
-        assert!(state.snap_preview.is_some());
-
-        let _ = state.apply_config(icedtea_registry_schema::default_config());
-
-        assert!(
-            state.drag.window_id().is_none(),
-            "drag must not survive a reload mid-drag"
-        );
-        assert!(
-            !state.alt_tab.is_active(),
-            "alt-tab session must not survive a reload mid-cycle"
-        );
-        assert!(
-            state.snap_preview.is_none(),
-            "a stale snap preview must not render forever after reload"
-        );
+        state.registry = Some(Registry::direct_failing(store, move |_, _| {
+            while is_held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        }));
+        state.upsert_displays_from_heads(&[head("DP-1", true), head("DP-2", true)]);
+        let mut stored = state.config.clone();
+        for display in &mut stored.displays {
+            display.scale = 3.0;
+        }
+        let scales = |state: &mut State| {
+            let _ = state.apply_reloaded_config(stored.clone());
+            let displays = state.config.displays.iter();
+            displays.map(|it| it.scale).collect::<Vec<_>>()
+        };
+        state.spawn_config_save(&["DP-1"]);
+        for _ in 0..2 {
+            state.forget_saved_displays();
+            assert_eq!(scales(&mut state), [1.0, 3.0], "it is not saved yet");
+        }
+        // This one began to read before it was saved.
+        state.forget_saved_displays();
+        hangs.store(false, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while state.display_saves.1.lock().unwrap().is_empty() {
+            assert!(start.elapsed().as_secs() < 20, "it is not saved");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(scales(&mut state), [1.0, 3.0], "it was read before");
+        state.forget_saved_displays();
+        assert_eq!(scales(&mut state), [3.0, 3.0]);
     }
 
     /// Important #4: `snapshot().seq` must never go backwards across a
@@ -10930,7 +13149,9 @@ mod tests {
         state.apply_action("cycle:alt_tab").unwrap();
         assert!(state.alt_tab.is_active());
 
-        let events = state.apply_config(icedtea_registry_schema::default_config());
+        let mut cfg = icedtea_registry_schema::default_config();
+        cfg.keybindings.clear();
+        let events = state.apply_config(cfg);
 
         assert!(
             events
@@ -11052,7 +13273,7 @@ mod tests {
         cfg.save(&registry).unwrap();
         state.registry = Some(registry);
 
-        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Config>();
+        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Option<Config>>();
         state.set_config_reload_sender(reload_tx);
 
         assert_eq!(
@@ -11068,7 +13289,7 @@ mod tests {
         while std::time::Instant::now() < deadline {
             match reload_rx.try_recv() {
                 Ok(cfg) => {
-                    received = Some(cfg);
+                    received = cfg;
                     break;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {
@@ -11106,7 +13327,7 @@ mod tests {
         cfg.save(&registry).unwrap();
         state.registry = Some(registry);
 
-        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Config>();
+        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Option<Config>>();
         state.set_config_reload_sender(reload_tx);
 
         assert_eq!(state.apply_action("reload"), Some(()));
@@ -11116,7 +13337,7 @@ mod tests {
         while std::time::Instant::now() < deadline {
             match reload_rx.try_recv() {
                 Ok(cfg) => {
-                    received = Some(cfg);
+                    received = cfg;
                     break;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {
@@ -11192,32 +13413,23 @@ mod tests {
         assert_eq!(w.geometry, original);
     }
 
-    /// I5: maximize's restore slot is independent of snap's, exactly like
-    /// fullscreen's -- snapping between maximize and unmaximize must not
-    /// clobber either restore point.
+    /// A window that is maximized below its being fullscreen fits the space there is for it
+    /// once it is not fullscreen any more, and covers the output until then.
+    // Mutation check: give it that place at once.
     #[test]
-    fn maximize_and_snap_keep_independent_restore_points() {
+    fn a_fullscreen_window_stays_so_as_the_space_below_it_changes() {
         let (mut state, _rx) = state_with_output(1000, 800);
-        let original = Rectangle {
-            x: 40,
-            y: 50,
-            width: 300,
-            height: 200,
-        };
-        let id = state.window_manager.add_window("app", "t", 1, original);
-        state.window_manager.focus(id).unwrap();
-
-        state.snap(id, SnapZone::Left).unwrap();
-        let snapped = state.window_manager.get(id).unwrap().geometry;
+        let output = state.outputs[&0].geometry;
+        let id = state.window_manager.add_window("app", "t", 1, DEFAULT_GEO);
         state.set_maximized_target(id, true).unwrap();
-        state.set_maximized_target(id, false).unwrap();
-        assert_eq!(
-            state.window_manager.get(id).unwrap().geometry,
-            snapped,
-            "unmaximize returns to the snapped geometry"
-        );
-        state.snap_restore(id).unwrap();
-        assert_eq!(state.window_manager.get(id).unwrap().geometry, original);
+        state.set_fullscreen_target(id, true).unwrap();
+        state.config.appearance.snap_gap += 5;
+        state.arrange_layers();
+        assert_eq!(state.window_manager.get(id).unwrap().geometry, output);
+        state.set_fullscreen_target(id, false).unwrap();
+        let gap = state.config.appearance.snap_gap;
+        let expected = layout::maximized_geometry(output, gap);
+        assert_eq!(state.window_manager.get(id).unwrap().geometry, expected);
     }
 
     /// I5: `MaximizeWindow` over D-Bus is not a visual no-op any more, and
@@ -11862,10 +14074,9 @@ mod tests {
         state.snap(id, SnapZone::Left).unwrap();
         state.set_maximized_target(id, true).unwrap();
         state.set_fullscreen_target(id, true).unwrap();
-        assert!(state.snap_saved_geometry.contains_key(&id));
+        assert!(state.floating.contains_key(&id));
         state.request_close(id);
-        assert!(!state.snap_saved_geometry.contains_key(&id));
-        assert!(!state.maximized_saved_geometry.contains_key(&id));
+        assert!(!state.floating.contains_key(&id));
         assert!(!state.fullscreen_saved_geometry.contains_key(&id));
     }
 
@@ -12703,6 +14914,304 @@ mod tests {
         );
     }
 
+    const SQUARE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>\
+        <path fill='#222222' d='M0 0H16V16H0Z'/></svg>";
+
+    /// Title icons from a theme written into `dir`: the four window symbols,
+    /// each a full square, and `app-icon`, which `plain.app`'s entry names.
+    fn icons_in(dir: &std::path::Path) -> crate::icons::TitleIcons {
+        let apps = dir.join("T/scalable/apps");
+        std::fs::create_dir_all(&apps).expect("a theme dir");
+        std::fs::write(
+            dir.join("T/index.theme"),
+            "[Icon Theme]\nName=T\nDirectories=scalable/apps\n\n\
+             [scalable/apps]\nSize=16\nMinSize=1\nMaxSize=512\nType=Scalable\n",
+        )
+        .expect("write the index");
+        for name in [
+            "window-minimize-symbolic",
+            "window-maximize-symbolic",
+            "window-restore-symbolic",
+            "window-close-symbolic",
+            "app-icon",
+        ] {
+            std::fs::write(apps.join(format!("{name}.svg")), SQUARE).expect("write an icon");
+        }
+        std::fs::write(
+            dir.join("plain.app.desktop"),
+            "[Desktop Entry]\nName=Plain\nIcon=app-icon\n",
+        )
+        .expect("write the entry");
+        let dir = dir.to_path_buf();
+        crate::icons::TitleIcons::new(std::sync::Arc::new(move || {
+            icedtea_icons::desktop::AppIcons::new(
+                vec![dir.clone()],
+                icedtea_icons::IconTheme::with_name_and_roots("T", vec![dir.clone()]),
+            )
+        }))
+    }
+
+    /// Draw a title and the button symbols with the icons they asked for in.
+    fn draw_with_icons(state: &mut State, draw: impl Fn(&mut State)) {
+        draw(state);
+        state.title_icons.settle();
+        draw(state);
+    }
+
+    /// One pixel of a `width` px wide raster.
+    fn raster_px(pixels: &[u8], width: i32, x: i32, y: i32) -> [u8; 4] {
+        let at = ((y * width + x) * 4) as usize;
+        pixels[at..at + 4].try_into().expect("four channels")
+    }
+
+    /// The app icon is 16px, 8px from the left, and the text starts after it.
+    // Mutation check: keep `pad_x` at `TITLE_PAD_X` and the gap column has
+    // text in it.
+    #[test]
+    fn the_title_follows_the_app_icon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        let geometry = Rectangle {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let id = state
+            .window_manager
+            .add_window("plain.app", "MMMM", 1, geometry);
+        let bar = crate::decoration::title_bar_rect(geometry);
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "MMMM".into(), bar, true);
+        });
+        let (w, h, px) = state.title_rasters[&id].pixels.clone().expect("pixels");
+        let inked = |x: i32| (0..h).any(|y| raster_px(&px, w, x, y)[3] != 0);
+        assert!((0..8).all(|x| !inked(x)), "8px clear of the edge");
+        assert!((8..24).all(inked), "then the 16px icon");
+        assert!((24..32).all(|x| !inked(x)), "8px between icon and text");
+        assert!((32..50).any(inked), "then the text");
+        assert_eq!(raster_px(&px, w, 8, (h - 16) / 2 - 1)[3], 0, "centered");
+        assert_ne!(raster_px(&px, w, 8, (h - 16) / 2)[3], 0);
+
+        state.ensure_title_raster(id, String::new(), bar, true);
+        assert!(
+            state.title_rasters[&id].pixels.is_some(),
+            "an untitled window keeps its icon"
+        );
+    }
+
+    /// The buttons show the theme's symbols in the title's text color, once
+    /// each; a maximized window's middle button is restore.
+    // Mutation check: ignore `maximized` in `button_icons`, or drop the early
+    // `continue`, or do it whatever icon the entry has, and an assertion
+    // fails.
+    #[test]
+    fn button_symbols_are_memoized_and_a_maximized_window_shows_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        let fg = [0x20, 0x40, 0x60, 0xff];
+        let names = |state: &State| {
+            let mut names: Vec<_> = state.button_glyph_cache.keys().map(|k| k.0).collect();
+            names.sort_unstable();
+            names
+        };
+        // Until the theme has been read, there are the font's.
+        state.ensure_button_glyphs(40, 28, [fg; 3], false);
+        assert!(
+            state
+                .button_glyph_cache
+                .values()
+                .all(|e| e.pixels.is_some())
+        );
+        draw_with_icons(&mut state, |state| {
+            state.ensure_button_glyphs(40, 28, [fg; 3], false);
+        });
+        assert_eq!(
+            names(&state),
+            [
+                "window-close-symbolic",
+                "window-maximize-symbolic",
+                "window-minimize-symbolic"
+            ]
+        );
+        let close = ("window-close-symbolic", 40, 28, fg);
+        let first = state.button_glyph_cache[&close].generation;
+        let px = state.button_glyph_cache[&close]
+            .pixels
+            .clone()
+            .expect("pixels");
+        assert_eq!(raster_px(&px, 40, 20, 14), fg, "recolored, centered");
+        assert_eq!(raster_px(&px, 40, 11, 14)[3], 0);
+        assert_eq!(raster_px(&px, 40, 12, 14), fg);
+
+        state.ensure_button_glyphs(40, 28, [fg; 3], true);
+        assert!(names(&state).contains(&"window-restore-symbolic"));
+        assert_eq!(
+            state.button_glyph_cache[&close].generation, first,
+            "an unchanged symbol is not drawn again"
+        );
+
+        let dim = [0x20, 0x40, 0x60, 0x80];
+        draw_with_icons(&mut state, |state| {
+            state.ensure_button_glyphs(40, 28, [dim; 3], false);
+        });
+        let px = state.button_glyph_cache[&("window-close-symbolic", 40, 28, dim)]
+            .pixels
+            .clone()
+            .expect("pixels");
+        assert_eq!(
+            raster_px(&px, 40, 20, 14),
+            [0x10, 0x20, 0x30, 0x80],
+            "an unfocused window's symbols are dimmed, premultiplied"
+        );
+    }
+
+    /// An answer concerns the title bars that show something else, and no
+    /// others.
+    // Mutation check: drop either half of `title_bar_is_stale`, or have it
+    // say yes to all, and an assertion fails.
+    #[test]
+    fn an_answer_redraws_only_what_it_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        let geometry = Rectangle {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let bar = crate::decoration::title_bar_rect(geometry);
+        let (width, height) = button_cell(bar);
+        let windows = &mut state.window_manager;
+        let named = windows.add_window("plain.app", "a", 1, geometry);
+        let unknown = windows.add_window("no.such.app", "b", 1, geometry);
+        let draw = |state: &mut State, id: WindowId| {
+            let focused = state.window_manager.get(id).expect("a window").focused;
+            let fg = state.button_fg(id, focused);
+            state.ensure_title_raster(id, "t".into(), bar, focused);
+            state.ensure_button_glyphs(width, height, fg, false);
+        };
+        let stale = |state: &mut State| [named, unknown].map(|id| state.title_bar_is_stale(id));
+        assert_eq!(stale(&mut state), [false; 2], "never drawn");
+        draw(&mut state, named);
+        draw(&mut state, unknown);
+        assert_eq!(stale(&mut state), [false; 2], "nothing has come");
+
+        state.title_icons.settle();
+        assert_eq!(stale(&mut state), [true; 2], "the symbols have");
+        draw(&mut state, unknown);
+        state.title_icons.settle();
+        draw(&mut state, unknown);
+        for focused in [true, false] {
+            let fg = state.button_fg(named, focused);
+            state.ensure_button_glyphs(width, height, fg, false);
+        }
+        assert_eq!(stale(&mut state), [true, false], "and one app's icon");
+        draw(&mut state, named);
+        state.title_icons.settle();
+        assert_eq!(stale(&mut state), [false; 2]);
+
+        state.button_glyph_cache.clear();
+        assert_eq!(stale(&mut state), [true; 2], "the symbols alone");
+    }
+
+    /// Without the theme's symbols the buttons fall back to font glyphs, and
+    /// the title has no icon and no gap for one.
+    #[test]
+    fn a_missing_icon_theme_falls_back_to_glyphs() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = crate::icons::TitleIcons::new(std::sync::Arc::new(|| {
+            icedtea_icons::desktop::AppIcons::new(
+                vec![],
+                icedtea_icons::IconTheme::with_name_and_roots("none", vec![]),
+            )
+        }));
+        draw_with_icons(&mut state, |state| {
+            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
+        });
+        assert_eq!(state.button_glyph_cache.len(), 3);
+        assert!(
+            state
+                .button_glyph_cache
+                .values()
+                .all(|entry| entry.pixels.is_some())
+        );
+    }
+
+    /// A palette reload reads the icon theme again; any other reload keeps
+    /// what is drawn.
+    // Mutation check: drop the `refresh` from `apply_config` and the title
+    // keeps the old icon.
+    #[test]
+    fn a_palette_reload_redraws_the_icons() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        let geometry = Rectangle {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let id = state
+            .window_manager
+            .add_window("plain.app", "title", 1, geometry);
+        let bar = crate::decoration::title_bar_rect(geometry);
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "title".into(), bar, true);
+            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
+        });
+        let before = state.title_rasters[&id].pixels.clone();
+        let generation = state.title_rasters[&id].generation;
+
+        // Same palette, new icon on disk: nothing is redrawn.
+        std::fs::write(
+            dir.path().join("T/scalable/apps/app-icon.svg"),
+            SQUARE.replace("#222222", "#ff0000"),
+        )
+        .expect("rewrite the icon");
+        let _ = state.apply_config(default_config());
+        state.ensure_title_raster(id, "title".into(), bar, true);
+        assert_eq!(state.title_rasters[&id].generation, generation);
+        assert_eq!(state.button_glyph_cache.len(), 3);
+
+        // Only the background changes, so the text color alone would not
+        // have invalidated anything.
+        let mut cfg = default_config();
+        cfg.appearance.palette.background = "#010203".into();
+        let _ = state.apply_config(cfg);
+        assert!(state.button_glyph_cache.is_empty());
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "title".into(), bar, true);
+        });
+        assert_ne!(state.title_rasters[&id].pixels, before, "the new icon");
+
+        // What the app calls its icon is read again too.
+        std::fs::write(
+            dir.path().join("plain.app.desktop"),
+            "[Desktop Entry]\nName=Plain\nIcon=window-close-symbolic\n",
+        )
+        .expect("rewrite the entry");
+        let mut cfg = default_config();
+        cfg.appearance.palette.background = "#040506".into();
+        let _ = state.apply_config(cfg);
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "title".into(), bar, true);
+            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
+        });
+        // The close button is the same icon, in the text's color there too.
+        let (w, h, px) = state.title_rasters[&id].pixels.clone().expect("pixels");
+        assert_eq!(raster_px(&px, w, 16, h / 2), state.title_fg(true));
+    }
+
     /// M3 preserve contract: a reload keeps every window row, so it must
     /// also keep those windows' cached title rasters -- purging them would
     /// force a needless re-shape of text that has not changed. (Palette
@@ -12773,6 +15282,83 @@ mod tests {
         assert_eq!(px.len(), (w * h * 4) as usize);
     }
 
+    /// The close button's symbol has at least 3:1 on the button, whatever the
+    /// palette and whatever state the window and the button are in; and it has
+    /// the text's color where that will do.
+    // Mutation check: draw it in `title_fg`, or only look at the button at
+    // rest, or leave out what the alpha does.
+    #[test]
+    fn the_close_symbol_shows_on_any_palette() {
+        let bar = Rectangle {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 28,
+        };
+        let default = default_config().appearance.palette;
+        let band = default.background.clone();
+        let default = (&*default.foreground, &*default.accent);
+        let mut palettes = vec![
+            default,
+            // Light, and with an accent as light.
+            ("#4c4f69", "#1e66f5"),
+            ("#000000", "#f8f8ff"),
+            // The same color twice, mid grey twice, and none that fits.
+            ("#89b4fa", "#89b4fa"),
+            ("#777777", "#777777"),
+            ("#808080", "#767676"),
+            ("#ff0000", "#00a000"),
+            ("nonsense", ""),
+        ];
+        let steps = ["00", "33", "66", "99", "cc", "ff"];
+        let all: Vec<String> = steps
+            .iter()
+            .flat_map(|r| steps.iter().map(move |g| (r, g)))
+            .flat_map(|(r, g)| steps.iter().map(move |b| format!("#{r}{g}{b}")))
+            .collect();
+        for accent in &all {
+            palettes.extend([("#cdd6f4", &**accent), ("#4c4f69", &**accent)]);
+        }
+        let bands = [&*band, "#eff1f5", "#ffffff"];
+        let palettes = palettes
+            .iter()
+            .flat_map(|palette| bands.iter().map(move |band| (*band, *palette)));
+        for (band, (foreground, accent)) in palettes {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(default_config(), tx);
+            state.config.appearance.palette.background = band.into();
+            state.config.appearance.palette.foreground = foreground.into();
+            state.config.appearance.palette.accent = accent.into();
+            let band = crate::render::hex_to_rgba(band);
+            let id = state.window_manager.add_window("plain.app", "t", 1, bar);
+            let rest = state.button_colors()[2];
+            let hover =
+                crate::wayland::shift_button_color(rest, crate::wayland::ButtonState::Hover);
+            let press =
+                crate::wayland::shift_button_color(rest, crate::wayland::ButtonState::Pressed);
+            for (background, hovered, pressed) in [
+                (rest, None, None),
+                (hover, Some((id, 2)), None),
+                (press, None, Some((id, 2))),
+            ] {
+                (state.ssd_hover, state.ssd_press) = (hovered, pressed);
+                for focused in [true, false] {
+                    let [text, _, close] = state.button_fg(id, focused);
+                    let on =
+                        std::array::from_fn(|i| background[i] + band[i] * (1.0 - background[3]));
+                    let ratio = contrast(close, on);
+                    assert!(
+                        ratio >= 3.0,
+                        "{foreground} on {accent} {hovered:?} {pressed:?}: {ratio}"
+                    );
+                    if contrast(text, on) >= 3.0 {
+                        assert_eq!(close, text, "{foreground} on {accent}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Button colors are premultiplied (every channel no greater than the
     /// alpha), which is what the wlroots scene graph composites.
     #[test]
@@ -12815,8 +15401,8 @@ mod tests {
     /// chrome, never a hit target. `window_at_point` consults only
     /// `window_manager`'s windows, so a click inside both an active preview
     /// and the window it overlaps must still resolve to the window -- this
-    /// pins the model contract the `Band::Overlay` move (see
-    /// `sync_snap_preview`) is meant to preserve at the wlr layer too.
+    /// pins the model contract that `sync_snap_preview` is meant to preserve
+    /// at the wlr layer too.
     #[test]
     fn a_click_under_an_active_snap_preview_hits_the_window() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -12922,8 +15508,15 @@ mod tests {
     fn handle_command_quit_sets_the_quitting_flag() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
-        assert_eq!(state.handle_command(crate::dbus::DbCommand::Quit), Some(()));
-        assert!(state.quitting);
+        // Mutation checks: go by every one; answer for every one.
+        let quit = crate::dbus::DbCommand::Quit;
+        for (time, ends) in [(0, false), (10, true)] {
+            let until = icedtea_contract::Expiry::after(std::time::Duration::from_secs(time));
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            assert_eq!(state.handle_command(quit(until, reply)), Some(()));
+            assert_eq!(state.quitting, ends, "nobody expects that any more");
+            assert_eq!(answer.recv().is_ok(), ends);
+        }
     }
 
     /// Reload audit (Step 3): a config with a new background color lands
@@ -13067,8 +15660,9 @@ mod tests {
                 height: 200,
             },
         );
-        let dead = state.outputs.remove(&1).expect("output 1").geometry;
-        state.migrate_windows_from(dead);
+        let dead = state.outputs.remove(&1).expect("output 1");
+        state.output_is_gone(&dead);
+        state.arrange_layers();
         let w = state.window_manager.get(id).expect("window survives");
         let survivor = state.outputs[&0].geometry;
         assert!(
@@ -13079,49 +15673,444 @@ mod tests {
         );
     }
 
-    /// Task 8, F: a window too wide for the survivor used to pin flush to
-    /// the survivor's origin on that axis (`new_x = survivor.x`), bleeding
-    /// all of the overflow off the right/bottom edge. Centering spreads it
-    /// symmetrically instead -- negative on both edges rather than zero on
-    /// one and everything on the other.
+    /// Outputs that move, change their size, are turned, go and come, in any order: each window
+    /// stays on its output, at its place there if that is no smaller, and within reach. One that
+    /// is maximized, snapped or fullscreen has the output's measures, and what it goes back to
+    /// follows as well. The windows of one that is gone go to the first there is, or wait for it.
+    // Mutation checks: leave any of the kinds, or what they go back to, where they are; go by
+    // where the outputs are now, or by their boxes alone; do not bring in those of a smaller output, or those
+    // whose title bar is above all; forget one that is gone while there is none.
     #[test]
-    fn an_oversized_migrated_window_is_centered_not_corner_pinned() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
-        state.create_output(
-            0,
-            Rectangle {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-            },
-        );
-        let id = state.window_manager.add_window(
-            "app",
-            "t",
-            1,
-            Rectangle {
-                x: 900,
-                y: 50,
-                width: 1000,
-                height: 800,
-            },
-        );
-        let dead = state
-            .outputs
-            .remove(&1)
-            .map(|o| o.geometry)
-            .unwrap_or(Rectangle {
-                x: 800,
-                y: 0,
-                width: 800,
-                height: 600,
-            });
-        state.migrate_windows_from(dead);
-        let w = state.window_manager.get(id).expect("window");
-        // centered: x = 0 + (800 - 1000)/2 = -100 (symmetric overflow), not pinned to 0.
-        assert_eq!(w.geometry.x, (800 - 1000) / 2);
+    fn windows_follow_their_outputs() {
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            // The left one gets smaller, and the right one moves up to it.
+            Scale,
+            ScaleBack,
+            Swap,
+            Below,
+            Turn,
+            // One after the other, as with a mode.
+            Grow,
+            Unplug(usize),
+            Plug(usize),
+        }
+        const CHANGES: [Change; 10] = [
+            Change::Scale,
+            Change::ScaleBack,
+            Change::Swap,
+            Change::Below,
+            Change::Turn,
+            Change::Grow,
+            Change::Unplug(0),
+            Change::Unplug(1),
+            Change::Plug(0),
+            Change::Plug(1),
+        ];
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        let start = [rect(0, 0, 1280, 800), rect(1280, 0, 1280, 800)];
+        // Where it floats, and what else it is.
+        let kinds = [
+            ("floats on the left", rect(100, 100, 400, 300), 0),
+            ("floats on the right", rect(1800, 206, 400, 300), 1),
+            ("floats across, on the left", rect(1000, 300, 500, 300), 0),
+            ("floats across, on the right", rect(1150, 300, 500, 300), 1),
+            ("floats above", rect(1500, -20, 400, 300), 1),
+            ("large", rect(1290, 5, 1260, 790), 1),
+            ("snapped", rect(1700, 100, 400, 300), 1),
+            ("maximized", rect(1750, 150, 400, 300), 1),
+            ("fullscreen", rect(1600, 200, 400, 300), 1),
+            ("fullscreen over maximized", rect(1650, 250, 400, 300), 1),
+            ("fullscreen over snapped", rect(1650, 250, 400, 300), 1),
+        ];
+        for run in 0..CHANGES.len().pow(3) {
+            let count = CHANGES.len();
+            let changes = [0, 1, 2].map(|i| CHANGES[run / count.pow(i) % count]);
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(default_config(), tx);
+            let gap = state.config.appearance.snap_gap;
+            state.create_output(0, start[0]);
+            state.create_output(1, start[1]);
+            state.arrange_layers();
+            // The number of each output while it is there, and its box.
+            let mut outputs = [(Some(0), start[0]), (Some(1), start[1])];
+            let mut next = 2;
+            let mut windows = Vec::new();
+            for (name, floating, on) in kinds {
+                let id = state.window_manager.add_window("app", name, 1, floating);
+                let snaps = name.contains("snapped");
+                if snaps {
+                    state.snap(id, SnapZone::Left).unwrap();
+                    // The pointer is on none, so it was snapped on the first.
+                    let there = layout::snapped_geometry(start[1], SnapZone::Left, gap);
+                    state.window_manager.set_geometry(id, there).unwrap();
+                }
+                if name.contains("maximized") {
+                    state.set_maximized_target(id, true).unwrap();
+                }
+                if name.contains("fullscreen") {
+                    state.set_fullscreen_target(id, true).unwrap();
+                }
+                windows.push((name, id, floating, on));
+            }
+            let in_reach = |outputs: &[(Option<u32>, Rectangle)], w: Rectangle| {
+                outputs.iter().filter(|(on, _)| on.is_some()).any(|(_, o)| {
+                    let shows = (w.x + w.width).min(o.x + o.width) - w.x.max(o.x);
+                    shows >= 50 && w.y >= o.y && w.y + 28 <= o.y + o.height
+                })
+            };
+
+            for (step, change) in changes.into_iter().enumerate() {
+                let case = format!("{:?}", &changes[..=step]);
+                let was = outputs;
+                match change {
+                    Change::Scale => {
+                        outputs[0].1 = rect(0, 0, 853, 533);
+                        outputs[1].1 = rect(853, 0, 1280, 800);
+                    }
+                    Change::ScaleBack => {
+                        outputs[0].1 = start[0];
+                        outputs[1].1 = start[1];
+                    }
+                    Change::Swap => {
+                        outputs[1].1.x = 0;
+                        outputs[1].1.y = 0;
+                        outputs[0].1.x = outputs[1].1.width;
+                        outputs[0].1.y = 0;
+                    }
+                    Change::Below => {
+                        outputs[1].1.x = 0;
+                        outputs[1].1.y = outputs[0].1.y + outputs[0].1.height;
+                    }
+                    Change::Turn => {
+                        let turned = outputs[1].1;
+                        outputs[1].1 = rect(turned.x, turned.y, turned.height, turned.width);
+                    }
+                    Change::Grow => {
+                        outputs[0].1 = rect(0, 0, 1920, 1080);
+                        let left = outputs[0].0.and_then(|on| state.outputs.get_mut(&on));
+                        if let Some(left) = left {
+                            left.geometry = outputs[0].1;
+                            state.arrange_layers();
+                        }
+                        outputs[1].1.x = 1920;
+                        outputs[1].1.y = 0;
+                    }
+                    Change::Unplug(i) => {
+                        let gone = outputs[i].0.take();
+                        if let Some(gone) = gone.and_then(|on| state.outputs.remove(&on)) {
+                            state.output_is_gone(&gone);
+                        }
+                    }
+                    Change::Plug(i) => {
+                        if outputs[i].0.is_none() {
+                            outputs[i].0 = Some(next);
+                            state.create_output(next, outputs[i].1);
+                            next += 1;
+                        }
+                    }
+                }
+                for (on, geometry) in outputs {
+                    if let Some(output) = on.and_then(|on| state.outputs.get_mut(&on)) {
+                        output.geometry = geometry;
+                    }
+                }
+                state.arrange_layers();
+                if outputs == was {
+                    continue;
+                }
+
+                let first = outputs.iter().enumerate();
+                let first = first.filter_map(|(i, (on, _))| Some((on.as_ref()?, i)));
+                let Some((_, first)) = first.min() else {
+                    continue;
+                };
+                for (name, id, floating, on) in &mut windows {
+                    let case = format!("{case}, {name}");
+                    let from = was[*on].1;
+                    if outputs[*on].0.is_none() {
+                        *on = first;
+                    }
+                    let to = outputs[*on].1;
+                    let below = state.placement(*id).unwrap();
+                    let back = state.floating.get(id).map_or(below, |f| f.geometry);
+                    assert!(in_reach(&outputs, back), "{case}: {back:?}");
+                    let shrinks = to.width < from.width || to.height < from.height;
+                    let moved = rect(
+                        floating.x + to.x - from.x,
+                        floating.y + to.y - from.y,
+                        floating.width,
+                        floating.height,
+                    );
+                    if !shrinks && in_reach(&outputs, moved) {
+                        assert_eq!(back, moved, "{case}");
+                    } else {
+                        // All of it, if there is room.
+                        assert!(back.x >= to.x && back.y >= to.y, "{case}: {back:?}");
+                        let spare = |place: i32, size: i32, from: i32, all: i32| {
+                            place == from || place + size <= from + all
+                        };
+                        assert!(spare(back.x, back.width, to.x, to.width), "{case}");
+                        assert!(spare(back.y, back.height, to.y, to.height), "{case}");
+                        assert_eq!((back.width, back.height), (moved.width, moved.height));
+                    }
+                    *floating = back;
+                    if name.contains("snapped") {
+                        let there = layout::snapped_geometry(to, SnapZone::Left, gap);
+                        assert_eq!(below, there, "{case}");
+                    } else if name.contains("maximized") {
+                        assert_eq!(below, layout::maximized_geometry(to, gap), "{case}");
+                    }
+                    let shown = state.window_manager.get(*id).unwrap().geometry;
+                    let is_fullscreen = name.contains("fullscreen");
+                    let expected = if is_fullscreen { to } else { below };
+                    assert_eq!(shown, expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A change of one output ends a resize, as if it had not begun, and leaves a window on
+    /// another one be: also one that its client draws smaller than the zone it is snapped to.
+    // Mutation checks: go on with the resize; lay out all that is snapped.
+    #[test]
+    fn an_output_that_moves_takes_only_its_own_windows_along() {
+        let (mut state, _rx) = state_with_output(1000, 800);
+        let place = |x| Rectangle {
+            x,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+        state.create_output(1, place(1000));
+        state.arrange_layers();
+        let snapped = state.window_manager.add_window("a", "A", 1, DEFAULT_GEO);
+        state.snap(snapped, SnapZone::Left).unwrap();
+        let drawn = wlr::Box2D {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 500,
+        };
+        state.adopt_drawn_size(snapped, drawn);
+        let before = state.window_manager.get(snapped).unwrap().geometry;
+        assert_eq!(before.width, 400);
+        let key = crate::wayland::ToplevelKey::for_test(1);
+        state.new_toplevel(key, "b", "B", 1);
+        let resized = state.wayland.window_for(key).unwrap();
+        let geometry = Rectangle {
+            x: 1200,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        state.window_manager.set_geometry(resized, geometry);
+        let edges = input::ResizeEdges {
+            right: true,
+            ..Default::default()
+        };
+        state.resize.begin(resized, edges, geometry, (1500, 200));
+        state.held = state.held_as_it_is(resized);
+        let pointer = (1600, 200);
+        state.handle_pointer(PointerEvent::Motion { pointer });
+
+        state.outputs.get_mut(&1).unwrap().geometry = place(1500);
+        state.arrange_layers();
+        let geometry = |id| state.window_manager.get(id).unwrap().geometry;
+        assert_eq!(geometry(snapped), before);
+        let expected = Rectangle {
+            x: 1700,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        assert_eq!(geometry(resized), expected);
+        assert_eq!(state.resize.window_id(), None);
+    }
+
+    /// The output of a window whose center is on none.
+    // Mutation checks: take the first one; do not look at how much is on it, or how near it is;
+    // take one that has only just come.
+    #[test]
+    fn a_window_beside_the_outputs_belongs_to_the_one_that_shows_most_of_it() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        for (frame, on) in [
+            (rect(1700, 100, 400, 300), 1),
+            // 100 pixels of it are on the left one, and 200 on the right.
+            (rect(900, 750, 300, 200), 1),
+            (rect(800, 750, 300, 200), 0),
+            (rect(2300, 100, 100, 100), 1),
+            (rect(-900, 100, 100, 100), 0),
+            (rect(1500, 900, 100, 100), 1),
+        ] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.create_output(1, rect(1000, 0, 1000, 800));
+            state.arrange_layers();
+            assert_eq!(state.followed(frame, None).unwrap().0, on, "{frame:?}");
+            // The left one gets smaller, and the right one moves up to it.
+            let id = state.window_manager.add_window("a", "A", 1, frame);
+            state.outputs.get_mut(&0).unwrap().geometry.width = 600;
+            state.outputs.get_mut(&1).unwrap().geometry.x = 600;
+            // It is in the place that another one had, and says nothing of any window.
+            state.create_output(2, rect(1600, 0, 1000, 1000));
+            state.arrange_layers();
+            let is = state.window_manager.get(id).unwrap().geometry;
+            if on == 1 {
+                assert_eq!(is.x, frame.x - 400, "{frame:?}");
+            } else {
+                assert!(is.x >= 0 && is.x + is.width <= 600, "{frame:?}: {is:?}");
+            }
+        }
+    }
+
+    /// Another gap counts at once, and not when a panel says something next, which then ends no
+    /// drag.
+    // Mutation check: do not arrange with the gap.
+    #[test]
+    fn a_new_gap_is_there_at_once() {
+        let (mut state, _rx) = state_with_output(1000, 800);
+        state.arrange_layers();
+        let maximized = state.window_manager.add_window("a", "A", 1, DEFAULT_GEO);
+        state.set_maximized_target(maximized, true).unwrap();
+        let snapped = state.window_manager.add_window("b", "B", 1, DEFAULT_GEO);
+        state.snap(snapped, SnapZone::Left).unwrap();
+        let mut config = state.config.clone();
+        config.appearance.snap_gap += 20;
+        let gap = config.appearance.snap_gap;
+        state.apply_reloaded_config(config.clone());
+        let output = state.outputs[&0].usable;
+        let is = |state: &State, id| state.window_manager.get(id).unwrap().geometry;
+        let expected = layout::maximized_geometry(output, gap);
+        assert_eq!(is(&state, maximized), expected);
+        let expected = layout::snapped_geometry(output, SnapZone::Left, gap);
+        assert_eq!(is(&state, snapped), expected);
+    }
+
+    /// Whatever the pointer is doing to a window, another gap leaves it where it would be had the
+    /// pointer let go before: a drag is taken back, and a resize keeps its size. Any other setting
+    /// leaves the pointer to it.
+    // Mutation checks: take a resize back; have one that is snapped laid out all the same, or
+    // stay as it is without having been resized; keep the drag.
+    #[test]
+    fn a_reload_loses_nothing_of_what_the_pointer_does() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Kind {
+            Floating,
+            Snapped,
+            Maximized,
+        }
+        use Kind::{Floating, Maximized, Snapped};
+        let by = 40;
+        for (kind, resizes, by) in [
+            (Floating, false, by),
+            (Snapped, false, by),
+            (Maximized, false, by),
+            (Floating, true, by),
+            (Snapped, true, by),
+            (Snapped, true, 0),
+        ] {
+            for has_other_gap in [true, false] {
+                let case = format!("{kind:?}, {resizes}, {by}, {has_other_gap}");
+                let (mut state, _rx) = state_with_output(1000, 800);
+                state.arrange_layers();
+                let id = state.window_manager.add_window("a", "A", 1, DEFAULT_GEO);
+                match kind {
+                    Floating => {}
+                    Snapped => state.snap(id, SnapZone::Left).unwrap(),
+                    Maximized => state.set_maximized_target(id, true).unwrap(),
+                }
+                let is = |state: &State| state.window_manager.get(id).unwrap().geometry;
+                let before = is(&state);
+                let from = (before.x + 60, before.y + 10);
+                if resizes {
+                    let edges = input::ResizeEdges {
+                        right: true,
+                        ..Default::default()
+                    };
+                    state.resize.begin(id, edges, before, from);
+                    state.held = state.held_as_it_is(id);
+                } else {
+                    state.begin_drag(id, before, from);
+                }
+                let pointer = (from.0 + by, from.1);
+                state.handle_pointer(PointerEvent::Motion { pointer });
+
+                let mut config = state.config.clone();
+                if has_other_gap {
+                    config.appearance.snap_gap += 20;
+                } else {
+                    config.appearance.palette.accent = "#ffffff".into();
+                }
+                let gap = config.appearance.snap_gap;
+                state.apply_reloaded_config(config);
+                let grabbed = state.drag.window_id().or(state.resize.window_id());
+                assert_eq!(grabbed.is_none(), has_other_gap, "{case}");
+                if !has_other_gap {
+                    continue;
+                }
+                let output = state.outputs[&0].usable;
+                let resized = Rectangle {
+                    width: before.width + by,
+                    ..before
+                };
+                let expected = match kind {
+                    _ if resizes && by != 0 => resized,
+                    Floating => before,
+                    Snapped => layout::snapped_geometry(output, SnapZone::Left, gap),
+                    Maximized => layout::maximized_geometry(output, gap),
+                };
+                assert_eq!(is(&state), expected, "{case}");
+                state.handle_pointer(PointerEvent::Release { pointer });
+                assert_eq!(is(&state), expected, "{case}: let go");
+                state.snap_restore(id);
+                let expected = if resizes && by != 0 {
+                    resized
+                } else {
+                    DEFAULT_GEO
+                };
+                let is = is(&state);
+                assert_eq!(
+                    (is.width, is.height),
+                    (expected.width, expected.height),
+                    "{case}: floats"
+                );
+            }
+        }
+    }
+
+    /// Where a window belongs does not depend on who asks: on none, it is the output that shows
+    /// most of it, or the nearest, and not the first or that of the pointer.
+    // Mutation check: take the first one for a window whose center is on none.
+    #[test]
+    fn a_window_beside_the_outputs_is_maximized_on_its_own() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        for frame in [rect(900, 750, 300, 200), rect(2300, 100, 100, 100)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.create_output(1, rect(1000, 0, 1000, 800));
+            state.arrange_layers();
+            let id = state.window_manager.add_window("a", "A", 1, frame);
+            let is = |state: &State| state.window_manager.get(id).unwrap().geometry;
+            state.set_maximized_target(id, true).unwrap();
+            assert!(is(&state).x >= 1000, "{frame:?}: {:?}", is(&state));
+            state.set_maximized_target(id, false).unwrap();
+            state.set_fullscreen_target(id, true).unwrap();
+            assert_eq!(is(&state), rect(1000, 0, 1000, 800), "{frame:?}");
+        }
     }
 
     #[test]
@@ -13148,8 +16137,9 @@ mod tests {
                 height: 200,
             },
         );
-        let dead = state.outputs.remove(&0).expect("output 0").geometry;
-        state.migrate_windows_from(dead); // zero outputs left: must not panic, must not move
+        let dead = state.outputs.remove(&0).expect("output 0");
+        state.output_is_gone(&dead);
+        state.arrange_layers(); // zero outputs left: must not panic, must not move
         assert_eq!(state.window_manager.get(id).expect("w").geometry.x, 10);
     }
 
@@ -13659,7 +16649,7 @@ mod tests {
     }
 
     /// M5a: an entry orphaned by its output being removed is re-homed onto
-    /// a surviving output -- the layer analogue of `migrate_windows_from`.
+    /// a surviving output -- the layer analogue of `settle_windows`.
     #[test]
     fn resolve_orphaned_layers_rehomes_onto_a_surviving_output() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -13699,6 +16689,47 @@ mod tests {
             state.layers[&id].output, 0,
             "must re-home onto the surviving output"
         );
+    }
+
+    /// The bar goes back to its screen once that is there again, and only then: not to one that
+    /// it was on meanwhile.
+    // Mutation checks: do not go back; have the last screen be the one to go back to.
+    #[test]
+    fn a_layer_surface_returns_to_the_output_that_it_had_to_leave() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+        let add = |state: &mut State, index: u32, name: &str| {
+            let geometry = Rectangle {
+                x: 800 * i32::try_from(index).expect("small"),
+                y: 0,
+                width: 800,
+                height: 600,
+            };
+            state.create_output(index, geometry);
+            state.outputs.get_mut(&index).expect("added").name = name.to_string();
+            state.resolve_orphaned_layers();
+        };
+        let remove = |state: &mut State, index: u32| {
+            let dead = state.outputs.remove(&index).expect("it is there");
+            state.output_is_gone(&dead);
+            state.resolve_orphaned_layers();
+        };
+        add(&mut state, 0, "A");
+        add(&mut state, 1, "B");
+        let id = wlr::LayerSurfaceId::dangling_for_test();
+        state.layers.insert(id, top_panel_entry(30, true));
+        assert_eq!(state.layers[&id].output, 0);
+        remove(&mut state, 0);
+        assert_eq!(state.layers[&id].output, 1);
+        add(&mut state, 2, "C");
+        assert_eq!(state.layers[&id].output, 1, "that is not its own");
+        remove(&mut state, 1);
+        assert_eq!(state.layers[&id].output, 2);
+        add(&mut state, 3, "B");
+        assert_eq!(state.layers[&id].output, 2, "it was there meanwhile only");
+        add(&mut state, 4, "A");
+        assert_eq!(state.layers[&id].output, 4, "it is back");
+        assert!(state.layer_homes.is_empty());
     }
 
     /// Task 8, M5: each orphaned entry re-homes to whichever surviving
@@ -14747,6 +17778,234 @@ mod tests {
         );
     }
 
+    /// Behind the lock no client covers the desktop, or hands the focus on. It may still leave
+    /// what it is in, and all of it goes again once the session is unlocked.
+    // Mutation checks: leave any of the checks out; refuse the way back.
+    #[test]
+    fn a_client_does_not_change_the_desktop_behind_the_lock() {
+        use wlr::{SeatHandler as _, ToplevelHandler as _};
+        type Ask = fn(&mut State, wlr::XwaylandSurfaceId, bool);
+        type Is = fn(&crate::window::Window) -> bool;
+        let key = crate::wayland::ToplevelKey::for_test(1);
+        let asks: [(&str, Ask, Is, bool); 5] = [
+            (
+                "maximize, xdg",
+                |state, _, on| {
+                    let key = crate::wayland::ToplevelKey::for_test(1);
+                    state.reconcile_maximized(key, on);
+                },
+                |w| w.maximized,
+                true,
+            ),
+            (
+                "fullscreen, xdg",
+                |state, _, on| {
+                    let key = crate::wayland::ToplevelKey::for_test(1);
+                    state.reconcile_fullscreen(key, on);
+                },
+                |w| w.fullscreen,
+                true,
+            ),
+            (
+                "maximize, X11",
+                |state, sid, on| state.xwayland_request_maximize(sid, on),
+                |w| w.maximized,
+                true,
+            ),
+            (
+                "fullscreen, X11",
+                |state, sid, on| state.xwayland_request_fullscreen(sid, on),
+                |w| w.fullscreen,
+                true,
+            ),
+            (
+                "minimize, X11",
+                |state, sid, on| state.xwayland_request_minimize(sid, on),
+                |w| w.minimized,
+                false,
+            ),
+        ];
+        for (name, ask, is, leaves) in asks {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.window_manager.add_window("b", "B", 2, DEFAULT_GEO);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let sid = wlr::XwaylandSurfaceId::dangling_for_test();
+            state.xwayland_windows.insert(sid, id);
+            state.window_manager.focus(id).unwrap();
+            let is_so = |state: &State| is(state.window_manager.get(id).unwrap());
+
+            state.session_lock_changed(true);
+            ask(&mut state, sid, true);
+            assert!(!is_so(&state), "{name}");
+            assert_eq!(state.focused_id(), Some(id), "{name}");
+            state.session_lock_changed(false);
+            ask(&mut state, sid, true);
+            assert!(is_so(&state), "{name}, unlocked");
+            state.session_lock_changed(true);
+            ask(&mut state, sid, false);
+            assert_eq!(is_so(&state), !leaves, "{name}, back");
+        }
+    }
+
+    /// The user finds the window that they were in as they left it, also among several that
+    /// have opened since, and wherever the focus does not raise. Without one, the first that
+    /// opens has the keyboard.
+    // Mutation checks: do not give the focus back; do not raise; do so without a lock.
+    #[test]
+    fn a_window_that_opens_behind_the_lock_leaves_the_focus_where_it_was() {
+        use wlr::SeatHandler as _;
+        for (raises, had_one) in [(true, true), (false, true), (false, false)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let open = |state: &mut State, n: u64| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                state.wayland.window_for(key).unwrap()
+            };
+            let before = had_one.then(|| open(&mut state, 1));
+            state.session_lock_changed(true);
+            let first = open(&mut state, 2);
+            open(&mut state, 3);
+            let expected = before.unwrap_or(first);
+            for locked in [true, false] {
+                state.session_lock_changed(locked);
+                let top = state.window_manager.painted_windows().next().unwrap().id;
+                assert_eq!(state.focused_id(), Some(expected), "{raises}, {locked}");
+                assert_eq!(top, expected, "{raises}, {locked}");
+            }
+            let last = open(&mut state, 4);
+            assert_eq!(state.focused_id(), Some(last), "control");
+        }
+    }
+
+    /// Where the focus does not raise, the title bar and the taskbar entry of a window bring
+    /// it forward all the same. A click into its content only gives it the keyboard.
+    // Mutation checks: raise nowhere; raise at any press.
+    #[test]
+    fn a_title_bar_and_a_taskbar_entry_raise_whatever_the_focus_does() {
+        let below = Rectangle {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        let above = Rectangle {
+            x: 200,
+            y: 200,
+            ..below
+        };
+        let content = (110, 300);
+        let title = (120, 110);
+        for raises in [true, false] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let [first, second] = [(1, below), (2, above)].map(|(n, at)| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                state.window_manager.set_geometry(id, at);
+                id
+            });
+            let top = |state: &State| state.window_manager.painted_windows().next().unwrap().id;
+            let reset = |state: &mut State| {
+                state.window_manager.focus(second).unwrap();
+                state.raise(second);
+            };
+            let press = |state: &mut State, pointer| {
+                state.handle_pointer(PointerEvent::Press { id: first, pointer });
+                state.handle_pointer(PointerEvent::Release { pointer });
+                assert_eq!(state.focused_id(), Some(first), "{raises}");
+            };
+            reset(&mut state);
+            press(&mut state, content);
+            assert_eq!(top(&state) == first, raises, "into the content");
+            // Also of the one that has the keyboard already.
+            press(&mut state, title);
+            assert_eq!(top(&state), first, "{raises}, by the title bar");
+            reset(&mut state);
+            state.handle_command(crate::dbus::DbCommand::Focus(first));
+            assert_eq!(top(&state), first, "{raises}, by the taskbar");
+        }
+    }
+
+    /// A switch by the keys brings the window forward that it ends on, whatever the focus does,
+    /// and leaves those on the way there where they were.
+    // Mutation checks: raise nowhere; do not stack anew where the focus raises; raise the chosen
+    // one though another one has the focus; not at a reload.
+    #[test]
+    fn a_switch_raises_only_the_window_that_it_ends_on() {
+        for (raises, is_reload) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let [a, b, c, d] = [1, 2, 3, 4].map(|n| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                state.raise(id);
+                id
+            });
+            let painted = |state: &State| {
+                let all = state.window_manager.painted_windows();
+                all.map(|window| window.id).collect::<Vec<_>>()
+            };
+            let cycle = |state: &mut State| state.apply_action("cycle:alt_tab").unwrap();
+            let end = |state: &mut State| {
+                if is_reload {
+                    let mut cfg = state.config.clone();
+                    cfg.workspace_names.push("another".into());
+                    state.apply_config(cfg);
+                } else {
+                    state.end_alt_tab();
+                }
+            };
+            assert_eq!(painted(&state), [d, c, b, a]);
+            cycle(&mut state);
+            cycle(&mut state);
+            assert_eq!(state.focused_id(), Some(b));
+            end(&mut state);
+            assert_eq!(painted(&state), [b, d, c, a], "{raises} {is_reload}");
+
+            // The keyboard went elsewhere before the keys were let go of.
+            cycle(&mut state);
+            assert_eq!(state.focused_id(), Some(d));
+            state.window_manager.focus(a).unwrap();
+            end(&mut state);
+            let top = if raises { a } else { b };
+            assert_eq!(painted(&state)[0], top, "{raises} {is_reload}");
+        }
+    }
+
+    /// Where the focus does not raise, the window with the keyboard may be below others. What
+    /// opens behind the lock goes below the one on top, and no other window moves.
+    // Mutation checks: raise the one with the keyboard, or only the one on top; leave the new one
+    // on top, or below the one with the keyboard.
+    #[test]
+    fn a_window_that_opens_behind_the_lock_goes_below_the_one_on_top() {
+        use wlr::SeatHandler as _;
+        let (mut state, _rx) = state_with_output(1000, 800);
+        state.config.behavior.raise_on_focus = false;
+        let [below, keyboard, top, hidden] = [1, 2, 3, 4].map(|n| {
+            let key = crate::wayland::ToplevelKey::for_test(n);
+            state.new_toplevel(key, "a", "A", 1);
+            state.wayland.window_for(key).unwrap()
+        });
+        state.window_manager.set_minimized(hidden, true);
+        state.window_manager.focus(keyboard).unwrap();
+        state.session_lock_changed(true);
+        let [first, second] = [5, 6].map(|n| {
+            let key = crate::wayland::ToplevelKey::for_test(n);
+            state.new_toplevel(key, "a", "A", 1);
+            state.wayland.window_for(key).unwrap()
+        });
+        state.session_lock_changed(false);
+        assert_eq!(state.focused_id(), Some(keyboard));
+        state.window_manager.set_minimized(hidden, false);
+        let painted: Vec<_> = state.window_manager.painted_windows().collect();
+        let painted: Vec<_> = painted.iter().map(|w| w.id).collect();
+        assert_eq!(painted, [hidden, top, second, first, keyboard, below]);
+    }
+
     /// Finding F1, the Xwayland half: `_NET_ACTIVE_WINDOW` is gated on the
     /// lock for exactly the same reason, and by the same early return.
     ///
@@ -15338,22 +18597,6 @@ mod tests {
         );
     }
 
-    /// Review fix (post-2f04984, Major finding): a single-edge-only anchor
-    /// -- e.g. `ANCHOR_TOP` alone, no `left`/`right` at all -- is a
-    /// distinct, spec-legal shape from both the corner case above and the
-    /// edge-plus-both-perpendicular case `top_panel_entry` already covers.
-    /// The wlr-layer-shell spec (`set_exclusive_zone`) is explicit that a
-    /// positive exclusive zone is meaningful for "one edge" *or* "an edge
-    /// and both perpendicular edges" -- both must reserve. WLCS's own
-    /// conformance test (`is_positioned_to_accommodate_other_surfaces_
-    /// exclusive_zone`) anchors `ANCHOR_TOP` alone with `exclusive_zone =
-    /// 12` and asserts the reservation happens. The realignment toward
-    /// wlroots' `get_exclusive_edge` in this same commit over-corrected:
-    /// every arm of the rewritten `fold_exclusive_zone` required *both*
-    /// perpendicular edges, so this single-edge shape fell through every
-    /// `if`/`else if` and reserved nothing -- a real, silent regression
-    /// (the corner test above and every pre-existing exclusive-zone test
-    /// use `TOP | LEFT | RIGHT`, so none of them caught it).
     #[test]
     fn a_layer_margin_insets_anchored_edges_and_widens_the_reservation() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -15453,6 +18696,22 @@ mod tests {
         );
     }
 
+    /// Review fix (post-2f04984, Major finding): a single-edge-only anchor
+    /// -- e.g. `ANCHOR_TOP` alone, no `left`/`right` at all -- is a
+    /// distinct, spec-legal shape from both the corner case above and the
+    /// edge-plus-both-perpendicular case `top_panel_entry` already covers.
+    /// The wlr-layer-shell spec (`set_exclusive_zone`) is explicit that a
+    /// positive exclusive zone is meaningful for "one edge" *or* "an edge
+    /// and both perpendicular edges" -- both must reserve. WLCS's own
+    /// conformance test (`is_positioned_to_accommodate_other_surfaces_
+    /// exclusive_zone`) anchors `ANCHOR_TOP` alone with `exclusive_zone =
+    /// 12` and asserts the reservation happens. The realignment toward
+    /// wlroots' `get_exclusive_edge` in this same commit over-corrected:
+    /// every arm of the rewritten `fold_exclusive_zone` required *both*
+    /// perpendicular edges, so this single-edge shape fell through every
+    /// `if`/`else if` and reserved nothing -- a real, silent regression
+    /// (the corner test above and every pre-existing exclusive-zone test
+    /// use `TOP | LEFT | RIGHT`, so none of them caught it).
     #[test]
     fn a_single_edge_only_anchor_still_reserves_its_exclusive_zone() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -15626,15 +18885,168 @@ mod tests {
         );
     }
 
-    /// N11: `arrange_layers`' maximized re-sync loop must skip a maximized
-    /// window that is minimized, or sitting on a workspace that is not the
-    /// active one -- neither is actually on screen, so warping its stored
-    /// geometry to whatever `usable` happens to be right now (on an output
-    /// the user cannot see) is wrong the moment it is shown again with a
-    /// panel layout that has since changed underfoot with no configure of
-    /// its own.
+    /// The bar is gone while a fullscreen window is on its output and to be seen,
+    /// if that is wanted; nothing but the bar.
+    // Mutation check: ignore the setting, the output, the layer or the room it takes,
+    // or the workspace.
     #[test]
-    fn arrange_layers_skips_hidden_maximized_windows_in_the_resync() {
+    fn a_fullscreen_window_hides_the_bar_of_its_output() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+        let output = |x| Rectangle {
+            x,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        state.create_output(0, output(0));
+        state.create_output(1, output(800));
+        let bar = wlr::LayerSurfaceId::dangling_for_test();
+        state.layers.insert(bar, top_panel_entry(30, true));
+        state.arrange_layers();
+        let shown = HashSet::new();
+        let hidden = HashSet::from([bar]);
+        let window = Rectangle {
+            x: 100,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        let first = state.window_manager.add_window("a", "a", 1, window);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, shown);
+
+        state.apply_action("fullscreen").unwrap();
+        assert_eq!(state.hidden_bars, hidden);
+        type Change = fn(&mut LayerEntry);
+        let others: [(&str, Change); 3] = [
+            ("another output's", |entry| entry.output = 1),
+            ("above the windows", |entry| {
+                entry.layer = wlr::Layer::Overlay
+            }),
+            ("takes no room", |entry| entry.exclusive = 0),
+        ];
+        for (what, change) in others {
+            change(state.layers.get_mut(&bar).unwrap());
+            state.emit_pending();
+            assert_eq!(state.hidden_bars, shown, "{what}");
+            state.layers.insert(bar, top_panel_entry(30, true));
+            state.emit_pending();
+            assert_eq!(state.hidden_bars, hidden);
+        }
+        state.apply_action("fullscreen").unwrap();
+        assert_eq!(state.hidden_bars, shown, "it left fullscreen");
+
+        state.apply_action("fullscreen").unwrap();
+        state.apply_action("workspace:2").unwrap();
+        assert_eq!(state.hidden_bars, shown, "another workspace");
+        state.apply_action("workspace:1").unwrap();
+        assert_eq!(state.hidden_bars, hidden);
+
+        let mut config = state.config.clone();
+        config.behavior.hide_bar_on_fullscreen = false;
+        state.apply_reloaded_config(config.clone());
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, shown, "not wanted");
+        config.behavior.hide_bar_on_fullscreen = true;
+        state.apply_reloaded_config(config);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, hidden);
+
+        state.forget_window(first);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, shown, "the window is gone");
+    }
+
+    /// The topmost window of an output decides on its bar, as it is painted and not as
+    /// it has the focus, whichever process it is of. Dialogs of X11 windows are tested
+    /// in `tests/xwayland.rs`.
+    // Mutation check: go by the focus, by the process or by any fullscreen window, or
+    // leave out the output.
+    #[test]
+    fn the_topmost_window_decides_on_the_bar() {
+        const LEFT: i32 = 100;
+        const RIGHT: i32 = 900;
+        // The process of the window over a fullscreen one of process 1 on the left, where
+        // it is, and whether it hides the bars of the left and the right.
+        let cases = [
+            ("another program's", 2, LEFT, [false, false]),
+            ("its own", 1, LEFT, [false, false]),
+            ("its own on the other output", 1, RIGHT, [true, false]),
+            ("another's on the other output", 2, RIGHT, [true, false]),
+        ];
+        for raises in [true, false] {
+            for (what, pid, x, expected) in cases {
+                let what = format!("{what}, raises: {raises}");
+                let (tx, _rx) = crossbeam_channel::unbounded();
+                let mut config = icedtea_registry_schema::default_config();
+                config.behavior.raise_on_focus = raises;
+                let mut state = State::new(config, tx);
+                for output in [0, 1] {
+                    let area = Rectangle {
+                        x: output * 800,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    };
+                    state.create_output(output.unsigned_abs(), area);
+                }
+                // There is one id for tests, so the right bar is only asked about.
+                let bar = wlr::LayerSurfaceId::dangling_for_test();
+                state.layers.insert(bar, top_panel_entry(30, true));
+                state.arrange_layers();
+                let hides = |state: &mut State| {
+                    let left = state.hidden_bars.contains(&bar);
+                    state.layers.get_mut(&bar).unwrap().output = 1;
+                    let right = state.bars_to_hide().contains(&bar);
+                    state.layers.get_mut(&bar).unwrap().output = 0;
+                    [left, right]
+                };
+                let at = |x| Rectangle {
+                    x,
+                    y: 100,
+                    width: 300,
+                    height: 200,
+                };
+                let below = state.window_manager.add_window("a", "a", 1, at(LEFT));
+                let key = crate::wayland::ToplevelKey::for_test;
+                state.wayland.bind(below, key(1));
+                state.apply_action("fullscreen").unwrap();
+                let above = state.window_manager.add_window("b", "b", pid, at(x));
+                state.wayland.bind(above, key(2));
+                state.sync_window_to_scene(above);
+                state.emit_pending();
+                assert_eq!(hides(&mut state), expected, "{what}");
+                let covers = |state: &State, id| {
+                    let window = state.window_manager.get(id).unwrap();
+                    [0, 1].map(|output| state.covers(window, output))
+                };
+                assert_eq!(covers(&state, below), [true, false], "{what}");
+                assert_eq!(covers(&state, above), [false, false], "{what}");
+
+                // The one below gets the focus, and comes up only if that raises it.
+                let _ = state.window_manager.focus(below);
+                state.emit_pending();
+                state.sync_window_to_scene(below);
+                let is_up = if raises { [true, false] } else { expected };
+                assert_eq!(hides(&mut state), is_up, "{what}, focused below");
+                let _ = state.window_manager.focus(above);
+                state.sync_window_to_scene(above);
+                assert_eq!(hides(&mut state), expected, "{what}, focused again");
+
+                state.window_manager.set_minimized(above, true);
+                state.emit_pending();
+                assert_eq!(hides(&mut state), [true, false], "{what}, minimized");
+                state.window_manager.set_minimized(below, true);
+                assert_eq!(covers(&state, below), [false, false], "{what}, minimized");
+            }
+        }
+    }
+
+    /// A maximized window that is minimized, or on another workspace, follows as well: nothing
+    /// lays it out when it is shown again.
+    #[test]
+    fn a_hidden_maximized_window_follows_its_output() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(icedtea_registry_schema::default_config(), tx);
         state.config.appearance.snap_gap = 0;
@@ -15668,7 +19080,6 @@ mod tests {
             .window_manager
             .set_minimized(minimized_id, true)
             .unwrap();
-        let geo_before_min = state.window_manager.get(minimized_id).unwrap().geometry;
 
         // A maximized window on workspace 1, while workspace 0 stays active.
         let other_ws_id = state.window_manager.add_window(
@@ -15687,24 +19098,17 @@ mod tests {
             .window_manager
             .set_maximized(other_ws_id, true)
             .unwrap();
-        let geo_before_ws = state.window_manager.get(other_ws_id).unwrap().geometry;
 
-        // A panel maps, changing `usable` -- the trigger that would have
-        // re-synced every maximized window before N11.
+        // A panel maps, changing `usable`.
         let panel_id = wlr::LayerSurfaceId::dangling_for_test();
         state.layers.insert(panel_id, top_panel_entry(30, true));
         state.arrange_layers();
 
-        assert_eq!(
-            state.window_manager.get(minimized_id).unwrap().geometry,
-            geo_before_min,
-            "a minimized maximized window must not be re-synced while hidden"
-        );
-        assert_eq!(
-            state.window_manager.get(other_ws_id).unwrap().geometry,
-            geo_before_ws,
-            "a maximized window on an inactive workspace must not be re-synced while hidden"
-        );
+        for id in [minimized_id, other_ws_id] {
+            let geometry = state.window_manager.get(id).unwrap().geometry;
+            assert_eq!(geometry, state.outputs[&0].usable);
+            assert_eq!(geometry.height, 570);
+        }
     }
 
     /// I3, second half: a surface anchored to all four edges with a `0x0`
@@ -16131,26 +19535,1576 @@ mod tests {
         assert_eq!(state.config.displays[0].name, "DP-1");
         assert_eq!(state.config.displays[1].name, "HDMI-A-1");
 
-        // Re-applying DP-1 disabled must REPLACE in place (still 2 entries,
-        // order preserved), not append a duplicate.
+        // DP-1 is disabled: what it had stays, for when it is enabled again.
+        let before = state.config.displays[0].clone();
         let mut disabled = head("DP-1", false);
-        disabled.width = 2560;
-        disabled.height = 1440;
-        disabled.transform = wlr::Transform::R270;
-        disabled.scale = 2.0;
+        (disabled.width, disabled.height, disabled.scale) = (0, 0, 1.0);
         state.upsert_displays_from_heads(&[disabled]);
-        assert_eq!(
-            state.config.displays.len(),
-            2,
-            "same name must not append a duplicate"
-        );
+        assert_eq!(state.config.displays.len(), 2, "no duplicate");
+        let expected = icedtea_registry_schema::DisplayConfig {
+            enabled: false,
+            ..before
+        };
+        assert_eq!(state.config.displays[0], expected);
+        // And enabled with something else: that replaces it, in place.
+        let mut enabled = head("DP-1", true);
+        (enabled.width, enabled.height, enabled.scale) = (2560, 1440, 2.0);
+        enabled.transform = wlr::Transform::R270;
+        state.upsert_displays_from_heads(&[enabled]);
+        assert_eq!(state.config.displays.len(), 2);
         let dp1 = &state.config.displays[0];
-        assert_eq!(dp1.name, "DP-1");
-        assert!(!dp1.enabled);
-        assert_eq!(dp1.width, 2560);
-        assert_eq!(dp1.height, 1440);
-        assert_eq!(dp1.transform, 3, "wlr::Transform::R270 persists as 3");
-        assert_eq!(dp1.scale, 2.0);
+        assert_eq!((dp1.enabled, dp1.width, dp1.height), (true, 2560, 1440));
+        assert_eq!((dp1.scale, dp1.transform), (2.0, 3));
+    }
+
+    #[test]
+    fn what_was_changed_before_the_saved_displays_were_known_is_kept() {
+        let display = |name: &str, enabled, width, scale| icedtea_registry_schema::DisplayConfig {
+            name: name.to_string(),
+            enabled,
+            width,
+            height: width,
+            refresh_mhz: 60_000,
+            place: Some((7, 7)),
+            scale,
+            transform: 0,
+        };
+        let mut saved = vec![
+            display("DP-1", true, 100, 2.0),
+            display("DP-2", true, 100, 2.0),
+            display("DP-3", true, 100, 2.0),
+        ];
+        State::keep_changed_displays(
+            &mut saved,
+            &[
+                display("DP-1", true, 200, 3.0),
+                display("DP-2", false, 0, 1.0),
+                display("DP-4", true, 200, 1.0),
+            ],
+        );
+        assert_eq!(
+            saved,
+            [
+                display("DP-1", true, 200, 3.0),
+                // With what it is to have once it is enabled again.
+                display("DP-2", false, 100, 2.0),
+                display("DP-3", true, 100, 2.0),
+                display("DP-4", true, 200, 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn changes_of_displays_are_saved_in_order_and_until_they_are() {
+        use icedtea_registry_schema::DisplayConfig;
+        let display = |name: &str, x| {
+            let mut state = State::new(default_config(), crossbeam_channel::unbounded().0);
+            state.upsert_displays_from_heads(&[head(name, true)]);
+            let mut display = state.config.displays.remove(0);
+            display.place = Some((x, 0));
+            display
+        };
+        let (changed, changes) = crossbeam_channel::unbounded();
+        for (name, x) in [("DP-1", 1), ("DP-2", 1), ("DP-1", 2)] {
+            changed.send(vec![display(name, x)]).unwrap();
+        }
+        let (tried, tries) = crossbeam_channel::unbounded();
+        let mut left_to_fail = 4;
+        let worker = std::thread::spawn(move || {
+            let save = |displays: &[DisplayConfig]| {
+                let shown = displays
+                    .iter()
+                    .map(|d| (d.name.clone(), d.place.expect("placed").0));
+                tried.send(shown.collect::<Vec<_>>()).unwrap();
+                if left_to_fail > 0 {
+                    left_to_fail -= 1;
+                    return Err(icedtea_registry::RegistryError::Unavailable("gone".into()));
+                }
+                // It cannot be read there, and is left alone.
+                Ok(vec![displays::output_root("DP-2")])
+            };
+            let stored = StoredDisplays::default();
+            save_displays(&changes, save, std::time::Duration::from_millis(1), &stored);
+            stored
+        });
+        let next = || {
+            let tried = tries.recv_timeout(std::time::Duration::from_secs(5));
+            tried.expect("it is tried again")
+        };
+        let both = |x| vec![("DP-1".to_string(), x), ("DP-2".to_string(), 1)];
+        let tried: Vec<_> = (0..5).map(|_| next()).collect();
+        let first = both(1)[..1].to_vec();
+        assert_eq!(tried, [first, both(1), both(2), both(2), both(2)]);
+        // It has worked, and what is saved is done with.
+        changed.send(vec![display("DP-3", 3)]).unwrap();
+        assert_eq!(next(), [("DP-3".to_string(), 3)]);
+        drop(changed);
+        let stored = worker.join().expect("it ends with the compositor");
+        let expected = HashMap::from([("DP-1".to_string(), 3), ("DP-3".to_string(), 4)]);
+        assert_eq!(*stored.lock().unwrap(), expected);
+    }
+
+    /// Another output is as this compositor last knew it, not as it is stored.
+    // Mutation check: save all of `config.displays`.
+    #[test]
+    fn a_save_leaves_the_displays_that_were_not_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = direct_registry(&dir.path().join("registry.redb"));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.registry = Some(registry.clone());
+        state.upsert_displays_from_heads(&[head("DP-1", true), head("DP-2", true)]);
+        state.spawn_config_save(&["DP-1"]);
+        let stored = || icedtea_registry_schema::DisplayConfig::load_all(&registry).expect("load");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stored().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(stored(), state.config.displays[..1]);
+    }
+
+    /// What becomes of an Apply over two outputs, whatever it says of them, is stored of them,
+    /// and was last known of that: what it changes is stored, or all if it changes nothing.
+    /// From then on that is what a reload leaves and a hotplug brings, also if it could not be
+    /// stored. Before the saved displays were read it is only what it changes.
+    // Mutation checks: store all, or what is new against `config.displays`; store nothing if
+    // nothing is new; take what was left alone for stored; store all before they were read.
+    #[test]
+    fn an_apply_stores_what_it_changes_or_else_everything() {
+        for number in 0..3 * 3 * 4 * 3 {
+            with_headless_outputs(
+                2,
+                |_| {},
+                move |state, runtime| an_apply_is_stored(state, runtime, number),
+            );
+        }
+    }
+
+    fn an_apply_is_stored(state: &mut State, runtime: &wlr::Runtime, number: usize) {
+        use wlr::OutputHandler as _;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Says {
+            Same,
+            Scale,
+            Off,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Stored {
+            Same,
+            Other,
+            Nothing,
+            Damage,
+        }
+        const SAYS: [Says; 3] = [Says::Same, Says::Scale, Says::Off];
+        const STORED: [Stored; 4] = [Stored::Same, Stored::Other, Stored::Nothing, Stored::Damage];
+        let says = [SAYS[number % 3], SAYS[number / 3 % 3]];
+        let before = STORED[number / 9 % 4];
+        let is_known = number / 36 == 1;
+        let is_loaded = number / 36 < 2;
+        let case = format!("{says:?} over {before:?}, known: {is_known}, loaded: {is_loaded}");
+
+        let mut outputs: Vec<_> = state
+            .output_ids
+            .iter()
+            .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+            .collect();
+        outputs.sort_by(|a, b| a.0.cmp(&b.0));
+        let live: Vec<_> = outputs
+            .iter()
+            .map(|(name, id)| {
+                let (x, y, width, height) = runtime.output_layout_box(*id).expect("it is on");
+                wlr::AppliedHead {
+                    width,
+                    height,
+                    x,
+                    y,
+                    ..head(name, true)
+                }
+            })
+            .collect();
+        state.upsert_displays_from_heads(&live);
+        let is_now = std::mem::take(&mut state.config.displays);
+        let mut other = is_now.clone();
+        for display in &mut other {
+            display.scale = 3.0;
+        }
+
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let is_stored = match before {
+            Stored::Same => Some(&is_now),
+            Stored::Other => Some(&other),
+            Stored::Nothing | Stored::Damage => None,
+        };
+        if before == Stored::Damage {
+            for display in &is_now {
+                let path = displays::output_root(&display.name);
+                store.set_raw(&path, &[250, 1]).unwrap();
+            }
+        }
+        let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let is_stored = is_stored.cloned().unwrap_or_default();
+        displays::DisplayConfig::save_all(&registry, &is_stored).unwrap();
+        state.registry = Some(registry.clone());
+        state.displays_loaded = is_loaded;
+        // What was known is right, or somebody else has stored something since.
+        state.config.displays = match (is_known, before) {
+            (true, _) => is_stored.clone(),
+            (false, Stored::Other) => is_now.clone(),
+            (false, _) => other.clone(),
+        };
+        let mut known = state.config.displays.clone();
+        if !is_loaded {
+            state.config.displays.clear();
+            known = is_stored.clone();
+        }
+
+        let mut heads = live.clone();
+        for ((applied, says), (name, id)) in heads.iter_mut().zip(says).zip(&outputs) {
+            match says {
+                Says::Same => {}
+                Says::Scale => applied.scale = 2.0,
+                Says::Off => {
+                    let output = runtime.output(*id).expect("it is there");
+                    output.disable().expect("off");
+                    let (width, height) = (0, 0);
+                    *applied = wlr::AppliedHead {
+                        width,
+                        height,
+                        ..head(name, false)
+                    };
+                }
+            }
+        }
+        state.output_configuration_applied(heads);
+
+        let find = |of: &[displays::DisplayConfig], name: &str| {
+            of.iter().find(|display| display.name == name).cloned()
+        };
+        let is_kept = says == [Says::Same; 2] && is_loaded;
+        let mut in_store = Vec::new();
+        let mut in_use = Vec::new();
+        for (at, now) in is_now.iter().enumerate() {
+            let stored = find(&is_stored, &now.name);
+            let mut wanted = match says[at] {
+                Says::Same => is_kept.then(|| now.clone()),
+                Says::Scale => Some(displays::DisplayConfig {
+                    scale: 2.0,
+                    ..now.clone()
+                }),
+                // The last one stays on, and nothing is stored of that.
+                Says::Off if says[0] == Says::Off && at == 1 => None,
+                Says::Off => {
+                    let had = find(&known, &now.name);
+                    let mut had = had.unwrap_or_else(|| displays::DisplayConfig {
+                        width: 0,
+                        height: 0,
+                        ..now.clone()
+                    });
+                    had.enabled = false;
+                    if had.width == 0 {
+                        (had.width, had.height, had.refresh_mhz) = (now.width, now.height, 0);
+                    }
+                    Some(had)
+                }
+            };
+            // How they are to each other can only be stored of all: it is of any others too.
+            let is_known = find(&known, &now.name).is_some();
+            if wanted.is_none() && !is_known && says != [Says::Same; 2] {
+                wanted = Some(match says[at] {
+                    // In its preferred mode. A headless one has none.
+                    is if is == Says::Off || !is_loaded => displays::DisplayConfig {
+                        refresh_mhz: 0,
+                        ..now.clone()
+                    },
+                    _ => now.clone(),
+                });
+            }
+            in_use.extend(wanted.clone().or(stored.clone()));
+            in_store.extend(match before {
+                Stored::Damage => None,
+                _ => wanted.or(stored),
+            });
+        }
+        let saves = state.display_saves.0;
+        assert_eq!(saves, u64::from(is_loaded), "{case}: something is stored");
+        if !is_loaded {
+            state.reload_config_from_disk();
+        }
+        // Then they are at places with other sizes. That is for the test of the arrangement.
+        let of = |displays: &[displays::DisplayConfig]| {
+            let mut displays = displays.to_vec();
+            for display in displays.iter_mut().filter(|_| !is_loaded) {
+                display.place = None;
+            }
+            displays
+        };
+        let start = std::time::Instant::now();
+        let load = || displays::DisplayConfig::load_all(&registry).unwrap();
+        while of(&load()) != of(&in_store) {
+            let stored = displays::DisplayConfig::load_all(&registry);
+            assert!(
+                start.elapsed().as_secs() < 10,
+                "{case}: {stored:?}, not {in_store:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The second one certainly begins after it is known what became of the save.
+        for _ in 0..2 {
+            state.reload_config_from_disk();
+            state.config.displays.sort_by(|a, b| a.name.cmp(&b.name));
+            assert_eq!(
+                of(&state.config.displays),
+                of(&in_use),
+                "{case}: after a reload"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // As when it is plugged in again.
+        for (name, id) in &outputs {
+            let output = runtime.output(*id).expect("it is there");
+            let scale = state.light_output(&output, name).expect("it is lit");
+            let wanted = find(&in_use, name).map_or(1.0, |display| display.scale);
+            assert_eq!(scale, wanted, "{case}: after a hotplug");
+        }
+    }
+
+    /// Whatever clients ask for, and whatever goes, comes, or is read from the settings, in any
+    /// order: the outputs start at 0,0, none is over another, and the pointer gets to each. They
+    /// are to each other as a client had asked last, whatever was off since, and so they are
+    /// after a login, once anything is stored. Their windows and wallpapers are where they are.
+    // Mutation checks: have the wallpaper not follow; take what is told of one that is off for
+    // the place it is to have; store only what is new; have what is off, or unplugged, or resized
+    // change the arrangement; let a shift of all be one; have clients told in the middle of a
+    // request; keep nothing but what was saved from somebody else; take 0,0 of one that is off for
+    // a place, or no place that is saved for 0,0; keep each request until they are read.
+    #[test]
+    fn outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Row);
+    }
+
+    /// The same if they are saved, with two others that are saved to be at one place.
+    #[test]
+    fn saved_outputs_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Saved);
+    }
+
+    /// The same if clients ask for something before that is read.
+    // Mutation check: do not apply that to what is read.
+    #[test]
+    fn outputs_that_are_read_late_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Late);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Start {
+        Row,
+        Saved,
+        Late,
+    }
+
+    fn the_outputs_keep_their_arrangement(start: Start) {
+        const COUNT: usize = 26;
+        for number in 0..COUNT.pow(3) {
+            let steps = [0, 1, 2].map(|i| number / COUNT.pow(i) % COUNT);
+            // The last kind is that they are read.
+            let reads = steps.iter().filter(|step| **step == COUNT - 1).count();
+            if reads > usize::from(start == Start::Late) {
+                continue;
+            }
+            // Each start of the backend counts on in the same process.
+            static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let number = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let names = [1, 2, 3].map(|i| format!("HEADLESS-{}", 3 * number + i));
+            // Above, on the left, and in the middle. The others were once on the left above.
+            let places = [(0, -720), (-1280, 0), (0, 0), (-1280, -720), (-1280, -720)];
+            let gone = ["X".to_string(), "Y".to_string()];
+            let saved: Vec<_> = names
+                .iter()
+                .chain(&gone)
+                .zip(places)
+                .map(|(name, (x, y))| icedtea_registry_schema::DisplayConfig {
+                    name: name.clone(),
+                    enabled: true,
+                    width: 1280,
+                    height: 720,
+                    refresh_mhz: 0,
+                    place: Some((x, y)),
+                    scale: 1.0,
+                    transform: 0,
+                })
+                .collect();
+            let known = saved.clone();
+            let before = move |state: &mut State| {
+                state.displays_loaded = start != Start::Late;
+                if start == Start::Saved {
+                    state.config.displays = known;
+                }
+            };
+            with_headless_outputs(3, before, move |state, runtime| {
+                outputs_keep_their_arrangement(state, runtime, &names, steps, start, &saved);
+            });
+        }
+    }
+
+    /// The outputs that nobody has placed go along when one before them gets another size, and
+    /// their windows with them.
+    ///
+    /// Mutation checks: do not have `should_stop` follow them; have `output_committed` not tell.
+    #[test]
+    fn windows_go_along_in_a_row_of_outputs_that_gets_shorter() {
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        with_headless_outputs(
+            2,
+            |_| {},
+            |state, runtime| {
+                let at = |state: &State, x: i32| {
+                    let is_it = |(id, index): (&wlr::OutputId, &u32)| {
+                        (state.outputs[index].geometry.x == x).then_some((*id, *index))
+                    };
+                    state
+                        .output_ids
+                        .iter()
+                        .find_map(is_it)
+                        .expect("one is there")
+                };
+                let ((first, _), (_, second)) = (at(state, 0), at(state, 1280));
+                let geometry = Rectangle {
+                    x: 1380,
+                    y: 100,
+                    width: 300,
+                    height: 200,
+                };
+                let window = state.window_manager.add_window("a", "A", 1, geometry);
+                state.arrange_layers();
+                let output = runtime.output(first).expect("there");
+                output.set_mode(800, 600, 0).expect("smaller");
+                state.output_committed(
+                    &output,
+                    wlr::CommittedFields::MODE,
+                    std::time::Duration::ZERO,
+                );
+                state.should_stop();
+                assert_eq!(state.outputs[&second].geometry.x, 800);
+                let is = state.window_manager.get(window).expect("there").geometry;
+                assert_eq!(is, Rectangle { x: 900, ..geometry });
+            },
+        );
+    }
+
+    /// What a client asked for before the saved displays were read holds once they are, whichever
+    /// of the outputs that is about. How they are then is stored: where they are, and how large
+    /// without their scale, also of those that were saved without a mode.
+    // Mutation checks: do not settle if all were changed; store the size in the layout, or where
+    // they would be with the sizes that were saved.
+    #[test]
+    fn how_the_outputs_are_after_a_late_read_is_stored() {
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        for scaled in [vec![0], vec![1], vec![0, 1]] {
+            let before = |state: &mut State| state.displays_loaded = false;
+            with_headless_outputs(3, before, move |state, runtime| {
+                let mut ids: Vec<(String, wlr::OutputId)> = state
+                    .output_ids
+                    .iter()
+                    .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+                    .collect();
+                ids.sort_by_key(|(_, id)| runtime.output_layout_box(*id));
+                let scale = |state: &mut State, id: wlr::OutputId| {
+                    let output = runtime.output(id).expect("there");
+                    output.set_scale(2.0).expect("scaled");
+                    let fields = wlr::CommittedFields::SCALE;
+                    state.output_committed(&output, fields, std::time::Duration::ZERO);
+                };
+                let told: Vec<_> = ids[..2]
+                    .iter()
+                    .map(|(_, id)| runtime.output_layout_box(*id).expect("on"))
+                    .collect();
+                for i in &scaled {
+                    scale(state, ids[*i].1);
+                }
+                let heads = scaled.iter().map(|i| wlr::AppliedHead {
+                    x: told[*i].0,
+                    y: told[*i].1,
+                    width: 1280,
+                    height: 720,
+                    scale: 2.0,
+                    ..head(&ids[*i].0, true)
+                });
+                state.output_configuration_applied(heads.collect());
+                // The last one is not saved, and is not in that request.
+                scale(state, ids[2].1);
+                let index = state.output_ids[&ids[2].1];
+                state.outputs.get_mut(&index).expect("on").scale = 2.0;
+                state.should_stop();
+
+                // The other way round.
+                let mut config = state.config.clone();
+                config.displays = [(0, 5000), (1, 0)]
+                    .map(
+                        |(i, x): (usize, i32)| icedtea_registry_schema::DisplayConfig {
+                            name: ids[i].0.clone(),
+                            enabled: true,
+                            width: 0,
+                            height: 0,
+                            refresh_mhz: 0,
+                            place: Some((x, 0)),
+                            // It cannot be that, and so is not as large as that says.
+                            scale: 100.0,
+                            transform: 0,
+                        },
+                    )
+                    .to_vec();
+                state.apply_reloaded_config(config);
+                state.should_stop();
+                let is = |i: usize| runtime.output_layout_box(ids[i].1).expect("on");
+                assert_eq!(is(1).0, 0, "{scaled:?}");
+                assert_eq!(is(0).0, is(1).2, "{scaled:?}");
+                assert_eq!(is(2).0, is(1).2 + is(0).2, "{scaled:?}");
+                for (i, (name, _)) in ids.iter().enumerate() {
+                    let mut displays = state.config.displays.iter();
+                    let stored = displays.find(|saved| saved.name == *name).expect("stored");
+                    assert_eq!(stored.place, Some((is(i).0, is(i).1)), "{scaled:?}: {i}");
+                    let size = (stored.width, stored.height);
+                    assert_eq!(size, (1280, 720), "{scaled:?}: {i}");
+                }
+            });
+        }
+    }
+
+    /// Somebody who saves only a scale has not taken the place from what is saved.
+    // Mutation check: do not save it again.
+    #[test]
+    fn a_place_that_somebody_else_has_left_out_is_saved_again() {
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let mut state = State::new(default_config(), crossbeam_channel::unbounded().0);
+        state.registry = Some(registry.clone());
+        state.upsert_displays_from_heads(&[wlr::AppliedHead {
+            x: 1280,
+            ..head("DP-1", true)
+        }]);
+        let mut wanted = state.config.displays.clone();
+        (wanted[0].scale, wanted[0].place) = (1.5, None);
+        displays::DisplayConfig::save_all(&registry, &wanted).unwrap();
+        state.reload_config_from_disk();
+        wanted[0].place = Some((1280, 0));
+        assert_eq!(state.config.displays, wanted);
+        let start = std::time::Instant::now();
+        while displays::DisplayConfig::load_all(&registry).unwrap() != wanted {
+            assert!(start.elapsed().as_secs() < 10, "it is not saved");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// One that is saved without a place comes beside those that have one.
+    // Mutation check: take that for 0,0.
+    #[test]
+    fn a_saved_output_without_a_place_comes_after_the_others() {
+        for bare in [0, 1] {
+            let before = |state: &mut State| state.displays_loaded = false;
+            with_headless_outputs(2, before, move |state, runtime| {
+                let mut ids: Vec<(String, wlr::OutputId)> = state
+                    .output_ids
+                    .iter()
+                    .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+                    .collect();
+                ids.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut config = state.config.clone();
+                let saved = |i: usize| icedtea_registry_schema::DisplayConfig {
+                    name: ids[i].0.clone(),
+                    enabled: true,
+                    width: 1280,
+                    height: 720,
+                    refresh_mhz: 0,
+                    place: (i != bare).then_some((0, 0)),
+                    scale: 1.0,
+                    transform: 0,
+                };
+                config.displays = vec![saved(0), saved(1)];
+                state.apply_reloaded_config(config);
+                let is = |i: usize| runtime.output_layout_box(ids[i].1).expect("on");
+                assert_eq!((is(1 - bare).0, is(bare).0), (0, 1280), "{bare}");
+            });
+        }
+    }
+
+    /// One that is disabled is not in the layout. It is again if it has to stand in for the
+    /// last other one, which is gone.
+    // Mutation check: do not have `adopt_output` place it.
+    #[test]
+    fn a_disabled_output_that_stands_in_is_in_the_layout_again() {
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        with_headless_outputs(
+            2,
+            |state| state.displays_loaded = true,
+            |state, runtime| {
+                let ids: Vec<(wlr::OutputId, u32)> =
+                    state.output_ids.iter().map(|(id, i)| (*id, *i)).collect();
+                let [(gone, _), (disabled, index)] = ids[..] else {
+                    panic!("two: {ids:?}");
+                };
+                let name = state.outputs[&index].name.clone();
+                let output = runtime.output(disabled).expect("there");
+                output.disable().expect("off");
+                state.output_configuration_applied(vec![wlr::AppliedHead {
+                    width: 0,
+                    height: 0,
+                    ..head(&name, false)
+                }]);
+                state.should_stop();
+                assert_eq!(runtime.output_layout_box(disabled), None);
+
+                runtime.output(gone).expect("there").disable().expect("off");
+                state.destroyed(gone);
+                state.should_stop();
+                let is = runtime.output_layout_box(disabled);
+                assert_eq!(is, Some((0, 0, 1280, 720)), "it is on");
+                let index = state.output_ids[&disabled];
+                let known = state.outputs[&index].geometry;
+                assert_eq!((known.width, known.height), (1280, 720));
+            },
+        );
+    }
+
+    /// Clients are told the same place of one that is disabled as long as nothing changes. One
+    /// that repeats it, and moves another, would else have both at the same place.
+    // Mutation checks: do not know its size once it is not in the layout; go by the size that it
+    // was placed with, not by the one that it had.
+    #[test]
+    fn a_disabled_output_stays_where_it_is_told_to_be() {
+        use wlr::OutputHandler as _;
+        for (which, scale) in [(0, 1.0f32), (1, 1.0), (0, 2.0), (1, 2.0)] {
+            with_headless_outputs(
+                2,
+                |state| state.displays_loaded = true,
+                move |state, runtime| {
+                    let ids = state.output_ids.iter();
+                    let mut all: Vec<(i32, wlr::OutputId, String)> = ids
+                        .map(|(id, index)| {
+                            let output = &state.outputs[index];
+                            (output.geometry.x, *id, output.name.clone())
+                        })
+                        .collect();
+                    all.sort_by_key(|(x, ..)| *x);
+                    let (_, disabled, name) = all.remove(which);
+                    let (_, _, other) = all.remove(0);
+                    let applied = |state: &State, name: &str, scale: f32| {
+                        let mut on = state.outputs.values();
+                        let on = on.find(|output| output.name == name).expect("on");
+                        wlr::AppliedHead {
+                            x: on.told.x,
+                            y: on.told.y,
+                            width: 1280,
+                            height: 720,
+                            scale,
+                            ..head(name, true)
+                        }
+                    };
+                    let output = runtime.output(disabled).expect("there");
+                    output.set_scale(scale).expect("scaled");
+                    let heads = vec![applied(state, &name, scale), applied(state, &other, 1.0)];
+                    state.output_configuration_applied(heads);
+                    output.disable().expect("off");
+                    let long = (1280.0 / scale) as i32;
+                    let expected = [(-long, 0), (1280, 0)][which];
+                    for time in 0..3 {
+                        let off = wlr::AppliedHead {
+                            width: 0,
+                            height: 0,
+                            ..head(&name, false)
+                        };
+                        let heads = vec![off, applied(state, &other, 1.0)];
+                        state.output_configuration_applied(heads);
+                        let told = state.off_outputs[&disabled].told;
+                        assert_eq!(told, expected, "{which}, {scale}: {time}");
+                        assert_eq!(runtime.output_layout_box(disabled), None);
+                    }
+                },
+            );
+        }
+    }
+
+    fn outputs_keep_their_arrangement(
+        state: &mut State,
+        runtime: &wlr::Runtime,
+        names: &[String; 3],
+        steps: [usize; 3],
+        start_as: Start,
+        saved_displays: &[icedtea_registry_schema::DisplayConfig],
+    ) {
+        use wlr::OutputHandler as _;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Does {
+            /// A client has the last one above the first, or left of it.
+            Above,
+            Left,
+            /// It has all of them elsewhere, or where they are.
+            Shift,
+            Same,
+            /// The same as the last time, whatever it was told since.
+            Again,
+            /// It gives the first one another size and says nothing of the places.
+            Scale,
+            /// It switches this one, on the left of all others or on their right.
+            Switch(usize, bool),
+            /// It switches this one on, and says nothing of a place.
+            On(usize),
+            Power(usize),
+            Reload,
+            Unplug(usize),
+            /// It has all in a row, the last one first, and switches on those that are off.
+            Row,
+            /// It switches this one on, and gives the one on the left another size.
+            OnScaled(usize),
+            /// Somebody else writes that the last one is on the left of all.
+            Outside,
+            /// The same, of a client that knows no place of what is off.
+            Blind(usize),
+            /// Somebody else saves only a scale of the last one.
+            Bare,
+            /// It gives each another size, one after the other, and then the one it had.
+            Sizes,
+            /// What was saved is read only now.
+            Read,
+        }
+        const DOES: [Does; 26] = [
+            Does::Above,
+            Does::Left,
+            Does::Shift,
+            Does::Same,
+            Does::Again,
+            Does::Scale,
+            Does::Switch(0, true),
+            Does::Switch(1, true),
+            Does::Switch(1, false),
+            Does::Switch(2, false),
+            Does::On(1),
+            Does::On(2),
+            Does::Power(0),
+            Does::Power(1),
+            Does::Power(2),
+            Does::Reload,
+            Does::Unplug(1),
+            Does::Unplug(2),
+            Does::Row,
+            Does::OnScaled(1),
+            Does::Outside,
+            Does::Blind(1),
+            Does::Blind(2),
+            Does::Bare,
+            Does::Sizes,
+            Does::Read,
+        ];
+        type Place = (i32, i32);
+        let mut ids: Vec<Option<wlr::OutputId>> = Vec::new();
+        for name in names {
+            let mut all = state.output_ids.iter();
+            let id = all.find(|(_, index)| state.outputs[index].name == *name);
+            ids.push(id.map(|(id, _)| *id));
+        }
+        // One that is off keeps its box there.
+        let is_on = |state: &State, id: Option<wlr::OutputId>| {
+            id.filter(|id| state.output_ids.contains_key(id))
+        };
+        let boxes = |state: &State, ids: &[Option<wlr::OutputId>]| -> Vec<Option<Rectangle>> {
+            let of = |id: &Option<wlr::OutputId>| {
+                let (x, y, width, height) = runtime.output_layout_box(is_on(state, *id)?)?;
+                Some(Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+            };
+            ids.iter().map(of).collect()
+        };
+        let beside = |a: &Rectangle, b: &Rectangle| {
+            let across = a.x.max(b.x) - (a.x + a.width).min(b.x + b.width);
+            let down = a.y.max(b.y) - (a.y + a.height).min(b.y + b.height);
+            (across, down)
+        };
+        let is_whole = |on: &[Rectangle]| {
+            let pairs = || {
+                on.iter()
+                    .enumerate()
+                    .flat_map(|(i, a)| on[..i].iter().map(move |b| (a, b)))
+            };
+            let is_over = |(a, b)| beside(a, b).0 < 0 && beside(a, b).1 < 0;
+            let is_next = |(a, b)| matches!(beside(a, b), (0, ..0) | (..0, 0));
+            !pairs().any(is_over) && pairs().filter(|pair| is_next(*pair)).count() + 1 >= on.len()
+        };
+        let from_origin = |all: &[Option<Rectangle>]| -> Vec<Option<Rectangle>> {
+            let left = all
+                .iter()
+                .flatten()
+                .map(|is| is.x)
+                .min()
+                .unwrap_or_default();
+            let top = all
+                .iter()
+                .flatten()
+                .map(|is| is.y)
+                .min()
+                .unwrap_or_default();
+            let to = |is: Rectangle| Rectangle {
+                x: is.x - left,
+                y: is.y - top,
+                ..is
+            };
+            all.iter().map(|is| is.map(to)).collect()
+        };
+        let start: Vec<Option<Place>> = boxes(state, &ids)
+            .iter()
+            .map(|is| is.map(|is| (is.x, is.y)))
+            .collect();
+        if start_as == Start::Saved {
+            let saved = [(1280, 0), (0, 720), (1280, 720)];
+            assert_eq!(start, saved.map(Some), "as saved");
+        } else {
+            // In the order in which they came, whichever that is.
+            let mut row = start.clone();
+            row.sort_unstable();
+            assert_eq!(row, [(0, 0), (1280, 0), (2560, 0)].map(Some), "in a row");
+        }
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 9, 9, 255]));
+        state.wallpaper.set_decoded(Some(image));
+        state.sync_wallpaper_nodes();
+        // On each a window.
+        let mut windows = Vec::new();
+        for (i, at) in start.iter().enumerate() {
+            let (x, y) = at.expect("on");
+            let geometry = Rectangle {
+                x: x + 100,
+                y: y + 100,
+                width: 300,
+                height: 200,
+            };
+            windows.push((i, state.window_manager.add_window("a", "A", 1, geometry)));
+        }
+        state.arrange_layers();
+        let mut asked: Option<Vec<Option<Place>>> = None;
+        // Whether the last thing was that a client has moved some.
+        let mut has_wished = false;
+        // Whether it was a request that is kept until the saved ones are read.
+        let mut has_asked = false;
+        // Those that were on when that was last saved.
+        let mut on_as_stored = start.clone();
+        // Whether they have the sizes that they were placed with.
+        let mut is_as_placed = true;
+        // How they were when these were on, since that was last changed.
+        let mut known: Vec<Vec<Option<Rectangle>>> = vec![boxes(state, &ids)];
+
+        for (step, number) in steps.iter().enumerate() {
+            let does = DOES[*number];
+            let case = format!(
+                "{start_as:?}, {:?}",
+                steps[..=step].iter().map(|i| DOES[*i]).collect::<Vec<_>>()
+            );
+            let was = boxes(state, &ids);
+            let is: Vec<Option<Place>> = was.iter().map(|is| is.map(|is| (is.x, is.y))).collect();
+            let on: Vec<usize> = (0..3).filter(|i| is[*i].is_some()).collect();
+            let told = ids.iter().zip(&is).map(|(id, is)| {
+                let off = id.and_then(|id| state.off_outputs.get(&id));
+                is.or(off.map(|off| off.told))
+            });
+            let told: Vec<Option<Place>> = told.collect();
+            let (first, last) = (on[0], on[on.len() - 1]);
+            let at = |i: usize| was[i].expect("it is on");
+            let mut scale = None;
+            // What a client asks for.
+            let mut asks: Option<Vec<Option<Place>>> = None;
+            match does {
+                Does::Above | Does::Left => {
+                    if first == last {
+                        return;
+                    }
+                    let mut all = is.clone();
+                    all[last] = Some(match does {
+                        Does::Above => (at(first).x, at(first).y - at(last).height),
+                        _ => (at(first).x - at(last).width, at(first).y),
+                    });
+                    asks = Some(all);
+                }
+                Does::Shift => {
+                    let to = |at: &Option<Place>| at.map(|(x, y)| (x - 300, y + 200));
+                    asks = Some(is.iter().map(to).collect());
+                }
+                Does::Same => asks = Some(is.clone()),
+                Does::Again => {
+                    let on = |all: &Vec<Option<Place>>| {
+                        all.iter().map(Option::is_some).collect::<Vec<_>>()
+                    };
+                    asks = asked.take().filter(|asked| on(asked) == on(&is));
+                    if asks.is_none() {
+                        return;
+                    }
+                }
+                Does::Scale => {
+                    scale = Some(first);
+                    asks = Some(is.clone());
+                }
+                Does::Switch(i, is_left) => {
+                    let mut all = is.clone();
+                    if ids[i].is_none() || on == [i] {
+                        return;
+                    }
+                    let row = on.iter().map(|i| at(*i));
+                    all[i] = match is[i] {
+                        Some(_) => None,
+                        None if is_left => row.min_by_key(|is| is.x).map(|is| (is.x - 1280, is.y)),
+                        None => row
+                            .max_by_key(|is| is.x + is.width)
+                            .map(|is| (is.x + is.width, is.y)),
+                    };
+                    asks = Some(all);
+                }
+                Does::On(i) | Does::OnScaled(i) | Does::Blind(i) => {
+                    // `wlr` fills in what it knows of it.
+                    let Some(id) = ids[i].filter(|_| is[i].is_none()) else {
+                        return;
+                    };
+                    let mut all = is.clone();
+                    all[i] = Some(match does {
+                        Does::Blind(_) => (0, 0),
+                        _ => state.off_outputs[&id].told,
+                    });
+                    if matches!(does, Does::OnScaled(_)) {
+                        scale = on.iter().copied().min_by_key(|i| at(*i).x);
+                    }
+                    asks = Some(all);
+                }
+                Does::Power(i) => {
+                    let (Some(id), false) = (ids[i], on == [i]) else {
+                        return;
+                    };
+                    let is_disabled = state.off_outputs.get(&id);
+                    if is_disabled.is_some_and(|off| off.why == OffReason::Disabled) {
+                        return;
+                    }
+                    let mode = match is[i] {
+                        Some(_) => wlr::PowerMode::Off,
+                        None => wlr::PowerMode::On,
+                    };
+                    state.output_power_mode_requested(id, mode);
+                }
+                Does::Row => {
+                    let mut left = 0;
+                    let mut all = is.clone();
+                    for i in [2, 1, 0] {
+                        if let Some(output) = ids[i].and_then(|id| runtime.output(id)) {
+                            all[i] = Some((left, 0));
+                            left += output.effective_resolution().0;
+                        }
+                    }
+                    asks = Some(all);
+                }
+                Does::Outside => {
+                    let mut config = state.config.clone();
+                    let places = config.displays.iter().filter_map(|saved| saved.place);
+                    let left = places.map(|(x, _)| x).min();
+                    let mut displays = config.displays.iter_mut();
+                    let saved = displays.find(|saved| saved.name == names[last]);
+                    let (Some(saved), Some(left), true) = (saved, left, state.displays_loaded)
+                    else {
+                        return;
+                    };
+                    let (_, y) = saved.place.unwrap_or_default();
+                    saved.place = Some((left - 1280, y));
+                    state.apply_reloaded_config(config);
+                }
+                Does::Bare => {
+                    if !state.displays_loaded || at(last).width != 1280 {
+                        return;
+                    }
+                    let mut config = state.config.clone();
+                    let mut displays = config.displays.iter();
+                    let known = displays.find(|saved| saved.name == names[last]);
+                    let place = known.and_then(|known| known.place);
+                    config.displays.retain(|saved| saved.name != names[last]);
+                    config
+                        .displays
+                        .push(icedtea_registry_schema::DisplayConfig {
+                            name: names[last].clone(),
+                            enabled: true,
+                            width: 0,
+                            height: 0,
+                            refresh_mhz: 0,
+                            place: None,
+                            // As large as it is, for one that has 1920x1080.
+                            scale: 1.5,
+                            transform: 0,
+                        });
+                    state.apply_reloaded_config(config);
+                    let mut displays = state.config.displays.iter();
+                    let saved = displays.find(|saved| saved.name == names[last]);
+                    assert_eq!(saved.expect("saved").place, place, "{case}");
+                    assert_eq!(boxes(state, &ids), was, "{case}: nothing has moved");
+                }
+                Does::Sizes => {
+                    let output = |i: usize| runtime.output(ids[i].expect("on")).expect("there");
+                    let scale = |i: usize| output(i).size().0 as f32 / at(i).width as f32;
+                    let scales = on.iter().map(|i| (*i, (scale(*i) * 4.0).round() / 4.0));
+                    let scales: Vec<(usize, f32)> = scales.collect();
+                    // Not so small that the windows have no room.
+                    let other = |scale: f32| if scale == 1.0 { 1.5 } else { 1.0 };
+                    let others = scales.iter().map(|(i, scale)| (*i, other(*scale)));
+                    for (i, scale) in others.chain(scales.iter().copied()) {
+                        output(i).set_scale(scale).expect("scaled");
+                        let heads = boxes(state, &ids).into_iter().zip(names);
+                        let heads = heads.filter_map(|(is, name)| {
+                            let is = is?;
+                            let i = names.iter().position(|other| other == name)?;
+                            let scale = output(i).size().0 as f32 / is.width as f32;
+                            Some(wlr::AppliedHead {
+                                x: is.x,
+                                y: is.y,
+                                width: 1280,
+                                height: 720,
+                                scale: (scale * 4.0).round() / 4.0,
+                                ..head(name, true)
+                            })
+                        });
+                        state.output_configuration_applied(heads.collect());
+                        let now: Vec<_> = boxes(state, &ids).into_iter().flatten().collect();
+                        assert!(is_whole(&now), "{case}: {now:?}");
+                    }
+                    assert_eq!(boxes(state, &ids), was, "{case}: as it began");
+                }
+                Does::Read => {
+                    let mut config = state.config.clone();
+                    config.displays = saved_displays.to_vec();
+                    state.apply_reloaded_config(config);
+                }
+                Does::Reload if !state.displays_loaded => return,
+                Does::Reload => {
+                    state.arrangement.reload(&state.config.displays);
+                    state.apply_saved_displays(&[]);
+                }
+                Does::Unplug(i) => {
+                    // Nothing can be unplugged there: it is only told.
+                    let Some(id) = ids[i].filter(|_| on != [i]) else {
+                        return;
+                    };
+                    let output = runtime.output(id).expect("it is there");
+                    output.disable().expect("off");
+                    state.destroyed(id);
+                    ids[i] = None;
+                }
+            }
+            let saved_before = state.config.displays.clone();
+            let unread = state.asked_unread.len();
+            let is_request = asks.is_some();
+            let mut is_changed = false;
+            if let Some(asks) = asks {
+                let mut heads = Vec::new();
+                for (i, ((id, to), name)) in ids.iter().zip(&asks).zip(names).enumerate() {
+                    // As `wlr` does it.
+                    let Some(id) = *id else {
+                        continue;
+                    };
+                    let output = runtime.output(id).expect("it is there");
+                    let is_on = is_on(state, Some(id)).is_some();
+                    match to {
+                        Some(_) if !is_on => output.enable_with_preferred_mode().expect("on"),
+                        None if is_on => output.disable().expect("off"),
+                        _ => {}
+                    }
+                    if scale == Some(i) {
+                        output.set_scale(2.0).expect("scaled");
+                        if matches!(does, Does::OnScaled(_)) {
+                            state.output_committed(
+                                &output,
+                                wlr::CommittedFields::MODE,
+                                std::time::Duration::ZERO,
+                            );
+                        }
+                    }
+                    let (x, y) = to.unwrap_or_default();
+                    runtime.set_output_position(id, x, y).expect("placed");
+                    let is_on = to.is_some();
+                    heads.push(wlr::AppliedHead {
+                        x,
+                        y,
+                        width: if is_on { 1280 } else { 0 },
+                        height: if is_on { 720 } else { 0 },
+                        scale: {
+                            let (is, shown) = (output.size().0, output.effective_resolution().0);
+                            (is as f32 / shown.max(1) as f32 * 4.0).round() / 4.0
+                        },
+                        ..head(name, is_on)
+                    });
+                }
+                let is_asked: Vec<Option<Rectangle>> = asks
+                    .iter()
+                    .zip(&ids)
+                    .map(|(to, id)| {
+                        let (x, y) = (*to)?;
+                        let (_, _, width, height) = runtime.output_layout_box((*id)?)?;
+                        Some(Rectangle {
+                            x,
+                            y,
+                            width,
+                            height,
+                        })
+                    })
+                    .collect();
+                state.output_configuration_applied(heads);
+                let lit: Vec<Rectangle> = is_asked.iter().flatten().copied().collect();
+                let now = boxes(state, &ids);
+                if matches!(does, Does::Again | Does::Same | Does::Shift) {
+                    // Unless there was one between them then that is off now: it has a gap.
+                    if does != Does::Again || is_whole(&lit) {
+                        assert_eq!(now, was, "{case}: nothing has moved");
+                    }
+                    let is_again = does == Does::Again && has_asked;
+                    if does == Does::Same || is_again {
+                        assert_eq!(state.asked_unread.len(), unread, "{case}: kept for nothing");
+                    }
+                    for was in &saved_before {
+                        // One that was only powered off is to stay so from here on.
+                        let off = icedtea_registry_schema::DisplayConfig {
+                            enabled: false,
+                            ..was.clone()
+                        };
+                        let is_as_before = |now: &icedtea_registry_schema::DisplayConfig| {
+                            // Where it is starts at 0,0 from then on, and one without a mode has
+                            // its own.
+                            let (width, height, refresh_mhz) = match was.width {
+                                0 => (now.width, now.height, now.refresh_mhz),
+                                _ => (was.width, was.height, was.refresh_mhz),
+                            };
+                            let off = icedtea_registry_schema::DisplayConfig {
+                                place: now.place,
+                                width,
+                                height,
+                                refresh_mhz,
+                                ..off.clone()
+                            };
+                            now.name == was.name && now.enabled == was.enabled || *now == off
+                        };
+                        let displays = &state.config.displays;
+                        assert!(displays.iter().any(is_as_before), "{case}: {was:?}");
+                    }
+                }
+                let is_on_again = matches!(does, Does::On(_) | Does::OnScaled(_) | Does::Blind(_));
+                if !is_on_again && is_whole(&lit) {
+                    assert_eq!(now, from_origin(&is_asked), "{case}: as it was asked for");
+                }
+                // One that is switched off changes nothing for the others.
+                let is_off = matches!(does, Does::Switch(i, _) if was[i].is_some());
+                is_changed = match does {
+                    Does::Above | Does::Left | Does::Scale | Does::Row | Does::OnScaled(_) => true,
+                    Does::Switch(..) => !is_off,
+                    _ => false,
+                };
+                if state.displays_loaded && !matches!(does, Does::Shift | Does::Again) {
+                    for (id, name) in ids.iter().zip(names) {
+                        let is_there = state
+                            .config
+                            .displays
+                            .iter()
+                            .any(|saved| saved.name == *name);
+                        assert!(id.is_none() || is_there, "{case}: {name} is not stored");
+                    }
+                }
+                // Those are the last word of all that are here.
+                let is_placed = !is_on_again && does != Does::Scale;
+                // One that is switched on where it was told to be has no wish.
+                let is_wish =
+                    |(to, told): (&Option<Place>, &Option<Place>)| to.is_some() && to != told;
+                has_wished = matches!(does, Does::Above | Does::Left | Does::Row)
+                    && asks.iter().zip(&told).any(is_wish);
+                asked = is_placed.then_some(asks);
+                has_asked = state.asked_unread.len() > unread;
+                state.follow_moved_outputs();
+                assert_eq!(boxes(state, &ids), now, "{case}: and so it stays");
+            } else if matches!(does, Does::Read | Does::Outside) {
+                is_changed = true;
+                asked = None;
+                if does == Does::Read && has_wished {
+                    let now = boxes(state, &ids);
+                    assert_eq!(now, was, "{case}: that is the last word, not what is saved");
+                }
+            } else if does != Does::Sizes {
+                assert_eq!(state.config.displays, saved_before, "{case}");
+            }
+
+            has_wished &= matches!(does, Does::Above | Does::Left | Does::Row);
+            has_asked &= is_request;
+            let now = boxes(state, &ids);
+            // It has the scale now that somebody else has saved.
+            is_changed |= now.iter().flatten().any(|is| is.width == 853);
+            let lit: Vec<Rectangle> = now.iter().flatten().copied().collect();
+            assert!(is_whole(&lit), "{case}: {now:?}");
+            assert_eq!(now, from_origin(&now), "{case}: from 0,0 on");
+            // What is saved is where those are that were on then, with their sizes. Where others
+            // are goes by the sizes that they were placed with, until a login.
+            let is_saved = state.config.displays != saved_before;
+            if is_saved || matches!(does, Does::Same | Does::Read) {
+                on_as_stored = now.iter().map(|is| is.map(|is| (is.x, is.y))).collect();
+            }
+            is_as_placed &= !matches!(does, Does::Scale | Does::OnScaled(_));
+            let ons = on_as_stored.iter().map(Option::is_some);
+            let mut is_stored_so = is_as_placed || ons.eq(now.iter().map(Option::is_some));
+            if matches!(does, Does::Reload | Does::Outside) {
+                is_changed |= !is_stored_so;
+                (is_as_placed, is_stored_so) = (true, true);
+            }
+            let is_on_as = |a: &Vec<Option<Rectangle>>| {
+                a.iter()
+                    .map(Option::is_some)
+                    .eq(now.iter().map(Option::is_some))
+            };
+            // Those that only get another size keep their sides.
+            if matches!(does, Does::Scale | Does::OnScaled(_))
+                && let Some(known) = known.iter().find(|known| is_on_as(known))
+            {
+                for (a, was) in known.iter().enumerate() {
+                    for (b, other) in known.iter().enumerate() {
+                        let (Some(was), Some(other)) = (was, other) else {
+                            continue;
+                        };
+                        let (a, b) = (now[a].expect("on"), now[b].expect("on"));
+                        if was.x + was.width <= other.x && was.y == other.y {
+                            assert!(a.x < b.x, "{case}: {known:?}, {now:?}");
+                        }
+                    }
+                }
+            }
+            if does == Does::Outside
+                && let Some(is) = now[last]
+            {
+                assert_eq!(is.x, 0, "{case}: it is on the left");
+            }
+            let is_other = does == Does::Again && now != was;
+            if is_changed || is_other || matches!(does, Does::Unplug(_)) {
+                known.clear();
+            }
+            match known.iter().find(|known| is_on_as(known)) {
+                Some(known) => assert_eq!(now, *known, "{case}: as it was before"),
+                None => known.push(now.clone()),
+            }
+            // The order of those that nobody has moved.
+            if !is_changed {
+                for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                    let of = |all: &[Option<Rectangle>]| Some(all[a]?.x.cmp(&all[b]?.x));
+                    if let (Some(before), Some(now)) = (of(&was), of(&now)) {
+                        assert_eq!(before, now, "{case}: {a} and {b}");
+                    }
+                }
+            }
+            // As it comes after a login.
+            let here = ids.iter().zip(names).filter(|(id, _)| id.is_some());
+            let is_stored = |name: &String| {
+                let mut saved = state.config.displays.iter();
+                saved.any(|saved| saved.name == *name)
+            };
+            // Not if somebody has saved another scale, which it has only then.
+            let is_as_large = now.iter().zip(names).all(|(is, name)| {
+                let mut saved = state.config.displays.iter();
+                let saved = saved.find(|saved| saved.name == *name);
+                is.zip(saved).is_none_or(|(is, saved)| {
+                    let width = if saved.width > 0 { saved.width } else { 1920 };
+                    (f64::from(width) / saved.scale) as i32 == is.width
+                })
+            });
+            let is_rescaled = steps[..=step].iter().any(|i| DOES[*i] == Does::Bare);
+            assert!(
+                is_as_large || is_rescaled,
+                "{case}: {:?}",
+                state.config.displays
+            );
+            if state.displays_loaded
+                && is_stored_so
+                && is_as_large
+                && here.clone().all(|(_, name)| is_stored(name))
+            {
+                let mut arrangement = Arrangement::default();
+                arrangement.learn(&state.config.displays);
+                let on = now.iter().zip(names);
+                let on = on.filter_map(|(is, name)| Some((&**name, is.as_ref()?)));
+                let sizes: Vec<_> = on.map(|(name, is)| (name, (is.width, is.height))).collect();
+                let to: Vec<Place> = lit.iter().map(|is| (is.x, is.y)).collect();
+                assert_eq!(arrangement.places(&sizes), to, "{case}: after a login");
+            }
+            let is_stored = state.displays_loaded && !matches!(does, Does::Outside);
+            if is_stored && state.config.displays != saved_before {
+                let displays = &state.config.displays;
+                let left = displays
+                    .iter()
+                    .filter_map(|saved| Some(saved.place?.0))
+                    .min();
+                let top = displays
+                    .iter()
+                    .filter_map(|saved| Some(saved.place?.1))
+                    .min();
+                assert_eq!((left, top), (Some(0), Some(0)), "{case}: what is stored");
+            }
+
+            windows.retain(|(i, _)| now[*i].is_some());
+            for (i, to) in now.iter().enumerate() {
+                let Some(to) = to else {
+                    continue;
+                };
+                let index = &state.output_ids[&ids[i].expect("on")];
+                let output = &state.outputs[index];
+                assert_eq!((output.geometry, output.usable), (*to, *to), "{case}: {i}");
+                assert_eq!(output.told, *to, "{case}: what is told of {i}");
+                let node = state.wallpaper_nodes.get(index).expect("a wallpaper");
+                let node = runtime.buffer_node(*node).expect("a node");
+                let is = runtime.node_position(node);
+                assert_eq!(is, Some((to.x, to.y)), "{case}: the wallpaper of {i}");
+                if let Some((_, id)) = windows.iter().find(|(on, _)| *on == i) {
+                    let is = state.window_manager.get(*id).expect("there").geometry;
+                    assert_eq!((is.x - to.x, is.y - to.y), (100, 100), "{case}: window {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_saved_before_the_saved_displays_are_known() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = direct_registry(&dir.path().join("registry.redb"));
+        let saved = || {
+            // The worker thread has it done by then.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            icedtea_registry_schema::DisplayConfig::load_all(&registry)
+                .expect("load")
+                .len()
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.registry = Some(registry.clone());
+        state.displays_loaded = false;
+        state.upsert_displays_from_heads(&[head("DP-1", true)]);
+        state.spawn_config_save(&["DP-1"]);
+        assert_eq!(saved(), 0);
+        state.reload_config_from_disk();
+        assert_eq!(saved(), 1, "and it is saved once they are");
+        assert_eq!(state.config.displays.len(), 1);
+    }
+
+    /// There is no unplugging a headless output: the compositor is told that one is
+    /// gone.
+    #[test]
+    fn any_output_is_lit_when_the_last_one_is_unplugged() {
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        for (why, stands_in) in [
+            (OffReason::PoweredOff, false),
+            (OffReason::Failed, false),
+            (OffReason::Disabled, true),
+        ] {
+            with_headless_outputs(
+                3,
+                |_| {},
+                move |state, runtime| {
+                    let mut ids: Vec<(String, wlr::OutputId)> = state
+                        .output_ids
+                        .iter()
+                        .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+                        .collect();
+                    ids.sort_by(|a, b| a.0.cmp(&b.0));
+                    assert_eq!(ids.len(), 3);
+                    let switch_off = |state: &mut State, at: usize, why| {
+                        let (name, id) = ids[at].clone();
+                        let output = runtime.output(id).expect("it is there");
+                        output.disable().expect("off");
+                        state.output_went_off(id, name, why);
+                    };
+                    // By its name the disabled one would be first.
+                    switch_off(state, 0, OffReason::Disabled);
+                    switch_off(state, 1, why);
+                    state.should_stop();
+                    assert_eq!(state.outputs.len(), 1, "control");
+                    state.destroyed(ids[2].1);
+                    assert!(state.outputs.is_empty(), "control");
+                    state.should_stop();
+                    let lit = match stands_in {
+                        true => ids[0].1,
+                        false => ids[1].1,
+                    };
+                    assert!(state.output_ids.contains_key(&lit), "{why:?}");
+                    assert_eq!(state.outputs.len(), 1);
+                    assert!(runtime.output_layout_box(lit).is_some(), "it is on");
+                    assert_eq!(state.stand_in, Vec::from_iter(stands_in.then_some(lit)));
+                },
+            );
+        }
+    }
+
+    /// The one that the user disabled went on for want of another, and now there is one.
+    // Mutation check: forget that it stood in, or do not come back to it.
+    #[test]
+    fn an_output_that_stood_in_and_cannot_be_switched_off_is_tried_again() {
+        use wlr::LoopHandler as _;
+        with_headless_outputs(
+            2,
+            |_| {},
+            move |state, _| {
+                let mut ids = state.output_ids.iter();
+                let (id, index) = ids.next().expect("one");
+                let (id, name) = (*id, state.outputs[index].name.clone());
+                state.stand_in = vec![id];
+                state.cannot_disable_for_test = true;
+                state.outputs_changed = true;
+                state.should_stop();
+                assert!(state.output_ids.contains_key(&id), "control");
+                assert_eq!(state.stand_in, [id], "it is still not to be on");
+
+                state.cannot_disable_for_test = false;
+                state.should_stop();
+                assert!(state.output_ids.contains_key(&id), "not at each turn");
+                let (at, _) = state.relight.as_mut().expect("it is tried again");
+                *at = std::time::Instant::now();
+                state.should_stop();
+                assert!(!state.output_ids.contains_key(&id));
+                assert_eq!(state.off_outputs[&id].name, name);
+                assert!(state.stand_in.is_empty() && state.relight.is_none());
+            },
+        );
+    }
+
+    /// All but one are saved as disabled, and none of those goes off at first.
+    // Mutation check: only log that, or remember only one.
+    #[test]
+    fn saved_displays_that_cannot_be_switched_off_are_tried_again() {
+        use wlr::LoopHandler as _;
+        with_headless_outputs(
+            3,
+            |_| {},
+            move |state, _| {
+                let mut names: Vec<_> = state.outputs.values().map(|o| o.name.clone()).collect();
+                names.sort();
+                let heads: Vec<_> = names
+                    .iter()
+                    .map(|name| head(name, name == &names[0]))
+                    .collect();
+                state.upsert_displays_from_heads(&heads);
+                state.cannot_disable_for_test = true;
+                state.apply_saved_displays(&[]);
+                state.should_stop();
+                assert_eq!(state.outputs.len(), 3, "control");
+
+                state.cannot_disable_for_test = false;
+                let (at, _) = state.relight.as_mut().expect("it is tried again");
+                *at = std::time::Instant::now();
+                state.should_stop();
+                let on: Vec<_> = state.outputs.values().map(|o| o.name.clone()).collect();
+                assert_eq!(on, names[..1]);
+                assert!(state.stand_in.is_empty() && state.relight.is_none());
+            },
+        );
+    }
+
+    /// As with a graphics card that is busy with the output that was unplugged.
+    #[test]
+    fn an_output_that_cannot_be_lit_is_tried_again_while_no_other_is_on() {
+        use std::io::Read as _;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        let (mut woken, wake) = std::os::unix::net::UnixStream::pair().expect("a pipe");
+        woken
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a timeout");
+        with_headless_outputs(
+            1,
+            |state| state.config_reload_wake = Some(wake),
+            move |state, runtime| {
+                let (id, index) = state.output_ids.iter().next().expect("one");
+                let (id, name) = (*id, state.outputs[index].name.clone());
+                // A client disables it, which is refused.
+                state.cannot_light_for_test.store(true, Ordering::Relaxed);
+                let output = runtime.output(id).expect("it is there");
+                output.disable().expect("off");
+                state.output_configuration_applied(vec![head(&name, false)]);
+                assert!(state.outputs.is_empty(), "it is off");
+
+                let delay = |state: &State| state.relight.expect("it is tried again").1;
+                state.should_stop();
+                assert_eq!(delay(state), Duration::from_secs(1));
+                state.should_stop();
+                assert_eq!(delay(state), Duration::from_secs(1), "not at each turn");
+                woken.read_exact(&mut [0]).expect("it wakes the loop");
+                state.should_stop();
+                assert_eq!(delay(state), Duration::from_secs(2));
+                woken.read_exact(&mut [0]).expect("and once more");
+                state.cannot_light_for_test.store(false, Ordering::Relaxed);
+                state.should_stop();
+                assert!(state.output_ids.contains_key(&id), "it is dark for good");
+                assert!(state.relight.is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn no_two_loads_run_at_once_and_no_request_is_missed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.registry = Some(direct_registry(&dir.path().join("registry.redb")));
+        state.displays_loaded = false;
+        let (loaded_tx, loaded) = crossbeam_channel::unbounded();
+        state.set_config_reload_sender(loaded_tx);
+        state.set_config_reload_receiver(loaded.clone());
+        let is_loaded = |time: f32| {
+            let start = std::time::Instant::now();
+            while loaded.is_empty() && start.elapsed().as_secs_f32() < time {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            loaded.len() == 1
+        };
+        // The second time it is not the first load any more.
+        for _ in 0..2 {
+            for _ in 0..3 {
+                state.spawn_config_reload();
+            }
+            assert!(is_loaded(5.0));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(loaded.len(), 1, "another worker");
+            state.drain_config_reload();
+            assert!(is_loaded(5.0), "it was asked for again");
+            state.drain_config_reload();
+            assert!(!is_loaded(0.5), "it goes on");
+        }
+    }
+
+    /// One that fails is over as well: the next one that is asked for is read.
+    // Mutation check: say nothing of a failure.
+    #[test]
+    fn a_load_that_fails_keeps_no_other_from_being_done() {
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let fails = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_away = std::sync::Arc::clone(&fails);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.registry = Some(Registry::direct_failing(store.clone(), move |_, _| {
+            is_away.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        state.displays_loaded = true;
+        let (loaded_tx, loaded) = crossbeam_channel::unbounded();
+        state.set_config_reload_sender(loaded_tx);
+        state.set_config_reload_receiver(loaded.clone());
+        let load = |state: &mut State| {
+            state.spawn_config_reload();
+            let start = std::time::Instant::now();
+            while loaded.is_empty() {
+                assert!(start.elapsed().as_secs() < 10, "nothing comes of it");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            state.drain_config_reload();
+        };
+        let names = vec!["A".to_string()];
+        let value = icedtea_registry::Value::StrList(names.clone());
+        let direct = Registry::direct(store);
+        let path = icedtea_registry_schema::workspaces::NAMES;
+        direct.set(path, &value).expect("set");
+        load(&mut state);
+        assert_ne!(state.config.workspace_names, names);
+        fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        load(&mut state);
+        assert_eq!(state.config.workspace_names, names);
     }
 
     #[test]
@@ -16174,10 +21128,7 @@ mod tests {
     }
 
     #[test]
-    fn save_config_to_persists_displays_to_redb() {
-        // Exercises the exact synchronous body `spawn_config_save` runs on its
-        // worker thread. The upserted displays must survive a real
-        // `Config::load` round-trip.
+    fn saved_displays_survive_a_load() {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = direct_registry(&dir.path().join("registry.redb"));
 
@@ -16186,17 +21137,79 @@ mod tests {
         state.registry = Some(registry.clone());
         state.upsert_displays_from_heads(&[head("DP-1", true)]);
 
-        State::save_config_to(&registry, &state.config);
+        icedtea_registry_schema::DisplayConfig::save_all(&registry, &state.config.displays)
+            .unwrap();
 
         let loaded = icedtea_registry_schema::Config::load(&registry).unwrap();
-        assert_eq!(
-            loaded.displays.len(),
-            1,
-            "save_config_to must persist the displays"
-        );
+        assert_eq!(loaded.displays.len(), 1, "the displays are saved");
         assert_eq!(loaded.displays[0].name, "DP-1");
         assert_eq!(loaded.displays[0].width, 1920);
         assert_eq!(loaded.displays[0].refresh_mhz, 60_000);
+    }
+
+    /// Start, reload and a display change with damaged values stored: each costs
+    /// itself, and is still there afterwards.
+    // Mutation check: fail the load on one, or remove the displays before saving.
+    #[test]
+    fn damaged_values_cost_only_themselves_at_start_and_reload() {
+        use icedtea_registry_schema::{displays, keybindings, launcher};
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let registry = Registry::direct(store.clone());
+        let mut config = default_config();
+        config.workspace_names = vec!["A".into(), "B".into()];
+        config.save(&registry).unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut before = State::new(config, tx);
+        before.upsert_displays_from_heads(&[head("HDMI-1", true)]);
+        icedtea_registry_schema::DisplayConfig::save_all(&registry, &before.config.displays)
+            .unwrap();
+        let damaged = [
+            keybindings::path_for("close"),
+            launcher::recency_path("foot"),
+            format!("{}/DP-2", displays::ROOT),
+        ];
+        for path in &damaged {
+            store.lock().unwrap().set_raw(path, &[250, 1]).unwrap();
+        }
+
+        let started = Config::load_or_default(&registry);
+        assert_eq!(started.workspace_names, ["A", "B"], "not the defaults");
+        assert!(!started.keybindings.contains_key("close"));
+        assert_eq!(
+            started.keybindings.len(),
+            default_config().keybindings.len() - 1
+        );
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(started, tx);
+        state.registry = Some(registry.clone());
+        let names = icedtea_registry_schema::workspaces::NAMES;
+        let three = ["A", "B", "C"].map(String::from).to_vec();
+        registry
+            .set(names, &icedtea_registry::Value::StrList(three.clone()))
+            .unwrap();
+        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Option<Config>>();
+        state.set_config_reload_sender(reload_tx);
+        assert_eq!(state.apply_action("reload"), Some(()));
+        let reloaded = reload_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the reload goes through")
+            .expect("the settings");
+        state.apply_reloaded_config(reloaded);
+        assert_eq!(state.config.workspace_names, three);
+
+        state.config.displays.clear();
+        state.upsert_displays_from_heads(&[head("DP-1", true), head("DP-2", true)]);
+        icedtea_registry_schema::DisplayConfig::save_all(&registry, &state.config.displays)
+            .unwrap();
+        let stored = Config::load(&registry).unwrap();
+        let shown: Vec<_> = stored.displays.iter().map(|d| &*d.name).collect();
+        assert_eq!(shown, ["DP-1", "HDMI-1"], "also the one that is away");
+        assert_eq!(stored.workspace_names, three);
+        for path in &damaged {
+            registry.get_stored(path).expect_err("left as it was");
+        }
     }
 
     #[test]
@@ -16260,64 +21273,46 @@ mod tests {
     }
 
     #[test]
-    fn boot_disable_would_strand_keys_off_live_outputs_not_persisted_bools() {
-        // Review finding #1 (undock scenario): the boot guard must key off LIVE
-        // outputs, never the persisted enabled bools. A persisted-enabled but
-        // physically-ABSENT connector must NOT make `new_output` honor the
-        // disable of the only PRESENT output and go dark.
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut state = State::new(default_config(), tx);
-
-        // Undock: eDP-1 (present) persisted disabled; DP-1 (persisted enabled)
-        // is unplugged, so it never comes up. With NO live outputs yet,
-        // honoring eDP-1's disable would strand the session at zero -> the guard
-        // must report "would strand" so `new_output` force-enables it. The old
-        // persisted-bool guard (`any_display_enabled`) returned "safe to
-        // disable" here BECAUSE DP-1 is persisted enabled -- exactly the bug.
-        state.config.displays = vec![
-            icedtea_registry_schema::DisplayConfig {
-                name: "eDP-1".into(),
-                enabled: false,
-                width: 1920,
-                height: 1080,
-                refresh_mhz: 60_000,
-                x: 0,
-                y: 0,
-                scale: 1.0,
-                transform: 0,
-            },
-            icedtea_registry_schema::DisplayConfig {
-                name: "DP-1".into(),
-                enabled: true,
-                width: 2560,
-                height: 1440,
-                refresh_mhz: 144_000,
-                x: 0,
-                y: 0,
-                scale: 1.0,
-                transform: 0,
-            },
-        ];
-        assert!(
-            state.boot_disable_would_strand(),
-            "no LIVE output yet -> honoring a disable would strand at zero, even though a persisted-enabled connector exists (it is absent)"
-        );
-
-        // Once some present output is actually live, honoring another output's
-        // persisted disable is safe.
-        state.create_output(
-            0,
-            Rectangle {
-                x: 0,
-                y: 0,
-                width: 2560,
-                height: 1440,
-            },
-        );
-        assert!(
-            !state.boot_disable_would_strand(),
-            "a live output exists -> honoring a disable no longer strands the session"
-        );
+    fn only_what_is_known_to_be_safe_runs_while_locked() {
+        for safe in [
+            "spawn:icedtea-session suspend",
+            "spawn:icedtea-session lock",
+            "spawn:wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+",
+            "spawn:amixer -D pulse sset Master 5%-",
+            "spawn:brightnessctl -d intel_backlight set 10%",
+            "spawn:playerctl -p spotify play-pause",
+            "spawn:playerctl --player=spotify next",
+            "spawn:playerctl --player spotify play-pause",
+            "spawn:playerctl -a --ignore-player vlc pause",
+            "spawn:pactl --server unix:/a --client-name keys set-sink-mute 0 toggle",
+            "spawn:pactl set-sink-mute @DEFAULT_SINK@ toggle",
+        ] {
+            assert!(is_safe_while_locked(safe), "{safe}");
+        }
+        for unsafe_ in [
+            "spawn:icedtea-session poweroff",
+            "spawn:icedtea-session logout",
+            "spawn:icedtea-session",
+            "spawn:playerctl open file:///secret",
+            "spawn:playerctl -p play open file:///secret",
+            "spawn:playerctl --player play open file:///secret",
+            "spawn:playerctl --format play open file:///secret",
+            "spawn:playerctl -sp play open file:///secret",
+            "spawn:pactl load-module x",
+            "spawn:grim",
+            "spawn:foot",
+            "spawn:terminal",
+            "spawn:sh -c 'wpctl set-mute 1; foot'",
+            "spawn:/tmp/wpctl set-volume 1 1",
+            "spawn:env wpctl set-volume 1 1",
+            "spawn:",
+            "close",
+            "quit",
+            "reload",
+            "workspace:2",
+        ] {
+            assert!(!is_safe_while_locked(unsafe_), "{unsafe_}");
+        }
     }
 
     #[test]
@@ -16326,18 +21321,21 @@ mod tests {
         // rehydrate an arbitrary id when two disabled outputs share a name.
         // Exercised through a plain `HashMap<u64, String>` stand-in because
         // `wlr::OutputId` cannot be constructed outside the wlr crate.
+        fn named(map: &HashMap<u64, String>) -> impl Iterator<Item = (u64, &str)> {
+            map.iter().map(|(id, name)| (*id, name.as_str()))
+        }
         let mut disabled: HashMap<u64, String> = HashMap::new();
         disabled.insert(1, "DP-1".into());
         disabled.insert(2, "DP-2".into());
 
         // Unambiguous name -> its id.
         assert!(matches!(
-            State::resolve_unique_disabled(&disabled, "DP-1"),
+            State::resolve_unique_disabled(named(&disabled), "DP-1"),
             DisabledLookup::Unique(1)
         ));
         // Missing name -> None.
         assert!(matches!(
-            State::resolve_unique_disabled(&disabled, "HDMI-A-1"),
+            State::resolve_unique_disabled(named(&disabled), "HDMI-A-1"),
             DisabledLookup::None
         ));
 
@@ -16347,7 +21345,7 @@ mod tests {
         disabled.insert(3, String::new());
         disabled.insert(4, String::new());
         assert!(matches!(
-            State::resolve_unique_disabled(&disabled, ""),
+            State::resolve_unique_disabled(named(&disabled), ""),
             DisabledLookup::Ambiguous
         ));
 
@@ -16355,7 +21353,7 @@ mod tests {
         let mut one_empty: HashMap<u64, String> = HashMap::new();
         one_empty.insert(9, String::new());
         assert!(matches!(
-            State::resolve_unique_disabled(&one_empty, ""),
+            State::resolve_unique_disabled(named(&one_empty), ""),
             DisabledLookup::Unique(9)
         ));
     }
@@ -16393,7 +21391,7 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_offscreen_windows_clamps_stranded_window_onto_survivor() {
+    fn a_window_off_all_outputs_is_brought_in() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         // Single 800x600 output at origin: a window centered at (1400,300)
@@ -16420,7 +21418,7 @@ mod tests {
             },
         );
 
-        state.reclaim_offscreen_windows();
+        state.arrange_layers();
 
         let geo = state.window_manager.get(id).expect("window").geometry;
         assert!(
@@ -16430,7 +21428,7 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_offscreen_windows_leaves_onscreen_window_untouched() {
+    fn a_window_within_reach_is_left_alone() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         state.create_output(
@@ -16450,7 +21448,7 @@ mod tests {
         };
         let id = state.window_manager.add_window("a", "A", 1, onscreen);
 
-        state.reclaim_offscreen_windows();
+        state.arrange_layers();
 
         assert_eq!(
             state.window_manager.get(id).expect("window").geometry,

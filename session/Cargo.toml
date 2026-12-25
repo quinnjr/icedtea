@@ -2,17 +2,19 @@
 name = "icedtea-session"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-channel = "2"
+async-lock = "3"
 icedtea-contract = { path = "../contract" }
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 zbus.workspace = true
-futures-util = "0.3"
-rustix = { version = "1", features = ["process", "event", "fs"] }
+rustix = { version = "1", features = ["process", "event", "fs", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

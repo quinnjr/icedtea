@@ -2,10 +2,12 @@
 name = "icedtea-registry-schema"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 icedtea-contract = { path = "../contract" }
+icedtea-desktop-entry = { path = "../desktop-entry" }
 icedtea-registry = { path = "../registry" }
 serde.workspace = true
 serde_json.workspace = true

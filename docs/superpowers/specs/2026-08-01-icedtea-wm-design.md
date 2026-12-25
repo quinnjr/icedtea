@@ -156,7 +156,7 @@ runtime fusion is attempted; the two loops communicate only through channels.
 
 ### Deliberate carve-outs
 
-- Drag-to-edge snap preview is compositor-drawn (translucent GL rectangles);
+- A window that is dragged goes along with the pointer; its client and the shell hear of its new place when it is let go of. Drag-to-edge snap preview is compositor-drawn (translucent GL rectangles);
   it tracks the pointer at frame rate and never round-trips over DBus.
 - Alt+Tab is compositor-driven (it owns the keyboard); the shell is a pure
   renderer of the switcher UI.
@@ -191,7 +191,7 @@ State { windows, workspaces, outputs, seat }
 
 ### Rendering
 
-In order: wallpaper (image stretched/tiled or solid color from config) →
+In order: wallpaper (image that fills the output, cropped at its edges to keep its shape, or solid color from config) →
 client surfaces with SSD title bars → transient overlays (snap preview).
 HiDPI handled via output scale; per-output scene graphs.
 
@@ -206,9 +206,10 @@ bars match the shell.
 ### Input and focus
 
 One focused window per workspace; clicks focus and (per `raise_on_focus`)
-raise. Pointer drag on an SSD title bar moves a window. Alt+Tab held cycles
+raise. A click on the title bar, a drag by it and the taskbar entry raise in
+any case. Pointer drag on an SSD title bar moves a window. Alt+Tab held cycles
 focus compositor-side; the shell renders the switcher; on release focus
-commits.
+commits, and the chosen window is raised in any case.
 
 ### Edge snapping
 
@@ -227,8 +228,14 @@ outside a workspace.
 
 ### Fullscreen
 
-A focused fullscreen window hides the bar (config toggle) and suppresses SSD;
-notification and tray overlays still float above it.
+A fullscreen window hides the bar of its output (config toggle) and suppresses SSD;
+notification and tray overlays still float above it. What counts is the window that is
+painted on top there, focused or not: the bar is hidden while that one is fullscreen, or
+is an X11 window whose parents (`WM_TRANSIENT_FOR`) lead to one that is fullscreen on the
+same output. Any other window over it brings the bar back, also one of the same program.
+Known: so does a dialog of a Wayland window, as wlr does not expose its parent yet, and
+one of an X11 window that names its parent only once it is mapped, until something else
+changes, as wlr does not tell of that.
 
 ## Shell design
 

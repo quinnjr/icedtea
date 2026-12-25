@@ -67,7 +67,7 @@ Three outcomes define success:
   `PowerAction` + `power_argv`, and `run_power_command`'s bounded runner.
 - `launcher/provider.rs`: `ProviderKind { App, Settings, File }` and
   `SearchResult { kind, id, title, subtitle, score }` — **no icon field**.
-- `launcher/entry.rs`: `DesktopEntry { id, name, exec, icon: Option<String>,
+- `icedtea-icons`' `entry.rs`: `DesktopEntry { id, name, exec, icon: Option<String>,
   categories, keywords, nodisplay, only_show_in, not_show_in }`. The `icon`
   name is parsed and **never drawn**.
 - `registry-schema/src/launcher.rs`: `LauncherConfig { pinned: Vec<String>, tile_groups:
@@ -118,12 +118,15 @@ is inside `view()`.
 
 - **`Results`** is entered automatically whenever `query` is non-empty and left
   when it is cleared; it renders the existing ranked `results()` list (Apps,
-  Settings, Files) as rows — today's `All` list, re-housed. The `All apps ›`
+  Settings, Files) as rows — today's `All` list, re-housed. The first one is
+  marked until another is selected, so the first Down goes to the second. The `All apps ›`
   toggle is not offered here.
 - **`Pinned`** is the default empty-query view: a header row (`Pinned`, and an
   `All apps ›` control that switches to `AllApps`), then — when the query is
-  empty — two derived sections **Recently added** and **Most used**, then the
-  **pinned app grid** and the **tile pane**.
+  empty — two derived sections **Recent** and **Most used**, then the
+  **pinned app grid** and the **tile pane**. As long as nothing is pinned, all
+  apps are there as tiles instead, and the header says `Apps`; with the first
+  pin they are the list under `All apps`.
 - **`AllApps`** replaces the middle content with a single scrollable A–Z list:
   one header per starting letter, one row per app in `DesktopIndex` order. A
   back control (`‹ Back`) returns to `Pinned`. The existing **letter jump**
@@ -138,7 +141,7 @@ Two derived collections, rebuilt when the index rescans (the same
 `scanned: (usize, Option<SystemTime>)` trigger `open()` already uses):
 
 - `sections: Vec<AppSection>` where `AppSection { title: &'static str, ids:
-  Vec<String> }` and the titles are `"Recently added"` (the highest
+  Vec<String> }` and the titles are `"Recent"` (the highest
   `RecencyStore` *last-seen* sequence numbers — the store keeps a monotonic
   `seq`, not wall-clock time, so "recent" is "most recently recorded") and
   `"Most used"` (the highest `adaptive_score`s), each capped to a fixed small
@@ -155,10 +158,39 @@ tested without a compositor.
 
 `tiles_pane` is rebuilt as a **grouped grid**: one section per `TileGroup`, a
 header with the group name, then its tiles laid out in a row-major grid where a
-tile of size `n` occupies `n` columns. A tile is a button carrying an icon
+tile of size `n` occupies `n` columns, or the whole row when there are fewer.
+A tile is a button carrying an icon
 (`image`) plus its label, its `TileGroup` size driving its width; `tile.active`-
 class selection and the existing keyboard index space are preserved. The tiles
 pane keeps whatever DnD it has today; this design adds no new drag behaviour.
+
+**Arrow keys.** All that is shown is one order, from top to bottom: the tiles,
+"Recent", "Most used", "All apps". Up and Down go through all of it line by line,
+from pane to pane, and stop only at its first and last line; in a row of tiles
+they go to the nearest one, the last where that row is shorter. With nothing
+selected Down starts at the first line and Up at the last, and in a search both
+go on from the best match, which is marked. Left and Right go through tiles in
+reading order, from the end of one row to the start of the next and on into the
+neighbouring pane, and in a list they jump to the start of the next pane; in a
+search they too go on from the best match.
+Tab and Shift+Tab go on and back from the selected row, and the arrow keys from
+what those came to; while a search is typed the search box keeps the keyboard
+until one of them leads to a row.
+
+**Selection and focus.** An app can be shown several times: as a tile, under
+"Recent" or "Most used", and in "All apps". Each of these is a row of its own.
+- There is one selection, which is one row and not an app, and only that row is
+  marked. There is one focus, and if it is on a row, that is the selection.
+- The arrow keys and Tab go through all rows in the order shown. The arrow keys
+  and letters move the selection, and the focus follows; Tab and the pointer
+  move the focus, and the selection follows. While a search is typed the
+  selection moves alone. A letter that no app begins with does nothing.
+- When the lists change, the selection stays on what Enter would open: on the
+  same row, or on another one of that app if the row is gone.
+- The menu scrolls to the selection after an arrow key, a letter that finds an
+  app, and a change of the lists, and Tab scrolls to what it comes to. The
+  pointer never scrolls to anything.
+- An app is a tile once, in the first group that has it.
 
 **No tile resizing.** `TileGroup` carries a single `size` for the whole group
 (`registry-schema/src/launcher.rs`), and there is no per-tile size anywhere in the schema, so
@@ -211,6 +243,16 @@ closes it, and every action closes it. The menus:
   so no new seam is introduced).
 - **Tile** — `Unpin from Start` (removes it from the `TileStore`). (No Resize: see §4.)
 
+**Terminal apps.** An entry with `Terminal=true` opens in the terminal named by
+`/org/icedtea/behavior/terminal` (`foot` unless set, or when blank). The setting
+is a command line: the entry's program and arguments follow it as separate arguments, so a
+terminal that needs an option for that gets it there (`alacritty -e`). No shell
+reads any of it. When that terminal is not installed the menu says so by name,
+unless the app would not start in any other either.
+Super+Return (the `spawn:terminal` action, whatever key it is bound to) opens
+the same terminal, without a trailing `-e`, `-x` or `--`. Settings has the
+command on its Behavior page.
+
 Right-click plumbing: the launcher's rows and tiles already receive pointer
 events; a right-button press opens the menu at the click point. No new event
 kind is needed — the existing pointer-button path carries the button.
@@ -219,7 +261,7 @@ kind is needed — the existing pointer-button path carries the button.
 
 `LauncherConfig` gains `taskbar_pinned: Vec<String>` (mirrors `pinned`),
 persisted through the same `on_persist` write-back. The panel renders
-**pinned-but-not-running** apps in its window area **before** the live windows:
+**pinned-but-not-running** apps in its window area as well:
 
 - A pinned app with no live window renders one button whose label is its app
   id — the panel has no desktop index to resolve a display name — and whose
@@ -231,7 +273,9 @@ persisted through the same `on_persist` write-back. The panel renders
 - A pinned app **with** a live window is not duplicated: the live window button
   is the entry (deduped by app id).
 - Duplicate ids in the stored pin list render one button, not two.
-- Order: pinned-not-running entries first, then live windows, matching Win10.
+- Order: the pinned apps first, in the order they were pinned in, each as its
+  button or as its live windows, then all other windows, matching Win10. So the
+  button of an app stays where it is when the app starts.
 
 `TaskbarModel` itself is untouched — the panel composes its pinned prefix from
 config + the live window list, so no compositor protocol changes.
@@ -267,8 +311,8 @@ bar in the session it was made, not at the next login.
   query is empty.
 - **Context menus:** the app menu lists exactly the supported set and each item
   dispatches its message; the tile menu lists Unpin; dismissal closes.
-- **Panel:** a pinned-not-running app appears before live windows; a running
-  pinned app appears once; a pin reported mid-session re-renders the bar.
+- **Panel:** a pinned app appears before the windows of others, running or
+  not, and once; a pin reported mid-session re-renders the bar.
 - **Pixels:** the new chrome (rail, user chip, group headers, grid) in the
   repo's `widget_pixels` style, dark and light.
 - **Regression:** every existing `launcher_view.rs` and `launcher/` test passes

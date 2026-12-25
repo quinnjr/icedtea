@@ -52,9 +52,22 @@ pub fn run<M: 'static, Msg: Clone + 'static>(
     size: (u32, u32),
     script: Vec<ScriptStep<Msg>>,
 ) -> Frames {
+    run_styled("", model, update, view, size, script)
+}
+
+/// [`run`], with `css` besides.
+fn run_styled<M: 'static, Msg: Clone + 'static>(
+    css: &str,
+    model: M,
+    update: fn(&mut M, Msg) -> Cmd<Msg>,
+    view: fn(&M) -> View<Msg>,
+    size: (u32, u32),
+    script: Vec<ScriptStep<Msg>>,
+) -> Frames {
     let clock = Rc::new(ManualClock::new());
+    let sheet = format!("{BUNDLED_ADWAITA_LIGHT}\n{css}");
     App::new(model, update, view)
-        .with_sheet(CompiledSheet::compile(BUNDLED_ADWAITA_LIGHT))
+        .with_sheet(CompiledSheet::compile(&sheet))
         .with_icons(icedtea_ui::icons::IconTheme::with_name_and_roots(
             "hicolor",
             Vec::new(),
@@ -177,6 +190,46 @@ fn a_label_inks_its_glyphs_at_rest_in_adwaita_light() {
 }
 
 #[test]
+fn a_label_draws_its_markup_and_makes_room_for_it() {
+    // mutation: lay the label out without its spans, or keep the old spans
+    // when `markup` changes.
+    use icedtea_ui::view::builders::label;
+    use icedtea_ui::widgets::label::LabelExt;
+    let shown = |text: &'static str| {
+        run(
+            text,
+            |_m: &mut &'static str, _msg: ()| Cmd::None,
+            |text: &&'static str| label(text).markup(true).xalign(0.0),
+            (240, 40),
+            vec![ScriptStep::Capture],
+        )
+    };
+    let every = || (0..240).flat_map(|x| (0..40).map(move |y| (x, y)));
+    let plain = shown("minimum mumming");
+    let background = plain.pixel(0, 0, 0);
+    let columns = |frames: &icedtea_ui::view::Frames| {
+        (0..240)
+            .filter(|&x| (0..40).any(|y| frames.pixel(0, x, y) != background))
+            .count()
+    };
+    assert!(
+        columns(&shown("<b>minimum mumming</b>")) > columns(&plain),
+        "bold is wider"
+    );
+    let red = shown("minimum <span foreground='#ff0000'>mumming</span>");
+    let reds = |frames: &icedtea_ui::view::Frames| {
+        every()
+            .filter(|&(x, y)| {
+                let (r, g, ..) = frames.pixel(0, x, y).expect("inside");
+                r > 200 && g < 100
+            })
+            .count()
+    };
+    assert_eq!(reds(&plain), 0);
+    assert!(reds(&red) > 10, "the span's own colour");
+}
+
+#[test]
 fn clicking_a_link_in_a_label_fires_activate_link_with_its_uri() {
     // mutation: drop the hit-test against `links` in LabelC::on_event and no
     // message arrives, so `opened` stays empty and the URI assertion fails.
@@ -241,6 +294,130 @@ fn clicking_a_link_in_a_label_fires_activate_link_with_its_uri() {
         ["https://gtk.org"],
         "clicking the anchor must fire activate-link once with the href"
     );
+}
+
+#[test]
+fn a_link_is_clicked_where_it_is_drawn_to_the_end_of_its_last_letter() {
+    // mutation: hit-test by `byte_at`, whose nearest caret for the right half
+    // of the last letter is the one after the link; or leave the indent that
+    // `xalign` gives the text out of `text_rect`; or hand `link_at` a content
+    // box without its place in the label.
+    use icedtea_ui::view::builders::label;
+    use icedtea_ui::widgets::label::LabelExt;
+    use std::cell::RefCell;
+
+    type Model = (f32, Rc<RefCell<u32>>);
+    let click = |x: u32| {
+        let button = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: 0x110,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let enter = InputEvent::pointer_enter(f64::from(x) + 0.5, 20.0, 1);
+        [ScriptStep::Event(enter), button(true), button(false)]
+    };
+    let padded = "label { padding: 0 0 0 30px; border-left: 7px solid black; }";
+    for (xalign, css) in [
+        (0.0, ""),
+        (0.5, ""),
+        (1.0, ""),
+        (0.0, padded),
+        (0.5, padded),
+    ] {
+        let opened = Rc::new(RefCell::new(0));
+        let run = |script| {
+            run_styled(
+                css,
+                (xalign, Rc::clone(&opened)),
+                |model: &mut Model, ()| {
+                    *model.1.borrow_mut() += 1;
+                    Cmd::None
+                },
+                |model: &Model| {
+                    label("go <a href='x'><span foreground='#ff0000'>WWW</span></a> now")
+                        .markup(true)
+                        .xalign(model.0)
+                        .hexpand(true)
+                        .halign(icedtea_ui::layout::Align::Fill)
+                        .on_activate_link(|_| ())
+                },
+                (240, 40),
+                script,
+            )
+        };
+        let frame = run(vec![ScriptStep::Capture]);
+        let red = |x: &u32| {
+            (0..40).any(|y| {
+                let (r, g, ..) = frame.pixel(0, *x, y).expect("inside");
+                r > 200 && g < 150
+            })
+        };
+        let inked: Vec<u32> = (0..240).filter(red).collect();
+        let (first, last) = (inked[0], inked[inked.len() - 1]);
+        assert!(last - first > 20, "three wide letters");
+        let hit: Vec<u32> = (0..240)
+            .filter(|&x| {
+                let before = *opened.borrow();
+                run(click(x).into());
+                *opened.borrow() > before
+            })
+            .collect();
+        let ends = (hit[0], hit[hit.len() - 1]);
+        assert!(
+            ends.0.abs_diff(first) <= 2 && ends.1.abs_diff(last) <= 2,
+            "at {xalign}, {css:?}: drawn {first}..{last}, clicked {ends:?}"
+        );
+    }
+}
+
+#[test]
+fn a_click_in_a_text_view_puts_the_caret_where_the_letter_is_drawn() {
+    // mutation: hit-test `local_rect` of the `text` node again, which has none,
+    // and every letter lands at the start; or leave the padding in the point.
+    use icedtea_ui::view::builders::text_view;
+    use std::cell::RefCell;
+
+    type Model = Rc<RefCell<String>>;
+    let click = |x: f64| {
+        let typed = Model::default();
+        let button = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: 0x110,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        run_styled(
+            "textview { padding: 0 0 0 50px; }",
+            Rc::clone(&typed),
+            |model: &mut Model, text: String| {
+                *model.borrow_mut() = text;
+                Cmd::None
+            },
+            |_: &Model| {
+                text_view("WWWW")
+                    .hexpand(true)
+                    .halign(icedtea_ui::layout::Align::Fill)
+                    .on_change(str::to_owned)
+            },
+            (240, 40),
+            vec![
+                ScriptStep::Event(InputEvent::pointer_enter(x, 20.0, 1)),
+                button(true),
+                button(false),
+                ScriptStep::Event(InputEvent::Key(key_char('z', 52))),
+            ],
+        );
+        let text = typed.borrow().clone();
+        text.find('z').expect("typed")
+    };
+    assert_eq!([51.0, 230.0].map(click), [0, 4]);
+    let inside = click(70.0);
+    assert!((1..=2).contains(&inside), "20 px into the text: {inside}");
 }
 
 #[test]
@@ -320,6 +497,169 @@ fn a_progress_bars_fill_widens_with_its_fraction() {
             .count()
     };
     assert!(inked(1) > inked(0), "0.9 must ink wider than 0.1");
+}
+
+/// Rows of a frame that are not one flat colour from edge to edge.
+fn inked_rows(frames: &Frames, frame: usize, size: (u32, u32)) -> Vec<u32> {
+    (0..size.1)
+        .filter(|&y| (1..size.0).any(|x| frames.pixel(frame, x, y) != frames.pixel(frame, 0, y)))
+        .collect()
+}
+
+fn differing(frames: &Frames, a: usize, b: usize, size: (u32, u32)) -> usize {
+    (0..size.1)
+        .flat_map(|y| (0..size.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| frames.pixel(a, x, y) != frames.pixel(b, x, y))
+        .count()
+}
+
+#[test]
+fn a_progress_bar_shows_its_text_above_the_trough() {
+    use icedtea_ui::view::builders::progress_bar;
+    use icedtea_ui::widgets::progress_bar::ProgressBarExt;
+    const SIZE: (u32, u32) = (200, 40);
+    let frames = run(
+        0,
+        |model: &mut i32, _msg: ()| {
+            *model += 1;
+            Cmd::None
+        },
+        |model: &i32| match model {
+            // A blank text takes the same room.
+            0 => progress_bar(1.0).show_text(true).text(" "),
+            1 => progress_bar(1.0).show_text(true).text("Copying"),
+            2 => progress_bar(1.0).show_text(true).text("Moving"),
+            // The percentage, as GTK has it.
+            _ => progress_bar(0.0).show_text(true),
+        },
+        SIZE,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+        ],
+    );
+    let bar = inked_rows(&frames, 0, SIZE);
+    assert!((1..=3).contains(&bar.len()), "only the trough: {bar:?}");
+    for frame in [1, 2] {
+        let rows = inked_rows(&frames, frame, SIZE);
+        assert_eq!(rows.last(), bar.last(), "the trough stays where it is");
+        let glyphs = rows.iter().filter(|y| **y < bar[0]).count();
+        assert!(glyphs > 5, "text above the trough: {rows:?} and {bar:?}");
+    }
+    assert!(differing(&frames, 1, 2, SIZE) > 20, "the text has changed");
+    assert!(!inked_rows(&frames, 3, SIZE).is_empty(), "0 %");
+}
+
+#[test]
+fn a_progress_bars_percentage_follows_its_fraction() {
+    use icedtea_ui::view::builders::progress_bar;
+    use icedtea_ui::widgets::progress_bar::ProgressBarExt;
+    const SIZE: (u32, u32) = (200, 40);
+    let frames = run(
+        0.41,
+        |model: &mut f64, _msg: ()| {
+            *model = 0.42;
+            Cmd::None
+        },
+        |model: &f64| progress_bar(*model).show_text(true),
+        SIZE,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+        ],
+    );
+    let rows = inked_rows(&frames, 0, SIZE);
+    let trough = rows.last().unwrap() - 2;
+    let changed = (0..trough)
+        .flat_map(|y| (0..SIZE.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| frames.pixel(0, x, y) != frames.pixel(1, x, y))
+        .count();
+    assert!(changed > 3, "41 % became 42 %, in {changed} px");
+}
+
+#[test]
+fn an_info_bar_draws_the_close_button_it_has_room_for() {
+    use icedtea_ui::view::builders::info_bar;
+    use icedtea_ui::widgets::info_bar::InfoBarExt;
+    const SIZE: (u32, u32) = (100, 40);
+    let frames = run(
+        0,
+        |model: &mut i32, _msg: ()| {
+            *model += 1;
+            Cmd::None
+        },
+        |model: &i32| info_bar().show_close_button(true).revealed(*model == 0),
+        SIZE,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+        ],
+    );
+    let rows = inked_rows(&frames, 0, SIZE);
+    assert!((6..=12).contains(&rows.len()), "a cross: {rows:?}");
+    assert!(inked_rows(&frames, 1, SIZE).is_empty(), "not when hidden");
+}
+
+#[test]
+fn a_calendar_draws_its_month_its_days_and_the_selection() {
+    use icedtea_ui::view::builders::calendar;
+    use icedtea_ui::widgets::calendar::CalendarExt;
+    // The calendar's own 168 x 176 and its border, so that a cell is 24 x 24.
+    const SIZE: (u32, u32) = (170, 178);
+    let frames = run(
+        0,
+        |model: &mut i32, _msg: ()| {
+            *model += 1;
+            Cmd::None
+        },
+        // March starts on a Sunday in both years, so only the header differs.
+        |model: &i32| match model {
+            0 => calendar(2026, 3, 1),
+            1 => calendar(2037, 3, 1),
+            2 => calendar(2037, 3, 9),
+            _ => calendar(2037, 3, 9).mark_day(17),
+        },
+        SIZE,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+        ],
+    );
+    let cell = |column: u32, row: u32| (1 + column * 24, 33 + row * 24, 24, 24);
+    let colours = |frame: usize, (x, y, w, h): (u32, u32, u32, u32)| {
+        (y..y + h)
+            .flat_map(|y| (x..x + w).map(move |x| (x, y)))
+            .map(|(x, y)| frames.pixel(frame, x, y))
+            .collect::<Vec<_>>()
+    };
+    let is_flat = |px: &[_]| px.iter().all(|p| *p == px[0]);
+    let header = (1, 1, 168, 32);
+    assert!(!is_flat(&colours(0, header)), "no month");
+    assert_ne!(colours(0, header), colours(1, header), "the year");
+    // March 1st 2026 is a Sunday: column 6 of row 0, and nothing before it.
+    assert!(is_flat(&colours(0, cell(0, 0))));
+    for day in 1..=31u32 {
+        let at = cell((day + 5) % 7, (day + 5) / 7);
+        assert!(!is_flat(&colours(0, at)), "no {day}");
+    }
+    // The 9th is on a Monday, in row 2.
+    assert_ne!(colours(1, cell(0, 2)), colours(2, cell(0, 2)), "selected");
+    assert_ne!(colours(1, cell(6, 0)), colours(2, cell(6, 0)), "no longer");
+    // So is the 16th, and the 17th comes next to it.
+    assert_ne!(colours(2, cell(1, 3)), colours(3, cell(1, 3)), "marked");
+    assert_eq!(colours(2, cell(2, 3)), colours(3, cell(2, 3)), "the 18th");
 }
 
 #[test]
@@ -1107,8 +1447,8 @@ fn an_image_paints_its_resolved_icon() {
     use icedtea_ui::icons::IconTheme;
     use icedtea_ui::view::builders::image_named;
     use icedtea_ui::widgets::image::ImageExt;
-    let fixture =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini-icon-theme");
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../icons/tests/fixtures/mini-icon-theme");
     let clock = Rc::new(ManualClock::new());
     let frames = App::new(
         (),
@@ -1194,7 +1534,6 @@ fn a_drawing_area_can_shape_text_through_its_paint_cx() {
                     weight: 400.0,
                     style: FontStyle::Normal,
                     stretch: 100.0,
-                    size_px: 24.0,
                 };
                 let Some(face) = cx.fonts.match_face(&query) else {
                     return;
@@ -2238,9 +2577,10 @@ fn event_kind_all_lists_twenty_one_kinds() {
     // iterates ALL.
     //
     // M6 appends six drag-and-drop kinds after `PointerUp` (same ratchet):
-    // 21 → 27, earlier indices unmoved.
+    // 21 → 27, earlier indices unmoved. B3 appends `Hover` (27 → 28).
     use icedtea_ui::view::EventKind;
-    assert_eq!(EventKind::ALL.len(), 27);
+    assert_eq!(EventKind::ALL.len(), 28);
+    assert_eq!(EventKind::ALL[27], EventKind::Hover);
     for kind in [
         EventKind::PointerDown,
         EventKind::PointerMotion,
@@ -2333,18 +2673,11 @@ fn build_controller_for_test<C: icedtea_ui::view::controller::Controller<usize>>
 
 #[test]
 fn a_color_dialog_button_paints_its_swatch_at_rest() {
-    // `ColorDialogButtonC::paint` has always filled `alloc.content_box` with
-    // its colour; what it lacked was an intrinsic size, so the whole button
-    // collapsed to 0x0 (unlaid-out, not even hit-testable) — the
-    // `ScrollbarC::measure` / `ScaleC::measure` case in shape, though here
-    // `button` stays a real synced taffy child (`on_event`'s hit-testing
-    // needs it), so `node` is never a taffy leaf and `Controller::measure`
-    // is unreachable from this render loop; `build`'s `set_size_request`
-    // side-table floor is the mechanism that actually reaches layout. Its
-    // width also has to clear the margin `button`'s own real Adwaita
-    // gradient chrome paints over the fill afterwards — see `build`'s
-    // comment. mutation: delete the `set_size_request` call in `build`; the
-    // box collapses again and no red pixel appears.
+    // The swatch lies on the button and leaves its edge to the theme.
+    //
+    // mutation: delete the `set_size_request` call in `build` and nothing has
+    // a size; delete `set_fill` and there is no red; take the layout of the
+    // button away and the swatch is a point.
     use icedtea_ui::css::value::Rgba;
     use icedtea_ui::view::builders::color_dialog_button;
 
@@ -2373,6 +2706,15 @@ fn a_color_dialog_button_paints_its_swatch_at_rest() {
         reds >= 48 * 32 / 2,
         "the swatch did not fill its button: {reds} red pixels"
     );
+    let corner = frames.pixel(0, 79, 59);
+    let edge = (0..80)
+        .flat_map(|x| (0..60).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let here = frames.pixel(0, x, y);
+            here != corner && here.map(|p| (p.0, p.1, p.2)) != Some((255, 0, 0))
+        })
+        .count();
+    assert!(edge > 2 * (48 + 32), "the button has no edge: {edge}");
 }
 
 #[test]
@@ -2776,5 +3118,229 @@ fn a_buttons_release_handler_fires_for_a_click_on_its_label() {
             ],
         );
         assert_eq!(*seen.borrow(), vec![BTN_LEFT], "clicked at x={x}");
+    }
+}
+
+/// The columns and rows of `size` that differ between two frames.
+fn changed(frames: &Frames, one: usize, other: usize, size: (u32, u32)) -> Vec<(u32, u32)> {
+    (0..size.1)
+        .flat_map(|y| (0..size.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| frames.pixel(one, x, y) != frames.pixel(other, x, y))
+        .collect()
+}
+
+#[test]
+fn a_check_buttons_label_is_drawn_beside_the_box_and_follows_the_model() {
+    use icedtea_ui::view::builders::check_button;
+
+    let size = (160, 40);
+    let frames = run(
+        "",
+        |model: &mut &'static str, text: &'static str| {
+            *model = text;
+            Cmd::None
+        },
+        |model: &&'static str| check_button(model),
+        size,
+        vec![
+            ScriptStep::Message("Remember"),
+            ScriptStep::Capture,
+            ScriptStep::Message("Remembir"),
+            ScriptStep::Capture,
+        ],
+    );
+    let ink = |frame: usize| {
+        let ground = frames.pixel(frame, 0, 0);
+        (0..size.0)
+            .filter(|&x| (0..size.1).any(|y| frames.pixel(frame, x, y) != ground))
+            .collect::<Vec<_>>()
+    };
+    let columns = ink(0);
+    let span = columns.last().unwrap() - columns[0];
+    assert!(span > 40, "a box and a word, not only a box: {span}");
+    let changed = changed(&frames, 0, 1, size);
+    assert!(!changed.is_empty(), "the label follows the model");
+    let box_end = columns[0] + 14;
+    assert!(!columns.contains(&(box_end + 4)), "and a gap: {columns:?}");
+    assert!(changed.iter().all(|&(x, _)| x > box_end), "beside the box");
+}
+
+#[test]
+fn a_scale_draws_its_value_and_its_marks_outside_the_trough() {
+    use icedtea_ui::view::builders::scale;
+    use icedtea_ui::widgets::Position;
+    use icedtea_ui::widgets::scale::ScaleExt;
+
+    let size = (220, 120);
+    let frames = run(
+        0,
+        |model: &mut i32, step: i32| {
+            *model = step;
+            Cmd::None
+        },
+        |model: &i32| {
+            let view = scale(0.0, 100.0).draw_value(true).digits(0).mark(
+                50.0,
+                Position::Bottom,
+                Some("half"),
+            );
+            match model {
+                0 => view.value(0.0),
+                1 => view.value(100.0),
+                _ => view.mark(100.0, Position::Bottom, Some("all")),
+            }
+        },
+        size,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(1),
+            ScriptStep::Capture,
+            ScriptStep::Message(2),
+            ScriptStep::Capture,
+        ],
+    );
+    let ground = frames.pixel(0, 0, 0);
+    let rows: Vec<u32> = (0..size.1)
+        .filter(|&y| (0..size.0).any(|x| frames.pixel(0, x, y) != ground))
+        .collect();
+    assert!(rows.len() > 25, "a value, a mark and its label: {rows:?}");
+    let moved = changed(&frames, 0, 1, size);
+    let top = rows[0];
+    assert!(
+        moved.iter().any(|&(x, y)| y < top + 12 && x > 150),
+        "the value goes with the slider"
+    );
+    let bottom = *rows.last().unwrap();
+    let marked = changed(&frames, 0, 2, size);
+    assert!(
+        marked.iter().any(|&(x, y)| y + 12 > bottom && x > 150),
+        "a mark can be added later"
+    );
+}
+
+#[test]
+fn a_press_on_a_scale_is_measured_along_the_trough_and_not_along_its_value() {
+    use icedtea_ui::view::builders::scale;
+    use icedtea_ui::widgets::Position;
+    use icedtea_ui::widgets::scale::ScaleExt;
+
+    let size = (240, 40);
+    let pressed_at = |x: u32| {
+        run(
+            500.0,
+            |model: &mut f64, value: f64| {
+                *model = value;
+                Cmd::None
+            },
+            |model: &f64| {
+                scale(0.0, 1000.0)
+                    .value(*model)
+                    .draw_value(true)
+                    .value_pos(Position::Left)
+                    .on_value_changed(|value| value)
+            },
+            size,
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(InputEvent::PointerEnter {
+                    x: f64::from(x),
+                    y: 20.0,
+                    serial: 1,
+                    target: icedtea_ui::window::SurfaceTarget::Window,
+                }),
+                ScriptStep::Event(InputEvent::PointerButton {
+                    button: 0x110,
+                    pressed: true,
+                    serial: 2,
+                    time_ms: 0,
+                }),
+                ScriptStep::Capture,
+            ],
+        )
+    };
+    // The highlight ends in the middle of the trough.
+    let highlight = |frames: &Frames, frame: usize| {
+        let row: Vec<_> = (0..size.0).map(|x| frames.pixel(frame, x, 20)).collect();
+        let runs = row.chunk_by(|a, b| a == b).scan(0, |start, run| {
+            *start += run.len() as u32;
+            Some((*start - run.len() as u32, *start, run[0]))
+        });
+        runs.filter(|&(_, _, pixel)| pixel != row[0])
+            .max_by_key(|(start, end, _)| end - start)
+            .map(|(start, end, _)| (start, end))
+            .expect("a highlight")
+    };
+    let (start, middle) = highlight(&pressed_at(0), 0);
+    assert!(middle - start > 60, "{start}..{middle}");
+    let quarter = (start + middle) / 2;
+    let (_, end) = highlight(&pressed_at(quarter), 1);
+    assert!(
+        end.abs_diff(quarter) <= 2,
+        "at {quarter}, and it is at {end}"
+    );
+}
+
+/// A switch has a track that the slider moves along, and on is another colour than
+/// off, in every bundled theme.
+// Mutation check: give the switch no room beside its slider, or leave the slider at
+// one end.
+#[test]
+fn a_switch_shows_its_track_and_whether_it_is_on() {
+    use icedtea_ui::view::builders::switch;
+    use icedtea_ui::{BUNDLED_ADWAITA_DARK, BUNDLED_ADWAITA_HC};
+
+    let size = (100, 60);
+    let far = |a: (u8, u8, u8, u8), b: (u8, u8, u8, u8)| {
+        let part = |a: u8, b: u8| u32::from(a.abs_diff(b));
+        part(a.0, b.0) + part(a.1, b.1) + part(a.2, b.2)
+    };
+    for (name, theme) in [
+        ("light", BUNDLED_ADWAITA_LIGHT),
+        ("dark", BUNDLED_ADWAITA_DARK),
+        ("high contrast", BUNDLED_ADWAITA_HC),
+    ] {
+        let draw = |on: bool| {
+            App::new(
+                on,
+                |_: &mut bool, (): ()| Cmd::None,
+                |on| switch(*on).halign(icedtea_ui::layout::Align::Center),
+            )
+            .with_sheet(CompiledSheet::compile(theme))
+            .run_offscreen(size, Rc::new(ManualClock::new()), vec![ScriptStep::Capture])
+            .expect("offscreen run")
+        };
+        let (off, on) = (draw(false), draw(true));
+        // 50 x 26, in the middle: the two ends of the slider's way.
+        let at = |frames: &Frames, x: u32| frames.pixel(0, x, 30).expect("inside");
+        let page = at(&off, 2);
+        let (left, right) = (38, 62);
+        assert!(
+            far(at(&off, right), page) >= 12,
+            "{name}: no track when off"
+        );
+        assert!(far(at(&on, left), page) > 60, "{name}: no track when on");
+        assert!(
+            far(at(&on, left), at(&off, right)) > 60,
+            "{name}: on is off"
+        );
+        assert!(
+            far(at(&off, left), at(&off, right)) >= 12,
+            "{name}: no slider"
+        );
+        assert!(
+            far(at(&on, left), at(&on, right)) > 60,
+            "{name}: no slider when on"
+        );
+        let reach = |frames: &Frames| {
+            let drawn: Vec<u32> = (0..size.0).filter(|&x| at(frames, x) != page).collect();
+            (drawn[0], drawn[drawn.len() - 1])
+        };
+        // The slider's shadow may stand out by a pixel at its end.
+        let ((from, to), other) = (reach(&on), reach(&off));
+        assert!(
+            from.abs_diff(other.0) <= 1 && to.abs_diff(other.1) <= 1,
+            "{name}"
+        );
+        assert!((48..=52).contains(&(to - from + 1)), "{name}: {from}..{to}");
     }
 }

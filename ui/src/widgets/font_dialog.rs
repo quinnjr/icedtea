@@ -25,8 +25,10 @@ use crate::text::FontQuery;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{
-    FontLevel, PointerState, WidgetEnum, local_rect, set_container, set_text, shift_event,
+    FontLevel, PointerState, WidgetEnum, focus_on_press, is_for_child, local_rect, mirror_focus,
+    set_container, set_text, shift_event,
 };
+use crate::window::focus::{Binding, FocusDirection, window_binding};
 
 /// A `GtkFontDialogButton` showing `desc` (a Pango-style description).
 #[must_use]
@@ -120,6 +122,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for FontDialogButtonC {
         node.append_child(&button);
         let label = Node::new("content");
         button.append_child(&label);
+        set_text(&label, props.str(PropName::Text).unwrap_or_default());
         FontDialogButtonC {
             desc: props
                 .str(PropName::Text)
@@ -135,6 +138,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for FontDialogButtonC {
     fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         if let (PropName::Text, Prop::Str(desc)) = (name, value) {
             self.desc = Rc::clone(desc);
+            set_text(&self.label, desc);
         }
     }
 
@@ -142,16 +146,24 @@ impl<Msg: Clone + 'static> Controller<Msg> for FontDialogButtonC {
         let Some(rect) = local_rect(cx.tree, cx.node, &self.button) else {
             return Vec::new();
         };
+        focus_on_press(ev, cx);
+        mirror_focus(ev, cx, &self.button);
         let shifted = shift_event(ev, rect);
-        if self.pointer.observe(
+        let clicked = self.pointer.observe(
             &self.button,
             &shifted,
             Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
-        ) {
-            self.dialog_open = !self.dialog_open;
-            cx.handled = true;
+        );
+        if !clicked && !matches!(ev, Event::Activate) {
+            return Vec::new();
         }
-        Vec::new()
+        self.dialog_open = !self.dialog_open;
+        cx.handled = true;
+        // Nothing in the toolkit shows the dialog; the application does.
+        cx.handlers
+            .fire_unit(EventKind::Click)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -204,7 +216,6 @@ impl FontDialogC {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 11.0,
             };
             if let Some(face) = cx.fonts.match_face(&query) {
                 let name: Rc<str> = Rc::from(face.family.as_str());
@@ -316,8 +327,59 @@ impl<Msg: Clone + 'static> Controller<Msg> for FontDialogC {
         }
     }
 
-    fn on_event(&mut self, _ev: &Event, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        Vec::new()
+    fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
+        focus_on_press(ev, cx);
+        let next = match ev {
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
+                self.rows.iter().position(|row| {
+                    local_rect(cx.tree, cx.node, row).is_some_and(|r| {
+                        local.0 >= r.x
+                            && local.0 < r.right()
+                            && local.1 >= r.y
+                            && local.1 < r.bottom()
+                    })
+                })
+            }
+            Event::Key(key) if !self.rows.is_empty() => match window_binding(key) {
+                Some(Binding::Move(FocusDirection::Down)) => Some(
+                    self.selected
+                        .map_or(0, |at| (at + 1).min(self.rows.len() - 1)),
+                ),
+                Some(Binding::Move(FocusDirection::Up)) => {
+                    Some(self.selected.map_or(0, |at| at.saturating_sub(1)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(next) = next else {
+            return Vec::new();
+        };
+        cx.handled = true;
+        if matches!(ev, Event::Key(_)) {
+            cx.focus.note_moved_within();
+        }
+        if self.selected == Some(next) {
+            return Vec::new();
+        }
+        self.selected = Some(next);
+        for (at, row) in self.rows.iter().enumerate() {
+            row.set_state(crate::css::node::PseudoStates::SELECTED, at == next);
+        }
+        let desc = format!("{} {}", self.families[next], self.size);
+        cx.handlers
+            .fire_text(EventKind::Change, &desc)
+            .into_iter()
+            .collect()
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        Some(alloc.border_box)
     }
 }
 

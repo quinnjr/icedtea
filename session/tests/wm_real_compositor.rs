@@ -17,7 +17,7 @@
 //! `spawn_service` hard-codes the *session* bus, so this test points
 //! `DBUS_SESSION_BUS_ADDRESS` at its private daemon through a `Once` guard.
 //! The client connects through the *production* `ZbusWmClient::new()` (not
-//! the `with_connection` seam), so the env var is what routes it.
+//! the `with_connections` seam), so the env var is what routes it.
 //!
 //! Skips visibly (`LEXSKIP:`) only when no `dbus-daemon` exists, or the
 //! harness compositor cannot create the headless wlroots backend at all; any
@@ -28,34 +28,12 @@ mod support;
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use icedtea_contract::LockScreenState;
 use icedtea_harness::{Compositor, SessionLockClient};
-use icedtea_session::wm_client::{LockState, WmClient, ZbusWmClient};
-
-/// Point every `zbus` `Connection::session()` in this process at `address`.
-///
-/// # Safety
-///
-/// `std::env::set_var` is unsound if another thread may read the environment
-/// concurrently. `Once::call_once` makes it structurally true that exactly one
-/// thread ever runs the write and every other caller blocks until it returns,
-/// so no thread can observe or cause a torn read. Mirrors the harness's own
-/// guarded env writes under the same project exception.
-fn point_session_bus_at(address: &str) {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // SAFETY (icedtea unsafe exception (c)): `Once::call_once` above
-        // guarantees this closure runs on exactly one thread and that every
-        // other caller of `point_session_bus_at` blocks until it has
-        // returned. This file is its own integration-test binary and holds
-        // exactly one `#[test]`, so no other test thread exists to race it.
-        unsafe {
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address);
-        }
-    });
-}
+use icedtea_session::wm_client::{LockScreen, LockState, WmClient, ZbusWmClient};
 
 /// Boot the harness compositor, or report the headless backend unavailable and
 /// return `None`.
@@ -137,7 +115,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
         eprintln!("{} {TEST} — no dbus-daemon", support::SKIP_MARKER);
         return;
     };
-    point_session_bus_at(&bus.address);
+    support::point_session_bus_at(&bus.address);
 
     let Some(comp) = spawn_or_skip(TEST) else {
         return;
@@ -165,6 +143,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
         "the real compositor starts unlocked"
     );
     assert!(!wm.is_locked());
+    assert_eq!(wm.lock_screen(), LockScreen::Unlocked);
 
     // Subscribe before the transition. The subscription's async `AddMatch`
     // lands on the same ordered connection; a blocking call on it (plus a
@@ -176,15 +155,21 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
     let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
     let sink = Arc::clone(&seen);
     let _subscription = wm
-        .subscribe_lock_changed(Box::new(move |locked| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
-        }))
+        .subscribe_lock_changed(
+            Box::new(|_| {}),
+            Box::new(move |locked| {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
+            }),
+        )
         .expect("the production client supports subscriptions");
     let _ = wm.lock_state();
     std::thread::sleep(Duration::from_millis(300));
 
     let mut observed = false;
-    for _ in 0..5 {
+    for cycle in 0..5 {
+        let count = wm.lock_count().expect("a count");
+        assert_eq!(count.locks, cycle);
+        assert!(count.compositor.starts_with(':'), "{count:?}");
         // A real client takes the real compositor's session lock.
         let mut locker = SessionLockClient::spawn(&comp.socket);
         locker.lock();
@@ -208,6 +193,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
             "IsLocked must follow the real lock"
         );
         assert!(wm.is_locked());
+        assert_eq!(wm.lock_screen(), LockScreen::Locked(LockScreenState::Shown));
 
         // Clear first so the release assertion can only see this cycle's
         // `SessionLockChanged(false)`.
@@ -224,6 +210,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
             "IsLocked must follow the real unlock"
         );
         assert!(!wm.is_locked());
+        assert_eq!(wm.lock_count().map(|count| count.locks), Some(cycle + 1));
 
         observed = true;
         break;
@@ -234,10 +221,13 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
         seen.lock().unwrap_or_else(|e| e.into_inner())
     );
 
-    // `quit()` last, when the harness is torn down with the rest of the test:
-    // it reports the call reached the bus, and the harness's own Drop sends a
-    // final `Quit` that actually stops the loop.
-    assert!(wm.quit(), "Quit must be issued to the real compositor");
+    // Last, as it ends the compositor.
+    let dir = tempfile::tempdir().expect("a directory");
+    let logout = std::process::Command::new(env!("CARGO_BIN_EXE_icedtea-session"))
+        .arg("logout")
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .status();
+    assert!(logout.expect("run it").success(), "it does not log out");
 
     quit.store(true, Ordering::SeqCst);
     drop(comp);

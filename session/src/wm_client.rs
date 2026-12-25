@@ -1,20 +1,24 @@
 //! The `org.icedtea.Compositor` client seam.
 //!
-//! The session daemon reads the compositor's lock state and asks it to end the
-//! session through [`WmClient`], so both actions are unit-testable with
-//! [`RecordingWm`] and no session bus. [`ZbusWmClient`] is the production
+//! The session daemon reads the compositor's lock state through [`WmClient`], so
+//! that is unit-testable with [`RecordingWm`] and no session bus. [`ZbusWmClient`] is the production
 //! adapter over `zbus::blocking::Connection::session()`, mirroring
 //! `shell/src/compositor_client.rs`'s `CompositorProxy`.
 
+use icedtea_contract::LockScreenState;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
+use icedtea_registry::bus::PATIENCE;
+use icedtea_registry::signals::{Heard, Signals};
+use zbus::Message;
 use zbus::blocking::Connection;
+use zbus::zvariant::OwnedValue;
 
 /// First delay between lock-change re-subscription attempts.
 const LOCK_CHANGED_BACKOFF: Duration = Duration::from_millis(500);
@@ -28,7 +32,6 @@ const LOCK_CHANGED_BACKOFF_MAX: Duration = Duration::from_secs(8);
 /// open indefinitely, defeating the 3s budget. 750ms keeps the worst case
 /// (`SLEEP_LOCK_BUDGET` + one in-flight call = 3.75s) under logind's 5s
 /// `InhibitDelayMaxSec`, and is ample for a healthy compositor's reply.
-/// `Quit` is bounded too: a wedged compositor must not hang the logout CLI.
 pub const COMPOSITOR_CALL_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// Wire member for [`WmClient::is_locked`], kept named so the pin test below
@@ -36,9 +39,12 @@ pub const COMPOSITOR_CALL_TIMEOUT: Duration = Duration::from_millis(750);
 /// (`compositor/src/dbus.rs`'s `is_locked_is_exposed_as_is_locked_with_bool_out`).
 const IS_LOCKED_MEMBER: &str = "IsLocked";
 
-/// Wire member for [`WmClient::quit`], pinned the same way against
-/// `compositor/src/dbus.rs`'s `Quit` introspection test.
-const QUIT_MEMBER: &str = "Quit";
+/// Wire members for [`WmClient::lock_screen`] and
+/// [`WmClient::wayland_display`]; `tests/wm_real_compositor.rs` calls them.
+const LOCK_SCREEN_MEMBER: &str = "LockScreen";
+const WAYLAND_DISPLAY_MEMBER: &str = "WaylandDisplay";
+const LOCKER_DISPLAY_MEMBER: &str = "LockerDisplay";
+const LOCK_COUNT_MEMBER: &str = "LockCount";
 
 /// Wire member for the compositor's `SessionLockChanged(bool)` signal
 /// (`(seq, locked)` on the wire, `compositor/src/dbus.rs`'s emitter arm).
@@ -62,12 +68,40 @@ pub enum LockState {
     Unreachable,
 }
 
+/// Whether the session is locked, and what its lock screen is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockScreen {
+    Unlocked,
+    Locked(LockScreenState),
+    /// The compositor did not answer. It says nothing about the lock: a
+    /// compositor that is started again comes back locked.
+    Unreachable,
+}
+
+/// How often a compositor was locked since it started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockCount {
+    pub locks: u32,
+    /// Its name on the bus, which no other one ever has.
+    pub compositor: String,
+}
+
+impl LockCount {
+    /// Whether the session was locked between this one and `now`. `None` if there is another
+    /// compositor by then, whose count says nothing about that.
+    #[must_use]
+    pub fn has_changed(&self, now: &Self) -> Option<bool> {
+        (self.compositor == now.compositor).then_some(self.locks != now.locks)
+    }
+}
+
 /// The compositor operations the session daemon needs, abstracted so the
 /// service depends on behavior a test can record rather than a live session
 /// bus.
 pub trait WmClient {
-    /// Whether the session is currently locked (`org.icedtea.Compositor`'s
-    /// `IsLocked`). Every failure collapses to `false`, never a panic on a
+    /// Whether the session is currently locked, and the desktop off every screen
+    /// (`org.icedtea.Compositor`'s `IsLocked`). [`Self::lock_screen`] tells of a
+    /// lock before that. Every failure collapses to `false`, never a panic on a
     /// foreign dispatch thread.
     fn is_locked(&self) -> bool;
     /// A tri-state lock-state read. The provided default delegates to
@@ -82,12 +116,33 @@ pub trait WmClient {
             LockState::Unlocked
         }
     }
-    /// End the session through the compositor's `Quit` path. Returns whether
-    /// the call was issued: a dead bus means the session is already going away
-    /// (`false`), never a panic.
-    fn quit(&self) -> bool;
+    /// [`Self::lock_state`], and whether there is a lock screen. A double that
+    /// does not model one has it.
+    fn lock_screen(&self) -> LockScreen {
+        match self.lock_state() {
+            LockState::Locked => LockScreen::Locked(LockScreenState::Shown),
+            LockState::Unlocked => LockScreen::Unlocked,
+            LockState::Unreachable => LockScreen::Unreachable,
+        }
+    }
+    /// The Wayland socket of the compositor that is running now. This daemon
+    /// outlives a compositor that crashes, and the next one may have found the
+    /// old name still taken.
+    fn wayland_display(&self) -> Option<String> {
+        None
+    }
+    /// The socket by which it knows this daemon's lockers, for them alone.
+    fn locker_display(&self) -> Option<String> {
+        None
+    }
+    /// How often it was locked. `None` if the compositor does not tell.
+    fn lock_count(&self) -> Option<LockCount> {
+        None
+    }
     /// Subscribe to the compositor's `SessionLockChanged(bool)` signal,
-    /// invoking `on_change(locked)` on a dedicated thread for every change.
+    /// invoking `on_change(locked)` on a dedicated thread for every change. Some may have
+    /// been missed before it is subscribed, each time, so it then calls `on_look` with how
+    /// things are, unless a change told that first.
     ///
     /// Provided (rather than required) so existing test doubles — including
     /// ones a sibling owns — compile unchanged; a double that does not model
@@ -97,6 +152,7 @@ pub trait WmClient {
     /// a matching logind `Unlock`.
     fn subscribe_lock_changed(
         &self,
+        _on_look: Box<dyn FnMut(LockScreen) + Send + 'static>,
         _on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
         Err(io::Error::other(
@@ -105,9 +161,20 @@ pub trait WmClient {
     }
 }
 
+/// Opens the bus of the compositor.
+type Connect = Arc<dyn Fn() -> zbus::Result<Connection> + Send + Sync>;
+
+/// The connection for the calls, if it is there, and whether one is being opened.
+#[derive(Default)]
+struct Line {
+    conn: Option<Connection>,
+    is_opening: bool,
+}
+
 /// The production [`WmClient`] over the session bus.
 pub struct ZbusWmClient {
-    conn: Connection,
+    line: Arc<(Mutex<Line>, Condvar)>,
+    connect: Connect,
 }
 
 /// Compare the compositor's advertised contract revision against the one this
@@ -135,56 +202,137 @@ pub fn version_mismatch(remote: Option<u32>, local: u32) -> Option<String> {
     }
 }
 
+/// Whether a compositor says with this error that it has no such property.
+fn is_without_property(error: &str) -> bool {
+    let names = [
+        "UnknownProperty",
+        "UnknownInterface",
+        "UnknownObject",
+        "UnknownMethod",
+        "InvalidArgs",
+    ];
+    let error = error.strip_prefix("org.freedesktop.DBus.Error.");
+    error.is_some_and(|error| names.contains(&error))
+}
+
 impl ZbusWmClient {
     /// Open the session bus with [`COMPOSITOR_CALL_TIMEOUT`] on every call
     /// made through it. `Err` if the bus is unavailable.
     pub fn new() -> zbus::Result<Self> {
-        let conn = zbus::blocking::connection::Builder::session()?
-            .method_timeout(COMPOSITOR_CALL_TIMEOUT)
-            .build()?;
-        Ok(Self::with_connection(conn))
+        Self::with_connections(|| {
+            let bus = zbus::connection::Builder::session()?;
+            icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)
+        })
     }
 
-    /// Build over an already-open session connection and read the
-    /// compositor's advertised contract `Version` once, warning — never
+    /// Build over the bus that `connect` opens, for the calls and for each
+    /// subscription, and read the compositor's advertised contract `Version` once, warning — never
     /// failing — on a mismatch. The fake-compositor tests use this seam;
     /// production calls [`Self::new`].
-    pub fn with_connection(conn: Connection) -> Self {
-        let client = Self { conn };
+    pub fn with_connections(
+        connect: impl Fn() -> zbus::Result<Connection> + Send + Sync + 'static,
+    ) -> zbus::Result<Self> {
+        let line = Line {
+            conn: Some(connect()?),
+            is_opening: false,
+        };
+        let client = Self {
+            line: Arc::new((Mutex::new(line), Condvar::new())),
+            connect: Arc::new(connect),
+        };
         if let Some(complaint) = client.contract_mismatch() {
             tracing::warn!("{complaint}");
         }
-        client
+        Ok(client)
     }
 
     /// The contract mismatch between the compositor and this build, or `None`
     /// when they agree. Public so the `wm_bus` test can pin the v6 case.
     pub fn contract_mismatch(&self) -> Option<String> {
-        version_mismatch(self.read_contract_version(), COMPOSITOR_CONTRACT_VERSION)
+        match self.read_contract_version() {
+            Ok(remote) => version_mismatch(remote, COMPOSITOR_CONTRACT_VERSION),
+            Err(err) => Some(format!(
+                "the compositor does not say which contract it speaks: {err}"
+            )),
+        }
     }
 
-    /// Read the compositor's advertised `Version` property. `None` when the
-    /// property is absent or unreadable — itself reported as a mismatch by
-    /// [`version_mismatch`].
-    pub fn read_contract_version(&self) -> Option<u32> {
-        let proxy = zbus::blocking::Proxy::new(
-            &self.conn,
-            COMPOSITOR_BUS_NAME,
+    /// Read the compositor's advertised `Version` property. `None` when it has none —
+    /// itself reported as a mismatch by [`version_mismatch`].
+    ///
+    /// # Errors
+    ///
+    /// When it does not answer, or is not there, or the bus refuses.
+    pub fn read_contract_version(&self) -> zbus::Result<Option<u32>> {
+        // Not through a proxy that caches: to fill that takes a call without a time limit.
+        let get = (COMPOSITOR_IFACE, "Version");
+        let reply = self.conn()?.call_method(
+            Some(COMPOSITOR_BUS_NAME),
             COMPOSITOR_PATH,
-            COMPOSITOR_IFACE,
-        )
-        .ok()?;
-        proxy.get_property::<u32>("Version").ok()
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &get,
+        );
+        let version = match reply {
+            Ok(reply) => reply.body().deserialize::<OwnedValue>()?,
+            Err(zbus::Error::MethodError(name, ..)) if is_without_property(&name) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(version.try_into().ok())
+    }
+
+    /// The connection for the calls, which is opened anew if the bus dropped it. That may take
+    /// longer than a call may: it is there for a later one then.
+    fn conn(&self) -> zbus::Result<Connection> {
+        let (line, is_opened) = &*self.line;
+        let mut now = line.lock().unwrap_or_else(PoisonError::into_inner);
+        now.conn = now.conn.take().filter(|conn| !conn.is_closed());
+        if let Some(conn) = &now.conn {
+            return Ok(conn.clone());
+        }
+        if !now.is_opening {
+            let (line, connect) = (Arc::clone(&self.line), Arc::clone(&self.connect));
+            std::thread::Builder::new()
+                .name("icedtea-session-wm-connect".to_string())
+                .spawn(move || {
+                    let opened = connect();
+                    if let Err(err) = &opened {
+                        tracing::warn!(%err, "cannot open the bus of the compositor again");
+                    }
+                    let (line, is_opened) = &*line;
+                    let mut now = line.lock().unwrap_or_else(PoisonError::into_inner);
+                    now.conn = opened.ok();
+                    now.is_opening = false;
+                    is_opened.notify_all();
+                })?;
+            now.is_opening = true;
+        }
+        let is_opening = |now: &mut Line| now.is_opening;
+        let (now, _) = is_opened
+            .wait_timeout_while(now, COMPOSITOR_CALL_TIMEOUT, is_opening)
+            .unwrap_or_else(PoisonError::into_inner);
+        let conn = now.conn.clone();
+        conn.ok_or_else(|| zbus::Error::Failure("no connection to the compositor".to_string()))
     }
 
     fn call(&self, member: &str) -> zbus::Result<zbus::Message> {
-        self.conn.call_method(
+        self.conn()?.call_method(
             Some(COMPOSITOR_BUS_NAME),
             COMPOSITOR_PATH,
             Some(COMPOSITOR_IFACE),
             member,
             &(),
         )
+    }
+}
+
+/// What an answer to `LockScreen` says, if it is one.
+fn lock_screen_of(reply: &Message) -> Option<LockScreen> {
+    match reply.body().deserialize::<(bool, u8)>().ok()? {
+        (false, _) => Some(LockScreen::Unlocked),
+        (true, state) => LockScreenState::from_wire(state).map(LockScreen::Locked),
     }
 }
 
@@ -220,21 +368,53 @@ impl WmClient for ZbusWmClient {
         }
     }
 
-    fn quit(&self) -> bool {
-        self.call(QUIT_MEMBER).is_ok()
+    fn lock_screen(&self) -> LockScreen {
+        match self.call(LOCK_SCREEN_MEMBER) {
+            Ok(reply) => lock_screen_of(&reply).unwrap_or(LockScreen::Unreachable),
+            Err(err) => {
+                tracing::debug!(%err, "the compositor does not tell whether it is locked");
+                LockScreen::Unreachable
+            }
+        }
+    }
+
+    fn wayland_display(&self) -> Option<String> {
+        let name = self
+            .call(WAYLAND_DISPLAY_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<String>());
+        name.inspect_err(|err| tracing::warn!(%err, "the compositor does not tell its socket"))
+            .ok()
+    }
+
+    fn locker_display(&self) -> Option<String> {
+        let path = self
+            .call(LOCKER_DISPLAY_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<String>());
+        path.inspect_err(|err| tracing::warn!(%err, "no socket for the locker"))
+            .ok()
+    }
+
+    fn lock_count(&self) -> Option<LockCount> {
+        let reply = self
+            .call(LOCK_COUNT_MEMBER)
+            .and_then(|reply| Ok((reply.body().deserialize::<u32>()?, reply)));
+        let (locks, reply) = reply
+            .inspect_err(|err| tracing::warn!(%err, "the compositor does not count its locks"))
+            .ok()?;
+        // Of the one that answered, whoever has its name by now.
+        let compositor = reply.header().sender()?.to_string();
+        Some(LockCount { locks, compositor })
     }
 
     fn subscribe_lock_changed(
         &self,
+        mut on_look: Box<dyn FnMut(LockScreen) + Send + 'static>,
         mut on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
-        // Reuse this client's own session connection, so the subscription
-        // rides the same bus as every other call (and, under test, the same
-        // private bus) instead of opening a second one.
-        let conn = self.conn.inner().clone();
+        let connect = Arc::clone(&self.connect);
         std::thread::Builder::new()
             .name("icedtea-session-wm-lock".to_string())
-            .spawn(move || supervise_lock_changed_loop(conn, &mut *on_change))
+            .spawn(move || supervise_lock_changed_loop(&connect, &mut *on_look, &mut *on_change))
     }
 }
 
@@ -247,11 +427,23 @@ impl WmClient for ZbusWmClient {
 /// driver, and lock state is still observable through `WmClient::lock_state`;
 /// killing the daemon (and with it the logind inhibit wiring) because the
 /// compositor's signal stream is unavailable would be strictly worse than
-/// logging that the cross-check is degraded. Never returns.
-fn supervise_lock_changed_loop(conn: zbus::Connection, on_change: &mut (dyn FnMut(bool) + Send)) {
+/// logging that the cross-check is degraded. Never returns. Each try has a connection of its
+/// own (see [`Signals`]).
+fn supervise_lock_changed_loop(
+    connect: &Connect,
+    on_look: &mut (dyn FnMut(LockScreen) + Send),
+    on_change: &mut (dyn FnMut(bool) + Send),
+) {
     let mut backoff = LOCK_CHANGED_BACKOFF;
     loop {
-        match zbus::block_on(run_lock_changed_loop_on(conn.clone(), on_change)) {
+        let ended = connect().and_then(|conn| {
+            zbus::block_on(run_lock_changed_loop_on(
+                conn.into_inner(),
+                on_look,
+                on_change,
+            ))
+        });
+        match ended {
             Ok(()) => {
                 tracing::warn!("compositor SessionLockChanged stream ended cleanly; re-subscribing")
             }
@@ -268,23 +460,18 @@ fn supervise_lock_changed_loop(conn: zbus::Connection, on_change: &mut (dyn FnMu
 /// Subscribe to `org.icedtea.Compositor`'s `SessionLockChanged(bool)` on
 /// `conn` and forward every change to `on_change`.
 ///
-/// The match rule pins the sender to [`COMPOSITOR_BUS_NAME`] (as
-/// `logind.rs` pins `org.freedesktop.login1`), so a same-user session-bus peer
-/// cannot forge an `SessionLockChanged(false)` and drive the locker down. Each
-/// delivered message's sender is *also* checked against the current owner of
-/// that name before the body is trusted: the bus-level match already excludes
-/// other senders, but a forged signal there would unlock the screen, so it is
-/// worth verifying rather than assuming. The owner is re-resolved the first
-/// time a message's sender does not match the cached owner, so a compositor
-/// restart does not wedge the check. Bodies that are not `(seq, locked)` are
-/// ignored (no panic). Public so `session/tests/wm_bus.rs` can drive it on a
+/// Changes may have been missed by then, so `on_look` is called with what `LockScreen` says,
+/// unless a change tells that first (see [`Signals::follow`]).
+///
+/// Only what the owner of [`COMPOSITOR_BUS_NAME`] says counts (see [`Signals`]): a forged
+/// `SessionLockChanged(false)` would drive the locker down. Bodies that are
+/// not `(seq, locked)` are ignored (no panic). Public so `session/tests/wm_bus.rs` can drive it on a
 /// private bus.
 pub async fn run_lock_changed_loop_on(
     conn: zbus::Connection,
+    on_look: &mut (dyn FnMut(LockScreen) + Send),
     on_change: &mut (dyn FnMut(bool) + Send),
 ) -> zbus::Result<()> {
-    use futures_util::StreamExt as _;
-
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(COMPOSITOR_BUS_NAME)?
@@ -292,45 +479,31 @@ pub async fn run_lock_changed_loop_on(
         .path(COMPOSITOR_PATH)?
         .member(SESSION_LOCK_CHANGED_MEMBER)?
         .build();
-    let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
-
-    let mut owner = compositor_owner(&conn).await;
-    while let Some(message) = stream.next().await {
-        let message = message?;
-        let header = message.header();
-        let sender = header.sender().map(|sender| sender.as_str().to_string());
-        if sender.as_deref() != owner.as_ref().map(|owner| owner.as_str()) {
-            // The owner may have changed (compositor restart); re-resolve once
-            // before rejecting, so a fresh owner is not locked out.
-            owner = compositor_owner(&conn).await;
-            if sender.as_deref() != owner.as_ref().map(|owner| owner.as_str()) {
-                tracing::warn!(
-                    ?sender,
-                    "ignoring SessionLockChanged from a non-compositor sender"
-                );
-                continue;
+    let signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, Some(PATIENCE)).await?;
+    let ask = |compositor: &str| {
+        Message::method_call(COMPOSITOR_PATH, LOCK_SCREEN_MEMBER)?
+            .destination(compositor.to_string())?
+            .interface(COMPOSITOR_IFACE)?
+            .build(&())
+    };
+    let hear = |heard: Heard<'_>| match heard {
+        Heard::Signal(message) => {
+            let change = message.body().deserialize::<(u64, bool)>();
+            if let Ok((_seq, locked)) = change {
+                on_change(locked);
             }
+            change.is_ok()
         }
-        if let Ok((_seq, locked)) = message.body().deserialize::<(u64, bool)>() {
-            on_change(locked);
-        }
-    }
+        Heard::Answer(answer) => lock_screen_of(answer).map(&mut *on_look).is_some(),
+    };
+    signals.follow(ask, hear).await;
     Ok(())
-}
-
-/// The unique name currently owning `org.icedtea.Compositor`, or `None` when
-/// the name is unowned or the bus cannot be queried.
-async fn compositor_owner(conn: &zbus::Connection) -> Option<zbus::names::OwnedUniqueName> {
-    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
-    let name = zbus::names::BusName::try_from(COMPOSITOR_BUS_NAME).ok()?;
-    dbus.get_name_owner(name).await.ok()
 }
 
 /// One recorded interaction with the [`WmClient`] seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WmCall {
     IsLocked,
-    Quit,
     SubscribeLockChanged,
 }
 
@@ -350,24 +523,15 @@ impl std::fmt::Debug for StoredCallback {
 #[derive(Debug, Clone)]
 pub struct RecordingWm {
     locked: bool,
-    quit_result: bool,
     calls: Arc<Mutex<Vec<WmCall>>>,
     lock_changed: Arc<Mutex<Option<StoredCallback>>>,
 }
 
 impl RecordingWm {
-    /// Build a recording double that reports `locked` from `is_locked` and
-    /// succeeds at `quit`.
+    /// Build a recording double that reports `locked` from `is_locked`.
     pub fn new(locked: bool) -> Self {
-        Self::with_quit_result(locked, true)
-    }
-
-    /// Build a recording double whose `quit` returns `quit_result`, so the
-    /// service's "compositor unreachable" path is testable.
-    pub fn with_quit_result(locked: bool, quit_result: bool) -> Self {
         Self {
             locked,
-            quit_result,
             calls: Arc::new(Mutex::new(Vec::new())),
             lock_changed: Arc::new(Mutex::new(None)),
         }
@@ -401,13 +565,9 @@ impl WmClient for RecordingWm {
         self.locked
     }
 
-    fn quit(&self) -> bool {
-        self.record(WmCall::Quit);
-        self.quit_result
-    }
-
     fn subscribe_lock_changed(
         &self,
+        _on_look: Box<dyn FnMut(LockScreen) + Send + 'static>,
         on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
         self.record(WmCall::SubscribeLockChanged);
@@ -421,6 +581,28 @@ impl WmClient for RecordingWm {
 mod tests {
     use super::*;
 
+    /// Only the compositor can say that it is too old, and not the bus.
+    // Mutation check: take any error but some for that.
+    #[test]
+    fn an_error_of_the_bus_does_not_make_the_compositor_outdated() {
+        for (error, is_outdated) in [
+            ("UnknownProperty", true),
+            ("UnknownInterface", true),
+            ("UnknownObject", true),
+            ("UnknownMethod", true),
+            ("InvalidArgs", true),
+            ("ServiceUnknown", false),
+            ("NoReply", false),
+            ("TimedOut", false),
+            ("Disconnected", false),
+            ("AccessDenied", false),
+            ("LimitsExceeded", false),
+        ] {
+            let name = format!("org.freedesktop.DBus.Error.{error}");
+            assert_eq!(is_without_property(&name), is_outdated, "{error}");
+        }
+    }
+
     /// The double itself: it records what it was asked and answers with the
     /// state it was built with.
     #[test]
@@ -433,30 +615,15 @@ mod tests {
         assert!(!wm.is_locked());
     }
 
-    #[test]
-    fn recording_wm_records_quit_and_reports_it_issued() {
-        let wm = RecordingWm::new(false);
-        assert!(wm.quit());
-        assert_eq!(wm.calls(), vec![WmCall::Quit]);
-    }
-
-    #[test]
-    fn recording_wm_can_refuse_quit() {
-        let wm = RecordingWm::with_quit_result(false, false);
-        assert!(!wm.quit());
-        assert_eq!(wm.calls(), vec![WmCall::Quit]);
-    }
-
     /// Reminder, not a guard. These literals are only checked against each
     /// other here; the real cross-check is the compositor's own introspection
-    /// tests (`compositor/src/dbus.rs`'s `IsLocked`/`Quit` method tests and
+    /// tests (`compositor/src/dbus.rs`'s `IsLocked` method test and
     /// its `SessionLockChanged` emitter/signal-name test). If the two sides
     /// ever disagree, the proxy call reaches no method and silently degrades
-    /// `is_locked` to `false` / the logout to nothing.
+    /// `is_locked` to `false`.
     #[test]
     fn wire_members_are_the_documented_literals() {
         assert_eq!(IS_LOCKED_MEMBER, "IsLocked");
-        assert_eq!(QUIT_MEMBER, "Quit");
         assert_eq!(SESSION_LOCK_CHANGED_MEMBER, "SessionLockChanged");
     }
 
@@ -467,7 +634,7 @@ mod tests {
     fn recording_wm_records_the_lock_changed_subscription() {
         let wm = RecordingWm::new(false);
         let handle = wm
-            .subscribe_lock_changed(Box::new(|_| {}))
+            .subscribe_lock_changed(Box::new(|_| {}), Box::new(|_| {}))
             .expect("the double supports subscriptions");
         assert_eq!(wm.calls(), vec![WmCall::SubscribeLockChanged]);
         drop(handle);
@@ -490,9 +657,12 @@ mod tests {
         let got = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&got);
         let handle = wm
-            .subscribe_lock_changed(Box::new(move |locked| {
-                sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
-            }))
+            .subscribe_lock_changed(
+                Box::new(|_| {}),
+                Box::new(move |locked| {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
+                }),
+            )
             .expect("the double supports subscriptions");
 
         wm.fire_lock_changed(true);

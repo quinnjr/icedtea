@@ -54,6 +54,52 @@ fn wayland_mode_succeeds_once_a_socket_exists() {
     let _ = fs::remove_dir_all(&runtime);
 }
 
+/// The socket of a compositor that crashed is still there when its successor
+/// starts, under this name or another.
+#[test]
+fn wayland_mode_passes_over_a_socket_nobody_serves() {
+    let runtime = tmpdir("wayland-stale");
+    // Closed, but not unlinked.
+    drop(UnixListener::bind(runtime.join("wayland-0")).expect("bind socket"));
+    let _live = UnixListener::bind(runtime.join("wayland-1")).expect("bind socket");
+    let out = Command::new(wait_script())
+        .arg("wayland")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("ICEDTEA_WAIT_TIMEOUT", "2")
+        .output()
+        .expect("run");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "wayland-1");
+    let _ = fs::remove_dir_all(&runtime);
+}
+
+/// libwayland gives up on a socket name whose lock somebody holds, for however
+/// short a time: the compositor would come back under another name.
+#[test]
+fn waiting_never_holds_the_lock_a_compositor_needs() {
+    let runtime = tmpdir("wayland-lock");
+    drop(UnixListener::bind(runtime.join("wayland-0")).expect("bind socket"));
+    let lock = fs::File::create(runtime.join("wayland-0.lock")).expect("lock file");
+    let mut waiters: Vec<_> = (0..3)
+        .map(|_| {
+            Command::new(wait_script())
+                .arg("wayland")
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("ICEDTEA_WAIT_TIMEOUT", "1")
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("run")
+        })
+        .collect();
+    while waiters
+        .iter_mut()
+        .any(|waiter| waiter.try_wait().expect("wait").is_none())
+    {
+        lock.try_lock().expect("nobody else locks it");
+        lock.unlock().expect("unlock");
+    }
+    let _ = fs::remove_dir_all(&runtime);
+}
+
 #[test]
 fn wayland_mode_times_out_with_a_message() {
     let runtime = tmpdir("wayland-none");
@@ -227,40 +273,180 @@ fn name_mode_ignores_activatable_names() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn session_start_imports_environment_then_starts_target() {
-    let dir = tmpdir("start");
+/// Run the session's start script against a `systemctl` that says whether the
+/// session is running already, and return what else it was asked.
+fn session_start(tag: &str, is_running: bool, id: Option<&str>) -> String {
+    let dir = tmpdir(tag);
     let runtime = dir.join("runtime");
     fs::create_dir_all(&runtime).expect("runtime dir");
+    let logout = runtime.join("icedtea-session-Quit.lock");
+    fs::write(&logout, "c1 :1.5").expect("write");
     let tools = dir.join("bin");
     fs::create_dir_all(&tools).expect("tools dir");
     let recorded = dir.join("systemctl.argv");
-    fake_tool(&tools, "systemctl", &recorded, 0);
+    let status = i32::from(!is_running);
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *is-active*) exit {status};; esac\nprintf '%s\\n' \"$@\" >> {}\n",
+        recorded.display()
+    );
+    let tool = tools.join("systemctl");
+    fs::write(&tool, script).expect("write");
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(&tool, executable).expect("chmod");
     let path = format!(
         "{}:{}",
         tools.display(),
         std::env::var("PATH").unwrap_or_default()
     );
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("launch/icedtea-session-start");
-    let out = Command::new(script)
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env("PATH", path)
-        .output()
-        .expect("run");
+    let mut start = Command::new(script);
+    start.env("XDG_RUNTIME_DIR", &runtime).env("PATH", path);
+    match id {
+        Some(id) => start.env("XDG_SESSION_ID", id),
+        None => start.env_remove("XDG_SESSION_ID"),
+    };
+    let out = start.output().expect("run");
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // One that runs may yet have to be told of its lost logout. A new one has none.
+    assert_eq!(logout.exists(), is_running, "{tag}");
     let argv = fs::read_to_string(&recorded).expect("systemctl was called");
+    let _ = fs::remove_dir_all(&dir);
+    argv
+}
+
+/// Run the start script to its end, where `--wait` returns `wait`, and the target is in each of
+/// `states` in turn when it is asked for, the last one from then on. `-` is no answer. Returns
+/// its status, how often it asked and how often it slept, and how often it started the target.
+fn session_end(tag: &str, wait: i32, states: &[&str]) -> (Option<i32>, usize, usize, usize) {
+    let dir = tmpdir(tag);
+    let at = |name: &str| dir.join(name).display().to_string();
+    fs::write(at("states"), states.join("\n") + "\n").expect("write");
+    let systemctl = format!(
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *--quiet*) exit 3;;\n\
+         *is-active*)\n\
+         echo >> {asked}; n=$(wc -l < {asked}); state=$(sed -n \"${{n}}p\" {states})\n\
+         [ -n \"$state\" ] || state=$(tail -n 1 {states})\n\
+         [ \"$state\" != - ] || {{ echo 'Failed to connect' >&2; exit 1; }}\n\
+         echo \"$state\"; [ \"$state\" = active ] || exit 3;;\n\
+         *--wait*) echo >> {started}; exit {wait};;\nesac\n",
+        asked = at("asked"),
+        states = at("states"),
+        started = at("started"),
+    );
+    let sleep = format!("#!/bin/sh\necho >> {}\n", at("slept"));
+    for (name, script) in [("systemctl", systemctl), ("sleep", sleep)] {
+        fs::write(at(name), script).expect("write");
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(at(name), executable).expect("chmod");
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("launch/icedtea-session-start");
+    let out = Command::new("timeout")
+        .arg("20")
+        .arg(script)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("PATH", format!("{}:{path}", dir.display()))
+        .output()
+        .expect("run");
+    let count = |name: &str| fs::read_to_string(at(name)).map_or(0, |all| all.lines().count());
+    let counts = (count("asked"), count("slept"), count("started"));
+    let _ = fs::remove_dir_all(&dir);
+    (out.status.code(), counts.0, counts.1, counts.2)
+}
+
+/// The login session is closed when the script ends. That is when the desktop has, and not when
+/// only the bus went over which it waits.
+// Mutation checks: end with --wait; end with the first that does not answer, or never; take the
+// silences together; start it again; ask without a pause.
+#[test]
+fn the_start_script_ends_when_the_session_has() {
+    let silent = |times: usize| vec!["-"; times];
+    let nine = [silent(9), vec!["active"], silent(9), vec!["inactive"]].concat();
+    for (tag, wait, states, status, asked) in [
+        // As ever: nobody has to ask.
+        ("end-logout", 0, vec!["inactive"], 0, 0),
+        // It did not start, or gave up.
+        ("end-failed", 1, vec!["failed"], 1, 1),
+        // The bus went and the target with it, or was away while it ended.
+        ("end-both", 1, vec!["inactive"], 1, 1),
+        ("end-stops", 1, vec!["deactivating", "inactive"], 0, 2),
+        // The bus went, and came back or not.
+        (
+            "end-bus",
+            1,
+            vec!["active", "active", "active", "inactive"],
+            0,
+            4,
+        ),
+        (
+            "end-starts",
+            1,
+            vec!["activating", "active", "inactive"],
+            0,
+            3,
+        ),
+        // The manager was replaced, more than once.
+        ("end-reexec", 1, nine, 0, 20),
+        // It is gone.
+        ("end-manager", 1, silent(1), 1, 10),
+        ("end-later", 1, vec!["active", "-"], 0, 11),
+    ] {
+        let slept = asked.max(1) - 1;
+        assert_eq!(
+            session_end(tag, wait, &states),
+            (Some(status), asked, slept, 1),
+            "{tag}"
+        );
+    }
+}
+
+/// Without a login session, the user manager may still know the id of an earlier one. To the
+/// session daemon that is a login that is gone, for which it would end the desktop.
+// Mutation checks: do not unset it; unset it also if there is one, or if the desktop runs.
+#[test]
+fn an_id_of_an_earlier_login_is_not_left_to_the_session() {
+    for (tag, is_running, id, unsets) in [
+        ("id-none", false, None, true),
+        ("id-empty", false, Some(""), true),
+        ("id", false, Some("c1"), false),
+        ("id-second", true, None, false),
+    ] {
+        let argv = session_start(tag, is_running, id);
+        assert_eq!(
+            argv.contains("unset-environment\nXDG_SESSION_ID"),
+            unsets,
+            "{tag}: {argv}"
+        );
+    }
+}
+
+/// Another login of the same user: the session daemon goes on with its own.
+#[test]
+fn a_second_login_leaves_the_running_session_its_id() {
+    let argv = session_start("start-second", true, Some("c2"));
+    assert!(!argv.contains("XDG_SESSION_ID"), "{argv}");
+    assert!(argv.contains("icedtea-session.target"), "{argv}");
+}
+
+#[test]
+fn session_start_imports_environment_then_starts_target() {
+    let argv = session_start("start", false, Some("c1"));
     let lines: Vec<&str> = argv.lines().collect();
     assert!(
         lines.contains(&"import-environment")
             && lines.contains(&"XDG_SESSION_TYPE")
+            && !lines.contains(&"DISPLAY")
             && lines.contains(&"start")
             && lines.contains(&"--wait")
             && lines.contains(&"icedtea-session.target"),
         "systemctl argv was {argv:?}"
     );
-    let _ = fs::remove_dir_all(&dir);
+    // Before the start, or a compositor at its start limit is not even tried.
+    let at = |arg| lines.iter().position(|line| *line == arg);
+    assert!(at("reset-failed").is_some() && at("reset-failed") < at("start"));
 }

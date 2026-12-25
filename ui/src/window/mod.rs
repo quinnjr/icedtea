@@ -19,11 +19,12 @@ pub use pointer::{BTN_MIDDLE, BTN_RIGHT};
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_pointer,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
+    wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
 };
 use wayland_client::{
     ConnectError, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
@@ -31,6 +32,9 @@ use wayland_client::{
 };
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
 };
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1;
 use wayland_protocols::wp::text_input::zv3::client::{
@@ -99,6 +103,11 @@ pub fn restyle(
     styles.clear();
     tree.sync(root)?;
     let mut cx = crate::css::select::MatchCx::new();
+    let definite = |space: taffy::AvailableSpace| match space {
+        taffy::AvailableSpace::Definite(v) => Some(v),
+        _ => None,
+    };
+    let mut room = (definite(available.width), definite(available.height));
     let mut stack: Vec<(Node, Option<std::rc::Rc<ComputedStyle>>)> = vec![(root.clone(), None)];
     while let Some((node, parent)) = stack.pop() {
         let mut computed = ComputedStyle::resolve(sheet, &node, parent.as_deref(), env, &mut cx);
@@ -115,14 +124,16 @@ pub fn restyle(
         // declares the same floor; one that does not now gets it for free,
         // which is the point.
         if parent.is_none() {
+            // On the content box, so without the root's padding and border.
+            room = crate::layout::room_inside(&computed, room);
             let mut root_floor = crate::anim::Overrides::default();
-            if let taffy::AvailableSpace::Definite(w) = available.width {
+            if let Some(w) = room.0 {
                 root_floor.set(
                     crate::css::registry::Prop::MinWidth,
                     crate::css::value::Value::Length(crate::css::value::Length::px(w)),
                 );
             }
-            if let taffy::AvailableSpace::Definite(h) = available.height {
+            if let Some(h) = room.1 {
                 root_floor.set(
                     crate::css::registry::Prop::MinHeight,
                     crate::css::value::Value::Length(crate::css::value::Length::px(h)),
@@ -155,6 +166,15 @@ pub fn restyle(
         for child in node.children() {
             stack.push((child, Some(std::rc::Rc::clone(&computed))));
         }
+    }
+    // The ceiling half of "the root is the surface" (the floor is above), on
+    // the width only and for a tree that opts in: see
+    // `view::render::layout_tree`, which says why the height is then open.
+    let mut available = available;
+    let cap = tree.root_width_cap(room.0);
+    tree.set_size_cap(root, cap, None);
+    if cap.is_some() {
+        available.height = taffy::AvailableSpace::MaxContent;
     }
     tree.compute(root, available, measure)
 }
@@ -249,6 +269,21 @@ pub enum SurfaceError {
     Protocol(&'static str),
     /// The compositor's keymap could not be mapped or compiled.
     Keymap,
+}
+
+impl SurfaceError {
+    /// Whether the compositor is gone, rather than anything wrong with this client.
+    #[must_use]
+    pub fn is_disconnect(&self) -> bool {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+        use wayland_client::backend::WaylandError;
+        let (Self::Socket(err) | Self::Dispatch(DispatchError::Backend(WaylandError::Io(err)))) =
+            self
+        else {
+            return false;
+        };
+        matches!(err.kind(), BrokenPipe | ConnectionReset)
+    }
 }
 
 impl std::fmt::Display for SurfaceError {
@@ -533,14 +568,15 @@ impl Surface {
         buffers: &mut BufferPool,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<WindowState>,
-    ) -> Result<(), SurfaceError> {
+    ) -> Result<bool, SurfaceError> {
         let target = self.target();
         commit_buffer_to(self.wl_surface(), target, skia, buffers, shm, qh)
     }
 }
 
 /// Upload, attach, damage and commit onto `wl_surface`, requesting a frame
-/// callback.
+/// callback. `Ok(false)` when every buffer is still held and nothing was
+/// committed: the caller stays dirty and paints again on the next release.
 ///
 /// The [`Surface`]-shaped half of a commit, factored out so a popup's own
 /// `wl_surface` (which is not a [`Surface`] -- a window can have several
@@ -558,13 +594,13 @@ pub(crate) fn commit_buffer_to(
     buffers: &mut BufferPool,
     shm: &wl_shm::WlShm,
     qh: &QueueHandle<WindowState>,
-) -> Result<(), SurfaceError> {
+) -> Result<bool, SurfaceError> {
     let Some(index) = buffers.acquire(shm, qh).map_err(SurfaceError::Shm)? else {
         // Every buffer is still held: the frame is deferred, exactly as
         // M1's `LayerWindow::repaint` defers it, and the next release
         // repaints.
         tracing::debug!("every shm buffer is still held; deferring this frame");
-        return Ok(());
+        return Ok(false);
     };
     let (width, height) = buffers.size();
     buffers.upload(index, skia).map_err(SurfaceError::Shm)?;
@@ -577,7 +613,7 @@ pub(crate) fn commit_buffer_to(
     // asked for it -- `InputEvent::Frame`'s only producer.
     wl_surface.frame(qh, target);
     wl_surface.commit();
-    Ok(())
+    Ok(true)
 }
 
 /// Everything the window layer hands upward. One flat enum; the reactive layer
@@ -665,8 +701,10 @@ pub enum InputEvent {
         states: SurfaceStates,
     },
     ScaleChanged(i32),
+    /// The compositor is ready for the next frame of `target`.
     Frame {
         now: Duration,
+        target: SurfaceTarget,
     },
     Close,
     PopupDone(PopupKey),
@@ -745,6 +783,13 @@ pub(crate) struct WindowState {
     /// advertises one. Absence is not fatal (like `primary_manager`):
     /// typing works everywhere, IME composition just never starts.
     text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    /// Without it the compositor's shortcuts stay its own.
+    inhibit_manager:
+        Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
+    /// See [`Window::keep_shortcuts`].
+    inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
+    /// Whether the window itself, and none of its popups, has the keyboard.
+    has_keyboard: bool,
     /// This window's `zwp_text_input_v3`, created from the manager + seat
     /// once both exist. `None` on a compositor without the manager.
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
@@ -794,8 +839,15 @@ pub(crate) struct WindowState {
     /// [`InputEvent::ScaleChanged`] and go through [`Window::pump`].
     scale: i32,
     closed: bool,
-    /// A pending scroll frame, accumulated until `wl_pointer.frame`.
-    axis: Option<Scroll>,
+    /// Something the caller must repaint for happened that is no
+    /// [`InputEvent`]: a popup was configured, or the buffer a deferred paint
+    /// was waiting for came back. Ends a [`Window::pump`], which takes it: left
+    /// set, it would end every later one before it read the socket.
+    repaint_due: bool,
+    /// A paint found every buffer still held, so the next `wl_buffer.release`
+    /// makes a repaint due.
+    starved: bool,
+    axes: Axes,
     /// Set by Task 14's popup dispatch.
     #[allow(dead_code)]
     pub(crate) popup_events: Vec<InputEvent>,
@@ -828,6 +880,9 @@ impl WindowState {
             clipboard_shared: None,
             keymap: None,
             text_input_manager: None,
+            inhibit_manager: None,
+            inhibitor: None,
+            has_keyboard: false,
             text_input: None,
             ime_enabled: false,
             text_input_entered: false,
@@ -842,7 +897,9 @@ impl WindowState {
             states: SurfaceStates::empty(),
             scale: 1,
             closed: false,
-            axis: None,
+            repaint_due: false,
+            starved: false,
+            axes: Axes::default(),
             popup_events: Vec::new(),
             popup_configures: Vec::new(),
             surface_targets: Vec::new(),
@@ -973,6 +1030,23 @@ impl Watches {
 
     fn entries(&self) -> impl Iterator<Item = &Watch> {
         self.entries.iter()
+    }
+}
+
+fn is_from(event: &InputEvent, watch: WatchId) -> bool {
+    matches!(event, InputEvent::FdReady(id) if *id == watch)
+}
+
+/// Have `icons` tell `news` when there is another icon than was painted.
+fn tell_of_icons(
+    icons: &mut crate::icons::IconTheme,
+    news: Option<&(crate::view::Inbox<()>, WatchId)>,
+) {
+    if let Some((inbox, _)) = news {
+        let news = inbox.sender();
+        icons.on_change(move || {
+            let _ = news.send(());
+        });
     }
 }
 
@@ -1210,6 +1284,20 @@ pub fn allocation_of(
         .and_then(|node| layout.allocation(&node))
 }
 
+/// Every node in `root` that has an id and an allocation, in tree order.
+#[must_use]
+pub fn allocations_of(
+    root: &Node,
+    layout: &crate::layout::LayoutTree,
+) -> Vec<(String, crate::layout::Allocation)> {
+    root.descendants()
+        .filter_map(|node| {
+            let id = node.id()?.as_str().to_owned();
+            Some((id, layout.allocation(&node)?))
+        })
+        .collect()
+}
+
 /// One window: a surface, its retained tree, and the pump that drives them.
 pub struct Window {
     conn: Connection,
@@ -1241,10 +1329,17 @@ pub struct Window {
     /// `Window` directly gets the user's real icons; replaceable through
     /// [`Window::set_icon_theme`] for a client that wants a hermetic one.
     icons: crate::icons::IconTheme,
+    /// Where the icon theme says that an icon came: it is painted anew then.
+    /// `None` if there could be no pipe.
+    icon_news: Option<(crate::view::Inbox<()>, WatchId)>,
     clock: Rc<dyn Clock>,
     /// `Window::render` gates its first attach on this.
     phase: MapPhase,
     dirty: bool,
+    /// See [`Window::repaint_due`].
+    repaint_due: bool,
+    /// See [`Window::commits`].
+    commits: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Open popups, innermost (most recently opened) last -- the order
     /// `close_popup` must tear down in, and the order a nested `get_popup`
     /// picks its parent from.
@@ -1431,6 +1526,18 @@ impl Window {
         // `wl_surface.preferred_buffer_scale` already reported.
         let mut icons = crate::icons::IconTheme::from_env();
         icons.set_scale(u32::try_from(state.scale).unwrap_or(1));
+        let mut watches = Watches::default();
+        let icon_news = match crate::view::Inbox::new() {
+            Ok((inbox, _)) => inbox.watch_fd().ok().map(|fd| {
+                let id = watches.add(fd, Interest::Read);
+                (inbox, id)
+            }),
+            Err(err) => {
+                tracing::warn!(%err, "no pipe: icons show up with the next repaint");
+                None
+            }
+        };
+        tell_of_icons(&mut icons, icon_news.as_ref());
         Ok(Self {
             conn,
             queue,
@@ -1449,14 +1556,17 @@ impl Window {
             sheet,
             fonts,
             icons,
+            icon_news,
             clock: Rc::new(MonotonicClock::new()),
             phase: MapPhase::Configured,
             dirty: true,
+            repaint_due: false,
+            commits: std::sync::Arc::default(),
             popups: Vec::new(),
             next_popup_key: 1,
             clipboard: None,
             texts: std::collections::HashMap::new(),
-            watches: Watches::default(),
+            watches,
         })
     }
 
@@ -1478,11 +1588,12 @@ impl Window {
             &mut self.state,
             wait,
             &self.watches,
-            |state| !state.events.is_empty(),
+            |state| !state.events.is_empty() || state.repaint_due,
         ) {
             Ok(()) | Err(SurfaceError::Timeout(_)) | Err(SurfaceError::Closed) => {}
             Err(err) => return Err(err),
         }
+        self.repaint_due = std::mem::take(&mut self.state.repaint_due);
         // The repeat timer is ours, not the compositor's: it has to be sampled
         // wherever the pump wakes up, including on a timeout.
         let now = self.clock.now();
@@ -1492,6 +1603,20 @@ impl Window {
             self.state.events.push(InputEvent::Key(event));
         }
         let mut batch = std::mem::take(&mut self.state.events);
+        if let Some((inbox, watch)) = &self.icon_news
+            && batch.iter().any(|event| is_from(event, *watch))
+        {
+            // Nobody else's business. The pipe first: what comes after that
+            // wakes again.
+            batch.retain(|event| !is_from(event, *watch));
+            inbox.drain_pipe();
+            inbox.drain_into(&mut std::collections::VecDeque::new());
+            self.dirty = true;
+            self.repaint_due = true;
+            for popup in &mut self.popups {
+                popup.dirty = true;
+            }
+        }
         // A `wl_callback.done` carries a compositor timestamp in an unrelated
         // clock domain, so the dispatch pushes `Frame { now: Duration::ZERO }`
         // and the reading of *our* clock -- the one `AnimationState` and the
@@ -1564,6 +1689,14 @@ impl Window {
         allocation_of(&self.root, &self.layout, id)
     }
 
+    /// Every node with an id and its allocation, in tree order: for a caller
+    /// that finds its nodes by an id pattern rather than one id (each card
+    /// of a list, say).
+    #[must_use]
+    pub fn allocations(&self) -> Vec<(String, crate::layout::Allocation)> {
+        allocations_of(&self.root, &self.layout)
+    }
+
     /// Hand this window's layout tree to its caller, leaving an empty one
     /// behind.
     ///
@@ -1602,7 +1735,9 @@ impl Window {
     /// Every live watch, in registration order.
     #[must_use]
     pub fn watches(&self) -> Vec<WatchId> {
-        self.watches.ids()
+        let mut ids = self.watches.ids();
+        ids.retain(|id| self.icon_news.as_ref().is_none_or(|(_, own)| own != id));
+        ids
     }
 
     /// The icon theme this window's own paints resolve through.
@@ -1636,6 +1771,7 @@ impl Window {
     /// reactive loop resolve icons through the same theme.
     pub fn set_icon_theme(&mut self, mut icons: crate::icons::IconTheme) {
         icons.set_scale(u32::try_from(self.state.scale).unwrap_or(1));
+        tell_of_icons(&mut icons, self.icon_news.as_ref());
         self.icons = icons;
         self.dirty = true;
     }
@@ -1751,6 +1887,41 @@ impl Window {
         self.surface.size()
     }
 
+    /// Limit where the main surface takes pointer and touch input to `rects`,
+    /// in surface-local pixels; `None` gives it back the whole surface.
+    ///
+    /// Input anywhere else passes to whatever is beneath, which is what lets a
+    /// mostly transparent overlay (the notification stack) stay mapped without
+    /// swallowing clicks meant for the windows under it. An empty slice takes
+    /// no input at all. Each rect is rounded outwards to whole pixels.
+    ///
+    /// The region is double-buffered state, so this commits it at once rather
+    /// than waiting for the next frame, which may never come on a settled
+    /// surface. Call it from an `on_frame` hook, after the frame's own commit,
+    /// and only when the region changed.
+    pub fn set_input_region(&self, rects: Option<&[crate::layout::Rect]>) {
+        let surface = self.surface.wl_surface();
+        match rects {
+            None => surface.set_input_region(None),
+            Some(rects) => {
+                let Some(compositor) = &self.state.compositor else {
+                    return;
+                };
+                let region = compositor.create_region(&self.qh, ());
+                for rect in rects {
+                    let (x, y, w, h) = region_rect(rect);
+                    region.add(x, y, w, h);
+                }
+                surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+        }
+        surface.commit();
+        if let Err(err) = self.conn.flush() {
+            tracing::warn!(%err, "the input region could not be sent");
+        }
+    }
+
     /// Set the toplevel's title.
     ///
     /// A no-op for a layer surface or a popup -- neither has an
@@ -1766,6 +1937,25 @@ impl Window {
     pub fn minimize(&self) {
         if let Surface::Toplevel(toplevel) = &self.surface {
             toplevel.set_minimized();
+        }
+    }
+
+    /// While `on`, and the window has the keyboard, have the compositor send it the keys that are
+    /// shortcuts of the compositor's as well.
+    pub fn keep_shortcuts(&mut self, on: bool) {
+        let state = &mut self.state;
+        if (on && state.has_keyboard) == state.inhibitor.is_some() {
+            return;
+        }
+        if let Some(inhibitor) = state.inhibitor.take() {
+            inhibitor.destroy();
+        } else if let (Some(manager), Some(seat)) = (&state.inhibit_manager, &state.seat) {
+            let surface = self.surface.wl_surface();
+            state.inhibitor =
+                Some(manager.inhibit_shortcuts(surface, seat, &self.queue.handle(), ()));
+        }
+        if let Err(err) = self.conn.flush() {
+            tracing::warn!(%err, "cannot ask for the shortcuts");
         }
     }
 
@@ -1931,8 +2121,14 @@ impl Window {
             &mut self.icons,
             &self.texts,
         );
-        self.surface
-            .commit_buffer(&mut self.skia, &mut self.buffers, &self.shm, &self.qh)?;
+        if !self
+            .surface
+            .commit_buffer(&mut self.skia, &mut self.buffers, &self.shm, &self.qh)?
+        {
+            self.state.starved = true;
+            return Ok(false);
+        }
+        self.commits.fetch_add(1, Ordering::Relaxed);
         self.dirty = false;
         Ok(true)
     }
@@ -1983,6 +2179,7 @@ impl Window {
             .map_err(SurfaceError::Shm)?
         else {
             tracing::debug!("every shm buffer is still held; deferring this frame");
+            self.state.starved = true;
             return Ok(false);
         };
         self.skia
@@ -1999,6 +2196,7 @@ impl Window {
         wl_surface.damage_buffer(0, 0, width, height);
         wl_surface.frame(&self.qh, target);
         wl_surface.commit();
+        self.commits.fetch_add(1, Ordering::Relaxed);
         self.conn.flush().map_err(socket_error)?;
         self.dirty = false;
         Ok(true)
@@ -2042,13 +2240,16 @@ impl Window {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration> {
         let now = self.clock.now();
+        // An animation's deadline is a reading of the clock; what the caller
+        // sleeps for is how long that still is.
+        let until = |anim: &AnimationState| Some(anim.next_deadline(now)?.saturating_sub(now));
         next_deadline_of(
-            self.anim.next_deadline(now),
+            until(&self.anim),
             self.state
                 .keymap
                 .as_ref()
                 .and_then(|keymap| keymap.repeat_deadline(now)),
-            self.popups.iter().map(|p| p.anim.next_deadline(now)),
+            self.popups.iter().map(|p| until(&p.anim)),
         )
     }
 
@@ -2115,14 +2316,39 @@ impl Window {
     pub fn open_popup(
         &mut self,
         parent: PopupAnchorPoint,
-        mut positioner: Positioner,
+        positioner: Positioner,
     ) -> Result<PopupKey, SurfaceError> {
-        if let PopupAnchorPoint::Node(node) = &parent {
+        self.open_popup_surface(&parent, positioner, None)
+    }
+
+    /// Open a popup for `root` that only shows something: it takes no grab,
+    /// and no pointer input, which goes to what is beneath it.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_popup`](Self::open_popup).
+    pub(crate) fn open_tooltip(
+        &mut self,
+        positioner: Positioner,
+        root: Node,
+    ) -> Result<PopupKey, SurfaceError> {
+        let anchor = PopupAnchorPoint::Rect(positioner.anchor_rect);
+        self.open_popup_surface(&anchor, positioner, Some(root))
+    }
+
+    /// `tooltip` is the root of one, `None` for a menu.
+    fn open_popup_surface(
+        &mut self,
+        parent: &PopupAnchorPoint,
+        mut positioner: Positioner,
+        tooltip: Option<Node>,
+    ) -> Result<PopupKey, SurfaceError> {
+        if let PopupAnchorPoint::Node(node) = parent {
             let alloc = self.layout.allocation(node).ok_or(SurfaceError::Protocol(
                 "the popup's anchor node is not laid out",
             ))?;
             positioner.anchor_rect = alloc.border_box;
-        } else if let PopupAnchorPoint::Rect(rect) = &parent {
+        } else if let PopupAnchorPoint::Rect(rect) = parent {
             positioner.anchor_rect = *rect;
         }
         positioner.validate()?;
@@ -2182,7 +2408,13 @@ impl Window {
                 Surface::Popup(p) => p.cursor.clone(),
             },
         };
-        if let (Some(seat), Some(serial)) = (&self.state.seat, self.state.seat_serial) {
+        if tooltip.is_some() {
+            if let Some(compositor) = &self.state.compositor {
+                let nothing = compositor.create_region(&self.qh, ());
+                wl_surface.set_input_region(Some(&nothing));
+                nothing.destroy();
+            }
+        } else if let (Some(seat), Some(serial)) = (&self.state.seat, self.state.seat_serial) {
             // A menu takes the seat: a click outside dismisses the whole chain
             // and keyboard focus returns to the parent, which is the
             // compositor's job once the grab exists.
@@ -2202,7 +2434,7 @@ impl Window {
         self.popups.push(PopupWindow {
             key,
             surface: Surface::Popup(popup),
-            root: Node::with_classes("popup", &["background"]),
+            root: tooltip.unwrap_or_else(|| Node::with_classes("popup", &["background"])),
             layout: crate::layout::LayoutTree::new(),
             styles: StyleMap::new(),
             anim: AnimationState::new(),
@@ -2313,6 +2545,7 @@ impl Window {
         key: PopupKey,
         f: impl FnOnce(&mut skia_rs_safe::canvas::Surface),
     ) -> Result<bool, SurfaceError> {
+        self.drain_releases();
         // Fold any `xdg_popup.configure` that arrived since the last call, so
         // the size painted into is the size the compositor last granted.
         for (configured_key, position, size) in std::mem::take(&mut self.state.popup_configures) {
@@ -2351,12 +2584,33 @@ impl Window {
             .canvas()
             .clear(skia_rs_safe::core::Color::TRANSPARENT);
         f(&mut popup.skia);
-        popup
+        if !popup
             .surface
-            .commit_buffer(&mut popup.skia, &mut popup.buffers, &self.shm, &self.qh)?;
+            .commit_buffer(&mut popup.skia, &mut popup.buffers, &self.shm, &self.qh)?
+        {
+            self.state.starved = true;
+            return Ok(false);
+        }
+        self.commits.fetch_add(1, Ordering::Relaxed);
         popup.dirty = false;
         self.conn.flush().map_err(socket_error)?;
         Ok(true)
+    }
+
+    /// How many buffers this window and its popups have committed so far.
+    ///
+    /// Shared, so it can be read while [`crate::view::App::run`] has the
+    /// window: one that shows nothing new commits nothing.
+    #[must_use]
+    pub fn commits(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.commits)
+    }
+
+    /// Whether the last [`Window::pump`] ended for something that needs a
+    /// repaint and that no event in its batch says: a popup's configure, or a
+    /// buffer released to a paint that had been deferred for want of one.
+    pub(crate) fn repaint_due(&self) -> bool {
+        self.repaint_due
     }
 
     /// The size the compositor last granted popup `key`, if it has one.
@@ -2467,12 +2721,16 @@ impl Window {
                 &mut self.icons,
                 &self.texts,
             );
-            popup.surface.commit_buffer(
+            if !popup.surface.commit_buffer(
                 &mut popup.skia,
                 &mut popup.buffers,
                 &self.shm,
                 &self.qh,
-            )?;
+            )? {
+                self.state.starved = true;
+                continue;
+            }
+            self.commits.fetch_add(1, Ordering::Relaxed);
             popup.dirty = false;
             painted_any = true;
         }
@@ -2545,7 +2803,7 @@ pub(crate) fn next_deadline_of(
 /// from [`Window::pump`] for the same reason as [`next_deadline_of`].
 pub(crate) fn stamp_frames(batch: &mut [InputEvent], now: Duration) {
     for event in batch {
-        if let InputEvent::Frame { now: slot } = event {
+        if let InputEvent::Frame { now: slot, .. } = event {
             *slot = now;
         }
     }
@@ -2746,6 +3004,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             "zwp_primary_selection_device_manager_v1" => {
                 state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
             }
+            "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                state.inhibit_manager = Some(registry.bind(name, 1, qh, ()));
+            }
             // Bound at 1: every request and event the client uses
             // (enable/disable, surrounding text, content type, cursor
             // rectangle, commit, enter/leave, preedit/commit/delete, done)
@@ -2829,6 +3090,10 @@ impl Dispatch<xdg_surface::XdgSurface, SurfaceTarget> for WindowState {
                     size,
                     states: state.states,
                 });
+            } else {
+                // No event names a popup's configure, but its first one is
+                // what allows the popup to be painted at all.
+                state.repaint_due = true;
             }
         }
     }
@@ -2951,17 +3216,25 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WindowState {
                 // client can pick its own size is the ordinary xdg-shell case,
                 // and `Window::open`'s `.max(1)` would turn a `Some((0, 0))`
                 // into a 1x1 buffer.
-                let (w, h) = (
+                let (mut w, mut h) = (
                     u32::try_from(width).unwrap_or(0),
                     u32::try_from(height).unwrap_or(0),
                 );
+                state.states = SurfaceStates::from_wire(&states);
+                // The first size of a floating window is what the compositor gives any
+                // window, whatever is in it. It is a maximum only in the other states.
+                if state.configured.is_none()
+                    && (state.states - SurfaceStates::ACTIVATED).is_empty()
+                {
+                    w = w.max(state.default_size.0);
+                    h = h.max(state.default_size.1);
+                }
                 state.configured = Some(configured_size_with_default(
                     state.configured,
                     state.default_size,
                     w,
                     h,
                 ));
-                state.states = SurfaceStates::from_wire(&states);
             }
             xdg_toplevel::Event::Close => state.close(),
             // `ConfigureBounds` and `WmCapabilities` are advisory; a window
@@ -3000,13 +3273,14 @@ impl Dispatch<wl_callback::WlCallback, SurfaceTarget> for WindowState {
         state: &mut Self,
         _: &wl_callback::WlCallback,
         event: wl_callback::Event,
-        _: &SurfaceTarget,
+        target: &SurfaceTarget,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if matches!(event, wl_callback::Event::Done { .. }) {
             state.events.push(InputEvent::Frame {
                 now: Duration::ZERO,
+                target: *target,
             });
         }
     }
@@ -3025,14 +3299,37 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for WindowState {
     ) {
         if matches!(event, wl_buffer::Event::Release) {
             state.released.push((buffer.id(), *slot));
+            if std::mem::take(&mut state.starved) {
+                state.repaint_due = true;
+            }
         }
     }
 }
 
+/// A layout rect as a `wl_region` rect: `(x, y, width, height)` in whole
+/// pixels, rounded outwards so the region never leaves a sliver of the rect
+/// without input.
+#[must_use]
+pub fn region_rect(rect: &crate::layout::Rect) -> (i32, i32, i32, i32) {
+    let left = rect.x.floor();
+    let top = rect.y.floor();
+    let right = (rect.x + rect.width).ceil();
+    let bottom = (rect.y + rect.height).ceil();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "surface coordinates are far inside i32; `as` saturates anyway"
+    )]
+    let px = |v: f32| v as i32;
+    (px(left), px(top), px(right - left), px(bottom - top))
+}
+
 delegate_noop!(WindowState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WindowState: ignore wl_region::WlRegion);
 delegate_noop!(WindowState: ignore wl_shm::WlShm);
 delegate_noop!(WindowState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WindowState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+delegate_noop!(WindowState: ignore zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
+delegate_noop!(WindowState: ignore zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(WindowState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(WindowState: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(WindowState: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
@@ -3113,43 +3410,106 @@ fn sync_capability<T>(
 
 /// `wl_pointer.axis_source`.
 ///
-/// An unknown source (a future protocol addition) reads as a wheel: the
-/// conservative choice, since a wheel scroll never coasts after the user
-/// stopped, while guessing `Finger` would make an unrecognised source coast
-/// forever.
+/// A source that is not known here (a future protocol addition) is not guessed: a
+/// wheel's distance is scaled, and a finger's coasts.
 fn scroll_source_of(source: WEnum<wl_pointer::AxisSource>) -> ScrollSource {
     match source {
         WEnum::Value(wl_pointer::AxisSource::Finger) => ScrollSource::Finger,
         WEnum::Value(wl_pointer::AxisSource::Continuous) => ScrollSource::Continuous,
         WEnum::Value(wl_pointer::AxisSource::WheelTilt) => ScrollSource::WheelTilt,
-        _ => ScrollSource::Wheel,
+        WEnum::Value(wl_pointer::AxisSource::Wheel) => ScrollSource::Wheel,
+        _ => ScrollSource::Unknown,
     }
 }
 
-/// Fold one `wl_pointer.axis` event into the scroll frame being assembled.
-///
-/// `axis`, `axis_source` and `axis_stop` are separate events that mean
-/// nothing apart: two axes reported within the same frame are one diagonal
-/// scroll, not two, so this accumulates rather than overwrites.
-fn accumulate_axis(
-    pending: &mut Option<Scroll>,
-    axis: WEnum<wl_pointer::Axis>,
-    value: f32,
-    time_ms: u32,
-) {
-    let scroll = pending.get_or_insert(Scroll {
-        dx: 0.0,
-        dy: 0.0,
-        source: ScrollSource::Wheel,
-        stop: false,
-        time_ms,
-    });
-    match axis {
-        WEnum::Value(wl_pointer::Axis::HorizontalScroll) => scroll.dx += value,
-        WEnum::Value(wl_pointer::Axis::VerticalScroll) => scroll.dy += value,
-        _ => {}
+/// What the pointer scrolls while it is on a surface.
+#[derive(Debug)]
+struct Axes {
+    /// The frame being assembled, until `wl_pointer.frame`.
+    ///
+    /// `axis`, `axis_source` and `axis_stop` are separate events that mean
+    /// nothing apart: two axes reported within the same frame are one diagonal
+    /// scroll, not two, so they are added up.
+    frame: Option<Scroll>,
+    /// The notches of the wheel in it, `(horizontal, vertical)`, as far as the
+    /// compositor counts them.
+    notches: (i32, i32),
+    /// See [`Scroll::wheel_steps`].
+    ahead: (f32, f32),
+    /// The source of the last frame, for one that only says that it is over.
+    source: ScrollSource,
+}
+
+impl Default for Axes {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            notches: (0, 0),
+            ahead: (0.0, 0.0),
+            source: ScrollSource::Unknown,
+        }
     }
-    scroll.time_ms = time_ms;
+}
+
+impl Axes {
+    /// Take in `event`, whatever it is. Returns the scroll that it completes.
+    fn hear(&mut self, event: &wl_pointer::Event) -> Option<Scroll> {
+        match event {
+            // Of one visit nothing is left for the next.
+            wl_pointer::Event::Enter { .. } | wl_pointer::Event::Leave { .. } => {
+                *self = Self::default();
+            }
+            wl_pointer::Event::Axis { time, axis, value } => {
+                let scroll = self.frame();
+                match axis {
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => scroll.dx += *value as f32,
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => scroll.dy += *value as f32,
+                    _ => {}
+                }
+                scroll.time_ms = *time;
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => match axis {
+                WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                    self.notches.0 = self.notches.0.saturating_add(*discrete);
+                }
+                WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                    self.notches.1 = self.notches.1.saturating_add(*discrete);
+                }
+                _ => {}
+            },
+            wl_pointer::Event::AxisSource { axis_source } => {
+                self.frame().source = scroll_source_of(*axis_source);
+            }
+            wl_pointer::Event::AxisStop { time, .. } => {
+                let scroll = self.frame();
+                scroll.stop = true;
+                scroll.time_ms = *time;
+            }
+            wl_pointer::Event::Frame => {
+                let notches = std::mem::take(&mut self.notches);
+                let mut scroll = self.frame.take()?;
+                let only_stops = scroll.stop && (scroll.dx, scroll.dy) == (0.0, 0.0);
+                if only_stops && scroll.source == ScrollSource::Unknown {
+                    scroll.source = self.source;
+                }
+                self.source = scroll.source;
+                scroll.wheel_steps(notches, &mut self.ahead);
+                return Some(scroll);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn frame(&mut self) -> &mut Scroll {
+        self.frame.get_or_insert(Scroll {
+            dx: 0.0,
+            dy: 0.0,
+            source: ScrollSource::Unknown,
+            stop: false,
+            time_ms: 0,
+        })
+    }
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
@@ -3161,6 +3521,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let Some(scroll) = state.axes.hear(&event) {
+            state.events.push(InputEvent::Scroll(scroll));
+        }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -3206,40 +3569,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                     time_ms: time,
                 });
             }
-            wl_pointer::Event::Axis { time, axis, value } => {
-                accumulate_axis(&mut state.axis, axis, value as f32, time);
-            }
-            wl_pointer::Event::AxisSource { axis_source } => {
-                let source = scroll_source_of(axis_source);
-                state
-                    .axis
-                    .get_or_insert(Scroll {
-                        dx: 0.0,
-                        dy: 0.0,
-                        source,
-                        stop: false,
-                        time_ms: 0,
-                    })
-                    .source = source;
-            }
-            wl_pointer::Event::AxisStop { time, .. } => {
-                let scroll = state.axis.get_or_insert(Scroll {
-                    dx: 0.0,
-                    dy: 0.0,
-                    source: ScrollSource::Finger,
-                    stop: true,
-                    time_ms: time,
-                });
-                scroll.stop = true;
-                scroll.time_ms = time;
-            }
-            // One `frame` is one logical scroll: the axis, its source and its
-            // stop arrive as separate events and mean nothing apart.
-            wl_pointer::Event::Frame => {
-                if let Some(scroll) = state.axis.take() {
-                    state.events.push(InputEvent::Scroll(scroll));
-                }
-            }
             _ => {}
         }
     }
@@ -3272,12 +3601,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
             } => {
                 state.seat_serial = Some(serial);
                 let target = state.target_of(&surface);
+                state.has_keyboard = target == SurfaceTarget::Window;
                 state
                     .events
                     .push(InputEvent::KeyboardEnter { serial, target });
             }
             wl_keyboard::Event::Leave { serial, .. } => {
                 state.seat_serial = Some(serial);
+                state.has_keyboard = false;
                 if let Some(keymap) = state.keymap.as_mut() {
                     keymap.clear_repeat();
                 }
@@ -3429,6 +3760,17 @@ impl Dispatch<wl_touch::WlTouch, ()> for WindowState {
 
 #[cfg(test)]
 mod tests {
+
+    /// A fractional layout rect becomes a region that covers all of it.
+    #[test]
+    fn an_input_region_rect_rounds_outwards() {
+        let rect = crate::layout::Rect::new(10.4, 5.6, 100.2, 20.1);
+        // 10.4..110.6 covers pixels 10..111; 5.6..25.7 covers 5..26.
+        assert_eq!(super::region_rect(&rect), (10, 5, 101, 21));
+        let whole = crate::layout::Rect::new(0.0, 0.0, 360.0, 80.0);
+        assert_eq!(super::region_rect(&whole), (0, 0, 360, 80));
+    }
+
     use super::{SurfaceError, SurfaceStates, node_addr};
     use crate::css::node::Node;
     use std::error::Error;
@@ -3485,6 +3827,27 @@ mod tests {
         let mut ragged = wire(&[4]);
         ragged.push(9);
         assert_eq!(SurfaceStates::from_wire(&ragged), SurfaceStates::ACTIVATED);
+    }
+
+    #[test]
+    fn only_a_dead_connection_is_a_disconnect() {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, OutOfMemory};
+        use wayland_client::{DispatchError, backend::WaylandError};
+        for (kind, is_disconnect) in [
+            (BrokenPipe, true),
+            (ConnectionReset, true),
+            (OutOfMemory, false),
+        ] {
+            let backend = DispatchError::Backend(WaylandError::Io(kind.into()));
+            for err in [
+                SurfaceError::Socket(kind.into()),
+                SurfaceError::Dispatch(backend),
+            ] {
+                assert_eq!(err.is_disconnect(), is_disconnect, "{err:?}");
+            }
+        }
+        assert!(!SurfaceError::Closed.is_disconnect());
+        assert!(!SurfaceError::Shm(BrokenPipe.into()).is_disconnect());
     }
 
     #[test]
@@ -3718,70 +4081,159 @@ mod tests {
         );
     }
 
+    /// Whole frames as they are sent, and what is made of each: the distance, the source
+    /// and whether it is over.
+    // Mutation check: overwrite an axis, guess a source, keep what is ahead of a notch or
+    // the source for the next visit, or do not keep it for the end of a gesture.
     #[test]
-    fn a_scroll_is_assembled_across_its_parts_and_emitted_whole() {
-        // `axis`, `axis_source` and `axis_stop` are separate events and mean
-        // nothing apart: two axes in one frame are one diagonal scroll, not two.
-        use super::accumulate_axis;
-        use wayland_client::WEnum;
-        use wayland_client::protocol::wl_pointer;
-
-        let mut pending = None;
-        accumulate_axis(
-            &mut pending,
-            WEnum::Value(wl_pointer::Axis::VerticalScroll),
-            -10.0,
-            5,
-        );
-        accumulate_axis(
-            &mut pending,
-            WEnum::Value(wl_pointer::Axis::HorizontalScroll),
-            4.0,
-            5,
-        );
-        accumulate_axis(
-            &mut pending,
-            WEnum::Value(wl_pointer::Axis::VerticalScroll),
-            -6.0,
-            7,
-        );
-        let scroll = pending.take().expect("a pending scroll");
-        assert_eq!(scroll.dy, -16.0, "the two vertical steps accumulate");
-        assert_eq!(scroll.dx, 4.0);
-        assert_eq!(scroll.time_ms, 7, "the latest timestamp wins");
-        assert!(pending.is_none(), "taking the frame clears it");
-    }
-
-    #[test]
-    fn an_unknown_axis_or_source_is_ignored_rather_than_guessed() {
-        use super::{accumulate_axis, scroll_source_of};
+    fn a_scroll_is_what_its_frame_says() {
+        use super::Axes;
         use crate::window::pointer::ScrollSource;
-        use wayland_client::WEnum;
-        use wayland_client::protocol::wl_pointer;
+        use ScrollSource::{Finger, Unknown, Wheel, WheelTilt};
+        use wayland_client::protocol::{wl_pointer, wl_surface};
+        use wayland_client::{Connection, Proxy, WEnum};
+        use wl_pointer::{Axis, AxisSource, Event};
 
-        assert_eq!(
-            scroll_source_of(WEnum::Value(wl_pointer::AxisSource::Finger)),
-            ScrollSource::Finger
-        );
-        assert_eq!(
-            scroll_source_of(WEnum::Value(wl_pointer::AxisSource::Wheel)),
-            ScrollSource::Wheel
-        );
-        assert_eq!(
-            scroll_source_of(WEnum::Value(wl_pointer::AxisSource::WheelTilt)),
-            ScrollSource::WheelTilt
-        );
-        assert_eq!(
-            scroll_source_of(WEnum::Unknown(99)),
-            ScrollSource::Wheel,
-            "an unknown source must not coast: a wheel is the conservative reading"
-        );
-        let mut pending = None;
-        accumulate_axis(&mut pending, WEnum::Unknown(7), 10.0, 1);
-        assert!(
-            pending.as_ref().is_none_or(|s| s.dx == 0.0 && s.dy == 0.0),
-            "an unknown axis moved something"
-        );
+        let (socket, _other) = std::os::unix::net::UnixStream::pair().expect("a socket");
+        let connection = Connection::from_socket(socket).expect("a connection");
+        let surface = wl_surface::WlSurface::inert(connection.backend().downgrade());
+        let enter = || Event::Enter {
+            serial: 1,
+            surface: surface.clone(),
+            surface_x: 0.0,
+            surface_y: 0.0,
+        };
+        let leave = || Event::Leave {
+            serial: 1,
+            surface: surface.clone(),
+        };
+        let axis = |axis, value| Event::Axis {
+            time: 1,
+            axis: WEnum::Value(axis),
+            value,
+        };
+        let down = |value| axis(Axis::VerticalScroll, value);
+        let notch = || Event::AxisDiscrete {
+            axis: WEnum::Value(Axis::VerticalScroll),
+            discrete: 1,
+        };
+        let source = |source| Event::AxisSource {
+            axis_source: WEnum::Value(source),
+        };
+        let stop = || Event::AxisStop {
+            time: 2,
+            axis: WEnum::Value(Axis::VerticalScroll),
+        };
+        type Frame = (Vec<Event>, Option<(f32, f32, ScrollSource, bool)>);
+        let cases: Vec<(&str, Vec<Frame>)> = vec![
+            (
+                "both axes, in parts",
+                vec![(
+                    vec![down(-10.0), axis(Axis::HorizontalScroll, 4.0), down(-6.0)],
+                    Some((4.0, -16.0, Unknown, false)),
+                )],
+            ),
+            ("nothing", vec![(vec![], None)]),
+            (
+                "axes and sources to come",
+                vec![(
+                    vec![
+                        Event::AxisSource {
+                            axis_source: WEnum::Unknown(99),
+                        },
+                        Event::Axis {
+                            time: 1,
+                            axis: WEnum::Unknown(7),
+                            value: 10.0,
+                        },
+                    ],
+                    Some((0.0, 0.0, Unknown, false)),
+                )],
+            ),
+            (
+                "a tilted wheel",
+                vec![(
+                    vec![source(AxisSource::WheelTilt), down(15.0), notch()],
+                    Some((0.0, 60.0, WheelTilt, false)),
+                )],
+            ),
+            (
+                "a finger, and its end with and without a source",
+                vec![
+                    (
+                        vec![source(AxisSource::Finger), down(9.0)],
+                        Some((0.0, 9.0, Finger, false)),
+                    ),
+                    (vec![stop()], Some((0.0, 0.0, Finger, true))),
+                    (
+                        vec![source(AxisSource::Finger), stop()],
+                        Some((0.0, 0.0, Finger, true)),
+                    ),
+                ],
+            ),
+            (
+                "what moves without a source is no finger",
+                vec![
+                    (
+                        vec![source(AxisSource::Finger), down(9.0)],
+                        Some((0.0, 9.0, Finger, false)),
+                    ),
+                    (vec![down(9.0)], Some((0.0, 9.0, Unknown, false))),
+                    (vec![stop()], Some((0.0, 0.0, Unknown, true))),
+                ],
+            ),
+            (
+                "half a notch, and the rest of it",
+                vec![
+                    (
+                        vec![source(AxisSource::Wheel), down(7.5)],
+                        Some((0.0, 30.0, Wheel, false)),
+                    ),
+                    (
+                        vec![source(AxisSource::Wheel), down(7.5), notch()],
+                        Some((0.0, 30.0, Wheel, false)),
+                    ),
+                ],
+            ),
+        ];
+        for (what, frames) in cases {
+            let mut axes = Axes::default();
+            for (events, expected) in frames {
+                for event in events {
+                    assert_eq!(axes.hear(&event), None, "{what}");
+                }
+                let scroll = axes.hear(&Event::Frame);
+                let scroll = scroll.map(|s| (s.dx, s.dy, s.source, s.stop));
+                assert_eq!(scroll, expected, "{what}");
+            }
+        }
+        // The pointer went away with half a notch and a finger, in either order.
+        for between in [vec![leave()], vec![enter()], vec![leave(), enter()]] {
+            let what = format!("{between:?}");
+            let mut axes = Axes::default();
+            for event in [source(AxisSource::Wheel), down(7.5), Event::Frame] {
+                axes.hear(&event);
+            }
+            axes.hear(&down(100.0));
+            for event in &between {
+                axes.hear(event);
+            }
+            assert_eq!(axes.hear(&Event::Frame), None, "{what}: half a frame");
+            for event in [source(AxisSource::Wheel), down(15.0), notch()] {
+                axes.hear(&event);
+            }
+            let scroll = axes.hear(&Event::Frame).expect("a scroll");
+            assert_eq!(scroll.dy, 60.0, "{what}: a whole notch");
+            for event in [source(AxisSource::Finger), down(1.0), Event::Frame] {
+                axes.hear(&event);
+            }
+            for event in &between {
+                axes.hear(event);
+            }
+            axes.hear(&stop());
+            let scroll = axes.hear(&Event::Frame).expect("a scroll");
+            assert_eq!(scroll.source, Unknown, "{what}: another's end");
+        }
     }
 
     #[test]
@@ -3833,6 +4285,87 @@ mod tests {
             (1, 1),
             "losing what we never had does nothing"
         );
+    }
+
+    /// A window on a compositor of its own, configured, with nothing painted.
+    fn live_window() -> (icedtea_harness::Compositor, super::Window) {
+        let compositor = icedtea_harness::Compositor::spawn();
+        let spec = super::SurfaceSpec {
+            role: super::Role::Toplevel,
+            size: (64, 48),
+            title: "wakeups".to_owned(),
+            app_id: "org.icedtea.Wakeups".to_owned(),
+        };
+        let window = super::Window::open_at_path(
+            compositor.socket_path(),
+            spec,
+            crate::css::cascade::CompiledSheet::compile(""),
+            crate::text::FontDatabase::probe_only(),
+        )
+        .expect("the window opens");
+        (compositor, window)
+    }
+
+    /// Pump until the window says a repaint is due, which it has to within a
+    /// wait that nothing else would end.
+    fn wait_for_repaint_due(window: &mut super::Window, why: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !window.repaint_due() {
+            assert!(std::time::Instant::now() < deadline, "no wakeup for {why}");
+            window
+                .pump(Some(Duration::from_millis(500)))
+                .expect("the compositor is there");
+        }
+        window.pump(Some(Duration::ZERO)).expect("pump");
+        assert!(!window.repaint_due(), "it is said once, not for good");
+    }
+
+    // Nobody repaints for the frame callback alone, so a paint that found
+    // every buffer held is only made up for if the release says so.
+    // Mutation check: drop either half -- `starved` set by the paint, or read
+    // by the release -- and this times out.
+    #[test]
+    fn a_buffer_coming_back_wakes_the_window_that_had_none_to_paint_into() {
+        let (_compositor, mut window) = live_window();
+        // Without a pump in between no release is heard of.
+        let mut painted = 0;
+        while window.paint_with(|_| {}).expect("paint") {
+            painted += 1;
+            assert!(painted <= crate::shm::POOL_MAX_BUFFERS, "never held");
+        }
+        wait_for_repaint_due(&mut window, "a released buffer");
+        assert!(
+            window.paint_with(|_| {}).expect("paint"),
+            "and there is one"
+        );
+    }
+
+    // A popup cannot be painted before its first configure, and no event says
+    // that it has come.
+    // Mutation check: leave `repaint_due` alone in the `xdg_surface` dispatch.
+    #[test]
+    fn a_popup_being_configured_wakes_its_window() {
+        let (_compositor, mut window) = live_window();
+        assert!(window.paint_with(|_| {}).expect("paint"), "it is mapped");
+        // Its own callback and releases are out of the way.
+        while !window
+            .pump(Some(Duration::from_millis(500)))
+            .expect("pump")
+            .is_empty()
+        {}
+        let anchor = crate::layout::Rect::new(0.0, 0.0, 10.0, 10.0);
+        let key = window
+            .open_popup(
+                super::popup::PopupAnchorPoint::Rect(anchor),
+                super::popup::Positioner::menu(anchor, (20, 20)),
+            )
+            .expect("the popup opens");
+        assert!(
+            !window.paint_popup_with(key, |_| {}).expect("paint"),
+            "nothing to paint into yet"
+        );
+        wait_for_repaint_due(&mut window, "a popup's configure");
+        assert!(window.paint_popup_with(key, |_| {}).expect("paint"));
     }
 
     /// A connection to a socket nobody ever writes to.
@@ -4048,17 +4581,19 @@ mod tests {
         let mut batch = vec![
             InputEvent::Frame {
                 now: Duration::ZERO,
+                target: super::SurfaceTarget::Window,
             },
             InputEvent::PointerLeave,
             InputEvent::Frame {
                 now: Duration::ZERO,
+                target: super::SurfaceTarget::Window,
             },
         ];
         stamp_frames(&mut batch, now);
         let stamped: Vec<Duration> = batch
             .iter()
             .filter_map(|e| match e {
-                InputEvent::Frame { now } => Some(*now),
+                InputEvent::Frame { now, .. } => Some(*now),
                 _ => None,
             })
             .collect();
@@ -4081,5 +4616,101 @@ mod tests {
             !release_matches(None, 7),
             "a slot the pool never had is not ours"
         );
+    }
+}
+
+#[cfg(test)]
+mod root_size_tests {
+    use super::{StyleMap, restyle};
+    use crate::css::cascade::CompiledSheet;
+    use crate::css::computed::ResolveEnv;
+    use crate::css::node::Node;
+    use crate::layout::{FixedMeasure, LayoutTree};
+
+    /// A window root holding a 3000 px leaf, restyled into a 300x160
+    /// surface; the root's allocation.
+    fn root_with_wide_leaf(capped: bool) -> crate::layout::Allocation {
+        let root = Node::new("window");
+        let wide = Node::new("label");
+        root.append_child(&wide);
+        let sheet = CompiledSheet::compile("");
+        let env = ResolveEnv::default();
+        let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(capped);
+        let mut styles = StyleMap::new();
+        let mut measure = FixedMeasure(taffy::Size {
+            width: 3000.0,
+            height: 20.0,
+        });
+        restyle(
+            &root,
+            &sheet,
+            &env,
+            &mut styles,
+            &mut tree,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(300.0),
+                height: taffy::AvailableSpace::Definite(160.0),
+            },
+            &mut measure,
+        )
+        .expect("the tree lays out");
+        tree.allocation(&root).expect("root allocation")
+    }
+
+    #[test]
+    fn a_capped_root_is_exactly_the_available_width_whatever_its_content() {
+        // A leaf far wider than the surface must not widen an opted-in root:
+        // the floor keeps it from being narrower, the cap from wider.
+        let alloc = root_with_wide_leaf(true);
+        assert!((alloc.content_box.width - 300.0).abs() < 0.5, "{alloc:?}");
+        assert!((alloc.content_box.height - 160.0).abs() < 0.5, "{alloc:?}");
+    }
+
+    /// Mutation check: leave the height of a capped root definite.
+    #[test]
+    fn a_capped_root_does_not_squeeze_a_column_that_is_too_tall() {
+        let root = Node::new("window");
+        let column = Node::new("column");
+        root.append_child(&column);
+        let labels = [Node::new("label"), Node::new("label")];
+        for label in &labels {
+            column.append_child(label);
+        }
+        let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(true);
+        // An expanding child's flex basis is 0, so it asks for no height.
+        let expanding = crate::layout::ChildLayout {
+            vexpand: true,
+            ..Default::default()
+        };
+        tree.sync(&root).expect("the tree syncs");
+        tree.set_child_layout(&column, expanding);
+        restyle(
+            &root,
+            &CompiledSheet::compile(""),
+            &ResolveEnv::default(),
+            &mut StyleMap::new(),
+            &mut tree,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(300.0),
+                height: taffy::AvailableSpace::Definite(10.0),
+            },
+            &mut FixedMeasure(taffy::Size {
+                width: 50.0,
+                height: 20.0,
+            }),
+        )
+        .expect("the tree lays out");
+        for label in &labels {
+            let alloc = tree.allocation(label).expect("label allocation");
+            assert!(alloc.border_box.height >= 20.0, "{alloc:?}");
+        }
+    }
+
+    #[test]
+    fn by_default_the_root_grows_with_its_content_to_be_clipped() {
+        let alloc = root_with_wide_leaf(false);
+        assert!(alloc.content_box.width >= 3000.0, "{alloc:?}");
     }
 }

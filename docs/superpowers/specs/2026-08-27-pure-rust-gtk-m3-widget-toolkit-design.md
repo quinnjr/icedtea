@@ -149,6 +149,14 @@ animations finish per `fill-mode`); reordered → `move_child`; unkeyed children
 match positionally by kind. Identity survives: animations, focus, caches,
 tree ids, attached popups.
 
+A property changed later does what it does in a widget built with it, and one
+taken away what it does in a widget built without, unless the user changes it
+too (text, a value, a selection). Whatever a controller's `build` reads, its
+`set_prop` handles. The reconciler never rebuilds a widget for a property: the
+text, caret, drag, press and open popup are the controller's, and a new one
+would have to be handed each of them. So a change costs the subnodes it adds or
+removes, and an ordinary update (text, a value, a flag) makes none.
+
 **Controllers.** One per `Kind`, owning behaviour state the model shouldn't:
 press state, entry cursor/selection/undo, scroll offset, expander animation,
 dropdown open state, spin repeat timer. They emit `Msg`s; the app's
@@ -158,6 +166,9 @@ timers (`Cmd::after`), clipboard, popup open/close.
 **Loop.** `App::run(surface, model, update, view)`: event → controllers →
 `Msg` → `update` → `view` → reconcile → restyle/layout/paint (dirty nodes
 only; `AnimationState` ticks feed frames). Messages are queued, never nested.
+An event goes to the widget it is for, and what that leaves to those around it,
+from the inside out. A widget gets one before what is in it only for what it
+names in `Controller::captures`.
 
 **Tests.** Reconciler property tests (random keyed edits preserve identity
 where keys match; op minimality); controller unit tests on a `ManualClock`;
@@ -202,6 +213,34 @@ Each widget: GTK-exact CSS node tree (name, subnodes — `button > label`,
 range > trough > slider` …), style classes and pseudo-states, a `Kind` +
 builder + controller, GTK keyboard/pointer behaviour, and an Adwaita pixel
 test at rest plus one interaction state.
+
+**Keyboard use.** A widget that can be used can be reached with Tab without the
+view asking for it (`Kind::is_focusable_by_default`); `.focusable(false)` takes
+one out, and an insensitive one is skipped. Where GTK has a widget of its own
+and we have a bare subnode (the days of a calendar, the buttons of a
+`StackSwitcher` or an `AlertDialog`, the items of a menu, the swatches of a
+`ColorDialog`), the whole takes the focus and the arrow keys go about inside.
+The ring is the theme's, shown on the subnode that has the rule
+(`mirror_focus`); a controller whose ring no rule reaches says where it goes
+(`Controller::focus_ring`). It stays visible while the arrow keys move within a
+widget and goes with any other key, as in GTK.
+
+**Lists.** A press on a `ListBoxRow` or `FlowBoxChild` selects it, except on
+something in it that takes the focus itself: a button or an entry has the press
+to itself. Up, Down, Home and End take the focus from row to row, past
+insensitive ones, and Return and Space on a button in a row press that. `ListView`, `GridView` and
+`ColumnView` scroll to the row the keyboard is at.
+
+A `Paned` with a position lays its first child out to it; the arrow keys and a
+drag of the separator move it.
+
+**What is drawn.** A subnode without a controller is drawn from what is bound to
+it: a text, an icon, a colour (`set_text`, `set_icon`, `set_fill`). A controller
+that makes such nodes counts them in `reserved_total`, or the reconciler takes
+them away.
+
+Not there: the dialogs of `ColorDialogButton` and `FontDialogButton`, which only
+say that they were clicked.
 
 ## Section 6 — Icon & cursor theming (P7)
 

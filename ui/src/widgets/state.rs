@@ -21,7 +21,7 @@ use crate::css::node::{Node, NodeInner};
 use crate::layout::{Align, ChildLayout, Container};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props};
 
-use super::{Orientation, Universal, grid, overlay, types};
+use super::{Orientation, Position, Universal, grid, overlay, types};
 
 /// One controller's not-yet-flushed layout decisions for one node.
 ///
@@ -43,6 +43,12 @@ struct Pending {
     gap: Option<(f32, Orientation)>,
     homogeneous: Option<(bool, Orientation)>,
     child_layout: Option<ChildLayout>,
+    /// Which of the four alignment and expansion props the node has, a bit
+    /// each ([`set_aligned`]).
+    aligned: u8,
+    /// The node had some of them and has none now: whatever the tree still
+    /// holds from then is to go.
+    unaligned: bool,
     /// This node is a [`Container::Grid`]; re-derive every child's cell from
     /// its own recorded props on every flush, the same way `homogeneous`
     /// re-applies to whatever children the node currently has. A `Grid`
@@ -63,7 +69,6 @@ struct Pending {
     displayed: Option<bool>,
     /// This node is a scroll container ([`set_viewport`]).
     viewport: Option<crate::layout::Viewport>,
-    node: Option<Node>,
 }
 
 /// One node-keyed side table, safe against address reuse.
@@ -152,12 +157,11 @@ impl<T> NodeTable<T> {
             .retain(|_, (alive, _)| alive.strong_count() > 0);
     }
 
-    /// Every value whose node is still alive.
-    fn live_values(&self) -> impl Iterator<Item = &T> {
+    /// Every node that is still alive, and its value.
+    fn live(&self) -> impl Iterator<Item = (Node, &T)> {
         self.entries
             .values()
-            .filter(|(alive, _)| alive.strong_count() > 0)
-            .map(|(_, value)| value)
+            .filter_map(|(alive, value)| Some((Node::of_payload(alive.upgrade()?), value)))
     }
 }
 
@@ -290,7 +294,7 @@ fn purge_tables() {
 /// `MeasureOverlay`/`ClipOverlay` (`Prop::Bool`) -- all four cheap, and all
 /// four re-derive a child's placement from the child's own node rather than
 /// owning that child's `Instance`.
-const RECORDED_PROP_NAMES: [PropName; 18] = [
+const RECORDED_PROP_NAMES: [PropName; 22] = [
     PropName::Column,
     PropName::Row,
     PropName::ColumnSpan,
@@ -322,6 +326,13 @@ const RECORDED_PROP_NAMES: [PropName; 18] = [
     PropName::Resizable,
     PropName::Expand,
     PropName::Sorter,
+    // `restore_own_layout`'s, with the alignment above.
+    PropName::WidthRequest,
+    PropName::HeightRequest,
+    // `toggle_button::ToggleButtonC::clear_group`'s.
+    PropName::Group,
+    // `list_box::ListBoxC::reserved_total`'s: whether a row can be activated.
+    PropName::Activatable,
 ];
 
 /// Record the subset of `props` a container controller can re-derive a
@@ -426,7 +437,6 @@ pub(crate) fn set_container(node: &Node, container: Container) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.container = Some(container);
-        entry.node = Some(node.clone());
     });
 }
 
@@ -438,7 +448,6 @@ pub(crate) fn mark_grid_children(node: &Node) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.grid_from_children = true;
-        entry.node = Some(node.clone());
     });
 }
 
@@ -450,7 +459,6 @@ pub(crate) fn mark_overlay_children(node: &Node) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.overlay_from_children = true;
-        entry.node = Some(node.clone());
     });
 }
 
@@ -470,6 +478,11 @@ struct RowBinding {
     /// `image` child with no controller of its own, and this is what makes it
     /// draw.
     icon: Option<crate::css::value::image::IconRef>,
+    /// A colour that fills the node, over its own background.
+    fill: Option<crate::css::value::Rgba>,
+    /// The side of its anchor that a popover's `contents` are on, when they
+    /// have a tail to it. See [`set_tail`].
+    tail: Option<Position>,
 }
 
 impl Default for RowBinding {
@@ -479,6 +492,8 @@ impl Default for RowBinding {
             index: 0,
             classes: Rc::from(&[][..]),
             icon: None,
+            fill: None,
+            tail: None,
         }
     }
 }
@@ -494,6 +509,115 @@ pub(crate) fn set_icon(node: &Node, icon: crate::css::value::image::IconRef) {
         m.borrow_mut().entry_mut(node).icon = Some(icon);
     });
 }
+
+/// Fill a controllerless node with `color`: a colour button's swatch.
+pub(crate) fn set_fill(node: &Node, color: crate::css::value::Rgba) {
+    ROW_BINDING.with(|m| {
+        m.borrow_mut().entry_mut(node).fill = Some(color);
+    });
+}
+
+/// How far a popover's tail reaches out of its box, and half its width there:
+/// GTK's `TAIL_HEIGHT` and `TAIL_GAP_WIDTH`.
+const TAIL: (f32, f32) = (10.0, 10.0);
+
+/// Give the `contents` of a popover a tail to its anchor, which they are on
+/// the side `position` of, or none.
+///
+/// It is drawn with the contents, over their border, and in a margin of
+/// theirs: as a box of its own the `arrow` node would be a square under them.
+pub(crate) fn set_tail(contents: &Node, position: Option<Position>) {
+    let before = ROW_BINDING.with(|m| {
+        let mut m = m.borrow_mut();
+        std::mem::replace(&mut m.entry_mut(contents).tail, position)
+    });
+    if before == position {
+        return;
+    }
+    let margin = match position {
+        Some(Position::Bottom) => [TAIL.0, 0.0, 0.0, 0.0],
+        Some(Position::Left) => [0.0, TAIL.0, 0.0, 0.0],
+        Some(Position::Top) => [0.0, 0.0, TAIL.0, 0.0],
+        Some(Position::Right) => [0.0, 0.0, 0.0, TAIL.0],
+        None => [0.0; 4],
+    };
+    set_child_layout(
+        contents,
+        ChildLayout {
+            margin,
+            ..child_layout_of(contents)
+        },
+    );
+}
+
+/// Draw the tail of a popover's contents, whose box is `alloc`.
+fn paint_tail(
+    position: Position,
+    canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+    alloc: &crate::layout::Allocation,
+    style: &crate::css::computed::ComputedStyle,
+) {
+    let at = alloc.border_box;
+    let (middle_x, middle_y) = (at.x + at.width / 2.0, at.y + at.height / 2.0);
+    // The middle of the edge it is on, the way out of the box, and that edge.
+    let ((x, y), (out_x, out_y), side, length) = match position {
+        Position::Bottom => ((middle_x, at.y), (0.0, -1.0), 0, at.width),
+        Position::Left => ((at.right(), middle_y), (1.0, 0.0), 1, at.height),
+        Position::Top => ((middle_x, at.bottom()), (0.0, 1.0), 2, at.width),
+        Position::Right => ((at.x, middle_y), (-1.0, 0.0), 3, at.height),
+    };
+    let radii = style.border_radii(at.width, at.height);
+    let round = radii.iter().flatten().copied().fold(0.0, f32::max);
+    let half = TAIL.1.min(length / 2.0 - round);
+    if !half.is_finite() || half < 1.0 {
+        return;
+    }
+    let border = alloc.border[side].clamp(0.0, TAIL.0);
+    // `along` the edge and `out` of the box.
+    let point = |along: f32, out: f32| {
+        (
+            x + along * out_y + out * out_x,
+            y + along * out_x + out * out_y,
+        )
+    };
+    let draw =
+        |canvas: &mut skia_rs_safe::canvas::Canvas<'_>, points: &[(f32, f32)], closed, paint| {
+            let mut path = skia_rs_safe::path::PathBuilder::new();
+            path.move_to(points[0].0, points[0].1);
+            for (x, y) in &points[1..] {
+                path.line_to(*x, *y);
+            }
+            // What is filled has to end where it began: nothing else closes it.
+            if closed {
+                path.close();
+            }
+            canvas.draw_path(&path.build(), &paint);
+        };
+    let background = style.get(crate::css::registry::Prop::BackgroundColor);
+    // Over the border too: the tail is open to the box.
+    let inside = [
+        point(-half, -border),
+        point(-half, 0.0),
+        point(0.0, TAIL.0),
+        point(half, 0.0),
+        point(half, -border),
+    ];
+    draw(canvas, &inside, true, crate::paint::fill_paint(background));
+    if border > 0.0 {
+        let mut line = crate::paint::fill_paint(style.border_colors()[side]);
+        line.set_style(skia_rs_safe::paint::Style::Stroke);
+        line.set_stroke_width(border);
+        let edge = [
+            point(-half, -border / 2.0),
+            point(0.0, TAIL.0 - border / 2.0),
+            point(half, -border / 2.0),
+        ];
+        draw(canvas, &edge, false, line);
+    }
+}
+
+/// The side of a bound icon: GTK's normal icon size.
+const ICON_PX: f32 = 16.0;
 
 /// The icon last bound to `node`, if any.
 fn icon_of(node: &Node) -> Option<crate::css::value::image::IconRef> {
@@ -535,22 +659,30 @@ fn shaped_row(
     Some((style, shaped))
 }
 
-/// The line box a pooled row's bound text occupies, in `node`'s own resolved
-/// style. `None` when the row is unbound or the sheet's family resolves to no
-/// usable face.
+/// The border box of a pooled row, from the sheet and the font: the larger of
+/// `min-width`/`min-height` and its bound text's own line box, with the padding
+/// and the border. `None` before the row has a style.
 ///
-/// This is a *content* height, a pure function of the sheet and the font — it
-/// never reads an allocation — so a caller sizing rows by it (see
-/// `ListViewC::css_row_height`) still has a fixed point rather than a
-/// pool-size feedback loop.
-pub(crate) fn row_text_height(
+/// It never reads an allocation, so a caller sizing rows by it (see
+/// `ListViewC::css_row_height`) has a fixed point rather than a pool-size
+/// feedback loop.
+pub(crate) fn pooled_extent(
     node: &Node,
-    computed: &crate::css::computed::ComputedStyle,
+    styles: &crate::view::StyleMap,
     fonts: &mut crate::text::FontDatabase,
-) -> Option<f32> {
-    let (style, shaped) = shaped_row(node, computed, fonts)?;
-    let height = style.line_height_px(&shaped.metrics);
-    (height.is_finite() && height > 0.0).then_some(height)
+) -> Option<(f32, f32)> {
+    let style = styles.get(&crate::view::node_addr(node))?;
+    let min = style.min_size((0.0, 0.0));
+    let text = shaped_row(node, style, fonts).map_or((0.0, 0.0), |(font, shaped)| {
+        (shaped.metrics.width, font.line_height_px(&shaped.metrics))
+    });
+    let [pad_top, pad_right, pad_bottom, pad_left] = style.padding(0.0);
+    let [top, right, bottom, left] = style.border_widths();
+    // An `auto` margin takes what is left over, which here is nothing.
+    let [m_top, m_right, m_bottom, m_left] = style.margin(0.0).map(|side| side.unwrap_or(0.0));
+    let width = min.0.max(text.0) + pad_left + pad_right + left + right + m_left + m_right;
+    let height = min.1.max(text.1) + pad_top + pad_bottom + top + bottom + m_top + m_bottom;
+    (width.is_finite() && height.is_finite() && height > 0.0).then_some((width, height))
 }
 
 /// Measure a pooled row's bound text, or `None` when `node` is not a bound
@@ -569,23 +701,25 @@ pub(crate) fn row_text_height(
 /// This is the second source those two consult when the instance lookup
 /// misses: the row's own [`RowBinding`], measured and painted exactly the way
 /// [`crate::view::controller::GenericC`] does its label.
+///
+/// `computed` is the row's own style, from the restyle this layout follows.
+/// Taffy measures a leaf a dozen times or more in one pass, so resolving it
+/// here instead took most of a frame of a popover of thirty rows.
 pub(crate) fn measure_row(
     node: &Node,
+    computed: &crate::css::computed::ComputedStyle,
     available: (Option<f32>, Option<f32>),
     cx: &mut BuildCx<'_>,
 ) -> Option<(f32, f32)> {
-    // The emptiness check comes before the cascade, not inside `shaped_row`'s
-    // own: this runs for *every* leaf taffy measures that no instance owns —
-    // a scrollbar's trough, a switch's slider, every controller-built subnode
-    // in the tree — and a full `resolve_chain` per leaf per layout pass is
-    // not a price a row-binding lookup should make them pay.
     if text_of(node).is_empty() {
-        return None;
+        return icon_of(node).map(|_| {
+            (
+                available.0.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
+                available.1.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
+            )
+        });
     }
-    let mut match_cx = crate::css::select::MatchCx::new();
-    let computed =
-        crate::css::computed::ComputedStyle::resolve_chain(cx.sheet, node, cx.env, &mut match_cx);
-    let (style, shaped) = shaped_row(node, &computed, cx.fonts)?;
+    let (style, shaped) = shaped_row(node, computed, cx.fonts)?;
     let width = shaped.metrics.width;
     let height = style.line_height_px(&shaped.metrics);
     Some((
@@ -605,13 +739,28 @@ pub(crate) fn paint_row(
     cx: &mut crate::paint::PaintCx<'_>,
 ) -> bool {
     let mut drew = false;
+    let (fill, tail) = ROW_BINDING.with(|m| {
+        let m = m.borrow();
+        m.get(node).map_or((None, None), |b| (b.fill, b.tail))
+    });
+    if let Some(position) = tail {
+        paint_tail(position, canvas, alloc, style);
+        drew = true;
+    }
+    if let Some(fill) = fill.filter(|_| !alloc.content_box.is_empty()) {
+        canvas.draw_rect(
+            &alloc.content_box.to_skia(),
+            &crate::paint::fill_paint(fill),
+        );
+        drew = true;
+    }
     // A bound icon (see [`set_icon`]) draws centred in the content box at
     // GTK's 16px normal icon size, clamped to the box — the same fit
     // `ImageC::paint` uses. Symbolic names follow the node's `color`, so a
     // title button's glyph tracks the theme.
     if let Some(icon) = icon_of(node) {
         let content = alloc.content_box;
-        let size = 16.0_f32.min(content.width).min(content.height);
+        let size = ICON_PX.min(content.width).min(content.height);
         if size.is_finite() && size > 0.0 {
             let rect = crate::layout::Rect::new(
                 content.x + (content.width - size) / 2.0,
@@ -688,9 +837,79 @@ pub(crate) fn set_child_layout(node: &Node, layout: ChildLayout) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.child_layout = Some(layout);
-        entry.node = Some(node.clone());
     });
     NODE_CHILD.with(|m| m.borrow_mut().insert(node, layout));
+}
+
+/// Record `layout` as `node`'s, for the alignment or expansion prop `name`
+/// that has just been set (`asked`) or taken away.
+///
+/// A node with none of the four is placed by its container, and not every
+/// container centres it: a `GtkBox` fills it. So the last one to go takes the
+/// record with it rather than leave a centring nobody asked for -- unless
+/// a controller put something else in there.
+pub(crate) fn set_aligned(node: &Node, name: PropName, asked: bool, layout: ChildLayout) {
+    let bit = match name {
+        PropName::Halign => 1,
+        PropName::Valign => 2,
+        PropName::Hexpand => 4,
+        _ => 8,
+    };
+    let dropped = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let entry = p.entry_mut(node);
+        if asked {
+            entry.aligned |= bit;
+        } else {
+            entry.aligned &= !bit;
+        }
+        let dropped = entry.aligned == 0 && layout == centred_child_layout();
+        if dropped {
+            entry.child_layout = None;
+            entry.unaligned = true;
+        }
+        dropped
+    });
+    if dropped {
+        NODE_CHILD.with(|m| m.borrow_mut().remove(node));
+    } else {
+        set_child_layout(node, layout);
+    }
+}
+
+/// Undo what a container did to the alignment, expansion and size request of
+/// its child `node`: they are what the child's own props say again.
+pub(crate) fn restore_own_layout(node: &Node) {
+    let props = props_of(node);
+    let align = |name| match props.get(name) {
+        Some(Prop::Align(align)) => *align,
+        _ => Align::Center,
+    };
+    let layout = ChildLayout {
+        halign: align(PropName::Halign),
+        valign: align(PropName::Valign),
+        hexpand: props.bool(PropName::Hexpand, false),
+        vexpand: props.bool(PropName::Vexpand, false),
+        ..child_layout_or_centred(node)
+    };
+    for name in [
+        PropName::Halign,
+        PropName::Valign,
+        PropName::Hexpand,
+        PropName::Vexpand,
+    ] {
+        set_aligned(node, name, props.get(name).is_some(), layout);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a size request beyond 2^24 px is not a size"
+    )]
+    let request = |name| props.int(name, 0) as f32;
+    set_size_request(
+        node,
+        request(PropName::WidthRequest),
+        request(PropName::HeightRequest),
+    );
 }
 
 /// Record a gap floor for `node`'s main axis, keyed by `orientation`.
@@ -706,7 +925,6 @@ pub(crate) fn set_gap(node: &Node, spacing: f32, orientation: Orientation) {
             },
             orientation,
         ));
-        entry.node = Some(node.clone());
     });
 }
 
@@ -722,7 +940,6 @@ pub(crate) fn set_size_request(node: &Node, width: f32, height: f32) {
         let entry = p.entry_mut(node);
         let clamp = |px: f32| if px.is_finite() { px.max(0.0) } else { 0.0 };
         entry.size_request = Some((clamp(width), clamp(height)));
-        entry.node = Some(node.clone());
     });
 }
 
@@ -753,7 +970,6 @@ pub(crate) fn set_displayed(node: &Node, on: bool) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.displayed = Some(on);
-        entry.node = Some(node.clone());
     });
 }
 
@@ -764,7 +980,6 @@ pub(crate) fn set_viewport(node: &Node, viewport: crate::layout::Viewport) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.viewport = Some(viewport);
-        entry.node = Some(node.clone());
     });
 }
 
@@ -776,7 +991,6 @@ pub(crate) fn set_homogeneous(node: &Node, on: bool, orientation: Orientation) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.homogeneous = Some((on, orientation));
-        entry.node = Some(node.clone());
     });
 }
 
@@ -800,28 +1014,29 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
         // controller wrote with `set_child_layout`, and the per-child
         // `Halign`/`Valign`/`Hexpand`/`Vexpand` props the central universal
         // pass now writes.
-        for entry in pending.live_values() {
-            let Some(node) = &entry.node else { continue };
+        for (node, entry) in pending.live() {
             if let Some(container) = entry.container {
-                tree.set_container(node, container);
+                tree.set_container(&node, container);
             }
             if let Some(child_layout) = entry.child_layout {
-                tree.set_child_layout(node, child_layout);
+                tree.set_child_layout(&node, child_layout);
+            } else if entry.unaligned {
+                tree.clear_child_layout(&node);
             }
             if let Some(on) = entry.displayed {
-                tree.set_displayed(node, on);
+                tree.set_displayed(&node, on);
             }
             if let Some((w, h)) = entry.size_request {
-                tree.set_size_floor(node, w, h);
+                tree.set_size_floor(&node, w, h);
             }
             if let Some(viewport) = entry.viewport {
-                tree.set_viewport(node, viewport);
+                tree.set_viewport(&node, viewport);
             }
             if let Some((gap, orientation)) = entry.gap {
                 // GTK's own gap property and CSS `border-spacing` both
                 // apply; the larger wins, which is what GtkBox does when a
                 // theme sets both.
-                tree.set_gap_floor(node, gap, orientation == Orientation::Horizontal);
+                tree.set_gap_floor(&node, gap, orientation == Orientation::Horizontal);
             }
         }
         // Phase 2: container-derived child placements, recomputed from the
@@ -833,8 +1048,7 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
         // interleaving the two (the old single pass) made this a race -- an
         // overlay child's `absolute` could be overwritten by its own
         // `Halign` prop record depending on iteration order.
-        for entry in pending.live_values() {
-            let Some(node) = &entry.node else { continue };
+        for (node, entry) in pending.live() {
             if let Some((on, orientation)) = entry.homogeneous {
                 let horizontal = orientation == Orientation::Horizontal;
                 for child in node.children() {
@@ -907,12 +1121,8 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
 
 #[cfg(test)]
 mod side_table_tests {
-    use super::{
-        container_of, forget_subtree, props_of, record_props, set_container, set_text, text_of,
-    };
-    use crate::css::node::Node;
-    use crate::layout::{BoxDirection, Container};
-    use crate::view::{Prop, PropName, Props};
+    use super::*;
+    use crate::layout::{BoxDirection, LayoutTree};
 
     const CENTER: Container = Container::Center {
         direction: BoxDirection::Row,
@@ -924,11 +1134,6 @@ mod side_table_tests {
     /// fails -- the allocator hands the dead node's address straight back
     /// (verified: 512 of 512 fresh nodes land on it) and `props_of` answers
     /// `Int(7)`, `text_of` `"dead"`, for a node nobody ever recorded.
-    ///
-    /// The two tables read here are the ones that hold no reference of their
-    /// own; `PENDING` (and `CONTAINERS`, written with it) keeps a strong
-    /// `Node`, which blocks reuse but leaks instead -- that half is
-    /// `forgetting_a_subtree_drops_every_entry_under_it` below.
     #[test]
     fn a_dead_node_never_lends_its_side_table_entry_to_a_fresh_one() {
         {
@@ -951,6 +1156,33 @@ mod side_table_tests {
                 "a fresh node inherited a dead node's pooled row binding"
             );
         }
+    }
+
+    /// Nobody forgets the nodes of a popup that closes, by [`forget_subtree`].
+    // Mutation checks: keep the node in its record; do not purge the records.
+    #[test]
+    fn what_is_recorded_of_a_node_goes_with_it() {
+        let records = || PENDING.with(|p| p.borrow().entries.len());
+        let before = records();
+        let root = Node::new("box");
+        let child = Node::new("label");
+        root.append_child(&child);
+        set_container(&root, CENTER);
+        set_gap(&root, 6.0, Orientation::Vertical);
+        mark_grid_children(&root);
+        mark_overlay_children(&root);
+        set_homogeneous(&root, true, Orientation::Vertical);
+        set_viewport(&root, crate::layout::Viewport::default());
+        set_child_layout(&child, ChildLayout::default());
+        set_aligned(&child, PropName::Hexpand, false, centred_child_layout());
+        set_size_request(&child, 1.0, 1.0);
+        set_displayed(&child, false);
+        assert_eq!(records(), before + 2);
+        let kept = [&root, &child].map(|node| Rc::downgrade(&node.opaque_payload()));
+        drop((root, child));
+        assert!(kept.iter().all(|node| node.upgrade().is_none()));
+        flush_layout(&mut LayoutTree::new());
+        assert_eq!(records(), before);
     }
 
     /// Mutation: delete `forget_subtree`'s body (or `reconcile`'s call to it)

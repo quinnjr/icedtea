@@ -1,40 +1,45 @@
-//! The `org.icedtea.Notifications` client. A worker thread seeds from
-//! `GetActive` and forwards the daemon's signals as [`NotifUpdate`]s onto the
-//! shell's loop thread through its inbox; [`NotifierProxy`] issues commands
-//! (`InvokeAction`/`CloseNotification`/DND) with a separate blocking
-//! connection. [`NotifModel`] is the pure popup-stack both sides feed.
+//! The `org.icedtea.Notifications` client. [`NotifierProxy`] puts the daemon's
+//! interface on a [`BusLink`]: it turns the link's events into
+//! [`NotifUpdate`]s, reads the daemon's state ([`Snapshot`]) and single cards,
+//! and issues commands (`InvokeAction`/`Dismiss`/`HoldExpiry`/DND), all over
+//! the one connection. [`NotifModel`] is the pure popup-stack they feed;
+//! `notif_view::Forwarder` stands between the two, and keeps the stack true
+//! to the daemon through every loss of it.
 //!
 //! Wire-member source of truth: `notifications/src/service.rs`. The icedtea
-//! extension interface (`org.icedtea.Notifications`) serves `GetActive`,
-//! `GetHistory`, `DismissAll`, `InvokeAction`, `SetDoNotDisturb`,
-//! `GetDoNotDisturb`; `CloseNotification` lives on the standard
-//! `org.freedesktop.Notifications` interface at the same object path.
-//! Signals are `NotificationAdded` / `NotificationClosed` (standard) /
-//! `NotificationRemoved` / `ActionInvoked` (standard) /
-//! `DoNotDisturbChanged` — none of them is the bare `Added`/`Closed`/`
-//! DndChanged` shorthand the plan uses; the constants below pin the real
-//! names so a rename on the daemon side breaks the pin tests here instead of
-//! silently delivering nothing.
+//! extension interface (`org.icedtea.Notifications`) serves `GetState`,
+//! `GetNotification`, `GetHistory`, `Dismiss`, `HoldExpiry`, `InvokeAction`,
+//! `SetDoNotDisturb` and more; its signals are `NotificationAdded`,
+//! `NotificationRemoved` and `DoNotDisturbChanged`. The constants below pin
+//! the names, so a rename on the daemon side breaks the pin tests here
+//! instead of silently delivering nothing. What the standard interface
+//! signals on the same path (`NotificationClosed`, `ActionInvoked`) is for
+//! the apps, and passed over.
 //!
-//! IDs and action keys cross the bus only as method/signal arguments, never
-//! via argv (B1 hardening rationale applies: no id/key ever touches a
+//! A notification is known by its [`NotificationKey`] in everything said to
+//! the daemon and heard from it. A bare id names a card's place on the
+//! surface (its node, the pointer over it), of which there is one per id.
+//!
+//! Keys and action names cross the bus only as method/signal arguments, never
+//! via argv (B1 hardening rationale applies: neither ever touches a
 //! command line).
 
-use std::sync::Mutex;
+use std::collections::BTreeSet;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use async_channel::Sender;
-use futures_util::StreamExt as _;
 use icedtea_contract::{
-    CloseReason, IconSource, NOTIF_BUS_NAME, NOTIF_PATH, Notification, NotificationAction, Urgency,
+    CloseReason, Icon, MAX_NOTIFICATIONS, NOTIF_BUS_NAME, NOTIF_PATH, Notification,
+    NotificationAction, NotificationKey, Urgency,
 };
+use icedtea_ui::widgets::picture::DecodedPicture;
 
-/// The standard notifications interface `CloseNotification` and the
-/// `NotificationClosed`/`ActionInvoked` signals live on (same bus name and
-/// object path as the icedtea extension interface, different interface).
-const STANDARD_IFACE: &str = "org.freedesktop.Notifications";
+use crate::bus_link::{Bus, BusLink, LinkEvent, Service};
+use crate::notif_icons::LATE_PAUSES;
 
-/// The icedtea extension interface both the query surface and most signals
-/// live on (see `notifications/src/service.rs`'s `ICEDTEA_INTERFACE`).
+/// The icedtea extension interface the commands, reads and signals live on
+/// (see `notifications/src/service.rs`'s `ICEDTEA_INTERFACE`).
 const ICEDTEA_IFACE: &str = "org.icedtea.Notifications";
 
 /// Wire members for [`NotifierCommands`], kept as named constants (rather
@@ -44,20 +49,19 @@ const ICEDTEA_IFACE: &str = "org.icedtea.Notifications";
 /// A reminder, not a guard — the real pin is the daemon's own introspection
 /// coverage: if the literals disagree, the proxy call reaches no method and
 /// every command silently does nothing.
-const GET_ACTIVE_MEMBER: &str = "GetActive";
 const GET_HISTORY_MEMBER: &str = "GetHistory";
 const INVOKE_ACTION_MEMBER: &str = "InvokeAction";
-const CLOSE_NOTIFICATION_MEMBER: &str = "CloseNotification";
-const GET_DND_MEMBER: &str = "GetDoNotDisturb";
+const GET_NOTIFICATION_MEMBER: &str = "GetNotification";
+const GET_STATE_MEMBER: &str = "GetState";
+const DISMISS_MEMBER: &str = "Dismiss";
+const HOLD_EXPIRY_MEMBER: &str = "HoldExpiry";
 const SET_DND_MEMBER: &str = "SetDoNotDisturb";
 
-/// Wire signal members, pinned for the same reason: the worker dispatches on
+/// Wire signal members, pinned for the same reason: [`classify`] goes by
 /// these, so a rename on the daemon side must break a test here, not just
 /// stop delivering popups.
 const NOTIFICATION_ADDED_MEMBER: &str = "NotificationAdded";
-const NOTIFICATION_CLOSED_MEMBER: &str = "NotificationClosed";
 const NOTIFICATION_REMOVED_MEMBER: &str = "NotificationRemoved";
-const ACTION_INVOKED_MEMBER: &str = "ActionInvoked";
 const DND_CHANGED_MEMBER: &str = "DoNotDisturbChanged";
 
 /// Max visible popups per app. Overflow never reaches the stack — it stays in
@@ -65,470 +69,330 @@ const DND_CHANGED_MEMBER: &str = "DoNotDisturbChanged";
 /// answer to popup storms (see the design spec's risks).
 pub const MAX_VISIBLE_PER_APP: usize = 3;
 
-/// Max cards the model keeps in [`NotifModel::history`]. Mirrors the daemon's
-/// own `HISTORY_MAX` (`notifications/src/store.rs`): the client never needs
-/// more than the daemon remembers, and an unbounded `Vec` would let a chatty
-/// or hostile app balloon the shell process via `Snapshot` clones.
-pub const HISTORY_MAX: usize = 200;
-
-/// Deltas the signal worker forwards to the shell's loop thread. Payloads
-/// are ids/keys only: the loop thread reconciles card contents through
-/// [`NotifierCommands::get_active`] (the daemon stays the source of truth;
-/// the shell keeps no expiry heap — timers in Task 2 only *request*
-/// `CloseNotification`, they never locally expire cards).
+/// What the link to the daemon has to say. Payloads are keys only: a card's
+/// contents are fetched from the daemon (`GetNotification`, off the UI
+/// thread — see `notif_view::Forwarder`), so the daemon stays the source of
+/// truth. The shell keeps no expiry heap: the daemon expires and closes
+/// notifications; a popup's own timeout only retires the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotifUpdate {
-    /// Full seed from `GetActive` (cold start; also re-read on reconnect).
-    Snapshot(Vec<Notification>),
-    /// `NotificationAdded(id)`: fetch the card via `get_active`, then
+    /// A daemon is there: the first, or another one, or the same one over a
+    /// new connection. Whatever was known may be out of date.
+    Up,
+    /// No daemon can be reached; [`NotifUpdate::Up`] follows once one can.
+    Down,
+    /// Something may have been missed, though the daemon is still there: a
+    /// command got no answer, or a surface has opened that knows nothing yet.
+    Stale,
+    /// `NotificationAdded(key)`: fetch the card via
+    /// [`NotifierCommands::get_notification`], then
     /// [`NotifModel::apply_added`].
-    Added(u32),
-    /// `NotificationClosed(id, _)` or `NotificationRemoved(id, reason)` with
-    /// a real reason: the card is gone — drop it from the stack and the
-    /// center list. A `Removed` with [`CloseReason::Undefined`] is instead a
-    /// DND suppression (see `service.rs`'s `Change::Suppressed`), decoded as
-    /// [`NotifUpdate::Suppressed`] below, never as this.
-    Removed(u32),
-    /// `NotificationRemoved(id, Undefined)`: DND hid the card without
+    Added(NotificationKey),
+    /// `NotificationRemoved(key, reason)` with a real reason: the card is
+    /// gone — drop it from the stack and the center list.
+    Removed(NotificationKey),
+    /// The same, because its deadline passed ([`CloseReason::Expired`]): it
+    /// goes as with [`NotifUpdate::Removed`], except that a card under the
+    /// pointer stays on screen until the pointer leaves it.
+    Expired(NotificationKey),
+    /// `NotificationRemoved(key, Undefined)`: DND hid the card without
     /// closing it — drop it from the stack but keep it in the center list.
     /// The card rejoins via `Added` when DND lifts (the daemon re-announces
     /// newly-visible cards), and the center re-reads `GetHistory` directly.
-    Suppressed(u32),
-    /// `ActionInvoked(id, key)`.
-    ActionInvoked { id: u32, key: String },
+    Suppressed(NotificationKey),
     /// `DoNotDisturbChanged(on)`.
     DndChanged(bool),
+    /// An action of this card's was not carried out, or may not have been: the
+    /// daemon was not there to be told, gave no answer, or said that the card is
+    /// still there. (So it is after an action of a resident one, too.) The key
+    /// is the one that was clicked.
+    ActionLost(NotificationKey),
+    /// The daemon's answer to a click: the card is gone, by this or before it,
+    /// and this is the last version there was of it. As [`NotifUpdate::Removed`],
+    /// which need not come: the card can have ended while no one listened.
+    Ended(NotificationKey),
 }
 
-/// Spawn the signal worker. It seeds with `GetActive`, then forwards every
-/// matching signal as a [`NotifUpdate`] until the bus drops — and then
-/// reconnects with capped backoff, re-seeding on every reconnect (the design
-/// spec's stated mitigation for a daemon restart; `run` re-sends `Snapshot`
-/// each time it starts).
-///
-/// Unlike `compositor_client::spawn` this never exits the process on error:
-/// notifications are non-critical (a dead popup worker must not take the
-/// panel down the way a stale taskbar would). `run` returning `Ok` means the
-/// shell exited (inbox closed) and the thread ends; `Err` means the bus is
-/// down and the loop retries.
-pub fn spawn(tx: Sender<NotifUpdate>) {
-    std::thread::spawn(move || {
-        let mut backoff = std::time::Duration::from_secs(1);
-        loop {
-            let started = std::time::Instant::now();
-            match zbus::block_on(run(tx.clone())) {
-                Ok(()) => break, // The shell exited before the next signal.
-                Err(err) => {
-                    backoff = next_backoff(started.elapsed(), backoff);
-                    tracing::warn!(%err, ?backoff, "notification worker lost the bus; retrying");
-                    // Sleep interruptibly: a shell exit during backoff must
-                    // end the thread within ~1s, not after the full delay.
-                    let mut slept = std::time::Duration::ZERO;
-                    while slept < backoff {
-                        std::thread::sleep(std::time::Duration::from_secs(1).min(backoff - slept));
-                        slept += std::time::Duration::from_secs(1);
-                        if tx.is_closed() {
-                            return; // The shell exited during the backoff sleep.
-                        }
-                    }
-                }
-            }
-        }
-    });
+/// The daemon's state as of one moment: what the popup stack is seeded from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub dnd: bool,
+    /// What `GetActive` lists: live, and not hidden by DND.
+    pub active: Vec<Notification>,
+    /// The live cards DND hides.
+    pub hidden: Vec<NotificationKey>,
+    /// The cards whose expiry this client holds.
+    pub held: Vec<NotificationKey>,
 }
 
-/// Pure backoff policy, extracted so tests can pin it: a run that lived a
-/// healthy life resets to 1s (a fresh failure after hours of stability must
-/// not wait out a delay earned by an old flap sequence), otherwise double
-/// capped at 30s.
-fn next_backoff(
-    healthy_for: std::time::Duration,
-    current: std::time::Duration,
-) -> std::time::Duration {
-    if healthy_for > std::time::Duration::from_secs(60) {
-        std::time::Duration::from_secs(1)
-    } else {
-        (current * 2).min(std::time::Duration::from_secs(30))
+/// The update a link event stands for, if any.
+fn update_for(event: &LinkEvent) -> Option<NotifUpdate> {
+    match event {
+        LinkEvent::Up => Some(NotifUpdate::Up),
+        LinkEvent::Down => Some(NotifUpdate::Down),
+        LinkEvent::Stale => Some(NotifUpdate::Stale),
+        LinkEvent::Signal(msg) => classify(msg),
     }
 }
 
-async fn run(tx: Sender<NotifUpdate>) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
-    let proxy = zbus::Proxy::new(&conn, NOTIF_BUS_NAME, NOTIF_PATH, ICEDTEA_IFACE).await?;
-
-    // Trust note: whoever owns the well-known name is trusted as the daemon
-    // (first-come ownership, the freedesktop convention mako/dunst share).
-    // A squatter racing the real daemon at login would be pinned instead —
-    // confining name ownership (bus policy / systemd activation) is system
-    // integration outside this client; the sender pin below at least forces
-    // an attacker to win the name openly rather than spoof signals quietly.
-    let owner = resolve_owner(&conn).await?;
-    let mut merged = subscribe(&conn, &owner).await?;
-
-    // Subscribe BEFORE seeding: any signal emitted between the `GetActive`
-    // read and the rule install would otherwise be lost with no resync until
-    // the next reconnect. Snapshot-then-delta stays safe because every delta
-    // handler is idempotent (`apply_added` dedups by id, closes/suppressions
-    // are retains).
-    let seed: Vec<Notification> = proxy.call(GET_ACTIVE_MEMBER, &()).await?;
-    if tx.send(NotifUpdate::Snapshot(seed)).await.is_err() {
-        return Ok(()); // The shell exited before the first signal.
-    }
-
-    loop {
-        match merged.next().await {
-            Some(Ok(msg)) => match classify(&msg, &owner) {
-                SignalAction::Forward(update) => {
-                    if tx.send(update).await.is_err() {
-                        break; // The shell exited.
-                    }
-                }
-                SignalAction::Drop => {}
-                SignalAction::Reconnect => {
-                    return Err(zbus::Error::Failure(
-                        "notification daemon owner changed; re-resolving".to_string(),
-                    ));
-                }
-            },
-            Some(Err(err)) => {
-                // A mid-stream transport error kills delivery for the rest of
-                // the process unless someone retries — log loudly and return
-                // `Err` so `spawn`'s reconnect loop picks it up.
-                tracing::error!(?err, "notification signal stream failed");
-                return Err(err);
-            }
-            None => {
-                return Err(zbus::Error::Failure(
-                    "notification signal stream ended unexpectedly".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Resolve the unique name currently owning the notification bus name.
-/// Called on every (re)connect so a daemon restart re-pins cleanly.
-async fn resolve_owner(conn: &zbus::Connection) -> zbus::Result<zbus::names::OwnedUniqueName> {
-    conn.call_method(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        Some("org.freedesktop.DBus"),
-        "GetNameOwner",
-        &(NOTIF_BUS_NAME,),
-    )
-    .await?
-    .body()
-    .deserialize()
-}
-
-/// Install the sender-pinned notification rule plus the bus-daemon
-/// `NameOwnerChanged` watch, merged into one stream. The pin goes stale if
-/// the daemon restarts under a new unique name — the bus stays up, so no
-/// transport error would ever fire and the worker would idle forever on a
-/// dead pin; the owner watch lets `classify` bail to `spawn`'s reconnect
-/// path (fresh owner + fresh seed) instead.
-async fn subscribe(
-    conn: &zbus::Connection,
-    owner: &zbus::names::OwnedUniqueName,
-) -> zbus::Result<impl futures_util::Stream<Item = zbus::Result<zbus::message::Message>>> {
-    // Signals span both interfaces at this path (standard:
-    // `NotificationClosed`/`ActionInvoked`; icedtea: the rest), so one
-    // sender-pinned rule covers the path and `classify` checks the interface.
-    // Pinning the sender rejects impostors: any session-bus peer can emit a
-    // signal with our path and member, so a path-only rule would let a
-    // hostile app spoof `DoNotDisturbChanged` (silently suppressing popups)
-    // or `NotificationRemoved` (hiding a live alert).
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .path(NOTIF_PATH)?
-        .sender(owner.clone())?
-        .build();
-    let stream = zbus::MessageStream::for_match_rule(rule, conn, None).await?;
-    let owner_rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .sender("org.freedesktop.DBus")?
-        .path("/org/freedesktop/DBus")?
-        .interface("org.freedesktop.DBus")?
-        .member("NameOwnerChanged")?
-        .build();
-    let owner_stream = zbus::MessageStream::for_match_rule(owner_rule, conn, None).await?;
-    Ok(futures_util::stream::select(stream, owner_stream))
-}
-
-/// What `run` should do with one incoming signal. Pure — every sender,
-/// interface, member, and body decision lives here so unit tests can drive
-/// it with `Message::signal` bodies and no bus.
-#[derive(Debug, PartialEq, Eq)]
-enum SignalAction {
-    /// Forward to the shell loop thread.
-    Forward(NotifUpdate),
-    /// Drop (impostor, unknown member, malformed body) — already logged.
-    Drop,
-    /// The daemon owner changed: bail to `spawn`'s reconnect path.
-    Reconnect,
-}
-
-fn classify(msg: &zbus::message::Message, owner: &zbus::names::OwnedUniqueName) -> SignalAction {
+/// What one of the daemon's signals says; `None` for one that is not on its
+/// icedtea interface, is unknown, or is malformed (logged). The link has
+/// checked who sent it.
+fn classify(msg: &zbus::message::Message) -> Option<NotifUpdate> {
     let header = msg.header();
-    let sender = header.sender().map(|s| s.as_str().to_string());
-    let iface = header.interface().map(|i| i.as_str().to_string());
-    let member = header.member().map(|m| m.as_str().to_string());
-    // Owner changes come from the bus daemon itself, never from the pinned
-    // notification daemon — authenticate the sender BEFORE honoring them, so
-    // a same-named signal from anyone else can only be dropped, never obeyed.
-    if member.as_deref() == Some("NameOwnerChanged") {
-        if sender.as_deref() != Some("org.freedesktop.DBus") {
-            tracing::warn!(?sender, "NameOwnerChanged from non-bus sender; dropping");
-            return SignalAction::Drop;
-        }
-        match msg.body().deserialize::<(String, String, String)>() {
-            Ok((name, _, _)) if name == NOTIF_BUS_NAME => return SignalAction::Reconnect,
-            Ok(_) => return SignalAction::Drop,
-            // Fail closed: an undecodable owner-change from the bus itself
-            // may mean our pin just died — re-resolve rather than idle on a
-            // possibly-stale pin with nothing in the logs.
-            Err(err) => {
-                tracing::warn!(?err, "NameOwnerChanged body decode failed; reconnecting");
-                return SignalAction::Reconnect;
-            }
-        }
-    }
-    // Belt and suspenders: the match rule already pins the sender, but a
-    // rule is only as trustworthy as the bus that enforces it — drop
-    // anything that is not from the daemon owner or not on one of the two
-    // notification interfaces.
-    let from_daemon = sender.as_deref() == Some(owner.as_str());
-    let known_iface = matches!(iface.as_deref(), Some(STANDARD_IFACE) | Some(ICEDTEA_IFACE));
-    if !from_daemon || !known_iface {
-        tracing::warn!(
-            ?sender,
-            ?iface,
-            "dropping signal from unexpected sender/interface"
-        );
-        return SignalAction::Drop;
+    if header.interface().map(|i| i.as_str()) != Some(ICEDTEA_IFACE) {
+        return None;
     }
     let body = msg.body();
-    let update = match member.as_deref() {
-        Some(NOTIFICATION_ADDED_MEMBER) => decode_id(&body).map(NotifUpdate::Added),
-        Some(NOTIFICATION_CLOSED_MEMBER) => decode_closed(&body).map(NotifUpdate::Removed),
-        // `NotificationRemoved` is ambiguous on the wire: a real close
-        // carries its reason, while DND suppression always carries
-        // `Undefined` (see `service.rs`'s `Change::Suppressed` comment).
-        // Decode accordingly so a suppression hides the popup but keeps the
-        // center entry.
-        Some(NOTIFICATION_REMOVED_MEMBER) => decode_removed(&body).map(|(id, suppressed)| {
-            if suppressed {
-                NotifUpdate::Suppressed(id)
-            } else {
-                NotifUpdate::Removed(id)
-            }
+    let update = match header.member().map(|m| m.as_str()) {
+        Some(NOTIFICATION_ADDED_MEMBER) => body.deserialize().map(|(key,)| NotifUpdate::Added(key)),
+        // DND hiding a card and a real close differ in the reason alone (see
+        // `service.rs`'s `Change::Suppressed`).
+        Some(NOTIFICATION_REMOVED_MEMBER) => body.deserialize().map(|(key, reason)| match reason {
+            CloseReason::Undefined => NotifUpdate::Suppressed(key),
+            CloseReason::Expired => NotifUpdate::Expired(key),
+            _ => NotifUpdate::Removed(key),
         }),
-        Some(ACTION_INVOKED_MEMBER) => {
-            decode_action(&body).map(|(id, key)| NotifUpdate::ActionInvoked { id, key })
-        }
-        Some(DND_CHANGED_MEMBER) => decode_bool(&body).map(NotifUpdate::DndChanged),
-        // The rule admits every signal the daemon emits on this path: an
-        // unknown member is either a daemon addition we should handle or a
-        // mis-pinned constant — either way it must be visible, never
-        // silently discarded.
-        _ => {
-            tracing::warn!(?member, ?iface, "unknown notification signal; dropping");
-            None
+        Some(DND_CHANGED_MEMBER) => body.deserialize().map(|(on,)| NotifUpdate::DndChanged(on)),
+        // Either a daemon addition we should handle or a mis-pinned constant:
+        // visible, never silently discarded.
+        member => {
+            tracing::warn!(?member, "unknown notification signal; dropping");
+            return None;
         }
     };
-    match update {
-        Some(update) => SignalAction::Forward(update),
-        None => SignalAction::Drop,
-    }
+    // So is a payload change, through which the name pins stay green.
+    update
+        .map_err(|err| tracing::warn!(?err, "signal body decode failed; dropping"))
+        .ok()
 }
 
-/// The one warn-and-drop arm behind every signal decoder: a daemon payload
-/// change must be visible in the logs (the member-name pin tests stay green
-/// through a payload change), never a silent delivery stop.
-fn decode_failed<T>(member: &str, err: impl std::fmt::Debug) -> Option<T> {
-    tracing::warn!(?err, member, "signal body decode failed; dropping");
-    None
+/// Why the notification daemon could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    /// No (usable) answer; worth another try. Already logged.
+    Unreachable,
+    /// Whoever owns the name does not have what was asked for: another
+    /// notification daemon. Asking it again gets the same answer.
+    Unsupported,
 }
 
-/// Standard `NotificationClosed(id, reason_code)`: the code is informational
-/// only (any close drops the card), so keep just the id.
-fn decode_closed(body: &zbus::message::Body) -> Option<u32> {
-    match body.deserialize::<(u32, u32)>() {
-        Ok((id, _)) => Some(id),
-        Err(err) => decode_failed(NOTIFICATION_CLOSED_MEMBER, err),
-    }
-}
-
-/// Icedtea `NotificationRemoved(id, reason)`: `Undefined` means DND
-/// suppression (hidden, not closed), anything else a real close.
-fn decode_removed(body: &zbus::message::Body) -> Option<(u32, bool)> {
-    match body.deserialize::<(u32, CloseReason)>() {
-        Ok((id, reason)) => Some((id, reason == CloseReason::Undefined)),
-        Err(err) => decode_failed(NOTIFICATION_REMOVED_MEMBER, err),
-    }
-}
-
-/// Standard `ActionInvoked(id, key)`.
-fn decode_action(body: &zbus::message::Body) -> Option<(u32, String)> {
-    match body.deserialize::<(u32, String)>() {
-        Ok(v) => Some(v),
-        Err(err) => decode_failed(ACTION_INVOKED_MEMBER, err),
-    }
-}
-
-/// `emit_signal` bodies for id-only signals arrive as a 1-tuple struct;
-/// accept that form (falling back to a bare value so an emitter-side shape
-/// change degrades to a dropped signal, never a panic on this thread). One
-/// macro stamps out every single-value decoder; the warn-and-drop policy
-/// lives in [`decode_failed`], shared with the tuple decoders.
-macro_rules! decode_single {
-    ($name:ident, $ty:ty, $member:expr) => {
-        fn $name(body: &zbus::message::Body) -> Option<$ty> {
-            if let Ok((v,)) = body.deserialize::<($ty,)>() {
-                return Some(v);
+impl From<&zbus::Error> for ReadError {
+    fn from(err: &zbus::Error) -> Self {
+        const UNSUPPORTED: [&str; 3] = [
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ];
+        match err {
+            // (Our own daemon is all there before it takes the name.)
+            zbus::Error::MethodError(name, ..) if UNSUPPORTED.contains(&name.as_str()) => {
+                ReadError::Unsupported
             }
-            match body.deserialize::<$ty>() {
-                Ok(v) => Some(v),
-                Err(err) => decode_failed($member, err),
-            }
+            _ => ReadError::Unreachable,
         }
-    };
+    }
 }
-decode_single!(decode_id, u32, NOTIFICATION_ADDED_MEMBER);
-decode_single!(decode_bool, bool, DND_CHANGED_MEMBER);
 
 /// The notification command surface — abstracted so a test can inject a
 /// recording mock in place of the real D-Bus proxy.
 ///
-/// Every method takes ids/keys as plain arguments crossing D-Bus directly;
+/// Every method takes its arguments as plain arguments crossing D-Bus directly;
 /// nothing here ever builds an argv (B1 hardening rationale applies).
 ///
-/// Reads return `None` when the bus is unreachable — deliberately distinct
-/// from an empty `Vec` / `false`, so the caller retains its last-known model
-/// instead of reconciling against a phantom empty set (a transient bus error
-/// must not wipe the stack or flip DND off).
+/// A read that failed is deliberately distinct from an empty answer, so the
+/// caller keeps its last-known model instead of reconciling against a phantom
+/// empty set (a transient bus error must not wipe the stack or flip DND off).
+/// It is a [`ReadError`], which says whether asking again can help;
+/// `get_history` has only `None` for it.
 pub trait NotifierCommands {
-    fn get_active(&self) -> Option<Vec<Notification>>;
+    /// Everything the stack is seeded from, as of one moment.
+    ///
+    /// # Errors
+    /// When it could not be read.
+    fn get_state(&self) -> Result<Snapshot, ReadError>;
     fn get_history(&self) -> Option<Vec<Notification>>;
-    fn invoke_action(&self, id: u32, key: &str);
-    fn close_notification(&self, id: u32);
-    fn get_dnd(&self) -> Option<bool>;
+    /// Invoke an action of `key`'s, for the user. One that may have come to
+    /// nothing is a [`NotifUpdate::ActionLost`], one that ended the card a
+    /// [`NotifUpdate::Ended`].
+    fn invoke_action(&self, key: NotificationKey, action: &NotificationAction);
+    /// Close `key` as the user's dismissal (reason 2), not a call's (3). The
+    /// answer is a [`NotifUpdate::Ended`].
+    fn dismiss(&self, key: NotificationKey);
+    /// Ask the daemon not to expire `key` (`hold`), or to start its timeout
+    /// afresh.
+    fn hold_expiry(&self, key: NotificationKey, hold: bool);
+    /// One active notification; `Ok(None)` when it is gone, replaced or
+    /// suppressed.
+    ///
+    /// # Errors
+    /// When the daemon could not be read, which says nothing about the card.
+    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, ReadError>;
     fn set_dnd(&self, on: bool);
 }
 
-/// Issues `org.icedtea.Notifications` commands from the shell's loop thread.
-/// Method calls are no-reply and sub-millisecond, so a blocking connection
-/// here is fine. Every failure collapses to a default (logged), never a
-/// panic on this foreign (loop) thread.
+/// A shared handle commands through to what it shares: lets one recorder
+/// (a test's [`MockNotifier`]) serve the stack and the thread that resolves
+/// its cards at once.
+impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
+    fn get_state(&self) -> Result<Snapshot, ReadError> {
+        (**self).get_state()
+    }
+    fn get_history(&self) -> Option<Vec<Notification>> {
+        (**self).get_history()
+    }
+    fn invoke_action(&self, key: NotificationKey, action: &NotificationAction) {
+        (**self).invoke_action(key, action);
+    }
+    fn dismiss(&self, key: NotificationKey) {
+        (**self).dismiss(key);
+    }
+    fn hold_expiry(&self, key: NotificationKey, hold: bool) {
+        (**self).hold_expiry(key, hold);
+    }
+    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, ReadError> {
+        (**self).get_notification(key)
+    }
+    fn set_dnd(&self, on: bool) {
+        (**self).set_dnd(on);
+    }
+}
+
+/// Talks to the daemon over its [`BusLink`].
+///
+/// Commands (`invoke_action`, `dismiss`, `hold_expiry`, …) never block their
+/// caller, the shell's loop thread: the link queues them, in order.
+///
+/// Reads (`get_state`, `get_notification`, …) do block, first for the
+/// commands issued before them ([`BusLink::read`]). They belong on a worker
+/// thread, never the loop thread.
+///
+/// Every failure collapses to a default (logged), never a panic on a foreign
+/// thread.
 pub struct NotifierProxy {
-    conn: zbus::blocking::Connection,
+    link: BusLink,
+    updates: Sender<NotifUpdate>,
 }
 
 impl NotifierProxy {
-    pub fn new() -> zbus::Result<Self> {
-        Ok(NotifierProxy {
-            conn: zbus::blocking::Connection::session()?,
+    /// A proxy for the daemon on `bus`, which sends every [`NotifUpdate`] to
+    /// `tx` once connected ([`NotifierProxy::connect`]), and connects again
+    /// until the receiver has gone.
+    ///
+    /// # Errors
+    /// As [`BusLink::new`].
+    pub fn new(bus: Bus, tx: Sender<NotifUpdate>) -> std::io::Result<Self> {
+        let service = Service {
+            name: NOTIF_BUS_NAME,
+            path: NOTIF_PATH,
+        };
+        let updates = tx.clone();
+        let sink = move |event| match update_for(&event) {
+            Some(update) => tx.send(update).is_ok(),
+            None => true,
+        };
+        BusLink::new(bus, service, sink).map(|link| NotifierProxy { link, updates })
+    }
+
+    /// Start connecting; see [`BusLink::connect`].
+    ///
+    /// # Errors
+    /// When the link's thread cannot be started.
+    pub fn connect(&self) -> std::io::Result<()> {
+        self.link.connect()
+    }
+
+    /// The one read behind them all, and its log line.
+    fn read<A, T>(&self, member: &str, args: &A) -> Result<T, ReadError>
+    where
+        A: serde::Serialize + zbus::zvariant::DynamicType,
+        T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+    {
+        self.link.read(ICEDTEA_IFACE, member, args).map_err(|err| {
+            let why = ReadError::from(&err);
+            if why == ReadError::Unreachable {
+                tracing::warn!(?err, member, "a read failed");
+            }
+            why
         })
     }
 
-    /// Inject a connection (tests, or a Task 4 harness stub bus) instead of
-    /// grabbing the session bus — the seam that keeps this proxy testable.
-    pub fn from_connection(conn: zbus::blocking::Connection) -> Self {
-        NotifierProxy { conn }
-    }
-
-    /// One call-warn-`None` helper behind every read, so the
-    /// "unreachable, retain last-known" policy lives in exactly one place.
-    fn call<T>(&self, iface: &str, member: &str) -> Option<T>
+    /// Call one method of the extension interface, without waiting for it.
+    fn fire<B>(&self, member: &'static str, body: B)
     where
-        T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+        B: serde::Serialize + zbus::zvariant::DynamicType + Send + 'static,
     {
-        match self
-            .conn
-            .call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, &())
-        {
-            Ok(msg) => match msg.body().deserialize::<T>() {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    tracing::warn!(?err, member, "reply decode failed; treating as unreachable");
-                    None
-                }
-            },
-            Err(err) => {
-                tracing::warn!(?err, member, "call failed; treating as unreachable");
-                None
-            }
-        }
-    }
-
-    fn get_vec(&self, iface: &str, member: &str) -> Option<Vec<Notification>> {
-        self.call(iface, member)
+        self.link.command(member, move |daemon| {
+            daemon.call(ICEDTEA_IFACE, member, &body).map(drop)
+        });
     }
 }
 
 impl NotifierCommands for NotifierProxy {
     // zbus's #[interface] exposes Rust methods in PascalCase, so the wire
-    // members are GetActive/GetHistory/... (matching GetState's rule).
-    fn get_active(&self) -> Option<Vec<Notification>> {
-        self.get_vec(ICEDTEA_IFACE, GET_ACTIVE_MEMBER)
+    // members are GetState/GetHistory/... .
+    fn get_state(&self) -> Result<Snapshot, ReadError> {
+        let (dnd, active, hidden, held) = self.read(GET_STATE_MEMBER, &())?;
+        Ok(Snapshot {
+            dnd,
+            active,
+            hidden,
+            held,
+        })
     }
     fn get_history(&self) -> Option<Vec<Notification>> {
-        self.get_vec(ICEDTEA_IFACE, GET_HISTORY_MEMBER)
+        self.read(GET_HISTORY_MEMBER, &()).ok()
     }
-    fn invoke_action(&self, id: u32, key: &str) {
-        // Fire-and-forget by design (the loop thread must not block on a
-        // click), but a failure is a lie the UI would otherwise tell — log
-        // it so a dead daemon at click time is diagnosable.
-        if let Err(err) = self.conn.call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            INVOKE_ACTION_MEMBER,
-            &(id, key),
-        ) {
-            tracing::warn!(?err, id, "InvokeAction failed; action did not run");
+    fn invoke_action(&self, key: NotificationKey, action: &NotificationAction) {
+        let (updates, body) = (self.updates.clone(), (key, action.clone()));
+        let queued = self.link.command(INVOKE_ACTION_MEMBER, move |daemon| {
+            let gone = daemon
+                .call(ICEDTEA_IFACE, INVOKE_ACTION_MEMBER, &body)
+                .and_then(|reply| reply.body().deserialize::<Vec<NotificationKey>>());
+            let last = gone.as_ref().ok().and_then(|gone| gone.first().copied());
+            let word = last.map_or(NotifUpdate::ActionLost(key), NotifUpdate::Ended);
+            let _ = updates.send(word);
+            gone.map(drop)
+        });
+        if !queued {
+            let _ = self.updates.send(NotifUpdate::ActionLost(key));
         }
     }
-    // `CloseNotification` lives on the *standard* interface, not the icedtea
-    // extension one — same bus name and object path, different interface.
-    fn close_notification(&self, id: u32) {
-        if let Err(err) = self.conn.call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(STANDARD_IFACE),
-            CLOSE_NOTIFICATION_MEMBER,
-            &(id,),
-        ) {
-            tracing::warn!(?err, id, "CloseNotification failed; card stays up");
-        }
+    fn dismiss(&self, key: NotificationKey) {
+        let updates = self.updates.clone();
+        self.link.command(DISMISS_MEMBER, move |daemon| {
+            let reply = daemon.call(ICEDTEA_IFACE, DISMISS_MEMBER, &(key,))?;
+            let _ = updates.send(NotifUpdate::Ended(reply.body().deserialize()?));
+            Ok(())
+        });
     }
-    fn get_dnd(&self) -> Option<bool> {
-        self.call(ICEDTEA_IFACE, GET_DND_MEMBER)
+    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, ReadError> {
+        let cards: Vec<Notification> = self.read(GET_NOTIFICATION_MEMBER, &(key,))?;
+        Ok(cards.into_iter().next())
+    }
+    fn hold_expiry(&self, key: NotificationKey, hold: bool) {
+        self.fire(HOLD_EXPIRY_MEMBER, (key, hold));
     }
     fn set_dnd(&self, on: bool) {
-        if let Err(err) = self.conn.call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            SET_DND_MEMBER,
-            &(on,),
-        ) {
-            tracing::warn!(?err, on, "SetDoNotDisturb failed; daemon flag unchanged");
-        }
+        self.fire(SET_DND_MEMBER, (on,));
     }
 }
 
 /// A recording [`NotifierCommands`] for tests: stubbed reads, recorded
 /// writes. Lock failures (a poisoned mutex) degrade to defaults/ignored
-/// writes — never a panic, even on a foreign thread.
+/// writes — never a panic, even on a foreign thread. What was asked about a
+/// card is recorded by its id alone.
 #[derive(Debug, Default)]
 pub struct MockNotifier {
     active: Mutex<Vec<Notification>>,
     history: Mutex<Vec<Notification>>,
     dnd: Mutex<bool>,
     invoked: Mutex<Vec<(u32, String)>>,
-    closed: Mutex<Vec<u32>>,
+    dismissed: Mutex<Vec<u32>>,
+    clicked: Mutex<Vec<NotificationKey>>,
+    holds: Mutex<Vec<(u32, bool)>>,
+    held: Mutex<BTreeSet<NotificationKey>>,
+    suppressed: Mutex<Vec<NotificationKey>>,
     dnd_sets: Mutex<Vec<bool>>,
 }
 
@@ -540,12 +404,48 @@ impl MockNotifier {
         }
     }
 
+    pub fn active(&self) -> Vec<Notification> {
+        snapshot(&self.active)
+    }
+
+    /// Replace what the reads answer: the daemon's live set changing
+    /// under a running stack.
+    pub fn set_active(&self, active: Vec<Notification>) {
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = active;
+        }
+    }
+
     pub fn invoked(&self) -> Vec<(u32, String)> {
         snapshot(&self.invoked)
     }
 
-    pub fn closed(&self) -> Vec<u32> {
-        snapshot(&self.closed)
+    pub fn dismissed(&self) -> Vec<u32> {
+        snapshot(&self.dismissed)
+    }
+
+    /// The key of every `invoke_action` and `dismiss` call, in order.
+    pub fn clicked(&self) -> Vec<NotificationKey> {
+        snapshot(&self.clicked)
+    }
+
+    /// Every `hold_expiry` call, in order.
+    pub fn holds(&self) -> Vec<(u32, bool)> {
+        snapshot(&self.holds)
+    }
+
+    /// Forget every hold, as a daemon that restarted has.
+    pub fn forget_holds(&self) {
+        if let Ok(mut held) = self.held.lock() {
+            held.clear();
+        }
+    }
+
+    /// The cards `get_state` says DND hides.
+    pub fn set_suppressed(&self, hidden: Vec<NotificationKey>) {
+        if let Ok(mut guard) = self.suppressed.lock() {
+            *guard = hidden;
+        }
     }
 
     /// Every `set_dnd` argument in order (the last is the current intent).
@@ -573,20 +473,37 @@ fn record<T>(m: &Mutex<Vec<T>>, v: T) {
 }
 
 impl NotifierCommands for MockNotifier {
-    fn get_active(&self) -> Option<Vec<Notification>> {
-        Some(snapshot(&self.active))
+    fn get_state(&self) -> Result<Snapshot, ReadError> {
+        Ok(Snapshot {
+            dnd: self.dnd(),
+            active: snapshot(&self.active),
+            hidden: snapshot(&self.suppressed),
+            held: snapshot(&self.held).into_iter().collect(),
+        })
     }
     fn get_history(&self) -> Option<Vec<Notification>> {
         Some(snapshot(&self.history))
     }
-    fn invoke_action(&self, id: u32, key: &str) {
-        record(&self.invoked, (id, key.to_string()));
+    fn invoke_action(&self, key: NotificationKey, action: &NotificationAction) {
+        record(&self.invoked, (key.id, action.key.clone()));
+        record(&self.clicked, key);
     }
-    fn close_notification(&self, id: u32) {
-        record(&self.closed, id);
+    fn dismiss(&self, key: NotificationKey) {
+        record(&self.dismissed, key.id);
+        record(&self.clicked, key);
     }
-    fn get_dnd(&self) -> Option<bool> {
-        Some(self.dnd())
+    fn hold_expiry(&self, key: NotificationKey, hold: bool) {
+        record(&self.holds, (key.id, hold));
+        if let Ok(mut held) = self.held.lock() {
+            if hold {
+                held.insert(key);
+            } else {
+                held.remove(&key);
+            }
+        }
+    }
+    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, ReadError> {
+        Ok(self.active().into_iter().find(|n| n.key == key))
     }
     fn set_dnd(&self, on: bool) {
         if let Ok(mut g) = self.dnd.lock() {
@@ -596,90 +513,587 @@ impl NotifierCommands for MockNotifier {
     }
 }
 
-/// The pure popup stack. Newest-first; at most [`MAX_VISIBLE_PER_APP`]
-/// visible cards per app (overflow stays in [`NotifModel::history`] — the
-/// center's list — and never reaches the stack); DND suppresses popups
-/// *except* [`Urgency::Critical`] ones (mirroring the daemon's
-/// `dnd && urgency != Critical` rule in `store.rs` — a critical alert must
-/// still pop while DND is on); `history` is bounded by [`HISTORY_MAX`].
-/// `history` mirrors the *live* set only (closed cards leave it; the
-/// daemon's bounded closed ring is re-read via `GetHistory` by the center
-/// itself). No expiry heap anywhere: the daemon owns expiry, shell timers
-/// only request `CloseNotification`.
+/// What a card's popup is doing. A card starts [`Popup::Up`] (or
+/// [`Popup::Hidden`], while DND holds it back); the methods of
+/// [`NotifModel`] are the only transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Popup {
+    /// On the stack. The view shows the newest few; the rest wait their turn
+    /// there, unseen and untimed.
+    Up,
+    /// Off the stack for good: it timed out, was clicked away, or was pushed
+    /// off by the per-app cap. Only the app notifying again brings it back; a
+    /// reseed does not.
+    Away,
+    /// DND hides it. `seen` is whether it was [`Popup::Away`] before, which
+    /// is where it returns to when DND lifts and the daemon re-announces it.
+    Hidden { seen: bool },
+    /// The user closed it, or chose an action that does (`acted`), and the
+    /// daemon has yet to say so: it shows nowhere, and neither what was read of
+    /// the daemon before it heard nor an update by the app brings it back. It
+    /// goes with the daemon's word, or a snapshot without it. An action that
+    /// was lost brings it back ([`NotifModel::action_lost`]); so does the
+    /// daemon's word that the card ended with a version before this one, which
+    /// is news then ([`NotifModel::apply_closed`]).
+    ///
+    /// `asked` is the version that was clicked, by which the daemon was asked.
+    Dismissed { acted: bool, asked: NotificationKey },
+}
+
+/// One live card: what it says, and everything the stack knows about its
+/// popup.
+#[derive(Debug)]
+pub(crate) struct Card {
+    pub(crate) n: Notification,
+    popup: Popup,
+    /// The daemon expired it, or a snapshot lacks it, while the pointer was on
+    /// it: no longer live (nor in [`NotifModel::history`]), only kept on screen
+    /// until the pointer leaves. A hold ([`NotifModel::holds`]) normally keeps
+    /// it from expiring, but the expiry may be on its way already when the
+    /// pointer arrives.
+    closed: bool,
+    /// The user closed it, and DND hides a later version of it that has not been
+    /// read: it cannot come back as it is here.
+    outdated: bool,
+    pub(crate) hovered: bool,
+    /// The leave that is settling, by its generation: `hovered` still holds
+    /// until it has (see `LINGER` in `notif_view.rs`).
+    pub(crate) leaving: Option<u64>,
+    /// The running popup timer's generation; `None` when none runs (hovered,
+    /// critical, off screen, or not armed yet).
+    pub(crate) timer: Option<u64>,
+    /// The picture it shows, or its app's initial. Kept, as `n.icon` is, only
+    /// while there is a popup to show it on.
+    pub(crate) image: Option<DecodedPicture>,
+    /// The output scale `n.icon` was last drawn for, whatever came of it. Until
+    /// then `image` is what there was in its stead, or what the card had before
+    /// its app updated it.
+    drawn_for: Option<u32>,
+    /// How often its icon was late, and whether it is not to be asked for again
+    /// yet: that is what the pause after each time is for.
+    late: usize,
+    resting: bool,
+    /// The number of the first version in this card's unbroken run of them: a
+    /// press on any is on this card ([`NotifModel::find`]).
+    since: u64,
+    /// And of the first whose icon was the same as it is now, so that what comes
+    /// of asking for it once does for them all ([`Card::icon_key`]).
+    icon_since: u64,
+}
+
+impl Card {
+    fn new(n: Notification) -> Self {
+        Card {
+            since: n.key.seq,
+            icon_since: n.key.seq,
+            n,
+            popup: Popup::Up,
+            closed: false,
+            outdated: false,
+            hovered: false,
+            leaving: None,
+            timer: None,
+            image: None,
+            drawn_for: None,
+            late: 0,
+            resting: false,
+        }
+    }
+
+    /// The card `n` makes, given the one its id had before, if any: the one
+    /// place that decides what carries over, for a card announced on its own
+    /// ([`NotifModel::apply_added`]) as for one in a whole set
+    /// ([`NotifModel::apply_snapshot`]).
+    ///
+    /// It is the same notification if it has the same key: DND lifting
+    /// announces it again, and an update can cross the seed that holds it. A
+    /// popup the user is done with then stays away, and one still up keeps
+    /// its clock. Otherwise the app notified again, or another daemon gave
+    /// the id to another app: it pops up afresh.
+    fn succeed(was: Option<Card>, n: Notification) -> (Card, bool) {
+        let mut card = Card::new(n);
+        let Some(was) = was else {
+            return (card, false);
+        };
+        let same = was.n.key == card.n.key;
+        // Hover is about the node under the pointer, whatever it now says: no
+        // fresh pointer-enter comes while the pointer rests on it, nor a
+        // second leave after the one still settling.
+        card.hovered = was.hovered;
+        card.leaving = was.leaving;
+        card.timer = was.timer.filter(|_| same);
+        let seen = same && was.seen();
+        // Any app may name any id: only its own update carries on. And one the
+        // user closed stays closed, whatever its app does until the daemon has
+        // heard. If this is not an update but another in the place of one that
+        // ended, the daemon's answer says so.
+        let update = card.n.key.covers(was.n.key) && was.n.app_name == card.n.app_name;
+        if update && !was.closed {
+            card.since = was.since;
+            if was.is_dismissed() {
+                card.popup = was.popup;
+            }
+        }
+        // The same picture need not be drawn again. An update with the same one
+        // keeps it until it is: else each step of a progress bar would blink.
+        // Any other may be about somebody else, and starts with the initial. So
+        // may one with the same file, which can have been written anew, if the
+        // summary is another.
+        // (One that is off the stack no longer knows its icon.)
+        let file = card.n.icon.names.iter().any(|name| name.contains('/'));
+        let same_icon = was.has_icon()
+            && was.n.icon == card.n.icon
+            && (!file || was.n.summary == card.n.summary);
+        if same || (update && same_icon) {
+            card.image = was.image;
+            card.icon_since = was.icon_since;
+            (card.late, card.resting) = (was.late, was.resting);
+        }
+        if same {
+            card.drawn_for = was.drawn_for;
+        }
+        (card, seen)
+    }
+
+    /// The pointer is not on this card, or can no longer be told to be.
+    fn unhover(&mut self) {
+        self.hovered = false;
+        self.leaving = None;
+    }
+
+    pub(crate) fn is_up(&self) -> bool {
+        self.popup == Popup::Up
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn is_dismissed(&self) -> bool {
+        matches!(self.popup, Popup::Dismissed { .. })
+    }
+
+    /// Whether `n.icon` is what its app sent: see [`Card::go`].
+    fn has_icon(&self) -> bool {
+        !matches!(self.popup, Popup::Away | Popup::Hidden { .. })
+    }
+
+    /// What its icon is asked for by: the first version that had it, so that an
+    /// update with the same one does not ask anew while that is on its way.
+    pub(crate) fn icon_key(&self) -> NotificationKey {
+        NotificationKey {
+            seq: self.icon_since,
+            ..self.n.key
+        }
+    }
+
+    /// Whether what was asked for by `key` is this card's icon.
+    pub(crate) fn has_icon_of(&self, key: NotificationKey) -> bool {
+        key.is_version_of(self.icon_since, self.n.key)
+    }
+
+    /// Whether its icon has yet to be drawn for an output of this `scale`.
+    pub(crate) fn wants_icon(&self, scale: u32) -> bool {
+        self.drawn_for != Some(scale) && !self.resting
+    }
+
+    /// Its icon, drawn for `scale`. If that failed where it had worked before,
+    /// the picture there was stays: the file may be gone by now.
+    pub(crate) fn draw(&mut self, scale: u32, image: Option<DecodedPicture>) {
+        let first = self.drawn_for.replace(scale).is_none();
+        if first || image.is_some() {
+            self.image = image;
+        }
+        self.late = 0;
+    }
+
+    /// Its icon was late, and `image` is what there was in its stead. That will
+    /// do where there is no picture yet, but it takes the place of none until
+    /// asking has come to nothing [`LATE_PAUSES`] and once more. Then the card
+    /// shows what there is, or its initial: what it had before the update was
+    /// only to bridge the wait. Returns how long to wait before the card may ask
+    /// again ([`Card::rested`]).
+    pub(crate) fn draw_late(
+        &mut self,
+        scale: u32,
+        image: Option<DecodedPicture>,
+    ) -> Option<Duration> {
+        let pause = LATE_PAUSES.get(self.late).copied();
+        self.late += 1;
+        self.resting = pause.is_some();
+        if pause.is_none() {
+            self.draw(scale, image);
+        } else if self.image.is_none() {
+            self.image = image;
+        }
+        pause
+    }
+
+    /// The pause that [`Card::draw_late`] asked for is over.
+    pub(crate) fn rested(&mut self) {
+        self.resting = false;
+    }
+
+    /// Whether, for all the user knows, there still is such a notification.
+    pub(crate) fn is_live(&self) -> bool {
+        !self.closed && !self.is_dismissed()
+    }
+
+    /// Whether the user is done with this card's popup.
+    fn seen(&self) -> bool {
+        matches!(self.popup, Popup::Away | Popup::Hidden { seen: true })
+    }
+
+    /// Move to `popup`. Hover and timer belong to a popup that is up, the icon
+    /// to one that may be again as it is: any other comes back only as the
+    /// daemon sends it anew.
+    fn go(&mut self, popup: Popup) {
+        self.popup = popup;
+        if popup != Popup::Up {
+            self.unhover();
+            self.timer = None;
+        }
+        if !self.has_icon() {
+            self.n.icon = Icon::default();
+            self.image = None;
+            self.drawn_for = None;
+            (self.late, self.resting) = (0, false);
+        }
+    }
+}
+
+/// The popup stack: one [`Card`] per live notification (so one per id),
+/// oldest first, bounded by [`MAX_NOTIFICATIONS`]. What is on the stack ([`NotifModel::visible`])
+/// and what the center lists ([`NotifModel::history`]) are both read off
+/// those records, so they cannot disagree.
+///
+/// At most [`MAX_VISIBLE_PER_APP`] popups per app are up; one pushed off by
+/// newer ones stays in the center only. [`Urgency::Critical`] cards are
+/// outside the cap (three chatty cards must not take an alert down) and pop
+/// up even while DND is on, as in the daemon (`dnd && urgency != Critical` in
+/// `store.rs`).
+///
+/// Closed cards leave the model; the daemon's bounded closed ring is re-read
+/// via `GetHistory` by the center itself. No expiry heap anywhere: the daemon
+/// owns expiry; a popup's own timeout only puts the popup away. While that
+/// timeout is not running, because the card waits off screen or the pointer
+/// is on it, the daemon is asked to hold its own ([`NotifModel::holds`]).
 #[derive(Debug, Default)]
 pub struct NotifModel {
-    visible: Vec<Notification>,
-    history: Vec<Notification>,
+    cards: Vec<Card>,
+    /// The daemon the newest card is from.
+    instance: u64,
     dnd: bool,
+    /// What the daemon was asked to hold. Outlives a surface, as the
+    /// cards waiting for the next one stay held.
+    held: BTreeSet<NotificationKey>,
 }
 
 impl NotifModel {
-    /// Record an added notification: always history (replacing any card with
-    /// the same id — the daemon updates in place on `replaces_id` and
-    /// re-emits `Added` for the existing id, so a blind push would duplicate
-    /// the card); visible newest-first with the per-app cap enforced, unless
-    /// DND is on and the card is not critical.
+    /// Record an added notification, in place of any card with its id (the
+    /// daemon updates in place on `replaces_id` and re-emits `Added` for the
+    /// existing id). Its popup goes up, unless DND holds it back, in its
+    /// place by the time it was sent: on top, as nothing is newer.
+    ///
+    /// The daemon announces a card as its app sends it, and once more when DND
+    /// that hid it lifts; [`Card::succeed`] tells the two apart.
     pub fn apply_added(&mut self, n: Notification) {
-        self.history.retain(|m| m.id != n.id);
-        self.history.push(n.clone());
-        // Eviction must also retire popups: without this, a cross-app flood
-        // (200 `mail` cards after 3 visible `chat` cards) ages the `chat`
-        // cards out of `history` while their popups stay up — visible would
-        // stop being a subset of history and the center would miss live
-        // popups.
-        if self.truncate_history() {
-            let live: std::collections::HashSet<u32> = self.history.iter().map(|n| n.id).collect();
-            self.visible.retain(|n| live.contains(&n.id));
+        self.instance = n.key.instance;
+        let was = self.take(n.key.id);
+        let (mut card, seen) = Card::succeed(was, n);
+        card.go(self.place(&card, seen));
+        self.insert(card);
+        self.bound();
+    }
+
+    /// List `card` in its place: in the order they were sent, whichever way
+    /// and in whatever order cards get here. What is left of a daemon that is
+    /// gone is older than all that the one there now has sent.
+    fn insert(&mut self, card: Card) {
+        let sent = |card: &Card| (card.n.key.instance == self.instance, card.n.key);
+        let at = self
+            .cards
+            .partition_point(|other| sent(other) <= sent(&card));
+        self.cards.insert(at, card);
+    }
+
+    /// Where a listed card's popup belongs, given whether the user is done
+    /// with it.
+    fn place(&self, card: &Card, seen: bool) -> Popup {
+        if card.is_dismissed() {
+            card.popup
+        } else if self.dnd && card.n.urgency != Urgency::Critical {
+            Popup::Hidden { seen }
+        } else if seen {
+            Popup::Away
+        } else {
+            Popup::Up
         }
-        if self.dnd && n.urgency != Urgency::Critical {
+    }
+
+    /// The user closed a card, which the daemon is being told: it is off the
+    /// stack and out of the center at once ([`Popup::Dismissed`]).
+    pub(crate) fn dismiss(&mut self, key: NotificationKey) {
+        if let Some(card) = self.find(key) {
+            let (acted, asked) = (false, key);
+            card.go(Popup::Dismissed { acted, asked });
+        }
+    }
+
+    /// The user chose an action of a card that closes with it, likewise.
+    pub(crate) fn acted(&mut self, key: NotificationKey) {
+        if let Some(card) = self.find(key) {
+            let (acted, asked) = (true, key);
+            card.go(Popup::Dismissed { acted, asked });
+        }
+    }
+
+    /// The action chosen of `key` may have come to nothing, or its card is still
+    /// there after it: so that is back where it was, as it is by now, for the
+    /// user to see and choose again.
+    pub(crate) fn action_lost(&mut self, key: NotificationKey) {
+        let (acted, asked) = (true, key);
+        let lost = Popup::Dismissed { acted, asked };
+        if self.card(key.id).is_some_and(|card| card.popup == lost) {
+            self.bring_back(key.id);
+        }
+    }
+
+    /// The card `id` was not what the user closed, or is not closed. (One that
+    /// is out of date comes back when DND lifts, which announces it.)
+    fn bring_back(&mut self, id: u32) {
+        let dnd = self.dnd;
+        if self.card(id).is_some_and(|card| card.outdated) {
+            self.take(id);
+        }
+        let Some(card) = self.card_mut(id) else {
+            return;
+        };
+        card.popup = Popup::Up;
+        if dnd && card.n.urgency != Urgency::Critical {
+            card.go(Popup::Hidden { seen: false });
+        }
+        self.bound();
+    }
+
+    /// The cards the user closed that the daemon has not said it closed, by the
+    /// version that was closed: what is under the id by now need not be the same
+    /// card, which the daemon can tell. (Not
+    /// those with an action: to dismiss one would tell its app that the user
+    /// wanted nothing of it.)
+    pub(crate) fn dismissed(&self) -> Vec<NotificationKey> {
+        let asked = |card: &Card| match card.popup {
+            Popup::Dismissed {
+                acted: false,
+                asked,
+            } => Some(asked),
+            _ => None,
+        };
+        self.cards.iter().filter_map(asked).collect()
+    }
+
+    /// The daemon closed a card, `key` being its last version: it is gone from
+    /// the stack and the center.
+    ///
+    /// If what is here is later than that, it is another card. One taken for an
+    /// update of a card the user closed was none, then, and shows.
+    pub fn apply_closed(&mut self, key: NotificationKey) {
+        if self.outdated_by(key).is_some() {
+            self.take(key.id);
             return;
         }
-        self.visible.retain(|m| m.id != n.id);
-        self.visible.insert(0, n);
-        self.enforce_cap();
-    }
-
-    /// Drop a card from the popup stack and the center list. (The daemon's
-    /// own `GetHistory` additionally keeps a bounded closed ring — the
-    /// center re-reads that directly in Task 3; this model's `history` is
-    /// the *live* set: suppressed and overflow cards the center must still
-    /// list, minus anything closed.)
-    pub fn apply_closed(&mut self, id: u32) {
-        self.visible.retain(|n| n.id != id);
-        self.history.retain(|n| n.id != id);
-    }
-
-    /// Hide a DND-suppressed card from the stack without closing it: the
-    /// center entry survives (unlike [`NotifModel::apply_closed`]). The card
-    /// rejoins via `Added` when DND lifts.
-    pub fn apply_suppressed(&mut self, id: u32) {
-        self.visible.retain(|n| n.id != id);
-    }
-
-    /// Seed (or re-seed after reconnect/center-open) from `GetActive`:
-    /// replaces both views, visible capped, DND still suppressing popups
-    /// except critical ones. Note `GetActive` hides suppressed cards, so a
-    /// re-seed while DND is on drops them from `history` too — they rejoin
-    /// via `Added` when DND lifts (the daemon guarantees the re-announce),
-    /// and the center's own `GetHistory` read is unaffected.
-    pub fn apply_snapshot(&mut self, active: Vec<Notification>) {
-        // Bound the daemon-supplied vector BEFORE cloning it into the views:
-        // a hostile or compromised name-owner's oversized `GetActive` reply
-        // must never be fully allocated into the shell.
-        self.history = active;
-        self.truncate_history();
-        self.visible.clear();
-        // `GetActive` arrives oldest-first; the stack is newest-first. The
-        // visible stack is a subset of the (bounded) history.
-        let mut visible: Vec<Notification> = self.history.clone().into_iter().rev().collect();
-        if self.dnd {
-            visible.retain(|n| n.urgency == Urgency::Critical);
+        let popup = self.card(key.id).map(|card| card.popup);
+        if let Some(Popup::Dismissed { asked, .. }) = popup
+            && key.covers(asked)
+        {
+            if let Some(card) = self.card_mut(key.id) {
+                card.since = key.seq + 1;
+            }
+            self.bring_back(key.id);
         }
-        self.visible = visible;
-        self.enforce_cap();
     }
 
-    /// Mirror the daemon's DND flag (driven by `get_dnd` / `DndChanged`).
+    /// The daemon closed a card because its deadline passed: gone, as with
+    /// [`NotifModel::apply_closed`], but one under the pointer is being read,
+    /// and stays on screen until the pointer leaves it.
+    pub(crate) fn apply_expired(&mut self, key: NotificationKey) {
+        match self.outdated_by(key) {
+            Some(card) if card.is_up() && card.hovered => card.closed = true,
+            _ => self.apply_closed(key),
+        }
+    }
+
+    /// Hide a DND-suppressed card's popup without closing it: the center
+    /// entry survives. It rejoins via `Added` when DND lifts.
+    pub fn apply_suppressed(&mut self, key: NotificationKey) {
+        if let Some(card) = self.outdated_by(key) {
+            if card.is_dismissed() {
+                // DND hides no critical card, so this is about a later version.
+                card.outdated |= card.n.urgency == Urgency::Critical;
+            } else {
+                let seen = card.seen();
+                card.go(Popup::Hidden { seen });
+            }
+        }
+        self.drop_closed();
+    }
+
+    /// Take a card's popup off the stack because its time is up (or it was
+    /// clicked away), without closing it: the notification stays live, and in
+    /// the center.
+    pub(crate) fn put_away(&mut self, id: u32) {
+        if let Some(card) = self.card_mut(id).filter(|card| card.is_up()) {
+            card.go(Popup::Away);
+        }
+        self.drop_closed();
+    }
+
+    /// The pointer has left a card and not come back. One that only the
+    /// pointer kept on screen goes: the daemon closed it, or its app has
+    /// newer popups enough.
+    pub(crate) fn pointer_left(&mut self, id: u32) {
+        let past_cap = self.past_cap(id);
+        let Some(card) = self.card_mut(id) else {
+            return;
+        };
+        card.unhover();
+        if card.closed || past_cap {
+            self.put_away(id);
+        }
+    }
+
+    /// Take over the daemon's state as of one moment. All of it at once: DND
+    /// says what the cards missing from the active set are (hidden, or gone),
+    /// and `hidden` which.
+    pub(crate) fn seed(
+        &mut self,
+        dnd: bool,
+        active: Vec<Notification>,
+        hidden: &[NotificationKey],
+    ) {
+        self.dnd = dnd;
+        let listed: Vec<NotificationKey> = active.iter().map(|n| n.key).collect();
+        self.apply_snapshot(active);
+        // A hidden card the daemon does not list was closed, or replaced,
+        // while no one was listening. One the user closed stays closed though
+        // its app has updated it: that shows with the daemon's answer, or once
+        // DND no longer hides it.
+        self.cards.retain_mut(|card| match card.popup {
+            Popup::Hidden { .. } => hidden.contains(&card.n.key),
+            Popup::Dismissed { .. } => {
+                let there = listed.iter().chain(hidden);
+                let last = there.copied().find(|key| key.covers(card.n.key));
+                card.outdated = last.is_some_and(|last| last != card.n.key);
+                last.is_some()
+            }
+            Popup::Up | Popup::Away => true,
+        });
+    }
+
+    /// Replace the active set alone: the cards become what it lists, oldest
+    /// first.
+    ///
+    /// What a card already here carries over is [`Card::succeed`]'s to say. A
+    /// card the set lacks is gone, with two exceptions: while DND is on the
+    /// set leaves out the cards it hides, so those are kept, hidden; and one
+    /// under the pointer stays until that leaves
+    /// ([`NotifModel::apply_expired`]).
+    ///
+    /// The set comes in the order its ids were first given out; a card its
+    /// app has updated since is as new as the update.
+    pub fn apply_snapshot(&mut self, mut active: Vec<Notification>) {
+        active.sort_by_key(|n| n.key);
+        if let Some(newest) = active.last() {
+            self.instance = newest.key.instance;
+        }
+        // Bound the daemon-supplied set before anything is built from it.
+        let skip = active.len().saturating_sub(MAX_NOTIFICATIONS);
+        let mut before = std::mem::take(&mut self.cards);
+        for n in active.into_iter().skip(skip) {
+            let was = before
+                .iter()
+                .position(|card| card.n.key.id == n.key.id)
+                .map(|at| before.remove(at));
+            // A duplicate id in the set: the later one stands.
+            self.take(n.key.id);
+            let (mut card, seen) = Card::succeed(was, n);
+            card.go(self.place(&card, seen));
+            self.insert(card);
+        }
+        for mut card in before {
+            if !card.closed {
+                // (An update of one the user closed can be less urgent.)
+                let critical = card.n.urgency == Urgency::Critical;
+                if !self.dnd || (critical && !card.is_dismissed()) {
+                    if !(card.is_up() && card.hovered) {
+                        continue;
+                    }
+                    card.closed = true;
+                } else if !card.is_dismissed() {
+                    let seen = card.seen();
+                    card.go(Popup::Hidden { seen });
+                }
+            }
+            self.insert(card);
+        }
+        self.bound();
+    }
+
+    /// What to tell the daemon so that it holds the expiry of exactly the
+    /// cards whose popup is up but whose own clock is stopped: those past
+    /// the `shown` on screen, not seen yet, and the one under the pointer.
+    /// As `(key, hold)`, releases first.
+    ///
+    /// `confirmed` is, right after a seed, what the daemon said it holds. That
+    /// need not be what it was asked to: a call may have been lost, or the
+    /// daemon may be another one by now. Nor is it the last word: calls made
+    /// since the seed was read are not in it. So only a hold both agree on is
+    /// taken as standing, and one either knows of is let go of when it is no
+    /// longer wanted. A call too many changes nothing in the daemon.
+    pub(crate) fn holds(
+        &mut self,
+        shown: usize,
+        confirmed: Option<&[NotificationKey]>,
+    ) -> Vec<(NotificationKey, bool)> {
+        let wanted: BTreeSet<NotificationKey> = self
+            .up()
+            .enumerate()
+            .filter(|(at, card)| !card.closed && (card.hovered || *at >= shown))
+            .map(|(_, card)| card.n.key)
+            .collect();
+        let asked = std::mem::replace(&mut self.held, wanted.clone());
+        let said = confirmed.map_or_else(|| asked.clone(), |keys| keys.iter().copied().collect());
+        let releases = asked.union(&said).filter(|key| !wanted.contains(key));
+        let holds = wanted
+            .iter()
+            .filter(|key| !(asked.contains(key) && said.contains(key)));
+        releases
+            .map(|key| (*key, false))
+            .chain(holds.map(|key| (*key, true)))
+            .collect()
+    }
+
+    /// Whether `id` is up only because the pointer kept [`NotifModel::bound`]
+    /// from putting it away: its app has [`MAX_VISIBLE_PER_APP`] newer popups
+    /// up.
+    pub(crate) fn past_cap(&self, id: u32) -> bool {
+        let Some(card) = self.card(id).filter(|card| card.is_up()) else {
+            return false;
+        };
+        let newer = self.up().take_while(|newer| newer.n.key.id != id);
+        card.n.urgency != Urgency::Critical
+            && Self::places(newer.filter(|newer| {
+                newer.n.urgency != Urgency::Critical && newer.n.app_name == card.n.app_name
+            })) >= MAX_VISIBLE_PER_APP
+    }
+
+    /// How many places `cards` take up of a limit: a closed one, which only
+    /// the pointer keeps on screen, takes none.
+    fn places<'a>(cards: impl Iterator<Item = &'a Card>) -> usize {
+        cards.filter(|card| !card.closed).count()
+    }
+
+    /// Mirror the daemon's DND flag (driven by [`Snapshot`] and `DndChanged`).
     /// Flag-only: removals for newly-suppressed cards arrive as `Suppressed`
     /// updates (→ [`NotifModel::apply_suppressed`]), so clearing here would
     /// double-handle the same transition.
@@ -687,42 +1101,144 @@ impl NotifModel {
         self.dnd = on;
     }
 
-    pub fn visible(&self) -> &[Notification] {
-        &self.visible
+    /// The popups that are up, newest first.
+    #[must_use]
+    pub fn visible(&self) -> Vec<&Notification> {
+        self.up().map(|card| &card.n).collect()
     }
 
-    pub fn history(&self) -> &[Notification] {
-        &self.history
+    /// Every live card, oldest first: what the center lists.
+    #[must_use]
+    pub fn history(&self) -> Vec<&Notification> {
+        self.cards
+            .iter()
+            .filter(|card| card.is_live())
+            .map(|card| &card.n)
+            .collect()
     }
 
+    #[must_use]
     pub fn dnd(&self) -> bool {
         self.dnd
     }
 
-    /// The one history-bound enforcer (oldest evicted first): every path
-    /// that grows `history` funnels through here so the bound can neither
-    /// drift between call sites nor degrade to O(n²) `remove(0)` loops.
-    /// Returns whether anything was evicted (the caller retires orphaned
-    /// popups in that case).
-    fn truncate_history(&mut self) -> bool {
-        let len = self.history.len();
-        if len > HISTORY_MAX {
-            self.history.drain(..len - HISTORY_MAX);
-            true
-        } else {
-            false
+    /// The cards whose popups are up, newest first.
+    pub(crate) fn up(&self) -> impl Iterator<Item = &Card> {
+        self.cards.iter().rev().filter(|card| card.is_up())
+    }
+
+    /// The first `shown` of them, to change.
+    pub(crate) fn shown_mut(&mut self, shown: usize) -> impl Iterator<Item = &mut Card> {
+        let up = self.cards.iter_mut().rev().filter(|card| card.is_up());
+        up.take(shown)
+    }
+
+    /// The card on the node `id`, whichever notification that shows by now.
+    pub(crate) fn card(&self, id: u32) -> Option<&Card> {
+        self.cards.iter().find(|card| card.n.key.id == id)
+    }
+
+    pub(crate) fn card_mut(&mut self, id: u32) -> Option<&mut Card> {
+        self.cards.iter_mut().find(|card| card.n.key.id == id)
+    }
+
+    /// The card `key` is a version of, as it is by now. `None` once it is gone,
+    /// or its id is another's.
+    pub(crate) fn find(&mut self, key: NotificationKey) -> Option<&mut Card> {
+        self.card_mut(key.id)
+            .filter(|card| key.is_version_of(card.since, card.n.key))
+    }
+
+    /// The card that word of `key`'s end is about: its own, or that of the
+    /// notification it replaced. The latter is still here if the end came
+    /// before the replacement could be read.
+    fn outdated_by(&mut self, key: NotificationKey) -> Option<&mut Card> {
+        self.card_mut(key.id).filter(|card| key.covers(card.n.key))
+    }
+
+    fn take(&mut self, id: u32) -> Option<Card> {
+        let at = self.cards.iter().position(|card| card.n.key.id == id)?;
+        Some(self.cards.remove(at))
+    }
+
+    /// Only the newest `shown` popups are on screen. One past them has no
+    /// node, so no pointer-leave will ever arrive for it and its clock must
+    /// not run unseen: it loses both, and starts afresh when it comes back.
+    pub(crate) fn settle(&mut self, shown: usize) {
+        let off_screen = self
+            .cards
+            .iter_mut()
+            .rev()
+            .filter(|card| card.is_up())
+            .skip(shown);
+        let mut unhovered = Vec::new();
+        for card in off_screen {
+            if card.hovered {
+                unhovered.push(card.n.key.id);
+            }
+            card.unhover();
+            card.timer = None;
+            if card.closed {
+                card.go(Popup::Away);
+            }
+        }
+        // The pointer no longer keeps a card past its app's cap.
+        for id in unhovered {
+            if self.past_cap(id) {
+                self.put_away(id);
+            }
+        }
+        self.drop_closed();
+    }
+
+    /// The surface showing this stack ends: no card is under the pointer any
+    /// more, so [`NotifModel::holds`] lets go of the ones it held for that.
+    /// Those still waiting to show stay held, for the next surface.
+    pub(crate) fn pointer_gone(&mut self) {
+        for card in &mut self.cards {
+            card.unhover();
         }
     }
 
-    /// Keep the first [`MAX_VISIBLE_PER_APP`] cards per app in the
-    /// newest-first order; overflow cards stay in history only.
-    fn enforce_cap(&mut self) {
-        let mut counts = std::collections::HashMap::new();
-        self.visible.retain(|n| {
-            let c = counts.entry(n.app_name.clone()).or_insert(0usize);
-            *c += 1;
-            *c <= MAX_VISIBLE_PER_APP
+    /// The surface showing this stack ended; its successor seeds afresh. What
+    /// was up pops up again with that seed, and what was put away or hidden
+    /// must be remembered, or it would too. So does what was acted on, if it is
+    /// still there: word of a lost action no longer finds its card.
+    pub(crate) fn surface_ended(&mut self) {
+        let acted = |popup| matches!(popup, Popup::Dismissed { acted: true, .. });
+        self.cards
+            .retain(|card| !card.is_up() && !acted(card.popup));
+        // Nor will the end of its pause reach a card that comes back.
+        for card in &mut self.cards {
+            card.rested();
+        }
+    }
+
+    /// Enforce both bounds: [`MAX_NOTIFICATIONS`] cards (oldest dropped first,
+    /// popup and all) and [`MAX_VISIBLE_PER_APP`] popups per app. A card
+    /// under the pointer is being read and stays past its cap; it goes soon
+    /// after the pointer does ([`NotifModel::past_cap`]).
+    fn bound(&mut self) {
+        let mut over = Self::places(self.cards.iter()).saturating_sub(MAX_NOTIFICATIONS);
+        self.cards.retain(|card| {
+            let dropped = over > 0 && !card.closed;
+            over -= usize::from(dropped);
+            !dropped
         });
+        let pushed_off: Vec<u32> = self
+            .up()
+            .filter(|card| !card.hovered && self.past_cap(card.n.key.id))
+            .map(|card| card.n.key.id)
+            .collect();
+        for id in pushed_off {
+            self.put_away(id);
+        }
+        self.drop_closed();
+    }
+
+    /// A closed card exists only as a popup still up.
+    fn drop_closed(&mut self) {
+        self.cards.retain(|card| !card.closed || card.is_up());
     }
 }
 
@@ -734,9 +1250,9 @@ impl NotifModel {
 #[doc(hidden)]
 pub fn mk_test_notification(app: &str, id: u32) -> Notification {
     Notification {
-        id,
+        key: test_key(id),
         app_name: app.into(),
-        icon: IconSource::None,
+        icon: Icon::default(),
         summary: format!("summary {id}"),
         body: "body".into(),
         actions: vec![NotificationAction {
@@ -753,12 +1269,163 @@ pub fn mk_test_notification(app: &str, id: u32) -> Notification {
     }
 }
 
+/// The key of [`mk_test_notification`]'s card `id`. One "sent again" has a
+/// later `seq`.
+#[doc(hidden)]
+#[must_use]
+pub fn test_key(id: u32) -> NotificationKey {
+    NotificationKey {
+        id,
+        ..NotificationKey::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn mk(app: &str, id: u32) -> Notification {
         mk_test_notification(app, id)
+    }
+
+    fn k(id: u32) -> NotificationKey {
+        test_key(id)
+    }
+
+    /// The daemon's own store, and a stack fed each change as the daemon
+    /// signals it, next to one that is given the whole set after each (as a
+    /// reconnect would): whatever happens, both show the same cards.
+    ///
+    /// Mutation checks: have `apply_added` push its card on top, or not go through
+    /// `Card::succeed`; forget there that a card was dismissed.
+    #[test]
+    fn a_stack_told_of_each_change_shows_what_a_reseeded_one_does() {
+        use icedtea_notifications::store::{Change, Request, Store};
+        fn hear(told: &mut NotifModel, store: &Store, change: Change) {
+            match change {
+                Change::Added(key) => told.apply_added(store.active_one(key).expect("live")),
+                Change::Closed(key, _) => told.apply_closed(key),
+                Change::Suppressed(key) => told.apply_suppressed(key),
+                Change::DndChanged(on) => told.set_dnd(on),
+                Change::ActionInvoked(..) => {}
+            }
+        }
+        for seed in 1..=300u64 {
+            let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut pick = |below: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                random % below
+            };
+            let mut store = Store::with_instance(MAX_NOTIFICATIONS, 1);
+            let (mut told, mut reseeded) = (NotifModel::default(), NotifModel::default());
+            let mut now = 1_000;
+            let mut log = Vec::new();
+            for _ in 0..60 {
+                // Often no time at all passes, and now and then the clock is
+                // set back.
+                now = match pick(10) {
+                    0..4 => now,
+                    9 => now - 5,
+                    _ => now + pick(50),
+                };
+                let live = store.live();
+                let one = (!live.is_empty()).then(|| live[pick(live.len() as u64) as usize]);
+                let changes = match (pick(10), one) {
+                    (0..5, _) => {
+                        let replaces = one.filter(|_| pick(2) == 0).map_or(0, |key| key.id);
+                        let request = Request {
+                            app_name: ["chat", "mail"][pick(2) as usize].into(),
+                            // Mostly the same words again.
+                            summary: ["same", "same", "other"][pick(3) as usize].into(),
+                            urgency: match pick(5) {
+                                0 => Urgency::Critical,
+                                _ => Urgency::Normal,
+                            },
+                            ..Request::default()
+                        };
+                        store.notify(request, replaces, now).1
+                    }
+                    (5, Some(key)) => {
+                        // By its app; or by the user, while what was read of
+                        // the daemon before that is still on its way, or what
+                        // its app or another one put there before the daemon
+                        // heard.
+                        let card = told.card(key.id).filter(|card| card.is_up());
+                        if let Some(n) = card.map(|card| card.n.clone()) {
+                            log.push(format!("dismiss {key:?}"));
+                            told.dismiss(key);
+                            for _ in 0..pick(3) {
+                                if pick(2) == 0 {
+                                    let active = store.active();
+                                    told.seed(store.dnd(), active, &store.suppressed());
+                                } else {
+                                    told.apply_added(n.clone());
+                                }
+                                let shows = |cards: Vec<&Notification>| {
+                                    cards.iter().any(|card| card.key == key)
+                                };
+                                let back = shows(told.visible()) || shows(told.history());
+                                assert!(!back, "seed {seed}: {log:#?}");
+                            }
+                            for _ in 0..pick(3) {
+                                let same = pick(3) > 0;
+                                let request = Request {
+                                    app_name: if same { &n.app_name } else { "bank" }.into(),
+                                    ..Request::default()
+                                };
+                                let (_, changes) = store.notify(request, key.id, now);
+                                log.push(format!("updated: {changes:?}"));
+                                for change in changes {
+                                    hear(&mut told, &store, change);
+                                }
+                            }
+                            let (last, closed) = store.dismiss(key);
+                            // Word of it may come before the answer, or after.
+                            let answer = |told: &mut NotifModel| told.apply_closed(last);
+                            if pick(2) == 0 {
+                                answer(&mut told);
+                            }
+                            if let Some(change) = closed {
+                                hear(&mut told, &store, change);
+                            }
+                            answer(&mut told);
+                            Vec::new()
+                        } else {
+                            let closed = store.close(key, CloseReason::Dismissed);
+                            closed.into_iter().collect()
+                        }
+                    }
+                    (6 | 7, _) => {
+                        // A popup's own time runs out, on both.
+                        let up = ids(&told.visible());
+                        if !up.is_empty() {
+                            let id = up[pick(up.len() as u64) as usize];
+                            log.push(format!("time out {id}"));
+                            told.put_away(id);
+                            reseeded.put_away(id);
+                        }
+                        Vec::new()
+                    }
+                    _ => store.set_dnd(!store.dnd(), now),
+                };
+                log.push(format!("{changes:?}"));
+                for change in changes {
+                    hear(&mut told, &store, change);
+                }
+                let reseed = |model: &mut NotifModel| {
+                    model.seed(store.dnd(), store.active(), &store.suppressed());
+                };
+                reseed(&mut reseeded);
+                assert_eq!(told.visible(), reseeded.visible(), "seed {seed}: {log:#?}");
+                assert_eq!(told.dismissed(), [], "all confirmed; seed {seed}: {log:#?}");
+                // One that reconnects now and then is no different.
+                if pick(8) == 0 {
+                    reseed(&mut told);
+                }
+            }
+        }
     }
 
     #[test]
@@ -768,14 +1435,71 @@ mod tests {
             m.apply_added(mk("chat", i));
         }
         assert_eq!(m.visible().len(), 3);
-        assert_eq!(m.visible()[0].id, 4);
+        assert_eq!(m.visible()[0].key.id, 4);
+    }
+
+    fn critical(app: &str, id: u32) -> Notification {
+        Notification {
+            urgency: Urgency::Critical,
+            ..mk(app, id)
+        }
+    }
+
+    fn ids(cards: &[&Notification]) -> Vec<u32> {
+        cards.iter().map(|n| n.key.id).collect()
+    }
+
+    /// Mutation check: drop the `Critical` arm of `bound` and the alert goes.
+    #[test]
+    fn a_critical_card_is_outside_the_per_app_cap() {
+        let mut m = NotifModel::default();
+        m.apply_added(critical("power", 1));
+        for id in 2..=5 {
+            m.apply_added(mk("power", id));
+        }
+        assert_eq!(ids(&m.visible()), vec![5, 4, 3, 1]);
+        // Nor does it take a slot from the app's other cards.
+        let mut m = NotifModel::default();
+        m.apply_snapshot(vec![
+            mk("chat", 1),
+            mk("chat", 2),
+            mk("chat", 3),
+            critical("chat", 4),
+        ]);
+        assert_eq!(ids(&m.visible()), vec![4, 3, 2, 1]);
+    }
+
+    /// Mutation check: have `bound` leave a pushed-off card up but unlisted
+    /// (or `apply_snapshot` ignore `seen`) and 1 and 2 pop up.
+    #[test]
+    fn a_popup_pushed_off_by_the_cap_does_not_resurface() {
+        let mut m = NotifModel::default();
+        for id in 1..=5 {
+            m.apply_added(mk("chat", id));
+        }
+        for id in 3..=5 {
+            m.put_away(id);
+        }
+        assert!(m.visible().is_empty(), "a freed slot brings nothing back");
+        m.apply_snapshot((1..=5).map(|id| mk("chat", id)).collect());
+        assert!(m.visible().is_empty(), "nor does a reseed");
+        assert_eq!(m.history().len(), 5, "all five stay in the center");
+    }
+
+    #[test]
+    fn a_duplicate_id_in_a_snapshot_is_one_card() {
+        let mut m = NotifModel::default();
+        m.apply_snapshot(vec![mk("chat", 1), mk("chat", 1)]);
+        assert_eq!(m.visible().len(), 1);
+        m.apply_closed(k(1));
+        assert!(m.history().is_empty());
     }
 
     #[test]
     fn closed_removes_from_stack_and_center() {
         let mut m = NotifModel::default();
         m.apply_added(mk("mail", 1));
-        m.apply_closed(1);
+        m.apply_closed(k(1));
         assert!(m.visible().is_empty());
         assert!(m.history().is_empty());
     }
@@ -796,7 +1520,7 @@ mod tests {
         m.set_dnd(true);
         // Flag-only: the card stays until the daemon's Suppressed update.
         assert_eq!(m.visible().len(), 1);
-        m.apply_suppressed(1);
+        m.apply_suppressed(k(1));
         assert!(m.visible().is_empty());
         // ...but the center entry survives the suppression.
         assert_eq!(m.history().len(), 1);
@@ -814,8 +1538,8 @@ mod tests {
         let mut crit = mk("alert", 9);
         crit.urgency = Urgency::Critical;
         m.apply_snapshot(vec![crit, mk("mail", 10)]);
-        assert!(m.visible().iter().any(|n| n.id == 9));
-        assert!(!m.visible().iter().any(|n| n.id == 10));
+        assert!(m.visible().iter().any(|n| n.key.id == 9));
+        assert!(!m.visible().iter().any(|n| n.key.id == 10));
     }
 
     #[test]
@@ -831,7 +1555,7 @@ mod tests {
         assert_eq!(m.history().len(), 1);
         assert_eq!(m.visible()[0].summary, "50%");
         // A later close removes the single card, not "both at once".
-        m.apply_closed(3);
+        m.apply_closed(k(3));
         assert!(m.visible().is_empty() && m.history().is_empty());
     }
 
@@ -855,10 +1579,12 @@ mod tests {
         // from the snake_case fn, but the test pins both spellings
         // literally rather than reimplementing the convention.
         for (member, method) in [
-            (GET_ACTIVE_MEMBER, "fn get_active"),
             (GET_HISTORY_MEMBER, "fn get_history"),
             (INVOKE_ACTION_MEMBER, "fn invoke_action"),
-            (GET_DND_MEMBER, "fn get_do_not_disturb"),
+            (GET_NOTIFICATION_MEMBER, "fn get_notification"),
+            (GET_STATE_MEMBER, "fn get_state"),
+            (DISMISS_MEMBER, "fn dismiss"),
+            (HOLD_EXPIRY_MEMBER, "fn hold_expiry"),
             (SET_DND_MEMBER, "fn set_do_not_disturb"),
         ] {
             assert!(
@@ -868,18 +1594,6 @@ mod tests {
         }
     }
 
-    /// `CloseNotification` is the odd one out: it lives on the *standard*
-    /// interface (`StdInterface::close_notification`), not the icedtea
-    /// extension one.
-    #[test]
-    fn close_member_matches_the_standard_interface() {
-        assert_eq!(CLOSE_NOTIFICATION_MEMBER, "CloseNotification");
-        assert!(
-            DAEMON_SERVICE.contains("fn close_notification"),
-            "daemon lost StdInterface::close_notification"
-        );
-    }
-
     /// Pins the signal members against `service.rs`'s `emit`: the shorthand
     /// `Added`/`Closed`/`DndChanged` from the plan is NOT what crosses the
     /// bus.
@@ -887,9 +1601,7 @@ mod tests {
     fn signal_members_match_the_daemon_emitter() {
         for member in [
             NOTIFICATION_ADDED_MEMBER,
-            NOTIFICATION_CLOSED_MEMBER,
             NOTIFICATION_REMOVED_MEMBER,
-            ACTION_INVOKED_MEMBER,
             DND_CHANGED_MEMBER,
         ] {
             assert!(
@@ -908,8 +1620,41 @@ mod tests {
         assert_eq!(m.history().len(), 5);
         assert!(m.visible().iter().all(|n| n.app_name == "chat"));
         // Newest three survive, oldest two are center-only.
-        let ids: Vec<u32> = m.visible().iter().map(|n| n.id).collect();
+        let ids: Vec<u32> = m.visible().iter().map(|n| n.key.id).collect();
         assert_eq!(ids, vec![4, 3, 2]);
+    }
+
+    /// What the pointer or DND keeps of a daemon that is gone is older than
+    /// all that the next one sends, however far the old one had counted.
+    ///
+    /// Mutation check: have `insert` compare `seq` alone, or drop either
+    /// place that sets `instance`.
+    #[test]
+    fn a_restarted_daemons_cards_are_newer_than_the_old_ones() {
+        let sent = |instance, seq, id| {
+            let mut n = mk(&format!("app{id}"), id);
+            n.key = NotificationKey { instance, seq, id };
+            n
+        };
+        let ids = |m: &NotifModel| -> Vec<u32> { m.visible().iter().map(|n| n.key.id).collect() };
+        for restarted in [9, 1] {
+            let mut m = NotifModel::default();
+            m.apply_added(sent(5, 900, 1));
+            m.card_mut(1).expect("up").hovered = true;
+            m.apply_expired(sent(5, 900, 1).key);
+            m.apply_snapshot(vec![sent(restarted, 1, 2), sent(restarted, 2, 3)]);
+            assert_eq!(ids(&m), [3, 2, 1]);
+            m.apply_added(sent(restarted, 3, 4));
+            assert_eq!(ids(&m), [4, 3, 2, 1]);
+            // With nothing there at first.
+            let mut m = NotifModel::default();
+            m.apply_added(sent(5, 900, 1));
+            m.card_mut(1).expect("up").hovered = true;
+            m.apply_expired(sent(5, 900, 1).key);
+            m.apply_snapshot(Vec::new());
+            m.apply_added(sent(restarted, 1, 2));
+            assert_eq!(ids(&m), [2, 1]);
+        }
     }
 
     #[test]
@@ -920,20 +1665,64 @@ mod tests {
         }
         m.apply_added(mk("mail", 10));
         assert_eq!(m.visible().len(), 4);
-        assert_eq!(m.visible()[0].id, 10);
+        assert_eq!(m.visible()[0].key.id, 10);
     }
 
     #[test]
     fn snapshot_seeds_newest_first_and_respects_dnd() {
         let mut m = NotifModel::default();
         m.apply_snapshot(vec![mk("mail", 1), mk("mail", 2)]);
-        assert_eq!(m.visible()[0].id, 2);
+        assert_eq!(m.visible()[0].key.id, 2);
 
         let mut d = NotifModel::default();
         d.set_dnd(true);
         d.apply_snapshot(vec![mk("mail", 1)]);
         assert!(d.visible().is_empty());
         assert_eq!(d.history().len(), 1);
+    }
+
+    /// Mutation check: have `apply_snapshot` not look at `hovered`.
+    #[test]
+    fn a_card_the_snapshot_lacks_stays_under_the_pointer() {
+        let mut critical = mk("power", 2);
+        critical.urgency = Urgency::Critical;
+        for dnd in [false, true] {
+            let mut m = NotifModel::default();
+            m.apply_snapshot(vec![mk("mail", 1), critical.clone(), mk("chat", 3)]);
+            m.set_dnd(dnd);
+            m.card_mut(2).expect("up").hovered = true;
+            m.apply_snapshot(Vec::new());
+            let up: Vec<u32> = m.visible().iter().map(|n| n.key.id).collect();
+            assert_eq!(up, [2], "dnd: {dnd}");
+            assert!(m.card(2).expect("lingers").is_closed());
+            m.pointer_left(2);
+            assert!(m.visible().is_empty() && m.card(2).is_none());
+        }
+    }
+
+    /// Mutation check: have `places` count every card.
+    #[test]
+    fn a_closed_card_under_the_pointer_takes_no_place() {
+        let up = |m: &NotifModel| -> Vec<u32> { m.visible().iter().map(|n| n.key.id).collect() };
+        let mut m = NotifModel::default();
+        m.apply_snapshot((1..=3).map(|id| mk("chat", id)).collect());
+        for id in [1, 3] {
+            m.card_mut(id).expect("up").hovered = true;
+        }
+        m.apply_snapshot([1, 2, 4].map(|id| mk("chat", id)).to_vec());
+        assert_eq!(up(&m), [4, 3, 2, 1]);
+        m.pointer_left(1);
+        assert_eq!(up(&m), [4, 3, 2, 1], "nor once the pointer has left");
+        m.pointer_left(3);
+        assert_eq!(up(&m), [4, 2, 1]);
+
+        let last = MAX_NOTIFICATIONS as u32;
+        let mut m = NotifModel::default();
+        m.apply_snapshot(vec![mk("mail", last + 1)]);
+        m.card_mut(last + 1).expect("up").hovered = true;
+        m.apply_snapshot((1..=last).map(|id| mk("chat", id)).collect());
+        assert!(m.card(last + 1).expect("lingers").is_closed());
+        assert_eq!(m.history().len(), MAX_NOTIFICATIONS);
     }
 
     #[test]
@@ -944,7 +1733,7 @@ mod tests {
         // The popup-storm guard holds on the re-seed path too: deleting
         // `enforce_cap()` from `apply_snapshot` must break this test.
         assert_eq!(m.visible().len(), 3);
-        let ids: Vec<u32> = m.visible().iter().map(|n| n.id).collect();
+        let ids: Vec<u32> = m.visible().iter().map(|n| n.key.id).collect();
         assert_eq!(ids, vec![4, 3, 2]);
         assert_eq!(m.history().len(), 5);
     }
@@ -952,12 +1741,12 @@ mod tests {
     #[test]
     fn history_never_exceeds_the_daemon_ring_bound() {
         let mut m = NotifModel::default();
-        for i in 0..(HISTORY_MAX + 50) {
+        for i in 0..(MAX_NOTIFICATIONS + 50) {
             m.apply_added(mk("spam", i as u32));
         }
-        assert_eq!(m.history().len(), HISTORY_MAX);
+        assert_eq!(m.history().len(), MAX_NOTIFICATIONS);
         // Oldest evicted first: the survivors are the newest cards.
-        assert_eq!(m.history()[0].id, 50);
+        assert_eq!(m.history()[0].key.id, 50);
     }
 
     #[test]
@@ -969,308 +1758,121 @@ mod tests {
         assert_eq!(m.visible().len(), 3);
         // A cross-app flood ages the `chat` cards out of history: their
         // popups must retire too, keeping visible a subset of history.
-        for i in 0..HISTORY_MAX {
+        for i in 0..MAX_NOTIFICATIONS {
             m.apply_added(mk("mail", 1000 + i as u32));
         }
-        assert_eq!(m.history().len(), HISTORY_MAX);
+        assert_eq!(m.history().len(), MAX_NOTIFICATIONS);
         assert!(!m.visible().iter().any(|n| n.app_name == "chat"));
-        let live: std::collections::HashSet<u32> = m.history().iter().map(|n| n.id).collect();
-        assert!(m.visible().iter().all(|n| live.contains(&n.id)));
+        let live: std::collections::HashSet<u32> = m.history().iter().map(|n| n.key.id).collect();
+        assert!(m.visible().iter().all(|n| live.contains(&n.key.id)));
     }
 
     #[test]
     fn snapshot_truncates_history_to_the_daemon_ring_bound() {
         let mut m = NotifModel::default();
-        let seed: Vec<Notification> = (0..HISTORY_MAX + 50)
+        let seed: Vec<Notification> = (0..MAX_NOTIFICATIONS + 50)
             .map(|i| mk("chat", i as u32))
             .collect();
         m.apply_snapshot(seed);
         // Deleting the `drain(..drop)` block (or draining the newest end)
         // must break this test: a reconnect re-seed is the balloon path.
-        assert_eq!(m.history().len(), HISTORY_MAX);
-        assert_eq!(m.history()[0].id, 50);
+        assert_eq!(m.history().len(), MAX_NOTIFICATIONS);
+        assert_eq!(m.history()[0].key.id, 50);
+
+        // The oldest are those sent longest ago, wherever the set has them.
+        let mut seed: Vec<Notification> = (0..=MAX_NOTIFICATIONS as u32)
+            .map(|i| mk("chat", i))
+            .collect();
+        seed[0].key.seq = 1;
+        m.apply_snapshot(seed);
+        assert_eq!(m.visible()[0].key.id, 0);
+        assert_eq!(m.history()[0].key.id, 2);
     }
 
-    /// `HISTORY_MAX` mirrors the daemon's closed-ring bound by value — the
-    /// coupling is deliberate (the shell's live-set history never needs more
-    /// than the daemon remembers), and this pin breaks the moment the daemon
-    /// bumps its ring without updating the client.
-    #[test]
-    fn history_bound_matches_the_daemon_ring() {
-        const DAEMON_STORE: &str = include_str!("../../notifications/src/store.rs");
-        assert!(
-            DAEMON_STORE.contains(&format!("pub const HISTORY_MAX: usize = {HISTORY_MAX};")),
-            "daemon HISTORY_MAX drifted from the client's {HISTORY_MAX}"
-        );
-    }
-
-    /// The signal decoders, driven with real `Message::signal` bodies (no
-    /// bus needed): the 1-tuple struct form the daemon emits, the bare-value
-    /// fallback, and a malformed body that must degrade to `None` — never a
-    /// panic on the worker thread. Every decoder test builds through this
-    /// one helper so a bus-shape or assertion-style change edits one place.
-    fn signal_msg<T>(iface: &str, member: &str, body: &T) -> zbus::message::Message
+    fn heard<T>(iface: &str, member: &str, body: &T) -> Option<NotifUpdate>
     where
         T: serde::Serialize + zbus::zvariant::Type,
     {
-        zbus::message::Message::signal(NOTIF_PATH, iface, member)
-            .expect("test signal builds")
-            .build(body)
-            .expect("test body serializes")
+        let signal = zbus::message::Message::signal(NOTIF_PATH, iface, member);
+        let signal = signal.expect("test signal builds").build(body);
+        classify(&signal.expect("test body serializes"))
     }
 
-    fn signal_body<T>(iface: &str, member: &str, body: &T) -> zbus::message::Body
-    where
-        T: serde::Serialize + zbus::zvariant::Type,
-    {
-        signal_msg(iface, member, body).body()
-    }
-
-    /// A classified message stamped with a sender, like the bus would stamp
-    /// it: `classify` authenticates the sender, so tests must set one.
-    fn signal_from<T>(sender: &str, iface: &str, member: &str, body: &T) -> zbus::message::Message
-    where
-        T: serde::Serialize + zbus::zvariant::Type,
-    {
-        zbus::message::Message::signal(NOTIF_PATH, iface, member)
-            .expect("test signal builds")
-            .sender(sender)
-            .expect("test sender sets")
-            .build(body)
-            .expect("test body serializes")
-    }
-
-    fn owner() -> zbus::names::OwnedUniqueName {
-        ":1.42".try_into().expect("test owner parses")
-    }
-
-    const BUS_DAEMON: &str = "org.freedesktop.DBus";
-
-    #[test]
-    fn decode_accepts_tuple_and_bare_id_forms() {
-        assert_eq!(
-            decode_id(&signal_body(
-                ICEDTEA_IFACE,
-                NOTIFICATION_ADDED_MEMBER,
-                &(7u32,)
-            )),
-            Some(7)
-        );
-        let bare = signal_body(ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &7u32);
-        assert_eq!(decode_id(&bare), Some(7));
-        // The bare-value fallback is per-decoder: prove it for `bool` too,
-        // not just `u32`.
-        let bare_bool = signal_body(ICEDTEA_IFACE, DND_CHANGED_MEMBER, &true);
-        assert_eq!(decode_bool(&bare_bool), Some(true));
-    }
-
-    #[test]
-    fn decode_drops_malformed_bodies_without_panic() {
-        let wrong_shape = signal_body(ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &("not-an-id",));
-        assert_eq!(decode_id(&wrong_shape), None);
-        assert_eq!(decode_bool(&wrong_shape), None);
-        assert_eq!(decode_closed(&wrong_shape), None);
-        assert_eq!(decode_removed(&wrong_shape), None);
-        assert_eq!(decode_action(&wrong_shape), None);
-        // A reasoned close still decodes; an Undefined reason is suppression.
-        let closed = signal_body(STANDARD_IFACE, NOTIFICATION_CLOSED_MEMBER, &(4u32, 1u32));
-        assert_eq!(decode_closed(&closed), Some(4));
-        let suppressed = signal_body(
-            ICEDTEA_IFACE,
-            NOTIFICATION_REMOVED_MEMBER,
-            &(5u32, CloseReason::Undefined),
-        );
-        assert_eq!(decode_removed(&suppressed), Some((5, true)));
-        let really_closed = signal_body(
-            ICEDTEA_IFACE,
-            NOTIFICATION_REMOVED_MEMBER,
-            &(6u32, CloseReason::Expired),
-        );
-        assert_eq!(decode_removed(&really_closed), Some((6, false)));
-        // Actions decode id+key together; a dropped key kills the click.
-        let action = signal_body(
-            STANDARD_IFACE,
-            ACTION_INVOKED_MEMBER,
-            &(7u32, "default".to_string()),
-        );
-        assert_eq!(decode_action(&action), Some((7, "default".to_string())));
-    }
-
-    /// `classify` is the worker's whole dispatch decision, pure: every arm
-    /// below drives it with stamped `Message::signal` messages and no bus.
-    /// Gutting any arm (the plan's deletion gate) must break its test.
+    /// What becomes of each signal. Gutting any arm must break this.
     #[test]
     fn classify_forwards_daemon_signals() {
-        let o = owner();
-        let added = signal_from(":1.42", ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &(7u32,));
+        let key = NotificationKey {
+            instance: 1,
+            seq: 2,
+            id: 3,
+        };
         assert_eq!(
-            classify(&added, &o),
-            SignalAction::Forward(NotifUpdate::Added(7))
+            heard(ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &(key,)),
+            Some(NotifUpdate::Added(key))
         );
-
-        let suppressed = signal_from(
-            ":1.42",
-            ICEDTEA_IFACE,
-            NOTIFICATION_REMOVED_MEMBER,
-            &(5u32, CloseReason::Undefined),
-        );
+        for (reason, update) in [
+            (CloseReason::Undefined, NotifUpdate::Suppressed(key)),
+            (CloseReason::Expired, NotifUpdate::Expired(key)),
+            (CloseReason::Dismissed, NotifUpdate::Removed(key)),
+            (CloseReason::ClosedByRequest, NotifUpdate::Removed(key)),
+        ] {
+            assert_eq!(
+                heard(ICEDTEA_IFACE, NOTIFICATION_REMOVED_MEMBER, &(key, reason)),
+                Some(update)
+            );
+        }
         assert_eq!(
-            classify(&suppressed, &o),
-            SignalAction::Forward(NotifUpdate::Suppressed(5))
-        );
-
-        let closed = signal_from(
-            ":1.42",
-            STANDARD_IFACE,
-            NOTIFICATION_CLOSED_MEMBER,
-            &(4u32, 1u32),
-        );
-        assert_eq!(
-            classify(&closed, &o),
-            SignalAction::Forward(NotifUpdate::Removed(4))
-        );
-
-        // A reasoned close on the icedtea interface is a real close, not a
-        // suppression: gutting the `else` arm must break this test.
-        let reasoned = signal_from(
-            ":1.42",
-            ICEDTEA_IFACE,
-            NOTIFICATION_REMOVED_MEMBER,
-            &(6u32, CloseReason::Expired),
-        );
-        assert_eq!(
-            classify(&reasoned, &o),
-            SignalAction::Forward(NotifUpdate::Removed(6))
-        );
-
-        let action = signal_from(
-            ":1.42",
-            STANDARD_IFACE,
-            ACTION_INVOKED_MEMBER,
-            &(7u32, "default".to_string()),
-        );
-        assert_eq!(
-            classify(&action, &o),
-            SignalAction::Forward(NotifUpdate::ActionInvoked {
-                id: 7,
-                key: "default".to_string()
-            })
-        );
-
-        let dnd = signal_from(":1.42", ICEDTEA_IFACE, DND_CHANGED_MEMBER, &(true,));
-        assert_eq!(
-            classify(&dnd, &o),
-            SignalAction::Forward(NotifUpdate::DndChanged(true))
+            heard(ICEDTEA_IFACE, DND_CHANGED_MEMBER, &(true,)),
+            Some(NotifUpdate::DndChanged(true))
         );
     }
 
     #[test]
-    fn classify_drops_impostors_and_unknown_members() {
-        let o = owner();
-        // Same path and member, wrong sender: a hostile peer's spoof.
-        let spoof = signal_from(":9.99", ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &(7u32,));
-        assert_eq!(classify(&spoof, &o), SignalAction::Drop);
-        // Right sender, wrong interface.
-        let wrong_iface = signal_from(
-            ":1.42",
-            "org.example.Evil",
-            NOTIFICATION_ADDED_MEMBER,
-            &(7u32,),
-        );
-        assert_eq!(classify(&wrong_iface, &o), SignalAction::Drop);
-        // No sender at all (never happens on a real bus, must still drop).
-        let nosender = signal_msg(ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &(7u32,));
-        assert_eq!(classify(&nosender, &o), SignalAction::Drop);
-        // Unknown member from the real daemon: visible drop, not silent.
-        let unknown = signal_from(":1.42", ICEDTEA_IFACE, "SomethingNew", &(7u32,));
-        assert_eq!(classify(&unknown, &o), SignalAction::Drop);
+    fn classify_drops_what_it_does_not_know() {
+        // What the standard interface says is for the apps.
+        let standard = "org.freedesktop.Notifications";
+        assert_eq!(heard(standard, "NotificationClosed", &(4u32, 2u32)), None);
+        assert_eq!(heard(standard, NOTIFICATION_ADDED_MEMBER, &(k(7),)), None);
+        assert_eq!(heard(ICEDTEA_IFACE, "SomethingNew", &(k(7),)), None);
         // Malformed body on a known member: drop, never panic.
-        let malformed = signal_from(":1.42", ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &("x",));
-        assert_eq!(classify(&malformed, &o), SignalAction::Drop);
-    }
-
-    #[test]
-    fn classify_reconnects_only_on_bus_authenticated_owner_change() {
-        let o = owner();
-        // Genuine restart: bus daemon reports our name moved owners.
-        let changed = signal_from(
-            BUS_DAEMON,
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &(
-                NOTIF_BUS_NAME.to_string(),
-                ":1.10".to_string(),
-                ":1.11".to_string(),
-            ),
-        );
-        assert_eq!(classify(&changed, &o), SignalAction::Reconnect);
-        // Someone else's name churn is none of our business.
-        let other = signal_from(
-            BUS_DAEMON,
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &(
-                "org.example.Other".to_string(),
-                ":1.10".to_string(),
-                ":1.11".to_string(),
-            ),
-        );
-        assert_eq!(classify(&other, &o), SignalAction::Drop);
-        // Same-named signal from a non-bus sender: dropped, never obeyed.
-        let forged = signal_from(
-            ":9.99",
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &(
-                NOTIF_BUS_NAME.to_string(),
-                ":1.10".to_string(),
-                ":1.11".to_string(),
-            ),
-        );
-        assert_eq!(classify(&forged, &o), SignalAction::Drop);
-        // Undecodable body from the bus itself: fail closed (reconnect and
-        // re-resolve) rather than idle on a possibly-stale pin.
-        let garbled = signal_from(
-            BUS_DAEMON,
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &("x",),
-        );
-        assert_eq!(classify(&garbled, &o), SignalAction::Reconnect);
-    }
-
-    #[test]
-    fn backoff_resets_after_a_healthy_run_and_caps_at_30s() {
-        use std::time::Duration;
         assert_eq!(
-            next_backoff(Duration::from_secs(61), Duration::from_secs(16)),
-            Duration::from_secs(1)
+            heard(ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &("x",)),
+            None
         );
         assert_eq!(
-            next_backoff(Duration::from_secs(0), Duration::from_secs(16)),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            next_backoff(Duration::from_secs(0), Duration::from_secs(1)),
-            Duration::from_secs(2)
-        );
-        // Exactly 60s is not "healthy": strict `>` keeps the backoff.
-        assert_eq!(
-            next_backoff(Duration::from_secs(60), Duration::from_secs(8)),
-            Duration::from_secs(16)
+            heard(ICEDTEA_IFACE, NOTIFICATION_REMOVED_MEMBER, &(k(7),)),
+            None
         );
     }
 
+    /// Mutation check: have `outdated_by` go by the id alone, or by the whole
+    /// key (and what a replacement that came and went replaced stays up).
     #[test]
-    fn mock_records_writes_and_stubs_reads() {
-        let mock = MockNotifier::with_active(vec![mk("mail", 7)]);
-        assert_eq!(mock.get_active().expect("stubbed").len(), 1);
-        mock.invoke_action(7, "default");
-        mock.close_notification(7);
-        mock.set_dnd(true);
-        assert_eq!(mock.invoked(), vec![(7, "default".to_string())]);
-        assert_eq!(mock.closed(), vec![7]);
-        assert_eq!(mock.get_dnd(), Some(true));
-        assert_eq!(mock.dnd_sets(), vec![true]);
+    fn word_of_a_cards_end_is_about_it_or_the_one_it_replaced_and_no_other() {
+        let at = |instance, seq| NotificationKey {
+            instance,
+            seq,
+            id: 7,
+        };
+        let ends: [fn(&mut NotifModel, NotificationKey); 3] = [
+            NotifModel::apply_closed,
+            NotifModel::apply_expired,
+            NotifModel::apply_suppressed,
+        ];
+        for end in ends {
+            for (key, over) in [
+                (at(0, 4), false),
+                (at(1, 5), false),
+                (at(0, 5), true),
+                (at(0, 6), true),
+            ] {
+                let mut m = NotifModel::default();
+                let mut card = mk("mail", 7);
+                card.key = at(0, 5);
+                m.apply_added(card);
+                end(&mut m, key);
+                assert_eq!(m.visible().is_empty(), over, "{key:?}");
+            }
+        }
     }
 }

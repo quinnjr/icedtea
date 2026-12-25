@@ -54,6 +54,12 @@ pub enum CompositorUpdate {
     SwitchToggled {
         lid_closed: bool,
     },
+    /// The screen was locked, by whomever.
+    Locked,
+    /// Whether what has the keyboard holds back the shortcuts.
+    ShortcutsInhibited(bool),
+    /// A window or the desktop was pressed.
+    PressedOutside,
 }
 
 impl TaskbarModel {
@@ -88,6 +94,10 @@ impl TaskbarModel {
             CompositorUpdate::GestureBegan => self.gesture_active = true,
             CompositorUpdate::GestureEnded => self.gesture_active = false,
             CompositorUpdate::SwitchToggled { lid_closed } => self.lid_closed = lid_closed,
+            // The panel's: see its `update`.
+            CompositorUpdate::Locked
+            | CompositorUpdate::ShortcutsInhibited(_)
+            | CompositorUpdate::PressedOutside => {}
         }
     }
 }

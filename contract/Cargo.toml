@@ -2,9 +2,11 @@
 name = "icedtea-contract"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rustix = { version = "1", features = ["time"] }
 serde.workspace = true
 zvariant = { version = "5", features = ["option-as-array"] }
 

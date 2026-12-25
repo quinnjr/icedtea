@@ -236,6 +236,12 @@ pub enum IconRef {
         /// Icon name.
         name: Rc<str>,
     },
+    /// An icon file, in its own colours unless it is a symbolic one. No CSS
+    /// function makes this: it is what an app's absolute `Icon=` path is.
+    File {
+        /// Where it is.
+        path: Rc<std::path::Path>,
+    },
     /// `-gtk-recolor(url, palette?)`.
     Recolor {
         /// Source URL.

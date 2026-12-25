@@ -438,7 +438,7 @@ pub fn header_bar<Msg: Clone + 'static>() -> View<Msg> {
 pub trait HeaderBarExt<Msg>: Sized {
     /// `GtkHeaderBar:title`.
     fn title(self, text: &str) -> Self;
-    /// `GtkHeaderBar:subtitle` (GTK 3; kept for the CSS-node shape only).
+    /// `GtkHeaderBar:subtitle` (GTK 3's), under the title.
     fn subtitle(self, text: &str) -> Self;
     /// `GtkHeaderBar:title-widget`.
     fn title_widget(self, view: View<Msg>) -> Self;
@@ -1045,6 +1045,13 @@ impl<Msg: Clone + 'static> View<Msg> {
         self.on(EventKind::FocusOut, Handler::Unit(msg))
     }
 
+    /// The pointer entered (`true`) or left (`false`) this node or anything
+    /// inside it.
+    #[must_use]
+    pub fn on_hover(self, f: impl Fn(bool) -> Msg + 'static) -> Self {
+        self.on(EventKind::Hover, Handler::Bool(Rc::new(f)))
+    }
+
     /// A toggle/check/switch changed state.
     #[must_use]
     pub fn on_toggle(self, f: impl Fn(bool) -> Msg + 'static) -> Self {
@@ -1268,7 +1275,9 @@ pub use crate::widgets::level_bar::{LevelBarExt, level_bar};
 pub use crate::widgets::link_button::{LinkButtonExt, link_button};
 pub use crate::widgets::menu_button::{MenuButtonExt, menu_button};
 pub use crate::widgets::password_entry::{PasswordEntryExt, password_entry};
-pub use crate::widgets::picture::{PictureExt, picture, picture_from_bytes};
+pub use crate::widgets::picture::{
+    DecodedPicture, PictureExt, picture, picture_from_bytes, picture_sized,
+};
 pub use crate::widgets::popover::{PopoverExt, popover};
 pub use crate::widgets::popover_menu::{
     PopoverMenuExt, PopoverMenuItemExt, popover_menu, popover_menu_item,
@@ -1373,6 +1382,7 @@ mod tests {
             widget::<Msg>(Kind::Box).on_drag_leave(Msg::Clicked),
             widget::<Msg>(Kind::Box).on_drop(|s| Msg::Text(s.to_owned())),
             widget::<Msg>(Kind::Box).on_drag_end(Msg::Flag),
+            widget::<Msg>(Kind::Box).on_hover(|_| Msg::Clicked),
         ]
         .into_iter()
         .map(|v| {
@@ -1389,7 +1399,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(
             sorted.len(),
-            24,
+            25,
             "two setters bound the same EventKind: {bound:?}"
         );
 

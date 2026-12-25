@@ -44,16 +44,20 @@ pub enum Event {
         lid_closed: bool,
     },
     /// A3: the session lock state changed. `true` means the session is now
-    /// locked, `false` that it unlocked. Emitted by the consumer's
-    /// `SeatHandler::session_lock_changed`, the same callback that tracks
-    /// `State::session_locked`, so a session daemon can subscribe instead of
-    /// polling.
+    /// locked and no screen shows the desktop any more, `false` that it unlocked.
+    /// A session daemon can subscribe to it instead of polling.
     ///
     /// Intended consumer: the session daemon's `WmClient`, built by a sibling
     /// (it currently subscribes to the D-Bus `SessionLockChanged` signal
     /// directly rather than consuming this `Event`). A signal, not a widget:
     /// it has no presentational consumer — the shell currently drops it.
     SessionLockChanged(bool),
+    /// [`crate::Snapshot::shortcuts_inhibited`] is this now.
+    ShortcutsInhibited(bool),
+    /// A pointer button was pressed on a window or on the empty desktop: not on a layer surface
+    /// above the windows, a popup of one, or the popup of an input method. An open menu of the
+    /// shell closes then. It holds the keyboard, and so has no other way to know.
+    PressedOutside,
 }
 
 /// An [`Event`] tagged with the `seq` its producing mutation advanced the

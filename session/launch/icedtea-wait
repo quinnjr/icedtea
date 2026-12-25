@@ -14,12 +14,16 @@ TIMEOUT="${ICEDTEA_WAIT_TIMEOUT:-15}"
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 TRIES=$((TIMEOUT * 10))
 
-# The first real socket under the runtime dir: skip lock files, accept only
-# sockets. Mirrors the scan the old launcher script did.
+# The first live socket under the runtime dir: skip lock files, accept only
+# sockets somebody listens on. A compositor that crashed leaves its socket
+# behind. Only look: trying the lock libwayland takes on "<socket>.lock" would
+# keep a compositor that starts just then, or another waiter, from getting it.
 wayland_socket() {
   for s in "$RUNTIME"/wayland-[0-9]*; do
     case "$s" in *.lock) continue ;; esac
-    if [ -S "$s" ]; then
+    # Field 4 has __SO_ACCEPTCON set for a listening socket.
+    if [ -S "$s" ] && awk -v path="$s" \
+      '$4 == "00010000" && $8 == path { found = 1 } END { exit !found }' /proc/net/unix; then
       basename "$s"
       return 0
     fi

@@ -9,6 +9,8 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use icedtea_contract::WorkspaceInfo;
 use icedtea_harness::{TestClient, VirtualKeyboardClient};
@@ -16,7 +18,7 @@ use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::panel::{self, Msg};
 use icedtea_shell::taskbar::CompositorUpdate;
 use icedtea_ui::gallery::Theme;
-use support::{Panel, clip_entry, snapshot, win};
+use support::{Panel, clip_entry, settled, settled_past, snapshot, win};
 
 /// The scaffolding's own smoke test: booting `Panel` runs the real
 /// `panel::view`/`update` on a layer surface under the harness compositor and
@@ -37,13 +39,8 @@ use support::{Panel, clip_entry, snapshot, win};
 ///   actually pins it.
 /// * The layer surface *is* anchored left+right and spans the output — the
 ///   synthetic `root` the app fills reports its centre at the output centre
-///   below — but on the bare, unseeded panel this test spawns, `#bar` itself
-///   still has not converged on `root`'s width yet (`panel::PanelModel`'s
-///   `bar_width`, via its `Msg::SurfaceWidth` round trip, needs a frame
-///   beyond the very first one `Panel::spawn` waits for), so asserting a
-///   span here, before that message has had a chance to land, would be
-///   exactly the kind of race `the_bar_spans_the_output_and_fits_its_surface`
-///   is careful to wait out instead.
+///   below. That `#bar` does too is for
+///   `the_bar_spans_the_output_and_fits_its_surface` to pin.
 ///
 /// What is asserted instead is exactly what proves the scaffolding, non-
 /// vacuously: the panel joined *this* compositor (not the developer's live
@@ -193,28 +190,8 @@ fn the_bar_spans_the_output_and_fits_its_surface() {
     let (out_w, _) = panel.output();
     let out_w = out_w as i32;
 
-    // The panel's own `Msg::SurfaceWidth` round trip (`on_frame` reads the
-    // surface's just-configured width, sends it in, `update` folds it into
-    // the model, and only *then* does `view` re-run with the corrected
-    // `width_request`) takes one extra frame beyond the very first one
-    // `Panel::spawn` already waited for -- so this waits for the bar's width
-    // to actually converge instead of reading whatever the first frame
-    // happened to publish.
-    panel.wait_until(
-        |lines| {
-            lines
-                .iter()
-                .rev()
-                .find(|l| l.starts_with("alloc bar "))
-                .is_some_and(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    let width: f32 = f[4].parse().unwrap_or(0.0);
-                    (width - out_w as f32).abs() <= 2.0
-                })
-        },
-        "the bar's width converged on the output width",
-    );
-
+    // The bar gets its width from a message (`Msg::SurfaceWidth`), a frame after
+    // the first; `Panel::spawn` returns once it has it.
     let (_, _, bar_w, bar_h) = panel.allocation("bar");
 
     assert!(
@@ -464,16 +441,6 @@ fn typing_in_the_clipboard_popover_searches_the_history() {
         clip_entry(10, "copied text"),
         clip_entry(11, "second entry"),
     ]))));
-    let (out_w, _) = panel.output();
-    panel.wait_until(
-        |lines| {
-            let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
-            bar.and_then(|l| l.split_whitespace().nth(4)?.parse::<f32>().ok())
-                .is_some_and(|w| (w - out_w as f32).abs() <= 2.0)
-        },
-        "the bar spans the output",
-    );
-
     panel.open_clipboard("history_open_10");
     let (x, y) = panel.popup_point("clip_search");
     panel.click(x, y);
@@ -503,6 +470,178 @@ fn typing_in_the_clipboard_popover_searches_the_history() {
     );
     assert_eq!(window.key_events(), keys, "the window saw what was typed");
     window.detach();
+}
+
+/// The popover is on the screen whole, whatever was copied: every entry's buttons are
+/// in one line down it, and "Clear" is in the middle. Typing searches from the start.
+// Mutation check: lay a popup out at its content's width, or leave the focus out.
+#[test]
+fn a_long_clipboard_entry_does_not_widen_the_popover() {
+    // "sec", which only the second entry has.
+    const KEY_S: u32 = 31;
+    const KEY_E: u32 = 18;
+    const KEY_C: u32 = 46;
+    for scale in [1.0, 1.25] {
+        let mut panel = Panel::spawn_scaled(Theme::Dark, scale);
+        let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+        let long = "a sentence that goes on for much longer than the popover is wide ".repeat(4);
+        panel.send(Msg::Clip(Arc::new(ClipUpdate::History(vec![
+            clip_entry(10, &long),
+            clip_entry(11, "second"),
+        ]))));
+        panel.open_clipboard("history_open_10");
+        let width = panel.output().0 as i32;
+        let x = |label: &str| panel.popup_point(label).0;
+        assert!((x("clip_clear") - (width - 160)).abs() <= 1, "{scale}");
+        for part in ["open", "pin", "del"] {
+            let of = |id: u32| x(&format!("history_{part}_{id}"));
+            assert_eq!(of(10), of(11), "{part} at {scale}");
+        }
+        let mut rest = ["open", "pin", "del"].map(|part| x(&format!("history_{part}_10")));
+        rest.sort_unstable();
+        let inside = width - 320 + 10..width - 10;
+        assert!(
+            rest.iter().all(|x| inside.contains(x)),
+            "{rest:?} at {scale}"
+        );
+        shot(&mut panel, &format!("clipboard-{scale}"));
+
+        // A short entry's text is at the left too.
+        let frame = panel.capture_settled();
+        let y = (f64::from(panel.popup_point("history_open_11").1) * scale) as u32;
+        let left = (f64::from(width - 320) * scale) as u32;
+        let ink = |x: &u32| support::pixel(&frame, *x, y).is_some_and(|(r, _, _)| r > 140);
+        let first = (left..left + 320).find(ink).expect("the text");
+        assert!(first < left + 20, "{} px in at {scale}", first - left);
+
+        for key in [KEY_S, KEY_E, KEY_C] {
+            keyboard.key_press(key);
+        }
+        panel.wait_until(
+            |lines| {
+                let has = |row: &str| lines.iter().any(|l| l.starts_with(row));
+                has("popup history_open_11 ") && !has("popup history_open_10 ")
+            },
+            "typing searched without a click on the field",
+        );
+    }
+}
+
+/// Keep what `panel` looks like, for a person to look at, if there is a place for it.
+fn shot(panel: &mut Panel, name: &str) {
+    let Some(dir) = std::env::var_os("ICEDTEA_SHOTS") else {
+        return;
+    };
+    support::write_ppm(
+        &panel.capture_settled(),
+        &std::path::Path::new(&dir).join(format!("{name}.ppm")),
+    );
+}
+
+/// One notch of the wheel moves the list by a step that is worth it.
+// Mutation check: scroll by what the compositor reports, 10 or 15.
+#[test]
+fn a_notch_of_the_wheel_scrolls_by_a_step() {
+    use icedtea_ui::window::pointer::WHEEL_STEP;
+    let mut panel = Panel::spawn(Theme::Dark);
+    let entries = (10..60).map(|id| clip_entry(id, &format!("entry {id}")));
+    panel.send(Msg::Clip(Arc::new(ClipUpdate::History(entries.collect()))));
+    panel.open_clipboard("history_open_10");
+    let (x, y) = panel.popup_point("history_open_12");
+    panel.wheel(x, y);
+    let want = y - WHEEL_STEP as i32;
+    let at = |lines: &[String]| {
+        let line = lines
+            .iter()
+            .rev()
+            .find(|l| l.starts_with("popup history_open_12 "))?;
+        line.split_whitespace().nth(3)?.parse::<f32>().ok()
+    };
+    panel.wait_until(
+        |lines| at(lines).is_some_and(|y| (y - want as f32).abs() <= 1.0),
+        "the list went on by one step",
+    );
+}
+
+/// The bar is out of the way of a fullscreen window, to the eye and to the pointer,
+/// and is back when that leaves fullscreen, or is on another workspace, or is closed.
+// Mutation check: never hide it, or do not show it again.
+#[test]
+fn a_fullscreen_window_covers_the_bar() {
+    use icedtea_harness::DbCommand;
+    let mut panel = Panel::spawn(Theme::Dark);
+    let window = TestClient::map_toplevel(&panel.compositor.socket, "video", "video");
+    let id = panel.compositor.snapshot().windows[0].id;
+    let (x, y, _, h) = panel.allocation("bar");
+    let at = ((x + 10) as u32, (y + h / 2) as u32);
+    let bar = panel.background();
+    let shows = |panel: &mut Panel, bar_shows: bool, what: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = support::pixel(&panel.capture(), at.0, at.1);
+            if found.is_some_and(|found| support::same(found, bar)) == bar_shows {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let fullscreen = |panel: &Panel, on| panel.compositor.send(DbCommand::Fullscreen(id, on));
+    let workspace = |panel: &Panel, n| panel.compositor.send(DbCommand::SetWorkspace(n));
+    shows(&mut panel, true, "the bar, to begin with");
+    fullscreen(&panel, true);
+    shows(&mut panel, false, "hidden");
+    let clicks = panel.wm_calls().len();
+    let (sx, sy) = panel.point("clip");
+    panel.click(sx, sy);
+    assert_eq!(panel.wm_calls().len(), clicks, "the pointer finds it too");
+    workspace(&panel, 1);
+    shows(&mut panel, true, "back on another workspace");
+    workspace(&panel, 0);
+    shows(&mut panel, false, "hidden again");
+    fullscreen(&panel, false);
+    shows(&mut panel, true, "back out of fullscreen");
+    fullscreen(&panel, true);
+    shows(&mut panel, false, "hidden once more");
+    drop(window);
+    shows(&mut panel, true, "back when the window is gone");
+}
+
+/// The tooltip of a button is whole, on an output of any scale: as much room below its
+/// text as above.
+// Mutation check: floor a root with padding at the size of its surface.
+#[test]
+fn the_clipboard_tooltip_is_whole() {
+    for scale in [1.0, 1.25] {
+        let mut panel = Panel::spawn_scaled(Theme::Dark, scale);
+        let before = panel.capture_settled();
+        let (x, y) = panel.point("clip");
+        panel.hover(x, y);
+        std::thread::sleep(Duration::from_millis(1500));
+        let after = panel.capture_settled();
+        shot(&mut panel, &format!("tooltip-{scale}"));
+        let px = |v: i32| (f64::from(v) * scale) as u32;
+        // All below the bar that is new, and what of it is text.
+        let mut rows = Vec::new();
+        for y in px(panel::BAR_HEIGHT) + 1..px(panel::BAR_HEIGHT + 60) {
+            let (mut new, mut text) = (false, false);
+            for x in px(panel.output().0 as i32 - 120)..px(panel.output().0 as i32) {
+                let now = support::pixel(&after, x, y).expect("inside");
+                new |= Some(now) != support::pixel(&before, x, y);
+                text |= now.0 > 200 && now.1 > 200 && now.2 > 200;
+            }
+            if new {
+                rows.push(text);
+            }
+        }
+        let above = rows.iter().take_while(|text| !**text).count();
+        let below = rows.iter().rev().take_while(|text| !**text).count();
+        assert!(rows.iter().any(|text| *text), "no tooltip at {scale}");
+        assert!(
+            above.abs_diff(below) <= 4,
+            "{above} above, {below} below at {scale}"
+        );
+    }
 }
 
 /// A history longer than the popover scrolls: the arrow keys show where they
@@ -792,4 +931,24 @@ fn spec_anchors_the_configured_edge_with_an_identical_exclusive_zone() {
         panel::BAR_HEIGHT,
         "the exclusive zone is the identical BAR_HEIGHT on a top bar"
     );
+}
+
+/// Nothing happening, the panel shows the same thing and commits nothing: a
+/// repaint per frame callback is a core kept busy for as long as the session.
+#[test]
+fn an_idle_panel_stops_committing() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let panel = Panel::spawn(theme);
+        let before = settled(panel.commits());
+        panel.send(Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(
+            snapshot(vec![win(1, "Terminal"), win(2, "Editor")], Vec::new()),
+        ))));
+        let commits = settled_past(panel.commits(), before);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            panel.commits().load(Ordering::Relaxed),
+            commits,
+            "an idle {theme:?} panel committed again"
+        );
+    }
 }

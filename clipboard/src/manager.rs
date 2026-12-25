@@ -8,15 +8,16 @@
 //! Wayland fd — the same self-pipe idiom the compositor uses for its command
 //! loop.
 
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
 use icedtea_contract::{ClipEntry, ClipKind};
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, QueueHandle, event_created_child};
+use wayland_client::{Connection, Dispatch, DispatchError, QueueHandle, event_created_child};
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1 as dev, zwlr_data_control_manager_v1 as mgr,
     zwlr_data_control_offer_v1 as offer, zwlr_data_control_source_v1 as src,
@@ -67,9 +68,9 @@ struct App {
     /// Set when a new selection offer arrives; drained by the loop to capture.
     pending_capture: bool,
 
-    /// The source we set for a re-paste, and the payload it answers `send` with.
+    /// The source we set for a re-paste, while it is the selection. The payload it
+    /// answers `send` with is its own user data.
     our_source: Option<src::ZwlrDataControlSourceV1>,
-    our_serve: Option<(String, Vec<u8>)>,
 
     history: History,
     changes: Sender<Change>,
@@ -166,10 +167,9 @@ impl App {
         let Some(device) = self.device.as_ref() else {
             return;
         };
-        let source = manager.create_data_source(qh, ());
-        source.offer(mime.clone());
+        let source = manager.create_data_source(qh, (mime.clone(), bytes));
+        source.offer(mime);
         device.set_selection(Some(&source));
-        self.our_serve = Some((mime, bytes));
         self.our_source = Some(source);
         // While `our_source` is set, `capture()` skips — so the compositor's
         // echo of this selection is not re-captured, and we never `receive()`
@@ -251,28 +251,30 @@ impl Dispatch<offer::ZwlrDataControlOfferV1, ()> for App {
     }
 }
 
-impl Dispatch<src::ZwlrDataControlSourceV1, ()> for App {
+impl Dispatch<src::ZwlrDataControlSourceV1, (String, Vec<u8>)> for App {
     fn event(
         state: &mut Self,
-        _: &src::ZwlrDataControlSourceV1,
+        source: &src::ZwlrDataControlSourceV1,
         event: src::Event,
-        _: &(),
+        (mime, bytes): &(String, Vec<u8>),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             src::Event::Send { mime_type, fd } => {
-                if let Some((mime, bytes)) = state.our_serve.as_ref()
-                    && &mime_type == mime
-                {
+                if &mime_type == mime {
                     use std::io::Write as _;
                     let mut f = std::fs::File::from(fd);
                     let _ = f.write_all(bytes);
                 }
             }
             src::Event::Cancelled => {
-                state.our_source = None;
-                state.our_serve = None;
+                // A second pick cancels the source of the first, which is not ours to
+                // forget the second for.
+                if state.our_source.as_ref() == Some(source) {
+                    state.our_source = None;
+                }
+                source.destroy();
             }
             _ => {}
         }
@@ -285,7 +287,12 @@ wayland_client::delegate_noop!(App: ignore mgr::ZwlrDataControlManagerV1);
 wayland_client::delegate_noop!(App: ignore wl_seat::WlSeat);
 
 /// Drive the data-control loop: dispatch Wayland events and drain `commands`
-/// (woken via `wake_read`) until the connection dies. Owns `history`.
+/// (woken via `wake_read`). Owns `history`. Returns on [`Command::Quit`].
+///
+/// # Errors
+///
+/// When the connection dies: there is no reviving it, so the process has to
+/// end for its supervisor to start one with a connection that works.
 pub fn run(
     conn: Connection,
     history: History,
@@ -293,7 +300,7 @@ pub fn run(
     changes: Sender<Change>,
     wake_read: UnixStream,
     snapshot: Arc<Mutex<Vec<ClipEntry>>>,
-) {
+) -> Result<(), DispatchError> {
     let mut queue = conn.new_event_queue::<App>();
     let qh = queue.handle();
     let _registry = conn.display().get_registry(&qh, ());
@@ -306,23 +313,20 @@ pub fn run(
         offer_mimes: Vec::new(),
         pending_capture: false,
         our_source: None,
-        our_serve: None,
         history,
         changes,
         snapshot,
     };
 
     // Settle the registry + device.
-    let _ = queue.roundtrip(&mut app);
+    queue.roundtrip(&mut app)?;
     app.ensure_device(&qh);
-    let _ = queue.roundtrip(&mut app);
+    queue.roundtrip(&mut app)?;
 
     loop {
         // Flush and run any already-queued events first.
         let _ = queue.flush();
-        if queue.dispatch_pending(&mut app).is_err() {
-            break;
-        }
+        queue.dispatch_pending(&mut app)?;
         if app.pending_capture {
             app.pending_capture = false;
             app.capture(&conn);
@@ -333,18 +337,24 @@ pub fn run(
             rustix::event::PollFd::new(&conn, rustix::event::PollFlags::IN),
             rustix::event::PollFd::new(&wake_read, rustix::event::PollFlags::IN),
         ];
-        if rustix::event::poll(&mut fds, None).is_err() {
-            break;
+        match rustix::event::poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(WaylandError::Io(err.into()).into()),
         }
 
-        if fds[0].revents().contains(rustix::event::PollFlags::IN) {
+        // Whatever is reported, not only `IN`: a hung-up socket stays ready
+        // for good, and only reading it says that it is dead.
+        if !fds[0].revents().is_empty() {
             // Read Wayland events into the queue.
             if let Some(guard) = queue.prepare_read() {
-                let _ = guard.read();
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {}
+                    Err(err) => return Err(err.into()),
+                }
             }
-            if queue.dispatch_pending(&mut app).is_err() {
-                break;
-            }
+            queue.dispatch_pending(&mut app)?;
             if app.pending_capture {
                 app.pending_capture = false;
                 app.capture(&conn);
@@ -357,7 +367,7 @@ pub fn run(
             while let Ok(cmd) = commands.try_recv() {
                 if matches!(cmd, Command::Quit) {
                     let _ = conn.flush();
-                    return;
+                    return Ok(());
                 }
                 app.handle(cmd, &qh, &conn);
             }

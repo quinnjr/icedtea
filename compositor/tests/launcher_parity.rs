@@ -1,263 +1,230 @@
-//! Task 4 review drift pin: the compositor keeps its own `.desktop`
-//! parse copy (`parse_desktop_exec`, `default_app_dirs` in `state.rs`)
-//! instead of depending on the shell crate, so this file feeds both sides
-//! the same inputs and asserts the same parse decisions. If either side's
-//! rules change without the other, these fail. Do NOT fix that by
-//! restructuring into a shared crate (explicitly out of scope) -- update
-//! both copies and keep this file green.
-//!
-//! Also covers the shadowing parity: a hidden/malformed user overlay falls
-//! through to the system entry on the compositor side (`lookup_app_exec`)
-//! and the launcher-side index resolves the same entry (`DesktopIndex`).
+//! One table of `.desktop` entries, put to everyone that reads them: the Start
+//! menu's index, the compositor's launch path and the registry's scan. They
+//! share a reader (`icedtea_desktop_entry`) and each has a policy of its own;
+//! what they make of an entry between them is pinned here.
 
-use icedtea_compositor::state::{self, State};
-use icedtea_registry_schema::default_config;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::Path;
+
+use icedtea_compositor::state::State;
+use icedtea_registry_schema::{default_config, scan::scan_applications};
 
 mod support;
 
 use support::{assert_quiescent, spawn_app, tmpdir, wait_for, write_entry};
 
-/// Shell-side decision for one file's text: the raw `Exec` iff the entry
-/// parses, is visible in this desktop and counts as launchable, which is what
-/// the launcher offers to pin to the taskbar.
-fn shell_decision(id: &str, text: &str) -> Option<String> {
-    icedtea_shell::launcher::parse_entry_with_id(id, text)
-        .filter(|entry| entry.visible_in(icedtea_shell::launcher::SHOW_IN_ENV))
-        .filter(|entry| entry.launchable())
-        .map(|entry| entry.exec)
+/// Whose copy of an app each of them goes by, if any: `[menu, compositor,
+/// registry]`.
+type Taken = [Option<&'static str>; 3];
+
+const NOBODY: Taken = [None; 3];
+const USERS: Taken = [Some("user"); 3];
+const SYSTEMS: Taken = [Some("sys"); 3];
+/// The compositor alone looks whether the app's program is there.
+const NOT_INSTALLED: Taken = [Some("user"), None, Some("user")];
+
+/// What the user's copy of an entry is, where the system has a full one.
+enum Copy {
+    /// A file of just this text.
+    Text(&'static str),
+    /// A full entry with these lines too.
+    With(&'static str),
+    /// As `With`, in a file elsewhere with this mode, and a link to it.
+    Linked(&'static str, u32),
+    /// Something that cannot be read as text.
+    Unreadable(fn(&Path)),
 }
 
-/// Compositor-side decision for the same input.
-fn compositor_decision(text: &str) -> Option<String> {
-    state::parse_desktop_exec(text)
+use Copy::{Linked, Text, Unreadable, With};
+
+const CASES: &[(&str, Copy, Taken)] = &[
+    ("plain", With(""), USERS),
+    ("typed", With("Type=Application\n"), USERS),
+    // Files of other types are in the application dirs too.
+    ("service", With("Type=Service\n"), NOBODY),
+    (
+        "directory",
+        Text("[Desktop Entry]\nType=Directory\nName=user\n"),
+        NOBODY,
+    ),
+    // Hidden, one way or another. The system's copy does not stand in.
+    ("deleted", With("Hidden=true\n"), NOBODY),
+    ("masked", Text("[Desktop Entry]\nHidden=true\n"), NOBODY),
+    ("off", With("NoDisplay=true\n"), NOBODY),
+    (
+        "bare-off",
+        Text("[Desktop Entry]\nNoDisplay=true\n"),
+        NOBODY,
+    ),
+    ("loud", With("NoDisplay=TRUE\n"), NOBODY),
+    ("not-off", With("NoDisplay=false\nHidden=no\n"), USERS),
+    ("only", With("OnlyShowIn=GNOME;\n"), NOBODY),
+    ("only-us", With("OnlyShowIn=GNOME;icedtea;\n"), USERS),
+    ("not-us", With("NotShowIn=icedtea;\n"), NOBODY),
+    ("not-them", With("NotShowIn=GNOME;\n"), USERS),
+    (
+        "gone",
+        With("TryExec=icedtea-no-such-binary\n"),
+        NOT_INSTALLED,
+    ),
+    (
+        "gone-path",
+        With("TryExec=/icedtea/no/such\n"),
+        NOT_INSTALLED,
+    ),
+    ("there", With("TryExec=sh\n"), USERS),
+    ("no-try", With("TryExec=\n"), USERS),
+    // The first of two keys counts, and only those of the entry's own group.
+    ("twice", With("Name=Second\nExec=false\n"), USERS),
+    (
+        "action",
+        With("[Desktop Action X]\nName=Shadow\nHidden=true\n"),
+        USERS,
+    ),
+    // A name the specification does not have, but apps do.
+    ("Notepad++", With(""), USERS),
+    ("My App", With(""), USERS),
+    ("comment", With("\n# Hidden=true\n"), USERS),
+    // Translations nobody here asked for.
+    ("foreign", With("Name[xx]=Foreign\n"), USERS),
+    // These say nothing, so the system's copy counts.
+    ("nameless", Text("[Desktop Entry]\nExec=false\n"), SYSTEMS),
+    (
+        "empty-name",
+        Text("[Desktop Entry]\nName=\nName=User\nExec=false\n"),
+        SYSTEMS,
+    ),
+    ("no-exec", Text("[Desktop Entry]\nName=user\n"), SYSTEMS),
+    (
+        "no-group",
+        Text("[Other]\nName=user\nExec=false\nHidden=true\n"),
+        SYSTEMS,
+    ),
+    ("noise", Text("not a desktop file"), SYSTEMS),
+    (
+        "folder",
+        Unreadable(|path| std::fs::create_dir(path).unwrap()),
+        SYSTEMS,
+    ),
+    (
+        "bytes",
+        Unreadable(|path| {
+            std::fs::write(path, b"[Desktop Entry]\nName=\xff\nHidden=true\n").unwrap()
+        }),
+        SYSTEMS,
+    ),
+    (
+        "pipe",
+        Unreadable(|path| {
+            let made = std::process::Command::new("mkfifo").arg(path).status();
+            assert!(made.unwrap().success());
+        }),
+        SYSTEMS,
+    ),
+    (
+        "dangling",
+        Unreadable(|path| symlink("/icedtea/no/such", path).unwrap()),
+        SYSTEMS,
+    ),
+    // A link to a file that is the user's alone is as good as the file; one
+    // that others can write is not read at all.
+    ("link", Linked("", 0o644), USERS),
+    ("link-off", Linked("Hidden=true\n", 0o600), NOBODY),
+    ("link-group", Linked("", 0o664), USERS),
+    ("link-open", Linked("", 0o646), SYSTEMS),
+];
+
+/// How large a file with this last line may be, and one byte more.
+fn sized(exec: &str, size: u64) -> String {
+    let start = format!("[Desktop Entry]\nName=user\nExec={exec}\n#");
+    let end = "\nHidden=true\n";
+    let filler = "x".repeat(size as usize - start.len() - end.len());
+    format!("{start}{filler}{end}")
 }
 
+// Mutation check: change any rule of `icedtea_desktop_entry`'s `counting`,
+// `read_entry`, `link_is_safe` or `visible_in`, or drop a policy's own check,
+// and a case fails.
 #[test]
-fn parse_decisions_agree_on_both_sides() {
-    let cases = [
-        // All key types, visible.
-        (
-            "[Desktop Entry]\nName=Terminal\nExec=gnome-terminal %F\nIcon=t\nCategories=System;\nKeywords=shell;\n",
-            Some("gnome-terminal %F".to_string()),
-        ),
-        // NoDisplay hides.
-        (
-            "[Desktop Entry]\nName=Hidden\nExec=h\nNoDisplay=true\n",
-            None,
-        ),
-        // OnlyShowIn gates on this desktop's name.
-        ("[Desktop Entry]\nName=G\nExec=g\nOnlyShowIn=GNOME;\n", None),
-        (
-            "[Desktop Entry]\nName=I\nExec=i\nOnlyShowIn=icedtea;\n",
-            Some("i".to_string()),
-        ),
-        // NotShowIn gates the other way.
-        (
-            "[Desktop Entry]\nName=N\nExec=n\nNotShowIn=icedtea;\n",
-            None,
-        ),
-        (
-            "[Desktop Entry]\nName=M\nExec=m\nNotShowIn=GNOME;\n",
-            Some("m".to_string()),
-        ),
-        // First occurrence of a plain key wins (empty first Name poisons).
-        (
-            "[Desktop Entry]\nName=First\nName=Second\nExec=x\n",
-            Some("x".to_string()),
-        ),
-        ("[Desktop Entry]\nName=\nName=Foo\nExec=x\n", None),
-        (
-            "[Desktop Entry]\nName=Foo\nExec=one\nExec=two\n",
-            Some("one".to_string()),
-        ),
-        // Any locale Name variant counts as a name.
-        (
-            "[Desktop Entry]\nName=Files\nName[de]=Dateien\nExec=files\n",
-            Some("files".to_string()),
-        ),
-        (
-            "[Desktop Entry]\nName[de]=Dateien\nExec=files\n",
-            Some("files".to_string()),
-        ),
-        // Exec field codes stay raw in the launch value on both sides.
-        (
-            "[Desktop Entry]\nName=F\nExec=foo %f %F %u %U %i %c %k %% bar\n",
-            Some("foo %f %F %u %U %i %c %k %% bar".to_string()),
-        ),
-        // Missing/empty Name or Exec, missing group: unparseable both sides.
-        ("[Desktop Entry]\nName=NoExec\n", None),
-        ("[Desktop Entry]\nExec=no-name\n", None),
-        ("[Desktop Entry]\nName=\nExec=\n", None),
-        ("[Other]\nName=X\nExec=x\n", None),
-        ("not a desktop file", None),
-        // Unknown keys (incl. Type) are ignored leniently by both.
-        (
-            "[Desktop Entry]\nType=Application\nName=T\nExec=t\n",
-            Some("t".to_string()),
-        ),
-        // No terminal to run these in.
-        ("[Desktop Entry]\nName=T\nExec=t\nTerminal=TRUE\n", None),
-        (
-            "[Desktop Entry]\nName=T\nExec=t\nTerminal=false\n",
-            Some("t".to_string()),
-        ),
-        // TryExec must name an installed program, unless it is empty.
-        (
-            "[Desktop Entry]\nName=A\nExec=a\nTryExec=sh\n",
-            Some("a".to_string()),
-        ),
-        (
-            "[Desktop Entry]\nName=A\nExec=a\nTryExec=\n",
-            Some("a".to_string()),
-        ),
-        (
-            "[Desktop Entry]\nName=A\nExec=a\nTryExec=/icedtea/no/such/binary\n",
-            None,
-        ),
-        (
-            "[Desktop Entry]\nName=A\nExec=a\nTryExec=icedtea-no-such-binary\n",
-            None,
-        ),
-        // Comments, blank lines, and other groups never leak in.
-        (
-            "# c\n\n[Desktop Entry]\nName=Foo\n# Name=Wrong\nExec=foo\n\n[Desktop Action X]\nName=Shadow\nExec=shadow\n",
-            Some("foo".to_string()),
-        ),
-    ];
-    for (i, (text, expected)) in cases.iter().enumerate() {
-        assert_eq!(
-            &shell_decision("app", text),
-            expected,
-            "shell decision, case {i}"
-        );
-        assert_eq!(
-            &compositor_decision(text),
-            expected,
-            "compositor decision, case {i}"
-        );
+fn everyone_makes_the_same_of_an_entry() {
+    let root = tmpdir("entries");
+    let [sys, user, elsewhere] = ["sys", "user", "elsewhere"].map(|name| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    });
+    let ran = |id: &str, whose: &str| root.join(format!("{id}.{whose}"));
+    let exec = |id: &str, whose: &str| format!("touch \"{}\"", ran(id, whose).display());
+    let full = |id: &str, whose: &str, keys: &str| {
+        format!(
+            "[Desktop Entry]\nName={whose}\nExec={}\n{keys}",
+            exec(id, whose)
+        )
+    };
+    let mut expected = Vec::new();
+    for (id, copy, taken) in CASES {
+        write_entry(&sys, id, &full(id, "sys", ""));
+        let file = user.join(format!("{id}.desktop"));
+        match copy {
+            Text(text) => write_entry(&user, id, text),
+            With(keys) => write_entry(&user, id, &full(id, "user", keys)),
+            Unreadable(make) => make(&file),
+            Linked(keys, mode) => {
+                write_entry(&elsewhere, id, &full(id, "user", keys));
+                let target = elsewhere.join(format!("{id}.desktop"));
+                let mode = std::fs::Permissions::from_mode(*mode);
+                std::fs::set_permissions(&target, mode).expect("chmod");
+                symlink(target, file).expect("link");
+            }
+        }
+        expected.push((*id, *taken));
     }
-}
+    // Read to its last line, which hides the app, or not at all.
+    let limit = icedtea_icons::entry::MAX_ENTRY_BYTES;
+    for (id, size, taken) in [("large", limit, NOBODY), ("oversized", limit + 1, SYSTEMS)] {
+        write_entry(&sys, id, &full(id, "sys", ""));
+        write_entry(&user, id, &sized(&exec(id, "user"), size));
+        expected.push((id, taken));
+    }
 
-#[test]
-fn default_app_dirs_agree_on_both_sides() {
-    assert_eq!(
-        state::default_app_dirs(),
-        icedtea_shell::launcher::default_dirs(),
-        "XDG scan roots must stay identical or the two index copies diverge"
-    );
-}
-
-/// A hidden/malformed overlay in one root falls through to the other
-/// root's entry on BOTH sides (compositor `lookup_app_exec` keeps looking;
-/// the launcher index drops hidden/unparseable files so `find` lands on
-/// the same surviving entry).
-#[test]
-fn shadowing_fall_through_agrees_on_both_sides() {
-    let root = tmpdir("shadow");
-    let sys = root.join("sys");
-    let user = root.join("user");
-    std::fs::create_dir_all(&sys).expect("sys dir");
-    std::fs::create_dir_all(&user).expect("user dir");
-
-    // Case A: hidden system entry, visible user overlay -- both resolve user.
-    let user_sentinel = user.join("foo.user");
-    write_entry(
-        &sys,
-        "foo",
-        "[Desktop Entry]\nName=Foo\nExec=touch /nonexistent-sys-foo\nNoDisplay=true\n",
-    );
-    write_entry(
-        &user,
-        "foo",
-        &format!(
-            "[Desktop Entry]\nName=Foo\nExec=touch \"{}\"\n",
-            user_sentinel.display()
-        ),
-    );
-    // Case B: malformed system entry (no Exec), visible user overlay --
-    // both resolve user.
-    let user_sentinel_b = user.join("bar.user");
-    write_entry(&sys, "bar", "[Desktop Entry]\nName=Bar\n");
-    write_entry(
-        &user,
-        "bar",
-        &format!(
-            "[Desktop Entry]\nName=Bar\nExec=touch \"{}\"\n",
-            user_sentinel_b.display()
-        ),
-    );
-    // Case C: visible on both sides -- first hit (system root) wins both.
-    let sys_sentinel_c = sys.join("baz.sys");
-    let user_sentinel_c = user.join("baz.user");
-    write_entry(
-        &sys,
-        "baz",
-        &format!(
-            "[Desktop Entry]\nName=Baz\nExec=touch \"{}\"\n",
-            sys_sentinel_c.display()
-        ),
-    );
-    write_entry(
-        &user,
-        "baz",
-        &format!(
-            "[Desktop Entry]\nName=Baz\nExec=touch \"{}\"\n",
-            user_sentinel_c.display()
-        ),
-    );
-
-    // Compositor side: order is sys-then-user, fall-through on hidden.
+    let dirs = [user, sys];
+    let menu = icedtea_shell::launcher::DesktopIndex::scan(&dirs);
+    let registry = scan_applications(&dirs);
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(default_config(), tx);
-    state.set_app_dirs(vec![sys.clone(), user.clone()]);
-    assert!(
-        spawn_app(&mut state, "foo"),
-        "foo resolves via user overlay"
-    );
-    assert!(
-        spawn_app(&mut state, "bar"),
-        "bar resolves via user overlay"
-    );
-    assert!(
-        spawn_app(&mut state, "baz"),
-        "baz resolves via system entry"
-    );
-    wait_for(&user_sentinel);
-    wait_for(&user_sentinel_b);
-    wait_for(&sys_sentinel_c);
-
-    // Launcher side: the index drops the hidden files, `find` lands same.
-    let apps = icedtea_shell::launcher::DesktopIndex::scan(&[sys, user]);
-    let foo = apps
-        .iter()
-        .find(|entry| entry.id == "foo")
-        .expect("foo survives filtering");
-    assert!(
-        foo.exec.contains("foo.user"),
-        "launcher resolves foo via user overlay, got {:?}",
-        foo.exec
-    );
-    let bar = apps
-        .iter()
-        .find(|entry| entry.id == "bar")
-        .expect("bar survives filtering");
-    assert!(
-        bar.exec.contains("bar.user"),
-        "launcher resolves bar via user overlay, got {:?}",
-        bar.exec
-    );
-    let baz = apps
-        .iter()
-        .find(|entry| entry.id == "baz")
-        .expect("baz survives filtering");
-    assert!(
-        baz.exec.contains("baz.sys"),
-        "launcher resolves baz via system entry, got {:?}",
-        baz.exec
-    );
-    assert_quiescent("system first-hit must shadow the user overlay", || {
-        !user_sentinel_c.exists()
+    state.set_app_dirs(dirs.to_vec());
+    for (id, [listed, launched, registered]) in &expected {
+        let name = |entry: Option<&str>| entry.map(str::to_owned);
+        let in_menu = menu.iter().find(|app| app.id == *id);
+        assert_eq!(
+            name(in_menu.map(|app| &*app.name)),
+            name(*listed),
+            "{id}: the menu"
+        );
+        let in_registry = registry.iter().find(|app| app.id == *id);
+        assert_eq!(
+            name(in_registry.map(|app| &*app.name)),
+            name(*registered),
+            "{id}: the registry"
+        );
+        assert_eq!(
+            spawn_app(&mut state, id),
+            launched.is_some(),
+            "{id}: launched"
+        );
+        if let Some(app) = in_menu {
+            assert_eq!(app.launchable(), launched.is_some(), "{id}: launchable");
+        }
+        if let Some(whose) = launched {
+            wait_for(&ran(id, whose));
+        }
+    }
+    assert_quiescent("nobody's other copy runs", || {
+        expected.iter().all(|(id, [_, launched, _])| {
+            ["user", "sys"]
+                .into_iter()
+                .all(|whose| ran(id, whose).exists() == (*launched == Some(whose)))
+        })
     });
-
     let _ = std::fs::remove_dir_all(&root);
 }

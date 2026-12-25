@@ -19,8 +19,10 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState};
-use crate::widgets::{PointerState, content_rect_local, shift_event};
-use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
+use crate::widgets::{
+    PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
+};
+use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 
 /// A `GtkPasswordEntry` holding `text`.
@@ -101,6 +103,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         // is ever a Tab stop.
         node.add_class(FOCUSABLE_CLASS);
         let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
         edit.visibility = false;
         edit.reshape(cx);
         let caps_node = Node::with_classes("image", &["caps-lock-indicator"]);
@@ -120,13 +123,33 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         }
     }
 
-    fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
-        if let (PropName::Text, Prop::Str(text)) = (name, value) {
-            self.edit.set_text(text, cx);
+    fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
+        match (name, value) {
+            (PropName::Text, Prop::Str(text)) => self.edit.set_text(text, cx),
+            (PropName::Placeholder, Prop::Str(text)) => {
+                self.edit.placeholder = text.to_string();
+            }
+            (PropName::ShowArrow, _) => {
+                let wanted = matches!(value, Prop::Bool(true));
+                let end = node.child_count();
+                crate::widgets::keep_node(&mut self.peek_node, wanted, node, end, || {
+                    Node::with_classes("image", &["peek"])
+                });
+                // Without the icon nothing could hide the password again.
+                if !wanted && self.peek {
+                    self.peek = false;
+                    self.edit.visibility = false;
+                    self.edit.reshape(cx);
+                }
+            }
+            _ => {}
         }
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // Plan reconciliation: the plan hit-tested the peek icon with
         // `local_rect(cx.tree, cx.node, &peek)`, the same helper `Entry`'s
         // icon-press uses — but `peek`/`caps_node` are subnodes this
@@ -166,14 +189,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 return Vec::new();
             }
         }
-        if matches!(ev, Event::PointerDown { .. }) {
-            // Plan reconciliation: the plan's `on_event` never granted focus
-            // on click, the same gap `Entry`, `TextView` and `SearchEntry`
-            // (this task, see its own note) had — without this a
-            // `PasswordEntry` could never receive keyboard focus by any
-            // means.
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-        }
+        // Plan reconciliation: the plan's `on_event` never granted focus
+        // on click, the same gap `Entry`, `TextView` and `SearchEntry`
+        // (this task, see its own note) had — without this a
+        // `PasswordEntry` could never receive keyboard focus by any
+        // means.
+        focus_on_press(ev, cx);
         if let Some(content) = content {
             // The text occupies the content box less whatever the peek band
             // reserves at its right (see `measure` below).
@@ -188,13 +209,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 (content.width - reserve).max(0.0),
                 content.height,
             );
+            let rect = self.edit.line_rect(rect);
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.edit.text_node,
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
-            if let Event::PointerDown { local, .. } = shifted {
+            if let Some(local) = left_press(&shifted) {
                 // Plan reconciliation: neither controller in the plan places
                 // the caret on click; `Entry` and `SearchEntry` both do (their
                 // own notes), and a `PasswordEntry` behaving differently from
@@ -247,10 +269,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                     .map_or_else(Vec::new, |m| vec![m])
             }
             EditOutcome::Activated => {
-                cx.handled = true;
-                cx.handlers
-                    .fire_unit(EventKind::Activate)
-                    .map_or_else(Vec::new, |m| vec![m])
+                // With no use for it here it is for the default button.
+                let msg = cx.handlers.fire_unit(EventKind::Activate);
+                cx.handled = msg.is_some();
+                msg.into_iter().collect()
             }
         }
     }
@@ -270,6 +292,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         Some((w.max(CARET_WIDTH_PX) + reserve, h))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.edit.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -277,7 +309,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        let whole = alloc.content_box;
+        let content = self.edit.line_rect(whole);
         // Selection behind the text, caret in front -- the same three steps,
         // in the same order, as `EntryC::paint`. A password entry hides
         // *which* characters were typed, not where the caret is: GTK draws
@@ -290,17 +323,40 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 rect.width,
                 rect.height,
             );
-            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+            canvas.draw_rect(
+                &placed.to_skia(),
+                &crate::widgets::edit::selection_paint(style, cx),
+            );
         }
         self.edit
             .layout
             .draw(canvas, (content.x, content.y), style.color());
         // Masked like the buffer itself (`preedit_display` bullets the raw
         // composing text while `visibility` is off).
-        self.edit.paint_preedit(canvas, &content, style.color(), cx);
-        let caret = self.edit.layout.caret_rect(self.edit.cursor);
-        let placed = Rect::new(content.x + caret.x, content.y + caret.y, 1.0, caret.height);
-        canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+        let mut free = content;
+        if self.peek_node.is_some() {
+            free.width = (free.width - PEEK_WIDTH_PX).max(0.0);
+        }
+        self.edit.paint_placeholder(canvas, &free, style, cx);
+        self.edit.paint_preedit(canvas, &content, style, cx);
+        if self.peek_node.is_some() {
+            let size = 16.0_f32.min(whole.height).min(PEEK_WIDTH_PX);
+            let icon = Rect::new(
+                content.right() - PEEK_WIDTH_PX + (PEEK_WIDTH_PX - size) / 2.0,
+                whole.y + (whole.height - size) / 2.0,
+                size,
+                size,
+            );
+            let name = if self.peek {
+                "view-conceal-symbolic"
+            } else {
+                "view-reveal-symbolic"
+            };
+            let name = std::rc::Rc::from(name);
+            let shown = crate::css::value::image::IconRef::Theme { name };
+            crate::paint::icon::paint_icon(canvas, &shown, icon, style, cx);
+        }
+        self.edit.paint_caret(canvas, &content, style);
         true
     }
 }

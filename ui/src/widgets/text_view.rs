@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::{LayoutTree, Rect};
-use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
+use crate::text::{Ellipsize, TextLayout, WrapMode};
 use crate::text_input::{
     ContentHint, ContentPurpose, Preedit, Snapshot, apply_commit_string, apply_delete_surrounding,
     caret_surface_rect,
@@ -29,7 +29,10 @@ use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{UndoStack, clamp_to_boundary};
-use crate::widgets::{PointerState, local_rect, shift_event};
+use crate::widgets::layouts::Layouts;
+use crate::widgets::{
+    PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
+};
 use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 use crate::window::pointer::Kinetic;
@@ -107,12 +110,26 @@ impl<Msg: Clone + 'static> TextViewExt<Msg> for View<Msg> {
     }
 }
 
+/// `GtkTextView:wrap-mode`, as [`TextViewExt::wrap_mode`] sets it.
+fn wrap_from(prop: Option<&Prop>) -> WrapMode {
+    match prop {
+        Some(Prop::Enum(1)) => WrapMode::Word,
+        Some(Prop::Enum(2)) => WrapMode::Char,
+        Some(Prop::Enum(3)) => WrapMode::WordChar,
+        _ => WrapMode::None,
+    }
+}
+
 /// `Kind::TextView`'s controller.
 pub struct TextViewC {
     /// The plain-text buffer.
     pub buffer: String,
     /// The wrapped paragraph over `buffer`.
     pub layout: TextLayout,
+    /// Its font, and the paragraph at other widths.
+    pub layouts: Layouts,
+    /// Whether it has the focus, and so shows the cursor.
+    focused: bool,
     /// Cursor byte offset.
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
@@ -137,15 +154,17 @@ pub struct TextViewC {
 
 impl TextViewC {
     fn reshape(&mut self, cx: &mut BuildCx<'_>, width: Option<f32>) {
-        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-        self.layout = TextLayout::build(
-            &self.buffer,
-            &style,
-            cx.fonts,
-            width,
-            self.wrap,
-            Ellipsize::None,
-        );
+        self.layouts
+            .fit(&mut self.layout, &self.buffer, width, |style| {
+                TextLayout::build(
+                    &self.buffer,
+                    style,
+                    cx.fonts,
+                    width,
+                    self.wrap,
+                    Ellipsize::None,
+                )
+            });
     }
 
     /// Keep the `selection` subnode in sync with `anchor`.
@@ -247,8 +266,9 @@ impl TextViewC {
             }
             this.cursor = to;
         };
-        match u32::from(key.keysym) {
-            keysyms::KEY_z if ctrl && !shift => match self.undo.undo() {
+        let (sym, shifted) = key.shortcut_letter();
+        match sym {
+            keysyms::KEY_z if ctrl && !shifted => match self.undo.undo() {
                 Some((buffer, cursor)) => {
                     self.buffer = buffer;
                     self.cursor = clamp_to_boundary(&self.buffer, cursor);
@@ -257,7 +277,7 @@ impl TextViewC {
                 }
                 None => false,
             },
-            keysyms::KEY_y | keysyms::KEY_Z if ctrl => match self.undo.redo() {
+            keysyms::KEY_y | keysyms::KEY_z if ctrl => match self.undo.redo() {
                 Some((buffer, cursor)) => {
                     self.buffer = buffer;
                     self.cursor = clamp_to_boundary(&self.buffer, cursor);
@@ -293,7 +313,7 @@ impl TextViewC {
                 extend(self, end);
                 false
             }
-            keysyms::KEY_a if ctrl => {
+            keysyms::KEY_a if ctrl && !shifted => {
                 self.anchor = Some(0);
                 self.cursor = self.buffer.len();
                 false
@@ -334,7 +354,17 @@ impl TextViewC {
                 true
             }
             _ => {
-                let Some(text) = key.utf8.as_deref().filter(|_| self.editable && !ctrl) else {
+                // As in an entry, a shortcut writes nothing.
+                let held = key.effective_mods();
+                let types = !held.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO);
+                // Return has no text of its own.
+                let text = match sym {
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter => {
+                        Some("\n")
+                    }
+                    _ => key.utf8.as_deref(),
+                };
+                let Some(text) = text.filter(|_| self.editable && types) else {
                     return false;
                 };
                 if text.chars().all(|c| c.is_control() && c != '\n') {
@@ -380,16 +410,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             let border = Node::with_classes("border", &[side]);
             node.append_child(&border);
         }
+        let layouts = Layouts::new(cx.env);
         let mut this = TextViewC {
             buffer: props.str(PropName::Text).unwrap_or("").to_owned(),
             layout: TextLayout::build(
                 "",
-                &TextStyle::from_computed(&ComputedStyle::initial(cx.env)),
+                layouts.style(),
                 cx.fonts,
                 None,
                 WrapMode::None,
                 Ellipsize::None,
             ),
+            layouts,
+            focused: false,
             cursor: 0,
             anchor: None,
             scroll: (0.0, 0.0),
@@ -399,12 +432,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             preedit: None,
             undo: UndoStack::new(props.bool(PropName::EnableUndo, true)),
             editable: props.bool(PropName::Editable, true),
-            wrap: match props.get(PropName::Wrap) {
-                Some(Prop::Enum(1)) => WrapMode::Word,
-                Some(Prop::Enum(2)) => WrapMode::Char,
-                Some(Prop::Enum(3)) => WrapMode::WordChar,
-                _ => WrapMode::None,
-            },
+            wrap: wrap_from(props.get(PropName::Wrap)),
             pointer: PointerState::default(),
         };
         this.reshape(cx, None);
@@ -423,6 +451,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                     self.sync_selection();
                 }
             }
+            (PropName::Wrap, value) => {
+                let wrap = wrap_from(Some(value));
+                if self.wrap != wrap {
+                    self.wrap = wrap;
+                    self.layouts.forget();
+                    self.reshape(cx, None);
+                }
+            }
             (PropName::Editable, Prop::Bool(on)) => {
                 self.editable = *on;
                 if *on {
@@ -431,39 +467,38 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                     self.text_node.add_class("readonly");
                 }
             }
+            (PropName::EnableUndo, _) => {
+                self.undo.set_enabled(!matches!(value, Prop::Bool(false)));
+            }
             _ => {}
         }
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // Left button only, exactly as `GenericC` gates it
         // (`view/controller.rs`): a right- or middle-click neither focuses a
         // GTK text view nor moves its caret.
-        let left_press = matches!(
-            ev,
-            Event::PointerDown { button, .. } if *button == crate::window::layer::BTN_LEFT
-        );
-        if left_press {
-            // GTK grabs focus to a clicked focusable widget itself; the
-            // generic controller does this for every widget it owns
-            // (`view/controller.rs`'s `GenericC`), but a dedicated
-            // `Controller` — this one included — must repeat it, since
-            // nothing above `Controller::on_event` grants focus on click
-            // (plan reconciliation: the plan's `on_event` omitted this, and
-            // without it `TextView` could never receive keyboard focus).
-            cx.focus
-                .set_focus(Some(cx.node), crate::window::focus::FocusCause::Pointer);
-        }
-        if let Some(rect) = local_rect(cx.tree, cx.node, &self.text_node) {
+        // GTK grabs focus to a clicked focusable widget itself; the
+        // generic controller does this for every widget it owns
+        // (`view/controller.rs`'s `GenericC`), but a dedicated
+        // `Controller` — this one included — must repeat it, since
+        // nothing above `Controller::on_event` grants focus on click
+        // (plan reconciliation: the plan's `on_event` omitted this, and
+        // without it `TextView` could never receive keyboard focus).
+        focus_on_press(ev, cx);
+        // Not `local_rect` of `text_node`: that has no place in the layout, and
+        // the caret never went where the click was (see `EntryC::on_event`).
+        if let Some(rect) = content_rect_local(cx.tree, cx.node) {
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.text_node,
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
-            if let Event::PointerDown { local, .. } = shifted
-                && left_press
-            {
+            if let Some(local) = left_press(&shifted) {
                 self.cursor = clamp_to_boundary(&self.buffer, self.layout.byte_at(local));
                 self.anchor = None;
                 self.sync_selection();
@@ -471,8 +506,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             }
         }
         if let Event::Key(key) = ev {
+            let caret = (self.cursor, self.anchor);
             let changed = self.apply_key(key, cx.clock.now());
             self.sync_selection();
+            // As much its own as a letter is.
+            cx.handled |= (self.cursor, self.anchor) != caret;
             if changed {
                 cx.handled = true;
                 self.ime_resync(cx);
@@ -487,11 +525,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         // re-syncs the new surrounding text back to the IME).
         match ev {
             Event::FocusIn { .. } | Event::TextInputEnter => {
+                self.focused = true;
                 let tree = cx.tree;
                 let node = cx.node;
                 cx.cmds.extend(self.ime_enable_cmds(tree, node));
             }
             Event::FocusOut => {
+                self.focused = false;
                 self.preedit = None;
                 cx.cmds.push(Cmd::ImeDisable);
             }
@@ -548,6 +588,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -563,7 +613,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 rect.width,
                 rect.height,
             );
-            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+            canvas.draw_rect(
+                &placed.to_skia(),
+                &crate::widgets::edit::selection_paint(style, cx),
+            );
         }
         self.layout.draw(
             canvas,
@@ -577,12 +630,22 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             crate::widgets::edit::paint_preedit_run(
                 canvas,
                 &content,
-                style.color(),
+                style,
                 &caret,
                 self.scroll,
                 &preedit.text,
                 cx,
             );
+        }
+        if self.focused {
+            let caret = self.layout.caret_rect(self.cursor);
+            let placed = Rect::new(
+                content.x + caret.x - self.scroll.0,
+                content.y + caret.y - self.scroll.1,
+                1.0,
+                caret.height,
+            );
+            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
         }
         true
     }
@@ -590,7 +653,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
 
 #[cfg(test)]
 mod tests {
-    use crate::view::{Kind, Prop, PropName, Props};
+    use super::TextViewC;
+    use crate::css::node::Node;
+    use crate::view::{Controller, Kind, Prop, PropName, Props};
     use crate::widgets::{Headless, build_widget};
     use crate::window::layer::BTN_LEFT;
 
@@ -598,6 +663,27 @@ mod tests {
         let mut p = Props::default();
         p.set(PropName::Text, Prop::Str("hello world".into()));
         p
+    }
+
+    /// Also at a width it was laid out for in the mode before.
+    #[test]
+    fn a_changed_wrap_mode_lays_the_text_out_again() {
+        let node = Node::new("textview");
+        let mut hx = Headless::new();
+        let mut c = <TextViewC as Controller<()>>::build(&node, &with_text(), &mut hx.cx());
+        let mut lines = |c: &mut TextViewC, mode| {
+            if let Some(mode) = mode {
+                Controller::<()>::set_prop(c, &node, PropName::Wrap, &mode, &mut hx.cx());
+            }
+            // Narrower than either word.
+            let room = (Some(20.0), None);
+            Controller::<()>::measure(c, room, &mut hx.cx());
+            c.layout.line_count()
+        };
+        assert_eq!(lines(&mut c, None), 1);
+        assert_eq!(lines(&mut c, Some(Prop::Enum(1))), 2);
+        assert!(lines(&mut c, Some(Prop::Enum(2))) > 2);
+        assert_eq!(lines(&mut c, Some(Prop::None)), 1);
     }
 
     /// Mutation: gate `on_event`'s focus grab and caret move on

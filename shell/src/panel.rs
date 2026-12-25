@@ -11,22 +11,26 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use icedtea_contract::ClipEntry;
+use icedtea_contract::{ClipEntry, WindowInfo};
 use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::builders::{
-    ScrolledWindowExt, SearchEntryExt, box_, button, center_box, scrolled_window, search_entry,
+    BoxExt, ImageExt, LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from,
+    center_box, image_named, label, scrolled_window, search_entry,
 };
 use icedtea_ui::view::{Cmd, InboxSender, View};
 use icedtea_ui::widgets::{Orientation, Policy};
-use icedtea_ui::window::pointer::BTN_MIDDLE;
+use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE};
 use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+use crate::app_icon::{BarIcons, CLIP_ICON, Resolved, START_ICON};
 use crate::clip_client::ClipCommands;
 use crate::clipboard::{ClipUpdate, ClipboardModel};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::TaskbarPin;
+use crate::launcher_view::{in_full, row_text, text_cells};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 
 /// The bar's committed height, and its exclusive zone.
@@ -210,13 +214,23 @@ pub struct PanelModel {
     /// is how the toggle reaches it. `None` wherever no supervisor runs
     /// (unit tests, the panel-only integration harness) — the bit still
     /// folds, only the surface boot is skipped.
-    pub launcher_ctl: Option<std::sync::mpsc::Sender<bool>>,
+    pub launcher_ctl: Option<std::sync::mpsc::Sender<LauncherCtl>>,
+    /// The number of the last [`LauncherCtl::Open`].
+    pub launcher_opened: u64,
+    /// Whether that menu had its first frame, and with it the keyboard.
+    pub launcher_shown: bool,
+    /// What the press that is under way was on, see [`Msg::OpenerPressed`].
+    pub pressed_opener: Option<Opener>,
     /// App ids pinned to the taskbar (the launcher's write-back target),
     /// rendered before live windows when they are not running. Each renders
     /// with the app id as its label — the panel has no desktop index to resolve
     /// a display name. Seeded from config where the panel model is built, then
     /// updated live by `Msg::TaskbarPinsChanged`.
     pub taskbar_pinned: Vec<TaskbarPin>,
+    /// The icons of the apps above and of the live windows' apps, kept by
+    /// [`sync_icons`]. The default resolves nothing: generic icons, and the
+    /// word "Start".
+    pub icons: BarIcons,
 }
 
 impl PanelModel {
@@ -248,8 +262,68 @@ impl PanelModel {
             clock: None,
             launcher_open: false,
             launcher_ctl: None,
+            launcher_opened: 0,
+            launcher_shown: false,
+            pressed_opener: None,
             taskbar_pinned: Vec::new(),
+            icons: BarIcons::default(),
         }
+    }
+}
+
+/// A button of the bar whose click opens something, or closes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opener {
+    Start,
+    Clip,
+}
+
+/// Close the clipboard popover. `Cmd::ClosePopup` sends no `Msg::PopoverDismissed` back (that
+/// comes only from a click in another client), so the key is let go of here, or the button would
+/// keep its `active` class and the next click would close it again.
+fn close_popover(m: &mut PanelModel, key: PopupKey) -> Cmd<Msg> {
+    m.open_popover = None;
+    m.open_popover_cell.set(None);
+    Cmd::ClosePopup(key)
+}
+
+/// What the panel asks of the launcher's supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherCtl {
+    /// Open the menu. Its number comes back with [`Msg::LauncherClosed`].
+    Open(u64),
+    /// Close the menu that is open.
+    Close,
+}
+
+/// Ask for the icons of every app the bar shows; call when the windows or
+/// the pins change.
+pub fn sync_icons(m: &mut PanelModel) {
+    let windows = m.taskbar.windows.iter();
+    let pins = m.taskbar_pinned.iter().map(|pin| pin.id.as_str());
+    m.icons
+        .sync(windows.map(|w| (w.id.0, w.app_id.as_str())), pins);
+}
+
+/// Open the menu, or close the one that is open.
+fn toggle_launcher(m: &mut PanelModel) {
+    m.launcher_open = !m.launcher_open;
+    let ctl = if m.launcher_open {
+        m.launcher_opened += 1;
+        m.launcher_shown = false;
+        LauncherCtl::Open(m.launcher_opened)
+    } else {
+        LauncherCtl::Close
+    };
+    // Report the new state to the supervisor thread that owns the
+    // launcher surface (B1 Task 5). `None` means no supervisor runs
+    // — the bit still folds, only the surface boot is skipped. A
+    // dead receiver means the supervisor thread died; the menu
+    // simply never opens, and the warning is the diagnosis.
+    if let Some(tx) = &m.launcher_ctl
+        && tx.send(ctl).is_err()
+    {
+        tracing::warn!("the launcher supervisor is gone; Start does nothing");
     }
 }
 
@@ -264,6 +338,8 @@ pub enum Msg {
     SurfaceWidth(i32),
     /// One clipboard history update, from the inbox.
     Clip(Arc<ClipUpdate>),
+    /// The icons [`sync_icons`] asked for, from the inbox.
+    IconsResolved(Resolved),
 
     WorkspaceClicked(u32),
     WindowClicked(u32),
@@ -279,13 +355,23 @@ pub enum Msg {
     /// The Start button was clicked (B1 Task 3): `update` toggles
     /// `launcher_open`. Task 5 opens the launcher surface itself off that bit.
     StartClicked,
+    /// A button went down on what opens something, which its click will close. Comes before
+    /// the [`Self::BarPressed`] of the same press.
+    OpenerPressed(Opener),
+    /// A button went down anywhere on the bar. What is open closes, unless this was on its own
+    /// opener. The press does what it does besides. On the clipboard's button it leaves the menu
+    /// to [`Self::PopoverOpened`], if that is on screen.
+    BarPressed,
     /// A pinned-but-not-running taskbar button was clicked: launch the app
     /// through the same compositor `spawn_app` path the launcher uses.
     PinnedAppClicked(String),
+    /// The menu that was opened by that number had its first frame.
+    LauncherShown(u64),
     /// The launcher surface closed itself (B1 Task 5: Escape, successful
     /// launch), reported back by the supervisor thread through
-    /// the panel inbox. Clears `launcher_open` so `#start` drops `active`.
-    LauncherClosed,
+    /// the panel inbox, with the number it was opened by. Clears `launcher_open` so
+    /// `#start` drops `active`, unless there is another menu by then.
+    LauncherClosed(u64),
     /// The launcher's taskbar pins changed during the session (a pin/unpin
     /// from the Start menu, reported on close through the supervisor's panel
     /// channel). Replaces the bar's pinned prefix without a restart.
@@ -339,10 +425,6 @@ impl CompositorCommands for Offline {
         tracing::warn!(app_id, "no session bus; spawn_app dropped");
         false
     }
-    fn quit(&self) -> bool {
-        tracing::warn!("no session bus; quit dropped");
-        false
-    }
 }
 
 impl ClipCommands for Offline {
@@ -372,7 +454,25 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 m.shortcuts_inhibited = s.shortcuts_inhibited;
                 m.keyboard_layout = s.keyboard_layout.clone();
             }
+            if let CompositorUpdate::ShortcutsInhibited(are_they) = *u {
+                m.shortcuts_inhibited = are_they;
+            }
+            // Once the screen locks the menu closes, whoever asked for that. It would be there
+            // when it is unlocked, and whatever failed meanwhile has a notice of its own. And so it
+            // does once anything else is pressed: see also `Msg::BarPressed`.
+            let closes = matches!(
+                *u,
+                CompositorUpdate::Locked | CompositorUpdate::PressedOutside
+            );
+            if closes && m.launcher_open {
+                toggle_launcher(m);
+            }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
+            sync_icons(m);
+            Cmd::None
+        }
+        Msg::IconsResolved(found) => {
+            m.icons.take(&found);
             Cmd::None
         }
         Msg::SurfaceWidth(w) => {
@@ -406,25 +506,49 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::WindowPointerUp { .. } => Cmd::None,
         Msg::StartClicked => {
-            m.launcher_open = !m.launcher_open;
-            // Report the new state to the supervisor thread that owns the
-            // launcher surface (B1 Task 5). `None` means no supervisor runs
-            // — the bit still folds, only the surface boot is skipped. A
-            // dead receiver means the supervisor thread died; the menu
-            // simply never opens, and the warning is the diagnosis.
-            if let Some(tx) = &m.launcher_ctl
-                && tx.send(m.launcher_open).is_err()
-            {
-                tracing::warn!("the launcher supervisor is gone; Start does nothing");
+            toggle_launcher(m);
+            Cmd::None
+        }
+        Msg::OpenerPressed(opener) => {
+            m.pressed_opener = Some(opener);
+            Cmd::None
+        }
+        Msg::BarPressed => {
+            let on = m.pressed_opener.take();
+            // The menu had the keyboard, and as it goes a window gets that. The compositor takes
+            // the user to be in that window then, and lets the bar open no popover that takes the
+            // keyboard, with the click that is still to come. A menu that is not on screen yet has
+            // to go now, though: it would come over the popover, and close it.
+            let goes = match on {
+                None => true,
+                Some(Opener::Clip) => !m.launcher_shown,
+                Some(Opener::Start) => false,
+            };
+            if m.launcher_open && goes {
+                toggle_launcher(m);
+            }
+            match m.open_popover.filter(|_| on != Some(Opener::Clip)) {
+                Some(key) => close_popover(m, key),
+                None => Cmd::None,
+            }
+        }
+        Msg::LauncherShown(number) => {
+            if number == m.launcher_opened {
+                m.launcher_shown = true;
             }
             Cmd::None
         }
-        Msg::LauncherClosed => {
-            m.launcher_open = false;
+        Msg::LauncherClosed(number) => {
+            // One that was open before takes its time to go, and says so when there is
+            // another already.
+            if number == m.launcher_opened {
+                m.launcher_open = false;
+            }
             Cmd::None
         }
         Msg::TaskbarPinsChanged(pins) => {
             m.taskbar_pinned = pins;
+            sync_icons(m);
             Cmd::None
         }
         // A pinned app with no live window launches through the same
@@ -440,16 +564,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             }))
         }
         Msg::ClipButtonClicked => match m.open_popover {
-            Some(key) => {
-                // An app-initiated close: `Cmd::ClosePopup` tears the surface
-                // down but sends no `Msg::PopoverDismissed` back (that comes
-                // only from a compositor outside-click), so `update` must let
-                // go of the key itself — else the button keeps its `active`
-                // class and a reopen click reads as a second toggle-close.
-                m.open_popover = None;
-                m.open_popover_cell.set(None);
-                Cmd::ClosePopup(key)
-            }
+            Some(key) => close_popover(m, key),
             None => {
                 // `update` has no `&Window`, and `PopupAnchorPoint::Node`
                 // wants a `Node` no handler can hand it, so the anchor is the
@@ -479,7 +594,12 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::PopoverOpened(key) => {
             m.open_popover = Some(key);
             m.open_popover_cell.set(Some(key));
-            Cmd::None
+            // Not before: see `Msg::BarPressed`.
+            if m.launcher_open {
+                toggle_launcher(m);
+            }
+            // The popover has the keyboard: typing searches from the start.
+            Cmd::FocusId(CLIP_SEARCH.to_owned())
         }
         Msg::PopoverDismissed(key) => {
             // Only for the key that was dismissed: a stale `popup_done` for a
@@ -577,6 +697,7 @@ pub fn view(m: &PanelModel) -> View<Msg> {
     // See `bar_width`'s doc comment: a pixel width request is the one
     // mechanism that reaches taffy for a plain (non-`ChildLayout`) bar.
     .width_request(m.bar_width)
+    .on_pointer_down(|_, _| Msg::BarPressed)
 }
 
 /// A layout-only spacer that leads the end group and absorbs its free space,
@@ -592,10 +713,20 @@ fn end_spacer() -> View<Msg> {
 /// the launcher is open, the same class `#workspaces button.active` uses
 /// for the same "this is the one" meaning. Task 5 opens the launcher
 /// surface itself off `launcher_open`; this button only folds the bit.
+///
+/// It shows the icedtea logo, named "Start" by its tooltip, or the word
+/// where the logo is not installed.
 fn start_button(m: &PanelModel) -> View<Msg> {
-    let view = button("start")
+    let view = if m.icons.has(START_ICON) {
+        icon_button(START_ICON)
+    } else {
+        button("Start")
+    };
+    let view = view
+        .tooltip("Start")
         .id("start")
         .class("start")
+        .on_pointer_down(|_, _| Msg::OpenerPressed(Opener::Start))
         .on_click(Msg::StartClicked);
     if m.launcher_open {
         view.class("active")
@@ -662,7 +793,7 @@ fn workspaces(m: &PanelModel) -> View<Msg> {
 /// stall or OOM the panel into a restart loop. The old GTK panel's label
 /// ellipsization bounded this implicitly; the migration dropped it, so the cap
 /// lives here.
-fn clamp_label(s: &str) -> String {
+pub(crate) fn clamp_label(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(256).collect()
 }
 
@@ -692,11 +823,150 @@ pub fn next_minute_wait(second: u8) -> u64 {
     }
 }
 
-/// One button per window, keyed by window id.
+/// The clipboard popover's search field.
+const CLIP_SEARCH: &str = "clip_search";
+
+/// The size of every icon on the bar, in px.
+const BAR_ICON_PX: i32 = 16;
+
+/// An app button's width beyond its title: the icon, the gap, and the
+/// button's padding, border and margin (`#bar button` in `style.css`).
+const APP_BUTTON_CHROME_PX: i32 = BAR_ICON_PX + 6 + 16 + 2 + 4;
+
+/// Px per cell of a title ([`text_cells`]), on the wide side of the theme's
+/// 11pt font.
+const TITLE_CELL_PX: i32 = 8;
+
+/// The fewest cells of a title worth showing; with room for less, the icon
+/// alone says more.
+const MIN_TITLE_CELLS: i32 = 6;
+
+/// What the bar keeps for everything but the app buttons: the Start button
+/// and the end group with every indicator showing.
+const BAR_RESERVED_PX: i32 = 420;
+
+/// What each workspace button keeps besides.
+const WORKSPACE_PX: i32 = 40;
+
+/// How much of each app button's title there is room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelFit {
+    /// Every title, whole.
+    Whole,
+    /// Titles cut to this many cells.
+    Cut(usize),
+    /// None: the icons alone.
+    IconOnly,
+}
+
+/// The pins that have a button of their own: not those of running apps, whose
+/// windows have one, and each once, however often a hand-edited config has it.
+fn shown_pins(m: &PanelModel) -> impl Iterator<Item = &TaskbarPin> {
+    let mut seen = std::collections::HashSet::new();
+    m.taskbar_pinned.iter().filter(move |pin| {
+        !m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id)) && seen.insert(pin.id.as_str())
+    })
+}
+
+/// Share the row out: whole titles while they all fit, then an equal cut,
+/// then icons alone. An estimate from cell counts, since `view` cannot
+/// measure text; [`TITLE_CELL_PX`] errs towards cutting.
+fn label_fit(m: &PanelModel) -> LabelFit {
+    let cells = |s: &str| i32::try_from(text_cells(s).min(256)).unwrap_or(256);
+    let widths: Vec<i32> = shown_pins(m)
+        .map(|pin| cells(&pin.name))
+        .chain(m.taskbar.windows.iter().map(|w| {
+            cells(if w.title.is_empty() {
+                &w.app_id
+            } else {
+                &w.title
+            })
+        }))
+        .map(|cells| APP_BUTTON_CHROME_PX + cells * TITLE_CELL_PX)
+        .collect();
+    let workspaces = i32::try_from(m.taskbar.workspaces.len()).unwrap_or(i32::MAX);
+    let room = m
+        .bar_width
+        .saturating_sub(BAR_RESERVED_PX)
+        .saturating_sub(workspaces.saturating_mul(WORKSPACE_PX));
+    if widths.iter().fold(0i32, |sum, w| sum.saturating_add(*w)) <= room {
+        return LabelFit::Whole;
+    }
+    let each = room / i32::try_from(widths.len().max(1)).unwrap_or(i32::MAX);
+    let fits = (each - APP_BUTTON_CHROME_PX) / TITLE_CELL_PX;
+    if fits < MIN_TITLE_CELLS {
+        return LabelFit::IconOnly;
+    }
+    LabelFit::Cut(usize::try_from(fits).unwrap_or(0))
+}
+
+/// A button showing the themed icon `name` alone; give it a tooltip, which
+/// is its accessible name too.
+fn icon_button(name: &str) -> View<Msg> {
+    button_from(image_named(name).pixel_size(BAR_ICON_PX))
+}
+
+/// A window's or pin's button: its app's icon, then as much of `title` as
+/// `fit` allows ([`in_full`] says the rest).
+fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg> {
+    let icon = m.icons.image(app, BAR_ICON_PX);
+    let shown = match fit {
+        LabelFit::Whole => title.to_owned(),
+        LabelFit::Cut(cells) => row_text(title, cells),
+        LabelFit::IconOnly => return in_full(button_from(icon), &[], title),
+    };
+    let view = button_from(
+        box_(
+            Orientation::Horizontal,
+            [icon, label(&shown).valign(Align::Center)],
+        )
+        .spacing(6),
+    );
+    in_full(view, &[&shown], title)
+}
+
+fn pin_button(m: &PanelModel, pin: &TaskbarPin, fit: LabelFit) -> View<Msg> {
+    let id = &pin.id;
+    // Clamped like every other string from outside before text-shaping (see
+    // `clamp_label`).
+    app_button(m, id, &clamp_label(&pin.name), fit)
+        // Its own node, or a pin leaving the row mid-click hands its press to
+        // the next one.
+        .key(id.as_str())
+        .id(&format!("pinned_{id}"))
+        .class("pinned")
+        .on_click(Msg::PinnedAppClicked(id.clone()))
+}
+
+fn window_button(m: &PanelModel, w: &WindowInfo, fit: LabelFit) -> View<Msg> {
+    let id = w.id.0;
+    // Both sources are unbounded, attacker-controlled strings; clamp before
+    // they reach text-shaping (see `clamp_label`). The title-then-app_id
+    // fallback is unchanged.
+    let label = if w.title.is_empty() {
+        clamp_label(&w.app_id)
+    } else {
+        clamp_label(&w.title)
+    };
+    let mut view = app_button(m, &w.app_id, &label, fit)
+        .key(u64::from(id))
+        .id(&format!("window_{id}"))
+        .on_click(Msg::WindowClicked(id))
+        .on_pointer_up_with_button(move |_, _, button| Msg::WindowPointerUp { id, button });
+    if w.focused {
+        view = view.class("focused");
+    }
+    if w.attention {
+        view = view.class("attention");
+    }
+    view
+}
+
+/// One button per window, keyed by window id, and one for each pinned app that
+/// is not running.
 ///
-/// Pinned-but-not-running apps come first, one button each, so a pinned app
-/// is always reachable; a pinned app that is running is its live window, not
-/// a duplicate.
+/// The pins come first, in their order. The windows of a pinned app are where
+/// its pin is, so that its button stays in place as it starts.
 ///
 /// `hexpand` lives here, not on a wrapper: the GTK panel kept the taskbar in
 /// its own child box only so the clipboard button survived
@@ -705,52 +975,18 @@ pub fn next_minute_wait(second: u8) -> u64 {
 /// `attention` surfaces the compositor's refused-activation flag
 /// (`State::request_activate`), which is the whole point of the bit.
 fn windows(m: &PanelModel) -> View<Msg> {
-    // The prefix is built by hand rather than iterated so a duplicate id in
-    // hand-editable config (or a stale pin list) renders one button, not two.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let fit = label_fit(m);
     let mut buttons: Vec<View<Msg>> = Vec::new();
+    let mut others: Vec<&WindowInfo> = m.taskbar.windows.iter().collect();
     for pin in &m.taskbar_pinned {
-        let id = &pin.id;
-        let running = m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id));
-        if running || !seen.insert(id.as_str()) {
-            continue;
+        let (own, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(|w| pin.owns(&w.app_id));
+        others = rest;
+        buttons.extend(own.into_iter().map(|w| window_button(m, w, fit)));
+        if shown_pins(m).any(|shown| std::ptr::eq(shown, pin)) {
+            buttons.push(pin_button(m, pin, fit));
         }
-        // The label is the app id itself, not a display name: the panel has no
-        // desktop index to resolve one. It is clamped like every other
-        // config/client string before text-shaping (see `clamp_label`).
-        buttons.push(
-            button(&clamp_label(id))
-                // Its own node, or a pin leaving the row mid-click hands its
-                // press to the next one.
-                .key(id.as_str())
-                .id(&format!("pinned_{id}"))
-                .class("pinned")
-                .on_click(Msg::PinnedAppClicked(id.clone())),
-        );
     }
-    buttons.extend(m.taskbar.windows.iter().map(|w| {
-        let id = w.id.0;
-        // Both sources are unbounded, attacker-controlled strings; clamp
-        // before they reach text-shaping (see `clamp_label`). The
-        // title-then-app_id fallback is unchanged.
-        let label = if w.title.is_empty() {
-            clamp_label(&w.app_id)
-        } else {
-            clamp_label(&w.title)
-        };
-        let mut view = button(&label)
-            .key(u64::from(id))
-            .id(&format!("window_{id}"))
-            .on_click(Msg::WindowClicked(id))
-            .on_pointer_up_with_button(move |_, _, button| Msg::WindowPointerUp { id, button });
-        if w.focused {
-            view = view.class("focused");
-        }
-        if w.attention {
-            view = view.class("attention");
-        }
-        view
-    }));
+    buttons.extend(others.into_iter().map(|w| window_button(m, w, fit)));
     box_(Orientation::Horizontal, buttons)
         .id("windows")
         .hexpand(true)
@@ -794,9 +1030,22 @@ fn layout_indicator(m: &PanelModel) -> Option<View<Msg>> {
 
 /// The clipboard popover's trigger. `active` while the popover is open, the
 /// same class `#workspaces button.active` uses for the same "this is the one"
-/// meaning.
+/// meaning. A word stands in for an icon that the theme does not have.
 fn clip_button(m: &PanelModel) -> View<Msg> {
-    let view = button("clip").id("clip").on_click(Msg::ClipButtonClicked);
+    let view = if m.icons.has(CLIP_ICON) {
+        icon_button(CLIP_ICON)
+    } else {
+        button("clip")
+    };
+    let view = view
+        .tooltip("Clipboard")
+        .id("clip")
+        // No other button clicks it.
+        .on_pointer_down_with_button(|_, _, button| match button {
+            BTN_LEFT => Msg::OpenerPressed(Opener::Clip),
+            _ => Msg::BarPressed,
+        })
+        .on_click(Msg::ClipButtonClicked);
     if m.open_popover.is_some() {
         view.class("active")
     } else {
@@ -824,19 +1073,27 @@ fn clock_label(m: &PanelModel) -> Option<View<Msg>> {
 /// loop rebuilds this body every frame, and a field that did not echo the
 /// query would clear itself on every rebuild.
 ///
-/// Rows are buttons in a box rather than a `ListBox` (contract §6 P5-D3): a
-/// `ListBoxC` swallows the press in the capture phase, so a control inside a
-/// row can never receive its own click, and it reads the row index from
-/// coordinates that are local to the innermost instance rather than to itself.
+/// Rows are buttons in a box rather than a `ListBox` (contract §6 P5-D3).
 /// Three plain buttons per row is the path the interaction gate already
 /// proves, and it gives `remove` a trigger that a keyboard-less layer surface
 /// could never have offered.
 #[must_use]
 pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
     let needle = query.to_lowercase();
-    let rows: Vec<View<Msg>> = entries
-        .iter()
-        .filter(|entry| needle.is_empty() || entry.preview.to_lowercase().contains(&needle))
+    let found = || {
+        let entries = entries.iter();
+        entries.filter(|entry| needle.is_empty() || entry.preview.to_lowercase().contains(&needle))
+    };
+    let search = search_entry(query)
+        .id(CLIP_SEARCH)
+        .placeholder("Search clipboard")
+        .on_change(|text: &str| Msg::ClipSearch(text.to_owned()));
+    // Enter is for the first one.
+    let search = match found().next() {
+        Some(first) => search.on_activate(Msg::ClipActivated(first.id)),
+        None => search,
+    };
+    let rows: Vec<View<Msg>> = found()
         .map(|entry| {
             let id = entry.id;
             let pinned = entry.pinned;
@@ -846,11 +1103,15 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
             box_(
                 Orientation::Horizontal,
                 [
-                    button(&preview)
-                        .id(&format!("history_open_{id}"))
-                        .hexpand(true)
-                        .halign(Align::Start)
-                        .on_click(Msg::ClipActivated(id)),
+                    button_from(
+                        label(&preview)
+                            .ellipsize(Ellipsize::End)
+                            .xalign(0.0)
+                            .hexpand(true),
+                    )
+                    .id(&format!("history_open_{id}"))
+                    .hexpand(true)
+                    .on_click(Msg::ClipActivated(id)),
                     button(if pinned { "unpin" } else { "pin" })
                         .id(&format!("history_pin_{id}"))
                         .on_click(Msg::ClipPinToggled {
@@ -864,26 +1125,30 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
             )
             .key(id)
             .id(&format!("history_{id}"))
+            .halign(Align::Fill)
         })
         .collect();
     box_(
         Orientation::Vertical,
         [
-            search_entry(query)
-                .id("clip_search")
-                .placeholder("Search clipboard")
-                .on_change(|text: &str| Msg::ClipSearch(text.to_owned())),
-            scrolled_window(box_(Orientation::Vertical, rows).id("history"))
-                .id("history_scroller")
-                .hscrollbar_policy(Policy::Never)
-                .vscrollbar_policy(Policy::Automatic)
-                .scroll_reset(query)
-                .halign(Align::Fill)
-                .vexpand(true),
+            search,
+            scrolled_window(
+                box_(Orientation::Vertical, rows)
+                    .id("history")
+                    .halign(Align::Fill)
+                    .valign(Align::Start),
+            )
+            .id("history_scroller")
+            .hscrollbar_policy(Policy::Never)
+            .vscrollbar_policy(Policy::Automatic)
+            .scroll_reset(query)
+            .halign(Align::Fill)
+            .vexpand(true),
             button("Clear").id("clip_clear").on_click(Msg::ClipCleared),
         ],
     )
     .id("popover")
+    .halign(Align::Fill)
     .vexpand(true)
 }
 
@@ -1015,7 +1280,7 @@ pub fn frame_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use icedtea_contract::{Rectangle, Snapshot, WindowId, WindowInfo, WorkspaceInfo};
+    use icedtea_contract::{Rectangle, Snapshot, WindowId, WorkspaceInfo};
     use icedtea_ui::view::{EventKind, PropName};
 
     /// Run a `Cmd`'s side effects the way the loop does: `Cmd::Task` bodies,
@@ -1042,7 +1307,7 @@ mod tests {
     /// `shell/tests/launcher.rs`, `shell/src/launcher_view.rs`'s unit
     /// tests — threading genuinely differs, so no structural unification).
     /// Each must implement every [`CompositorCommands`] method:
-    /// `focus_window`, `close_window`, `set_workspace`, `spawn_app`, `quit`.
+    /// `focus_window`, `close_window`, `set_workspace`, `spawn_app`.
     #[derive(Default)]
     pub(crate) struct MockWm {
         pub(crate) calls: RefCell<Vec<(String, u32)>>,
@@ -1061,10 +1326,6 @@ mod tests {
         }
         fn spawn_app(&self, app_id: &str) -> bool {
             self.spawns.borrow_mut().push(app_id.to_string());
-            true
-        }
-        fn quit(&self) -> bool {
-            self.calls.borrow_mut().push(("quit".into(), 0));
             true
         }
     }
@@ -1200,6 +1461,35 @@ mod tests {
         );
     }
 
+    /// The windows of a pinned app are where its pin was, whatever else there is.
+    // Mutation checks: have all pins before all windows; leave the second window at the end.
+    #[test]
+    fn a_pinned_app_keeps_its_place_when_it_runs() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = ["firefox", "foot", "firefox", "thunar"]
+            .map(Into::into)
+            .into();
+        let of = |id: u32, app: &str| WindowInfo {
+            app_id: app.into(),
+            ..win(id, "A title")
+        };
+        let row = |m: &PanelModel| -> Vec<String> {
+            let buttons = windows(m).children;
+            let ids = buttons
+                .iter()
+                .map(|b| b.props.str(PropName::Id).unwrap_or("").to_owned());
+            ids.collect()
+        };
+        m.taskbar.windows = vec![of(1, "gimp")];
+        let pins = ["pinned_firefox", "pinned_foot", "pinned_thunar"];
+        assert_eq!(row(&m), [&pins[..], &["window_1"]].concat());
+        m.taskbar.windows = vec![of(1, "gimp"), of(2, "foot"), of(3, "gimp"), of(4, "foot")];
+        let is = [
+            pins[0], "window_2", "window_4", pins[2], "window_1", "window_3",
+        ];
+        assert_eq!(row(&m), is);
+    }
+
     /// A pin leaves the row when its app opens a window, perhaps mid-click.
     #[test]
     fn a_pinned_button_keeps_its_identity_when_another_leaves() {
@@ -1248,18 +1538,28 @@ mod tests {
         );
     }
 
+    /// Mutation check: label it with the id.
+    #[test]
+    fn a_pin_is_labelled_with_the_apps_name() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = vec![TaskbarPin {
+            name: "Foot".into(),
+            ..TaskbarPin::from("foot")
+        }];
+        let view = windows(&m);
+        let pin = by_id(&view, "pinned_foot").expect("the pin");
+        assert_eq!(text(pin), Some("Foot"));
+    }
+
     #[test]
     fn a_pinned_label_is_clamped_like_every_other_client_string() {
         let (mut m, _wm, _clip) = panel();
         let long = "x".repeat(300);
         m.taskbar_pinned = vec![long.as_str().into()];
         let view = windows(&m);
-        let label = by_id(&view, &format!("pinned_{long}"))
-            .expect("the pinned button")
-            .props
-            .str(PropName::Label);
+        let name = button_name(by_id(&view, &format!("pinned_{long}")).expect("the pinned button"));
         assert_eq!(
-            label.map(str::len),
+            name.map(str::len),
             Some(256),
             "a hand-editable config id is clamped before text-shaping"
         );
@@ -1384,8 +1684,235 @@ mod tests {
             .expect("container")
             .children
             .iter()
-            .map(|c| c.props.str(PropName::Label).unwrap_or_default().to_string())
+            .map(|c| button_name(c).unwrap_or_default().to_string())
             .collect()
+    }
+
+    /// A button's accessible name for these tests: the one it has when its
+    /// title is cut or hidden, else its text.
+    fn button_name(v: &View<Msg>) -> Option<&str> {
+        v.props.str(PropName::AccessibleName).or_else(|| text(v))
+    }
+
+    /// The first text a view shows.
+    fn text(v: &View<Msg>) -> Option<&str> {
+        v.props
+            .str(PropName::Label)
+            .or_else(|| v.children.iter().find_map(text))
+    }
+
+    /// The theme icon the first image in a view shows.
+    fn icon(v: &View<Msg>) -> Option<&str> {
+        use icedtea_ui::css::value::image::IconRef;
+        match v.props.get(PropName::Icon) {
+            Some(icedtea_ui::view::Prop::Icon(IconRef::Theme { name })) => Some(name),
+            _ => v.children.iter().find_map(icon),
+        }
+    }
+
+    /// Give `m` the icons of [`icon_source`].
+    fn with_icons(m: &mut PanelModel, dir: &std::path::Path) -> impl Fn() -> Resolved + use<> {
+        let dir = dir.to_path_buf();
+        let (client, answer) = crate::app_icon::test_client(move || icon_source(&dir));
+        m.icons = BarIcons::new(client);
+        answer
+    }
+
+    /// The mini theme and an app dir where `firefox` has `document-open`.
+    fn icon_source(dir: &std::path::Path) -> icedtea_ui::icons::desktop::AppIcons {
+        std::fs::write(
+            dir.join("firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nIcon=document-open\n",
+        )
+        .expect("write a desktop entry");
+        // The installed hicolor index, cut to the directory the logo is in.
+        std::fs::create_dir_all(dir.join("hicolor")).expect("a theme dir");
+        std::fs::write(
+            dir.join("hicolor/index.theme"),
+            "[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n\n\
+             [scalable/apps]\nSize=128\nMinSize=8\nMaxSize=512\nType=Scalable\n",
+        )
+        .expect("write the theme index");
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        icedtea_ui::icons::desktop::AppIcons::new(
+            vec![dir.to_path_buf()],
+            icedtea_ui::icons::IconTheme::with_name_and_roots(
+                "MiniTheme",
+                vec![
+                    dir.to_path_buf(),
+                    crate_dir.join("../icons/tests/fixtures/mini-icon-theme/root-a"),
+                    crate_dir.join("data/icons"),
+                ],
+            ),
+        )
+    }
+
+    /// Spec §4: the logo and the clipboard icon, each still named.
+    // Mutation check: show the word whatever the theme has, or drop a
+    // tooltip, and an assertion fails.
+    #[test]
+    fn start_shows_the_logo_and_clip_its_icon_under_their_names() {
+        let (mut m, _, _) = seeded();
+        let v = view(&m);
+        let start = by_id(&v, "start").expect("start");
+        assert_eq!(text(start), Some("Start"), "no logo installed: the word");
+        let clip = by_id(&v, "clip").expect("clip");
+        assert_eq!((icon(clip), text(clip)), (None, Some("clip")));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let answer = with_icons(&mut m, dir.path());
+        let v = view(&m);
+        let start = by_id(&v, "start").expect("start");
+        assert_eq!(icon(start), Some("icedtea-start-symbolic"));
+        assert_eq!(text(start), None);
+        assert_eq!(start.props.str(PropName::Tooltip), Some("Start"));
+        let clip = by_id(&v, "clip").expect("clip");
+        assert_eq!(icon(clip), Some("edit-paste-symbolic"));
+        assert_eq!(clip.props.str(PropName::Tooltip), Some("Clipboard"));
+
+        // The mini theme has the first and not the other.
+        sync_icons(&mut m);
+        let _ = update(&mut m, Msg::IconsResolved(answer()));
+        let v = view(&m);
+        let start = by_id(&v, "start").expect("start");
+        assert_eq!(icon(start), Some("icedtea-start-symbolic"));
+        let clip = by_id(&v, "clip").expect("clip");
+        assert_eq!((icon(clip), text(clip)), (None, Some("clip")));
+    }
+
+    /// Spec §4: a window button carries its app's icon, from the desktop
+    /// entry; an app nothing knows gets the generic one.
+    // Mutation check: drop `sync_icons` from the snapshot fold and firefox
+    // is generic as well.
+    #[test]
+    fn a_window_button_carries_its_apps_icon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut m, _, _) = panel();
+        let answer = with_icons(&mut m, dir.path());
+        let mut firefox = win(1, "Page");
+        firefox.app_id = "firefox".into();
+        let mut other = win(2, "Other");
+        other.app_id = "no.such.app".into();
+        let _ = update(
+            &mut m,
+            Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(snapshot(
+                vec![firefox, other],
+                vec![],
+            )))),
+        );
+        let button = view(&m);
+        let button = by_id(&button, "window_1").expect("window_1");
+        assert_eq!(
+            icon(button),
+            Some("application-x-executable"),
+            "until there is an answer"
+        );
+        let _ = update(&mut m, Msg::IconsResolved(answer()));
+        let v = view(&m);
+        let button = by_id(&v, "window_1").expect("window_1");
+        assert_eq!(icon(button), Some("document-open"));
+        assert_eq!(text(button), Some("Page"), "the title follows the icon");
+        assert_eq!(
+            icon(by_id(&v, "window_2").expect("window_2")),
+            Some("application-x-executable")
+        );
+        let _ = update(&mut m, Msg::TaskbarPinsChanged(vec!["firefox".into()]));
+        m.taskbar.windows.clear();
+        assert_eq!(
+            icon(by_id(&view(&m), "pinned_firefox").expect("the pin")),
+            Some("document-open"),
+            "a pin has its icon too"
+        );
+    }
+
+    /// Spec §4: as the bar fills up titles are cut, then go, leaving the
+    /// icons; what is not shown whole is the tooltip.
+    // Mutation check: return `Whole` from `label_fit` and both crowded
+    // steps fail; drop the tooltip from `IconOnly` and the last one does.
+    #[test]
+    fn a_crowded_taskbar_cuts_titles_then_collapses_to_icons() {
+        let (mut m, _, _) = panel();
+        m.bar_width = 1280;
+        let title = "A fairly long window title";
+        let mut shown = |n: u32| {
+            m.taskbar.windows = (1..=n).map(|id| win(id, title)).collect();
+            let v = view(&m);
+            let button = by_id(&v, "window_1").expect("window_1");
+            assert!(icon(button).is_some(), "the icon always shows");
+            (
+                text(button).map(str::to_owned),
+                button.props.str(PropName::Tooltip).map(str::to_owned),
+                button
+                    .props
+                    .str(PropName::AccessibleName)
+                    .map(str::to_owned),
+            )
+        };
+        assert_eq!(
+            shown(2),
+            (Some(title.to_owned()), None, None),
+            "room for two"
+        );
+        let (cut, tooltip, name) = shown(6);
+        let cut = cut.expect("a cut title");
+        assert!(
+            cut.ends_with('\u{2026}') && cut.len() < title.len(),
+            "{cut}"
+        );
+        assert_eq!(tooltip.as_deref(), Some(title));
+        assert_eq!(name, tooltip, "a screen reader hears all of it");
+        let (label, tooltip, name) = shown(20);
+        assert_eq!(name, tooltip);
+        assert_eq!((label, tooltip.as_deref()), (None, Some(title)), "icons");
+
+        // Also one that takes more lines than one.
+        // Mutation check: shorten it to a line.
+        let title = "A window title that nobody has thought of, and longer than any button is";
+        m.taskbar.windows = (1..=4).map(|id| win(id, title)).collect();
+        let v = view(&m);
+        let button = by_id(&v, "window_1").expect("the button");
+        assert_eq!(button.props.str(PropName::Tooltip), Some(title));
+    }
+
+    /// A pin the config has twice is one button, and takes the room of one.
+    // Mutation check: go over `taskbar_pinned` itself in `label_fit` and the
+    // titles are cut.
+    #[test]
+    fn a_repeated_pin_takes_no_room() {
+        let (mut m, _, _) = panel();
+        m.bar_width = 1280;
+        let pin = |id: &str| TaskbarPin {
+            name: id.into(),
+            ..TaskbarPin::from(id)
+        };
+        m.taskbar.windows = (1..=2)
+            .map(|id| win(id, "A fairly long window title"))
+            .collect();
+        m.taskbar_pinned = vec![pin("org.example.app")];
+        let once = label_fit(&m);
+        assert_eq!(once, LabelFit::Whole);
+        m.taskbar_pinned = vec![pin("org.example.app"); 9];
+        assert_eq!(label_fit(&m), once);
+        assert_eq!(labels(&view(&m), "windows").len(), 3);
+    }
+
+    /// A CJK character is two cells wide, so half as many fit.
+    // Mutation check: count characters in `label_fit` and four titles of 20
+    // are drawn whole, twice as wide as the row.
+    #[test]
+    fn a_wide_title_takes_the_room_it_is_drawn_in() {
+        let (mut m, _, _) = panel();
+        m.bar_width = 1280;
+        let mut fit = |title: &str| {
+            m.taskbar.windows = (1..=4).map(|id| win(id, title)).collect();
+            label_fit(&m)
+        };
+        assert_eq!(fit(&"a".repeat(16)), LabelFit::Whole);
+        let LabelFit::Cut(cells) = fit(&"漢".repeat(16)) else {
+            panic!("32 cells each do not fit");
+        };
+        assert!(cells < 32 && text_cells(&row_text(&"漢".repeat(16), cells)) <= cells);
+        assert_eq!(fit(&"漢".repeat(8)), fit(&"a".repeat(16)));
     }
 
     fn seeded() -> (PanelModel, Rc<MockWm>, Rc<MockClip>) {
@@ -1407,6 +1934,58 @@ mod tests {
             )))),
         );
         (m, wm, clip)
+    }
+
+    /// The bar's buttons are spaced by `#bar button { margin: 0 2px }` alone:
+    /// 2px from the bar's leading edge, and 4px (the two margins, no box
+    /// spacing on top) between neighbours, across the start group's own
+    /// boxes. Mutation check: drop the margin from `shell/style.css`, or
+    /// give a group box a `spacing`, and the gaps stop being 2 and 4.
+    #[test]
+    fn the_bars_buttons_are_spaced_by_their_margin_alone() {
+        use icedtea_ui::anim::{Clock, ManualClock};
+        use icedtea_ui::icons::IconTheme;
+        use icedtea_ui::text::FontDatabase;
+
+        let (mut m, _, _) = seeded();
+        m.bar_width = 1280;
+        let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
+        let probe = icedtea_ui::view::App::new(m, update, view)
+            .probe(
+                (1280, 28),
+                crate::style::sheet_for(icedtea_ui::gallery::Theme::Dark),
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", vec![]),
+                clock,
+            )
+            .expect("the bar lays out offscreen");
+        let border_box = |id: &str| {
+            let node = probe
+                .root()
+                .descendants()
+                .find(|n| n.id().is_some_and(|got| got.as_str() == id))
+                .unwrap_or_else(|| panic!("no #{id}"));
+            probe
+                .allocation(&node)
+                .unwrap_or_else(|| panic!("#{id} has no allocation"))
+                .border_box
+        };
+        let bar = border_box("bar");
+        let start = border_box("start");
+        assert!(
+            (start.x - bar.x - 2.0).abs() < 0.5,
+            "the first button sits its 2px margin in: {start:?} in {bar:?}"
+        );
+        let mut previous = start;
+        for id in ["ws_0", "ws_1"] {
+            let next = border_box(id);
+            let gap = next.x - (previous.x + previous.width);
+            assert!(
+                (gap - 4.0).abs() < 0.5,
+                "#{id} is the two margins from its neighbour, not {gap}px"
+            );
+            previous = next;
+        }
     }
 
     #[test]
@@ -1768,10 +2347,7 @@ mod tests {
         assert!(by_id(&body, "history_10").is_some());
         assert!(by_id(&body, "history_11").is_some());
         assert_eq!(
-            by_id(&body, "history_open_10")
-                .expect("row 10's paste button")
-                .props
-                .str(PropName::Label),
+            text(by_id(&body, "history_open_10").expect("row 10's paste button")),
             Some("copied text")
         );
         assert_eq!(
@@ -1837,6 +2413,20 @@ mod tests {
             by_id(&body, "history_10").is_none(),
             "a non-matching row filters out"
         );
+        // Enter is for the first that is there.
+        // Mutation check: take the first of all of them.
+        let mut enter = |query: &str| {
+            let _ = update(&mut m, Msg::ClipSearch(query.to_owned()));
+            let body = popover_body(&m);
+            let search = by_id(&body, "clip_search").expect("search field");
+            match search.handlers.fire_unit(EventKind::Activate) {
+                Some(Msg::ClipActivated(id)) => Some(id),
+                _ => None,
+            }
+        };
+        assert_eq!(enter("second"), Some(11));
+        assert_eq!(enter(""), Some(10));
+        assert_eq!(enter("nothing like that"), None);
     }
 
     #[test]
@@ -2083,6 +2673,18 @@ mod tests {
         );
     }
 
+    /// The state that the bar started with does not come again.
+    // Mutation check: leave the news to the taskbar.
+    #[test]
+    fn the_badge_comes_and_goes_with_the_inhibitor() {
+        let (mut m, _, _) = seeded();
+        for inhibited in [true, false, true] {
+            let news = CompositorUpdate::ShortcutsInhibited(inhibited);
+            let _ = update(&mut m, Msg::Compositor(Arc::new(news)));
+            assert_eq!(by_id(&view(&m), "inhibit").is_some(), inhibited);
+        }
+    }
+
     #[test]
     fn a_tracked_layout_renders_its_label() {
         let (mut m, _, _) = seeded();
@@ -2200,7 +2802,7 @@ mod tests {
             "clip closes the end group at the bar's right edge"
         );
         let start = by_id(&v, "start").expect("the Start button");
-        assert_eq!(start.props.str(PropName::Label), Some("start"));
+        assert_eq!(start.props.str(PropName::Tooltip), Some("Start"));
         let classes = match start.props.get(PropName::Classes) {
             Some(icedtea_ui::view::Prop::Classes(list)) => {
                 list.iter().map(|c| c.to_string()).collect::<Vec<_>>()
@@ -2261,14 +2863,134 @@ mod tests {
     #[test]
     fn start_click_reports_the_new_state_to_the_launcher_supervisor() {
         let (mut m, _, _) = panel();
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let (tx, rx) = std::sync::mpsc::channel();
         m.launcher_ctl = Some(tx);
         let _ = update(&mut m, Msg::StartClicked);
         assert!(m.launcher_open);
-        assert_eq!(rx.try_recv(), Ok(true));
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
         let _ = update(&mut m, Msg::StartClicked);
         assert!(!m.launcher_open);
-        assert_eq!(rx.try_recv(), Ok(false));
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+    }
+
+    /// Whatever is pressed closes what is open, but for its own opener, whose click does that. It
+    /// may not even be on screen yet.
+    // Mutation checks: go by the opener for either; keep it after the press; open the menu with
+    // a press outside.
+    #[test]
+    fn a_press_elsewhere_closes_the_menu_and_the_popover() {
+        let outside = || Msg::Compositor(Arc::new(CompositorUpdate::PressedOutside));
+        for (presses, menu_stays, popover_stays) in [
+            (vec![outside()], false, true),
+            (vec![Msg::BarPressed], false, false),
+            (
+                vec![Msg::OpenerPressed(Opener::Start), Msg::BarPressed],
+                true,
+                false,
+            ),
+            (
+                vec![Msg::OpenerPressed(Opener::Clip), Msg::BarPressed],
+                true,
+                true,
+            ),
+        ] {
+            let (mut m, _, _) = panel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            m.launcher_ctl = Some(tx);
+            let case = format!("{presses:?}");
+            let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
+            let _ = update(&mut m, Msg::StartClicked);
+            let _ = update(&mut m, Msg::LauncherShown(1));
+            assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+            for press in presses {
+                let _ = update(&mut m, press);
+            }
+            assert_eq!(m.launcher_open, menu_stays, "{case}");
+            assert_eq!(rx.try_recv().is_err(), menu_stays, "{case}");
+            assert_eq!(m.open_popover.is_some(), popover_stays, "{case}");
+            assert_eq!(m.open_popover_cell.get(), m.open_popover, "{case}");
+            for press in [outside(), Msg::BarPressed, outside()] {
+                let _ = update(&mut m, press);
+            }
+            assert!(!m.launcher_open && m.open_popover.is_none(), "{case}");
+            assert!(
+                !rx.try_iter().any(|ctl| ctl != LauncherCtl::Close),
+                "{case}"
+            );
+        }
+    }
+
+    /// Not before the popover asked for the keyboard: it would not get it.
+    // Mutation checks: close it with the press; leave it open; open it with the popover.
+    #[test]
+    fn the_menu_closes_once_the_popover_is_there() {
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        let _ = update(&mut m, Msg::StartClicked);
+        let _ = update(&mut m, Msg::LauncherShown(1));
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+        let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+        let _ = update(&mut m, Msg::BarPressed);
+        let opens = update(&mut m, Msg::ClipButtonClicked);
+        assert!(matches!(opens, Cmd::OpenPopup { .. }));
+        assert!(m.launcher_open && rx.try_recv().is_err());
+        for (key, closes) in [
+            (1, Ok(LauncherCtl::Close)),
+            (2, Err(std::sync::mpsc::TryRecvError::Empty)),
+        ] {
+            let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(key)));
+            assert!(!m.launcher_open);
+            assert_eq!(rx.try_recv(), closes);
+        }
+    }
+
+    /// A menu that is not on screen yet never had the keyboard, and closes with the press. That
+    /// the one before it was shown does not count, nor if that is only heard now.
+    // Mutation checks: leave it open; take the report whatever its number; keep what is known of
+    // the last menu.
+    #[test]
+    fn a_menu_that_is_not_shown_yet_closes_with_the_press() {
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        for shown in [1, 1, 3] {
+            let _ = update(&mut m, Msg::StartClicked);
+            let _ = update(&mut m, Msg::LauncherShown(shown));
+            let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+            let _ = update(&mut m, Msg::BarPressed);
+            let number = m.launcher_opened;
+            assert_eq!(m.launcher_open, shown == number, "{number}");
+            assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(number)));
+            assert_eq!(rx.try_recv().is_err(), shown == number, "{number}");
+            if m.launcher_open {
+                let _ = update(&mut m, Msg::BarPressed);
+                assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+            }
+        }
+        // Nor is anything heard of this one.
+        let _ = update(&mut m, Msg::StartClicked);
+        let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+        let _ = update(&mut m, Msg::BarPressed);
+        assert!(!m.launcher_open);
+    }
+
+    // Mutation checks: leave it open; open it with a lock.
+    #[test]
+    fn the_menu_closes_once_the_screen_locks() {
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        let _ = update(&mut m, Msg::StartClicked);
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+        for closes in [
+            Ok(LauncherCtl::Close),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+        ] {
+            let _ = update(&mut m, Msg::Compositor(CompositorUpdate::Locked.into()));
+            assert!(!m.launcher_open);
+            assert_eq!(rx.try_recv(), closes);
+        }
     }
 
     /// B1 Task 5 (RED): without a supervisor (the integration harness, unit
@@ -2289,7 +3011,22 @@ mod tests {
         let (mut m, _, _) = panel();
         let _ = update(&mut m, Msg::StartClicked);
         assert!(m.launcher_open);
-        let _ = update(&mut m, Msg::LauncherClosed);
+        let _ = update(&mut m, Msg::LauncherClosed(1));
+        assert!(!m.launcher_open);
+    }
+
+    /// The menu is closed and opened again before the first one is gone. That one says
+    /// so while the second is on the screen, and Start must go on closing it.
+    // Mutation check: take in the close whatever its number.
+    #[test]
+    fn a_close_of_an_earlier_menu_does_not_count() {
+        let (mut m, _, _) = panel();
+        for _ in 0..3 {
+            let _ = update(&mut m, Msg::StartClicked);
+        }
+        let _ = update(&mut m, Msg::LauncherClosed(1));
+        assert!(m.launcher_open, "the second menu is still open");
+        let _ = update(&mut m, Msg::LauncherClosed(2));
         assert!(!m.launcher_open);
     }
 

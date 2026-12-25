@@ -163,7 +163,12 @@ pub fn scheme_handlers_path(scheme: &str) -> String {
 
 /// The path for a normalized third-party app record.
 pub fn app_path(app_id: &str) -> String {
-    format!("/apps/{app_id}")
+    format!("/apps/{}", encode_segment(app_id))
+}
+
+/// The path for an autostart entry's record.
+pub fn autostart_path(id: &str) -> String {
+    format!("/desktop/autostart/{}", encode_segment(id))
 }
 
 #[cfg(test)]

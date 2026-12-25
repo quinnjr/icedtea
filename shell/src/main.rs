@@ -6,28 +6,56 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use icedtea_registry_schema::Config;
+use icedtea_registry_schema::loading::{in_background, until_it_works};
+use icedtea_shell::app_icon::{BarIcons, IconWorker};
+use icedtea_shell::bus_link::Bus;
 use icedtea_shell::clip_client::{self, ClipCommands, ClipProxy};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::compositor_client::{self, CompositorCommands, CompositorProxy};
 use icedtea_shell::launcher_view;
+use icedtea_shell::notif_client::{NotifUpdate, NotifierProxy};
+use icedtea_shell::notif_icons;
+use icedtea_shell::notif_view;
 use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
 use icedtea_shell::taskbar::CompositorUpdate;
 use icedtea_ui::text::FontDatabase;
+use icedtea_ui::view::app::AppError;
 use icedtea_ui::view::{App, Inbox, InboxSender, PopupEvent};
-use icedtea_ui::window::Window;
+use icedtea_ui::window::{SurfaceError, Window};
 
 fn main() {
+    // Before anything else: this process may be a helper, for one icon.
+    icedtea_ui::icons::helper::enter_with(notif_icons::draw);
+    let failed = icedtea_ui::icons::heap::keep_small();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    for failed in failed {
+        tracing::warn!(%failed, "freed memory is kept");
+    }
     if let Err(err) = run() {
+        if is_disconnect(err.as_ref()) {
+            tracing::info!(%err, "the compositor is gone; icedtea-shell ends");
+            std::process::exit(COMPOSITOR_GONE);
+        }
         tracing::error!(%err, "icedtea-shell exited");
         std::process::exit(1);
     }
+}
+
+/// The exit status if the compositor is gone, as it is after a logout. The unit takes it
+/// for no failure, but starts the shell again: after a crash there is another one.
+const COMPOSITOR_GONE: i32 = 75;
+
+fn is_disconnect(err: &(dyn std::error::Error + 'static)) -> bool {
+    let app = err.downcast_ref::<AppError>();
+    let surface = err.downcast_ref::<SurfaceError>();
+    app.is_some_and(AppError::is_disconnect) || surface.is_some_and(SurfaceError::is_disconnect)
 }
 
 /// Drain `rx` on its own thread, wrapping each value into a `Msg` for the
@@ -60,7 +88,7 @@ fn forward<T: Send + 'static>(
                 }
                 Err(_) => {
                     // The D-Bus worker's sender dropped — the worker thread
-                    // died. For `clip_client` this is non-fatal, so the panel
+                    // died, which it does only if it panics. The panel
                     // is otherwise left with a permanently stale pipeline and
                     // no trace; log it so a dead worker is visible.
                     tracing::warn!(
@@ -97,17 +125,64 @@ fn clock_tick(tx: InboxSender<Msg>) -> std::thread::JoinHandle<()> {
     })
 }
 
+/// Read the settings, which is done once for the whole session. If that takes longer than
+/// `budget` it is the defaults for now, and what comes later comes from the receiver.
+fn load_config(
+    read: impl FnMut() -> Result<Config, String> + Send + 'static,
+    budget: std::time::Duration,
+) -> (Config, Option<std::sync::mpsc::Receiver<Config>>) {
+    let loading = in_background(move || until_it_works(read));
+    match loading.recv_timeout(budget) {
+        Ok(config) => (config, None),
+        Err(_) => {
+            tracing::error!("the settings have yet to be read; starting with the defaults");
+            (icedtea_registry_schema::default_config(), Some(loading))
+        }
+    }
+}
+
+/// How long there is no bar for the settings.
+const CONFIG_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Set for a shell that has taken the place of another, which was at the wrong edge. It never
+/// does that again: a registry that is slow each time would have it do so for ever.
+const REPLACES: &str = "ICEDTEA_SHELL_REPLACES";
+
+/// Go by the settings that came late, in a bar that is at the edge `shown`. Its pins come from
+/// the menu's store.
+fn config_came_late(config: &Config, shown: panel::BarPosition) {
+    let wanted = panel::BarPosition::from(config.appearance.bar_position.as_str());
+    if wanted != shown && std::env::var_os(REPLACES).is_none() {
+        // The edge is that of the surface, and of all that opens from it.
+        tracing::warn!("the bar belongs at the other edge; starting again");
+        use std::os::unix::process::CommandExt as _;
+        if let Ok(shell) = std::env::current_exe() {
+            let args = std::env::args_os().skip(1);
+            let err = std::process::Command::new(shell)
+                .args(args)
+                .env(REPLACES, "1")
+                .exec();
+            tracing::error!(%err, "cannot start again; the bar stays where it is");
+        }
+    }
+}
+
+fn taskbar_pins(config: &Config) -> Vec<icedtea_shell::launcher::TaskbarPin> {
+    icedtea_shell::launcher::resolve_taskbar_pins(
+        &config.launcher.taskbar_pinned,
+        &icedtea_shell::launcher::default_dirs(),
+    )
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     // B1 Task 3: the anchored edge follows `Appearance.bar_position`.
     // An unreachable registry or a missing value reads as the default, so the
     // bar always opens.
-    let config = match icedtea_registry_schema::connect() {
-        Ok(registry) => icedtea_registry_schema::Config::load_or_default(&registry),
-        Err(err) => {
-            tracing::warn!(%err, "registry unavailable; using the default configuration");
-            icedtea_registry_schema::default_config()
-        }
+    let read = || {
+        let registry = icedtea_registry_schema::connect().map_err(|err| err.to_string())?;
+        Config::load(&registry)
     };
+    let (config, late) = load_config(read, CONFIG_BUDGET);
     let bar_position = config.appearance.bar_position.clone();
     // Parse once at the config boundary: warn here on unrecognized values
     // (panel::spec would warn again on its own &str path, which is why the
@@ -126,16 +201,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (inbox, tx) = Inbox::<Msg>::new()?;
     let width_tx = tx.clone();
+    if let Some(late) = late {
+        std::thread::spawn(move || {
+            if let Ok(config) = late.recv() {
+                config_came_late(&config, position);
+            }
+        });
+    }
 
     // B1 Task 5: the launcher's second surface lives on its own thread
     // under `launcher_view::supervise`. The panel's Start toggle reports
     // down `launcher_tx`; the supervisor reports self-closes back through
     // the panel inbox as `Msg::LauncherClosed`.
-    let (launcher_tx, launcher_rx) = std::sync::mpsc::channel::<bool>();
+    let (launcher_tx, launcher_rx) = std::sync::mpsc::channel();
     let launcher_panel_tx = tx.clone();
     let launcher_bar = bar_position.clone();
+    let icons = IconWorker::new(icedtea_ui::icons::desktop::AppIcons::from_env);
+    let launcher_icons = icons.clone();
     std::thread::spawn(move || {
-        launcher_view::supervise(launcher_rx, launcher_panel_tx, launcher_bar);
+        launcher_view::supervise(launcher_rx, launcher_panel_tx, launcher_bar, launcher_icons);
     });
 
     // Each client's proxy, forward thread and worker are created together: when
@@ -143,13 +227,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // starts no worker at all. Spawning a worker anyway would run a
     // `Connection::session()` that fails the very same way — and the compositor
     // worker's `process::exit(1)` (finding F7) would then crash-loop the whole
-    // panel under systemd `Restart=always`, taking the working clipboard half
+    // panel under systemd `Restart=on-failure`, taking the working clipboard half
     // down with it, instead of degrading gracefully behind `Offline`.
     let wm: Rc<dyn CompositorCommands> = match CompositorProxy::new() {
         Ok(proxy) => {
             let (comp_tx, comp_rx) = async_channel::unbounded::<CompositorUpdate>();
             let _comp_forward = forward(comp_rx, tx.clone(), |u| Msg::Compositor(Arc::new(u)));
             compositor_client::spawn(comp_tx);
+            compositor_client::end_with(proxy.connection(), "the compositor");
             Rc::new(proxy)
         }
         Err(err) => {
@@ -162,6 +247,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (clip_tx, clip_rx) = async_channel::unbounded::<ClipUpdate>();
             let _clip_forward = forward(clip_rx, tx.clone(), |u| Msg::Clip(Arc::new(u)));
             clip_client::spawn(clip_tx);
+            compositor_client::end_with(proxy.connection(), "the clipboard");
             Rc::new(proxy)
         }
         Err(err) => {
@@ -169,6 +255,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Rc::new(Offline)
         }
     };
+
+    // B3: the notification stack is a third surface on its own thread under
+    // `notif_view::supervise`, fed by a forwarder that does all its reading
+    // (fetching cards, decoding images) on a thread of its own, never the
+    // stack's. Notifications are non-critical: whatever fails here, a bus that
+    // cannot be reached or a thread that cannot be started, the bar runs on.
+    let (notif_tx, notif_rx) = std::sync::mpsc::channel::<NotifUpdate>();
+    match NotifierProxy::new(Bus::Session, notif_tx.clone()).map(Arc::new) {
+        Ok(notifier) => {
+            let bridge = notif_view::Bridge::new(notifier.clone(), notif_tx);
+            if notif_view::start(bridge, notif_rx, &notif_view::spawn_named)
+                && let Err(err) = notifier.connect()
+            {
+                tracing::error!(%err, "the notification link could not start; popups disabled");
+            }
+        }
+        Err(err) => tracing::error!(%err, "no notification link; popups disabled"),
+    }
 
     // The clock thread wakes the panel on every minute boundary; the
     // immediate tick seeds `PanelModel.clock` so the clock appears before
@@ -186,10 +290,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Task 7: the taskbar's pinned prefix starts from the launcher's persisted
     // config; the launcher reports later pin/unpin changes as
     // `Msg::TaskbarPinsChanged`, so the bar tracks them live.
-    model.taskbar_pinned = icedtea_shell::launcher::resolve_taskbar_pins(
-        &config.launcher.taskbar_pinned,
-        &icedtea_shell::launcher::default_dirs(),
-    );
+    model.taskbar_pinned = taskbar_pins(&config);
+    let icons_tx = tx.clone();
+    model.icons = BarIcons::new(icons.client(move |found| {
+        let _ = icons_tx.send(Msg::IconsResolved(found));
+    }));
+    panel::sync_icons(&mut model);
     let clip_rect = model.clip_rect.clone();
     let open_popover = model.open_popover_cell.clone();
     let bar_width = model.bar_width;
@@ -265,7 +371,7 @@ mod tests {
     /// Finding F7 is an architectural invariant, not a style preference: the
     /// shell and compositor marshal the contract types independently, so a
     /// `SignatureMismatch` on `GetState` must take the process down —
-    /// `Restart=always` in `shell/systemd/icedtea-shell.service` is what then
+    /// `Restart=on-failure` in `session/launch/units/icedtea-shell.service` then
     /// replaces the stale binary with a matching build. Logging and continuing
     /// would leave a permanently stale taskbar that systemd never restarts.
     /// A source-level assertion because the call path needs a live session bus
@@ -303,5 +409,38 @@ mod tests {
             "the forward thread must end once the inbox is gone"
         );
         handle.join().expect("forward thread");
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use icedtea_registry_schema::{Config, default_config};
+
+    fn stored() -> Config {
+        let mut config = default_config();
+        config.launcher.taskbar_pinned = vec!["stored".to_string()];
+        config
+    }
+
+    /// The bar comes up on the defaults, and has the settings of a registry that was silent or
+    /// being started again when they come.
+    // Mutation check: do not keep the receiver; read without a limit.
+    #[test]
+    fn settings_that_come_late_are_gone_by_all_the_same() {
+        let (at_once, none) = super::load_config(|| Ok(stored()), Duration::from_secs(20));
+        assert_eq!((at_once, none.is_none()), (stored(), true));
+
+        let (answer, registry) = mpsc::channel::<Result<Config, String>>();
+        let read = move || registry.recv().expect("an answer");
+        let (config, late) = super::load_config(read, Duration::from_millis(100));
+        assert_eq!(config, default_config());
+        answer.send(Err("it is started again".into())).unwrap();
+        answer.send(Ok(stored())).unwrap();
+        let late = late.expect("it is waited for");
+        let config = late.recv_timeout(Duration::from_secs(20)).expect("it came");
+        assert_eq!(config, stored());
     }
 }

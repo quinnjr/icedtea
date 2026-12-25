@@ -3,41 +3,34 @@
 //!
 //! ```text
 //! window.aboutdialog
+//! ╰── box
+//!     ├── [image]
+//!     ╰── [label]
+//!     ┊
 //! ```
 //!
 //! One `WindowC` and one `StackC` embedded directly on this controller's
 //! own root node — the same composition
 //! [`crate::widgets::popover_menu::PopoverMenuC`] uses for its embedded
-//! `PopoverC`. [`about_dialog`] takes no child views (contract §5.7: its
-//! credits are flat name lists, not real per-page content the way
-//! [`crate::view::builders::stack`]'s own pages are), so — the identical
-//! fact [`crate::widgets::stack::StackC`]'s own module doc explains for
-//! `StackC::place` reading an empty `node.children()` at `build` time —
-//! `pages` is always empty here: there is no per-page `View` for the
-//! reconciler ever to attach. It stays a real embedded `StackC` (rather
-//! than being dropped from the controller) because the credits-page
-//! *machinery* — `visible_child`, transition progress — is exactly
-//! `StackC`'s, and a future part giving `AboutDialog` real page content
-//! only has to attach children for `StackC::place` to pick up, the same way
-//! it already does for a real `stack(pages)` view.
+//! `PopoverC`. [`about_dialog`] takes no child views itself. Children given
+//! to one are the pages of that stack, one of which is shown at a time
+//! (`visible_child`), below the `box`, which is not one of them.
 //!
-//! `website`/`license_type` are the only two props this controller reads
-//! back out for its own logic (`website_of`'s payload, the licence page's
-//! short name); everything else `about_dialog`'s fourteen setters
-//! write is either display-only credits text no widget here paints yet (the
-//! same trade `alert_dialog`'s title/detail labels make — see that
-//! module's doc) or handled generically by `WindowC`'s/`StackC`'s own
-//! `set_prop`.
+//! The `box` holds what the dialog says: the logo, then a line for each of the
+//! texts and names in [`SHOWN`], which are drawn as bound text
+//! ([`crate::widgets::set_text`]).
 
 use std::rc::Rc;
 
 use crate::css::node::Node;
+use crate::css::value::image::IconRef;
+use crate::layout::{BoxDirection, Container};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::prop_u16;
-use crate::widgets::stack::StackC;
+use crate::widgets::stack::{StackC, pin};
 use crate::widgets::types::LicenseType;
 use crate::widgets::window::WindowC;
+use crate::widgets::{prop_u16, set_container};
 
 /// A `GtkAboutDialog` naming `program_name`.
 #[must_use]
@@ -131,17 +124,67 @@ impl<Msg: Clone + 'static> AboutDialogExt<Msg> for View<Msg> {
 pub struct AboutDialogC {
     /// The embedded `Window` chrome — see the module doc.
     pub window: WindowC,
-    /// The embedded credits-page machinery — see the module doc; always
-    /// empty (no page `View`s exist for this widget to attach).
+    /// The children, as pages — see the module doc.
     pub pages: StackC,
     /// `GtkAboutDialog:website`, for [`AboutDialogC::website_of`].
     website: Rc<str>,
     /// `GtkAboutDialog:license-type`, for
     /// [`AboutDialogC::license_short_name`].
     license_type: LicenseType,
+    /// What is shown, in the order of [`SHOWN`]; empty for what was not given.
+    texts: [String; SHOWN.len()],
+    /// The `box` with the logo and a `label` per line of those.
+    body: Node,
+    logo: Option<Rc<str>>,
 }
 
+/// The properties whose text is shown, from top to bottom.
+const SHOWN: [PropName; 10] = [
+    PropName::ProgramName,
+    PropName::Version,
+    PropName::Comments,
+    PropName::WebsiteLabel,
+    PropName::Copyright,
+    PropName::License,
+    PropName::Authors,
+    PropName::Artists,
+    PropName::Documenters,
+    PropName::TranslatorCredits,
+];
+
 impl AboutDialogC {
+    /// Show what there is to show.
+    fn fill(&self) {
+        for old in self.body.children() {
+            old.detach();
+        }
+        if let Some(name) = &self.logo {
+            let logo = Node::new("image");
+            crate::widgets::set_icon(
+                &logo,
+                IconRef::Theme {
+                    name: Rc::clone(name),
+                },
+            );
+            self.body.append_child(&logo);
+        }
+        for (name, text) in SHOWN.iter().zip(&self.texts) {
+            // In place of what was not given: the address, the license's name.
+            let text = match name {
+                PropName::WebsiteLabel if text.is_empty() => &*self.website,
+                PropName::License if text.is_empty() => Self::license_short_name(self.license_type),
+                _ => text,
+            };
+            for line in text.lines() {
+                let label = Node::new("label");
+                if *name == PropName::ProgramName {
+                    label.add_class("title");
+                }
+                crate::widgets::set_text(&label, line);
+                self.body.append_child(&label);
+            }
+        }
+    }
     /// GTK's own short name for a well-known licence
     /// (`gtk_license_to_string`, abbreviated the way the licence page's
     /// heading does) — `Custom`/`Unknown` name nothing, since the text (if
@@ -184,8 +227,22 @@ impl<Msg: Clone + 'static> Controller<Msg> for AboutDialogC {
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let window = <WindowC as Controller<Msg>>::build(node, props, cx);
-        let pages = <StackC as Controller<Msg>>::build(node, props, cx);
-        AboutDialogC {
+        let mut pages = <StackC as Controller<Msg>>::build(node, props, cx);
+        pages.headed = true;
+        let body = Node::new("box");
+        node.append_child(&body);
+        // Above the pages, which have the cell below.
+        pin(&body, 0);
+        set_container(
+            &body,
+            Container::Box {
+                direction: BoxDirection::Column,
+            },
+        );
+        let this = AboutDialogC {
+            texts: std::array::from_fn(|_| String::new()),
+            body,
+            logo: None,
             window,
             pages,
             website: props
@@ -195,11 +252,28 @@ impl<Msg: Clone + 'static> Controller<Msg> for AboutDialogC {
                 Some(value) => LicenseType::from_u16(prop_u16(value, 0)),
                 None => LicenseType::default(),
             },
-        }
+        };
+        this.fill();
+        this
     }
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
+        if let Some(at) = SHOWN.iter().position(|shown| *shown == name) {
+            self.texts[at] = match value {
+                Prop::Str(text) => text.to_string(),
+                Prop::Classes(names) => names.join("\n"),
+                _ => String::new(),
+            };
+            self.fill();
+            return;
+        }
         match (name, value) {
+            (PropName::LogoIconName, _) => {
+                self.logo = match value {
+                    Prop::Str(name) => Some(Rc::clone(name)),
+                    _ => None,
+                };
+            }
             (PropName::Website, Prop::Str(s)) => self.website = Rc::clone(s),
             (PropName::LicenseType, _) => {
                 self.license_type =
@@ -208,8 +282,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for AboutDialogC {
             _ => {
                 <StackC as Controller<Msg>>::set_prop(&mut self.pages, node, name, value, cx);
                 <WindowC as Controller<Msg>>::set_prop(&mut self.window, node, name, value, cx);
+                return;
             }
         }
+        self.fill();
+    }
+
+    fn captures(&self, ev: &Event) -> bool {
+        <WindowC as Controller<Msg>>::captures(&self.window, ev)
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
@@ -239,7 +319,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for AboutDialogC {
     fn reserved_total(&self, view_count: usize) -> usize {
         <WindowC as Controller<Msg>>::reserved_total(&self.window, view_count);
         <StackC as Controller<Msg>>::reserved_total(&self.pages, view_count);
-        view_count
+        // The body comes first.
+        view_count + 1
+    }
+
+    fn child_index(&self, view_index: usize) -> usize {
+        view_index + 1
     }
 }
 

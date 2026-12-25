@@ -4,15 +4,19 @@
 //! and `handle_command` directly without going through a real event loop,
 //! DRM session, or D-Bus connection.
 
+mod arrangement;
 pub mod backend;
 pub mod config_combo;
 pub mod dbus;
 pub mod decoration;
+pub mod icons;
 pub mod ime_overlay;
 pub mod input;
 pub mod input_method;
 pub mod layout;
+pub mod lock;
 pub mod render;
+mod sleep;
 pub mod state;
 pub mod text;
 pub mod wayland;
@@ -29,6 +33,75 @@ use state::State;
 /// `session/assets/default-wallpaper.png` here; tests and unusual installs
 /// override it with `ICEDTEA_DEFAULT_WALLPAPER`.
 pub const DEFAULT_WALLPAPER_PATH: &str = "/usr/share/icedtea/default-wallpaper.png";
+
+const CANNOT_LOCK: &str = "locking the session again after a crash";
+
+/// How long the screen stays black for the settings.
+const BOOT_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often it is asked for them until then.
+const BOOT_ASKS: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The settings, if they can be read within `limit`. The registry daemon is started along
+/// with us, and may not be there at first. If they cannot, [`follow_settings`] has them read as
+/// soon as it answers.
+fn config_within(
+    registry: icedtea_registry::Registry,
+    limit: std::time::Duration,
+) -> Option<icedtea_registry_schema::Config> {
+    let start = std::time::Instant::now();
+    let load = move || {
+        loop {
+            let loaded = icedtea_registry_schema::Config::load(&registry);
+            if loaded.is_ok() || start.elapsed() >= limit {
+                return loaded;
+            }
+            std::thread::sleep(BOOT_ASKS);
+        }
+    };
+    let loading = icedtea_registry_schema::loading::in_background(load);
+    let loaded = loading.recv_timeout(limit);
+    loaded
+        .unwrap_or_else(|_| Err("the registry does not answer".to_string()))
+        .inspect_err(|err| tracing::error!(%err, "starting with default settings"))
+        .ok()
+}
+
+/// Have the settings read again whenever they have changed, by whomever.
+fn follow_settings(registry: icedtea_registry::Registry, ask: sleep::Loop) {
+    let ask = Arc::new(ask);
+    let follow = move || {
+        icedtea_registry_schema::loading::until_it_works(|| {
+            let ask = Arc::clone(&ask);
+            registry.watch(
+                icedtea_registry_schema::ROOT.to_string(),
+                move |changes, _| {
+                    if concerns_us(changes) {
+                        ask.send(dbus::DbCommand::ReloadConfig);
+                    }
+                },
+            )
+        });
+        // They may have changed since the start, or not have been there yet.
+        ask.send(dbus::DbCommand::ReloadConfig);
+    };
+    let thread = std::thread::Builder::new().name("icedtea-settings".to_string());
+    if let Err(err) = thread.spawn(follow) {
+        tracing::error!(%err, "settings that are changed elsewhere need a reload");
+    }
+}
+
+/// Whether any of `changes` is for the compositor. None is that some may have been missed.
+/// The menu writes at each launch.
+fn concerns_us(changes: &[(String, bool)]) -> bool {
+    use icedtea_registry::path::is_path_prefix;
+    let is_other = |path: &str| is_path_prefix(icedtea_registry_schema::launcher::ROOT, path);
+    changes.is_empty() || changes.iter().any(|(path, _)| !is_other(path))
+}
+
+fn cannot_lock(err: std::io::Error) -> wlr::Error {
+    tracing::error!(%err, "{CANNOT_LOCK}");
+    wlr::Error::Operation(CANNOT_LOCK)
+}
 
 /// Resolve which wallpaper to show: the configured path if set, else the
 /// `ICEDTEA_DEFAULT_WALLPAPER` override, else the installed default when it
@@ -75,23 +148,31 @@ pub(crate) fn resolve_wallpaper(
 ///    gives `state.wayland` a `Runtime` clone, and `wlr` documents that a
 ///    `Runtime` must not outlive the `Display` it was initialized against.
 /// 4. `add_socket_auto` and the `WAYLAND_DISPLAY` set happen after the
-///    backend, so that a nested backend opens its window against the
+///    backend and the globals, so that a nested backend opens its window against the
 ///    *host* session's display before that variable is clobbered for our
-///    own children -- and, just as importantly, before the D-Bus service or
-///    the wallpaper decode worker are spawned: the `set_var` below is
+///    own children -- and, just as importantly, before there is another
+///    thread, which the connection to the registry starts, the D-Bus service
+///    and the wallpaper decode worker: the `set_var` below is
 ///    single-threaded-with-respect-to-the-environment only if nothing else
-///    is running yet, so both of those threads start *after* it, not before.
-pub fn run() {
+///    is running yet, so all of those come *after* it, not before.
+///
+/// # Errors
+///
+/// When the backend does not start, or is lost while running. The session's
+/// unit restarts what failed; an exit without an error is a logout.
+pub fn run() -> wlr::Result<()> {
     let choice = backend::BackendChoice::from_args(std::env::args());
     backend::apply_backend_choice(choice);
 
-    // The registry when reachable, a direct store otherwise; an unreachable
-    // registry degrades to schema defaults so the compositor always boots.
-    let registry = icedtea_registry_schema::connect().ok();
-    let config = registry
-        .as_ref()
-        .map(icedtea_registry_schema::Config::load_or_default)
-        .unwrap_or_default();
+    let lock_dir = std::env::var_os("RUNTIME_DIRECTORY").map(std::path::PathBuf::from);
+    // SAFETY (icedtea unsafe exception (c)): single-threaded, see `run`'s doc.
+    // A compositor that is started in the session's terminal is not the one
+    // that the directory is for.
+    unsafe {
+        std::env::remove_var("RUNTIME_DIRECTORY");
+    }
+    let (lock_record, was_locked) =
+        lock::LockRecord::open(lock_dir.as_deref()).map_err(cannot_lock)?;
 
     let display = wlr::Display::new().expect("failed to create the wayland display");
     let runtime = wlr::Runtime::new().expect("failed to create the scene graph");
@@ -147,9 +228,15 @@ pub fn run() {
     // Secure screen locking (loginctl lock-session, swaylock, etc.).
     // Non-fatal: the crate enforces the security invariants internally, so a
     // failure here just means no client can lock this session.
+    // Who may is up to `State::may_lock`.
     if let Err(err) = runtime.create_session_lock_manager(&display) {
         tracing::error!(%err, "session locking is unavailable");
     }
+    // A failure here is one of the compositor: better none than an unlocked one.
+    let boot_lock = match lock_dir.filter(|_| was_locked) {
+        Some(dir) => Some(lock::BootLock::prepare(&display, &dir).map_err(cannot_lock)?),
+        None => None,
+    };
     if let Err(err) = runtime.create_idle_notifier(&display) {
         tracing::error!(%err, "idle notification is unavailable");
     }
@@ -220,23 +307,63 @@ pub fn run() {
         tracing::error!(%err, "Xwayland (X11 application support) is unavailable");
     }
 
+    if let Some(boot_lock) = &boot_lock {
+        // Before anyone else can connect.
+        boot_lock.engage().map_err(cannot_lock)?;
+    }
+    let socket = display
+        .add_socket_auto()
+        .expect("failed to create a wayland socket; is XDG_RUNTIME_DIR set?");
+    // SAFETY (icedtea unsafe exception (c)): single-threaded, full stop --
+    // nothing above this point spawns a thread. The first to do so is the
+    // connection to the registry just below, then come the D-Bus service and the
+    // wallpaper decode worker, so nothing else in the process can be reading or
+    // writing the environment concurrently with it.
+    unsafe {
+        std::env::set_var("WAYLAND_DISPLAY", &socket);
+    }
+    // Publish DISPLAY + the X11 cursor hints in the SAME pre-thread window
+    // (review finding #5): the lazy `create_xwayland` above already reserved the
+    // display socket, so the name is known now, and doing this here — rather than
+    // from `xwayland_ready` inside `run_all` — keeps every process-env mutation
+    // before the first thread, where it cannot race a concurrent getenv.
+    State::publish_xwayland_env(runtime.xwayland_display_name().as_deref());
+    tracing::info!(%socket, "listening on wayland socket");
+
+    // Never the store itself: whoever opens that first locks out the daemon that
+    // serves it to everyone. Without the daemon there are the defaults, for now.
+    let registry = icedtea_registry_schema::connect()
+        .inspect_err(|err| tracing::error!(%err, "the registry is unavailable"))
+        .ok();
+    let config = registry
+        .clone()
+        .and_then(|registry| config_within(registry, BOOT_WAITS));
+    let has_config = config.is_some();
+
     let (dbus_tx, dbus_events_rx) = crossbeam_channel::unbounded::<SeqEvent>();
-    let mut state = State::new(config, dbus_tx);
+    let mut state = State::new(config.unwrap_or_default(), dbus_tx);
+    state.displays_loaded = has_config;
     state.registry = registry;
+    state.socket = Some(socket.clone());
     state.wayland.attach(runtime.clone());
 
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<dbus::DbCommand>();
     state.set_command_receiver(cmd_rx);
 
     let (config_reload_tx, config_reload_rx) =
-        crossbeam_channel::unbounded::<icedtea_registry_schema::Config>();
+        crossbeam_channel::unbounded::<Option<icedtea_registry_schema::Config>>();
     state.set_config_reload_sender(config_reload_tx);
     state.set_config_reload_receiver(config_reload_rx);
 
     // Sized to nothing until an output arrives with a mode; `new_output`
     // resizes it. Lowered now so nothing later has to remember to.
     let background = runtime
-        .add_rect(1, 1, render::wallpaper_color(&state.config.appearance))
+        .add_rect_in_band(
+            wlr::Band::Background,
+            1,
+            1,
+            render::wallpaper_color(&state.config.appearance),
+        )
         .expect("failed to create the background rect");
     runtime.lower_rect_to_bottom(background);
     state.set_background(background);
@@ -276,33 +403,35 @@ pub fn run() {
     // pattern `config_reload_wake`/`spawn_config_reload` already use.
     state.set_wallpaper_wake(wallpaper_wake_write);
 
-    let socket = display
-        .add_socket_auto()
-        .expect("failed to create a wayland socket; is XDG_RUNTIME_DIR set?");
-    // SAFETY (icedtea unsafe exception (c)): single-threaded, full stop --
-    // nothing above this point spawns a thread. The D-Bus service and the
-    // wallpaper decode worker are both started below, after this write, so
-    // nothing else in the process can be reading or writing the environment
-    // concurrently with it.
-    unsafe {
-        std::env::set_var("WAYLAND_DISPLAY", &socket);
+    let (icon_wake_write, icon_wake_id) =
+        backend::wake_source(&runtime).expect("failed to register the title-icon wake pipe");
+    state.set_icon_wake(icon_wake_write, icon_wake_id);
+
+    state.attach_lock_record(&runtime, lock_record);
+    if let Some(boot_lock) = boot_lock {
+        state.start_locked(boot_lock);
     }
-    // Publish DISPLAY + the X11 cursor hints in the SAME pre-thread window
-    // (review finding #5): the lazy `create_xwayland` above already reserved the
-    // display socket, so the name is known now, and doing this here — rather than
-    // from `xwayland_ready` inside `run_all` — keeps every process-env mutation
-    // before the D-Bus and wallpaper threads spawn, where it cannot race a
-    // concurrent getenv.
-    State::publish_xwayland_env(runtime.xwayland_display_name().as_deref());
-    tracing::info!(%socket, "listening on wayland socket");
+
+    match cmd_wake_write.try_clone() {
+        Ok(wake) => {
+            let ask = sleep::Loop::new(cmd_tx.clone(), wake);
+            sleep::guard(ask, &socket, state.registry.clone());
+        }
+        Err(err) => tracing::error!(%err, "sleep will not wait for this compositor"),
+    }
+
+    if let (Some(registry), Ok(wake)) = (state.registry.clone(), cmd_wake_write.try_clone()) {
+        follow_settings(registry, sleep::Loop::new(cmd_tx.clone(), wake));
+    }
 
     let dbus_quit_signal = Arc::new(AtomicBool::new(false));
-    let (_dbus_conn, dbus_emitter_thread) = dbus::spawn_service(
+    let (dbus_conn, dbus_emitter_thread) = dbus::spawn_service(
         dbus_events_rx,
         cmd_tx,
         dbus_quit_signal.clone(),
         cmd_wake_write,
     );
+    dbus::open_locker_socket(&dbus_conn);
 
     let wallpaper_path = resolve_wallpaper(
         state.config.appearance.wallpaper.as_deref(),
@@ -311,7 +440,13 @@ pub fn run() {
     );
     state.spawn_wallpaper(wallpaper_path);
 
-    if let Err(err) = backend.run_all(&display, &mut state, &runtime, wlr::Until::Stop) {
+    let ended = backend
+        .run_all(&display, &mut state, &runtime, wlr::Until::Stop)
+        .and_then(|()| match state.lock_is_missing() {
+            true => Err(wlr::Error::Operation(CANNOT_LOCK)),
+            false => Ok(()),
+        });
+    if let Err(err) = &ended {
         tracing::error!(?err, "event loop ended with an error");
     }
 
@@ -329,7 +464,8 @@ pub fn run() {
     state.drain_wallpaper();
 
     dbus_quit_signal.store(true, Ordering::Relaxed);
-    let _ = dbus_emitter_thread.join();
+    dbus::wait_for_emitter(&dbus_emitter_thread);
+    ended
 }
 
 /// Advertise every A2 compatibility global, in the one order that satisfies
@@ -371,6 +507,11 @@ pub fn create_compat_globals(
     display: &wlr::Display,
     backend: &wlr::Backend,
 ) {
+    // Lets a sandbox say which clients are in it. `State::may_lock` goes by that, and
+    // so do the lockers of the session daemon, which have a context of their own.
+    if let Err(err) = runtime.create_security_context_manager(display) {
+        tracing::error!(%err, "security contexts are unavailable; a locker that dies is not replaced");
+    }
     // A2 batch-1 passive protocols: none of these change client-visible
     // behavior on their own, they just let clients discover/opt into finer
     // scaling, buffer, and geometry hints. Non-fatal, same tone as every
@@ -435,6 +576,59 @@ pub fn create_compat_globals(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use icedtea_registry::{Registry, Store};
+
+    /// A registry that hangs costs the settings for now, and not the desktop. What it says
+    /// later is read as soon as it answers.
+    // Mutation checks: load without a limit; ask only once.
+    #[test]
+    fn a_registry_that_hangs_does_not_keep_the_screen_black() {
+        let store = || {
+            let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
+            Arc::new(Mutex::new(store))
+        };
+        let long = Duration::from_secs(20);
+        assert!(super::config_within(Registry::direct(store()), long).is_some());
+        let short = Duration::from_millis(100);
+        let fails = Registry::direct_failing(store(), |_, _| true);
+        assert!(super::config_within(fails, short).is_none());
+        // The daemon is not there yet when the compositor is.
+        let start = Instant::now();
+        let comes = Registry::direct_failing(store(), move |_, _| start.elapsed() < short);
+        assert!(super::config_within(comes, long).is_some());
+        assert!(start.elapsed() < Duration::from_secs(10));
+
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        let may_go_on = Mutex::new(may_go_on);
+        let hangs = Registry::direct_failing(store(), move |_, _| {
+            let _ = may_go_on.lock().unwrap().recv();
+            false
+        });
+        let start = Instant::now();
+        assert!(super::config_within(hangs, short).is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(go_on);
+    }
+
+    // Mutation checks: go by each change, or by the first; by none that was missed.
+    #[test]
+    fn a_launch_is_no_reason_to_read_the_settings() {
+        use icedtea_registry_schema::{appearance, displays, launcher};
+        let changed = |paths: &[&str]| {
+            let changes: Vec<_> = paths.iter().map(|path| (path.to_string(), true)).collect();
+            super::concerns_us(&changes)
+        };
+        let launch = launcher::recency_path("foot");
+        let display = format!("{}/DP-1", displays::ROOT);
+        assert!(!changed(&[&launch, launcher::PINNED]));
+        assert!(changed(&[&display]), "the next hotplug goes by it");
+        assert!(changed(&[&launch, appearance::WALLPAPER]));
+        assert!(changed(&[]), "some may have been missed");
+    }
+
     #[test]
     fn wallpaper_resolution_prefers_config_then_env_then_installed() {
         let dir = std::env::temp_dir().join(format!(

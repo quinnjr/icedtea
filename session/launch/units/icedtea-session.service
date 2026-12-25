@@ -3,9 +3,17 @@ Description=icedtea session daemon (logind/idle/lock)
 Documentation=https://github.com/quinnjr/icedtea
 After=icedtea-wayland-env.service
 Wants=icedtea-wayland-env.service
-StartLimitBurst=5
-StartLimitIntervalSec=60
+# Ends with the session: left behind, it would be restarted without a
+# compositor, and bring that up again where there is nobody logged in.
+PartOf=icedtea-session.target
+# Nothing else locks the screen, so this is never given up on.
+StartLimitIntervalSec=0
 
+# No sandbox and no NoNewPrivileges=: all that this starts would inherit it for
+# good, and that is the locker. One of those checks the password with a setuid
+# program (PAM's unix_chkpwd), or talks to a fingerprint or directory service, and
+# writes its own files. If it cannot, the screen stays locked for good, or is not
+# locked at all.
 [Service]
 Type=simple
 Environment=RUST_LOG=info
@@ -14,5 +22,11 @@ Environment=GDK_BACKEND=wayland
 # SessionLockChanged subscription), not the Wayland socket itself.
 ExecStartPre=/usr/bin/env icedtea-wait name org.icedtea.Compositor
 ExecStart=/usr/bin/env icedtea-session
-Restart=on-failure
-RestartSec=1
+# Also after a SIGTERM that systemd did not send.
+Restart=always
+RestartSec=2
+# The login session is gone, killed or closed from outside, and the desktop lives on, as
+# another login of the same user or lingering keeps the user manager. Nothing can lock it any
+# more, so it ends.
+RestartPreventExitStatus=78
+ExecStopPost=-/bin/sh -c '[ "$$EXIT_STATUS" != 78 ] || exec systemctl --user --no-block stop icedtea-session.target'

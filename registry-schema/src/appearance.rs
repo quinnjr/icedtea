@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
-use crate::{as_opt_str, as_str, as_u64, spec, spec_choices, spec_nullable, spec_range};
+use crate::{as_opt_str, as_str, as_u64, fixed, spec, spec_choices, spec_nullable, spec_range};
 
 pub const BAR_POSITION: &str = "/org/icedtea/appearance/bar_position";
 pub const BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
@@ -129,25 +129,17 @@ impl From<Appearance> for icedtea_contract::Appearance {
 
 impl Appearance {
     pub fn load(reg: &Registry) -> Result<Appearance, RegistryError> {
-        let (bar_position, _) = reg.get(BAR_POSITION)?;
-        let (bar_height, _) = reg.get(BAR_HEIGHT)?;
-        let (corner_radius, _) = reg.get(CORNER_RADIUS)?;
-        let (snap_gap, _) = reg.get(SNAP_GAP)?;
-        let (background, _) = reg.get(PALETTE_BACKGROUND)?;
-        let (foreground, _) = reg.get(PALETTE_FOREGROUND)?;
-        let (accent, _) = reg.get(PALETTE_ACCENT)?;
-        let (wallpaper, _) = reg.get(WALLPAPER)?;
         Ok(Appearance {
-            bar_position: as_str(bar_position, BAR_POSITION)?,
-            bar_height: as_u64(bar_height, BAR_HEIGHT)? as i32,
-            corner_radius: as_u64(corner_radius, CORNER_RADIUS)? as i32,
-            snap_gap: as_u64(snap_gap, SNAP_GAP)? as i32,
+            bar_position: fixed(reg, BAR_POSITION, as_str)?,
+            bar_height: fixed(reg, BAR_HEIGHT, as_u64)? as i32,
+            corner_radius: fixed(reg, CORNER_RADIUS, as_u64)? as i32,
+            snap_gap: fixed(reg, SNAP_GAP, as_u64)? as i32,
             palette: Palette {
-                background: as_str(background, PALETTE_BACKGROUND)?,
-                foreground: as_str(foreground, PALETTE_FOREGROUND)?,
-                accent: as_str(accent, PALETTE_ACCENT)?,
+                background: fixed(reg, PALETTE_BACKGROUND, as_str)?,
+                foreground: fixed(reg, PALETTE_FOREGROUND, as_str)?,
+                accent: fixed(reg, PALETTE_ACCENT, as_str)?,
             },
-            wallpaper: as_opt_str(wallpaper, WALLPAPER)?,
+            wallpaper: fixed(reg, WALLPAPER, as_opt_str)?,
         })
     }
 
@@ -191,8 +183,8 @@ impl Appearance {
         ]
     }
 
-    pub fn save(&self, reg: &Registry) -> Result<u64, RegistryError> {
-        reg.set_many(&self.entries())
+    pub fn save(&self, reg: &Registry) -> Result<Vec<String>, RegistryError> {
+        crate::write(reg, &[], self.entries())
     }
 }
 

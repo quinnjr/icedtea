@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use icedtea_contract::Expiry;
 use icedtea_session::flow::LockFlow;
-use icedtea_session::logind::{InhibitMode, Logind, LogindCall, RecordingLogind};
+use icedtea_session::logind::{InhibitMode, Logind, LogindCall, PowerAction, RecordingLogind};
 use icedtea_session::wm_client::{RecordingWm, WmClient};
 use zbus::zvariant::OwnedObjectPath;
 
@@ -45,10 +46,6 @@ impl WmClient for MarkerWm {
         }
         locked
     }
-
-    fn quit(&self) -> bool {
-        false
-    }
 }
 
 /// A [`WmClient`] whose lock state the test flips explicitly. Unlike
@@ -79,10 +76,6 @@ impl WmClient for GateWm {
             self.observed_locked.store(true, Ordering::SeqCst);
         }
         locked
-    }
-
-    fn quit(&self) -> bool {
-        false
     }
 }
 
@@ -133,20 +126,8 @@ impl Logind for DeferredLogind {
         self.inner.unlock()
     }
 
-    fn suspend(&self) -> std::io::Result<()> {
-        self.inner.suspend()
-    }
-
-    fn hibernate(&self) -> std::io::Result<()> {
-        self.inner.hibernate()
-    }
-
-    fn power_off(&self) -> std::io::Result<()> {
-        self.inner.power_off()
-    }
-
-    fn reboot(&self) -> std::io::Result<()> {
-        self.inner.reboot()
+    fn power(&self, action: PowerAction, until: Expiry) -> std::io::Result<()> {
+        self.inner.power(action, until)
     }
 }
 
@@ -524,6 +505,12 @@ fn resume_re_arms_a_fresh_delay_inhibitor() {
     );
 
     flow.on_prepare_for_sleep(true);
+    // Until it has let go: one that it still has it keeps.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while flow.holds_sleep() {
+        assert!(Instant::now() < deadline, "it does not let go");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     flow.on_prepare_for_sleep(false);
 
     assert_eq!(
@@ -631,11 +618,12 @@ fn lock_signal_funnel_spawns_and_unlocks_when_the_locker_exits() {
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("funnel");
     let logind = Arc::new(RecordingLogind::new(session_path()));
-    let wm = Arc::new(RecordingWm::new(false));
+    let locked = Arc::new(AtomicBool::new(false));
+    let wm = Arc::new(GateWm::new(Arc::clone(&locked)));
     let flow = wired_flow(
         &logind,
         wm,
-        Some(locker_command(&marker, 0.0, 0.0)),
+        Some(locker_command(&marker, 0.0, 0.5)),
         true,
         Duration::from_millis(10),
         Duration::from_millis(200),
@@ -647,6 +635,9 @@ fn lock_signal_funnel_spawns_and_unlocks_when_the_locker_exits() {
         wait_for_marker(&marker, Duration::from_secs(2)),
         "the locker spawned and ran"
     );
+    locked.store(true, Ordering::SeqCst);
+    flow.on_session_lock_changed(true);
+    locked.store(false, Ordering::SeqCst);
     assert!(
         wait_for_call(&logind, &LogindCall::Unlock),
         "the locker's exit unlocked the session: {:?}",

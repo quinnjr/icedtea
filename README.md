@@ -3,7 +3,7 @@
 A **Wayland desktop environment** for Linux, written in Rust.
 
 icedtea is a wlroots-based compositor together with the system services a
-desktop needs — clipboard, notifications, and a GTK4 settings & multi-monitor
+desktop needs — clipboard, notifications, and a settings & multi-monitor
 display app — built on [`wlr`](https://crates.io/crates/wlr), a safe Rust
 wrapper over wlroots 0.20.
 
@@ -14,15 +14,15 @@ wrapper over wlroots 0.20.
 | `icedtea-compositor` | The Wayland compositor: window management, decorations, workspaces, XWayland, and the standard client-compat protocols. Serves `org.icedtea.Compositor` for control and window enumeration. |
 | `icedtea-clipboard` | Headless clipboard-history daemon (`org.icedtea.Clipboard`). |
 | `icedtea-notifications` | Notification daemon serving `org.freedesktop.Notifications` + an `org.icedtea.Notifications` query/DND surface. |
-| `icedtea-session` | logind/seat daemon serving `org.icedtea.Session`: lock/suspend/hibernate/poweroff/reboot/logout, idle→lock, and sleep + power-key inhibitors. |
-| `icedtea-settings` | GTK4 settings & multi-monitor display-manager app. |
+| `icedtea-session` | logind/seat daemon serving `org.icedtea.Session`: lock/suspend/hibernate/poweroff/reboot, idle→lock, and sleep + power-key inhibitors. |
+| `icedtea-settings` | Settings & multi-monitor display-manager app. |
 | `icedtea-shell` | Shell surfaces (taskbar) driving the compositor over D-Bus. |
 | `icedtea-ui` | Pure-Rust, GTK4-theme-compatible widget toolkit shared by settings and shell: CSS engine, layout, widgets, reactive view layer (no GTK). |
 | `icedtea-contract` | Shared IPC vocabulary (D-Bus names, wire types) every component depends on. |
 | `icedtea-registry` | The hierarchical, typed, live-notifying registry: value model, redb store, `org.icedtea.Registry` client and daemon interface. |
 | `icedtea-registry-schema` | The first-party schema union, typed domain structs, and the one-shot `config.redb` importer. |
 | `icedtea-registryd` | The registry broker daemon — sole opener of `registry.redb`. |
-| `icedtea-registry-cli` | The generic `registry` CLI (`get/set/list/watch/dump/load/spec`). |
+| `icedtea-registry-cli` | The generic `registry` CLI (`get/set/list/watch/dump/load/spec`). Belongs on `PATH`: notices tell the user which `registry` command to run. |
 | `icedtea-harness` | Test harness that boots a headless compositor and drives it as a real Wayland/D-Bus client. |
 
 ## Status
@@ -40,8 +40,39 @@ cargo test -p icedtea-compositor
 ```
 
 The compositor requires system wlroots 0.20 (with XWayland headers for X11
-support); the settings and shell apps require GTK4.
+support). GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
+
+### Running in a window
+
+For development the compositor runs in a window on another desktop, Wayland or
+X11, on a session bus of its own:
+
+```sh
+dbus-run-session -- cargo run -p icedtea-compositor
+```
+
+wlroots picks the backend from `WAYLAND_DISPLAY` or `DISPLAY`; `WLR_BACKENDS=x11`
+or `wayland` insists on one. The installed session is a Wayland session only:
+display managers do not offer it under X11.
 
 ## License
 
-See the workspace manifest.
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+The Adwaita style sheets in `ui/themes/` come from GTK and stay under the
+LGPL-2.1-or-later ([COPYING](ui/themes/COPYING)). They are built into the
+programs that draw with `icedtea-ui`; see
+[ui/themes/README.md](ui/themes/README.md) for where they come from.
+
+Some test data comes from GTK, under that same licence, and from
+xkeyboard-config, under its own. No program contains it; see
+[ui/tests/fixtures/README.md](ui/tests/fixtures/README.md).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

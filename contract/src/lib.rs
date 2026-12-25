@@ -1,10 +1,31 @@
 pub mod clipboard;
 pub mod event;
+pub mod expiry;
 pub mod notifications;
+pub mod pixels;
 pub mod types;
+
+/// What `icedtea-session <request>` exits with when it may still be done: logind has it and does
+/// not say, or the session daemon has ended with it.
+pub const SESSION_CLI_NO_ANSWER: u8 = 75;
+
+/// What it exits with when it asked for nothing, as an earlier one of the same kind still waits
+/// for its answer.
+pub const SESSION_CLI_EARLIER: u8 = 77;
+
+/// What it exits with when the request, which was not for a lock, is over: it is not done any
+/// more.
+pub const SESSION_CLI_GAVE_UP: u8 = 76;
+
+/// How the line on stderr begins that says how it is about to exit, before it tells the user, and
+/// why: this, the number, a space, and the reason. It comes if the request was not
+/// done, and always if it was for a lock. Nothing else there is meant for whoever asked.
+pub const SESSION_CLI_ANSWER: &str = "icedtea-session answers: ";
 
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
+/// The app id of the settings app, by which its windows are known.
+pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
 /// The `org.icedtea.Compositor` D-Bus interface name. Shared by the shell's
 /// proxy, the session daemon's `WmClient`, and the settings reload path so the
 /// literal lives in exactly one place.
@@ -42,6 +63,17 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   `SessionLockChanged(bool)` signal. Both shipped additively at revision
 ///   `6` (which deliberately did not bump for them); this revision only
 ///   records them in the ledger so a client can discover the surface.
+/// * `8` -- `LockScreen()->(by)` (locked, and a [`LockScreenState`]),
+///   `WaylandDisplay()->(s)`, for a session daemon that outlives a compositor,
+///   `LockerDisplay()->(s)`, the Wayland socket for the lockers that it starts,
+///   and `LockCount()->(u)`, by which to tell whether that one has locked.
+///   `IsLocked` and `SessionLockChanged(true)` wait until no screen shows the
+///   desktop any more; `LockScreen` tells of the lock from its request on.
+/// * `9` -- `Quit(t)`: until when it holds (an [`Expiry`]). A client from before is refused, as
+///   the session could end long after it asked. It answers when the session is about to end.
+/// * `10` -- the `ShortcutsInhibited(bool)` signal, as `Snapshot.shortcuts_inhibited` changes.
+/// * `11` -- the `PressedOutside` signal, for each press of a pointer button on a window or the
+///   desktop.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -49,11 +81,38 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 7;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 11;
+
+/// What the lock screen of a locked session is doing, as `LockScreen` tells it.
+/// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides
+/// each, and what follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LockScreenState {
+    /// There is none, and no locker asked for the lock.
+    Absent = 0,
+    /// A locker asked for the lock, and shows nothing yet.
+    Blank = 1,
+    /// There is one, or no output for one.
+    Shown = 2,
+    /// It is of no use, and another locker has to take over.
+    Broken = 3,
+}
+
+impl LockScreenState {
+    pub fn from_wire(state: u8) -> Option<Self> {
+        [Self::Absent, Self::Blank, Self::Shown, Self::Broken]
+            .into_iter()
+            .find(|known| *known as u8 == state)
+    }
+}
 
 pub use clipboard::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry, ClipKind};
 pub use event::{Event, SeqEvent};
+pub use expiry::{Expiry, POWER_REQUEST_LASTS};
 pub use notifications::{
-    CloseReason, IconSource, NOTIF_BUS_NAME, NOTIF_PATH, Notification, NotificationAction, Urgency,
+    CloseReason, DEFAULT_ACTION, Icon, MAX_NOTIFICATIONS, NOTIF_BUS_NAME, NOTIF_PATH, Notification,
+    NotificationAction, NotificationKey, Urgency,
 };
+pub use pixels::Pixels;
 pub use types::*;

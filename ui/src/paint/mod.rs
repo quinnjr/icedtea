@@ -36,7 +36,7 @@ pub(crate) use background::paint_backgrounds;
 pub use border::{is_visible_border_style, paint_border_image, paint_borders};
 pub use effects::{begin_effects, end_effects};
 pub use geometry::{
-    Side, clamp_radii, inner_radii, rounded_rect_path, rounded_ring_path, side_wedge_path,
+    Side, clamp_radii, inner_radii, rounded_rect_path, rounded_ring_path, side_wedge,
 };
 pub use icon::{
     icon_size_px, paint_builtin, paint_icon, paint_icon_image, paint_icon_source, resolve_icon,
@@ -198,9 +198,9 @@ impl ImageCache {
         };
         if retry {
             let path = self.resolve(url);
-            let decoded = std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| skia_rs_safe::codec::decode_image(&bytes).ok());
+            let decoded = std::fs::read(&path).ok().and_then(|bytes| {
+                crate::icons::decode::decode(&bytes, crate::icons::decode::Bounds::CHOSEN)
+            });
             let entry = match decoded {
                 Some(image) => CacheEntry::Decoded(image),
                 None => {
@@ -376,7 +376,7 @@ pub fn paint_node_with_children<'cx>(
         alloc,
         outline_width,
         outline_offset,
-        outline_color,
+        outline::outline_on(node, style, outline_offset, outline_color),
         outline_style,
         &radii,
     );

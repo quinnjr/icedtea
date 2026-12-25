@@ -14,11 +14,11 @@
 
 use std::time::Duration;
 
-use icedtea_contract::Rectangle;
+use icedtea_contract::{Event, Rectangle};
 use icedtea_harness::{
     Compositor, InputMethodClient, PointerConstraintsClient, PopupAnchor, PopupConstraint,
-    PopupGravity, PopupSpec, SessionLockClient, TestClient, TextInputClient, TouchClient,
-    VirtualKeyboardClient, VirtualPointerClient,
+    PopupGravity, PopupSpec, ScreencopyClient, SessionLockClient, ShortcutsInhibitClient,
+    TestClient, TextInputClient, TouchClient, VirtualKeyboardClient, VirtualPointerClient,
 };
 
 /// `BTN_LEFT`, the only button the compositor's decoration path acts on.
@@ -1202,6 +1202,57 @@ fn input_method_candidates_follow_the_caret_into_a_popup() {
     assert_eq!(comp.input_popup_position(), Some(below_the_caret));
 }
 
+/// While a window holds back the shortcuts, a popup of something else has them work: what is
+/// typed goes to that one. A menu of the window itself leaves them held back.
+// Mutation checks: go by the focused window alone; let no popup leave them held back.
+#[test]
+fn an_inhibitor_does_not_count_while_a_popup_of_something_else_has_the_keyboard() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut holder = ShortcutsInhibitClient::spawn(&comp.socket);
+    let has = |inhibited: bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while comp.snapshot().shortcuts_inhibited != inhibited {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    };
+    assert!(
+        holder
+            .window()
+            .wait_until(TestClient::toplevel_has_keyboard)
+    );
+    holder.inhibit();
+    assert!(has(true));
+
+    click_at(&comp, &mut vp, (40, 14));
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 2));
+    let serial = panel.last_pointer_serial().expect("a click has a serial");
+    panel.open_popup(menu(serial));
+    assert!(panel.wait_until(|p| p.popup_has_keyboard()));
+    assert!(has(false), "the keys are the popup's");
+    panel.destroy_popup();
+    assert!(has(true), "and the window's again");
+
+    let content = content_rect_of(&comp, "icedtea-harness-shortcuts-inhibit");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let window = holder.window();
+    let serial = mint_pointer_serial(&comp, &mut vp, window, inside);
+    window.open_popup(menu(serial));
+    assert!(window.wait_until(|c| c.popup_has_keyboard(0)));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(comp.snapshot().shortcuts_inhibited, "it is its own menu");
+    window.destroy_popup();
+}
+
 /// A popup that asked for no grab, a tooltip say, leaves the keyboard alone,
 /// also when it hangs off one that did.
 #[test]
@@ -1557,6 +1608,89 @@ fn the_focused_window_has_the_keyboard_after_a_menu_whose_window_goes() {
         );
         b.detach();
     }
+}
+
+/// What changed about an unfocused window behind the lock screen shows when
+/// it comes off.
+///
+/// Mutation check: sync only the focused window in `session_lock_changed` and
+/// the title bar keeps its old title.
+#[test]
+fn an_unlock_redraws_every_title_bar() {
+    let comp = Compositor::spawn();
+    let mut a = TestClient::map_decorated_toplevel(&comp.socket, "a.app", "");
+    let at = comp.snapshot().windows[0].geometry;
+    let _b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+    let mut screen = ScreencopyClient::spawn(&comp.socket);
+    // Where the title starts, right of any icon, which `b` leaves clear.
+    let mut title = || {
+        let frame = screen.capture();
+        let rows = at.y + 2..at.y + 22;
+        rows.flat_map(|y| (at.x + 28..at.x + 68).map(move |x| (x, y)))
+            .map(|(x, y)| frame.rgb(x as usize, y as usize))
+            .collect::<Vec<_>>()
+    };
+    comp.settle();
+    let before = title();
+    assert!(before.iter().all(|px| *px == before[0]), "nothing there");
+
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session is not locked");
+    a.set_title("MMMM");
+    comp.wait_event(|e| {
+        matches!(e, Event::WindowUpdated { update, .. }
+            if update.title.as_deref() == Some("MMMM"))
+    });
+    locker.unlock();
+    comp.settle();
+    assert!(!comp.session_locked());
+    assert_ne!(title(), before, "the title came while locked");
+}
+
+/// A window that unmapped is not to be configured until its client commits to
+/// it again (wlroots aborts on it), whatever happens to it or around it: here
+/// its own state, every window's (a workspace switch, a reload) and an unlock.
+///
+/// Mutation check: drop the `mapped` test from `State::sync_window_to_scene`
+/// and the compositor is gone at the first step.
+#[test]
+fn nothing_configures_an_unmapped_window() {
+    use icedtea_compositor::dbus::DbCommand;
+    let comp = Compositor::spawn();
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let id = comp.snapshot().windows[0].id;
+    a.open_popup(
+        PopupSpec::new(64, 48)
+            .anchor_rect(10, 10, 20, 20)
+            .reactive(true),
+    );
+    a.unmap();
+    comp.wait_event(
+        |e| matches!(e, Event::WindowUpdated { update, .. } if update.mapped == Some(false)),
+    );
+    for command in [
+        DbCommand::Maximize(id, true),
+        DbCommand::Fullscreen(id, true),
+        DbCommand::Fullscreen(id, false),
+        DbCommand::Minimize(id, true),
+        DbCommand::Focus(id),
+        DbCommand::MoveToWorkspace(id, 1),
+        DbCommand::SetWorkspace(1),
+        DbCommand::ReloadConfig,
+    ] {
+        let what = format!("{command:?}");
+        comp.send(command);
+        comp.settle();
+        assert_eq!(comp.snapshot().windows.len(), 1, "after {what}");
+    }
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session is not locked");
+    locker.unlock();
+    comp.settle();
+    assert_eq!(comp.snapshot().windows.len(), 1, "after an unlock");
+    a.detach();
 }
 
 /// A client that nobody did anything in cannot take the keyboard from the one
@@ -2522,4 +2656,80 @@ fn a_hidden_menu_gives_the_keyboard_back_without_a_key() {
     assert!(a.wait_until(TestClient::toplevel_has_keyboard));
     a.destroy_popup();
     a.detach();
+}
+
+/// A press on a window, on a popup of one, on the desktop, or on a layer below the windows is
+/// told of, whichever button it is, and once. One on a panel or on a popup of it is not, nor is
+/// one with another button held, a release, or any while the screen is locked.
+// Mutation checks: tell of each; go by the panel alone, or by any layer; take a window's popup
+// for a panel's; tell of releases; do not look at what is held; tell while locked.
+#[test]
+fn a_press_outside_the_panels_is_told_of() {
+    const BTN_RIGHT: u32 = 0x111;
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut window = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let told = |vp: &mut VirtualPointerClient| {
+        vp.pump();
+        // It has been through all of it by the time it answers.
+        comp.settle();
+        let events = comp.events.try_iter();
+        events
+            .filter(|it| it.event == Event::PressedOutside)
+            .count()
+    };
+    let popup = |x: i32, y: i32| {
+        PopupSpec::new(64, 48)
+            .anchor_rect(x, y, 1, 1)
+            .anchor(PopupAnchor::BottomRight)
+            .gravity(PopupGravity::BottomRight)
+    };
+    panel.open_popup(popup(900, 10));
+    window.open_popup(popup(20, 20));
+    let on = content_rect_of(&comp, "a.app");
+    let desktop = (1200, 600);
+    let points = [
+        ((40, 14), 0, "the panel"),
+        ((920, 30), 0, "its popup"),
+        ((on.x + 5, on.y + 5), 1, "the window"),
+        ((on.x + 40, on.y + 40), 1, "the window's popup"),
+        (desktop, 1, "the desktop"),
+    ];
+    for (point, expected, on) in points {
+        told(&mut vp);
+        click_at(&comp, &mut vp, point);
+        assert_eq!(told(&mut vp), expected, "{on}");
+        for (is_pressed, expected) in [(true, expected), (false, 0)] {
+            vp.button(BTN_RIGHT, is_pressed);
+            vp.frame();
+            assert_eq!(told(&mut vp), expected, "{on}: {is_pressed}");
+        }
+    }
+    // Whichever is first.
+    for (is_pressed, expected) in [(true, 1), (false, 0)] {
+        vp.button(BTN_RIGHT, is_pressed);
+        assert_eq!(told(&mut vp), expected, "the right one: {is_pressed}");
+        for is_pressed in [is_pressed, false] {
+            vp.button(BTN_LEFT, is_pressed);
+        }
+        vp.frame();
+        assert_eq!(told(&mut vp), 0, "the left one while it is held");
+    }
+    let _backdrop = TestClient::map_layer_backdrop(&comp.socket);
+    vp.button(BTN_LEFT, true);
+    vp.frame();
+    assert_eq!(told(&mut vp), 1, "a wallpaper");
+    vp.button(BTN_RIGHT, true);
+    vp.button(BTN_RIGHT, false);
+    vp.button(BTN_LEFT, false);
+    vp.frame();
+    assert_eq!(told(&mut vp), 0, "another button is held");
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(comp.session_locked());
+    told(&mut vp);
+    click_at(&comp, &mut vp, desktop);
+    assert_eq!(told(&mut vp), 0, "it is locked");
+    window.detach();
 }

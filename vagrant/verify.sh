@@ -48,6 +48,8 @@ case "$provider" in
     screenshot() { VBoxManage controlvm "$VM" screenshotpng "$1" >/dev/null; }
     # Raw PS/2 set 1 codes, makes and breaks, in order.
     send_codes() { VBoxManage controlvm "$VM" keyboardputscancode "$@" >/dev/null; }
+    # VBoxManage has no way to move the pointer from outside the VM.
+    can_click=false
     ;;
   libvirt)
     command -v virsh >/dev/null || fail "virsh not found"
@@ -96,6 +98,29 @@ case "$provider" in
       if [ "${#chord[@]}" -gt 0 ]; then
         vm send-key "$VM" --codeset xt "${chord[@]}" >/dev/null
       fi
+    }
+    # QEMU's own input, straight to the VM's tablet: libvirt has none for the
+    # pointer. The answer to a command is an error or `{"return":{}}`.
+    can_click=true
+    send_input() { # $1 = the events, as JSON
+      local reply
+      reply=$(vm qemu-monitor-command "$VM" \
+        "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[$1]}}") \
+        && [[ "$reply" != *'"error"'* ]] || fail "QEMU took no input: $reply"
+    }
+    point_at() { # $1 $2 = the place on the screen, $3 $4 = the screen's size
+      # The tablet's axes run to 32767 whatever the screen's size.
+      local x=$(( $1 * 32767 / $3 )) y=$(( $2 * 32767 / $4 ))
+      send_input "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":$x}},{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":$y}}"
+    }
+    click() { # as point_at, then the button: ${5:-left}
+      local down
+      point_at "$@"
+      sleep 0.2
+      for down in true false; do
+        send_input "{\"type\":\"btn\",\"data\":{\"button\":\"${5:-left}\",\"down\":$down}}"
+        sleep 0.1
+      done
     }
     ;;
   *) fail "no provisioned machine found (vagrant up first), or set VAGRANT_DEFAULT_PROVIDER" ;;
@@ -179,11 +204,15 @@ if ! session_active; then
   # first — verified against $OUT/greeter.png, not assumed.
   type_text "$GREETER_PASS"
   type_scancode 1c   # Enter
-  sleep 8
-  if ! session_active; then
-    screenshot "$OUT/greeter-after.png"
-    fail "login did not start the session — inspect $OUT/greeter.png and $OUT/greeter-after.png"
-  fi
+  # The registry's first sync to a busy disk alone can take several seconds,
+  # and the session starts after it.
+  i=0
+  until sleep 1; session_active; do
+    i=$((i + 1)); [ "$i" -lt 45 ] || {
+      screenshot "$OUT/greeter-after.png"
+      fail "login did not start the session — inspect $OUT/greeter.png and $OUT/greeter-after.png"
+    }
+  done
 fi
 
 # 3. The session is actually up. Poll, because systemd start is async.
@@ -198,6 +227,29 @@ until [ "$(active icedtea-session.target)" = "active" ] \
   }
   sleep 1
 done
+# The desktop comes up without the registry too, on default settings and
+# forgetting every change, so nothing below would notice.
+# Its unit is active before it serves anything.
+i=0
+until ssh_user 'busctl --user status org.icedtea.Registry >/dev/null 2>&1'; do
+  i=$((i + 1)); [ "$i" -lt 30 ] || break
+  sleep 1
+done
+[ "$i" -lt 30 ] || {
+  ssh_user 'journalctl --user -u icedtea-registryd -n 20 --no-pager' || true
+  fail "the registry daemon is not running: settings and pins are not kept"
+}
+
+# Settings is a program of its own: the session starts without it, and the
+# panel's button for it only fails once it is clicked.
+ssh_user 'command -v icedtea-settings >/dev/null \
+  && test -f /usr/local/share/applications/org.icedtea.Settings.desktop \
+  && test -f /usr/local/share/icons/hicolor/scalable/apps/org.icedtea.Settings.svg' \
+  || fail "icedtea-settings, its desktop file or its icon is not installed"
+
+# Notices about settings that are on no page of it say which `registry` command to run.
+ssh_user 'registry get-stored /org/icedtea/power/locker_command >/dev/null' \
+  || fail "the registry command is not installed, or does not work"
 
 # 4. Capture and assert the desktop is there.
 screenshot "$OUT/desktop.png"
@@ -245,7 +297,45 @@ awk "BEGIN { exit !($right_ink > 0.005) }" || fail "panel's right group has no g
 
 echo "desktop mean=$desktop_mean bar mean=$bar_mean bar y=$bar_y centre sd=$centre right ink=$right_ink"
 
-# 5. An app window opens and changes the frame. `setsid` + `</dev/null` +
+# 5. The Start button opens the Start menu.
+if $can_click; then
+  # Where the menu goes, off the corner the Start button is in: its size is
+  # `shell/src/launcher_view.rs`'s `LAUNCHER_SIZE`, its colours `style.css`'s
+  # `#launcher` and `#launcher_rail`.
+  menu_w=640 menu_h=600 menu_colour='#18181d' rail_w=48 rail_colour='#121216'
+  if [ "$bar_y" -eq 0 ]; then menu_y=$BAR_HEIGHT; else menu_y=$(( bar_y - menu_h )); fi
+  # How much of a part of a screenshot is painted in one colour.
+  share_of() { # $1 = file, $2 = geometry, $3 = colour
+    magick "$1" -crop "$2" +repage -fuzz 1% -fill black +opaque "$3" \
+      -fuzz 1% -fill white -opaque "$3" -colorspace Gray -threshold 5% -format '%[fx:mean]' info:
+  }
+  # The wallpaper is dark too, so each is asked for before the click as well.
+  menu_shows() { # $1 = file
+    local panel rail
+    panel=$(share_of "$1" "$(( menu_w - rail_w ))x$menu_h+$rail_w+$menu_y" "$menu_colour")
+    rail=$(share_of "$1" "${rail_w}x$menu_h+0+$menu_y" "$rail_colour")
+    echo "Start menu: panel share=$panel rail share=$rail"
+    awk "BEGIN { exit !($panel > 0.25 && $rail > 0.5) }"
+  }
+  menu_shows "$OUT/desktop.png" && fail "the Start menu is open before it was asked for"
+  start_x=16 start_y=$(( bar_y + BAR_HEIGHT / 2 ))
+  click "$start_x" "$start_y" "$w" "$h"
+  i=0
+  until sleep 1; screenshot "$OUT/start-menu.png"; menu_shows "$OUT/start-menu.png"; do
+    i=$((i + 1)); [ "$i" -lt 10 ] || fail "no Start menu after clicking Start — inspect $OUT/start-menu.png"
+  done
+  # And the button closes it, which leaves the desktop as it was.
+  click "$start_x" "$start_y" "$w" "$h"
+  point_at $(( w / 2 )) $(( h / 4 )) "$w" "$h"
+  i=0
+  until sleep 1; screenshot "$OUT/desktop.png"; ! menu_shows "$OUT/desktop.png"; do
+    i=$((i + 1)); [ "$i" -lt 10 ] || fail "the Start menu does not close"
+  done
+else
+  echo "SKIP: the Start menu; $provider cannot click from outside the VM"
+fi
+
+# 6. An app window opens and changes the frame. `setsid` + `</dev/null` +
 #    redirected output keep the detached terminal from holding the ssh
 #    channel open; `timeout` keeps a wedged client from hanging the gate.
 wl=$(ssh_user '/usr/local/bin/icedtea-wait wayland' 2>/dev/null | tr -d '\r')

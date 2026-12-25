@@ -14,13 +14,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{DesktopIndex, RecencyStore, entry_score, field_score};
+use super::{DesktopIndex, RecencyStore, entry_score, file_score, name_score};
 
 pub use super::recent::parse_recent;
 
 /// The settings app id the launcher asks the compositor to spawn. Mirrors
 /// `settings/src/main.rs`'s `APP_ID` and the desktop file's stem.
-pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
+pub use icedtea_contract::SETTINGS_APP_ID;
 
 /// The settings pages offered as search results, in switcher order.
 ///
@@ -68,7 +68,7 @@ pub struct SearchResult {
     pub title: String,
     /// Secondary line (the exec, "Settings", the parent dir).
     pub subtitle: Option<String>,
-    /// Matcher score (0..=300).
+    /// Matcher score (0..=600).
     pub score: u32,
     /// Tie weight: apps use [`RecencyStore::adaptive_score`]; files use
     /// newest-first rank; settings use 0.
@@ -85,12 +85,14 @@ pub trait SearchProvider {
     fn search(&self, query: &str) -> Vec<SearchResult>;
 }
 
-/// Merge and rank results from every provider: score desc, weight desc,
-/// kind tie-rank ([`ProviderKind`] order), case-insensitive title, id.
+/// Merge and rank results from every provider: score desc, files last, weight desc,
+/// kind tie-rank ([`ProviderKind`] order), case-insensitive title, id. The weight of
+/// a file is not one that compares to an app's.
 pub fn rank_results(mut results: Vec<SearchResult>) -> Vec<SearchResult> {
     results.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
+            .then((a.kind == ProviderKind::File).cmp(&(b.kind == ProviderKind::File)))
             .then(b.weight.cmp(&a.weight))
             .then(a.kind.cmp(&b.kind))
             .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
@@ -149,13 +151,13 @@ impl SearchProvider for SettingsProvider {
         if normalized.is_empty() {
             return Vec::new();
         }
-        let generic = field_score("settings", &normalized);
+        let is_generic = "settings".contains(&normalized);
         SETTINGS_PAGES
             .iter()
             .filter_map(|(name, title)| {
-                let mut score = field_score(&title.to_lowercase(), &normalized);
-                score = score.max(field_score(name, &normalized));
-                if score == 0 && generic > 0 {
+                let mut score = name_score(&title.to_lowercase(), &normalized);
+                score = score.max(name_score(name, &normalized));
+                if score == 0 && is_generic {
                     score = 25;
                 }
                 (score > 0).then(|| SearchResult {
@@ -318,9 +320,10 @@ impl SearchProvider for FilesProvider {
             .iter()
             .enumerate()
             .filter_map(|(rank, file)| {
-                let mut score = field_score(&file.name.to_lowercase(), &normalized);
-                if score == 0 {
-                    score = field_score(&file.path.to_string_lossy().to_lowercase(), &normalized);
+                let mut score = file_score(&file.name.to_lowercase(), &normalized);
+                let path = || file.path.to_string_lossy().to_lowercase();
+                if score == 0 && path().contains(&normalized) {
+                    score = 25;
                 }
                 (score > 0).then(|| SearchResult {
                     kind: ProviderKind::File,
@@ -604,6 +607,39 @@ mod tests {
         );
     }
 
+    /// Settings is installed by the VM's provisioning as the other programs are,
+    /// with the desktop file and the icon that the Start menu shows it by.
+    ///
+    /// Mutation check: leave it out of `provision-build.sh`, or rename the icon.
+    #[test]
+    fn provisioning_installs_settings_whole() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).expect(path);
+        let desktop = read("settings/data/org.icedtea.Settings.desktop");
+        let value = |key: &str| {
+            let line = desktop.lines().find_map(|line| line.strip_prefix(key));
+            line.expect(key).to_string()
+        };
+        let icon = format!(
+            "settings/data/icons/hicolor/scalable/apps/{}.svg",
+            value("Icon=")
+        );
+        assert!(root.join(&icon).is_file(), "{icon}");
+        let script = read("vagrant/provision-build.sh");
+        let links = script.lines().find(|line| line.starts_with("for bin in "));
+        let links = links.expect("the links");
+        assert!(links.contains(&value("Exec=")));
+        // The notices of the session say to run it.
+        assert!(links.contains(" registry;"), "{links}");
+        for path in [
+            "settings/data/icons/hicolor",
+            "settings/data/org.icedtea.Settings.desktop",
+            "/usr/local/share/applications/org.icedtea.Settings.desktop",
+        ] {
+            assert!(script.contains(path), "{path}");
+        }
+    }
+
     #[test]
     fn files_search_matches_name_and_path_and_ranks_newer_first() {
         use std::time::Duration;
@@ -632,6 +668,175 @@ mod tests {
         // A path-component query matches even when the file name does not.
         let by_dir = provider.search("home");
         assert_eq!(by_dir.len(), 2, "the directory component is searchable");
+        let score = |hits: &[SearchResult]| hits.iter().map(|hit| hit.score).max();
+        assert_eq!((score(&hits), score(&by_dir)), (Some(240), Some(25)));
+    }
+
+    /// The entries of the programs themselves, as of 2026: what they say differs from what one
+    /// would think. (foot has no word on terminals but in its `GenericName`, both of Thunar's
+    /// first two run `thunar`, and GIMP runs `gimp-3.0`.)
+    const ENTRIES: [(&str, &str); 7] = [
+        (
+            "firefox",
+            "Name=Firefox\nGenericName=Web Browser\nExec=firefox %u\n\
+             Keywords=Internet;WWW;Web;Explorer;",
+        ),
+        (
+            "foot",
+            "Name=Foot\nGenericName=Terminal\nExec=foot\n\
+             Keywords=shell;prompt;command;commandline;",
+        ),
+        (
+            "gimp",
+            "Name=GNU Image Manipulation Program\nGenericName=Image Editor\nExec=gimp-3.0 %U\n\
+             Keywords=GIMP;graphic;design;illustration;painting;",
+        ),
+        (
+            "thunar",
+            "Name=Thunar File Manager\nGenericName=File Manager\nExec=thunar %U\n\
+             Keywords=file manager;explorer;finder;browser;folders;directory;directories;\
+             partitions;drives;network;devices;rename;move;copy;delete;permissions;home;trash;",
+        ),
+        (
+            "thunar-bulk-rename",
+            "Name=Bulk Rename\nGenericName=Bulk Rename\nExec=thunar --bulk-rename %F\n\
+             Keywords=bulk;renamer;renaming;thunar;files;folders;directory;directories;",
+        ),
+        (
+            "thunar-settings",
+            "Name=Thunar Preferences\nExec=thunar-settings\n\
+             Keywords=thunar;settings;preferences;configure;thumbnails;file size;date format;\
+             shortcuts pane;tree view;tabs;",
+        ),
+        (
+            "thunar-volman-settings",
+            "Name=Removable Drives and Media\nExec=thunar-volman-settings",
+        ),
+    ];
+
+    /// All of a name or of an app's command, the start of a name, the start of a word in it,
+    /// all of a keyword, some of one, the middle of a word. Apps come before files, and those with
+    /// the keyword, or it as a word in one, before a file whose name is not all of it.
+    // Mutation checks: swap any two of the scores that follow each other; do not put files
+    // last; leave out the generic name; count a command with an argument, or not one with a
+    // version.
+    #[test]
+    fn a_search_finds_what_is_meant() {
+        use super::super::parse_entry_with_id;
+
+        let settings = include_str!("../../../settings/data/org.icedtea.Settings.desktop");
+        let app = |(id, text): &(&str, &str)| {
+            parse_entry_with_id(id, &format!("[Desktop Entry]\n{text}\n")).expect("an app")
+        };
+        let mut entries: Vec<_> = ENTRIES.iter().map(app).collect();
+        entries.push(parse_entry_with_id(SETTINGS_APP_ID, settings).expect("an app"));
+        let index = DesktopIndex::from_entries(entries);
+        let names = [
+            "my-gimp-notes.txt",
+            "gimpel.txt",
+            "thunar-list.txt",
+            "file-list.txt",
+            "browser-notes.txt",
+            "web browser.txt",
+            "browser",
+            "Terminal",
+            "terminal.txt",
+            "folders.txt",
+            "determined.txt",
+            "profile.txt",
+            "my-settings.ini",
+            "appearance.txt",
+            "shellac.txt",
+        ];
+        let file = |name: &&str| FileEntry {
+            path: PathBuf::from("/home/u/Documents").join(name),
+            name: (*name).to_string(),
+            modified: None,
+        };
+        let files = FilesProvider::from_entries(names.iter().map(file).collect(), 20);
+        let recency = RecencyStore::default();
+        let apps = AppsProvider {
+            index: &index,
+            recency: &recency,
+        };
+        let find = |query: &str| -> Vec<String> {
+            let all = [
+                files.search(query),
+                SettingsProvider.search(query),
+                apps.search(query),
+            ];
+            let ranked = rank_results(all.concat()).into_iter();
+            ranked.take(5).map(|result| result.title).collect()
+        };
+        let table: [(&str, &[&str]); 12] = [
+            (
+                "browser",
+                &[
+                    "browser",
+                    "Thunar File Manager",
+                    "Firefox",
+                    "browser-notes.txt",
+                    "web browser.txt",
+                ],
+            ),
+            ("web", &["Firefox", "web browser.txt"]),
+            (
+                "file",
+                &[
+                    "Thunar File Manager",
+                    "Thunar Preferences",
+                    "file-list.txt",
+                    "Bulk Rename",
+                    "profile.txt",
+                ],
+            ),
+            (
+                "settings",
+                &[
+                    "icedtea Settings",
+                    "Thunar Preferences",
+                    "my-settings.ini",
+                    "Removable Drives and Media",
+                    "Appearance",
+                ],
+            ),
+            (
+                "gimp",
+                &[
+                    "GNU Image Manipulation Program",
+                    "gimpel.txt",
+                    "my-gimp-notes.txt",
+                ],
+            ),
+            (
+                "term",
+                &["Terminal", "terminal.txt", "Foot", "determined.txt"],
+            ),
+            ("terminal", &["Terminal", "Foot", "terminal.txt"]),
+            (
+                "thunar",
+                &[
+                    "Thunar File Manager",
+                    "Thunar Preferences",
+                    "Bulk Rename",
+                    "thunar-list.txt",
+                    "Removable Drives and Media",
+                ],
+            ),
+            (
+                "folders",
+                &["Bulk Rename", "Thunar File Manager", "folders.txt"],
+            ),
+            ("foot", &["Foot"]),
+            (
+                "appearance",
+                &["Appearance", "icedtea Settings", "appearance.txt"],
+            ),
+            ("hell", &["shellac.txt", "Foot"]),
+        ];
+        for (query, expected) in table {
+            assert_eq!(find(query), expected, "{query}");
+        }
     }
 
     #[test]
@@ -675,32 +880,42 @@ mod tests {
             DesktopEntry {
                 id: "firefox".to_string(),
                 name: "Firefox".to_string(),
+                generic_name: None,
                 exec: "firefox".to_string(),
                 icon: None,
                 categories: Vec::new(),
                 keywords: Vec::new(),
                 nodisplay: false,
+                hidden: false,
                 only_show_in: Vec::new(),
                 not_show_in: Vec::new(),
                 wm_class: None,
                 terminal: false,
                 try_exec: None,
-                symlink: false,
+                application: true,
+                mime_types: Vec::new(),
+                autostart: None,
+                image: None,
             },
             DesktopEntry {
                 id: "firetrap".to_string(),
                 name: "Fire Trap".to_string(),
+                generic_name: None,
                 exec: "firetrap".to_string(),
                 icon: None,
                 categories: Vec::new(),
                 keywords: Vec::new(),
                 nodisplay: false,
+                hidden: false,
                 only_show_in: Vec::new(),
                 not_show_in: Vec::new(),
                 wm_class: None,
                 terminal: false,
                 try_exec: None,
-                symlink: false,
+                application: true,
+                mime_types: Vec::new(),
+                autostart: None,
+                image: None,
             },
         ]);
         let mut recency = RecencyStore::default();
@@ -727,7 +942,7 @@ mod tests {
                 title: "Zebra".to_string(),
                 subtitle: None,
                 score: 200,
-                weight: 1,
+                weight: 9,
             },
             SearchResult {
                 kind: ProviderKind::App,
@@ -759,7 +974,7 @@ mod tests {
         assert_eq!(
             ids,
             vec!["stronger", "app", "settings", "file"],
-            "score, then kind rank (App, Settings, File), then title/id"
+            "score, then files last, then kind rank (App, Settings, File), then title/id"
         );
     }
 

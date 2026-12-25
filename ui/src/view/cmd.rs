@@ -56,8 +56,9 @@ pub enum Cmd<Msg> {
     ClosePopup(PopupKey),
     /// Move the focus.
     Focus(Node),
-    /// Move the focus to the window's widget with this id, which is how an
-    /// app's `update` names one: it never sees a [`Node`].
+    /// Move the focus to the widget with this id, in an open popup or in the
+    /// window, which is how an app's `update` names one: it never sees a
+    /// [`Node`].
     FocusId(String),
     /// Set the toplevel title.
     SetTitle(String),

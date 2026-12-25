@@ -8,9 +8,10 @@
 //! ╰── popover.menu
 //!     ╰── contents
 //!         ├── [entry.search]
-//!         ╰── listview
-//!             ╰── row[.activatable]
-//!             ┊
+//!         ╰── scrolledwindow
+//!             ╰── listview
+//!                 ╰── row[.activatable]
+//!                 ┊
 //! ```
 //!
 //! GTK's own block says only "a single node `dropdown`, with the button and
@@ -27,15 +28,22 @@
 //! `popover`), unlike the plain `Popover` a caller builds directly.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::css::node::{Node, PseudoStates};
-use crate::layout::Rect;
+use crate::layout::{BoxDirection, Container, Rect};
+use crate::view::app::event_local;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
+use crate::widgets::scrolled_window::ScrolledWindowC;
+use crate::widgets::types::Policy;
 use crate::widgets::{
-    ListItem, MatchMode, PointerState, WidgetEnum, local_rect, set_size_request, shift_event,
+    ListItem, MatchMode, PointerState, WidgetEnum, focus_on_press, keep_node, local_rect,
+    mirror_focus, set_container, shift_event,
 };
+use crate::window::focus::{Binding, FocusDirection, window_binding};
+use crate::window::keyboard::Mods;
 use crate::window::popup::PopupAnchorPoint;
 
 /// A `GtkDropDown` over string items.
@@ -87,6 +95,19 @@ impl<Msg: Clone + 'static> DropDownExt<Msg> for View<Msg> {
     }
 }
 
+/// What is left to do for a row to be in view. Each step needs the layout after
+/// the one before.
+#[derive(Clone, Copy, PartialEq)]
+enum Unseen {
+    /// Scroll the list.
+    InList,
+    /// Have what scrolls around the drop-down do so.
+    OnPage,
+    /// Wait for that, for which nobody else asks for a frame.
+    Asked,
+    Not,
+}
+
 /// `Kind::DropDown`'s controller.
 pub struct DropDownC {
     /// The model.
@@ -103,7 +124,13 @@ pub struct DropDownC {
     pub button: Node,
     /// The embedded popover.
     pub popover: PopoverC,
-    /// The `listview` subnode inside the popover's `contents`.
+    /// What the list scrolls in, no higher than [`DROP_DOWN_MAX_PX`].
+    pub scroller: ScrolledWindowC,
+    /// The `scrolledwindow` subnode of the popover's `contents`.
+    viewport: Node,
+    /// How the row the keyboard is at comes into view.
+    unseen: Unseen,
+    /// The `listview` subnode in `viewport`.
     pub list: Node,
     /// One `row` node per visible item.
     pub rows: Vec<Node>,
@@ -119,6 +146,14 @@ pub struct DropDownC {
     /// reconciler's "no application children" cleanup off `button` and
     /// `popover`, which it would otherwise detach on every reconcile.
     pub sink: Node,
+    /// The button's `label`: the selected item.
+    label: Node,
+    /// The row the keyboard is at while the list is open.
+    cursor: usize,
+    /// The button's `arrow`, with `show-arrow`.
+    arrow: Option<Node>,
+    /// The popover's search `entry`, with `enable-search`.
+    entry: Option<Node>,
     mode: MatchMode,
     pointer: PointerState,
 }
@@ -161,31 +196,156 @@ impl DropDownC {
         self.button.set_state(PseudoStates::CHECKED, on);
     }
 
-    /// Rebuild the row nodes from `filtered`.
+    /// Open the list, at the selected item, or close it.
+    fn toggle<Msg: Clone + 'static>(&mut self, cx: &mut EventCx<'_, Msg>) {
+        cx.handled = true;
+        if self.open {
+            self.popover.close(cx);
+        } else {
+            self.popover.open(
+                PopupAnchorPoint::Node(self.button.clone()),
+                // Of a surface, which this has none of.
+                (1, 1),
+                // The list lives under this widget's own `popover` node in
+                // the parent tree; a popup surface would duplicate it
+                // (P7-D54). `PopoverC::open` reveals that retained body
+                // instead.
+                None,
+                cx,
+            );
+        }
+        self.set_expanded(self.popover.open);
+        // Closed without a choice, the list is back at the selected item.
+        self.search_for(String::new());
+    }
+
+    /// List the items that match `search`, and be at the selected one.
+    fn search_for(&mut self, search: String) {
+        self.search = search;
+        if let Some(entry) = &self.entry {
+            crate::widgets::set_text(entry, &self.search);
+        }
+        self.filtered = Self::filter(&self.items, &self.search, self.mode);
+        self.rebuild_rows();
+    }
+
+    /// Select the item of the row at `position`, and close.
+    fn pick<Msg: Clone + 'static>(
+        &mut self,
+        position: usize,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> Vec<Msg> {
+        let Some(&index) = self.filtered.get(position) else {
+            return Vec::new();
+        };
+        self.selected = index;
+        self.toggle(cx);
+        cx.handlers
+            .fire_index(EventKind::Selected, index)
+            .map_or_else(Vec::new, |m| vec![m])
+    }
+
+    /// Be at the row at `position`.
+    fn go_to(&mut self, position: usize) {
+        self.cursor = position.min(self.rows.len().saturating_sub(1));
+        for (at, row) in self.rows.iter().enumerate() {
+            row.set_state(PseudoStates::SELECTED, at == self.cursor);
+        }
+        self.unseen = Unseen::InList;
+    }
+
+    /// What a key does while the list is open.
+    fn list_key<Msg: Clone + 'static>(
+        &mut self,
+        key: &crate::window::keyboard::KeyEvent,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> Vec<Msg> {
+        use xkbcommon::xkb::keysyms;
+        let binding = window_binding(key);
+        // With a search entry a space is typed like any other character.
+        let typing = self.entry.is_some();
+        match binding {
+            Some(Binding::Dismiss) => self.toggle(cx),
+            Some(Binding::Move(FocusDirection::Down)) => self.go_to(self.cursor + 1),
+            Some(Binding::Move(FocusDirection::Up)) => self.go_to(self.cursor.saturating_sub(1)),
+            Some(Binding::ActivateDefault) => {
+                cx.handled = true;
+                return self.pick(self.cursor, cx);
+            }
+            Some(Binding::Activate) if !typing => {
+                cx.handled = true;
+                return self.pick(self.cursor, cx);
+            }
+            _ if !key.pressed => return Vec::new(),
+            _ => match u32::from(key.keysym) {
+                keysyms::KEY_Home => self.go_to(0),
+                keysyms::KEY_End => self.go_to(self.rows.len()),
+                keysyms::KEY_BackSpace if typing => {
+                    let mut search = self.search.clone();
+                    search.pop();
+                    self.search_for(search);
+                }
+                _ => {
+                    let held = key.effective_mods();
+                    let typed = char::from_u32(xkbcommon::xkb::keysym_to_utf32(key.keysym))
+                        .filter(|c| typing && !c.is_control())
+                        .filter(|_| !held.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO));
+                    let Some(typed) = typed else {
+                        return Vec::new();
+                    };
+                    let search = format!("{}{typed}", self.search);
+                    self.search_for(search);
+                }
+            },
+        }
+        cx.handled = true;
+        Vec::new()
+    }
+
+    /// The button's arrow, after its label.
+    fn show_arrow(&mut self, on: bool) {
+        keep_node(&mut self.arrow, on, &self.button, 1, || {
+            Node::with_classes("arrow", &["down"])
+        });
+    }
+
+    /// The search entry, before the list.
+    fn show_search(&mut self, on: bool) {
+        keep_node(&mut self.entry, on, &self.popover.contents, 0, || {
+            Node::with_classes("entry", &["search"])
+        });
+    }
+
+    /// Name the list after the drop-down's own `id`: see `build`.
+    fn name_list(&self, id: Option<&str>) {
+        let id = id.map(|id| format!("{id}_list"));
+        self.popover.contents.set_id(id.as_deref());
+    }
+
+    /// Rebuild the row nodes from `filtered`, and name the selected item on
+    /// the button.
     fn rebuild_rows(&mut self) {
+        let selected = self.items.get(self.selected).map(|item| &*item.text);
+        crate::widgets::set_text(&self.label, selected.unwrap_or_default());
         for row in self.rows.drain(..) {
             row.detach();
         }
         for &index in &self.filtered {
             let row = Node::with_classes("row", &["activatable"]);
-            row.set_state(PseudoStates::SELECTED, index == self.selected);
+            if let Some(item) = self.items.get(index) {
+                crate::widgets::set_text(&row, &item.text);
+            }
             self.list.append_child(&row);
             self.rows.push(row);
         }
+        let at = self.filtered.iter().position(|&i| i == self.selected);
+        self.go_to(at.unwrap_or(0));
         // The row nodes themselves are new, so their press state is too.
         self.row_pointers.clear();
         self.row_pointers
             .extend(self.rows.iter().map(|_| PointerState::default()));
     }
 }
-
-/// One embedded list row's height, in device-independent pixels.
-///
-/// Adwaita's `.menu` popover row: `min-height: 26px` plus the 4px vertical
-/// padding either side, hand-resolved the same way `ScrollbarC`'s and
-/// `ScaleC`'s intrinsic sizes are — the list rows are controller-owned
-/// subnodes taffy never measures.
-pub const DROP_DOWN_ROW_PX: f32 = 34.0;
 
 /// The tallest an embedded list may be. Beyond this it scrolls.
 ///
@@ -194,16 +354,19 @@ pub const DROP_DOWN_ROW_PX: f32 = 34.0;
 /// stack switcher and two footers (M5 contract §2.8).
 pub const DROP_DOWN_MAX_PX: u32 = 240;
 
-/// The height an embedded list of `rows` items asks for: its content, capped
-/// at [`DROP_DOWN_MAX_PX`], never zero.
-#[must_use]
-pub fn drop_down_list_height(rows: usize) -> u32 {
-    let rows = u32::try_from(rows).unwrap_or(u32::MAX);
-    // `rows * DROP_DOWN_ROW_PX` in f32 saturates gracefully for a huge model;
-    // the clamp is what makes the result meaningful either way.
-    let px = (rows as f32 * DROP_DOWN_ROW_PX).ceil();
-    let px = if px.is_finite() { px } else { f32::MAX };
-    px.clamp(1.0, DROP_DOWN_MAX_PX as f32) as u32
+/// As wide as the rows, and as high up to [`DROP_DOWN_MAX_PX`].
+fn list_limits() -> Props {
+    let mut limits = Props::default();
+    limits.set(
+        PropName::HscrollbarPolicy,
+        Prop::Enum(Policy::Never.to_u16()),
+    );
+    limits.set(PropName::PropagateNaturalHeight, Prop::Bool(true));
+    limits.set(
+        PropName::MaxContentHeight,
+        Prop::Int(i64::from(DROP_DOWN_MAX_PX)),
+    );
+    limits
 }
 
 impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
@@ -214,39 +377,38 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let button = Node::with_classes("button", &["toggle"]);
         node.append_child(&button);
-        button.append_child(&Node::new("label"));
-        // `GtkDropDown:show-arrow` defaults to `TRUE`.
-        if props.bool(PropName::ShowArrow, true) {
-            button.append_child(&Node::with_classes("arrow", &["down"]));
-        }
+        let label = Node::new("label");
+        button.append_child(&label);
         let popover_node = Node::with_classes("popover", &["background", "menu"]);
         node.append_child(&popover_node);
         let mut popover_props = Props::default();
         popover_props.set(PropName::ShowArrow, Prop::Bool(false));
         let popover = <PopoverC as Controller<Msg>>::build(&popover_node, &popover_props, cx);
-        if props.bool(PropName::EnableSearch, false) {
-            popover
-                .contents
-                .append_child(&Node::with_classes("entry", &["search"]));
-        }
         let list = Node::new("listview");
+        let viewport = Node::with_classes(
+            Kind::ScrolledWindow.css_name(),
+            Kind::ScrolledWindow.base_classes(),
+        );
+        let scroller = <ScrolledWindowC as Controller<Msg>>::build(&viewport, &list_limits(), cx);
+        for node in [&popover.contents, &list] {
+            set_container(
+                node,
+                Container::Box {
+                    direction: BoxDirection::Column,
+                },
+            );
+        }
         // Labelled `<id>_list` when the caller gave the drop-down itself an
         // id, so a probe-report gate can read the embedded list body's own
         // allocation (its height in particular) rather than only the closed
         // button's. The id goes on the `contents` node, not the inner
-        // `listview`: `PopoverC::open` sizes `contents` to the requested list
-        // height (the retained-body analogue of the popup positioner —
-        // `drop_down_list_height(len)` here), while the `listview` inside is
-        // left to its own intrinsic size (the row nodes carry no text, so it
-        // collapses to ~16px and never reflects the content height). Reading
-        // `contents` is what proves "content-sized, not flat 240". `node.id()`
-        // is not yet set at this point in `build` (the universal `Id` prop is
-        // applied to `node` after the controller builds it), so this reads
-        // straight off `props`, the full set the widget is being built with.
-        if let Some(id) = props.str(PropName::Id) {
-            popover.contents.set_id(Some(&format!("{id}_list")));
-        }
-        popover.contents.append_child(&list);
+        // `listview`, which is as high as all its rows. `node.id()` is not yet
+        // set at this point in `build` (the universal `Id` prop is applied to
+        // `node` after the controller builds it), so this reads straight off
+        // `props`, the full set the widget is being built with. (`name_list`,
+        // below.)
+        viewport.append_child(&list);
+        popover.contents.append_child(&viewport);
 
         let items: Rc<[ListItem]> = match props.get(PropName::Model) {
             Some(Prop::Items(items)) => Rc::clone(items),
@@ -264,13 +426,24 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
             search: String::new(),
             button,
             popover,
+            scroller,
+            viewport,
+            unseen: Unseen::Not,
             list,
             rows: Vec::new(),
             row_pointers: Vec::new(),
             sink: Node::new("sink"),
+            label,
+            cursor: 0,
+            arrow: None,
+            entry: None,
             mode,
             pointer: PointerState::default(),
         };
+        // `GtkDropDown:show-arrow` defaults to `TRUE`.
+        this.show_arrow(props.bool(PropName::ShowArrow, true));
+        this.show_search(props.bool(PropName::EnableSearch, false));
+        this.name_list(props.str(PropName::Id));
         this.rebuild_rows();
         // A closed drop-down shows no list: the popover node leaves the tree
         // until a click opens it. Before this, `dropdown`'s own border box
@@ -302,6 +475,34 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
                 self.set_expanded(*on);
                 return;
             }
+            (PropName::ShowArrow, _) => {
+                self.show_arrow(!matches!(value, Prop::Bool(false)));
+                return;
+            }
+            (PropName::EnableSearch, _) => {
+                let on = matches!(value, Prop::Bool(true));
+                self.show_search(on);
+                if !on && !self.search.is_empty() {
+                    // Nothing is left to clear it with.
+                    self.search_for(String::new());
+                }
+                return;
+            }
+            (PropName::Id, _) => {
+                self.name_list(match value {
+                    Prop::Str(id) => Some(id),
+                    _ => None,
+                });
+                return;
+            }
+            (PropName::SelectionMode, _) => {
+                self.mode = MatchMode::from_prop(Some(value), MatchMode::Substring);
+                let filtered = Self::filter(&self.items, &self.search, self.mode);
+                if filtered == self.filtered {
+                    return;
+                }
+                self.filtered = filtered;
+            }
             _ => return,
         }
         self.rebuild_rows();
@@ -312,6 +513,36 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
             self.set_expanded(false);
             return Vec::new();
         }
+        focus_on_press(ev, cx);
+        mirror_focus(ev, cx, &self.button);
+        match ev {
+            Event::Activate => {
+                self.toggle(cx);
+                return Vec::new();
+            }
+            Event::Key(key) if self.open => return self.list_key(key, cx),
+            Event::FocusOut if self.open => {
+                self.toggle(cx);
+                return Vec::new();
+            }
+            _ => {}
+        }
+        // What is scrolled away is still laid out, under the button and past the
+        // list's end, and is not to be hit there.
+        let viewport = local_rect(cx.tree, cx.node, &self.viewport).filter(|_| self.open);
+        if let Some(rect) = viewport
+            && !matches!(ev, Event::FocusIn { .. })
+        {
+            // The wheel, and the bar.
+            let shifted = shift_event(ev, rect);
+            let out = Controller::on_event(&mut self.scroller, &shifted, cx);
+            if cx.handled {
+                return out;
+            }
+        }
+        let outside = event_local(ev).is_some_and(|(x, y)| {
+            !viewport.is_some_and(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
+        });
         // A row click selects and closes. Every row folds the event into its
         // own retained `PointerState` (hover and `:active` track the pointer
         // even for the rows the gesture does not complete on), and the first
@@ -326,7 +557,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
             let Some(rect) = local_rect(cx.tree, cx.node, &row) else {
                 continue;
             };
-            let shifted = shift_event(ev, rect);
+            let shifted = if outside {
+                shift_event(ev, Rect::new(f32::MAX, f32::MAX, 0.0, 0.0))
+            } else {
+                shift_event(ev, rect)
+            };
             let Some(state) = self.row_pointers.get_mut(position) else {
                 continue;
             };
@@ -340,21 +575,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
             }
         }
         if let Some(position) = picked {
-            let index = self
-                .filtered
-                .get(position)
-                .copied()
-                .unwrap_or(self.selected);
-            self.selected = index;
-            self.open = false;
-            self.button.set_state(PseudoStates::CHECKED, false);
-            self.popover.close(cx);
-            self.rebuild_rows();
-            cx.handled = true;
-            return cx
-                .handlers
-                .fire_index(EventKind::Selected, index)
-                .map_or_else(Vec::new, |m| vec![m]);
+            return self.pick(position, cx);
         }
         let Some(rect) = local_rect(cx.tree, cx.node, &self.button) else {
             return Vec::new();
@@ -365,39 +586,43 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
             &shifted,
             Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
         ) {
-            cx.handled = true;
-            if self.open {
-                self.popover.close(cx);
-                self.open = false;
-            } else {
-                let list_height = drop_down_list_height(self.filtered.len());
-                self.popover.open(
-                    PopupAnchorPoint::Node(self.button.clone()),
-                    (rect.width.max(1.0) as u32, list_height),
-                    // The list lives under this widget's own `popover`
-                    // node in the parent tree; a popup surface would
-                    // duplicate it (P7-D54). `PopoverC::open` reveals that
-                    // retained body instead.
-                    None,
-                    cx,
-                );
-                // `PopoverC::open`'s no-surface branch does nothing to the
-                // body's size (that floor belongs to whichever caller means
-                // it, not to every embedded popover — a menu passes a
-                // hardcoded `size` it never wants applied). A `DropDown`'s
-                // `contents` holds `row` nodes with no text, which measure
-                // to zero, so without this floor "open at content height"
-                // and "open at zero" would be the same laid-out node. This
-                // mirrors what a real popup surface's positioner would do:
-                // size the body to `list_height`, computed fresh from the
-                // current `filtered` length each time the list opens so a
-                // stale row count never lingers as a stale floor.
-                set_size_request(&self.popover.contents, 0.0, list_height as f32);
-                self.open = true;
-            }
-            self.button.set_state(PseudoStates::CHECKED, self.open);
+            self.toggle(cx);
         }
         Vec::new()
+    }
+
+    fn is_dragging(&self) -> bool {
+        <ScrolledWindowC as Controller<Msg>>::is_dragging(&self.scroller)
+    }
+
+    fn tick(&mut self, now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if !self.open {
+            return Vec::new();
+        }
+        let out = Controller::tick(&mut self.scroller, now, cx);
+        let Some(row) = self.rows.get(self.cursor) else {
+            self.unseen = Unseen::Not;
+            return out;
+        };
+        self.unseen = match self.unseen {
+            Unseen::InList if !self.scroller.show(row, cx) => Unseen::InList,
+            Unseen::InList => Unseen::OnPage,
+            Unseen::OnPage if cx.focus.focus().is_some_and(|at| at.ptr_eq(cx.node)) => {
+                cx.focus.show_part(row);
+                Unseen::Asked
+            }
+            Unseen::OnPage | Unseen::Asked | Unseen::Not => Unseen::Not,
+        };
+        out
+    }
+
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        if !self.open {
+            return None;
+        }
+        let scroller = <ScrolledWindowC as Controller<Msg>>::next_deadline(&self.scroller, now);
+        let unseen = (self.unseen != Unseen::Not).then_some(Duration::ZERO);
+        scroller.into_iter().chain(unseen).min()
     }
 }
 
@@ -619,31 +844,5 @@ mod tests {
             cmds.is_empty(),
             "an embedded popover opens no compositor surface"
         );
-    }
-
-    /// M3's P7-D54 embedded the list at a flat 240px, which clips inside a
-    /// 420px-tall settings window that also carries a switcher and two
-    /// footers. The list is sized to its content and capped instead.
-    ///
-    /// Mutation check: return `DROP_DOWN_MAX_PX` unconditionally from
-    /// `drop_down_list_height`; the two-row and empty cases fail. Restore.
-    #[test]
-    fn a_drop_down_list_is_sized_to_its_content_and_capped() {
-        use super::{DROP_DOWN_MAX_PX, DROP_DOWN_ROW_PX, drop_down_list_height};
-
-        // An empty model still asks for a positive height — a zero-size popup
-        // is a protocol error, not an empty list.
-        assert_eq!(drop_down_list_height(0), 1);
-        // Two rows: 68px, not 240.
-        assert_eq!(drop_down_list_height(2), (2.0 * DROP_DOWN_ROW_PX) as u32);
-        assert!(drop_down_list_height(2) < DROP_DOWN_MAX_PX);
-        // Ten rows is over the cap and scrolls.
-        assert_eq!(drop_down_list_height(10), DROP_DOWN_MAX_PX);
-        assert_eq!(drop_down_list_height(4000), DROP_DOWN_MAX_PX);
-        // The exact boundary: the cap divided by the row height.
-        let exact = (f32::from(u16::try_from(DROP_DOWN_MAX_PX).unwrap()) / DROP_DOWN_ROW_PX).floor()
-            as usize;
-        assert!(drop_down_list_height(exact) <= DROP_DOWN_MAX_PX);
-        assert_eq!(drop_down_list_height(exact + 1), DROP_DOWN_MAX_PX);
     }
 }

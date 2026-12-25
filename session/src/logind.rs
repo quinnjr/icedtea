@@ -12,12 +12,19 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use icedtea_contract::Expiry;
+use icedtea_registry::bus::{PATIENCE, within};
+use icedtea_registry::signals::{Heard, Signals};
+use icedtea_registry_schema::power::inhibitor_holds_for;
+use zbus::Message;
 use zbus::blocking::Connection;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::proxy::CacheProperties;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 /// Named the daemon claims in the `who` field of every `Inhibit` call.
 pub const INHIBIT_WHO: &str = "icedtea-session";
@@ -35,9 +42,14 @@ pub const POWER_ACTION_INTERACTIVE: bool = false;
 /// block the caller indefinitely; `Icedtea-session` makes these calls from the
 /// pre-sleep path, where the sleep delay inhibitor is only released after them.
 /// 750ms mirrors [`crate::wm_client::COMPOSITOR_CALL_TIMEOUT`] and keeps the
-/// worst-case pre-sleep path (`Session.Lock` + the 3s budget + one in-flight
-/// `IsLocked`) under logind's 5s `InhibitDelayMaxSec`.
+/// worst-case pre-sleep path (the 3s budget, which has `Session.Lock` in it, + one
+/// in-flight `IsLocked`) under logind's 5s `InhibitDelayMaxSec`.
 pub const LOGIND_CALL_TIMEOUT: Duration = Duration::from_millis(750);
+const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
+const MANAGER_PATH: &str = "/org/freedesktop/login1";
+const MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
+
+pub use icedtea_registry_schema::power::{INHIBIT_DELAY_MAX, INHIBIT_MARGIN};
 
 /// `what` for the sleep delay inhibitor (spec Decision 5).
 pub const SLEEP_INHIBIT_WHAT: &str = "sleep";
@@ -92,10 +104,8 @@ trait Manager {
         mode: &str,
     ) -> zbus::Result<zbus::zvariant::OwnedFd>;
 
-    fn suspend(&self, interactive: bool) -> zbus::Result<()>;
-    fn hibernate(&self, interactive: bool) -> zbus::Result<()>;
-    fn power_off(&self, interactive: bool) -> zbus::Result<()>;
-    fn reboot(&self, interactive: bool) -> zbus::Result<()>;
+    #[zbus(property(emits_changed_signal = "false"), name = "InhibitDelayMaxUSec")]
+    fn inhibit_delay_max_usec(&self) -> zbus::Result<u64>;
 }
 
 #[zbus::proxy(
@@ -166,7 +176,8 @@ pub fn resolve_session<C: SessionResolver + ?Sized>(
                         session_id,
                         "XDG_SESSION_ID lookup failed; falling back to the pid-derived session"
                     );
-                    return conn.get_session_by_pid(pid);
+                    // The pid of a user service is in no session, which says nothing of this one.
+                    return conn.get_session_by_pid(pid).map_err(|_| err);
                 }
             };
             match conn.get_session_by_pid(pid) {
@@ -186,6 +197,21 @@ pub fn resolve_session<C: SessionResolver + ?Sized>(
     }
 }
 
+/// What the daemon exits with when its login session is gone. Its unit ends the desktop then:
+/// nothing can lock it any more.
+pub const LOGIN_GONE: u8 = 78;
+
+/// Whether logind says that the login session that [`resolve_session`] was given is no more, and
+/// not that it cannot tell, or that there never was one: a desktop that was started without a
+/// login session cannot be locked, but goes on.
+#[must_use]
+pub fn is_login_gone(err: &zbus::Error) -> bool {
+    let zbus::Error::MethodError(name, ..) = err else {
+        return false;
+    };
+    name.as_str() == "org.freedesktop.login1.NoSuchSession"
+}
+
 /// The `logind` operations the session daemon performs. Abstracted so the
 /// service/policy layers depend on behavior a test can record rather than a
 /// live system bus.
@@ -196,12 +222,49 @@ pub trait Logind {
     /// closes when the returned handle drops; closing a `delay` fd is what
     /// releases the held-up action.
     fn inhibit(&self, what: &str, why: &str, mode: InhibitMode) -> io::Result<OwnedFd>;
+    /// How long a `delay` inhibitor holds anything up.
+    fn inhibit_delay_max(&self) -> Duration {
+        INHIBIT_DELAY_MAX
+    }
     fn lock(&self) -> io::Result<()>;
+    /// Why nothing locks when it is asked for, if the user is told so each time, and whether there
+    /// is no use in waiting for it.
+    fn why_not_locked(&self) -> Option<(String, bool)> {
+        None
+    }
     fn unlock(&self) -> io::Result<()>;
-    fn suspend(&self) -> io::Result<()>;
-    fn hibernate(&self) -> io::Result<()>;
-    fn power_off(&self) -> io::Result<()>;
-    fn reboot(&self) -> io::Result<()>;
+    /// Have the machine do `action`, unless the request for it is over by now, which is
+    /// [`io::ErrorKind::TimedOut`]. [`io::ErrorKind::WouldBlock`] is that logind has it and did
+    /// not answer until then: it may still do it.
+    fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()>;
+}
+
+/// What logind does with the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Suspend,
+    Hibernate,
+    PowerOff,
+    Reboot,
+}
+
+impl PowerAction {
+    /// The method for it, of logind as well as of this daemon.
+    #[must_use]
+    pub fn member(self) -> &'static str {
+        match self {
+            Self::Suspend => "Suspend",
+            Self::Hibernate => "Hibernate",
+            Self::PowerOff => "PowerOff",
+            Self::Reboot => "Reboot",
+        }
+    }
+}
+
+/// How long there is for a request, or that it is over.
+fn time_left(until: Expiry) -> io::Result<Duration> {
+    let over = || io::Error::new(io::ErrorKind::TimedOut, "it was asked for too long ago");
+    until.left().ok_or_else(over)
 }
 
 /// The `"sleep"` delay inhibitor, held as a `Drop` guard. Closing the fd is
@@ -212,6 +275,8 @@ pub trait Logind {
 #[must_use = "the delay inhibitor is released as soon as this guard drops; bind it"]
 pub struct SleepInhibitor {
     _fd: OwnedFd,
+    /// How long after a sleep was announced this surely still holds it up.
+    pub holds_for: Duration,
 }
 
 impl SleepInhibitor {
@@ -219,6 +284,7 @@ impl SleepInhibitor {
     pub fn acquire(logind: &(dyn Logind + Send + Sync)) -> io::Result<Self> {
         Ok(Self {
             _fd: logind.inhibit(SLEEP_INHIBIT_WHAT, SLEEP_INHIBIT_WHY, InhibitMode::Delay)?,
+            holds_for: inhibitor_holds_for(logind.inhibit_delay_max()),
         })
     }
 }
@@ -257,10 +323,16 @@ impl Drop for PowerKeyInhibitor {
     }
 }
 
+/// How the system bus is opened, with this limit for each call.
+type Connect = dyn Fn(Duration) -> zbus::Result<Connection> + Send + Sync;
+
 /// The production [`Logind`] over the system bus.
 pub struct ZbusLogind {
     conn: Connection,
+    connect: Box<Connect>,
     session_path: OwnedObjectPath,
+    /// What it said last.
+    delay_max: Mutex<Duration>,
 }
 
 impl ZbusLogind {
@@ -268,24 +340,40 @@ impl ZbusLogind {
     /// `Err` if the bus is unavailable or no session can be resolved — the
     /// binary treats that as fatal.
     pub fn connect(xdg_session_id: Option<&str>, pid: u32) -> zbus::Result<Self> {
-        let conn = zbus::blocking::connection::Builder::system()?
-            .method_timeout(LOGIND_CALL_TIMEOUT)
-            .build()?;
-        Self::with_connection(conn, xdg_session_id, pid)
+        let connect = |limit| {
+            let bus = zbus::connection::Builder::system()?;
+            icedtea_registry::bus::connect(bus, limit)
+        };
+        Self::with_connections(connect, xdg_session_id, pid)
     }
 
-    /// Resolve the session over an already-open system connection.
-    pub fn with_connection(
-        conn: Connection,
+    /// Resolve the session over the bus that `connect` opens, for this and for each power
+    /// action.
+    pub fn with_connections(
+        connect: impl Fn(Duration) -> zbus::Result<Connection> + Send + Sync + 'static,
         xdg_session_id: Option<&str>,
         pid: u32,
     ) -> zbus::Result<Self> {
+        let conn = connect(LOGIND_CALL_TIMEOUT)?;
         let session_path = resolve_session(&conn, xdg_session_id, pid)?;
-        Ok(Self { conn, session_path })
+        Ok(Self {
+            conn,
+            connect: Box::new(connect),
+            session_path,
+            delay_max: Mutex::new(INHIBIT_DELAY_MAX),
+        })
+    }
+
+    /// The one that all calls go over but for the power actions.
+    pub fn connection(&self) -> Connection {
+        self.conn.clone()
     }
 
     fn manager(&self) -> zbus::Result<ManagerProxyBlocking<'_>> {
-        ManagerProxyBlocking::new(&self.conn)
+        // To fill the cache takes a call that has no time limit.
+        ManagerProxyBlocking::builder(&self.conn)
+            .cache_properties(CacheProperties::No)
+            .build()
     }
 
     fn session(&self) -> zbus::Result<SessionProxyBlocking<'_>> {
@@ -309,6 +397,16 @@ impl Logind for ZbusLogind {
         Ok(fd.into())
     }
 
+    fn inhibit_delay_max(&self) -> Duration {
+        let max = self.manager().and_then(|it| it.inhibit_delay_max_usec());
+        let mut known = self.delay_max.lock().unwrap_or_else(|e| e.into_inner());
+        match max {
+            Ok(max) => *known = Duration::from_micros(max),
+            Err(err) => tracing::warn!(%err, "logind does not say how long it waits before sleep"),
+        }
+        *known
+    }
+
     fn lock(&self) -> io::Result<()> {
         self.session()
             .map_err(io::Error::other)?
@@ -323,32 +421,25 @@ impl Logind for ZbusLogind {
             .map_err(io::Error::other)
     }
 
-    fn suspend(&self) -> io::Result<()> {
-        self.manager()
-            .map_err(io::Error::other)?
-            .suspend(POWER_ACTION_INTERACTIVE)
-            .map_err(io::Error::other)
-    }
-
-    fn hibernate(&self) -> io::Result<()> {
-        self.manager()
-            .map_err(io::Error::other)?
-            .hibernate(POWER_ACTION_INTERACTIVE)
-            .map_err(io::Error::other)
-    }
-
-    fn power_off(&self) -> io::Result<()> {
-        self.manager()
-            .map_err(io::Error::other)?
-            .power_off(POWER_ACTION_INTERACTIVE)
-            .map_err(io::Error::other)
-    }
-
-    fn reboot(&self) -> io::Result<()> {
-        self.manager()
-            .map_err(io::Error::other)?
-            .reboot(POWER_ACTION_INTERACTIVE)
-            .map_err(io::Error::other)
+    /// Over a connection of its own: zbus has one limit for all calls of a connection, and that
+    /// for the others is far too short to ask polkit in. It also ends with the wait, and logind
+    /// refuses who has left when it gets to them. What is left is a logind that was at it
+    /// already.
+    fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()> {
+        let conn = (self.connect)(Duration::MAX).map_err(io::Error::other)?;
+        // To connect may have taken a while.
+        let left = time_left(until)?;
+        let (name, iface) = (Some(LOGIND_BUS_NAME), Some(MANAGER_IFACE));
+        let (member, body) = (action.member(), &POWER_ACTION_INTERACTIVE);
+        let call = conn
+            .inner()
+            .call_method(name, MANAGER_PATH, iface, member, body);
+        let done = within(left, call);
+        let _ = conn.close();
+        match done {
+            Some(done) => done.map(|_| ()).map_err(io::Error::other),
+            None => Err(io::ErrorKind::WouldBlock.into()),
+        }
     }
 }
 
@@ -368,10 +459,7 @@ pub enum LogindCall {
     },
     Lock,
     Unlock,
-    Suspend,
-    Hibernate,
-    PowerOff,
-    Reboot,
+    Power(PowerAction),
 }
 
 /// A test hook invoked synchronously when [`RecordingLogind::lock`] runs,
@@ -417,6 +505,7 @@ pub struct RecordingLogind {
     /// message, modelling a `systemd --user` service outside the login
     /// session's cgroup.
     pid_lookup_error: Option<String>,
+    inhibit_delay_max: Duration,
 }
 
 impl RecordingLogind {
@@ -441,7 +530,15 @@ impl RecordingLogind {
             lock_echo: Arc::new(Mutex::new(None)),
             hint_lookup_error: None,
             pid_lookup_error: None,
+            inhibit_delay_max: INHIBIT_DELAY_MAX,
         }
+    }
+
+    /// Answer with this for [`Logind::inhibit_delay_max`].
+    #[must_use]
+    pub fn with_inhibit_delay_max(mut self, max: Duration) -> Self {
+        self.inhibit_delay_max = max;
+        self
     }
 
     /// Make `$XDG_SESSION_ID`'s [`SessionResolver::get_session`] lookup fail
@@ -554,6 +651,10 @@ impl Logind for RecordingLogind {
         Ok(write.into())
     }
 
+    fn inhibit_delay_max(&self) -> Duration {
+        self.inhibit_delay_max
+    }
+
     fn lock(&self) -> io::Result<()> {
         self.record(LogindCall::Lock);
         let echo = self
@@ -572,23 +673,9 @@ impl Logind for RecordingLogind {
         Ok(())
     }
 
-    fn suspend(&self) -> io::Result<()> {
-        self.record(LogindCall::Suspend);
-        Ok(())
-    }
-
-    fn hibernate(&self) -> io::Result<()> {
-        self.record(LogindCall::Hibernate);
-        Ok(())
-    }
-
-    fn power_off(&self) -> io::Result<()> {
-        self.record(LogindCall::PowerOff);
-        Ok(())
-    }
-
-    fn reboot(&self) -> io::Result<()> {
-        self.record(LogindCall::Reboot);
+    fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()> {
+        time_left(until)?;
+        self.record(LogindCall::Power(action));
         Ok(())
     }
 }
@@ -602,6 +689,8 @@ pub enum LogindSignal {
     Lock,
     /// `Session.Unlock()` on this session.
     Unlock,
+    /// `Manager.SessionRemoved(id, path)`, of any session.
+    SessionRemoved,
 }
 
 /// Classify an incoming logind signal from its interface, member, and object
@@ -615,9 +704,8 @@ pub fn classify_signal(
     session_path: &str,
 ) -> Option<LogindSignal> {
     match (interface, member) {
-        (Some("org.freedesktop.login1.Manager"), Some("PrepareForSleep")) => {
-            Some(LogindSignal::PrepareForSleep)
-        }
+        (Some(MANAGER_IFACE), Some("PrepareForSleep")) => Some(LogindSignal::PrepareForSleep),
+        (Some(MANAGER_IFACE), Some("SessionRemoved")) => Some(LogindSignal::SessionRemoved),
         (Some("org.freedesktop.login1.Session"), Some("Lock")) if path == Some(session_path) => {
             Some(LogindSignal::Lock)
         }
@@ -631,12 +719,17 @@ pub fn classify_signal(
 /// What the signal loop needs from the flow, so `logind.rs` does not depend on
 /// the concrete flow type (and the dispatch stays unit-testable).
 pub trait LogindEvents: Send + Sync {
+    /// Some of what follows may have been missed. This is whether a sleep was announced that
+    /// is not over, and is newer than all that was heard.
+    fn sleep_is_near(&self, is_near: bool);
     /// `PrepareForSleep(true)` is imminent sleep, `false` is resume.
     fn prepare_for_sleep(&self, going_to_sleep: bool);
     /// An explicit `Session.Lock` (an external lock, or our own `Lock()` call).
     fn lock(&self);
     /// An explicit `Session.Unlock`.
     fn unlock(&self);
+    /// This login session is no more.
+    fn login_is_gone(&self);
 }
 
 /// A shared [`LogindEvents`] sink.
@@ -681,7 +774,7 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 /// `events`.
 ///
 /// The thread is supervised, not detached into silence: whenever
-/// [`run_signal_loop`] returns — including a *clean* stream end, which would
+/// a subscription ends — including a *clean* stream end, which would
 /// otherwise leave the process alive and registered while the only
 /// locker-spawn site (the `Lock` handler) can never run — the loop logs an
 /// error, re-subscribes with exponential backoff, and after
@@ -689,24 +782,87 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 /// [`std::process::exit`] so the systemd unit's `Restart=always` recovers the
 /// daemon. The returned [`JoinHandle`] is for the caller to monitor; the
 /// thread itself exits the process rather than completing.
+///
+/// This returns once it is subscribed. What comes from then on is kept, and
+/// forwarded once something is sent to the returned [`Sender`], or it is dropped.
+///
+/// Each time that it is subscribed it looks whether the session that `resolve` finds is gone,
+/// as nobody heard until then: see [`look_for_login`].
 pub fn spawn_signal_loop(
     session_path: OwnedObjectPath,
+    resolve: impl Fn(&Connection) -> zbus::Result<OwnedObjectPath> + Send + Sync + 'static,
     events: SharedLogindEvents,
-) -> io::Result<JoinHandle<()>> {
-    std::thread::Builder::new()
+) -> io::Result<(JoinHandle<()>, Sender<()>)> {
+    let (subscribed, is_subscribed) = mpsc::channel();
+    let (start, started) = mpsc::channel();
+    let handle = std::thread::Builder::new()
         .name("icedtea-session-logind".to_string())
-        .spawn(move || supervise_signal_loop(session_path, events))
+        .spawn(move || supervise_signal_loop(session_path, resolve, events, subscribed, started))?;
+    // The process ends if it cannot be.
+    is_subscribed.recv().map_err(io::Error::other)?;
+    Ok((handle, start))
 }
 
-/// Keep [`run_signal_loop`] subscribed, or terminate the process so systemd
+/// Keep the signal loop subscribed, or terminate the process so systemd
 /// restarts it. Never returns.
-fn supervise_signal_loop(session_path: OwnedObjectPath, events: SharedLogindEvents) -> ! {
+fn supervise_signal_loop(
+    session_path: OwnedObjectPath,
+    resolve: impl Fn(&Connection) -> zbus::Result<OwnedObjectPath> + Send + Sync + 'static,
+    events: SharedLogindEvents,
+    subscribed: Sender<()>,
+    started: Receiver<()>,
+) -> ! {
+    let look: SharedLook = Arc::new(move |limit| {
+        let bus = zbus::connection::Builder::system()?;
+        let conn = icedtea_registry::bus::connect(bus, limit)?;
+        resolve(&conn).map(|_| ())
+    });
     supervise_with(
         SUPERVISE_POLICY,
-        || zbus::block_on(run_signal_loop(&session_path, events.clone())),
+        || {
+            let bus = zbus::connection::Builder::system()?;
+            let conn = icedtea_registry::bus::connect(bus, PATIENCE)?;
+            let signals = zbus::block_on(subscribe(conn.clone().into_inner()))?;
+            look_for_login(&look, &events);
+            // Both fail at once when it subscribes again later.
+            let _ = subscribed.send(());
+            let _ = started.recv();
+            zbus::block_on(dispatch(signals, &session_path, &*events));
+            Ok(())
+        },
         exit_process,
     );
     unreachable!("supervise_with returns only after calling exit, which does not return")
+}
+
+/// Asks logind for the login session, for no longer than this.
+type SharedLook = Arc<dyn Fn(Duration) -> zbus::Result<()> + Send + Sync>;
+
+/// Tell `events` if the login session is gone. A lock may wait behind this, so a logind that takes
+/// longer is asked once more on the side, with all the time it may need. No answer is none that
+/// it is gone.
+fn look_for_login(look: &SharedLook, events: &SharedLogindEvents) {
+    let (again, tells) = (Arc::clone(look), Arc::clone(events));
+    let finds = move |looked: zbus::Result<()>| match looked {
+        Ok(()) => true,
+        Err(err) if is_login_gone(&err) => {
+            tells.login_is_gone();
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "logind does not say whether the login session is there");
+            false
+        }
+    };
+    if finds(look(LOGIND_CALL_TIMEOUT)) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("icedtea-session-login".to_string())
+        .spawn(move || finds(again(PATIENCE)));
+    if let Err(err) = spawned {
+        tracing::error!(%err, "cannot ask logind for the login session again");
+    }
 }
 
 /// [`std::process::exit`] behind a `()`-returning signature so it fits the
@@ -771,64 +927,140 @@ fn supervise_with(
     }
 }
 
-async fn run_signal_loop(
-    session_path: &OwnedObjectPath,
-    events: SharedLogindEvents,
-) -> zbus::Result<()> {
-    let conn = zbus::Connection::system().await?;
-    run_signal_loop_on(conn, session_path, events).await
-}
-
-/// [`run_signal_loop`] over a caller-supplied connection. Production passes a
-/// system-bus connection; the fake-logind integration test passes a private
-/// session bus so the dispatch of real `PrepareForSleep`/`Lock`/`Unlock`
-/// signals is exercised end to end without touching `systemd-logind`.
+/// The signal loop over a caller-supplied connection. The fake-logind integration
+/// test passes a private session bus so the dispatch of real
+/// `PrepareForSleep`/`Lock`/`Unlock` signals is exercised end to end without
+/// touching `systemd-logind`.
 pub async fn run_signal_loop_on(
     conn: zbus::Connection,
     session_path: &OwnedObjectPath,
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
-    use futures_util::StreamExt as _;
+    let signals = subscribe(conn).await?;
+    dispatch(signals, session_path, &*events).await;
+    Ok(())
+}
 
+fn classify(message: &Message, session_path: &str) -> Option<LogindSignal> {
+    let header = message.header();
+    classify_signal(
+        header.interface().map(|iface| iface.as_str()),
+        header.member().map(|member| member.as_str()),
+        header.path().map(|path| path.as_str()),
+        session_path,
+    )
+}
+
+async fn subscribe(conn: zbus::Connection) -> zbus::Result<Signals> {
     // One rule per connection: logind sends both Manager and Session signals
     // from the same well-known sender, so dispatch is by interface/path below.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender("org.freedesktop.login1")?
+        .sender(LOGIND_BUS_NAME)?
         .build();
-    let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
+    Signals::subscribe(conn, LOGIND_BUS_NAME, rule, Some(PATIENCE)).await
+}
 
-    while let Some(message) = stream.next().await {
-        let message = match message {
-            Ok(message) => message,
-            Err(err) => {
-                tracing::warn!(%err, "logind signal stream error");
-                continue;
-            }
-        };
-        let header = message.header();
-        let signal = classify_signal(
-            header.interface().map(|iface| iface.as_str()),
-            header.member().map(|member| member.as_str()),
-            header.path().map(|path| path.as_str()),
-            session_path.as_str(),
-        );
-        match signal {
-            Some(LogindSignal::PrepareForSleep) => match message.body().deserialize::<bool>() {
-                Ok(going_to_sleep) => events.prepare_for_sleep(going_to_sleep),
-                Err(err) => tracing::warn!(%err, "PrepareForSleep body decode failed"),
-            },
-            Some(LogindSignal::Lock) => events.lock(),
-            Some(LogindSignal::Unlock) => events.unlock(),
-            None => {}
+async fn dispatch(signals: Signals, session_path: &OwnedObjectPath, events: &dyn LogindEvents) {
+    let ask = |logind: &str| {
+        Message::method_call(MANAGER_PATH, "Get")?
+            .destination(logind.to_string())?
+            .interface("org.freedesktop.DBus.Properties")?
+            .build(&(MANAGER_IFACE, "PreparingForSleep"))
+    };
+    let hear = |heard: Heard<'_>| match heard {
+        Heard::Signal(signal) => tell(signal, session_path, events),
+        Heard::Answer(answer) => {
+            let is_near = answer.body().deserialize::<OwnedValue>();
+            let is_near = is_near.ok().and_then(|it| bool::try_from(it).ok());
+            is_near
+                .inspect(|is_near| events.sleep_is_near(*is_near))
+                .is_some()
         }
+    };
+    signals.follow(ask, hear).await;
+}
+
+/// Returns whether it tells what [`LogindEvents::sleep_is_near`] does.
+fn tell(message: &Message, session_path: &str, events: &dyn LogindEvents) -> bool {
+    match classify(message, session_path) {
+        Some(LogindSignal::PrepareForSleep) => match message.body().deserialize::<bool>() {
+            Ok(going_to_sleep) => {
+                events.prepare_for_sleep(going_to_sleep);
+                return true;
+            }
+            Err(err) => tracing::warn!(%err, "PrepareForSleep body decode failed"),
+        },
+        Some(LogindSignal::Lock) => events.lock(),
+        Some(LogindSignal::Unlock) => events.unlock(),
+        Some(LogindSignal::SessionRemoved) => {
+            let removed = message.body().deserialize::<(String, OwnedObjectPath)>();
+            if removed.is_ok_and(|(_, path)| path.as_str() == session_path) {
+                events.login_is_gone();
+            }
+        }
+        None => {}
     }
-    Ok(())
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A logind that is slow says so late, and nothing waits for that. It is asked twice at most.
+    // Mutation checks: ask once; ask again on the thread that locks; with the short limit; take
+    // silence for gone.
+    #[test]
+    fn a_login_that_is_gone_is_found_however_slow_logind_is() {
+        struct Gone(Mutex<Sender<()>>);
+        impl LogindEvents for Gone {
+            fn sleep_is_near(&self, _: bool) {}
+            fn prepare_for_sleep(&self, _: bool) {}
+            fn lock(&self) {}
+            fn unlock(&self) {}
+            fn login_is_gone(&self) {
+                let _ = self.0.lock().expect("not poisoned").send(());
+            }
+        }
+        let method_error = |name: &'static str| {
+            let call = zbus::message::Message::method_call("/", "GetSession");
+            let call = call.and_then(|call| call.build(&())).expect("a message");
+            zbus::Error::MethodError(name.try_into().expect("a name"), None, call)
+        };
+        let (long, short) = (PATIENCE, LOGIND_CALL_TIMEOUT);
+        for (takes, is_gone, asks) in [
+            (Duration::ZERO, true, &[short][..]),
+            (Duration::ZERO, false, &[short]),
+            (short * 2, true, &[short, long]),
+            (short * 2, false, &[short, long]),
+            (long * 2, true, &[short, long]),
+        ] {
+            let (asked, is_asked) = mpsc::channel();
+            let asked = Mutex::new(asked);
+            let (go_on, goes_on) = mpsc::channel::<()>();
+            let goes_on = Mutex::new(goes_on);
+            let look: SharedLook = Arc::new(move |limit| {
+                let _ = asked.lock().expect("not poisoned").send(limit);
+                if limit == PATIENCE {
+                    let _ = goes_on.lock().expect("not poisoned").recv();
+                }
+                match is_gone {
+                    _ if takes > limit => Err(method_error("org.freedesktop.DBus.Error.TimedOut")),
+                    true => Err(method_error("org.freedesktop.login1.NoSuchSession")),
+                    false => Ok(()),
+                }
+            });
+            let (told, is_told) = mpsc::channel();
+            let events: SharedLogindEvents = Arc::new(Gone(Mutex::new(told)));
+            look_for_login(&look, &events);
+            drop((look, events, go_on));
+            // Both end once all is said.
+            assert_eq!(is_asked.iter().collect::<Vec<_>>(), asks, "{takes:?}");
+            let tells = is_gone && takes < long;
+            assert_eq!(is_told.iter().count(), usize::from(tells), "{takes:?}");
+        }
+    }
 
     #[test]
     fn resolve_session_trusts_the_xdg_hint_when_the_pid_agrees() {
@@ -926,7 +1158,8 @@ mod tests {
             .with_hint_lookup_error("NoSuchSession")
             .with_pid_lookup_error("NoSuchProcess");
         let err = resolve_session(&logind, Some("c1"), 4242).expect_err("both lookups fail");
-        assert!(matches!(err, zbus::Error::Failure(message) if message == "NoSuchProcess"));
+        // Which is not that there is no such session.
+        assert!(matches!(err, zbus::Error::Failure(message) if message == "NoSuchSession"));
     }
 
     #[test]
@@ -941,10 +1174,8 @@ mod tests {
             .expect("inhibit returns an fd");
         logind.lock().expect("lock");
         logind.unlock().expect("unlock");
-        logind.suspend().expect("suspend");
-        logind.hibernate().expect("hibernate");
-        logind.power_off().expect("power off");
-        logind.reboot().expect("reboot");
+        let power = logind.power(PowerAction::Suspend, Expiry::of_now());
+        power.expect("suspend");
         assert_eq!(
             logind.calls(),
             vec![
@@ -955,10 +1186,7 @@ mod tests {
                 },
                 LogindCall::Lock,
                 LogindCall::Unlock,
-                LogindCall::Suspend,
-                LogindCall::Hibernate,
-                LogindCall::PowerOff,
-                LogindCall::Reboot,
+                LogindCall::Power(PowerAction::Suspend),
             ]
         );
     }

@@ -51,10 +51,13 @@
 use std::cell::{Cell, RefCell};
 
 use crate::css::node::{Node, PseudoStates};
-use crate::layout::{BoxDirection, Container};
+use crate::layout::{BoxDirection, Container, LayoutTree};
+use crate::view::controller::Phase;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::Position;
-use crate::widgets::{Universal, WidgetEnum as _, prop_bool, prop_i64, prop_u16};
+use crate::widgets::{
+    Universal, WidgetEnum as _, focus_on_press, local_rect, prop_bool, prop_i64, prop_u16,
+};
 
 /// A tab strip is laid out in nominal, fixed-width columns rather than off
 /// real layout allocations.
@@ -75,6 +78,7 @@ fn set_visible(node: &Node, visible: bool) {
     } else {
         node.add_class("hidden");
     }
+    crate::widgets::set_displayed(node, visible);
 }
 
 /// `GtkNotebook`.
@@ -86,8 +90,11 @@ pub struct NotebookC {
     pub tabs: RefCell<Vec<Node>>,
     /// Horizontal scroll of the strip, px, when `scrollable`.
     pub scroll: f32,
-    /// `(index, grab offset)` while a tab is being dragged.
-    pub drag: Option<(usize, f32)>,
+    /// `(tab, grab offset)` while a tab is being dragged.
+    drag: Option<(Node, f32)>,
+    /// The page the application asked for, until the tabs of the same view are
+    /// there to have it.
+    wanted: Cell<Option<usize>>,
     /// `header`.
     pub header: Node,
     /// `stack`.
@@ -154,9 +161,27 @@ impl NotebookC {
         true
     }
 
+    /// No tab is dragged any more, wherever the one that was is by now.
+    fn end_drag(&self) {
+        for tab in self.tabs.borrow().iter() {
+            tab.remove_class("dragging");
+        }
+    }
+
     /// The tab index a strip-local x falls in. See [`TAB_WIDTH`]'s doc
     /// comment for why this is a fixed partition, not a hit-test.
-    fn tab_at(&self, x: f32) -> Option<usize> {
+    fn tab_at(&self, cx: &LayoutTree, root: &Node, at: (f32, f32)) -> Option<usize> {
+        let tabs = self.tabs.borrow();
+        let boxes: Vec<_> = tabs.iter().map(|tab| local_rect(cx, root, tab)).collect();
+        if boxes.iter().any(Option::is_some) {
+            return boxes.iter().position(|rect| {
+                rect.is_some_and(|r| {
+                    at.0 >= r.x && at.0 < r.right() && at.1 >= r.y && at.1 < r.bottom()
+                })
+            });
+        }
+        drop(tabs);
+        let x = at.0;
         let count = self.tabs.borrow().len();
         if count == 0 {
             return None;
@@ -173,59 +198,45 @@ impl NotebookC {
     /// the way. See the module doc for why this mirrors
     /// [`super::header_bar::HeaderBarC::place`].
     ///
-    /// Idempotent, and safe to call every reconcile: a tab already sorted
-    /// has nothing of its own left to pull into `stack` (already moved),
-    /// and re-appending an already-placed node to `tabs_node`/`stack` just
-    /// re-affirms its position. That repeated work is necessary, not just
-    /// harmless -- reconcile's own attach step (`reconcile.rs`'s step 4)
-    /// re-inserts every reused child flat onto the root each frame, since
-    /// `child_index` has no memory of last frame's placement, so `place`
-    /// has to undo that every time it runs, not only the first.
+    /// The reconciler puts every tab flat onto the root again each frame, in the
+    /// order of the views, and its page back into it, since `child_index` has no
+    /// memory of where they went. So the root has all the tabs there are, and
+    /// with none there, there is nothing to sort: it was called twice, the tabs
+    /// are those of [`PropName::Pages`], or the views are gone.
     fn place(&self) {
         let Some(root) = self.header.parent().or_else(|| self.stack.parent()) else {
             return;
         };
+        let mut placed = root.children();
+        placed.retain(|child| !child.ptr_eq(&self.header) && !child.ptr_eq(&self.stack));
         let mut tabs = self.tabs.borrow_mut();
-        // Drop tabs whose `Kind::NotebookTab` view is gone from this frame:
-        // reconcile already detached the node (step 2, before `place` ever
-        // runs), so it has no parent at all any more. Its page is pruned
-        // from `stack` at the same index, keeping the two lists aligned --
-        // see the struct doc's "one `tab` node per page" ordering.
-        let mut i = 0;
-        while i < tabs.len() {
-            if tabs[i].parent().is_some() {
-                i += 1;
-                continue;
-            }
-            tabs.remove(i);
-            if let Some(page) = self.stack.children().get(i).cloned() {
+        let selected = tabs.get(self.page.get()).cloned();
+        if !placed.is_empty() || tabs.iter().any(|tab| tab.parent().is_none()) {
+            // What is left here is the page of a tab that is gone.
+            for page in self.stack.children() {
                 page.detach();
             }
+            for tab in &placed {
+                if self.reorderable {
+                    tab.add_class("reorderable-page");
+                }
+                // The tab's own child -- `notebook_tab`'s `child` -- is the
+                // page; the tab keeps nothing but the label text its own
+                // `GenericC` already shaped.
+                if let Some(page) = tab.children().first().cloned() {
+                    page.detach();
+                    self.stack.append_child(&page);
+                }
+                self.tabs_node.append_child(tab);
+            }
+            *tabs = placed;
         }
-        for child in root.children() {
-            if child.ptr_eq(&self.header) || child.ptr_eq(&self.stack) {
-                continue;
-            }
-            if self.reorderable {
-                child.add_class("reorderable-page");
-            }
-            // The tab's own child -- `notebook_tab`'s `child`, already
-            // built and attached under it by its own recursive reconcile,
-            // since `Kind::NotebookTab` has no `child_slot` entry either --
-            // is the page; move it into `stack` and leave the tab carrying
-            // nothing but the label text its own `GenericC` already shaped.
-            if let Some(page) = child.children().first().cloned() {
-                page.detach();
-                self.stack.append_child(&page);
-            }
-            self.tabs_node.append_child(&child);
-            if !tabs.iter().any(|tab| tab.ptr_eq(&child)) {
-                tabs.push(child);
-            }
-        }
-        let count = tabs.len();
-        if count > 0 && self.page.get() >= count {
-            self.page.set(count - 1);
+        if let Some(last) = tabs.len().checked_sub(1) {
+            // The selected tab stays that wherever it went, unless the application
+            // asks for another. For one that is gone it is the one in its place.
+            let went = |tab: Node| tabs.iter().position(|other| other.ptr_eq(&tab));
+            let page = self.wanted.take().or_else(|| selected.and_then(went));
+            self.page.set(page.unwrap_or(self.page.get()).min(last));
         }
         drop(tabs);
         self.apply_selection();
@@ -354,6 +365,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
             tabs: RefCell::new(Vec::new()),
             scroll: 0.0,
             drag: None,
+            wanted: Cell::new(None),
             header,
             stack,
             arrows: [None, None],
@@ -389,6 +401,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
         match name {
             PropName::Page => {
                 let page = prop_i64(value, 0).clamp(0, i64::from(u32::MAX)) as usize;
+                self.wanted.set(Some(page));
                 self.goto(page);
             }
             PropName::TabPos => {
@@ -427,22 +440,34 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
         self.drag.is_some()
     }
 
+    /// A tab is a widget too, but what a press or a drag of it does is up to
+    /// the notebook.
+    fn captures(&self, ev: &Event) -> bool {
+        match ev {
+            Event::PointerDown { .. } => true,
+            Event::PointerUp { .. } => self.drag.is_some(),
+            _ => false,
+        }
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut out = Vec::new();
         match ev {
             Event::PointerDown { button, local, .. }
                 if *button == crate::window::layer::BTN_LEFT =>
             {
-                if let Some(index) = self.tab_at(local.0) {
+                if let Some(index) = self.tab_at(cx.tree, cx.node, *local) {
                     if self.goto(index)
                         && let Some(msg) = cx.handlers.fire_index(EventKind::PageChanged, index)
                     {
                         out.push(msg);
                     }
                     if self.reorderable {
-                        self.drag = Some((index, local.0));
-                        self.tabs.borrow()[index].add_class("dragging");
+                        let tab = self.tabs.borrow()[index].clone();
+                        tab.add_class("dragging");
+                        self.drag = Some((tab, local.0));
                     }
+                    focus_on_press(ev, cx);
                     cx.handled = true;
                 }
             }
@@ -454,14 +479,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                 }
             }
             Event::PointerCancel => {
-                if let Some((from, _)) = self.drag.take() {
-                    self.tabs.borrow()[from].remove_class("dragging");
+                if self.drag.take().is_some() {
+                    self.end_drag();
                 }
             }
             Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
-                if let Some((from, _)) = self.drag.take() {
-                    self.tabs.borrow()[from].remove_class("dragging");
-                    if let Some(to) = self.tab_at(local.0)
+                if let Some((tab, _)) = self.drag.take() {
+                    self.end_drag();
+                    // It can have moved meanwhile, or be gone.
+                    let from = self.tabs.borrow().iter().position(|at| at.ptr_eq(&tab));
+                    if let Some(from) = from
+                        && let Some(to) = self.tab_at(cx.tree, cx.node, *local)
                         && to != from
                         && let Some(msg) = cx.handlers.fire_indices(EventKind::Reordered, from, to)
                     {
@@ -475,7 +503,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                 let sym = u32::from(key.keysym);
                 let ctrl = key.mods.contains(Mods::CTRL);
                 let alt = key.mods.contains(Mods::ALT);
-                let target = if ctrl && sym == keysyms::KEY_Next {
+                // Without Ctrl only while the tabs have the focus.
+                let on_tabs = cx.phase == Phase::Target && !ctrl && !alt;
+                let target = if on_tabs && sym == keysyms::KEY_Right {
+                    Some(self.page.get().saturating_add(1))
+                } else if on_tabs && sym == keysyms::KEY_Left {
+                    Some(self.page.get().saturating_sub(1))
+                } else if ctrl && sym == keysyms::KEY_Next {
                     Some(self.page.get().saturating_add(1))
                 } else if ctrl && sym == keysyms::KEY_Prior {
                     Some(self.page.get().saturating_sub(1))
@@ -486,15 +520,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                 };
                 // Alt+9 on a three-page notebook selects nothing at all --
                 // GTK clamps to the *last* page only for Ctrl+PageDown.
-                if let Some(target) = target
-                    && target < self.tabs.borrow().len()
-                    && self.goto(target)
-                    && let Some(msg) = cx
-                        .handlers
-                        .fire_index(EventKind::PageChanged, self.page.get())
-                {
-                    out.push(msg);
+                if let Some(target) = target.filter(|at| *at < self.tabs.borrow().len()) {
                     cx.handled = true;
+                    if on_tabs {
+                        cx.focus.note_moved_within();
+                    }
+                    if self.goto(target) {
+                        out.extend(
+                            cx.handlers
+                                .fire_index(EventKind::PageChanged, self.page.get()),
+                        );
+                    }
                 }
             }
             _ => {}
@@ -647,6 +683,45 @@ mod tests {
             &mut cx,
         );
         assert_eq!(msgs, vec![(0, 2)]);
+    }
+
+    /// Mutation check: say where a tab was dragged from by its place at the press.
+    #[test]
+    fn a_tab_that_goes_while_it_is_dragged_is_not_dropped() {
+        let mut props = three_tabs();
+        props.set(PropName::Reorderable, Prop::Bool(true));
+        let built = build_widget::<(usize, usize)>(Kind::Notebook, &props);
+        let (mut c, mut hx) = (built.controller, Headless::new());
+        let at = |x: f32, down: bool| {
+            let (button, local, serial) = (0x110, (x, 8.0), 1);
+            if down {
+                Event::PointerDown {
+                    button,
+                    local,
+                    serial,
+                }
+            } else {
+                Event::PointerUp {
+                    button,
+                    local,
+                    serial,
+                }
+            }
+        };
+        for (left, want) in [(3, vec![(2, 0)]), (2, vec![])] {
+            let mut send = |c: &mut Box<dyn crate::view::Controller<_>>, ev: &Event| {
+                let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                    let both = Handler::Indices(std::rc::Rc::new(|a, b| (a, b)));
+                    h.set(EventKind::Reordered, both);
+                });
+                c.on_event(ev, &mut cx)
+            };
+            send(&mut c, &at(210.0, true));
+            let any: &dyn std::any::Any = c.as_ref();
+            let me = any.downcast_ref::<NotebookC>().expect("a notebook");
+            me.tabs.borrow_mut().truncate(left);
+            assert_eq!(send(&mut c, &at(10.0, false)), want);
+        }
     }
 
     #[test]

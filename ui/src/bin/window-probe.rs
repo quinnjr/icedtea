@@ -38,6 +38,7 @@ fn report(line: &str) {
 }
 
 fn main() {
+    icedtea_ui::icons::helper::enter();
     tracing_subscriber::fmt().with_env_filter("warn").init();
     let theme = std::env::var("ICEDTEA_UI_THEME").map_or(ThemeSource::Bundled, |v| {
         ThemeSource::File(PathBuf::from(v))
@@ -95,6 +96,7 @@ fn main() {
     let mut focus = <FocusRing as Default>::default();
     let mut typed = String::new();
     let mut popup = None;
+    let mut is_popup_reported = false;
     // The first few `wl_surface.frame` callbacks only. A commit requests one
     // callback and the probe only commits when it is dirty, so the stream is
     // bounded anyway; the cap keeps the report file bounded regardless.
@@ -103,6 +105,17 @@ fn main() {
     loop {
         if window.render().is_err() {
             break;
+        }
+        // Not as soon as it is asked for: the compositor may read a click from
+        // another client before that, and then there is no grab to end. It has
+        // read it once it has placed the popup, which is never at the origin.
+        if !is_popup_reported
+            && popup
+                .and_then(|key| window.popup_position(key))
+                .is_some_and(|position| position != (0, 0))
+        {
+            is_popup_reported = true;
+            report("popup-open");
         }
         if emit_probe && !emitted_probe {
             let points = window.probe_points();
@@ -200,12 +213,12 @@ fn main() {
                     ) {
                         Ok(key) => {
                             popup = Some(key);
-                            report("popup-open");
+                            is_popup_reported = false;
                         }
                         Err(err) => report(&format!("popup-error {err}")),
                     }
                 }
-                InputEvent::Frame { now } => {
+                InputEvent::Frame { now, .. } => {
                     if frames < 3 {
                         frames += 1;
                         report(&format!("frame {}", now.as_micros()));
@@ -301,7 +314,7 @@ fn run_ingress(mut window: Window, two_watches: bool, silent_watch: bool) {
                 InputEvent::Configure { size, states } => {
                     report(&format!("configure {} {} {states:?}", size.0, size.1));
                 }
-                InputEvent::Frame { now } => {
+                InputEvent::Frame { now, .. } => {
                     if frames < 3 {
                         frames += 1;
                         report(&format!("frame {}", now.as_micros()));

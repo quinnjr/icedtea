@@ -20,6 +20,7 @@ use crate::icons::builtin::Builtin;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::PointerState;
+use crate::widgets::layouts::Caption;
 
 /// A `GtkCheckButton` labelled `label`.
 #[must_use]
@@ -68,6 +69,9 @@ impl<Msg: Clone + 'static> CheckButtonExt<Msg> for View<Msg> {
 /// it the indicator lays out 0x0 and the glyph has no box to draw into.
 const INDICATOR_PX: f32 = 14.0;
 
+/// Between the indicator and the label: Adwaita's `border-spacing`.
+const LABEL_GAP: f32 = 4.0;
+
 /// `Kind::CheckButton`'s controller.
 pub struct CheckButtonC {
     /// `GtkCheckButton:active`.
@@ -80,6 +84,8 @@ pub struct CheckButtonC {
     pub check: Node,
     /// The `label` subnode, when the button has text.
     pub label: Option<Node>,
+    /// What the label says; empty without one.
+    caption: Caption,
     pointer: PointerState,
 }
 
@@ -124,7 +130,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
         Kind::CheckButton
     }
 
-    fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
+    fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let check = Node::new("check");
         node.append_child(&check);
         let label = props.str(PropName::Label).map(|_| {
@@ -138,6 +144,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
             group: props.str(PropName::Group).map(Rc::from),
             check,
             label,
+            caption: Caption::new(props.str(PropName::Label).unwrap_or(""), cx.env),
             pointer: PointerState::default(),
         };
         this.apply(node);
@@ -147,8 +154,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Active, Prop::Bool(on)) => self.active = *on,
+            (PropName::Label, _) => {
+                let text = match value {
+                    Prop::Str(text) => Some(text),
+                    _ => None,
+                };
+                self.caption.set(text.map_or("", |text| text));
+                let wanted = text.is_some();
+                crate::widgets::keep_node(&mut self.label, wanted, node, 1, || Node::new("label"));
+            }
             (PropName::Indeterminate, Prop::Bool(on)) => self.inconsistent = *on,
             (PropName::Group, Prop::Str(name)) => self.group = Some(Rc::clone(name)),
+            (PropName::Group, _) => self.group = None,
             _ => return,
         }
         self.apply(node);
@@ -177,6 +194,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
             .tree
             .allocation(cx.node)
             .map(|a| crate::layout::Rect::new(0.0, 0.0, a.border_box.width, a.border_box.height));
+        crate::widgets::focus_on_press(ev, cx);
         let clicked = self.pointer.observe(cx.node, ev, bounds);
         if !clicked && !matches!(ev, Event::Activate) {
             return Vec::new();
@@ -200,9 +218,23 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
     fn measure(
         &mut self,
         _available: (Option<f32>, Option<f32>),
-        _cx: &mut BuildCx<'_>,
+        cx: &mut BuildCx<'_>,
     ) -> Option<(f32, f32)> {
-        Some((INDICATOR_PX, INDICATOR_PX))
+        let (width, height) = self.caption.size(cx.fonts);
+        if width <= 0.0 {
+            return Some((INDICATOR_PX, INDICATOR_PX));
+        }
+        Some((INDICATOR_PX + LABEL_GAP + width, height.max(INDICATOR_PX)))
+    }
+
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.caption.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
     }
 
     fn paint(
@@ -212,9 +244,24 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let indicator = alloc.content_box;
+        let mut indicator = alloc.content_box;
         if indicator.is_empty() {
             return false;
+        }
+        let (width, height) = self.caption.size(cx.fonts);
+        if width > 0.0 {
+            let content = indicator;
+            indicator.width = INDICATOR_PX.min(content.width);
+            indicator.height = INDICATOR_PX.min(content.height);
+            indicator.y += (content.height - indicator.height) / 2.0;
+            self.caption.layout(cx.fonts).draw(
+                canvas,
+                (
+                    content.x + INDICATOR_PX + LABEL_GAP,
+                    content.y + (content.height - height) / 2.0,
+                ),
+                style.color(),
+            );
         }
         if !self.active && !self.inconsistent {
             // GTK paints the empty indicator too: `check` has a background and

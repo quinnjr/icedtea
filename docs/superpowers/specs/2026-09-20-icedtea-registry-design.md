@@ -158,6 +158,15 @@ reverts to its **schema default**; it never means "set to null". `Reset(prefix)`
 is recursive unset. A registered key resolves `stored → default → absent`; an
 unregistered key has no default and simply is or is not there.
 
+A client that loads the settings asks for each fixed key on its own. One the
+daemon does not know (it still runs from before an update added the key), or
+whose stored value is damaged or of another type, counts as that key's own
+default, with a warning. The load fails only when the registry does not answer:
+a client that fell back to defaults for everything could then save them over
+what is stored. The lock policy is the exception: whoever locks reads it through
+`power::follow`, where a damaged key never counts as "do not lock" (see the session
+spec).
+
 ### Per-field keys
 
 `Appearance` becomes `/org/icedtea/appearance/{bar_position,bar_height,
@@ -180,6 +189,28 @@ is a map of tuples, which a one-level `Record` cannot hold.
 with a monotonic `seq`. Watch subscriptions can resume from a `seq`, so a watcher
 that reconnects never silently misses a change.
 
+`Replace` also removes, in the same transaction, what else is under the given
+roots. All settings are saved with it (`icedtea_registry_schema::write`), so that
+nothing is gone before what takes its place is accepted. What does not decode, as
+a newer build or a damaged file leaves it, costs only itself: a load skips it, a
+save neither removes nor overwrites it but writes the rest, and Settings names it.
+Only `registry unset` or `reset` clears it. Settings names all that is damaged when
+it opens, also that of the displays and the launcher, whose owners have no place to
+say it.
+
+Whoever has only changed some of the settings saves only those. Settings writes what
+the user changed in its window, and removes the keybindings they removed there
+(`Config::save_changes`); whatever else was changed while it was open stays, and the
+window shows it, but where the user has changed the same. Stored
+keybindings go over the defaults, action by action, so that a single one set with
+`registry set` leaves the others on, and `registry unset` brings a default back. A default
+that the user removed has a row with an empty key. The Start menu saves what changed while it was open, most times
+nothing: what is written counts as chosen, and the next try of an import that failed
+would leave it alone. Pins are saved as they are made, as the session may end with the
+menu open. Tile groups are one value, and those in it that cannot be read
+are written back where they were. The compositor saves the displays that changed, one
+save after the other, and again if the daemon was not there.
+
 ## Wire protocol
 
 One interface, `org.icedtea.Registry`, at `/org/icedtea/Registry` on the
@@ -200,6 +231,12 @@ D-Bus client can read a value it has no schema for.
   subtree.
 - `SetMany(changes: a(syv))` / `UnsetMany(paths: as)` — one transaction, one
   `seq`, one signal.
+- `Replace(roots: as, changes: a(syv))` — `SetMany` that also removes everything
+  else under `roots`, but for what does not decode; one transaction, one signal.
+- `Commit(roots: as, changes: a(syv), unset: as, since: (bt))` — `Replace` that also
+  removes the paths of `unset`. Given `(true, seq)` it does nothing if anything was
+  committed after `seq`, and fails with a message of its own (`RegistryError::Stale`):
+  for whoever decides by what it has read. `Store::commit` is what all of them are.
 - `List(prefix, recurse) -> a(sy)` — paths and tags, cheap.
 - `Dump(prefix) -> a(syv)` — paths, tags and values.
 - `Spec(path) -> a{sv}` — description, type, default, and allowed range/enum for
@@ -257,6 +294,14 @@ functions in the daemon. The A3 power-key backfill becomes registry migration #1
 The never-panic/never-lose-data contract carries over: a corrupt file degrades to
 schema defaults with a warning, never a crash.
 
+Removed keybindings got their row later. Before, the defaults counted only while no
+keybinding was stored, and Settings and the import stored all there were. So the daemon
+adds the row for each default that is missing from such a whole set: one with at least
+half of the defaults, or with at least half of the appearance and behavior settings
+beside it, which both wrote as well. Other keybindings were set one by one, and the
+defaults come back. This is done once, and recorded in `meta` by itself, not by
+`schema_version`: a registry whose import still fails has none.
+
 ## Registrations
 
 Same store, same bus, `/desktop/…` and `/apps/…` roots.
@@ -278,6 +323,9 @@ Same store, same bus, `/desktop/…` and `/apps/…` roots.
 - `/apps/<app-id>` — `Record{name, icon, exec, categories, mime_types}`: what a
   `.desktop` file normalized to.
 
+In `<app-id>` and `<id>` of a path, any character a path cannot have is
+percent-encoded, as in `<type>`: files are called `My App.desktop` as well.
+
 ### Ingestion
 
 A first-party scanner reads `.desktop` files from `/usr/share/applications`,
@@ -287,6 +335,19 @@ normalized entries with `source=vendor`, merging claims into `handlers` while
 default. It is idempotent: running it twice changes nothing. Exec lines are
 parsed, never shell-evaluated, and desktop-entry escaping is validated on the way
 in — this is the one genuinely hostile input in the design.
+
+A scan reads all it needs before it writes, so one that loses the daemon while
+reading has changed nothing. It writes what is new and what is gone as one
+conditional commit. If anything else was written since it began to read, that is
+refused, and it reads again. An app whose new entry the registry cannot hold stays
+registered as it was. Such an entry, and a stored value that cannot be read or is of another type, are left
+out by themselves: the value stays as it is, the rest is scanned, and
+`registry scan` names each with the reason and what to do about it.
+
+The entries are read by `icedtea-desktop-entry`, as for the Start menu and the
+compositor, so the three agree on what an app is and on which of its entries
+counts (the shell icons spec has the rules). Registered is what they show and
+launch, with its untranslated name, if its `Exec` parses.
 
 ### List mutation
 
@@ -298,9 +359,21 @@ concurrent registrations cannot lose each other.
 ## Migration
 
 **Importer.** `import_config(&Config) -> Vec<(path, Value)>` is a pure function
-in `icedtea-registry-schema` (unit-testable with no DB); the daemon invokes it on
-first boot when `registry.redb` is absent and `config.redb` is present.
-`config.redb` is renamed to `config.redb.migrated`, never deleted. The mapping is
+in `icedtea-registry-schema` (unit-testable with no DB); the daemon invokes it at
+start when `config.redb` is present next to `registry.redb` and was not imported
+yet, which the schema version in the registry records. `config.redb` is only ever
+read. An import that fails is tried again at every start. `icedtea-registryd
+--import <config.redb>` does the same by hand, at any time, and fails if it did
+not import: when a daemon is already serving, or when the file is missing,
+corrupt or without settings. Neither overwrites a key that is set by then, if
+only to what cannot be read, nor one that was reset before the first import. An
+old shortcut, locker command or idle timeout that is there but cannot be read becomes
+a damaged row, of which the user hears, and not a missing one: shortcuts have their
+defaults only if the old file has none at all, readable or not. An earlier version
+took over the defaults in place of the old shortcuts. Those of the file beside the
+registry are due then, until they were taken over, or `--import` brought some from
+another file. What a start does, with `--import` or without, is decided in one place,
+`plan` in `registryd`, and nothing is written when nothing is due. The mapping is
 mechanical:
 
 | Today | Registry |
@@ -346,10 +419,12 @@ oversight. The daemon enforces well-formedness, never permission.
 
 What it does enforce:
 
-- `registry.redb` is created user-owned, mode `0600`; the daemon is the only
-  opener.
+- `registry.redb` is created user-owned, mode `0600`, and one that others may read is
+  given that mode when it is opened; the daemon is the only opener.
 - Path grammar, tag-vs-spec, `Choices`/`Range`, and the resource caps above. A
   runaway or malicious writer gets an error, not a full disk or an OOM'd daemon.
+- On a disk that is full, or fails, each write gets an error, and all that is stored can
+  still be read, also after a new start. The first write once there is room is stored.
 - Hostile input on the way in: ingested `Exec` lines are parsed, never
   shell-evaluated, with desktop-entry escaping validated; MIME XML is read
   element-wise with entity expansion and DTDs disabled and a size cap (no
@@ -459,16 +534,17 @@ Recorded so the design and the code agree:
 7. **`Registry::direct` and `Store::in_memory` exist for hermetic tests.** A
    `Registry` is either a daemon proxy or an in-process store, so consumer unit
    tests need no bus and no file. Production still goes through the daemon.
+   `Registry::direct_failing` is the same with calls that fail on demand.
 8. **`$ICEDTEA_REGISTRY_DB` is the spawned-binary isolation seam.** It forces
    `icedtea_registry_schema::connect()` to a direct store at that path. Without
    it a test that spawns a real binary with a temp `XDG_CONFIG_HOME` would talk
    to whatever registry daemon is on the developer's session bus and ignore the
-   temp file. `connect()` otherwise prefers the daemon and falls back to a direct
-   store on the default path (logged as degraded). The daemon check is a real
-   **probe** (`seq()`), not merely proxy construction: `Registry::connect`
-   returns a lazy proxy even when nothing owns the name, and handing that back
-   made every write a silent `ServiceUnknown` no-op (caught by
-   `settings/tests/interaction.rs`).
+   temp file. `connect()` is otherwise the daemon and nothing else. It once fell
+   back to a direct store, which kept a daemon that was being restarted from its own
+   file for as long as that process ran. No first run and no session needs it: the
+   daemon makes the store. `Registry::connect` returns a lazy proxy even when nothing
+   owns the name; its calls fail until something does, and each caller says so. What
+   opens a window waits a moment for the first to succeed (`connect_within`).
 9. **Dynamic names are percent-encoded path segments.** Keybinding actions
    (`snap:right`, `spawn:icedtea-session lock`) and MIME types
    (`application/atom+xml`) contain characters the grammar excludes, so
@@ -479,7 +555,5 @@ Recorded so the design and the code agree:
     stay in `contract`; the registry's typed structs live in `registry-schema`.
     `render::wallpaper_color` takes the schema type so the conversion stays at
     the one D-Bus boundary (`Event::ConfigReloaded`) rather than every call site.
-11. **A `registryd/systemd/icedtea-registryd.service` unit ships with the
-    daemon**, ordered `Before=` the consumers so the direct-store fallback is
-    only ever the genuine "daemon is not running" case.
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        
+11. **The daemon's unit is `session/launch/units/icedtea-registryd.service`**,
+    ordered `Before=` the consumers so that they find it at their first call.

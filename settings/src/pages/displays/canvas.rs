@@ -19,10 +19,11 @@ use icedtea_ui::paint::{PaintCx, fill_paint};
 use icedtea_ui::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
 use icedtea_ui::view::View as UiView;
 use icedtea_ui::view::builders::{DrawingAreaExt, drawing_area, frame};
-use skia_rs_safe::canvas::Canvas;
+use skia_rs_safe::canvas::{Canvas, ClipOp};
 use skia_rs_safe::paint::Style;
 
 use crate::app::{Msg, SettingsModel};
+use crate::outputs::HeadEdit;
 use crate::pages::displays::state::{self, DisplaysState};
 use crate::pages::displays_canvas::{self, Rect, View};
 
@@ -38,50 +39,44 @@ pub const CANVAS_FONT_PX: f32 = 11.0;
 ///
 /// The draw closure is rebuilt on every `view` and must not capture the model
 /// (contract §2.8), so it captures one of these instead. Every vector is
-/// parallel and indexed by *slot*, not by head index: `all_rects` already
-/// collapses the head list into drawable slots.
+/// parallel to the head list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplaysSnapshot {
-    /// Layout-space rectangles, one per slot.
+    /// Layout-space rectangles, one per head.
     pub rects: Vec<Rect>,
-    /// Whether each slot's head is enabled.
+    /// Whether each head is enabled.
     pub enabled: Vec<bool>,
-    /// The selected slot, if the selected head is drawable.
+    /// The selected head.
     pub selected: Option<usize>,
-    /// Connector names, one per slot.
+    /// Connector names, one per head.
     pub names: Vec<String>,
     /// The second label line: `"{w}x{h}"` when enabled, `"off"` when not.
     pub details: Vec<String>,
+    /// The mapping that stays during a drag.
+    pub view: Option<View>,
 }
 
 impl DisplaysSnapshot {
     /// Read the paintable state out of `st`.
     #[must_use]
     pub fn of(st: &DisplaysState) -> DisplaysSnapshot {
-        let (idxs, rects, enabled) = state::all_rects(st);
-        let mut names = Vec::with_capacity(idxs.len());
-        let mut details = Vec::with_capacity(idxs.len());
-        let mut selected = None;
-        for (slot, &head_idx) in idxs.iter().enumerate() {
-            if st.selected == Some(head_idx) {
-                selected = Some(slot);
-            }
-            names.push(
-                st.heads
-                    .get(head_idx)
-                    .map_or_else(String::new, |h| h.name.clone()),
-            );
-            // The GTK label: the edit's own mode when it names one, else the
-            // rectangle's rounded logical size. A disabled head reads `off`.
-            details.push(if enabled[slot] {
-                let (w, h) = st.edits.get(head_idx).and_then(|e| e.mode).map_or_else(
-                    || (rects[slot].w.round() as i32, rects[slot].h.round() as i32),
-                    |m| (m.width, m.height),
-                );
-                format!("{w}\u{d7}{h}")
-            } else {
-                "off".to_string()
-            });
+        let (mut rects, enabled) = state::all_rects(st);
+        // The GTK label: the edit's own mode when it names one, else the
+        // rectangle's rounded logical size. A disabled head reads `off`.
+        let detail = |(edit, rect): (HeadEdit, &Rect)| match (edit.enabled, edit.mode) {
+            (false, _) => "off".to_string(),
+            (true, Some(m)) => format!("{}\u{d7}{}", m.width, m.height),
+            (true, None) => format!("{}\u{d7}{}", rect.w.round(), rect.h.round()),
+        };
+        let details = state::edits(st).into_iter().zip(&rects).map(detail);
+        let (names, details) = (
+            st.heads.iter().map(|head| head.name.clone()).collect(),
+            details.collect(),
+        );
+        let selected = st.selected.filter(|i| *i < st.heads.len());
+        let drag = st.drag.as_ref();
+        if let Some((rect, at)) = drag.and_then(|d| Some((rects.get_mut(d.head)?, d.at?))) {
+            *rect = at;
         }
         DisplaysSnapshot {
             rects,
@@ -89,6 +84,7 @@ impl DisplaysSnapshot {
             selected,
             names,
             details,
+            view: drag.map(|_| st.view),
         }
     }
 }
@@ -122,7 +118,8 @@ pub struct CanvasScene {
 /// Fit `snap` into a `width` x `height` viewport and map every rectangle.
 #[must_use]
 pub fn scene(snap: &DisplaysSnapshot, width: f64, height: f64) -> CanvasScene {
-    let view = displays_canvas::compute_view(&snap.rects, width, height, state::CANVAS_MARGIN);
+    let fitted = || displays_canvas::compute_view(&snap.rects, width, height, state::CANVAS_MARGIN);
+    let view = snap.view.unwrap_or_else(fitted);
     let tiles = snap
         .rects
         .iter()
@@ -228,11 +225,15 @@ pub fn draw(
     snap: DisplaysSnapshot,
 ) -> impl Fn(&mut Canvas<'_>, UiRect, &mut PaintCx<'_>) + 'static {
     move |canvas, rect, cx| {
+        // One that is dragged may reach out of the canvas.
+        let save = canvas.save();
+        canvas.clip_rect(&rect.to_skia(), ClipOp::Intersect, true);
         // Neutral background across the whole content box.
         canvas.draw_rect(&rect.to_skia().clone(), &fill_paint(CANVAS_BG));
 
         let sc = scene(&snap, f64::from(rect.width), f64::from(rect.height));
-        for tile in &sc.tiles {
+        for i in displays_canvas::stacked(&snap.enabled, snap.selected) {
+            let tile = &sc.tiles[i];
             let r = UiRect::new(
                 rect.x + tile.rect.x as f32,
                 rect.y + tile.rect.y as f32,
@@ -274,6 +275,7 @@ pub fn draw(
                 ink,
             );
         }
+        canvas.restore_to_count(save);
     }
 }
 
@@ -306,80 +308,74 @@ pub fn view(m: &SettingsModel) -> UiView<Msg> {
 /// re-selected and switched back on (state.rs finding #10). A miss clears the
 /// drag and leaves the selection alone (contract §2.8).
 pub fn drag_began(st: &mut DisplaysState, x: f64, y: f64) {
-    let (idxs, rects, _enabled) = state::all_rects(st);
-    let view = displays_canvas::compute_view(&rects, CANVAS_W, CANVAS_H, state::CANVAS_MARGIN);
-    st.view = view;
-    match displays_canvas::hit_test(&rects, &view, x, y) {
-        Some(slot) => {
-            let Some(&head) = idxs.get(slot) else {
-                st.drag = None;
-                return;
-            };
-            let start = st
-                .edits
-                .get(head)
-                .and_then(|e| e.position)
-                .unwrap_or((0, 0));
-            st.selected = Some(head);
-            st.drag = Some(state::Drag {
-                head,
-                origin: (x, y),
-                start,
-            });
-        }
-        None => st.drag = None,
-    }
+    let (rects, enabled) = state::all_rects(st);
+    st.view = displays_canvas::compute_view(&rects, CANVAS_W, CANVAS_H, state::CANVAS_MARGIN);
+    st.drag = None;
+    let stacked = displays_canvas::stacked(&enabled, st.selected);
+    let Some(head) = displays_canvas::hit_test(&rects, &stacked, &st.view, x, y) else {
+        return;
+    };
+    st.selected = Some(head);
+    // One that is off has no place to change.
+    st.drag = enabled[head].then(|| state::Drag {
+        head,
+        origin: (x, y),
+        start: (rects[head].x as i32, rects[head].y as i32),
+        before: st.wishes.clone(),
+        at: None,
+    });
 }
 
 /// Continue a drag at canvas point `(x, y)`.
 ///
 /// The canvas delta from the press point becomes a layout delta through the
-/// published view; the dragged head's own rectangle (which may be a disabled
-/// head's placeholder) gives the width and height `snap` needs; the snap targets
-/// are the *other* enabled heads plus the origin.
+/// view that was published at the press, which stays for as long as the drag, as the paint
+/// has it: one that followed the drag would have the head run away from the pointer.
 pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
-    let Some(drag) = st.drag else {
+    let Some(drag) = st.drag.clone() else {
         return;
     };
-    // A `HeadsChanged` mid-drag replaces `heads`/`edits` and clears `drag`, but
+    // A `HeadsChanged` mid-drag replaces `heads` and clears `drag`, but
     // guard the cached index anyway: a stale drag bails rather than indexing
     // out of bounds (state.rs finding #2).
-    if drag.head >= st.edits.len() {
+    if drag.head >= st.heads.len() {
         st.drag = None;
         return;
     }
-    // `draw()` recomputes a fresh view from the live edits every frame, so the
-    // drag maths must read the latest view too — otherwise a moved head drifts
-    // out from under the cursor in multi-head layouts (a regression from the
-    // GTK page, which read the latest view). Recompute and republish `st.view`
-    // from the current edits before taking the delta, matching the
-    // draw-then-drag ordering.
-    let (_idxs, rects, _enabled) = state::all_rects(st);
-    st.view = displays_canvas::compute_view(&rects, CANVAS_W, CANVAS_H, state::CANVAS_MARGIN);
-    let (dx, dy) = st
-        .view
-        .canvas_delta_to_layout(x - drag.origin.0, y - drag.origin.1);
-    let (aidxs, arects, _enabled) = state::all_rects(st);
-    let size = aidxs
-        .iter()
-        .position(|&i| i == drag.head)
-        .map_or((0.0, 0.0), |slot| (arects[slot].w, arects[slot].h));
-    let candidate = Rect::new(
-        f64::from(drag.start.0) + dx,
-        f64::from(drag.start.1) + dy,
-        size.0,
-        size.1,
-    );
-    let (eidxs, erects) = state::enabled_rects(st);
-    let others: Vec<Rect> = eidxs
-        .iter()
-        .zip(erects.iter())
-        .filter(|&(&i, _)| i != drag.head)
-        .map(|(_, r)| *r)
-        .collect();
-    let (nx, ny) = displays_canvas::snap(candidate, &others, state::SNAP_THRESHOLD);
-    st.edits[drag.head].position = Some((nx, ny));
-    st.dirty = true;
+    let (rects, enabled) = state::all_rects(st);
+    let at = |x: f64, y: f64| {
+        let by = (x - drag.origin.0, y - drag.origin.1);
+        let (dx, dy) = st.view.canvas_delta_to_layout(by.0, by.1);
+        Rect {
+            x: f64::from(drag.start.0) + dx,
+            y: f64::from(drag.start.1) + dy,
+            ..rects[drag.head]
+        }
+    };
+    let candidate = at(x, y);
+    // The pointer may leave the canvas, and what is painted may not.
+    let painted = at(x.clamp(0.0, CANVAS_W), y.clamp(0.0, CANVAS_H));
+    // A click alone places nothing, and a drag that ends where it began takes it back.
+    let is_drag =
+        enabled[drag.head] && (x - drag.origin.0).hypot(y - drag.origin.1) > state::DRAG_THRESHOLD;
+    // Nothing else of the wishes: the keys go on to the controls during a drag.
+    let name = &st.heads[drag.head].name;
+    let before = drag.before.heads.get(name);
+    if let Some(wish) = st.wishes.heads.get_mut(name) {
+        wish.place = before.and_then(|wish| wish.place);
+        if before.is_none() && *wish == state::Wish::default() {
+            st.wishes.heads.remove(name);
+        }
+    }
+    st.wishes.placed = drag.before.placed;
+    st.wishes.seen = drag.before.seen;
+    if let Some(now) = &mut st.drag {
+        now.at = is_drag.then_some(painted);
+    }
+    let at = state::beside(st, drag.head, (candidate.x, candidate.y));
+    if let Some(at) = at.filter(|at| is_drag && *at != drag.start) {
+        state::place(st, drag.head, at);
+    }
 }
 
 /// End a drag at canvas point `(x, y)`: one last fold, then the drag is gone.
@@ -396,12 +392,11 @@ mod tests {
     use super::*;
     use crate::outputs::ModeRequest;
     use crate::pages::displays::fixtures::head;
-    use crate::pages::displays::state::{DisplaysState, baseline_edit};
+    use crate::pages::displays::state::DisplaysState;
 
-    /// A state with `heads`, baseline edits, and `selected` selected.
+    /// A state with `heads`, and `selected` selected.
     fn state_of(heads: Vec<crate::outputs::Head>, selected: Option<usize>) -> DisplaysState {
         let mut st = DisplaysState::new();
-        st.edits = heads.iter().map(baseline_edit).collect();
         st.heads = heads;
         st.selected = selected;
         st
@@ -437,8 +432,8 @@ mod tests {
     #[test]
     fn a_scaled_heads_detail_is_its_mode_not_its_logical_size() {
         let mut st = state_of(vec![head("DP-1", 3840, 2160, 0, 0, true)], Some(0));
-        st.edits[0].scale = Some(2.0);
-        st.edits[0].mode = Some(ModeRequest {
+        st.wish(0).scale = Some(2.0);
+        st.wish(0).mode = Some(ModeRequest {
             width: 3840,
             height: 2160,
             refresh_mhz: 60_000,
@@ -578,6 +573,81 @@ mod tests {
         (r.x + r.w / 2.0, r.y + r.h / 2.0)
     }
 
+    /// What `st` paints on a canvas of `CANVAS_W` x `CANVAS_H` at (20, 20), with 20 px around it.
+    fn painted(st: &DisplaysState) -> skia_rs_safe::canvas::Surface {
+        use icedtea_ui::css::computed::ResolveEnv;
+        let sheet = icedtea_ui::css::cascade::CompiledSheet::compile("");
+        let env = ResolveEnv::default();
+        let mut fonts = icedtea_ui::text::FontDatabase::probe_only();
+        let mut images = icedtea_ui::paint::ImageCache::new();
+        let mut icons = icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", Vec::new());
+        let mut cx = PaintCx {
+            env: &env,
+            colors: &sheet.colors,
+            fonts: &mut fonts,
+            images: &mut images,
+            icons: &mut icons,
+            text: None,
+        };
+        let size = (CANVAS_W as i32 + 40, CANVAS_H as i32 + 40);
+        let mut surface = skia_rs_safe::canvas::Surface::new_raster_n32_premul(size.0, size.1)
+            .expect("a surface");
+        let area = UiRect::new(20.0, 20.0, CANVAS_W as f32, CANVAS_H as f32);
+        draw(DisplaysSnapshot::of(st))(&mut surface.canvas(), area, &mut cx);
+        surface
+    }
+
+    /// Whoever is seen where two are on each other is hit there: the selected one, else one that
+    /// is on. One that is dragged out of the canvas is painted no further than that.
+    // Mutation checks: hit by the order of the list; have one that is off above one that is on;
+    // do not clip.
+    #[test]
+    fn what_is_painted_on_top_is_hit_and_nothing_is_painted_outside() {
+        let on = |name, enabled| head(name, 1920, 1080, 0, 0, enabled);
+        let heads = vec![on("DP-1", true), on("DP-2", true)];
+        for selected in 0..2 {
+            let mut st = state_of(heads.clone(), Some(selected));
+            let (x, y) = tile_centre(&st, 0);
+            drag_began(&mut st, x, y);
+            assert_eq!(st.selected, Some(selected));
+        }
+        // The left edge of the second one is in the middle of the first one, and is not seen where
+        // that is selected.
+        let beside = [heads[0].clone(), head("DP-2", 1920, 1080, 960, 0, true)];
+        let shows_edge = |selected| {
+            let st = state_of(beside.to_vec(), Some(selected));
+            let (x, y) = tile_centre(&st, 0);
+            let surface = painted(&st);
+            let (x, y) = (x.round() as i32 + 20, y as i32 + 50);
+            let row = (x - 5..x + 5).map(|x| surface.pixel_buffer().get_pixel(x, y));
+            let row: Vec<_> = row.collect();
+            row.iter().any(|pixel| *pixel != row[0])
+        };
+        assert!(!shows_edge(0) && shows_edge(1));
+        let snap = [true, false];
+        assert_eq!(displays_canvas::stacked(&snap, None), [1, 0]);
+        assert_eq!(displays_canvas::stacked(&snap, Some(1)), [0, 1]);
+
+        let mut st = state_of(
+            vec![on("DP-1", true), head("DP-2", 1920, 1080, 1920, 0, true)],
+            None,
+        );
+        let (x, y) = tile_centre(&st, 1);
+        drag_began(&mut st, x, y);
+        dragged(&mut st, CANVAS_W + 50.0, CANVAS_H + 50.0);
+        let surface = painted(&st);
+        let is_clear = |x: i32, y: i32| {
+            let pixel = surface.pixel_buffer().get_pixel(x, y);
+            pixel.is_some_and(|color| color.alpha() == 0)
+        };
+        let right = CANVAS_W as i32 + 19;
+        let bottom = CANVAS_H as i32 + 19;
+        assert!(!is_clear(right, bottom));
+        assert!(
+            (0..20).all(|by| is_clear(right + 1 + by, bottom) && is_clear(right, bottom + 1 + by))
+        );
+    }
+
     /// Contract §2.8: "on a miss clear `drag` (selection is left alone)".
     ///
     /// Mutation check: make the miss branch `st.selected = None`; this fails.
@@ -589,7 +659,7 @@ mod tests {
         drag_began(&mut st, 0.0, 0.0);
         assert_eq!(st.selected, Some(0), "a miss must not clear the selection");
         assert!(st.drag.is_none(), "a miss must not start a drag");
-        assert!(!st.dirty, "a miss must not dirty the page");
+        assert!(!state::is_edited(&st), "a miss must not dirty the page");
     }
 
     /// Mutation check: pass an empty `others` slice to `snap`; the head lands
@@ -605,8 +675,8 @@ mod tests {
         );
         let (cx, cy) = tile_centre(&st, 1);
         drag_began(&mut st, cx, cy);
-        assert_eq!(st.drag.map(|d| d.head), Some(1));
-        assert_eq!(st.drag.map(|d| d.start), Some((4000, 0)));
+        assert_eq!(st.drag.as_ref().map(|d| d.head), Some(1));
+        assert_eq!(st.drag.as_ref().map(|d| d.start), Some((4000, 0)));
 
         // Drag left by exactly the canvas distance that is 2080 layout px,
         // putting the head's left edge at 1920 — the neighbour's right edge.
@@ -614,11 +684,11 @@ mod tests {
         let dx_canvas = -2080.0 * view.scale;
         dragged(&mut st, cx + dx_canvas, cy);
         assert_eq!(
-            st.edits[1].position,
+            state::edits(&st)[1].position,
             Some((1920, 0)),
             "the head must snap flush against DP-1's right edge"
         );
-        assert!(st.dirty, "a move dirties the page");
+        assert!(state::is_edited(&st), "a move dirties the page");
     }
 
     /// Contract §2.8 / M5-D5 §3: a `PointerUp` outside the node still arrives
@@ -637,10 +707,9 @@ mod tests {
         assert!(st.drag.is_none(), "the release must end the drag");
     }
 
-    /// A drag whose head vanished mid-gesture (a hotplug clears `heads` and
-    /// `edits`) must bail, not index out of bounds.
+    /// A drag whose head vanished mid-gesture (a hotplug clears `heads`) must bail, not index out of bounds.
     ///
-    /// Mutation check: drop the `drag.head >= st.edits.len()` guard in
+    /// Mutation check: drop the `drag.head >= st.heads.len()` guard in
     /// `dragged`; this panics instead of failing. Restore.
     #[test]
     fn a_drag_whose_head_disappeared_is_dropped_not_indexed() {
@@ -648,7 +717,6 @@ mod tests {
         let (cx, cy) = tile_centre(&st, 0);
         drag_began(&mut st, cx, cy);
         st.heads.clear();
-        st.edits.clear();
         dragged(&mut st, cx + 40.0, cy);
         assert!(st.drag.is_none(), "a stale drag must be dropped");
     }

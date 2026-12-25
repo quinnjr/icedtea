@@ -12,12 +12,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use icedtea_registry::bus::connect;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
+use crate::compositor_reload::bus_at;
 
 /// The portal's well-known bus name.
 pub const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
@@ -112,6 +114,9 @@ pub enum PortalOutcome {
     Chosen(PathBuf),
     /// The user dismissed the chooser. Nothing is wrong with the portal.
     Cancelled,
+    /// It ended some other way: the user closed it, or it did not get to open. The portal does
+    /// not say which.
+    Ended,
     /// The portal is absent, wedged, or answered with something unusable.
     /// The message is what the status line shows.
     Failed(String),
@@ -120,8 +125,9 @@ pub enum PortalOutcome {
 /// Turn one `org.freedesktop.portal.Request.Response` body into an outcome.
 ///
 /// `response` is `0` for success, `1` for "the user cancelled" and `2` for
-/// "ended some other way" (which is also what our own `Request.Close` on a
-/// timeout produces — a wedged portal, so a failure).
+/// "ended some other way". The latter is what the GTK portal answers when its
+/// dialog is dismissed with Escape or closed, and also what comes of a chooser
+/// that crashed. So it is no reason to take the button away, nor a cancellation.
 #[must_use]
 pub fn response_to_outcome(
     response: u32,
@@ -130,11 +136,7 @@ pub fn response_to_outcome(
     match response {
         0 => {}
         1 => return PortalOutcome::Cancelled,
-        other => {
-            return PortalOutcome::Failed(format!(
-                "The file portal ended the request (code {other})"
-            ));
-        }
+        _ => return PortalOutcome::Ended,
     }
     let uris = results
         .get("uris")
@@ -170,16 +172,6 @@ pub enum PortalRequest {
 /// instead of a Browse button that never comes back.
 pub const PORTAL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long the worker waits for a session bus to hand it a connection.
-///
-/// `Connection::session()` is blocking with no deadline of its own: a bus
-/// socket that accepts and then never authenticates parked the sole worker
-/// thread forever, and every later Browse click vanished with no `Msg` at
-/// all — exactly the hang `await_response`'s own doc claims was fixed.
-/// The connect runs on a helper thread and this is how long its answer is
-/// waited for.
-pub const PORTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// The deadline zbus itself puts on every method call this worker makes —
 /// `OpenFile` and the post-timeout `Request.Close`, both of which were
 /// unbounded (zbus 5's `method_timeout` is `None` unless asked for).
@@ -192,7 +184,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 ///
 /// Per request: run the whole `OpenFile` exchange, then send exactly one of
 /// [`Msg::WallpaperChosen`], [`Msg::WallpaperPickerCancelled`] (amendment
-/// P2-D16) or [`Msg::WallpaperPickerFailed`]. A send error means the app
+/// P2-D16), [`Msg::WallpaperPickerEnded`] or [`Msg::WallpaperPickerFailed`]. A send error means the app
 /// exited, and the thread returns.
 ///
 /// **Superseding.** A request found waiting behind another is the one the
@@ -238,6 +230,7 @@ pub fn spawn_on_bus(
                 let msg = match open_file(current.as_deref(), address.as_deref()) {
                     PortalOutcome::Chosen(path) => Msg::WallpaperChosen(path),
                     PortalOutcome::Cancelled => Msg::WallpaperPickerCancelled,
+                    PortalOutcome::Ended => Msg::WallpaperPickerEnded,
                     PortalOutcome::Failed(reason) => Msg::WallpaperPickerFailed(reason),
                 };
                 if tx.send(msg).is_err() {
@@ -247,33 +240,6 @@ pub fn spawn_on_bus(
         })
         .map_err(|err| tracing::warn!(%err, "no file-portal worker thread"))
         .ok()
-}
-
-/// A bus connection with a deadline on the connect *and* on every method call
-/// made through it.
-///
-/// The connect runs on its own short-lived thread because zbus offers no
-/// deadline for it; on expiry this returns and the helper is abandoned to
-/// finish or fail on its own, holding nothing the worker loop needs.
-fn connect(address: Option<&str>) -> Result<Connection, String> {
-    let address = address.map(str::to_owned);
-    let (tx, rx) = crossbeam_channel::bounded::<Result<Connection, String>>(1);
-    let spawned = std::thread::Builder::new()
-        .name("settings-portal-connect".to_string())
-        .spawn(move || {
-            let built = match address {
-                Some(address) => zbus::blocking::connection::Builder::address(address.as_str()),
-                None => zbus::blocking::connection::Builder::session(),
-            }
-            .and_then(|builder| builder.method_timeout(PORTAL_CALL_TIMEOUT).build())
-            .map_err(|err| format!("No session bus for the file portal: {err}"));
-            let _ = tx.send(built);
-        });
-    if let Err(err) = spawned {
-        return Err(format!("Cannot reach the file portal: {err}"));
-    }
-    rx.recv_timeout(PORTAL_CONNECT_TIMEOUT)
-        .unwrap_or_else(|_| Err("The session bus did not answer".to_string()))
 }
 
 /// The whole exchange, blocking, on the worker thread.
@@ -293,7 +259,9 @@ fn open_file_inner(
     current: Option<&std::path::Path>,
     address: Option<&str>,
 ) -> Result<PortalOutcome, String> {
-    let conn = connect(address)?;
+    let conn = bus_at(address)
+        .and_then(|bus| connect(bus, PORTAL_CALL_TIMEOUT))
+        .map_err(|err| format!("No session bus for the file portal: {err}"))?;
     let unique = conn
         .unique_name()
         .map(|n| n.as_str().to_string())
@@ -427,10 +395,17 @@ fn await_response(signals: MessageIterator, conn: &Connection, path: &str) -> Po
             // three for the life of the process. Each request builds its own
             // connection, so nothing else is closed with it.
             let _ = conn.clone().close();
-            answer.unwrap_or(PortalOutcome::Failed(
-                "The file portal did not answer".to_string(),
-            ))
+            after_close(answer.ok())
         }
+    }
+}
+
+/// What an answer is that came once the request was closed: one that says no more than that it
+/// ended is the answer to that.
+fn after_close(answer: Option<PortalOutcome>) -> PortalOutcome {
+    match answer {
+        Some(outcome @ (PortalOutcome::Chosen(_) | PortalOutcome::Failed(_))) => outcome,
+        _ => PortalOutcome::Failed("The file portal did not answer".to_string()),
     }
 }
 
@@ -494,17 +469,32 @@ mod tests {
 
     /// A cancel is its own outcome, not a failure.
     ///
-    /// Mutation check: map `1` to `PortalOutcome::Failed` (what this code did
-    /// before amendment P2-D16) and the first assertion fails. Restore.
+    /// Mutation check: map `1` or `2` to `PortalOutcome::Failed`, or to the
+    /// other's, and an assertion fails. Restore.
     #[test]
-    fn a_cancelled_response_is_its_own_outcome_and_a_closed_request_is_a_failure() {
-        assert_eq!(
-            response_to_outcome(1, &results(vec![])),
-            PortalOutcome::Cancelled,
-            "pressing Escape in a working chooser must not latch Browse off"
-        );
-        let err = failure(response_to_outcome(2, &results(vec![])));
-        assert!(!err.is_empty());
+    fn a_cancelled_or_closed_request_is_its_own_outcome() {
+        for (response, outcome) in [(1, PortalOutcome::Cancelled), (2, PortalOutcome::Ended)] {
+            assert_eq!(
+                response_to_outcome(response, &results(vec![])),
+                outcome,
+                "pressing Escape in a working chooser must not latch Browse off"
+            );
+        }
+    }
+
+    /// Nobody has cancelled what was closed for want of an answer.
+    // Mutation check: pass on whatever comes.
+    #[test]
+    fn a_portal_that_does_not_answer_in_time_has_failed() {
+        for answer in [
+            None,
+            Some(PortalOutcome::Cancelled),
+            Some(PortalOutcome::Ended),
+        ] {
+            assert!(failure(after_close(answer)).contains("did not answer"));
+        }
+        let late = PortalOutcome::Chosen(PathBuf::from("/tmp/one.png"));
+        assert_eq!(after_close(Some(late.clone())), late);
     }
 
     #[test]

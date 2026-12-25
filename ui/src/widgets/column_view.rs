@@ -60,11 +60,13 @@ use std::time::Duration;
 
 use crate::css::node::Node;
 use crate::layout::LayoutTree;
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::list_view::ListViewC;
 use crate::widgets::types::{ItemFactory, SortOrder, Sorter};
-use crate::widgets::{Universal, local_rect, props_of};
+use crate::widgets::{
+    Universal, focus_on_press, is_for_child, local_rect, pressed_inside, props_of, shift_event,
+};
 
 /// One column's identity, geometry and behaviour.
 pub struct ColumnState {
@@ -180,18 +182,23 @@ impl ColumnViewC {
         (column, next)
     }
 
+    /// Whether the header shows `column` as the sorted one, as a click made it, by
+    /// an order this widget has. Without a sorter of its own the application may
+    /// have another one, and sort by that when it is told of the click.
+    fn says_sorted(&self, column: usize) -> bool {
+        let columns = self.columns.borrow();
+        let column = columns.get(column).filter(|c| c.sorter.is_some());
+        column.is_some_and(|column| {
+            let classes = column.node.classes();
+            let mut classes = classes.iter().map(|class| class.as_str());
+            classes.any(|class| matches!(class, "ascending" | "descending"))
+        })
+    }
+
     /// Re-sort the embedded list's model by `column`'s comparator (falling
     /// back to [`Sorter::by_label`] when the column has none of its own --
     /// GTK still lets a click sort an otherwise-plain column by its cell
     /// text), reversing it for [`SortOrder::Descending`].
-    ///
-    /// Only reassigns `self.list.model`: `ListViewC` keeps its last-known
-    /// viewport private (no accessor this controller can re-derive a
-    /// `rebind` call from), so the pooled rows already on screen pick up the
-    /// new order on the embedded list's own next scroll/`set_metrics` call
-    /// rather than this one repainting them immediately -- the same
-    /// "metrics not known yet" gap `ListViewC::build`'s own module doc
-    /// describes for a widget's very first frame.
     fn apply_sort(&mut self, column: usize, order: SortOrder) {
         let sorter = self
             .columns
@@ -204,7 +211,7 @@ impl ColumnViewC {
         if order == SortOrder::Descending {
             items.reverse();
         }
-        self.list.model = items.into();
+        self.list.set_model(items.into());
     }
 
     // -- Test/headless hooks. --
@@ -302,19 +309,25 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
                 let column = self.sort.map_or(0, |(c, _)| c);
                 self.sort = Some((column, order));
             }
-            PropName::Model | PropName::ItemFactory => {
-                // The embedded list owns `Model`; its own `ItemFactory`
-                // stays `label_only` (module doc), so only `Model` forwards.
-                if name == PropName::Model {
-                    <ListViewC as Controller<Msg>>::set_prop(
-                        &mut self.list,
-                        &self.list_node,
-                        PropName::Model,
-                        value,
-                        cx,
-                    );
+            // The embedded list has the rows. Its `ItemFactory` stays
+            // `label_only` (module doc).
+            PropName::Model | PropName::SelectionMode => {
+                <ListViewC as Controller<Msg>>::set_prop(
+                    &mut self.list,
+                    &self.list_node,
+                    name,
+                    value,
+                    cx,
+                );
+                // As the header says they are.
+                if name == PropName::Model
+                    && let Some((column, order)) = self.sort
+                    && self.says_sorted(column)
+                {
+                    self.apply_sort(column, order);
                 }
             }
+            PropName::ItemFactory => {}
             other => {
                 self.universal.apply(node, Kind::ColumnView, other, value);
             }
@@ -325,8 +338,29 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
         self.drag.is_some() || <ListViewC as Controller<Msg>>::is_dragging(&self.list)
     }
 
+    /// A column has its own node and controller, which would take the press.
+    /// What is not on the header, or on a button in it, `on_event` leaves alone.
+    fn captures(&self, ev: &Event) -> bool {
+        match ev {
+            Event::PointerDown { .. } => true,
+            Event::PointerMotion { .. } | Event::PointerUp { .. } => self.drag.is_some(),
+            _ => false,
+        }
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if cx.phase == Phase::Capture
+            && let Event::PointerDown { local, .. } = ev
+            && (self.column_at(cx.tree, *local).is_none()
+                || pressed_inside(cx.tree, cx.node, &self.header, *local))
+        {
+            return Vec::new();
+        }
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         const EDGE: f32 = 4.0;
+        focus_on_press(ev, cx);
         let mut out = Vec::new();
         match ev {
             Event::PointerDown { button, local, .. }
@@ -377,11 +411,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
             }
             _ => {}
         }
-        <ListViewC as Controller<Msg>>::on_event(&mut self.list, ev, cx)
+        if cx.phase == Phase::Capture {
+            return out;
+        }
+        // The rows are below the header.
+        let below = local_rect(cx.tree, &self.node, &self.list_node);
+        let ev = below.map_or_else(|| ev.clone(), |rect| shift_event(ev, rect));
+        <ListViewC as Controller<Msg>>::on_event(&mut self.list, &ev, cx)
     }
 
     fn tick(&mut self, now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         <ListViewC as Controller<Msg>>::tick(&mut self.list, now, cx)
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<crate::layout::Rect> {
+        <ListViewC as Controller<Msg>>::focus_ring(&self.list, alloc)
     }
 
     fn next_deadline(&self, now: Duration) -> Option<Duration> {
@@ -398,7 +442,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
 mod tests {
     use crate::view::{Event, EventKind, Handler, Kind, Props};
     use crate::widgets::column_view::ColumnViewC;
-    use crate::widgets::types::SortOrder;
+    use crate::widgets::types::{SortOrder, Sorter};
     use crate::widgets::{Headless, build_widget, matches_fixture};
 
     #[test]
@@ -481,5 +525,47 @@ mod tests {
             ColumnViewC::sort_of(&*built.controller),
             Some((1, SortOrder::Descending))
         );
+    }
+
+    /// Mutation check: leave the rows as they come, or sort them by an order that
+    /// only the application has shown, or that it may have another one for.
+    #[test]
+    fn new_rows_are_in_the_order_the_header_shows() {
+        use crate::view::{ListItem, Prop, PropName};
+        let mut props = Props::default();
+        props.set(PropName::SortColumn, Prop::Int(0));
+        let built = build_widget::<()>(Kind::ColumnView, &props);
+        let (mut c, mut hx) = (built.controller, Headless::new());
+        for (clicks, sorter, want) in [
+            (0, true, "bca"),
+            (1, true, "cba"),
+            (1, true, "abc"),
+            (1, false, "bca"),
+        ] {
+            let any: &dyn std::any::Any = c.as_ref();
+            let me = any.downcast_ref::<ColumnViewC>().expect("a column view");
+            me.columns.borrow_mut()[0].sorter = sorter.then(Sorter::by_label);
+            hx.place_columns(&built.node, 120.0);
+            for _ in 0..clicks {
+                let press = Event::PointerDown {
+                    button: 0x110,
+                    local: (10.0, 5.0),
+                    serial: 1,
+                };
+                c.on_event(&press, &mut hx.event_cx(&built.node));
+            }
+            let items = (0..).zip(["b", "c", "a"]).map(|(id, text)| ListItem {
+                id,
+                text: text.into(),
+                subtitle: None,
+                icon: None,
+            });
+            let model = Prop::Items(items.collect());
+            c.set_prop(&built.node, PropName::Model, &model, &mut hx.cx());
+            let any: &dyn std::any::Any = c.as_ref();
+            let me = any.downcast_ref::<ColumnViewC>().expect("a column view");
+            let rows: String = me.list.model.iter().map(|item| &*item.text).collect();
+            assert_eq!(rows, want);
+        }
     }
 }

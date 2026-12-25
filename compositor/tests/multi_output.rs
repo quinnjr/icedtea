@@ -55,6 +55,8 @@ const CAP_GUARD_RUN_MS: u64 = 1000;
 fn ensure_headless_env() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        // Where its clients look for a socket. It asks for one output.
+        let _ = icedtea_harness::runtime_dir();
         // SAFETY (icedtea unsafe exception (c)): `Once::call_once` above
         // guarantees this closure runs on exactly one thread and that every
         // other thread calling `ensure_headless_env` blocks until it
@@ -103,7 +105,8 @@ fn a_second_headless_output_is_tracked_with_a_layout_box() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -124,7 +127,10 @@ fn a_second_headless_output_is_tracked_with_a_layout_box() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BOOT_SETTLE_MS));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -191,7 +197,8 @@ fn sync_wallpaper_nodes_removes_a_node_for_an_output_that_is_gone() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -210,7 +217,10 @@ fn sync_wallpaper_nodes_removes_a_node_for_an_output_that_is_gone() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BOOT_SETTLE_MS));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -305,7 +315,8 @@ fn a_disabled_output_can_be_re_enabled_within_a_session() {
     state.registry = Some(direct_registry(&tmp));
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -323,7 +334,10 @@ fn a_disabled_output_can_be_re_enabled_within_a_session() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BOOT_SETTLE_MS));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -411,7 +425,8 @@ fn output_commit_and_precommit_are_observed_per_output() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -429,7 +444,10 @@ fn output_commit_and_precommit_are_observed_per_output() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(LONG_BACKSTOP_MS));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -510,7 +528,8 @@ fn disabling_every_output_keeps_at_least_one_active() {
     state.registry = Some(direct_registry(&tmp));
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -529,7 +548,10 @@ fn disabling_every_output_keeps_at_least_one_active() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BOOT_SETTLE_MS));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -560,6 +582,7 @@ fn disabling_every_output_keeps_at_least_one_active() {
     // 0x0 mode; persisting that would flip the record to disabled and wipe the
     // saved mode -- which the next boot would then force-enable at preferred,
     // losing everything.
+    state.config.displays.retain(|saved| saved.name != name_b);
     state
         .config
         .displays
@@ -569,8 +592,7 @@ fn disabling_every_output_keeps_at_least_one_active() {
             width: 2560,
             height: 1440,
             refresh_mhz: 144_000,
-            x: 100,
-            y: 0,
+            place: Some((100, 0)),
             scale: 1.5,
             transform: 3,
         });
@@ -621,7 +643,8 @@ fn disabling_every_output_keeps_at_least_one_active() {
         "the saved transform must survive a refused disable"
     );
     assert_eq!(
-        saved.x, 100,
+        saved.place,
+        Some((100, 0)),
         "the saved position must survive a refused disable"
     );
 
@@ -655,7 +678,8 @@ fn output_commit_order_precommit_precedes_commit() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -674,7 +698,10 @@ fn output_commit_order_precommit_precedes_commit() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(LONG_BACKSTOP_MS));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -795,7 +822,8 @@ fn output_damage_roundtrip_frame_commits_after_damage() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -832,7 +860,10 @@ fn output_damage_roundtrip_frame_commits_after_damage() {
         icedtea_compositor::backend::wake(&stim_wake);
         // Settle: the kicked frame recommits and the damage is delivered.
         std::thread::sleep(std::time::Duration::from_millis(DAMAGE_SETTLE_MS));
-        let _ = stim_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = stim_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&stim_wake);
     });
 
@@ -952,7 +983,8 @@ fn output_request_state_roundtrip_records_staged_mask() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -984,7 +1016,10 @@ fn output_request_state_roundtrip_records_staged_mask() {
         // Settle: the kicked frame emits, and the deferred
         // `OutputStateRequested` event is delivered.
         std::thread::sleep(std::time::Duration::from_millis(DAMAGE_SETTLE_MS));
-        let _ = stim_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = stim_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&stim_wake);
     });
 
@@ -1050,28 +1085,13 @@ fn output_request_state_roundtrip_records_staged_mask() {
     );
 }
 
-/// Task 8 step 2 (wlr 0.20.34 wire-up): powering an output Off drops it from
-/// the active set and powering it back On rehydrates it -- the
-/// `output_power_mode_requested` disable/enable round trip.
+/// Powering an output off drops it from the active set.
 ///
-/// Driven by direct handler invocation on `State` after the loop stops
-/// (same shape as the `output_configuration_applied` disable/re-enable
-/// test above): the `wlr` crate exposes no synthetic emission path for the
-/// power signal -- `Output::send_request_state` proves the request path
-/// needs no client, but there is no `send_power_mode` analogue; the signal
-/// behind `output_power_mode_requested` (`on_output_power_set_mode` in the
-/// crate's `backend.rs`) fires only on a real
-/// `zwlr_output_power_v1.set_mode` client request. The e2e remainder is a
-/// protocol-client `set_mode` round trip -- e2e-only (icedtea harness -- no
-/// wlr milestone, the gap is environmental, not API). What this pins is the
-/// handler code itself, with a live runtime so layout-box lookup and the
-/// settle sequence run for real.
-///
-/// `disabled_outputs` is private, so the externally observable proxy stands
-/// in: 2 active -> Off one -> exactly 1 active (the victim's connector name
-/// gone) -> On the same id -> 2 active with the name set restored.
+/// Driven by direct handler invocation on `State` after the loop stops, where no
+/// output can be reached to be lit again. `lock_survives.rs` has the whole cycle,
+/// by a client.
 #[test]
-fn output_power_cycle_disables_then_reenables() {
+fn an_output_that_is_powered_off_leaves_the_active_set() {
     let boot = boot_lock();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
@@ -1086,7 +1106,8 @@ fn output_power_cycle_disables_then_reenables() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -1106,7 +1127,10 @@ fn output_power_cycle_disables_then_reenables() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(LONG_BACKSTOP_MS));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -1152,23 +1176,6 @@ fn output_power_cycle_disables_then_reenables() {
         names_after_off.iter().all(|n| names_before.contains(n)),
         "the survivor keeps its connector name, got {names_after_off:?}"
     );
-
-    // Power On the same id: mirrors the re-enable path via
-    // `take_disabled_output` by connector name.
-    state.output_power_mode_requested(victim, wlr::PowerMode::On);
-    assert_eq!(
-        state.outputs.len(),
-        2,
-        "the powered-on output rejoined the active set"
-    );
-    let mut names_after_on: Vec<String> = state.outputs.values().map(|o| o.name.clone()).collect();
-    names_after_on.sort();
-    let mut names_sorted = names_before.clone();
-    names_sorted.sort();
-    assert_eq!(
-        names_after_on, names_sorted,
-        "the connector-name set is restored after the power cycle"
-    );
 }
 
 /// Cap proof (review): `commit_log` and `damage_log` are newest-wins capped
@@ -1200,7 +1207,8 @@ fn commit_and_damage_logs_stay_bounded_over_a_long_run() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -1218,7 +1226,10 @@ fn commit_and_damage_logs_stay_bounded_over_a_long_run() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(CAP_GUARD_RUN_MS));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -1247,4 +1258,251 @@ fn commit_and_damage_logs_stay_bounded_over_a_long_run() {
         "damage_log must stay capped at 64 entries, got {}",
         state.damage_log.len()
     );
+}
+
+/// The model has the scale that the output is lit with again, for X11 clients and
+/// titles.
+#[test]
+fn an_output_that_is_powered_off_and_on_keeps_its_scale_in_the_model() {
+    let boot = boot_lock();
+    let display = wlr::Display::new().expect("display");
+    let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
+    let runtime = wlr::Runtime::new().expect("runtime");
+    runtime.init_graphics(&display, &backend).expect("graphics");
+    runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
+    runtime.create_seat(&display, "seat0").expect("seat0");
+    runtime.create_power_manager(&display).expect("power");
+    let socket = display.add_socket_auto().expect("socket");
+    drop(boot);
+
+    let mut config = icedtea_registry_schema::default_config();
+    config.displays = vec![icedtea_registry_schema::displays::DisplayConfig {
+        name: "HEADLESS-1".to_string(),
+        enabled: true,
+        width: 0,
+        height: 0,
+        refresh_mhz: 0,
+        place: Some((0, 0)),
+        scale: 2.0,
+        transform: 0,
+    }];
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut state = State::new(config, tx);
+    state.wayland.attach(runtime.clone());
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    state.set_command_receiver(cmd_rx);
+    let (cmd_wake_write, cmd_wake_id) =
+        icedtea_compositor::backend::wake_source(&runtime).expect("cmd wake source");
+    state.set_cmd_wake_source(cmd_wake_id);
+    let client = std::thread::spawn(move || {
+        let switched = std::panic::catch_unwind(|| {
+            let mut power = icedtea_harness::OutputPowerClient::spawn(&socket, "HEADLESS-1");
+            power.set(false);
+            power.set(true);
+        });
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
+        icedtea_compositor::backend::wake(&cmd_wake_write);
+        switched.is_ok()
+    });
+    backend
+        .run_all(&display, &mut state, &runtime, wlr::Until::Stop)
+        .expect("run_all");
+    assert!(client.join().expect("client"), "it was switched off and on");
+    let mut outputs = state.outputs.values();
+    let output = outputs.find(|output| output.name == "HEADLESS-1");
+    assert_eq!(output.expect("it is back").scale, 2.0);
+}
+
+/// The user disabled both outputs. One is on for as long as there is no other, and
+/// no longer, unless they change something of it.
+#[test]
+fn a_disabled_output_stands_in_while_there_is_no_other() {
+    use icedtea_harness::{OutputChange, OutputManagerClient};
+    for is_changed in [false, true] {
+        let guard = boot_lock();
+        let compositor = icedtea_harness::Compositor::spawn_with(|state| {
+            // Their names are counted on in one process.
+            for number in 1..20 {
+                state
+                    .config
+                    .displays
+                    .push(icedtea_registry_schema::DisplayConfig {
+                        name: format!("HEADLESS-{number}"),
+                        enabled: false,
+                        width: 0,
+                        height: 0,
+                        refresh_mhz: 0,
+                        place: Some((0, 0)),
+                        scale: 1.0,
+                        transform: 0,
+                    });
+            }
+        });
+        drop(guard);
+        let all = OutputManagerClient::outputs(&compositor.socket);
+        let on = || {
+            let outputs = OutputManagerClient::outputs(&compositor.socket);
+            all.iter()
+                .map(|known| {
+                    let mut outputs = outputs.iter();
+                    outputs.any(|output| output.name == known.name && output.enabled)
+                })
+                .collect::<Vec<bool>>()
+        };
+        let before = on();
+        assert_eq!(before.iter().filter(|on| **on).count(), 1, "one of the two");
+        let (first, second) = match before[0] {
+            true => (&all[0].name, &all[1].name),
+            false => (&all[1].name, &all[0].name),
+        };
+        let apply = |name: &str, change| {
+            OutputManagerClient::apply(&compositor.socket, name, change);
+        };
+        if is_changed {
+            apply(first, OutputChange::Scale(2.0));
+        }
+        apply(second, OutputChange::Enable);
+        compositor.settle();
+        match is_changed {
+            true => assert_eq!(on(), [true, true]),
+            false => assert_eq!(on(), [!before[0], !before[1]]),
+        }
+    }
+}
+
+/// A compositor that keeps watch over its lock screen, and what it says of that.
+struct Lockable(icedtea_harness::Compositor);
+
+impl Lockable {
+    fn spawn(set: impl FnOnce(&mut icedtea_compositor::state::State) + Send + 'static) -> Self {
+        let guard = boot_lock();
+        let compositor = icedtea_harness::Compositor::spawn_with(move |state| {
+            set(state);
+            let runtime = state.wayland.runtime().expect("a runtime").clone();
+            let (record, _) = icedtea_compositor::lock::LockRecord::open(None).expect("no record");
+            state.attach_lock_record(&runtime, record);
+        });
+        drop(guard);
+        Self(compositor)
+    }
+
+    fn ask<T>(
+        &self,
+        question: impl FnOnce(crossbeam_channel::Sender<T>) -> icedtea_compositor::dbus::DbCommand,
+    ) -> T {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        self.0.send(question(reply));
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("an answer")
+    }
+
+    fn screen(&self) -> (bool, icedtea_contract::LockScreenState) {
+        self.ask(|reply| icedtea_compositor::dbus::DbCommand::LockScreen { reply })
+    }
+
+    fn is_locked(&self) -> bool {
+        self.ask(|reply| icedtea_compositor::dbus::DbCommand::SessionLocked { reply })
+    }
+
+    /// Whether the notice is on the first output that is on, by the color of its text.
+    /// One that gets no frames cannot be looked at.
+    fn has_notice(&self) -> bool {
+        let mut client = icedtea_harness::ScreencopyClient::spawn(&self.0.socket);
+        let is_on = |output: &icedtea_harness::OutputInfo| output.enabled;
+        let frame = if self.outputs().iter().all(is_on) {
+            client.capture()
+        } else {
+            client.capture_all().remove(0)
+        };
+        let mut pixels = frame.bytes.as_chunks::<4>().0.iter();
+        pixels.any(|pixel| pixel[..3] == [0xe0; 3])
+    }
+
+    fn outputs(&self) -> Vec<icedtea_harness::OutputInfo> {
+        icedtea_harness::OutputManagerClient::outputs(&self.0.socket)
+    }
+}
+
+/// A display whose every frame fails may still show the desktop, and no locker is
+/// told of its lock for that long, nor may unlock. The user has to learn why.
+#[test]
+fn a_display_that_shows_no_frame_is_not_locked_and_the_user_is_told() {
+    use icedtea_contract::LockScreenState;
+    let stuck = std::sync::Arc::<std::sync::Mutex<Option<String>>>::default();
+    let hook = stuck.clone();
+    let compositor = Lockable::spawn(move |state| state.stuck_output_for_test = hook);
+    let last = "HEADLESS-2";
+    assert!(
+        compositor
+            .outputs()
+            .iter()
+            .any(|output| output.name == last)
+    );
+    *stuck.lock().expect("stuck") = Some(last.to_string());
+
+    let mut locker = icedtea_harness::SessionLockClient::spawn(&compositor.0.socket);
+    locker.lock();
+    // What it drew has to arrive.
+    let _ = locker.key_events();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(!compositor.has_notice(), "too early to complain");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(compositor.has_notice(), "the user is not told");
+    assert_eq!(compositor.screen(), (true, LockScreenState::Shown));
+    assert!(!compositor.is_locked());
+
+    // Which helps.
+    icedtea_harness::OutputPowerClient::spawn(&compositor.0.socket, last).set(false);
+    assert!(locker.wait_locked(), "never told of its lock");
+    assert!(compositor.is_locked());
+    assert!(!compositor.has_notice(), "it is over");
+    locker.unlock();
+    assert!(!compositor.screen().0);
+}
+
+/// An output that cannot be lit, like one behind a switch that is off or one too
+/// many for the graphics card, keeps no locker waiting.
+#[test]
+fn a_locker_does_not_wait_for_an_output_that_cannot_be_lit() {
+    use icedtea_contract::LockScreenState;
+    let cannot_light = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    let hook = cannot_light.clone();
+    let compositor = Lockable::spawn(move |state| state.cannot_light_for_test = hook);
+    let unlit = compositor.outputs()[0].name.clone();
+    let change = icedtea_harness::OutputChange::Disable;
+    icedtea_harness::OutputManagerClient::apply(&compositor.0.socket, &unlit, change);
+    cannot_light.store(true, std::sync::atomic::Ordering::Relaxed);
+    let before = compositor.outputs();
+
+    let mut locker = icedtea_harness::SessionLockClient::spawn(&compositor.0.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "never told of its lock");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(compositor.screen(), (true, LockScreenState::Shown));
+    assert!(!compositor.has_notice());
+    assert_eq!(compositor.outputs(), before);
+    locker.unlock();
+    assert!(!compositor.screen().0);
+}
+
+/// The compositor was about to lock before sleep, and a locker came first.
+#[test]
+fn a_locker_that_comes_before_the_compositors_own_lock_can_be_unlocked() {
+    let compositor = Lockable::spawn(|_| {});
+    let first = compositor.outputs()[0].name.clone();
+    let change = icedtea_harness::OutputChange::Disable;
+    icedtea_harness::OutputManagerClient::apply(&compositor.0.socket, &first, change);
+    compositor.ask(|reply| icedtea_compositor::dbus::DbCommand::OwnLock {
+        expected: true,
+        reply,
+    });
+    let mut locker = icedtea_harness::SessionLockClient::spawn(&compositor.0.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "never told of its lock");
+    locker.unlock();
+    assert!(!compositor.screen().0);
 }

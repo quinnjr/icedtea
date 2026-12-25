@@ -23,12 +23,13 @@
 //! So this test spawns the actual `icedtea-compositor` binary as a
 //! subprocess -- the same `run()` boot path production uses, config reload
 //! wiring included -- against a temp `XDG_CONFIG_HOME`, headless backend,
-//! and drives it purely over the real session bus, the same way a real
+//! and drives it purely over a session bus of the test's own, the way a real
 //! `icedtea-settings` instance would talk to a real running compositor.
 //!
-//! Skipped (visibly) only when the session bus is unavailable or
-//! `org.icedtea.Compositor` is already owned (a real compositor instance is
-//! running) -- same posture as `shell/tests/live_dbus.rs`.
+//! Skipped (visibly) only without a `dbus-daemon`.
+
+#[path = "../../session/tests/support/mod.rs"]
+mod private_bus;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -134,25 +135,12 @@ fn wait_for_name_owner(conn: &zbus::blocking::Connection, name: &str, timeout: D
 /// a changed accent round-trips through save -> ReloadConfig -> ConfigReloaded.
 #[test]
 fn apply_reloads_the_running_compositor() {
-    let probe = match zbus::blocking::Connection::session() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("SKIP: no session bus available ({err})");
-            return;
-        }
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
     };
-    // Non-blocking check (1ms budget): skip visibly rather than fight a
-    // real compositor (or a leaked prior run) for the bus name.
-    if wait_for_name_owner(&probe, COMPOSITOR_BUS_NAME, Duration::from_millis(1)) {
-        eprintln!("SKIP: {COMPOSITOR_BUS_NAME} is already owned -- a real compositor is running");
-        return;
-    }
-    if wait_for_name_owner(&probe, REGISTRY_BUS_NAME, Duration::from_millis(1)) {
-        eprintln!(
-            "SKIP: {REGISTRY_BUS_NAME} is already owned -- a real registry daemon is running"
-        );
-        return;
-    }
+    private_bus::point_session_bus_at(&bus.address);
+    let probe = zbus::blocking::Connection::session().expect("the bus");
 
     // A temp XDG_CONFIG_HOME, and a real registry daemon owning the store so
     // both the compositor child and this test process reach it over the bus.
@@ -177,6 +165,7 @@ fn apply_reloads_the_running_compositor() {
     // spawn (the real) compositor; it finds the registry daemon on the bus.
     let child = Command::new(compositor_binary())
         .env("XDG_CONFIG_HOME", xdg_config_home.path())
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
         .env("WLR_BACKENDS", "headless")
         .env("WLR_HEADLESS_OUTPUTS", "1")
         .stdin(Stdio::null())
@@ -208,40 +197,52 @@ fn apply_reloads_the_running_compositor() {
         .expect("subscribe to ConfigReloaded");
     let (sig_tx, sig_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if let Some(Ok(msg)) = iter.next() {
-            let _ = sig_tx.send(msg.body().deserialize::<(u64, Appearance)>());
+        while let Some(Ok(msg)) = iter.next() {
+            if sig_tx
+                .send(msg.body().deserialize::<(u64, Appearance)>())
+                .is_err()
+            {
+                return;
+            }
         }
     });
 
     // load -> set accent -> apply -> ReloadConfig, all through the daemon.
     let registry = icedtea_registry_schema::connect().expect("connect to the registry daemon");
-    let mut cfg = icedtea_registry_schema::Config::load_or_default(&registry);
+    let opened = icedtea_registry_schema::Config::load_or_default(&registry);
+    let mut cfg = opened.clone();
     assert_ne!(
         cfg.appearance.palette.accent, NEW_ACCENT,
         "test is only non-vacuous if the accent actually changes from the default"
     );
     cfg.appearance.palette.accent = NEW_ACCENT.to_string();
-    model::apply(&cfg, &registry).expect("save the edited config to the temp registry");
+    model::apply(&cfg, &[&opened], &registry).expect("save the edited config to the temp registry");
 
-    let client = ReloadClient::new();
+    let mut client = ReloadClient::new();
     assert_eq!(
         client.reload(),
         ReloadOutcome::Reloaded,
         "ReloadConfig must reach the compositor subprocess"
     );
 
-    // assert a ConfigReloaded arrives with appearance.palette.accent == new
-    let (seq, appearance) = sig_rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .unwrap_or_else(|_| panic!("no ConfigReloaded signal arrived within {SIGNAL_TIMEOUT:?}"))
-        .expect("ConfigReloaded body did not deserialize as (u64, Appearance)");
-    assert!(
-        seq > 0,
-        "seq should be a real post-boot sequence number, got {seq}"
-    );
-    assert_eq!(
-        appearance.palette.accent, NEW_ACCENT,
-        "ConfigReloaded must carry the NEW accent, not the default -- a no-op reload or a \
-         dropped write would leave this at the default #89b4fa instead"
-    );
+    // assert a ConfigReloaded arrives with appearance.palette.accent == new. One with the old
+    // accent may come first: the compositor reads the settings once more after its start.
+    let deadline = Instant::now() + SIGNAL_TIMEOUT;
+    let mut last = None;
+    while last.as_deref() != Some(NEW_ACCENT) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (seq, appearance) = sig_rx
+            .recv_timeout(left)
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no ConfigReloaded with {NEW_ACCENT} within {SIGNAL_TIMEOUT:?}, last {last:?}"
+                )
+            })
+            .expect("ConfigReloaded body did not deserialize as (u64, Appearance)");
+        assert!(
+            seq > 0,
+            "seq should be a real post-boot sequence number, got {seq}"
+        );
+        last = Some(appearance.palette.accent);
+    }
 }

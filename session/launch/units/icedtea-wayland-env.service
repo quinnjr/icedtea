@@ -3,11 +3,13 @@ Description=icedtea session: publish WAYLAND_DISPLAY
 Documentation=https://github.com/quinnjr/icedtea
 After=icedtea-compositor.service
 Requires=icedtea-compositor.service
-# A compositor restart propagates to this publisher (PartOf=), which re-waits
-# for the (possibly new) socket and re-publishes; ExecStop clears the old
-# value first so a stale WAYLAND_DISPLAY cannot survive.
+# A compositor that is restarted by hand takes this publisher along (PartOf=),
+# and one that crashed restarts it from its ExecStartPost=. Either way it
+# re-waits for the (possibly new) socket and re-publishes; ExecStop clears the
+# old value first so a stale WAYLAND_DISPLAY cannot survive.
 PartOf=icedtea-compositor.service
 Before=icedtea-clipboard.service icedtea-session.service icedtea-shell.service
+PartOf=icedtea-session.target
 
 [Service]
 Type=oneshot

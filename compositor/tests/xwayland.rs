@@ -14,74 +14,20 @@
 //! `None`, and this test **skips visibly** rather than failing — so the
 //! workspace test gate stays green on machines (and CI images) without it.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Serializes the real-Xwayland end-to-end tests. Each one boots a full
-/// headless compositor *and* a lazily-spawned `Xwayland` process (plus, in some
-/// cases, extra Wayland clients); running many of those concurrently under the
-/// default multi-threaded test runner starves the slower boots and a window can
-/// miss its poll deadline. These tests are inherently heavyweight and
-/// integration-shaped, so serialize them here rather than relying on the caller
-/// passing `--test-threads=1`: **every** test body takes this guard as its first
-/// act (after the cheap `Xwayland`-on-`PATH` skip check, which touches no
-/// compositor), so at most one compositor+Xwayland is ever live at a time
-/// regardless of how many test threads the harness spawns. The guard is dropped
-/// last (declared first), after each test's `Compositor` has been dropped and its
-/// thread joined, so there is no teardown overlap between consecutive tests.
-///
-/// This makes the suite reliable under the stated gate
-/// `cargo test -p icedtea-compositor --test xwayland` at any `--test-threads`.
-/// The remaining sensitivity is to *cross-binary* CPU contention (a full
-/// `cargo test -p icedtea-compositor` runs this binary alongside the others),
-/// which only slows a boot, never corrupts one; the generous [`map_timeout`]
-/// below absorbs that. Poisoning is ignored: a panicking test must not cascade
-/// into spurious failures of the rest.
-static X11_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-/// The deadline the heavyweight tests give a freshly-mapped X11 window to reach
-/// the compositor's model. Deliberately generous (well past the ~1s a warm boot
-/// needs): a real-Xwayland boot under cross-binary CPU contention — the other
-/// `icedtea-compositor` test binaries running alongside this one during a
-/// package-wide `cargo test` — can take several seconds, and a too-tight
-/// deadline here is exactly what turned that slowness into the flaky
-/// "the managed X11 window never entered the model" failures. Since the tests
-/// are serialized (see [`X11_TEST_LOCK`]) only one boot is ever in flight, so a
-/// long ceiling costs nothing on the happy path — a mapped window is observed in
-/// well under a second — and only ever bites a genuinely stuck one. The
-/// windows that used to miss even this deadline were stuck rather than slow:
-/// wlroots left their `MapRequest` in libxcb's queue until other X traffic came
-/// along, which the `wlr` crate now works around (its `xwm_wake` module).
-/// `ICEDTEA_HARNESS_TIMEOUT_SECS` overrides the base budget, so a saturated
-/// host (a whole-workspace `cargo test` with many binaries in flight) can be
-/// given more room without editing the suite; the floor stays the historical
-/// generous 30 s.
-fn map_timeout() -> Duration {
-    use std::sync::OnceLock;
-    static ONCE: OnceLock<Duration> = OnceLock::new();
-    *ONCE.get_or_init(|| {
-        Duration::from_secs(
-            std::env::var("ICEDTEA_HARNESS_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30)
-                .max(30),
-        )
-    })
-}
-
-fn x11_test_guard() -> MutexGuard<'static, ()> {
-    X11_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+#[path = "support/x11.rs"]
+mod x11;
 
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_contract::WindowId;
 use icedtea_harness::{
-    Compositor, DataControlClient, TestClient, VirtualPointerClient, advertised_globals,
+    Compositor, DataControlClient, SessionLockClient, TestClient, VirtualPointerClient,
+    advertised_globals,
 };
+use x11::*;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
@@ -102,37 +48,6 @@ const NET_WM_MOVERESIZE_MOVE: u32 = 8;
 /// configured to a content rect this much shorter than its frame, which is the
 /// non-vacuous, end-to-end proof that the X11 window really is decorated.
 const TITLE_BAR_HEIGHT: u16 = 28;
-
-/// The `WM_CLASS` "res_class" the test window sets — what the compositor maps
-/// to a Wayland `app_id`.
-const WINDOW_CLASS: &str = "IcedteaSpikeClass";
-/// The `WM_CLASS` "res_name" (instance) — the `app_id` fallback.
-const WINDOW_INSTANCE: &str = "icedtea-spike";
-/// The window title (`WM_NAME`/`_NET_WM_NAME`).
-const WINDOW_TITLE: &str = "Icedtea Spike Window";
-
-/// Whether an `Xwayland` binary is on this host at all. A belt-and-braces
-/// companion to the `DISPLAY == None` skip: if `Xwayland` is missing the
-/// compositor never advertises a display anyway, but checking `PATH` first
-/// gives a clearer skip message.
-fn xwayland_on_path() -> bool {
-    let present = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join("Xwayland").is_file()))
-        .unwrap_or(false);
-    // Review finding #10: every test in this file returns early (reported as a
-    // green PASS) when the `Xwayland` binary is absent, so on a runner without
-    // it the whole suite is a silent no-op that verifies none of the feature.
-    // Set `REQUIRE_XWAYLAND=1` (in CI, where Xwayland IS installed) to turn that
-    // silent skip into a loud failure, so a broken provisioning step can never
-    // masquerade as a passing X11 suite.
-    if !present && std::env::var_os("REQUIRE_XWAYLAND").is_some() {
-        panic!(
-            "REQUIRE_XWAYLAND is set but the `Xwayland` binary is not on PATH; \
-             the X11 end-to-end suite cannot run and must not be reported as passing"
-        );
-    }
-    present
-}
 
 #[test]
 fn one_managed_x11_window_maps_into_the_window_model() {
@@ -532,6 +447,120 @@ fn fullscreen_x11_window_fills_the_output_without_ssd() {
     conn.flush().expect("flush destroy");
 }
 
+/// What an X11 client asks for before its window is mapped it gets, and leaving it
+/// goes back the same way as for a Wayland window: from fullscreen to maximized, and
+/// from there to the size it was mapped with.
+// Mutation check: leave out either request in `add_managed_x11`, or read them only
+// after the window was synced.
+#[test]
+fn an_x11_window_starts_maximized_or_fullscreen_if_it_asks() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    const VERT: &[u8] = b"_NET_WM_STATE_MAXIMIZED_VERT";
+    const HORZ: &[u8] = b"_NET_WM_STATE_MAXIMIZED_HORZ";
+    const FULL: &[u8] = b"_NET_WM_STATE_FULLSCREEN";
+    const WAIT: Duration = Duration::from_secs(10);
+    for (asked, maximized, fullscreen) in [
+        (&[VERT, HORZ][..], true, false),
+        (&[FULL][..], false, true),
+        (&[VERT, HORZ, FULL][..], true, true),
+    ] {
+        let win = map_managed_x11_asking(&conn, &screen, 400, 300, asked);
+        let id = poll_for_window(&comp, map_timeout()).expect("mapped").id;
+        let is = |maximized: bool, fullscreen: bool| {
+            poll_snapshot_window(&comp, id, WAIT, |w| {
+                (w.maximized, w.fullscreen) == (maximized, fullscreen)
+            })
+            .unwrap_or_else(|| panic!("not ({maximized}, {fullscreen}), after {asked:?}"))
+        };
+        let large = is(maximized, fullscreen).geometry;
+        assert!(large.width > 800 && large.height > 500, "{large:?}");
+        let atom = intern(&conn, asked[asked.len() - 1]);
+        let state = intern(&conn, b"_NET_WM_STATE");
+        assert!(poll_net_wm_state(&conn, win, state, WAIT, |atoms| atoms.contains(&atom)));
+        if fullscreen {
+            comp.send(DbCommand::Fullscreen(id, false));
+            is(maximized, false);
+        }
+        if maximized {
+            comp.send(DbCommand::Maximize(id, false));
+        }
+        let small = is(false, false).geometry;
+        assert_eq!(
+            (small.width, small.height),
+            (400, 300 + TITLE_BAR_HEIGHT as i32)
+        );
+        assert!(poll_x_geometry(&conn, win, WAIT, |g| (g.width, g.height) == (400, 300)));
+        conn.destroy_window(win).expect("destroy X11 window");
+        conn.flush().expect("flush destroy");
+        assert!(poll_until(&comp, WAIT, |s| s.windows.is_empty()));
+    }
+}
+
+/// An X11 window that asks for another size before it is mapped has it at once, and
+/// is told so: xterm maps only after that answer, and gives up on it after 5 s.
+// Mutation check: do not answer for a window that is not managed yet.
+#[test]
+fn an_x11_window_is_configured_before_it_is_mapped() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = conn.generate_id().expect("generate X11 window id");
+    // With nothing drawn on it, it would have no buffer, and so never map.
+    let events = CreateWindowAux::new()
+        .background_pixel(screen.white_pixel)
+        .event_mask(EventMask::STRUCTURE_NOTIFY);
+    let (parent, class) = (screen.root, WindowClass::INPUT_OUTPUT);
+    let visual = screen.root_visual;
+    conn.create_window(0, win, parent, 0, 0, 10, 10, 0, class, visual, &events)
+        .expect("create X11 window");
+    let size = ConfigureWindowAux::new().width(484).height(316);
+    conn.configure_window(win, &size).expect("ask for a size");
+    conn.flush().expect("flush");
+
+    let told = Instant::now();
+    loop {
+        if let Some(Event::ConfigureNotify(e)) = conn.poll_for_event().expect("an X event")
+            && (e.width, e.height) == (484, 316)
+        {
+            break;
+        }
+        assert!(told.elapsed() < Duration::from_secs(3), "no answer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    conn.map_window(win).expect("map X11 window");
+    conn.flush().expect("flush");
+    let mapped = poll_for_window(&comp, map_timeout())
+        .expect("mapped")
+        .geometry;
+    assert_eq!(
+        (mapped.width, mapped.height),
+        (484, 316 + i32::from(TITLE_BAR_HEIGHT))
+    );
+    let wait = Duration::from_secs(10);
+    assert!(poll_x_geometry(&conn, win, wait, |g| (g.width, g.height) == (484, 316)));
+}
+
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM
 /// takes it out of the active/focused set in the model AND reaches the X
 /// surface as `_NET_WM_STATE_HIDDEN` (the EWMH iconified marker an X11 app
@@ -666,7 +695,14 @@ fn interactive_move_via_net_wm_moveresize_moves_the_window() {
     comp.settle();
 
     // The client asks the WM to begin an interactive move.
-    send_net_wm_moveresize(&conn, screen.root, win, px as u32, py as u32);
+    send_net_wm_moveresize(
+        &conn,
+        screen.root,
+        win,
+        px as u32,
+        py as u32,
+        NET_WM_MOVERESIZE_MOVE,
+    );
     conn.flush().expect("flush _NET_WM_MOVERESIZE");
     comp.settle();
 
@@ -674,9 +710,29 @@ fn interactive_move_via_net_wm_moveresize_moves_the_window() {
     // engages) and release to drop.
     const DX: i32 = 60;
     const DY: i32 = 45;
+    let place = || {
+        let geometry = conn
+            .get_geometry(win)
+            .expect("ask")
+            .reply()
+            .expect("a reply");
+        (i32::from(geometry.x), i32::from(geometry.y))
+    };
+    let before = place();
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut button_at = |dx, dy| {
+        let bar = icedtea_compositor::decoration::title_bar_rect(g0);
+        let button = icedtea_compositor::decoration::button_rects(bar)[0];
+        let (x, y) = (button.x + dx + 2, button.y + dy + 2);
+        screen.capture().rgb(x as usize, y as usize)
+    };
+    let button = button_at(0, 0);
+    assert_ne!(button_at(DX, DY), button, "control");
     vp.motion_absolute(px + DX as f64, py + DY as f64, ow, oh);
     vp.frame();
     comp.settle();
+    assert_eq!(place(), before, "it is told of its place at the end");
+    assert_eq!(button_at(DX, DY), button, "the title bar comes along");
     vp.button(BTN_LEFT, false);
     vp.frame();
     comp.settle();
@@ -699,9 +755,114 @@ fn interactive_move_via_net_wm_moveresize_moves_the_window() {
         g0.y,
         g0.y + DY
     );
+    let after = |place: &x11rb::protocol::xproto::GetGeometryReply| {
+        (i32::from(place.x), i32::from(place.y)) == (before.0 + DX, before.1 + DY)
+    };
+    assert!(
+        poll_x_geometry(&conn, win, map_timeout(), after),
+        "{before:?}, {:?}",
+        place()
+    );
 
     conn.destroy_window(win).expect("destroy X11 window");
     conn.flush().expect("flush destroy");
+}
+
+/// Behind the lock an X11 client starts neither a move nor a resize with the pointer that was
+/// pressed over it before. Either would take the focus, or the window along.
+// Mutation checks: leave out the check of the lock in `begin_client_move` or
+// `begin_client_resize`; ask while the session is not locked, for the control.
+#[test]
+fn an_x11_client_starts_no_grab_behind_the_lock() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    const RESIZE_BOTTOMRIGHT: u32 = 4;
+    for direction in [NET_WM_MOVERESIZE_MOVE, RESIZE_BOTTOMRIGHT] {
+        for locks in [false, true] {
+            let comp = Compositor::spawn();
+            let Some(display) = comp.xwayland_display() else {
+                eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+                return;
+            };
+            let (conn, screen_num) = connect_with_retry(&display);
+            let screen = conn.setup().roots[screen_num].clone();
+            let win = map_managed_x11(&conn, &screen, 400, 300);
+            let window = poll_for_window(&comp, map_timeout()).expect("no window");
+            let (id, before) = (window.id, window.geometry);
+            let (width, height) = comp.output_size();
+            let (width, height) = (width as u32, height as u32);
+            let (x, y) = (
+                f64::from(before.x + before.width / 2),
+                f64::from(before.y + before.height / 2),
+            );
+            let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+            pointer.motion_absolute(x, y, width, height);
+            pointer.frame();
+            pointer.button(BTN_LEFT, true);
+            pointer.frame();
+            comp.settle();
+
+            let mut locker = SessionLockClient::spawn(&comp.socket);
+            if locks {
+                locker.lock();
+                assert!(locker.wait_locked(), "not locked");
+            }
+            send_net_wm_moveresize(&conn, screen.root, win, x as u32, y as u32, direction);
+            // The compositor has read it once it has answered what comes after it.
+            conn.get_input_focus().expect("ask").reply().expect("reply");
+            std::thread::sleep(Duration::from_millis(300));
+            comp.settle();
+            if locks {
+                locker.unlock();
+                assert!(!comp.session_locked(), "still locked");
+            }
+            pointer.motion_absolute(x + 60.0, y + 45.0, width, height);
+            pointer.frame();
+            pointer.button(BTN_LEFT, false);
+            pointer.frame();
+            comp.settle();
+
+            let after = comp.snapshot().windows;
+            let after = after.iter().find(|w| w.id == id).expect("gone").geometry;
+            assert_eq!(after == before, locks, "{direction}: {before:?}, {after:?}");
+        }
+    }
+}
+
+/// An X11 window that opens behind the lock leaves the keyboard to the window that had it.
+// Mutation check: do not call `keep_focus_behind_lock` in `add_managed_x11`.
+#[test]
+fn an_x11_window_that_opens_behind_the_lock_takes_no_focus() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let _before = TestClient::map_toplevel(&comp.socket, "before.app", "Before");
+    let before = poll_for_window(&comp, map_timeout()).expect("no window").id;
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "not locked");
+    map_managed_x11(&conn, &screen, 400, 300);
+    assert!(
+        poll_until(&comp, map_timeout(), |s| s.windows.len() == 2),
+        "no X11 window"
+    );
+    locker.unlock();
+    comp.settle();
+    let windows = comp.snapshot().windows;
+    let focused: Vec<_> = windows.iter().filter(|w| w.focused).map(|w| w.id).collect();
+    assert_eq!(focused, [before]);
 }
 
 /// M2 arm — RESTACK on raise. Two managed X11 windows; the second maps on top
@@ -774,6 +935,203 @@ fn raising_a_managed_x11_window_restacks_it_above_the_other() {
     conn.destroy_window(win_a).expect("destroy A");
     conn.destroy_window(win_b).expect("destroy B");
     conn.flush().expect("flush destroy");
+}
+
+/// An icon that arrives for a covered window, and one that leaves fullscreen,
+/// change nothing about what covers it, with `raise_on_focus` off as well: an
+/// X11 window's title bar is made of nodes beside the windows', not in them.
+///
+/// Mutation check: drop `place` from the title's node in `Wayland::sync_ssd`,
+/// or let it remove the nodes of an X11 window that is not decorated, and the
+/// covered icon shows.
+#[test]
+fn a_covered_x11_title_bar_stays_covered() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host; the X11 stacking test cannot run");
+        return;
+    }
+    // No theme but this one, which has one icon.
+    let data = tempfile::tempdir().expect("tempdir");
+    let theme = data.path().join("icons/hicolor");
+    std::fs::create_dir_all(theme.join("apps")).expect("a theme");
+    std::fs::write(
+        theme.join("index.theme"),
+        "[Icon Theme]\nDirectories=apps\n[apps]\nSize=16\nMinSize=1\nMaxSize=512\nType=Scalable\n",
+    )
+    .expect("its index");
+    std::fs::write(
+        theme.join("apps/x-red.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff0000"/></svg>"##,
+    )
+    .expect("its icon");
+    // SAFETY: serialized by `X11_TEST_LOCK`, and no compositor thread runs yet.
+    let saved = unsafe {
+        ["XDG_DATA_HOME", "XDG_DATA_DIRS"].map(|key| {
+            let was = std::env::var_os(key);
+            std::env::set_var(key, data.path());
+            (key, was)
+        })
+    };
+    icedtea_icons::helper::install(icedtea_icons::helper::Helper::new(env!(
+        "CARGO_BIN_EXE_icedtea-compositor"
+    )));
+    let mut config = icedtea_registry_schema::default_config();
+    config.behavior.raise_on_focus = false;
+    let comp = Compositor::spawn_configured(config);
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let map = |width: u16, count: usize| {
+        let win = map_managed_x11(&conn, &screen, width, 200);
+        // No text: the icon is all there is on the title bar.
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"",
+        )
+        .expect("clear WM_NAME");
+        conn.flush().expect("flush");
+        let untitled = |s: &icedtea_contract::Snapshot| {
+            s.windows.len() == count && s.windows.iter().all(|w| w.title.is_empty())
+        };
+        assert!(poll_until(&comp, map_timeout(), untitled), "no window");
+        let windows = comp.snapshot().windows;
+        let last = windows.iter().max_by_key(|w| w.id.0).expect("a window");
+        (win, last.id, last.geometry)
+    };
+    // Windows are placed by how many there are, so the second and the third
+    // are in one place.
+    let (first, ..) = map(300, 1);
+    let (below, below_id, at) = map(400, 2);
+    conn.destroy_window(first).expect("destroy the first");
+    conn.flush().expect("flush");
+    assert!(poll_until(&comp, map_timeout(), |s| s.windows.len() == 1));
+    let (above, _, above_at) = map(300, 2);
+    assert_eq!((above_at.x, above_at.y), (at.x, at.y));
+    let (apart, _, apart_at) = map(300, 3);
+
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut red_icon = |of: icedtea_contract::Rectangle| {
+        let (x, y) = (of.x + 16, of.y + i32::from(TITLE_BAR_HEIGHT) / 2);
+        let frame = screen.capture();
+        frame.rgb(x as usize, y as usize) == [255, 0, 0]
+    };
+    let mut wait_for_icon = |of: icedtea_contract::Rectangle| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !red_icon(of) {
+            assert!(Instant::now() < deadline, "the icon at {of:?} never showed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // Icons are looked up in turn: once the second is there, so is the first.
+    for win in [below, apart] {
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"x-red\0x-red\0",
+        )
+        .expect("set WM_CLASS");
+        conn.flush().expect("flush");
+        comp.settle();
+    }
+    wait_for_icon(apart_at);
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut covered = |when: &str| {
+        let (x, y) = (at.x + 16, at.y + i32::from(TITLE_BAR_HEIGHT) / 2);
+        let got = screen.capture().rgb(x as usize, y as usize);
+        assert_ne!(got, [255, 0, 0], "{when}: the covered icon shows");
+    };
+    covered("the icon came");
+    for on in [true, false] {
+        comp.send(DbCommand::Fullscreen(below_id, on));
+        assert!(
+            poll_snapshot_window(&comp, below_id, Duration::from_secs(10), |w| {
+                w.fullscreen == on
+            })
+            .is_some()
+        );
+        comp.settle();
+    }
+    covered("after fullscreen");
+    // It is there all the same.
+    conn.destroy_window(above).expect("destroy the one above");
+    conn.flush().expect("flush");
+    wait_for_icon(at);
+    // SAFETY: as above, but for the compositor, which is done with them.
+    unsafe {
+        for (key, was) in saved {
+            match was {
+                Some(was) => std::env::set_var(key, was),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// An X11 window that draws its own title bar shows nothing of ours.
+///
+/// Mutation check: disable the nodes before all of them are made in
+/// `Wayland::sync_ssd` and the close button is on the window.
+#[test]
+fn an_undecorated_x11_window_has_no_buttons_on_it() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!(
+            "SKIP: Xwayland is not installed on this host; the X11 title bar test cannot run"
+        );
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = conn.generate_id().expect("a window id");
+    let white = CreateWindowAux::new().background_pixel(screen.white_pixel);
+    let (root, visual) = (screen.root, screen.root_visual);
+    let class = WindowClass::INPUT_OUTPUT;
+    let depth = COPY_DEPTH_FROM_PARENT;
+    conn.create_window(depth, win, root, 0, 0, 300, 200, 0, class, visual, &white)
+        .expect("create it");
+    // What GTK's own windows are called: they are taken to draw their own.
+    let name = b"org.gtk.test\0org.gtk.test\0";
+    conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        name,
+    )
+    .expect("set WM_CLASS");
+    conn.map_window(win).expect("map it");
+    conn.flush().expect("flush");
+    let at = poll_for_window(&comp, map_timeout()).expect("a window");
+    let at = at.geometry;
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let frame = screen.capture();
+        let px = |x: i32, y: i32| frame.rgb(x as usize, y as usize);
+        // The middle, once it is painted; then the top edge, all along.
+        if px(at.x + at.width / 2, at.y + at.height / 2) == [255; 3] {
+            for x in at.x + 1..at.x + at.width - 1 {
+                assert_eq!(px(x, at.y + 6), [255; 3], "at {x} of {at:?}");
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "it was never painted");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// M2 arm — WM-INITIATED close. `CloseWindow(id)` on a managed X11 window makes
@@ -989,7 +1347,7 @@ fn override_redirect_popup_is_an_unmanaged_placed_focused_pop_up() {
     const OR_Y: i16 = 240;
     const OR_W: u16 = 160;
     const OR_H: u16 = 90;
-    let popup = map_override_redirect_x11(&conn, screen, OR_X, OR_Y, OR_W, OR_H);
+    let popup = map_override_redirect_x11(&conn, screen, OR_X, OR_Y, OR_W, OR_H, None);
 
     // The compositor tracks exactly one OR pop-up, placed at the client coords,
     // in the band above managed toplevels, holding the keyboard.
@@ -1069,7 +1427,7 @@ fn a_click_in_an_override_redirect_menu_leaves_the_window_behind_it() {
     let front = TestClient::map_toplevel(&comp.socket, "front.app", "front");
     let (conn, screen_num) = connect_with_retry(&display);
     let screen = &conn.setup().roots[screen_num];
-    let menu = map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90);
+    let menu = map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90, None);
     assert!(poll_or(&comp, Duration::from_secs(15), |ps| ps.len() == 1).is_some());
 
     let at = (1040, 440);
@@ -1101,6 +1459,7 @@ fn a_click_in_an_override_redirect_menu_leaves_the_window_behind_it() {
     std::thread::sleep(Duration::from_millis(500));
     click();
     assert_eq!(focused().as_deref(), Some("front.app"));
+    comp.wait_event(|event| *event == icedtea_contract::Event::PressedOutside);
 
     // An empty input shape.
     x11rb::protocol::shape::ConnectionExt::shape_rectangles(
@@ -1165,7 +1524,7 @@ fn an_override_redirect_launcher_gets_the_keyboard_after_a_wayland_menu() {
     a.open_grabbing_popup(serial, 60, 40);
     assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
 
-    map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90);
+    map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90, None);
     let launcher = poll_or(&comp, Duration::from_secs(15), |ps| ps.len() == 1);
     let launcher = launcher.expect("the launcher never appeared");
     assert!(!launcher[0].keyboard_focused, "the menu lost the keyboard");
@@ -1278,6 +1637,80 @@ fn managed_transient_dialog_is_centered_over_its_parent() {
         parent_geo
     );
 
+    // The bar is hidden while the parent is fullscreen, and its dialog, which is on
+    // top of it, does not bring the bar back. Nor does a dialog of
+    // that dialog. Any other window of the same client does.
+    // Mutation check: have `State::is_of_fullscreen` look at the dialog alone, or at its
+    // parent only, or have it go by the process.
+    let mut camera = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut at_the_top = |before: Option<[u8; 3]>| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let now = camera.capture().rgb(5, 5);
+            if Some(now) != before || Instant::now() > deadline {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let without = at_the_top(None);
+    let _bar = TestClient::map_layer_panel(&comp.socket, 30);
+    let bar = at_the_top(Some(without));
+    assert_ne!(bar, without);
+    comp.send(DbCommand::Fullscreen(parent_win.id, true));
+    comp.send(DbCommand::Focus(dialog_win.id));
+    assert_ne!(at_the_top(Some(bar)), bar, "the bar is over the parent");
+    std::thread::sleep(Duration::from_millis(500));
+    let dialog_now = poll_named_window(&comp, DIALOG_TITLE, Duration::from_secs(15));
+    assert!(
+        dialog_now.is_some_and(|w| w.focused),
+        "the dialog is on top"
+    );
+    assert_ne!(at_the_top(Some(bar)), bar, "the dialog brings the bar back");
+
+    let nested = conn.generate_id().expect("generate window id");
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        nested,
+        screen.root,
+        0,
+        0,
+        90,
+        60,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().background_pixel(screen.white_pixel),
+    )
+    .expect("create the nested dialog");
+    let (name, text) = (AtomEnum::WM_NAME, AtomEnum::STRING);
+    conn.change_property8(PropMode::REPLACE, nested, name, text, b"nested")
+        .expect("set WM_NAME");
+    let (parent_of, window) = (AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW);
+    conn.change_property32(PropMode::REPLACE, nested, parent_of, window, &[dialog])
+        .expect("set WM_TRANSIENT_FOR");
+    conn.map_window(nested).expect("map the nested dialog");
+    conn.flush().expect("flush");
+    let is_on_top =
+        |s: &icedtea_contract::Snapshot| s.windows.iter().any(|w| w.title == "nested" && w.focused);
+    assert!(poll_until(&comp, Duration::from_secs(15), is_on_top));
+    std::thread::sleep(Duration::from_millis(500));
+    let now = at_the_top(Some(bar));
+    assert_ne!(now, bar, "the nested dialog brings the bar back");
+
+    let other = map_managed_x11(&conn, screen, 90, 60);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while at_the_top(None) != bar {
+        assert!(
+            Instant::now() < deadline,
+            "the bar is hidden below a window"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for window in [other, nested] {
+        conn.destroy_window(window).expect("destroy");
+    }
     conn.destroy_window(dialog).expect("destroy dialog");
     conn.destroy_window(parent).expect("destroy parent");
     conn.flush().expect("flush destroy");
@@ -1368,39 +1801,6 @@ fn runtime_override_redirect_flip_migrates_between_managed_and_or() {
     conn.flush().expect("flush destroy");
 }
 
-/// Create and map one override-redirect X11 window of `w`x`h` at root
-/// coordinates `(x, y)` — an unmanaged pop-up (menu/tooltip/combo). The
-/// `override_redirect` attribute is what tells the xwm to leave it unmanaged.
-fn map_override_redirect_x11(
-    conn: &impl Connection,
-    screen: &x11rb::protocol::xproto::Screen,
-    x: i16,
-    y: i16,
-    w: u16,
-    h: u16,
-) -> u32 {
-    let win = conn.generate_id().expect("generate OR window id");
-    conn.create_window(
-        COPY_DEPTH_FROM_PARENT,
-        win,
-        screen.root,
-        x,
-        y,
-        w,
-        h,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        screen.root_visual,
-        &CreateWindowAux::new()
-            .background_pixel(screen.white_pixel)
-            .override_redirect(1),
-    )
-    .expect("create OR window");
-    conn.map_window(win).expect("map OR window");
-    conn.flush().expect("flush OR map");
-    win
-}
-
 /// Poll the OR side-table probe until `pred` holds over the reported pop-ups,
 /// returning the probe snapshot that satisfied it.
 fn poll_or(
@@ -1439,29 +1839,6 @@ fn poll_named_window(
         std::thread::sleep(Duration::from_millis(25));
     }
     None
-}
-
-/// Poll the X server's own record of `win`'s geometry (updated by the xwm when
-/// the compositor configures the surface) until `pred` holds or the timeout
-/// elapses. This is what makes the SSD and maximize assertions non-vacuous:
-/// the geometry the client actually ended up with, not just the model's.
-fn poll_x_geometry(
-    conn: &impl Connection,
-    win: u32,
-    timeout: Duration,
-    pred: impl Fn(&x11rb::protocol::xproto::GetGeometryReply) -> bool,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(cookie) = conn.get_geometry(win)
-            && let Ok(reply) = cookie.reply()
-            && pred(&reply)
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
 }
 
 /// Poll the snapshot until it holds a window with `id` for which `pred` holds,
@@ -1516,60 +1893,6 @@ fn wait_for_xwayland_ready(
     pair
 }
 
-/// Connect an X11 client to `display`, retrying briefly to absorb the lazy
-/// `Xwayland` exec. Panics with a clear message if it never comes up.
-fn connect_with_retry(display: &str) -> (x11rb::rust_connection::RustConnection, usize) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut last_err = None;
-    while Instant::now() < deadline {
-        match x11rb::connect(Some(display)) {
-            Ok(pair) => return pair,
-            Err(err) => {
-                last_err = Some(format!("{err:?}"));
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-    panic!("could not connect an X11 client to {display}: {last_err:?}");
-}
-
-/// Poll the compositor snapshot until it holds a managed window, returning it.
-fn poll_for_window(comp: &Compositor, timeout: Duration) -> Option<icedtea_contract::WindowInfo> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(window) = comp.snapshot().windows.into_iter().next() {
-            return Some(window);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    None
-}
-
-/// Poll the snapshot until `pred` holds or the timeout elapses.
-fn poll_until(
-    comp: &Compositor,
-    timeout: Duration,
-    pred: impl Fn(&icedtea_contract::Snapshot) -> bool,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred(&comp.snapshot()) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
-
-/// Intern an atom, panicking with a clear message on failure.
-fn intern(conn: &impl Connection, name: &[u8]) -> Atom {
-    conn.intern_atom(false, name)
-        .expect("intern_atom request")
-        .reply()
-        .expect("intern_atom reply")
-        .atom
-}
-
 /// Read the X window's current `_NET_WM_STATE` atom list (empty on any miss --
 /// the property is absent until the xwm first writes it).
 fn read_net_wm_state(conn: &impl Connection, win: u32, state_atom: Atom) -> Vec<Atom> {
@@ -1601,61 +1924,21 @@ fn poll_net_wm_state(
     false
 }
 
-/// Create, identify (WM_CLASS/WM_NAME) and map one managed (non-override-
-/// redirect) top-level X11 window of `w`x`h`, returning its X id. The class is
-/// a non-CSD one, so `decoration::has_ssd` decorates it -- the same setup the
-/// M1/M2 tests use, factored out for the arm-specific tests below.
-fn map_managed_x11(
-    conn: &impl Connection,
-    screen: &x11rb::protocol::xproto::Screen,
-    w: u16,
-    h: u16,
-) -> u32 {
-    let win = conn.generate_id().expect("generate X11 window id");
-    conn.create_window(
-        COPY_DEPTH_FROM_PARENT,
-        win,
-        screen.root,
-        0,
-        0,
-        w,
-        h,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        screen.root_visual,
-        &CreateWindowAux::new().background_pixel(screen.white_pixel),
-    )
-    .expect("create X11 window");
-    let wm_class = format!("{WINDOW_INSTANCE}\0{WINDOW_CLASS}\0");
-    conn.change_property8(
-        PropMode::REPLACE,
-        win,
-        AtomEnum::WM_CLASS,
-        AtomEnum::STRING,
-        wm_class.as_bytes(),
-    )
-    .expect("set WM_CLASS");
-    conn.change_property8(
-        PropMode::REPLACE,
-        win,
-        AtomEnum::WM_NAME,
-        AtomEnum::STRING,
-        WINDOW_TITLE.as_bytes(),
-    )
-    .expect("set WM_NAME");
-    conn.map_window(win).expect("map X11 window");
-    conn.flush().expect("flush");
-    win
-}
-
-/// Send an EWMH `_NET_WM_MOVERESIZE` "move" client message to the root, the way
-/// a real X11 app asks the WM to start an interactive drag of its title bar.
+/// Send an EWMH `_NET_WM_MOVERESIZE` client message to the root, "move" or another `direction`,
+/// the way a real X11 app asks the WM to start an interactive drag of its title bar.
 /// `x_root`/`y_root` are advisory (wlroots' xwm starts the grab from the live
 /// pointer regardless), passed as the current press point for faithfulness.
-fn send_net_wm_moveresize(conn: &impl Connection, root: u32, win: u32, x_root: u32, y_root: u32) {
+fn send_net_wm_moveresize(
+    conn: &impl Connection,
+    root: u32,
+    win: u32,
+    x_root: u32,
+    y_root: u32,
+    direction: u32,
+) {
     let atom = intern(conn, b"_NET_WM_MOVERESIZE");
     // data: [x_root, y_root, direction, button, source-indication].
-    let data = [x_root, y_root, NET_WM_MOVERESIZE_MOVE, BTN_LEFT, 1];
+    let data = [x_root, y_root, direction, BTN_LEFT, 1];
     let event = ClientMessageEvent::new(32, win, atom, data);
     conn.send_event(
         false,
@@ -2496,4 +2779,20 @@ fn is_valid_display_name(name: &str) -> bool {
     };
     let digits = rest.split('.').next().unwrap_or("");
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Poll the snapshot until `pred` holds or the timeout elapses.
+fn poll_until(
+    comp: &Compositor,
+    timeout: Duration,
+    pred: impl Fn(&icedtea_contract::Snapshot) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred(&comp.snapshot()) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
 }

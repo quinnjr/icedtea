@@ -2,6 +2,7 @@
 name = "icedtea-registry-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
@@ -13,3 +14,6 @@ icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+crossbeam-channel.workspace = true

@@ -7,18 +7,8 @@
 use std::time::Duration;
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH};
-use icedtea_registry::Registry;
-use icedtea_registry_schema::Config;
-
-/// How long [`ReloadClient::on_bus`] waits for a session bus to hand it a
-/// connection.
-///
-/// `Connection::session()`/`Builder::build()` are blocking with no deadline
-/// of their own: a bus socket that accepts and then never authenticates
-/// would park the sole reload-worker thread forever, silently losing a
-/// queued `Apply` on quit. The connect runs on a helper thread (mirrors
-/// `ipc::portal::connect`) and this is how long its answer is waited for.
-const RELOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+use zbus::blocking::Connection;
+use zbus::connection::Builder;
 
 /// The deadline put on the `ReloadConfig` call itself, via
 /// `method_timeout`, so a wedged compositor cannot block the worker thread
@@ -38,10 +28,11 @@ pub enum ReloadOutcome {
 
 /// Issues `org.icedtea.Compositor`'s `ReloadConfig` from the GTK thread.
 /// `call_method` awaits a reply, so both the connect and the call are given
-/// a deadline (`RELOAD_CONNECT_TIMEOUT`/`RELOAD_CALL_TIMEOUT`) rather than
+/// a deadline rather than
 /// left to block forever (mirrors `shell::compositor_client::CompositorProxy`).
 pub struct ReloadClient {
-    conn: Option<zbus::blocking::Connection>,
+    address: Option<String>,
+    conn: Option<Connection>,
 }
 
 impl ReloadClient {
@@ -59,19 +50,24 @@ impl ReloadClient {
     /// that reached the *developer's* live bus would blocking-call
     /// `ReloadConfig` on whatever owns `org.icedtea.Compositor` there —
     /// forcing a real compositor to reload mid-`cargo test`. An address
-    /// nothing is listening on fails here, immediately, and every later
+    /// nothing is listening on fails at once, here and later, and every
     /// `reload()` reports `CompositorAbsent`.
     #[must_use]
     pub fn on_bus(address: Option<&str>) -> Self {
         ReloadClient {
+            address: address.map(str::to_owned),
             conn: connect(address).ok(),
         }
     }
 
     /// Ask the running compositor to re-read config. Best-effort: if the bus
     /// or the WM service is absent, report `CompositorAbsent` (the redb write
-    /// already happened; the change applies on next compositor start).
-    pub fn reload(&self) -> ReloadOutcome {
+    /// already happened; the change applies on next compositor start). A connection that the
+    /// bus dropped is opened again.
+    pub fn reload(&mut self) -> ReloadOutcome {
+        if self.conn.as_ref().is_none_or(|conn| conn.is_closed()) {
+            self.conn = connect(self.address.as_deref()).ok();
+        }
         let Some(conn) = &self.conn else {
             return ReloadOutcome::CompositorAbsent;
         };
@@ -97,46 +93,17 @@ impl Default for ReloadClient {
     }
 }
 
-/// A bus connection with a deadline on the connect *and* on every method call
-/// made through it, via `method_timeout`.
-///
-/// The connect runs on its own short-lived thread because plain
-/// `Builder::build`/`Connection::session()` offer no deadline for it; on
-/// expiry this returns and the helper is abandoned to finish or fail on its
-/// own, holding nothing the caller needs. Mirrors `ipc::portal::connect`.
-fn connect(address: Option<&str>) -> Result<zbus::blocking::Connection, ()> {
-    let address = address.map(str::to_owned);
-    let (tx, rx) = crossbeam_channel::bounded::<Option<zbus::blocking::Connection>>(1);
-    let spawned = std::thread::Builder::new()
-        .name("settings-reload-connect".to_string())
-        .spawn(move || {
-            let built = match address {
-                Some(address) => zbus::blocking::connection::Builder::address(address.as_str()),
-                None => zbus::blocking::connection::Builder::session(),
-            }
-            .and_then(|builder| builder.method_timeout(RELOAD_CALL_TIMEOUT).build())
-            .ok();
-            let _ = tx.send(built);
-        });
-    if spawned.is_err() {
-        return Err(());
+/// The bus at this address, or the session's.
+pub(crate) fn bus_at(address: Option<&str>) -> zbus::Result<Builder<'_>> {
+    match address {
+        Some(address) => Builder::address(address),
+        None => Builder::session(),
     }
-    rx.recv_timeout(RELOAD_CONNECT_TIMEOUT)
-        .ok()
-        .flatten()
-        .ok_or(())
 }
 
-/// Persist `cfg` to the registry (via [`crate::model::apply`]) then ask the
-/// compositor to reload. The write is unconditional; the reload is
-/// best-effort and never turns a successful write into an `Err`.
-pub fn apply_and_reload(
-    cfg: &Config,
-    registry: &Registry,
-    client: &ReloadClient,
-) -> Result<ReloadOutcome, String> {
-    crate::model::apply(cfg, registry)?;
-    Ok(client.reload())
+/// With a limit for connecting as well as for each call.
+fn connect(address: Option<&str>) -> zbus::Result<Connection> {
+    icedtea_registry::bus::connect(bus_at(address)?, RELOAD_CALL_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -148,7 +115,7 @@ mod tests {
     /// session bus.
     #[test]
     fn new_does_not_panic_without_a_bus() {
-        let client = ReloadClient::new();
+        let mut client = ReloadClient::new();
         // Whether or not this test environment happens to have a session
         // bus, calling reload() must not panic either.
         let _ = client.reload();

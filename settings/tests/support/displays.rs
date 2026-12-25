@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use icedtea_harness::{CapturedFrame, Compositor, ScreencopyClient, VirtualPointerClient};
+use icedtea_harness::{
+    CapturedFrame, Compositor, ScreencopyClient, VirtualKeyboardClient, VirtualPointerClient,
+};
 
 /// `settings/src/main.rs`'s own `APP_ID`, duplicated here rather than shared
 /// (this module is self-contained by design, see the module docs above).
@@ -61,7 +63,7 @@ pub const REACT: Duration = Duration::from_secs(60);
 pub const BOOT: Duration = Duration::from_secs(60);
 
 /// How long a polling loop sleeps between samples.
-const POLL: Duration = Duration::from_millis(25);
+pub const POLL: Duration = Duration::from_millis(25);
 
 /// One `probe <label> <x> <y>` line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +166,8 @@ pub struct SettingsDriver {
     report: PathBuf,
     screencopy: ScreencopyClient,
     pointer: VirtualPointerClient,
+    /// There before the window is, which would bind no keyboard otherwise.
+    pub keyboard: VirtualKeyboardClient,
     output: (u32, u32),
     /// The desktop's own colour, sampled *before* the window ever opened —
     /// used only to detect the settings process's first paint
@@ -202,7 +206,7 @@ impl SettingsDriver {
     }
 
     /// [`SettingsDriver::open`], with the spawned process's session-bus
-    /// address overridden to `bus_address` when given.
+    /// address overridden to `bus_address`, or to one where there is no bus.
     ///
     /// `icedtea_settings::compositor_reload::ReloadClient::new` (used by the
     /// production reload worker, `ipc::reload::spawn_worker_on_bus(.., None)`)
@@ -230,6 +234,7 @@ impl SettingsDriver {
         let boot_background = pixel_at(&empty, w as u32 - 3, h as u32 / 2)
             .expect("the background probe is inside the frame");
 
+        let keyboard = VirtualKeyboardClient::spawn(&socket);
         let home = tempfile::tempdir().expect("temp XDG_CONFIG_HOME");
         let report = home.path().join("probe.txt");
         let theme_path = home.path().join("theme.css");
@@ -239,13 +244,14 @@ impl SettingsDriver {
             .env("WAYLAND_DISPLAY", &socket)
             .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
             .env("XDG_CONFIG_HOME", home.path())
+            // No registry daemon is on that bus, and nothing else is read in its place.
+            .env("ICEDTEA_REGISTRY_DB", home.path().join("registry.redb"))
             .env("ICEDTEA_UI_THEME", &theme_path)
             .env("ICEDTEA_SETTINGS_PAGE", page)
             .env("ICEDTEA_PROBE_REPORT", &report)
             .stderr(Stdio::null());
-        if let Some(address) = bus_address {
-            command.env("DBUS_SESSION_BUS_ADDRESS", address);
-        }
+        let address = bus_address.unwrap_or(icedtea_harness::NO_SUCH_BUS);
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
         let child = command.spawn().expect("failed to spawn icedtea-settings");
 
         let pointer = VirtualPointerClient::spawn(&socket);
@@ -256,7 +262,12 @@ impl SettingsDriver {
             report,
             screencopy,
             pointer,
-            output: (w as u32, h as u32),
+            keyboard,
+            // The pointer goes all over them.
+            output: (
+                w as u32 * icedtea_harness::OUTPUTS.load(std::sync::atomic::Ordering::Relaxed),
+                h as u32,
+            ),
             boot_background,
             page_root: page.to_string(),
             origin: (0, 0),
@@ -314,10 +325,12 @@ impl SettingsDriver {
     fn wait_for_first_frame(&mut self) {
         let started = Instant::now();
         while started.elapsed() < BOOT {
-            let frame = self.screencopy.capture();
-            let painted = (0..frame.height).step_by(4).any(|y| {
-                (0..frame.width).step_by(4).any(|x| {
-                    pixel_at(&frame, x, y).is_some_and(|px| !matches(px, self.boot_background))
+            // It may be on any of the outputs.
+            let painted = self.screencopy.capture_all().iter().any(|frame| {
+                (0..frame.height).step_by(4).any(|y| {
+                    (0..frame.width).step_by(4).any(|x| {
+                        pixel_at(frame, x, y).is_some_and(|px| !matches(px, self.boot_background))
+                    })
                 })
             });
             if painted {

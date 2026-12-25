@@ -20,10 +20,11 @@ use skia_rs_safe::canvas::Canvas;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Allocation, Rect};
-use crate::text::{Ellipsize, MarkupSpan, TextLayout, TextStyle, WrapMode, parse_markup};
+use crate::text::{Ellipsize, Fit, MarkupSpan, TextLayout, WrapMode, parse_markup};
 use crate::view::controller::{Controller, DndState, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::{PointerState, Universal};
+use crate::widgets::layouts::Layouts;
+use crate::widgets::{PointerState, Universal, content_rect_local, local_rect};
 
 /// A `GtkLabel` showing `text`.
 #[must_use]
@@ -47,6 +48,9 @@ pub trait LabelExt<Msg>: Sized {
     fn yalign(self, a: f32) -> Self;
     /// `GtkLabel:use-markup`.
     fn markup(self, on: bool) -> Self;
+    /// `GtkLabel:attributes`: how the runs of the text, which is shown as it
+    /// is, look. In place of [`LabelExt::markup`].
+    fn spans(self, spans: Vec<MarkupSpan>) -> Self;
     /// `GtkLabel:selectable`.
     fn selectable(self, on: bool) -> Self;
     /// `GtkLabel:use-underline` (mnemonics; the underscore is stripped).
@@ -80,6 +84,9 @@ impl<Msg: Clone + 'static> LabelExt<Msg> for View<Msg> {
     }
     fn markup(self, on: bool) -> Self {
         self.prop(PropName::Markup, Prop::Bool(on))
+    }
+    fn spans(self, spans: Vec<MarkupSpan>) -> Self {
+        self.prop(PropName::Markup, Prop::Spans(Rc::from(spans)))
     }
     fn selectable(self, on: bool) -> Self {
         self.prop(PropName::Selectable, Prop::Bool(on))
@@ -118,6 +125,15 @@ fn wrap_from_u16(raw: u16) -> WrapMode {
     }
 }
 
+/// `GtkLabel:lines` from its prop: a positive count, or `None` for no limit
+/// (GTK's -1, and anything else that is not a positive number).
+fn lines_from(value: Option<&Prop>) -> Option<usize> {
+    match value {
+        Some(Prop::Int(n)) if *n > 0 => usize::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
 fn ellipsize_to_u16(mode: Ellipsize) -> u16 {
     match mode {
         Ellipsize::None => 0,
@@ -136,18 +152,39 @@ fn ellipsize_from_u16(raw: u16) -> Ellipsize {
     }
 }
 
+/// Where a label's looks come from.
+enum Markup {
+    None,
+    /// The text is markup.
+    Parse,
+    /// [`LabelExt::spans`].
+    Given(Rc<[MarkupSpan]>),
+}
+
+impl Markup {
+    fn from_prop(value: Option<&Prop>) -> Self {
+        match value {
+            Some(Prop::Bool(true)) => Markup::Parse,
+            Some(Prop::Spans(spans)) => Markup::Given(Rc::clone(spans)),
+            _ => Markup::None,
+        }
+    }
+}
+
 /// `Kind::Label`'s controller.
 pub struct LabelC {
     /// The wrapped, ellipsized paragraph.
     pub layout: TextLayout,
-    /// Attributed runs from `parse_markup`, empty when markup is off.
+    /// The text's attributed runs, empty when it has none.
     pub spans: Vec<MarkupSpan>,
     /// The selected byte range, when the label is selectable and has one.
     pub selection: Option<Range<usize>>,
-    /// `(byte range, uri)` for every `<a href>` the markup carried.
+    /// `(byte range, uri)` for every link in `spans`.
     pub links: Vec<(Range<usize>, Rc<str>)>,
     /// Index into `links` under the pointer.
     pub hovered_link: Option<usize>,
+    /// Where the link leads that the primary button went down on.
+    pressed_link: Option<Rc<str>>,
     /// The `selection` subnode, present only while selectable.
     pub selection_node: Option<Node>,
     /// One `link` subnode per entry in `links`.
@@ -156,42 +193,77 @@ pub struct LabelC {
     plain: String,
     wrap: WrapMode,
     ellipsize: Ellipsize,
+    /// `GtkLabel:lines`; `None` for no limit (GTK's -1).
+    lines: Option<usize>,
     xalign: f32,
-    markup: bool,
+    markup: Markup,
     selectable: bool,
     pointer: PointerState,
     /// The `GtkWidget`-universal props (`class`, `id`, `sensitive`, …).
     universal: Universal,
-    /// The width the layout was last built at, so `measure` can reuse it.
-    built_width: Option<f32>,
+    /// The label's font, and its paragraph at other widths.
+    layouts: Layouts,
     /// M6 drag-and-drop: a `Label` is a source/target when the view opts in.
     dnd: DndState,
 }
 
 impl LabelC {
+    /// The line limit in force: GTK applies `lines` only to a label that
+    /// both wraps and ellipsizes.
+    fn line_limit(&self) -> Option<usize> {
+        if self.wrap == WrapMode::None || self.ellipsize == Ellipsize::None {
+            return None;
+        }
+        self.lines
+    }
+
+    /// Where the paragraph is in a label with this `content` box, in the space
+    /// that is given in. It is drawn there, and there its links are.
+    fn text_rect(&self, content: Rect) -> Rect {
+        let (width, height) = self.layout.size();
+        let slack = (content.width - width).max(0.0);
+        let indent = slack * self.xalign.clamp(0.0, 1.0);
+        Rect::new(content.x + indent, content.y, width, height)
+    }
+
+    /// The link drawn at `point` of a label with this `content` box, both in
+    /// the same space.
+    fn link_at(&self, point: (f32, f32), content: Rect) -> Option<usize> {
+        let text = self.text_rect(content);
+        let (x, y) = (point.0 - text.x, point.1 - text.y);
+        self.links.iter().position(|(range, _)| {
+            let rects = self.layout.selection_rects(range.clone());
+            rects
+                .iter()
+                .any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+        })
+    }
+
+    /// Lay the paragraph out in at most `width`.
+    fn fit(&mut self, width: Option<f32>, cx: &mut BuildCx<'_>) {
+        let fit = Fit {
+            width,
+            wrap: self.wrap,
+            ellipsize: self.ellipsize,
+            max_lines: self.line_limit(),
+        };
+        self.layouts
+            .fit(&mut self.layout, &self.plain, width, |style| {
+                TextLayout::build_marked(&self.plain, &self.spans, style, cx.fonts, fit)
+            });
+    }
+
     /// Re-read the text props and rebuild the paragraph and the subnodes.
     fn rebuild(&mut self, node: &Node, cx: &mut BuildCx<'_>, width: Option<f32>) {
-        let (plain, spans, links) = if self.markup {
-            let (plain, spans) = parse_markup(&self.text);
-            let links = extract_links(&self.text, &plain);
-            (plain, spans, links)
-        } else {
-            (self.text.to_string(), Vec::new(), Vec::new())
+        (self.plain, self.spans) = match &self.markup {
+            Markup::None => (self.text.to_string(), Vec::new()),
+            Markup::Parse => parse_markup(&self.text),
+            Markup::Given(spans) => (self.text.to_string(), fitting(spans, &self.text)),
         };
-        self.plain = plain;
-        self.spans = spans;
-        self.links = links;
+        self.links = links_of(&self.spans);
 
-        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-        self.layout = TextLayout::build(
-            &self.plain,
-            &style,
-            cx.fonts,
-            width,
-            self.wrap,
-            self.ellipsize,
-        );
-        self.built_width = width;
+        self.layouts.forget();
+        self.fit(width, cx);
 
         // Subnodes: one `selection` when selectable, one `link` per link, and
         // the `.link` class on the label itself when any link exists.
@@ -223,37 +295,33 @@ impl LabelC {
     }
 }
 
-/// `(range in the plain text, uri)` for every `<a href="…">` in `source`.
-///
-/// `parse_markup` drops `<a>` with every other unknown tag; links are read
-/// here instead so the plain text the two produce stays identical.
-fn extract_links(source: &str, plain: &str) -> Vec<(Range<usize>, Rc<str>)> {
-    let mut out = Vec::new();
-    let mut plain_cursor = 0usize;
-    let mut rest = source;
-    while let Some(open) = rest.find("<a ") {
-        // Everything before the tag lands in the plain text verbatim, modulo
-        // the tags `parse_markup` already removed, so the cursor advances by
-        // the plain-text length of that prefix.
-        plain_cursor += parse_markup(&rest[..open]).0.len();
-        let Some(gt) = rest[open..].find('>').map(|o| open + o) else {
-            break;
-        };
-        let uri = rest[open..gt]
-            .split_once("href=")
-            .map(|(_, tail)| tail.trim_start().trim_start_matches(['"', '\'']))
-            .and_then(|tail| tail.split(['"', '\'']).next())
-            .unwrap_or("");
-        let body_start = gt + 1;
-        let end = rest[body_start..]
-            .find("</a>")
-            .map_or(rest.len(), |o| body_start + o);
-        let body_len = parse_markup(&rest[body_start..end]).0.len();
-        if plain_cursor + body_len <= plain.len() {
-            out.push((plain_cursor..plain_cursor + body_len, Rc::from(uri)));
+/// Those of `spans` that lie in `text`, in order: the two are separate props,
+/// and one can change before the other.
+fn fitting(spans: &[MarkupSpan], text: &str) -> Vec<MarkupSpan> {
+    let mut end = 0;
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.range.start >= end && text.get(span.range.clone()).is_some() {
+            end = span.range.end;
+            out.push(span.clone());
         }
-        plain_cursor += body_len;
-        rest = &rest[(end + 4).min(rest.len())..];
+    }
+    out
+}
+
+/// `(range, uri)` for every link in `spans`, which may be several runs long.
+fn links_of(spans: &[MarkupSpan]) -> Vec<(Range<usize>, Rc<str>)> {
+    let mut out: Vec<(Range<usize>, Rc<str>)> = Vec::new();
+    for span in spans {
+        let Some(uri) = &span.link else {
+            continue;
+        };
+        match out.last_mut() {
+            Some((range, last)) if range.end == span.range.start && last == uri => {
+                range.end = span.range.end;
+            }
+            _ => out.push((span.range.clone(), Rc::clone(uri))),
+        }
     }
     out
 }
@@ -272,10 +340,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
+        let layouts = Layouts::new(cx.env);
         let mut this = LabelC {
             layout: TextLayout::build(
                 "",
-                &TextStyle::from_computed(&ComputedStyle::initial(cx.env)),
+                layouts.style(),
                 cx.fonts,
                 None,
                 WrapMode::None,
@@ -285,6 +354,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             selection: None,
             links: Vec::new(),
             hovered_link: None,
+            pressed_link: None,
             selection_node: None,
             link_nodes: Vec::new(),
             text: props
@@ -300,12 +370,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
                 Some(Prop::Enum(raw)) => ellipsize_from_u16(*raw),
                 _ => Ellipsize::None,
             },
+            lines: lines_from(props.get(PropName::Rows)),
             xalign: props.float(PropName::Xalign, 0.5) as f32,
-            markup: props.bool(PropName::Markup, false),
+            markup: Markup::from_prop(props.get(PropName::Markup)),
             selectable: props.bool(PropName::Selectable, false),
             pointer: PointerState::default(),
             universal: Universal::new(node, Kind::Label),
-            built_width: None,
+            layouts,
             dnd: DndState::default(),
         };
         this.rebuild(node, cx, None);
@@ -339,7 +410,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
                     _ => Ellipsize::None,
                 };
             }
-            PropName::Markup => self.markup = matches!(value, Prop::Bool(true)),
+            PropName::Rows => self.lines = lines_from(Some(value)),
+            PropName::Markup => self.markup = Markup::from_prop(Some(value)),
             PropName::Selectable => self.selectable = matches!(value, Prop::Bool(true)),
             PropName::Xalign => {
                 if let Prop::Float(a) = value {
@@ -348,7 +420,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             }
             _ => return,
         }
-        let width = self.built_width;
+        let width = self.layouts.width();
         self.rebuild(node, cx, width);
     }
 
@@ -356,29 +428,52 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
-        let alloc = cx.tree.allocation(cx.node).map(|a| a.content_box);
-        let clicked = self.pointer.observe(
-            cx.node,
-            ev,
-            alloc.map(|r| Rect::new(0.0, 0.0, r.width, r.height)),
-        );
-        if let Event::PointerMotion { local } = ev {
-            let byte = self.layout.byte_at(*local);
-            self.hovered_link = self
-                .links
-                .iter()
-                .position(|(range, _)| range.contains(&byte));
+        // The label itself is hovered and pressed all over, padding and all.
+        let clicked = self
+            .pointer
+            .observe(cx.node, ev, local_rect(cx.tree, cx.node, cx.node));
+        let under = match (ev, content_rect_local(cx.tree, cx.node)) {
+            (
+                Event::PointerMotion { local }
+                | Event::PointerDown { local, .. }
+                | Event::PointerUp { local, .. },
+                Some(content),
+            ) => self.link_at(*local, content),
+            _ => None,
+        };
+        let uri = under
+            .and_then(|link| self.links.get(link))
+            .map(|l| l.1.clone());
+        // A click on a link is a press and a release on it. By where it leads:
+        // the label may have been given another text in between.
+        let pressed = match ev {
+            Event::PointerDown {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            } => {
+                self.pressed_link = uri.clone();
+                None
+            }
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+            | Event::PointerCancel => self.pressed_link.take(),
+            _ => None,
+        };
+        if matches!(ev, Event::PointerMotion { .. } | Event::PointerLeave) {
+            self.hovered_link = under;
             for (index, link) in self.link_nodes.iter().enumerate() {
                 link.set_state(PseudoStates::HOVER, self.hovered_link == Some(index));
             }
         }
-        if clicked && let Event::PointerUp { local, .. } = ev {
-            let byte = self.layout.byte_at(*local);
-            if let Some((_, uri)) = self.links.iter().find(|(range, _)| range.contains(&byte)) {
-                cx.handled = true;
-                if let Some(msg) = cx.handlers.fire_text(EventKind::ActivateLink, uri) {
-                    return vec![msg];
-                }
+        if clicked
+            && let Some(uri) = uri
+            && pressed.as_ref() == Some(&uri)
+        {
+            cx.handled = true;
+            if let Some(msg) = cx.handlers.fire_text(EventKind::ActivateLink, &uri) {
+                return vec![msg];
             }
         }
         Vec::new()
@@ -390,19 +485,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         cx: &mut BuildCx<'_>,
     ) -> Option<(f32, f32)> {
         let width = available.0.filter(|w| w.is_finite() && *w > 0.0);
-        if width != self.built_width {
-            let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-            self.layout = TextLayout::build(
-                &self.plain,
-                &style,
-                cx.fonts,
-                width,
-                self.wrap,
-                self.ellipsize,
-            );
-            self.built_width = width;
-        }
+        self.fit(width, cx);
         Some(self.layout.size())
+    }
+
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
     }
 
     fn paint(
@@ -412,11 +506,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         style: &ComputedStyle,
         _cx: &mut PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
-        let (text_w, _) = self.layout.size();
-        let slack = (content.width - text_w).max(0.0);
-        let x = content.x + slack * self.xalign.clamp(0.0, 1.0);
-        self.layout.draw(canvas, (x, content.y), style.color());
+        let text = self.text_rect(alloc.content_box);
+        self.layout.draw(canvas, (text.x, text.y), style.color());
         true
     }
 }

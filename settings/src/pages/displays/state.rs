@@ -1,14 +1,18 @@
-//! The GTK-free core of the Displays page: the pending-edit state the page
-//! mutates, the hotplug/property-update reconciliation, and the mode/rect
-//! helpers the canvas and the control panel both read.
+//! The GTK-free core of the Displays page: what the user has set, what the page shows
+//! of it, and the mode/rect helpers the canvas and the control panel both read.
 //!
 //! Moved verbatim out of the old `pages/displays.rs` (M5 contract §2.1) with
 //! its twelve tests. Nothing here knows about a toolkit: `Head`/`HeadEdit`
 //! come from `crate::outputs`, `Rect`/`View` from `displays_canvas`.
 
-use crate::outputs::{Head, HeadEdit, Mode, ModeRequest};
-use crate::pages::displays_canvas::{Rect, View, head_rect};
+use std::collections::BTreeMap;
 
+use crate::outputs::{Head, HeadEdit, Mode, ModeRequest};
+use crate::pages::displays::controls::{reads_as, scale_of};
+use crate::pages::displays_canvas::{self, Rect, View, head_rect};
+
+/// How far (canvas px) the pointer goes before a click is a drag.
+pub const DRAG_THRESHOLD: f64 = 3.0;
 /// Canvas padding (canvas px) kept clear around the scaled monitor layout.
 pub const CANVAS_MARGIN: f64 = 16.0;
 /// How close (layout px) a dragged edge must come before it snaps.
@@ -30,14 +34,58 @@ pub const TRANSFORM_LABELS: [&str; 8] = [
 ];
 pub const TRANSFORM_VALUES: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
+/// What the user has set of an output. The rest of it is as it is on, or comes of what is set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wish {
+    pub enabled: Option<bool>,
+    pub mode: Option<ModeRequest>,
+    /// As it was typed.
+    pub scale: Option<f64>,
+    pub transform: Option<i32>,
+    /// Where it was dragged to.
+    pub place: Option<(i32, i32)>,
+}
+
+impl Wish {
+    /// Forget what is the same in `other`.
+    fn forget(&mut self, other: &Wish) {
+        fn forget<T: PartialEq>(one: &mut Option<T>, other: &Option<T>) {
+            if one == other {
+                *one = None;
+            }
+        }
+        forget(&mut self.enabled, &other.enabled);
+        forget(&mut self.mode, &other.mode);
+        forget(&mut self.scale, &other.scale);
+        forget(&mut self.transform, &other.transform);
+        forget(&mut self.place, &other.place);
+    }
+}
+
+/// Some of the heads by name, and where each is.
+pub type Places = BTreeMap<String, Rect>;
+
+/// All that the user has set and that is not applied yet.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wishes {
+    pub heads: BTreeMap<String, Wish>,
+    /// The arrangement that the last drag has made. It counts while a head has a place in its
+    /// wish.
+    pub placed: Places,
+    /// What was on then. Once something else is, only the dragged ones are where they were put.
+    pub seen: Option<Places>,
+}
+
 /// Everything the page mutates as the user drags and edits. `heads` is the
-/// last snapshot the compositor sent; `edits` is parallel to it (same index)
-/// and holds the pending change for each head.
+/// last snapshot the compositor sent; what the page shows of them is [`edits`].
+#[derive(Clone)]
 pub struct DisplaysState {
     pub heads: Vec<Head>,
-    pub edits: Vec<HeadEdit>,
+    pub wishes: Wishes,
     pub selected: Option<usize>,
-    pub dirty: bool,
+    /// The wishes of the Apply that is under way. The compositor answers one that somebody else
+    /// came before with a cancellation, so there is none any more once it tells of a change.
+    pub submitted: Option<Wishes>,
     /// The layout→canvas mapping from the last draw, reused for drag maths.
     pub view: View,
     pub drag: Option<Drag>,
@@ -51,9 +99,9 @@ impl DisplaysState {
     pub fn new() -> Self {
         DisplaysState {
             heads: Vec::new(),
-            edits: Vec::new(),
+            wishes: Wishes::default(),
             selected: None,
-            dirty: false,
+            submitted: None,
             view: View {
                 scale: 1.0,
                 off_x: CANVAS_MARGIN,
@@ -63,6 +111,12 @@ impl DisplaysState {
             res_options: Vec::new(),
             refresh_options: Vec::new(),
         }
+    }
+
+    /// What the user has set of the head `idx`.
+    pub fn wish(&mut self, idx: usize) -> &mut Wish {
+        let name = self.heads[idx].name.clone();
+        self.wishes.heads.entry(name).or_default()
     }
 }
 
@@ -79,12 +133,16 @@ impl Default for DisplaysState {
 /// `origin` is the canvas-space press point, `start` the dragged head's layout
 /// position when the press landed — the drag is always computed from the press,
 /// never accumulated, so a dropped motion event cannot make the head drift.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Drag {
-    /// Index into `DisplaysState::heads`/`edits`.
+    /// Index into `DisplaysState::heads`.
     pub head: usize,
     pub origin: (f64, f64),
     pub start: (i32, i32),
+    /// Where all were placed is again as it was in this when it ends where it began.
+    pub before: Wishes,
+    /// Where the pointer has it, if that is a drag yet. It goes [beside](place) the others.
+    pub at: Option<Rect>,
 }
 
 /// A fresh edit mirroring a head's current state — the baseline the controls
@@ -102,6 +160,351 @@ pub fn baseline_edit(h: &Head) -> HeadEdit {
         scale: Some(h.scale),
         transform: Some(h.transform),
     }
+}
+
+/// Whether applying `edit` would change anything of a head that is, or will be, as in `is`.
+/// One that is off and stays so is nowhere, and has no size. Two scales that read the same are
+/// the same.
+pub fn differs(edit: &HeadEdit, is: &HeadEdit) -> bool {
+    let scale = match (edit.scale, is.scale) {
+        (Some(one), Some(other)) if reads_as(one) == reads_as(other) => edit.scale,
+        _ => is.scale,
+    };
+    let is_same = *edit
+        == HeadEdit {
+            scale,
+            ..is.clone()
+        };
+    (edit.enabled || is.enabled) && !is_same
+}
+
+/// What the page shows of each head, which is what an Apply asks for.
+pub fn edits(st: &DisplaysState) -> Vec<HeadEdit> {
+    edits_of(&st.heads, &st.wishes)
+}
+
+/// What an Apply asks for: the [`edits`], but all of them shifted so that they start at 0,0. The
+/// compositor does the same with what it is asked for.
+pub fn request(st: &DisplaysState) -> Vec<HeadEdit> {
+    from_origin(edits(st)).0
+}
+
+/// The edits shifted so that those that are on start at 0,0, and by how much that is.
+fn from_origin(mut edits: Vec<HeadEdit>) -> (Vec<HeadEdit>, (i32, i32)) {
+    let on = || edits.iter().filter(|edit| edit.enabled);
+    let places = || on().filter_map(|edit| edit.position);
+    let left = places().map(|(x, _)| x).min().unwrap_or_default();
+    let top = places().map(|(_, y)| y).min().unwrap_or_default();
+    let by = (-left, -top);
+    for edit in edits.iter_mut().filter(|edit| edit.enabled) {
+        edit.position = edit.position.map(|place| shifted(place, by));
+    }
+    (edits, by)
+}
+
+fn shifted((x, y): (i32, i32), (right, down): (i32, i32)) -> (i32, i32) {
+    (x.saturating_add(right), y.saturating_add(down))
+}
+
+/// By how much all heads have moved that were on in `was`, and are in `is`. If that is not the
+/// same for all it is no shift.
+fn shift(was: &[Head], is: &[Head]) -> (i32, i32) {
+    let on = is.iter().filter(|head| head.enabled);
+    let mut moves = on.filter_map(|head| {
+        let mut was = was.iter().filter(|was| was.enabled);
+        let was = was.find(|was| was.name == head.name)?;
+        Some((head.x.saturating_sub(was.x), head.y.saturating_sub(was.y)))
+    });
+    let first = moves.next().unwrap_or_default();
+    match moves.all(|by| by == first) {
+        true => first,
+        false => (0, 0),
+    }
+}
+
+/// All is told from another place on: what was dragged goes along.
+fn shift_wishes(wishes: &mut Wishes, by: (i32, i32)) {
+    for wish in wishes.heads.values_mut() {
+        wish.place = wish.place.map(|place| shifted(place, by));
+    }
+    let seen = wishes.seen.iter_mut().flat_map(BTreeMap::values_mut);
+    for rect in wishes.placed.values_mut().chain(seen) {
+        rect.x += f64::from(by.0);
+        rect.y += f64::from(by.1);
+    }
+}
+
+/// What the edits are changes of: the Apply that is under way, or else what is on.
+pub fn applied_edits(st: &DisplaysState) -> Vec<HeadEdit> {
+    edits_of(
+        &st.heads,
+        st.submitted.as_ref().unwrap_or(&Wishes::default()),
+    )
+}
+
+/// Whether there is anything to apply, or to take back.
+pub fn is_edited(st: &DisplaysState) -> bool {
+    let is = applied_edits(st);
+    edits(st)
+        .iter()
+        .zip(&is)
+        .any(|(edit, is)| differs(edit, is))
+}
+
+/// What becomes of the `heads` with the `wishes`. It goes by nothing else.
+pub fn edits_of(heads: &[Head], wishes: &Wishes) -> Vec<HeadEdit> {
+    let mut edits = sized(heads, wishes);
+    let places = arrangement(heads, wishes, &edits);
+    for edit in &mut edits {
+        if let Some(rect) = places.get(&edit.name) {
+            edit.position = Some((rect.x.round() as i32, rect.y.round() as i32));
+        }
+    }
+    edits
+}
+
+/// The same, but each head where it is on.
+fn sized(heads: &[Head], wishes: &Wishes) -> Vec<HeadEdit> {
+    let edit = |head: &Head| {
+        let live = baseline_edit(head);
+        let Some(wish) = wishes.heads.get(&head.name) else {
+            return live;
+        };
+        let enabled = wish.enabled.unwrap_or(head.enabled);
+        // One that is switched on needs one.
+        let default = || default_mode_for(head).filter(|_| enabled && !head.enabled);
+        HeadEdit {
+            enabled,
+            mode: wish.mode.or(live.mode).or_else(default),
+            scale: Some(wish.scale.map_or(head.scale, |typed| scale_of(head, typed))),
+            transform: wish.transform.or(live.transform),
+            ..live
+        }
+    };
+    heads.iter().map(edit).collect()
+}
+
+/// Where the heads go that have the sizes of `edits`: as they are on, or as the last drag has left
+/// them. One that is switched off keeps its place among the others for when it is on again, with
+/// the size that it is on with. One that was in no arrangement goes where it was last on, or beside
+/// the others if one is there. What a drag or a switch leaves between them closes up.
+fn arrangement(heads: &[Head], wishes: &Wishes, edits: &[HeadEdit]) -> Places {
+    let live = places_on(heads);
+    let rects: Vec<Rect> = live.values().copied().collect();
+    let was_joined = displays_canvas::joined(&rects, None) == rects;
+    let is_dragged = |name: &String| wishes.heads.get(name).is_some_and(|w| w.place.is_some());
+    let on: Places = (heads.iter().zip(edits))
+        .filter(|(_, edit)| edit.enabled)
+        .map(|(head, edit)| (head.name.clone(), rect_of(head, edit)))
+        .collect();
+    // It has another size only once it is on.
+    let now = |(name, rect): (&String, &Rect)| {
+        let size = on.get(name).unwrap_or(rect);
+        Rect::new(rect.x, rect.y, size.w, size.h)
+    };
+    let base = if !wishes.heads.keys().any(is_dragged) {
+        live
+    } else if wishes.seen.as_ref() == Some(&live) {
+        wishes.placed.clone()
+    } else {
+        let is_there = |name: &String| on.contains_key(name) && !is_dragged(name);
+        let there = live.into_iter().filter(|(name, _)| is_there(name));
+        let dragged = wishes.placed.iter().filter(|(name, _)| is_dragged(name));
+        let dragged = dragged.map(|to| (to.0.clone(), now(to))).collect();
+        displays_canvas::put_among(there.collect(), &wishes.placed, dragged)
+    };
+    let now: Vec<Rect> = base.iter().map(now).collect();
+    let rects: Vec<Rect> = base.values().copied().collect();
+    let rects = displays_canvas::arranged(&rects, &now);
+    let mut places: Places = base.into_keys().zip(rects).collect();
+    let mut there: Vec<Rect> = (places.iter())
+        .filter(|(name, _)| on.contains_key(*name))
+        .map(|(_, rect)| *rect)
+        .collect();
+    for (name, rect) in &on {
+        let (name, rect) = (name.clone(), *rect);
+        if places.contains_key(&name) {
+            continue;
+        }
+        let is_free = !there.iter().any(|other| rect.is_over(other));
+        let beside = displays_canvas::nearest_fit(rect, &there).filter(|_| !is_free);
+        let rect = beside.unwrap_or(rect);
+        there.push(rect);
+        places.insert(name, rect);
+    }
+    if was_joined || wishes.heads.keys().any(is_dragged) {
+        close_up(&mut places, |name| on.contains_key(name), None);
+    }
+    places
+}
+
+/// Have those of `places` that are on next to each other. The one called `fixed` stays.
+fn close_up(places: &mut Places, is_on: impl Fn(&String) -> bool, fixed: Option<&String>) {
+    let on: Vec<&String> = places.keys().filter(|name| is_on(name)).collect();
+    let fixed = on.iter().position(|name| Some(*name) == fixed);
+    let rects: Vec<Rect> = on.iter().map(|name| places[*name]).collect();
+    let rects = displays_canvas::joined(&rects, fixed);
+    let on: Places = on.into_iter().cloned().zip(rects).collect();
+    places.extend(on);
+}
+
+/// The heads that are on, and where.
+fn places_on(heads: &[Head]) -> Places {
+    let on = heads.iter().filter(|head| head.enabled);
+    on.map(|head| (head.name.clone(), rect_of(head, &baseline_edit(head))))
+        .collect()
+}
+
+/// Where the head `idx` goes that the user drags to `at`: next to another one that is on.
+pub fn beside(st: &DisplaysState, idx: usize, at: (f64, f64)) -> Option<(i32, i32)> {
+    let (rects, enabled) = all_rects(st);
+    let dragged = Rect::new(at.0, at.1, rects[idx].w, rects[idx].h);
+    let others = rects.into_iter().zip(enabled).enumerate();
+    let others: Vec<Rect> = others
+        .filter(|(i, (_, enabled))| *enabled && *i != idx)
+        .map(|(_, (rect, _))| rect)
+        .collect();
+    displays_canvas::dropped(dragged, &others, SNAP_THRESHOLD)
+}
+
+/// The user drags the head `idx`, which is on, to `at`, which is [`beside`] the others, and has
+/// all of them as they are shown then.
+pub fn place(st: &mut DisplaysState, idx: usize, at: (i32, i32)) {
+    let mut edits = edits(st);
+    let mut placed = arrangement(&st.heads, &st.wishes, &edits);
+    edits[idx].position = Some(at);
+    let dragged = rect_of(&st.heads[idx], &edits[idx]);
+    placed.insert(edits[idx].name.clone(), dragged);
+    let is_on = |name: &String| edits.iter().any(|edit| edit.enabled && edit.name == *name);
+    close_up(&mut placed, is_on, Some(&edits[idx].name));
+    let on = placed.iter().filter(|(name, _)| is_on(name));
+    let on: Vec<Rect> = on.map(|(_, rect)| *rect).collect();
+    // One that is off does not come back where there is another one now.
+    placed.retain(|name, rect| is_on(name) || !on.iter().any(|on| rect.is_over(on)));
+    st.wishes.placed = placed;
+    st.wishes.seen = Some(places_on(&st.heads));
+    st.wish(idx).place = Some(at);
+}
+
+/// Forget the wishes that `were` applied, or refused. What the user has set since stays.
+pub fn forget(wishes: &mut Wishes, were: &Wishes) {
+    for (name, wish) in &mut wishes.heads {
+        if let Some(was) = were.heads.get(name) {
+            wish.forget(was);
+        }
+    }
+}
+
+/// Forget the wishes that are how it is on.
+pub fn settle(heads: &[Head], wishes: &mut Wishes) {
+    for head in heads {
+        let Some(wish) = wishes.heads.get_mut(&head.name) else {
+            continue;
+        };
+        let live = baseline_edit(head);
+        let is_scale = |scale: &f64| reads_as(*scale) == reads_as(head.scale);
+        wish.forget(&Wish {
+            enabled: Some(head.enabled),
+            mode: live.mode,
+            scale: wish.scale.filter(is_scale),
+            transform: live.transform,
+            place: None,
+        });
+    }
+    // One is where it was put, if it is there as well without that.
+    for head in heads {
+        let mut without = wishes.clone();
+        without.seen = None;
+        if let Some(wish) = without.heads.get_mut(&head.name) {
+            wish.place = None;
+        }
+        if edits_of(heads, &without) == edits_of(heads, wishes)
+            && let Some(wish) = wishes.heads.get_mut(&head.name)
+        {
+            wish.place = None;
+        }
+    }
+}
+
+/// An Apply of the wishes that were `submitted` is done. The heads are told next. Until then they
+/// are known to be like this.
+pub fn accept(st: &mut DisplaysState, submitted: &Wishes) {
+    let (edits, by) = from_origin(edits_of(&st.heads, submitted));
+    for (head, edit) in st.heads.iter_mut().zip(&edits) {
+        *head = applied_to(head, edit);
+        if !head.enabled {
+            (head.x, head.y) = shifted((head.x, head.y), by);
+        }
+    }
+    forget(&mut st.wishes, submitted);
+    shift_wishes(&mut st.wishes, by);
+    // What was dragged since was so among all of this.
+    st.wishes.seen = Some(places_on(&st.heads));
+}
+
+/// It was refused.
+pub fn refuse(st: &mut DisplaysState, submitted: &Wishes) {
+    forget(&mut st.wishes, submitted);
+    // What was dragged since was so among what is taken back.
+    st.wishes.seen = None;
+}
+
+/// The heads are told. What the user has set stays, and the rest is as it is told.
+///
+/// When the connector set changed (a hotplug/unplug) nothing stays. Returns whether that
+/// discarded anything, for a brief status to the user.
+pub fn follow(st: &mut DisplaysState, heads: &[Head]) -> bool {
+    st.submitted = None;
+    let is_same = same_connector_set(&st.heads, heads);
+    let is_dropped = !is_same && is_edited(st);
+    // Where one is that is off is not told, so it goes by where it was last among the others.
+    let by = shift(&st.heads, heads);
+    let mut heads = heads.to_vec();
+    for head in heads.iter_mut().filter(|head| !head.enabled) {
+        if let Some(was) = st.heads.iter().find(|was| was.name == head.name) {
+            (head.x, head.y) = shifted((was.x, was.y), by);
+        }
+    }
+    if is_same {
+        settle(&st.heads, &mut st.wishes);
+        shift_wishes(&mut st.wishes, by);
+        settle(&heads, &mut st.wishes);
+    } else {
+        st.wishes = Wishes::default();
+    }
+    // The selected connector is preserved by name.
+    let name = st.selected.and_then(|i| st.heads.get(i)).map(|h| &h.name);
+    let selected = heads.iter().position(|h| Some(&h.name) == name);
+    st.selected = selected.or((!heads.is_empty()).then_some(0));
+    st.heads = heads;
+    // Any in-flight drag was indexed against the *old* head list, which
+    // the new one may reorder or shorten (finding #2).
+    st.drag = None;
+    is_dropped
+}
+
+/// `head` as it is once `edit` is applied.
+pub fn applied_to(head: &Head, edit: &HeadEdit) -> Head {
+    let mut head = head.clone();
+    head.enabled = edit.enabled;
+    if !edit.enabled {
+        return head;
+    }
+    if let Some(mode) = edit.mode {
+        let is = |m: &&Mode| {
+            (m.width, m.height, m.refresh_mhz) == (mode.width, mode.height, mode.refresh_mhz)
+        };
+        head.current_mode = Some(head.modes.iter().find(is).copied().unwrap_or(Mode {
+            width: mode.width,
+            height: mode.height,
+            refresh_mhz: mode.refresh_mhz,
+            preferred: false,
+        }));
+    }
+    (head.x, head.y) = edit.position.unwrap_or((head.x, head.y));
+    head.scale = edit.scale.unwrap_or(head.scale);
+    head.transform = edit.transform.unwrap_or(head.transform);
+    head
 }
 
 /// A sensible mode to adopt when a head gains a concrete mode but the edit
@@ -138,80 +541,6 @@ pub fn same_connector_set(a: &[Head], b: &[Head]) -> bool {
     an == bn
 }
 
-/// The result of reconciling a fresh head snapshot against the page's cached
-/// heads + pending edits.
-pub struct Reconciled {
-    /// Edits parallel to the new head snapshot.
-    pub edits: Vec<HeadEdit>,
-    /// Selection index into the new snapshot.
-    pub selected: Option<usize>,
-    /// Whether the connector set was unchanged (edits/selection preserved).
-    pub compatible: bool,
-    /// Whether pending, unapplied edits had to be discarded because the set
-    /// changed — used to surface a brief status to the user.
-    pub dropped: bool,
-}
-
-/// Reconcile a `HeadsChanged` snapshot against the current state.
-///
-/// When the connector set is unchanged the caller's pending edits are carried
-/// over (matched by connector name, since `edits`/`old_heads` are index-
-/// parallel but the new snapshot may reorder), and the selected connector is
-/// preserved by name. When the set actually changed (a hotplug/unplug) every
-/// head falls back to its baseline and selection resets, and `dropped` reports
-/// whether that discarded any unapplied work (`dirty`).
-pub fn reconcile(
-    old_heads: &[Head],
-    old_edits: &[HeadEdit],
-    old_selected: Option<usize>,
-    dirty: bool,
-    new_heads: &[Head],
-) -> Reconciled {
-    let compatible = same_connector_set(old_heads, new_heads);
-    let selected_name = old_selected
-        .and_then(|i| old_heads.get(i))
-        .map(|h| h.name.as_str());
-    let selected = selected_name
-        .and_then(|name| new_heads.iter().position(|h| h.name == name))
-        .or(if new_heads.is_empty() { None } else { Some(0) });
-
-    if compatible {
-        // Carry a pending edit forward ONLY for heads the user actually touched
-        // (whose cached edit diverges from the baseline of its cached head).
-        // Untouched heads re-baseline from the fresh snapshot, so an external
-        // change to another head is reflected here rather than being reverted on
-        // the next Apply. (#11)
-        let edits = new_heads
-            .iter()
-            .map(|h| {
-                let touched = old_edits
-                    .iter()
-                    .zip(old_heads.iter())
-                    .find(|(e, oh)| e.name == h.name && oh.name == h.name)
-                    .filter(|(e, oh)| **e != baseline_edit(oh));
-                match touched {
-                    Some((e, _)) => e.clone(),
-                    None => baseline_edit(h),
-                }
-            })
-            .collect();
-        Reconciled {
-            edits,
-            selected,
-            compatible,
-            dropped: false,
-        }
-    } else {
-        let edits = new_heads.iter().map(baseline_edit).collect();
-        Reconciled {
-            edits,
-            selected,
-            compatible,
-            dropped: dirty,
-        }
-    }
-}
-
 /// Distinct `(w, h)` resolutions a head advertises, largest area first.
 pub fn distinct_resolutions(modes: &[Mode]) -> Vec<(i32, i32)> {
     let mut out: Vec<(i32, i32)> = Vec::new();
@@ -240,68 +569,37 @@ pub fn format_refresh(mhz: i32) -> String {
     format!("{:.2} Hz", mhz as f64 / 1000.0)
 }
 
-/// The enabled heads' layout rects, and the head indices they map back to.
-pub fn enabled_rects(st: &DisplaysState) -> (Vec<usize>, Vec<Rect>) {
-    let mut idxs = Vec::new();
-    let mut rects = Vec::new();
-    for (i, e) in st.edits.iter().enumerate() {
-        if !e.enabled {
-            continue;
-        }
-        let (w, h) = e
-            .mode
-            .map(|m| (m.width, m.height))
-            .or_else(|| {
-                st.heads
-                    .get(i)
-                    .and_then(|hd| hd.current_mode)
-                    .map(|m| (m.width, m.height))
-            })
-            .unwrap_or((0, 0));
-        if w == 0 || h == 0 {
-            continue;
-        }
-        let scale = e.scale.unwrap_or(1.0);
-        let transform = e.transform.unwrap_or(0);
-        let (x, y) = e.position.unwrap_or((0, 0));
-        idxs.push(i);
-        rects.push(head_rect(w, h, scale, transform, x, y));
-    }
-    (idxs, rects)
+/// The layout rect of `head` as `edit` has it, sized from the edit's mode, else one that it
+/// advertises, else a 1920×1080 fallback, so that any monitor is on the canvas.
+fn rect_of(head: &Head, edit: &HeadEdit) -> Rect {
+    let mode = edit.mode.or_else(|| default_mode_for(head));
+    let (w, h) = mode
+        .map(|m| (m.width, m.height))
+        .filter(|(w, h)| *w != 0 && *h != 0)
+        .unwrap_or((1920, 1080));
+    let (x, y) = edit.position.unwrap_or((head.x, head.y));
+    let scale = edit.scale.unwrap_or(1.0);
+    head_rect(w, h, scale, edit.transform.unwrap_or(0), x, y)
 }
 
-/// Every head's layout rect for drawing and hit-testing, tagged with whether
-/// the head is enabled. Unlike [`enabled_rects`] this includes DISABLED heads
-/// (and mode-less ones), sized from the edit's mode, else the head's current or
-/// first advertised mode, else a 1920×1080 fallback, so a disabled monitor
-/// stays visible on the canvas and can be re-selected to switch it back on. The
-/// caller greys out entries whose flag is `false`. (#10)
-pub fn all_rects(st: &DisplaysState) -> (Vec<usize>, Vec<Rect>, Vec<bool>) {
-    let mut idxs = Vec::new();
-    let mut rects = Vec::new();
-    let mut enabled = Vec::new();
-    for (i, e) in st.edits.iter().enumerate() {
-        let head = st.heads.get(i);
-        let (mut w, mut h) = e
-            .mode
-            .map(|m| (m.width, m.height))
-            .or_else(|| head.and_then(|hd| hd.current_mode.map(|m| (m.width, m.height))))
-            .or_else(|| head.and_then(|hd| hd.modes.first().map(|m| (m.width, m.height))))
-            .unwrap_or((0, 0));
-        if w == 0 || h == 0 {
-            // No mode information at all — still draw a placeholder so the head
-            // is selectable.
-            w = 1920;
-            h = 1080;
+/// Every head's layout rect for drawing and hit-testing, and whether it is enabled. A disabled
+/// monitor stays visible on the canvas and can be re-selected to switch it back on: the caller
+/// greys out entries whose flag is `false`, and has room for each of them. (#10)
+pub fn all_rects(st: &DisplaysState) -> (Vec<Rect>, Vec<bool>) {
+    let edits = edits(st);
+    let all = st.heads.iter().zip(&edits);
+    let (mut rects, enabled): (Vec<Rect>, Vec<bool>) = all
+        .map(|(head, edit)| (rect_of(head, edit), edit.enabled))
+        .unzip();
+    let on = rects.iter().zip(&enabled).filter(|(_, enabled)| **enabled);
+    let mut there: Vec<Rect> = on.map(|(rect, _)| *rect).collect();
+    for (rect, _) in rects.iter_mut().zip(&enabled).filter(|(_, on)| !**on) {
+        if there.iter().any(|other| rect.is_over(other)) {
+            *rect = displays_canvas::nearest_fit(*rect, &there).unwrap_or(*rect);
         }
-        let scale = e.scale.unwrap_or(1.0);
-        let transform = e.transform.unwrap_or(0);
-        let (x, y) = e.position.unwrap_or((0, 0));
-        idxs.push(i);
-        rects.push(head_rect(w, h, scale, transform, x, y));
-        enabled.push(e.enabled);
+        there.push(*rect);
     }
-    (idxs, rects, enabled)
+    (rects, enabled)
 }
 
 #[cfg(test)]
@@ -310,7 +608,7 @@ mod tests {
     use crate::pages::displays::fixtures::mode;
 
     /// A single-mode `Head` named `name`, enabled at the origin — the common
-    /// shape this module's reconcile/`same_connector_set` tests want.
+    /// shape this module's `follow`/`same_connector_set` tests want.
     fn head(name: &str) -> Head {
         crate::pages::displays::fixtures::head(name, 1920, 1080, 0, 0, true)
     }
@@ -379,78 +677,65 @@ mod tests {
         assert!(!same_connector_set(&a, &[head("DP-1"), head("DP-2")]));
     }
 
+    /// A page that shows `heads`, with the last one selected.
+    fn state_of(heads: Vec<Head>) -> DisplaysState {
+        DisplaysState {
+            selected: heads.len().checked_sub(1),
+            heads,
+            ..DisplaysState::new()
+        }
+    }
+
     #[test]
-    fn reconcile_preserves_edits_when_the_set_is_unchanged() {
-        // Two heads with a pending, unapplied edit on the second.
-        let old_heads = vec![head("DP-1"), head("HDMI-A-1")];
-        let mut edits: Vec<HeadEdit> = old_heads.iter().map(baseline_edit).collect();
-        edits[1].position = Some((500, 600)); // user dragged HDMI-A-1
-        edits[1].enabled = false; // and disabled it
+    fn what_was_set_stays_when_the_set_is_unchanged() {
+        // Two heads with pending, unapplied changes of the second.
+        let mut st = state_of(vec![head("DP-1"), head("HDMI-A-1")]);
+        place(&mut st, 1, (500, 600));
+        st.wish(1).enabled = Some(false);
 
         // A HeadsChanged for the SAME connectors, but reordered and with a
         // refreshed mode list (a property update, not a hotplug).
         let mut hdmi = head("HDMI-A-1");
         hdmi.modes.push(mode(1280, 720, 60000, false));
-        let new_heads = vec![hdmi, head("DP-1")];
-
-        let r = reconcile(&old_heads, &edits, Some(1), true, &new_heads);
-        assert!(r.compatible);
-        assert!(!r.dropped);
+        assert!(!follow(&mut st, &[hdmi, head("DP-1")]));
         // Selection followed HDMI-A-1 to its new index 0.
-        assert_eq!(r.selected, Some(0));
-        // The pending edit for HDMI-A-1 survived, matched by name to new idx 0.
-        assert_eq!(r.edits[0].name, "HDMI-A-1");
-        assert_eq!(r.edits[0].position, Some((500, 600)));
-        assert!(!r.edits[0].enabled);
+        assert_eq!(st.selected, Some(0));
+        let edits = edits(&st);
+        assert_eq!(edits[0].name, "HDMI-A-1");
+        assert_eq!(edits[0].position, Some((500, 600)));
+        assert!(!edits[0].enabled);
     }
 
     #[test]
-    fn reconcile_resets_and_reports_dropped_on_a_set_change() {
-        let old_heads = vec![head("DP-1"), head("HDMI-A-1")];
-        let mut edits: Vec<HeadEdit> = old_heads.iter().map(baseline_edit).collect();
-        edits[0].position = Some((123, 456)); // unapplied work
+    fn a_set_change_resets_and_reports_what_it_dropped() {
+        let mut st = state_of(vec![head("DP-1"), head("HDMI-A-1")]);
+        place(&mut st, 0, (123, 456));
 
         // HDMI-A-1 was unplugged: the connector set changed.
-        let new_heads = vec![head("DP-1")];
-
-        let r = reconcile(&old_heads, &edits, Some(1), true, &new_heads);
-        assert!(!r.compatible);
         assert!(
-            r.dropped,
-            "unapplied edits were discarded, so dropped must be set"
+            follow(&mut st, &[head("DP-1")]),
+            "unapplied edits were discarded"
         );
-        // Everything falls back to baseline for the surviving head.
-        assert_eq!(r.edits, vec![baseline_edit(&head("DP-1"))]);
+        assert_eq!(edits(&st), vec![baseline_edit(&head("DP-1"))]);
         // Selection was on the now-gone head, so it resets to the first head.
-        assert_eq!(r.selected, Some(0));
+        assert_eq!(st.selected, Some(0));
     }
 
     #[test]
-    fn reconcile_rebaselines_untouched_heads_from_external_changes() {
+    fn untouched_heads_follow_external_changes() {
         // Two heads; the user touched only DP-1. HDMI-A-1 is left untouched.
-        let old_heads = vec![head("DP-1"), head("HDMI-A-1")];
-        let mut edits: Vec<HeadEdit> = old_heads.iter().map(baseline_edit).collect();
-        edits[0].position = Some((100, 200)); // user dragged DP-1 (touched)
-
-        // A compatible HeadsChanged where an *external* actor moved and rescaled
-        // HDMI-A-1 (the head the user never touched).
         let mut hdmi = head("HDMI-A-1");
-        hdmi.x = 4321;
-        hdmi.y = 8765;
-        hdmi.scale = 2.0;
-        let new_heads = vec![head("DP-1"), hdmi.clone()];
+        hdmi.x = 1920;
+        let mut st = state_of(vec![head("DP-1"), hdmi.clone()]);
+        place(&mut st, 0, (3840, 0));
 
-        let r = reconcile(&old_heads, &edits, Some(0), true, &new_heads);
-        assert!(r.compatible);
-        assert!(!r.dropped);
-        // DP-1 was touched: its pending edit is preserved, NOT reverted.
-        assert_eq!(r.edits[0].name, "DP-1");
-        assert_eq!(r.edits[0].position, Some((100, 200)));
-        // HDMI-A-1 was untouched: it re-baselines to the fresh external state
-        // instead of carrying the stale cached baseline forward. (#11)
-        assert_eq!(r.edits[1], baseline_edit(&hdmi));
-        assert_eq!(r.edits[1].position, Some((4321, 8765)));
-        assert_eq!(r.edits[1].scale, Some(2.0));
+        // An *external* actor moved and rescaled HDMI-A-1.
+        (hdmi.x, hdmi.y, hdmi.scale) = (2020, 200, 2.0);
+        assert!(!follow(&mut st, &[head("DP-1"), hdmi.clone()]));
+        // The one that was put on its right still is there.
+        assert_eq!(edits(&st)[0].position, Some((2980, 200)));
+        // HDMI-A-1 is as it is on, and not as it was. (#11)
+        assert_eq!(edits(&st)[1], baseline_edit(&hdmi));
     }
 
     #[test]
@@ -508,33 +793,23 @@ mod tests {
     fn all_rects_includes_disabled_heads_for_selection() {
         // A disabled head must still produce a rect so it stays visible and
         // selectable on the canvas. (#10)
-        let mut st = DisplaysState::new();
-        st.heads = vec![head("DP-1"), head("HDMI-A-1")];
-        st.edits = st.heads.iter().map(baseline_edit).collect();
-        st.edits[1].enabled = false;
+        let mut st = state_of(vec![head("DP-1"), head("HDMI-A-1")]);
+        st.wish(1).enabled = Some(false);
 
-        let (idxs, rects, enabled) = all_rects(&st);
-        assert_eq!(idxs, vec![0, 1]);
+        let (rects, enabled) = all_rects(&st);
         assert_eq!(rects.len(), 2);
         assert_eq!(enabled, vec![true, false]);
-        // enabled_rects, by contrast, drops the disabled head.
-        let (en_idxs, _) = enabled_rects(&st);
-        assert_eq!(en_idxs, vec![0]);
     }
 
     #[test]
     fn all_rects_sizes_a_mode_less_head_with_a_fallback() {
         // A head with no mode info at all still gets a non-zero placeholder rect
         // so it can be hit-tested and selected.
-        let mut st = DisplaysState::new();
         let mut h = head("HEADLESS-1");
         h.modes = vec![];
         h.current_mode = None;
-        st.heads = vec![h];
-        st.edits = st.heads.iter().map(baseline_edit).collect();
-
-        let (idxs, rects, _enabled) = all_rects(&st);
-        assert_eq!(idxs, vec![0]);
+        let (rects, _enabled) = all_rects(&state_of(vec![h]));
+        assert_eq!(rects.len(), 1);
         assert!(
             rects[0].w > 0.0 && rects[0].h > 0.0,
             "fallback rect must be non-empty"
@@ -559,15 +834,11 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_set_change_without_pending_edits_is_not_dropped() {
-        let old_heads = vec![head("DP-1")];
-        let edits: Vec<HeadEdit> = old_heads.iter().map(baseline_edit).collect();
+    fn a_set_change_without_pending_edits_drops_nothing() {
+        let mut st = state_of(vec![head("DP-1")]);
         // A clean hotplug (no unapplied work) must not claim edits were dropped.
-        let new_heads = vec![head("DP-1"), head("DP-2")];
-        let r = reconcile(&old_heads, &edits, Some(0), false, &new_heads);
-        assert!(!r.compatible);
-        assert!(!r.dropped);
-        assert_eq!(r.edits.len(), 2);
+        assert!(!follow(&mut st, &[head("DP-1"), head("DP-2")]));
+        assert_eq!(edits(&st).len(), 2);
     }
 }
 
@@ -576,16 +847,14 @@ mod move_proof {
     /// The twelve module tests of the old `pages/displays.rs` now live here,
     /// and every item they exercise is reachable at this path.
     ///
-    /// Mutation check: rename `state::reconcile` to `state::reconcile2`; this
+    /// Mutation check: rename `state::follow` to `state::follow2`; this
     /// test stops compiling. Restore.
     #[test]
     fn the_pure_core_is_reachable_at_pages_displays_state() {
-        let heads: Vec<crate::outputs::Head> = Vec::new();
-        let r = super::reconcile(&heads, &[], None, false, &heads);
-        assert!(r.edits.is_empty());
-        assert_eq!(r.selected, None);
-        assert!(r.compatible, "an empty-to-empty set change is compatible");
-        assert!(!r.dropped);
+        let mut st = super::DisplaysState::new();
+        assert!(!super::follow(&mut st, &[]));
+        assert!(super::edits(&st).is_empty());
+        assert_eq!(st.selected, None);
         assert_eq!(super::CANVAS_MARGIN, 16.0);
         assert_eq!(super::SNAP_THRESHOLD, 40.0);
         assert_eq!(super::TRANSFORM_VALUES, [0, 1, 2, 3, 4, 5, 6, 7]);

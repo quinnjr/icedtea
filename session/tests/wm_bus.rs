@@ -7,7 +7,7 @@
 //! not touch (a real compositor or a sibling test's bus is on it). Each test
 //! here stands up its own `dbus-daemon`, serves a `#[zbus::interface]` stub at
 //! `COMPOSITOR_PATH` that claims `org.icedtea.Compositor`, and points a
-//! `ZbusWmClient` at it through `ZbusWmClient::with_connection`.
+//! `ZbusWmClient` at it through `ZbusWmClient::with_connections`.
 //!
 //! Tests skip visibly (a greppable `LEXSKIP:` marker, the same posture
 //! `fake_logind.rs` takes) when no `dbus-daemon` binary exists — **CI must
@@ -20,11 +20,16 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
+    LockScreenState,
 };
-use icedtea_session::wm_client::{LockState, WmClient, ZbusWmClient, version_mismatch};
+use icedtea_session::wm_client::{
+    COMPOSITOR_CALL_TIMEOUT, LockScreen, LockState, WmClient, ZbusWmClient, version_mismatch,
+};
 
 /// How long a freshly spawned `dbus-daemon` gets to print its address.
 const BUS_BOOT: Duration = Duration::from_secs(5);
+/// The version of a compositor that does not answer when it is asked for it.
+const STALLS: u32 = u32::MAX;
 const NO_BUS: &str = "no dbus-daemon (could not start a private session bus)";
 
 /// A private session-bus instance this test owns outright, killed on drop.
@@ -80,8 +85,16 @@ impl CompositorStub {
         self.locked
     }
 
+    #[zbus(out_args("locked", "state"))]
+    fn lock_screen(&self) -> (bool, u8) {
+        (self.locked, LockScreenState::Shown as u8)
+    }
+
     #[zbus(property)]
-    fn version(&self) -> u32 {
+    async fn version(&self) -> u32 {
+        if self.version == STALLS {
+            std::future::pending::<()>().await;
+        }
         self.version
     }
 }
@@ -108,14 +121,10 @@ impl FakeCompositor {
         Ok(FakeCompositor { bus, service })
     }
 
-    /// A `ZbusWmClient` pointed at this private bus. `with_connection` reads
+    /// A `ZbusWmClient` pointed at this private bus. `with_connections` reads
     /// the stub's `Version`, so the stub must be served before this is called.
     fn client(&self) -> ZbusWmClient {
-        let conn = zbus::blocking::connection::Builder::address(self.bus.address.as_str())
-            .expect("connect to the private bus")
-            .build()
-            .expect("build the client connection");
-        ZbusWmClient::with_connection(conn)
+        client_at(&self.bus.address).expect("build the client")
     }
 
     fn emit_lock_changed(&self, seq: u64, locked: bool) {
@@ -143,6 +152,15 @@ impl FakeCompositor {
             )
             .expect("emit malformed SessionLockChanged");
     }
+}
+
+fn client_at(address: &str) -> zbus::Result<ZbusWmClient> {
+    let address = address.to_string();
+    ZbusWmClient::with_connections(move || {
+        zbus::blocking::connection::Builder::address(address.as_str())?
+            .method_timeout(COMPOSITOR_CALL_TIMEOUT)
+            .build()
+    })
 }
 
 fn fake_compositor(test: &str, version: u32, locked: bool) -> Option<FakeCompositor> {
@@ -176,6 +194,28 @@ fn wait_until(
     }
 }
 
+/// The daemon starts all the same.
+// Mutation check: read the version through a proxy that caches.
+#[test]
+fn a_compositor_that_stalls_does_not_block_the_daemon() {
+    let test = "a_compositor_that_stalls_does_not_block_the_daemon";
+    let Some(fake) = fake_compositor(test, STALLS, true) else {
+        return;
+    };
+    let address = fake.bus.address.clone();
+    let (done, is_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let wm = client_at(&address).expect("build the client");
+        let _ = done.send((wm.is_locked(), wm.contract_mismatch()));
+    });
+    let (is_locked, complaint) = is_done
+        .recv_timeout(Duration::from_secs(10))
+        .expect("it is not waited for without end");
+    assert!(is_locked);
+    let complaint = complaint.expect("a complaint");
+    assert!(!complaint.contains("restart"), "not outdated: {complaint}");
+}
+
 /// A retained subscriber records the compositor's changes in order, and a
 /// wrong-arity body is ignored rather than panicking the loop thread.
 #[test]
@@ -192,9 +232,12 @@ fn lock_changed_signals_reach_the_callback_in_order_and_bad_bodies_are_ignored()
     let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
     let sink = Arc::clone(&seen);
     let _handle = wm
-        .subscribe_lock_changed(Box::new(move |locked| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
-        }))
+        .subscribe_lock_changed(
+            Box::new(|_| {}),
+            Box::new(move |locked| {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
+            }),
+        )
         .expect("the client supports subscriptions");
 
     wait_until(
@@ -226,6 +269,41 @@ fn lock_changed_signals_reach_the_callback_in_order_and_bad_bodies_are_ignored()
     assert_eq!(deduped, vec![true, false], "callback saw {log:?}");
 }
 
+/// The compositor is still asked, and answers, while many changes wait to be heard.
+// Mutation check: have the subscription use the connection of the calls.
+#[test]
+fn changes_that_wait_do_not_hold_up_an_answer() {
+    let test = "changes_that_wait_do_not_hold_up_an_answer";
+    let Some(fake) = fake_compositor(test, COMPOSITOR_CONTRACT_VERSION, true) else {
+        return;
+    };
+    let wm = fake.client();
+    let (heard, is_heard) = std::sync::mpsc::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    let _handle = wm
+        .subscribe_lock_changed(
+            Box::new(|_| {}),
+            Box::new(move |_| {
+                let _ = heard.send(());
+                let _ = may_go_on.recv();
+            }),
+        )
+        .expect("the client supports subscriptions");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_heard.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "no change is heard");
+        fake.emit_lock_changed(1, true);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for seq in 0..500 {
+        fake.emit_lock_changed(seq, true);
+    }
+    for _ in 0..3 {
+        assert_eq!(wm.lock_state(), LockState::Locked);
+    }
+    drop(go_on);
+}
+
 /// A same-user peer that does not own `org.icedtea.Compositor` cannot forge an
 /// unlock: the name-pinned match rule (and the loop's own owner check) drop
 /// it, while the real compositor's signal still gets through.
@@ -243,9 +321,12 @@ fn a_forged_lock_changed_from_another_peer_is_ignored() {
     let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
     let sink = Arc::clone(&seen);
     let _handle = wm
-        .subscribe_lock_changed(Box::new(move |locked| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
-        }))
+        .subscribe_lock_changed(
+            Box::new(|_| {}),
+            Box::new(move |locked| {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
+            }),
+        )
         .expect("the client supports subscriptions");
 
     // Establish that the subscription is live with a legitimate locked=true.
@@ -300,7 +381,7 @@ fn an_older_contract_version_is_flagged_without_faking_an_unlock() {
     };
     let wm = fake.client();
 
-    assert_eq!(wm.read_contract_version(), Some(6));
+    assert_eq!(wm.read_contract_version(), Ok(Some(6)));
     let complaint = wm
         .contract_mismatch()
         .expect("a v6 compositor must be flagged");
@@ -324,4 +405,99 @@ fn an_older_contract_version_is_flagged_without_faking_an_unlock() {
     );
     assert!(version_mismatch(Some(1), COMPOSITOR_CONTRACT_VERSION).is_some());
     assert!(version_mismatch(None, COMPOSITOR_CONTRACT_VERSION).is_some());
+
+    // One that is gone says nothing of its age.
+    fake.service
+        .release_name(COMPOSITOR_BUS_NAME)
+        .expect("release");
+    wm.read_contract_version().expect_err("nobody is there");
+}
+
+/// Each time that it is subscribed, the first included, it is asked how things are.
+// Mutation checks: ask for something else, or not at all.
+#[test]
+fn what_was_missed_of_the_lock_is_asked_for() {
+    let test = "what_was_missed_of_the_lock_is_asked_for";
+    let Some(fake) = fake_compositor(test, COMPOSITOR_CONTRACT_VERSION, true) else {
+        return;
+    };
+    let address = fake.bus.address.clone();
+    let conns = Arc::new(Mutex::new(Vec::<zbus::blocking::Connection>::new()));
+    let opened = Arc::clone(&conns);
+    let wm = ZbusWmClient::with_connections(move || {
+        let conn = zbus::blocking::connection::Builder::address(address.as_str())?.build()?;
+        opened.lock().unwrap().push(conn.clone());
+        Ok(conn)
+    })
+    .expect("build the client");
+    let (say, said) = std::sync::mpsc::channel();
+    let heard = say.clone();
+    let look = Box::new(move |screen| {
+        let _ = say.send(Err(screen));
+    });
+    let on_change = Box::new(move |locked| {
+        let _ = heard.send(Ok(locked));
+    });
+    let _handle = wm
+        .subscribe_lock_changed(look, on_change)
+        .expect("supported");
+    let next = || said.recv_timeout(Duration::from_secs(10)).expect("nothing");
+    let shown = LockScreen::Locked(LockScreenState::Shown);
+    assert_eq!(next(), Err(shown));
+    fake.emit_lock_changed(1, true);
+    assert_eq!(next(), Ok(true));
+    // The first connection is for calls.
+    let subscribed = conns.lock().unwrap().remove(1);
+    subscribed.close().expect("hang up");
+    assert_eq!(next(), Err(shown));
+    fake.emit_lock_changed(2, false);
+    assert_eq!(next(), Ok(false));
+}
+
+/// A connection that the bus dropped is opened anew for the next call. If that takes long, a
+/// call does not wait for it any longer than for an answer, but a later one has it.
+// Mutation checks: keep the one that is gone; wait until there is another; open one for each
+// call that fails.
+#[test]
+fn calls_go_on_after_the_bus_dropped_the_connection() {
+    for takes in [Duration::ZERO, COMPOSITOR_CALL_TIMEOUT * 2] {
+        let fake = match FakeCompositor::spawn(COMPOSITOR_CONTRACT_VERSION, true) {
+            Ok(fake) => fake,
+            Err(err) if err == NO_BUS => {
+                eprintln!("LEXSKIP: {err}");
+                return;
+            }
+            Err(err) => panic!("{err}"),
+        };
+        let conns = Arc::<Mutex<Vec<zbus::blocking::Connection>>>::default();
+        let (opened, address) = (Arc::clone(&conns), fake.bus.address.clone());
+        let client = ZbusWmClient::with_connections(move || {
+            if !opened.lock().unwrap().is_empty() {
+                std::thread::sleep(takes);
+            }
+            let bus = zbus::connection::Builder::address(address.as_str())?;
+            let conn = icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)?;
+            opened.lock().unwrap().push(conn.clone());
+            Ok(conn)
+        })
+        .expect("the client");
+        assert_eq!(client.lock_state(), LockState::Locked);
+        let first = conns.lock().unwrap()[0].clone();
+        first.close().expect("cut");
+        let started = Instant::now();
+        let mut seen = client.lock_state();
+        if !takes.is_zero() {
+            assert_eq!(seen, LockState::Unreachable);
+            let took = started.elapsed();
+            assert!(took < COMPOSITOR_CALL_TIMEOUT * 3 / 2, "{took:?}");
+            seen = client.lock_state();
+            if seen == LockState::Unreachable {
+                seen = client.lock_state();
+            }
+        }
+        assert_eq!(seen, LockState::Locked, "{takes:?}");
+        assert_eq!(client.lock_state(), LockState::Locked, "{takes:?}");
+        std::thread::sleep(takes);
+        assert_eq!(conns.lock().unwrap().len(), 2, "{takes:?}");
+    }
 }

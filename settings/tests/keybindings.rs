@@ -134,6 +134,8 @@ impl Settings {
                 // now pass it explicitly, and this matches.
                 .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
                 .env("XDG_CONFIG_HOME", config.path())
+                .env("ICEDTEA_REGISTRY_DB", config.path().join("registry.redb"))
+                .env("DBUS_SESSION_BUS_ADDRESS", icedtea_harness::NO_SUCH_BUS)
                 .env("ICEDTEA_UI_THEME", theme.path())
                 .env("ICEDTEA_PROBE_REPORT", report.path())
                 .stdout(Stdio::null())
@@ -508,6 +510,80 @@ fn shift_a_while_capturing_records_base_a_with_shift() {
     );
 }
 
+/// Wait until the settings app holds back the shortcuts, or does not.
+fn waits(s: &Settings, holds_back: bool) -> bool {
+    let started = Instant::now();
+    while s.compositor.holds_shortcuts_back() != holds_back {
+        if started.elapsed() >= REPORT_TIMEOUT {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+    true
+}
+
+/// A shortcut that is in use is recorded while one is being set, and not carried out. After
+/// that it does what it did.
+// Mutation checks: do not ask the compositor for the keys; keep them when the capture is over.
+#[test]
+fn a_shortcut_in_use_is_recorded_and_not_carried_out() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_F: u32 = 33;
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    s.click_id("kb_set_close");
+    s.wait_for_line("msg CaptureArmed(\"close\")")
+        .expect("armed");
+    let wait = |s: &Settings, what: &dyn Fn(&icedtea_contract::Snapshot) -> bool| {
+        let started = Instant::now();
+        while started.elapsed() < REPORT_TIMEOUT {
+            if what(&s.compositor.snapshot()) {
+                return true;
+            }
+            std::thread::sleep(POLL);
+        }
+        false
+    };
+    let is_fullscreen = |shot: &icedtea_contract::Snapshot| shot.windows[0].fullscreen;
+    assert!(waits(&s, true));
+    let press = |s: &mut Settings| {
+        s.keyboard.key_down(KEY_LEFTMETA);
+        s.keyboard.key_press(KEY_F);
+        s.keyboard.key_up(KEY_LEFTMETA);
+        s.keyboard.pump();
+    };
+    press(&mut s);
+    let line = s.wait_for_line("binding close ").expect("a binding");
+    assert_eq!(line, "binding close SUPER KEY_f");
+    assert!(waits(&s, false));
+    assert!(!is_fullscreen(&s.compositor.snapshot()));
+    press(&mut s);
+    assert!(wait(&s, &is_fullscreen));
+}
+
+/// So is the one that ends the session.
+// Mutation check: let that through whoever asks for the shortcuts.
+#[test]
+fn the_shortcut_that_ends_the_session_can_be_recorded() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_Q: u32 = 16;
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    s.click_id("kb_set_quit");
+    s.wait_for_line("msg CaptureArmed(\"quit\")")
+        .expect("armed");
+    assert!(waits(&s, true), "it asks for the keys");
+    s.keyboard.key_down(KEY_LEFTMETA);
+    s.keyboard.key_down(KEY_LEFTSHIFT);
+    s.keyboard.key_press(KEY_Q);
+    s.keyboard.pump();
+    let line = s.wait_for_line("binding quit ").expect("a binding");
+    assert_eq!(line, "binding quit SUPER+SHIFT KEY_q");
+}
+
 /// Escape while armed cancels: nothing is bound, and the row is disarmed --
 /// proven by the positive control, a subsequent `b` that binds only after
 /// the row is armed again.
@@ -542,6 +618,9 @@ fn escape_cancels_a_capture() {
                 s.lines().join("\n")
             )
         });
+    // Cancelled before its frame, the capture would leave no change of layout to
+    // wait for below.
+    s.wait_for_layout_after("msg CaptureArmed(\"close\")");
     s.keyboard.key_press(KEY_ESC);
     s.keyboard.pump();
 

@@ -115,6 +115,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ShortcutsWindowC {
         <WindowC as Controller<Msg>>::set_prop(&mut self.window, node, name, value, cx);
     }
 
+    fn captures(&self, ev: &Event) -> bool {
+        <WindowC as Controller<Msg>>::captures(&self.window, ev)
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut msgs = <WindowC as Controller<Msg>>::on_event(&mut self.window, ev, cx);
         if let Event::Key(key) = ev
@@ -122,13 +126,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ShortcutsWindowC {
         {
             use crate::window::keyboard::Mods;
             use xkbcommon::xkb::keysyms;
-            let sym = u32::from(key.keysym);
+            let (sym, shifted) = key.shortcut_letter();
             if sym == keysyms::KEY_Escape {
                 cx.handled = true;
                 if let Some(m) = cx.handlers.fire_unit(EventKind::Close) {
                     msgs.push(m);
                 }
-            } else if sym == keysyms::KEY_f && key.effective_mods() == Mods::CTRL {
+            } else if sym == keysyms::KEY_f
+                && !shifted
+                && key.effective_mods().difference(Mods::CAPS | Mods::NUM) == Mods::CTRL
+            {
                 cx.handled = true;
                 if let Some(m) = cx.handlers.fire_text(EventKind::Search, &self.search) {
                     msgs.push(m);
@@ -191,6 +198,15 @@ mod tests {
             ),
             vec![String::new()]
         );
+        // Mutation check: count a lock as held.
+        let mut with =
+            |c: &mut Box<dyn crate::view::controller::Controller<String>>, name, mods| {
+                c.on_event(&Event::Key(Headless::key_with_mods(name, mods)), &mut cx)
+            };
+        let found = vec![String::new()];
+        assert_eq!(with(&mut c, "F", &["Control", "Lock"]), found);
+        assert_eq!(with(&mut c, "f", &["Control", "NumLock"]), found);
+        assert!(with(&mut c, "F", &["Control", "Shift"]).is_empty());
     }
 
     #[test]

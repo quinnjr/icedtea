@@ -18,9 +18,8 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::PointerState;
 use crate::widgets::edit::{EditOutcome, TextEditState};
-use crate::window::focus::FocusCause;
+use crate::widgets::{PointerState, focus_on_press, is_for_child};
 
 /// The floor under a measured width — `EntryC`'s own `CARET_WIDTH_PX`, so an
 /// empty label stays clickable instead of measuring to zero.
@@ -70,6 +69,21 @@ impl EditableLabelC {
             node.remove_class("editing");
         }
     }
+
+    /// Start editing, and the IME session with it.
+    fn start<Msg>(&mut self, cx: &mut EventCx<'_, Msg>) {
+        self.editing = true;
+        self.apply(cx.node);
+        let tree = cx.tree;
+        let node = cx.node;
+        cx.cmds.extend(self.edit.ime_enable_cmds(
+            ContentHint::NONE,
+            ContentPurpose::Normal,
+            tree,
+            node,
+        ));
+        cx.handled = true;
+    }
 }
 
 impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
@@ -109,6 +123,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         use xkbcommon::xkb::keysyms;
         // Plan reconciliation: the plan's `on_event` never granted keyboard
         // focus at all, the same gap `Entry`/`TextView` had — without this
@@ -117,8 +134,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         // since `InputEvent::Key` only routes to `FocusRing::focus()` and
         // that only ever moves from a click, `Cmd::Focus`, or a keyboard
         // binding (contract §11 E — matching the note in `entry.rs`).
-        if matches!(ev, Event::PointerDown { .. }) {
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
+        focus_on_press(ev, cx);
+        // Space, which Return below does as well.
+        if matches!(ev, Event::Activate) && !self.editing {
+            self.start(cx);
+            return Vec::new();
         }
         // Plan reconciliation: `stack`/`label` are subnodes this controller
         // appends directly rather than `View` children (the same gap
@@ -131,18 +151,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
             let border = alloc.border_box;
             let bounds = Rect::new(0.0, 0.0, border.width, border.height);
             if self.pointer.observe(&self.label, ev, Some(bounds)) && !self.editing {
-                self.editing = true;
-                self.apply(cx.node);
-                // Editing starts here, so the IME session does too.
-                let tree = cx.tree;
-                let node = cx.node;
-                cx.cmds.extend(self.edit.ime_enable_cmds(
-                    ContentHint::NONE,
-                    ContentPurpose::Normal,
-                    tree,
-                    node,
-                ));
-                cx.handled = true;
+                self.start(cx);
                 return Vec::new();
             }
         }
@@ -185,17 +194,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter
                 )
             {
-                self.editing = true;
-                self.apply(cx.node);
-                let tree = cx.tree;
-                let node = cx.node;
-                cx.cmds.extend(self.edit.ime_enable_cmds(
-                    ContentHint::NONE,
-                    ContentPurpose::Normal,
-                    tree,
-                    node,
-                ));
-                cx.handled = true;
+                self.start(cx);
             }
             return Vec::new();
         }
@@ -230,6 +229,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         }
     }
 
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        Some(alloc.border_box)
+    }
+
     fn measure(
         &mut self,
         _available: (Option<f32>, Option<f32>),
@@ -245,6 +248,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.edit.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -252,13 +265,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        let content = self.edit.line_rect(alloc.content_box);
         self.edit
             .layout
             .draw(canvas, (content.x, content.y), style.color());
         // A preedit is only ever staged while editing (see `on_event`'s
         // gate), so this is a no-op in label mode.
-        self.edit.paint_preedit(canvas, &content, style.color(), cx);
+        self.edit.paint_preedit(canvas, &content, style, cx);
         true
     }
 }

@@ -4,13 +4,59 @@
 # The one command a login session runs: the session IS the systemd target.
 # `--wait` is load-bearing — whoever launched this command hands the display
 # over and only takes it back when the command exits, which is when the target
-# deactivates (its compositor `Requires` stops it on logout).
+# deactivates (its compositor exiting, on logout, ends it).
 set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 # The launcher hands the user manager only the session's own environment;
 # import the graphical/session variables the DE reads before starting it. Best
 # effort: a minimal login with none of them set still starts the session.
-systemctl --user import-environment DISPLAY XDG_SESSION_TYPE XDG_SESSION_ID || true
+#
+# Not over those of a session that is running: its daemon would lock this one,
+# and nothing once this one is closed.
+systemctl --user --quiet is-active icedtea-session.target || {
+    systemctl --user import-environment XDG_SESSION_TYPE XDG_SESSION_ID || true
+    # The manager may still have the one of an earlier login, which is gone.
+    [ -n "${XDG_SESSION_ID:-}" ] || systemctl --user unset-environment XDG_SESSION_ID || true
+    # The word of the logout that ended the last one, which may have been in this same login. The
+    # daemon would take the new compositor for the last one, back after a crash.
+    rm -f "$XDG_RUNTIME_DIR/icedtea-session-Quit.lock" || true
+}
 
-exec systemctl --user start --wait icedtea-session.target
+# What the last session gave up on starts with a clean count: a compositor that
+# just reached its start limit would otherwise not be tried at all.
+systemctl --user reset-failed 'icedtea-*' || true
+
+target=icedtea-session.target
+status=0
+systemctl --user start --wait "$target" || status=$?
+
+# It waits over the session bus. When that goes, the desktop does not, and this must not end
+# before it: the login session would be closed under it. So look, from here on. That needs no
+# bus: is-active asks the manager on a socket of its own. Not another --wait, which would start
+# the session again if it ended just before.
+#
+# No answer at all is a manager that is being replaced (daemon-reexec), or one that is gone, and
+# all its units with it. The first takes a second or two.
+silent=0
+went_on=
+while [ "$status" -ne 0 ]; do
+    case "$(systemctl --user is-active "$target" 2>/dev/null || true)" in
+    inactive | failed) break ;;
+    '')
+        silent=$((silent + 1))
+        if [ "$silent" -ge 10 ]; then
+            echo "icedtea-session-start: the user manager is gone" >&2
+            break
+        fi
+        ;;
+    *)
+        silent=0
+        went_on=1
+        ;;
+    esac
+    sleep 1
+done
+# What --wait said was of the bus then.
+[ -z "$went_on" ] || exit 0
+exit "$status"

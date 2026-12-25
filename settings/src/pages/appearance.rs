@@ -5,7 +5,7 @@ use icedtea_ui::css::value::Rgba;
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{
-    self as w, DrawingAreaExt, DropDownExt, EntryExt, GridExt, SpinButtonExt,
+    self as w, BoxExt, DrawingAreaExt, DropDownExt, EntryExt, GridExt, PictureExt, SpinButtonExt,
 };
 use icedtea_ui::widgets::color_dialog::ColorDialogC;
 use icedtea_ui::widgets::types::Orientation;
@@ -96,6 +96,9 @@ pub fn spin_px(v: f64) -> i32 {
 /// The upper bound every pixel spin button on this page shares, matching the
 /// GTK `SpinButton::with_range(0.0, 256.0, 1.0)` adjustments.
 pub const SPIN_MAX_PX: i32 = 256;
+
+/// The least bar height the registry takes.
+pub const BAR_HEIGHT_MIN_PX: i32 = 1;
 
 /// How wide and tall a colour swatch draws.
 const SWATCH_W: i32 = 40;
@@ -200,18 +203,32 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     children.extend(crate::pages::labeled_row(
         0,
         "Bar position",
-        w::drop_down(&BAR_POSITIONS)
-            .selected(position)
-            .id("appearance_bar_position")
-            .on_selected(Msg::BarPositionSelected),
+        w::box_(
+            Orientation::Horizontal,
+            [
+                w::drop_down(&BAR_POSITIONS)
+                    .selected(position)
+                    .id("appearance_bar_position")
+                    .on_selected(Msg::BarPositionSelected),
+                w::label("Moves at the next login")
+                    .id("appearance_bar_position_when")
+                    .valign(Align::Center),
+            ],
+        )
+        .spacing(8)
+        .halign(Align::Start),
     ));
     children.extend(crate::pages::labeled_row(
         1,
         "Bar height",
-        w::spin_button(f64::from(a.bar_height), 0.0, f64::from(SPIN_MAX_PX))
-            .step(1.0)
-            .id("appearance_bar_height")
-            .on_value_changed(Msg::BarHeightChanged),
+        w::spin_button(
+            f64::from(a.bar_height),
+            f64::from(BAR_HEIGHT_MIN_PX),
+            f64::from(SPIN_MAX_PX),
+        )
+        .step(1.0)
+        .id("appearance_bar_height")
+        .on_value_changed(Msg::BarHeightChanged),
     ));
     children.extend(crate::pages::labeled_row(
         2,
@@ -256,11 +273,12 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     children.extend(crate::pages::labeled_row(
         6,
         "Wallpaper",
-        w::entry(&m.wallpaper_text)
-            .placeholder("/path/to/image.png")
-            .id("appearance_wallpaper_entry")
-            .hexpand(true)
-            .on_change(|s| Msg::WallpaperEdited(s.to_string())),
+        crate::pages::wide_field(
+            w::entry(m.wallpaper_text())
+                .placeholder("/path/to/image.png")
+                .id("appearance_wallpaper_entry")
+                .on_change(|s| Msg::WallpaperEdited(s.to_string())),
+        ),
     ));
     children.extend(crate::pages::wide_row(
         7,
@@ -301,6 +319,8 @@ fn wallpaper_status(m: &SettingsModel) -> View<Msg> {
     }
     match &m.model.working.appearance.wallpaper {
         Some(path) => w::picture(std::path::Path::new(path))
+            .can_shrink(true)
+            .width_request(128)
             .height_request(72)
             .halign(Align::Start)
             .id("appearance_wallpaper_status"),
@@ -345,6 +365,7 @@ mod tests {
         let ids = ids_of(m);
         for id in [
             "appearance_bar_position",
+            "appearance_bar_position_when",
             "appearance_bar_height",
             "appearance_corner_radius",
             "appearance_background",
@@ -363,6 +384,25 @@ mod tests {
             !ids.iter().any(|id| id.starts_with("appearance_swatch_")),
             "the palette panel is closed until a slot is opened"
         );
+    }
+
+    /// The word on when the bar moves is level with the choice before it.
+    // Mutation check: leave out its alignment.
+    #[test]
+    fn a_word_beside_a_control_is_level_with_it() {
+        let (m, _workers) = crate::app::tests::test_model();
+        let probe = crate::app::tests::probe_of(m);
+        let [word, control] =
+            ["appearance_bar_position_when", "appearance_bar_position"].map(|id| {
+                let mut nodes = probe.root().descendants();
+                let node = nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+                let at = probe.allocation(&node.expect(id)).expect("a place");
+                (at.border_box.y, at.border_box.height)
+            });
+        let middle = |(y, height): (f32, f32)| y + height / 2.0;
+        assert!((middle(word) - middle(control)).abs() <= 1.0);
+        // As tall as the row, it would have its text at the top.
+        assert!(word.1 < control.1, "{word:?} {control:?}");
     }
 
     #[test]

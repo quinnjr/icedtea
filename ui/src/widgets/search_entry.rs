@@ -18,11 +18,13 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState};
-use crate::widgets::{PointerState, content_rect_local, shift_event};
+use crate::widgets::{
+    PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
+};
 use crate::window::focus::FocusCause;
 
 /// GTK's own default `search-delay`.
-const DEFAULT_DELAY_MS: u32 = 150;
+pub(crate) const DEFAULT_DELAY_MS: u32 = 150;
 
 /// Plan reconciliation: see [`crate::widgets::entry`]'s own `CARET_WIDTH_PX`
 /// — an empty buffer measures to zero width, and a zero-area node is one
@@ -95,8 +97,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         // they are left untouched on purpose (out of scope — widening Tab
         // order toolkit-wide is a separate change with its own gates).
         node.add_class(crate::window::focus::FOCUSABLE_CLASS);
+        let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
         SearchEntryC {
-            edit: TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx),
+            edit,
             delay_ms: u32::try_from(
                 props.int(PropName::TransitionDuration, i64::from(DEFAULT_DELAY_MS)),
             )
@@ -109,6 +113,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
     fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Text, Prop::Str(text)) => self.edit.set_text(text, cx),
+            (PropName::Placeholder, Prop::Str(text)) => {
+                self.edit.placeholder = text.to_string();
+            }
             (PropName::TransitionDuration, Prop::Int(ms)) => {
                 self.delay_ms = u32::try_from(*ms).unwrap_or(DEFAULT_DELAY_MS);
             }
@@ -117,13 +124,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        if matches!(ev, Event::PointerDown { .. }) {
-            // Plan reconciliation: the plan's `on_event` never granted focus
-            // on click, the same gap `Entry` and `TextView` had (see those
-            // controllers' own notes) — without this a `SearchEntry` could
-            // never receive keyboard focus by any means.
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
+        if is_for_child(ev, cx) {
+            return Vec::new();
         }
+        // Plan reconciliation: the plan's `on_event` never granted focus
+        // on click, the same gap `Entry` and `TextView` had (see those
+        // controllers' own notes) — without this a `SearchEntry` could
+        // never receive keyboard focus by any means.
+        focus_on_press(ev, cx);
         // Plan reconciliation: the plan hit-tested the text with
         // `local_rect(cx.tree, cx.node, &self.edit.text_node)`, as `Entry`
         // does — but `text` is a subnode `TextEditState::build` appends
@@ -132,14 +140,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         // leaving the whole block dead. `content_rect_local` derives the same
         // region from this controller's own allocation instead, which
         // `window/pointer.rs::descend` does stop at.
-        if let Some(rect) = content_rect_local(cx.tree, cx.node) {
+        if let Some(content) = content_rect_local(cx.tree, cx.node) {
+            let rect = self.edit.line_rect(content);
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.edit.text_node,
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
-            if let Event::PointerDown { local, .. } = shifted {
+            if let Some(local) = left_press(&shifted) {
                 // Plan reconciliation: the plan's `on_event` does not place
                 // the caret on click either; `Entry`'s own controller does,
                 // and both siblings built here now do the same, through the
@@ -191,11 +200,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
                     .map_or_else(Vec::new, |m| vec![m])
             }
             EditOutcome::Activated => {
-                cx.handled = true;
                 self.pending_since = None;
-                cx.handlers
-                    .fire_unit(EventKind::Activate)
-                    .map_or_else(Vec::new, |m| vec![m])
+                // With no use for it here it is for the default button.
+                let msg = cx.handlers.fire_unit(EventKind::Activate);
+                cx.handled = msg.is_some();
+                msg.into_iter().collect()
             }
         }
     }
@@ -212,8 +221,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         Vec::new()
     }
 
-    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
-        self.pending_since
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        self.pending_since.map(|due| due.saturating_sub(now))
     }
 
     // Plan reconciliation: the plan's `SearchEntryC` left `measure`/`paint`
@@ -231,6 +240,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.edit.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -238,7 +257,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        let content = self.edit.line_rect(alloc.content_box);
         for rect in self.edit.layout.selection_rects(self.edit.selection()) {
             let placed = Rect::new(
                 content.x + rect.x,
@@ -246,7 +265,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
                 rect.width,
                 rect.height,
             );
-            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+            canvas.draw_rect(
+                &placed.to_skia(),
+                &crate::widgets::edit::selection_paint(style, cx),
+            );
         }
         self.edit.layout.draw(
             canvas,
@@ -254,10 +276,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
             style.color(),
         );
         // An in-flight composition paints at the caret, ahead of it.
-        self.edit.paint_preedit(canvas, &content, style.color(), cx);
-        let caret = self.edit.layout.caret_rect(self.edit.cursor);
-        let placed = Rect::new(content.x + caret.x, content.y + caret.y, 1.0, caret.height);
-        canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+        self.edit.paint_placeholder(canvas, &content, style, cx);
+        self.edit.paint_preedit(canvas, &content, style, cx);
+        self.edit.paint_caret(canvas, &content, style);
         true
     }
 }

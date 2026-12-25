@@ -58,18 +58,20 @@
 //!   `recv_timeout` tick ever wakes up -- the flag would be set on a thread
 //!   that's already gone. So `spawn_service` returns
 //!   `(Connection, JoinHandle<()>)`, not just the brief's bare
-//!   `Connection`, and `main.rs` joins that handle immediately after
-//!   setting the flag; the join is bounded by the `recv_timeout` tick
-//!   (200ms) it's waiting on, not by traffic on `events_rx`.
+//!   `Connection`, and `lib.rs` waits for that handle immediately after
+//!   setting the flag, but no longer than [`wait_for_emitter`] does.
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, SeqEvent, Snapshot, WindowId};
+use icedtea_contract::{
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, SeqEvent, Snapshot, WindowId,
+};
+use icedtea_registry::bus;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::OwnedValue;
@@ -98,7 +100,9 @@ pub enum DbCommand {
     SetWorkspace(u32),
     MoveToWorkspace(WindowId, u32),
     ReloadConfig,
-    Quit,
+    /// Until when it holds, as the loop may have hung since, and who hears that the session
+    /// ends. If it does not, the sender is dropped.
+    Quit(Expiry, Sender<()>),
     GetState(Sender<Snapshot>),
     /// Launch one allowlisted app by `.desktop` id (the B1 launcher path).
     /// The compositor resolves `app_id` against its own index copy and
@@ -196,12 +200,39 @@ pub enum DbCommand {
     PopupsDismissed {
         reply: Sender<usize>,
     },
-    /// Read `wlr::Runtime::is_session_locked` via `wayland`'s runtime handle.
+    /// Whether the shortcuts are held back, also by the settings app, of which the snapshot does
+    /// not tell. Only the harness sends this.
+    HoldsShortcutsBack {
+        reply: Sender<bool>,
+    },
+    /// Whether the session is locked, and the desktop off every screen.
     /// Backs both `CompositorInterface::is_locked` (the production `IsLocked()`
-    /// D-Bus method) and the test harness's `session_locked()` round-trip. The
-    /// variant shape is unchanged from its original test-only form.
+    /// D-Bus method).
     SessionLocked {
         reply: Sender<bool>,
+    },
+    /// Whether the session is locked, and what its lock screen is doing. Backs
+    /// `CompositorInterface::lock_screen`.
+    LockScreen {
+        reply: Sender<(bool, icedtea_contract::LockScreenState)>,
+    },
+    /// How often the session was locked. See `CompositorInterface::lock_count`.
+    LockCount {
+        reply: Sender<u32>,
+    },
+    /// The compositor is about to lock the session itself, or is done with it.
+    /// Sent by [`crate::sleep`] alone.
+    OwnLock {
+        expected: bool,
+        reply: Sender<()>,
+    },
+    /// Whether the setting that names the locker is damaged, so that there is none.
+    /// Sent by [`crate::sleep`] alone.
+    LockerDamaged(bool),
+    /// The name of the Wayland socket. Backs
+    /// `CompositorInterface::wayland_display`.
+    WaylandDisplay {
+        reply: Sender<Option<String>>,
     },
     /// Test-only: read `wlr::Runtime::input_method_active` via `wayland`'s
     /// runtime handle. Not reachable from `CompositorInterface` -- only the
@@ -423,6 +454,8 @@ pub fn event_signal_name(event: &Event) -> &'static str {
         Event::GestureEnded => "GestureEnded",
         Event::SwitchToggled { .. } => "SwitchToggled",
         Event::SessionLockChanged(_) => "SessionLockChanged",
+        Event::ShortcutsInhibited(_) => "ShortcutsInhibited",
+        Event::PressedOutside => "PressedOutside",
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this arm).
         // A future variant must add an explicit arm here *and* in `emit_event`
         // below. Warn loudly if one is ever missed: `UnknownEvent` is a
@@ -456,12 +489,65 @@ pub struct CompositorInterface {
     /// a regression reverting `is_locked` to an unbounded `recv()` would not
     /// have caught). Production always builds this from the constant.
     reply_budget: Duration,
+    /// See [`Self::locker_display`].
+    locker_socket: Arc<std::sync::Mutex<Option<crate::lock::ContextSocket>>>,
 }
 
 impl CompositorInterface {
     fn send(&self, cmd: DbCommand) {
         let _ = self.cmd_tx.send(cmd);
         crate::backend::wake(&self.wake);
+    }
+
+    /// Have the loop answer a command, within the budget.
+    fn ask<T>(&self, command: impl FnOnce(Sender<T>) -> DbCommand) -> zbus::fdo::Result<T> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.send(command(reply_tx));
+        reply_rx
+            .recv_timeout(self.reply_budget)
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor does not answer".into()))
+    }
+
+    /// Have the loop end the session, if it gets to that in time.
+    fn quit_until(&self, until: Expiry) -> zbus::fdo::Result<()> {
+        let (reply, ends) = crossbeam_channel::bounded(1);
+        self.send(DbCommand::Quit(until, reply));
+        // The loop may just have taken it at the last moment.
+        let left = until.left().unwrap_or_default() + Duration::from_secs(1);
+        ends.recv_timeout(left)
+            .map_err(|_| zbus::fdo::Error::TimedOut("the compositor did not get to it".into()))
+    }
+
+    /// The path of the socket for lockers, which is opened if it is not there.
+    fn open_locker_socket(&self) -> zbus::fdo::Result<String> {
+        let failed = |why: String| zbus::fdo::Error::Failed(why);
+        let name = self
+            .ask(|reply| DbCommand::WaylandDisplay { reply })?
+            .ok_or_else(|| failed("no Wayland socket".into()))?;
+        let mut opened = self
+            .locker_socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if opened
+            .as_ref()
+            .is_some_and(|socket| !socket.path().exists())
+        {
+            // Before there is another, whose file it would remove.
+            *opened = None;
+        }
+        let socket = match opened.take() {
+            Some(socket) => socket,
+            None => {
+                let dir = std::env::var_os("XDG_RUNTIME_DIR")
+                    .ok_or_else(|| failed("no runtime directory".into()))?;
+                let common = std::path::Path::new(&dir).join(name);
+                crate::lock::open_locker_socket(&common).map_err(|err| failed(err.to_string()))?
+            }
+        };
+        let path = opened.insert(socket).path();
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| failed("a path that is no text".into()))
     }
 
     /// The `SessionLocked` round-trip body used by the `IsLocked` wire
@@ -520,15 +606,22 @@ fn current_uid() -> Option<u32> {
 /// ever blocks this handler thread. These calls (`spawn_app`, `quit`) are
 /// rare enough that one extra connection setup each is negligible.
 fn caller_uid(sender: &str) -> Option<u32> {
-    let conn = Connection::session().ok()?;
-    let reply = conn
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "GetConnectionCredentials",
-            &(sender,),
-        )
+    let reply = zbus::connection::Builder::session()
+        .and_then(|builder| bus::connect(builder, bus::PATIENCE))
+        .and_then(|conn| {
+            conn.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionCredentials",
+                &(sender,),
+            )
+        });
+    let reply = reply
+        .inspect_err(|err| {
+            let is_timeout = bus::is_timeout(err);
+            tracing::error!(%err, is_timeout, sender, "the bus does not say who calls");
+        })
         .ok()?;
     let creds: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
     creds.get("UnixUserID").and_then(|v| u32::try_from(v).ok())
@@ -637,11 +730,51 @@ impl CompositorInterface {
     fn is_locked(&self) -> bool {
         self.is_locked_within(self.reply_budget)
     }
-    fn quit(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
+    /// Whether the session is locked, and whether a lock screen is there to
+    /// unlock it, or no output to have one on. One that is locked without is waiting for the session daemon
+    /// to start one. Unlike `is_locked`, no answer from the loop is an error:
+    /// who starts lock screens must not take it for unlocked. Open to the
+    /// session for the same reasons.
+    fn lock_screen(&self) -> zbus::fdo::Result<(bool, u8)> {
+        let (locked, state) = self.ask(|reply| DbCommand::LockScreen { reply })?;
+        Ok((locked, state as u8))
+    }
+    /// How often the session was locked since the compositor started. Whoever starts
+    /// a locker can tell by it, once that has ended and the session is not locked,
+    /// whether it was meanwhile. Open to the session for the same reasons.
+    fn lock_count(&self) -> zbus::fdo::Result<u32> {
+        self.ask(|reply| DbCommand::LockCount { reply })
+    }
+    /// The Wayland socket to connect to. A client that outlives a crash of the
+    /// compositor may find the next one at another name.
+    fn wayland_display(&self) -> zbus::fdo::Result<String> {
+        self.ask(|reply| DbCommand::WaylandDisplay { reply })?
+            .ok_or_else(|| zbus::fdo::Error::Failed("no Wayland socket".into()))
+    }
+    /// The Wayland socket for the lockers of the session daemon, by its path. A lock
+    /// that is held already is only given to who comes through this one, so it is
+    /// not for everyone, though every program of the user's can ask. See "Who may
+    /// lock" in `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`.
+    fn locker_display(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
         if !caller_is_self(&header) {
-            return;
+            return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
         }
-        self.send(DbCommand::Quit);
+        self.open_locker_socket()
+    }
+    /// End the session. `TimedOut` is that it was asked for too long ago, or that the loop did
+    /// not get to it until then, and does not do it later either.
+    fn quit(
+        &self,
+        until: Expiry,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        if !caller_is_self(&header) {
+            return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
+        }
+        self.quit_until(until)
     }
     /// Launch one allowlisted app by id. Synchronous round-trip like
     /// `get_state`: the main loop answers the moment it drains the
@@ -696,6 +829,8 @@ impl CompositorInterface {
 ///   GestureEnded   t
 ///   SwitchToggled  (tb)
 ///   SessionLockChanged (tb)
+///   ShortcutsInhibited (tb)
+///   PressedOutside t
 /// (M7: the gesture signals carry no payload beyond `seq` -- the phase is the
 /// member name itself, since the full-fidelity gesture data already reached
 /// clients through the crate's token path and never belonged on this feed. A
@@ -756,7 +891,7 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
         Event::GestureBegan => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
-        Event::GestureEnded => {
+        Event::GestureEnded | Event::PressedOutside => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
         Event::SwitchToggled { lid_closed } => conn.emit_signal(
@@ -766,12 +901,12 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
             name,
             &(seq, *lid_closed),
         ),
-        Event::SessionLockChanged(locked) => conn.emit_signal(
+        Event::SessionLockChanged(is) | Event::ShortcutsInhibited(is) => conn.emit_signal(
             dest,
             COMPOSITOR_PATH,
             COMPOSITOR_BUS_NAME,
             name,
-            &(seq, *locked),
+            &(seq, *is),
         ),
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this
         // arm). A future variant must add an explicit arm above; dropping it
@@ -787,10 +922,21 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
     result
 }
 
+/// Give the emitter thread the time to see that we quit, for which it looks every 200 ms. It may
+/// be opening the bus again, or wait for one that hangs: then it ends with the process.
+pub(crate) fn wait_for_emitter(emitter: &std::thread::JoinHandle<()>) {
+    let quitting = Instant::now();
+    while !emitter.is_finished() && quitting.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Spawn the D-Bus service: connects to the session bus, registers
 /// [`CompositorInterface`] at [`COMPOSITOR_PATH`], claims [`COMPOSITOR_BUS_NAME`], and starts a
 /// dedicated emitter thread that turns every `contract::Event` received on
-/// `events_rx` into a D-Bus signal. Returns the shared connection (kept
+/// `events_rx` into a D-Bus signal. If the bus drops the connection, that thread opens
+/// another one: to end for it, as the other daemons do, would take every window along.
+/// Returns the first connection (kept
 /// alive by the caller for as long as the service should stay registered)
 /// and the emitter thread's `JoinHandle`, so the caller can wait for it to
 /// actually observe `quit_signal` on shutdown (see this module's doc for
@@ -806,15 +952,20 @@ pub fn spawn_service(
     quit_signal: Arc<AtomicBool>,
     cmd_wake: UnixStream,
 ) -> (Connection, std::thread::JoinHandle<()>) {
-    let conn = Connection::session().expect("session bus available");
-    let iface = CompositorInterface {
-        cmd_tx,
-        wake: cmd_wake,
-        reply_budget: SESSION_LOCK_REPLY_BUDGET,
+    let locker_socket = Arc::default();
+    let serve = move || -> zbus::Result<Connection> {
+        let iface = CompositorInterface {
+            cmd_tx: cmd_tx.clone(),
+            wake: cmd_wake.try_clone()?,
+            reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Arc::clone(&locker_socket),
+        };
+        // `serve_at`, not `object_server().at()`: calls that came right after the name
+        // was claimed could get lost with that, and their callers wait for ever.
+        let builder = zbus::connection::Builder::session()?.serve_at(COMPOSITOR_PATH, iface)?;
+        bus::connect(builder, bus::PATIENCE)
     };
-    conn.object_server()
-        .at(COMPOSITOR_PATH, iface)
-        .expect("register org.icedtea.Compositor interface");
+    let conn = serve().expect("session bus available");
     conn.request_name(COMPOSITOR_BUS_NAME).unwrap_or_else(|err| {
         panic!(
             "failed to acquire the {COMPOSITOR_BUS_NAME} bus name -- is another icedtea-compositor \
@@ -822,11 +973,33 @@ pub fn spawn_service(
         )
     });
 
-    let emitter_conn = conn.clone();
+    let mut emitter_conn = conn.clone();
     let handle = std::thread::spawn(move || {
+        let mut is_lost = false;
+        let mut retry_at = Instant::now();
         loop {
             if quit_signal.load(Ordering::Relaxed) {
                 break;
+            }
+            // Whoever follows us takes this for another compositor, and asks for the state.
+            if emitter_conn.is_closed() && Instant::now() >= retry_at {
+                let served = serve().and_then(|conn| {
+                    conn.request_name(COMPOSITOR_BUS_NAME)?;
+                    Ok(conn)
+                });
+                match served {
+                    Ok(conn) => {
+                        tracing::warn!("the bus had dropped us; serving again");
+                        emitter_conn = conn;
+                        is_lost = false;
+                    }
+                    Err(err) => {
+                        if !std::mem::replace(&mut is_lost, true) {
+                            tracing::warn!(%err, "lost the bus, and cannot serve on it again yet");
+                        }
+                        retry_at = Instant::now() + bus::RECONNECT;
+                    }
+                }
             }
             let SeqEvent { seq, event } = match events_rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(event) => event,
@@ -840,9 +1013,39 @@ pub fn spawn_service(
     (conn, handle)
 }
 
+/// Open the socket for lockers without being asked, as soon as the loop runs: a
+/// locker that keeps trying since before a crash finds it again by itself.
+pub(crate) fn open_locker_socket(conn: &Connection) {
+    let conn = conn.clone();
+    std::thread::spawn(move || {
+        let opened = conn
+            .object_server()
+            .interface::<_, CompositorInterface>(COMPOSITOR_PATH)
+            .map_err(zbus::fdo::Error::from)
+            .and_then(|iface| iface.get().open_locker_socket());
+        if let Err(err) = opened {
+            tracing::warn!(%err, "no socket for lockers until one is asked for");
+        }
+    });
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Quitting waits for the emitter, but not for a bus.
+    // Mutation checks: join it; do not wait.
+    #[test]
+    fn quitting_waits_for_the_emitter_but_not_for_a_bus() {
+        let start = Instant::now();
+        wait_for_emitter(&std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+        }));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let emitter = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(200)));
+        wait_for_emitter(&emitter);
+        assert!(emitter.is_finished());
+    }
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
 
@@ -856,15 +1059,15 @@ mod tests {
     /// `settings`/`session` crates' hermetic-bus posture (grep
     /// `session/tests/cli.rs`): the developer's live session bus is never
     /// touched, and two parallel runs cannot see each other's signals.
-    struct PrivateBus {
-        address: String,
+    pub(crate) struct PrivateBus {
+        pub(crate) address: String,
         child: Child,
     }
 
     impl PrivateBus {
         /// Spawn `dbus-daemon --session --nofork --print-address`; `None` if
         /// the binary is missing or never prints an address.
-        fn spawn() -> Option<PrivateBus> {
+        pub(crate) fn spawn() -> Option<PrivateBus> {
             let mut child = Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address"])
                 .stdout(Stdio::piped())
@@ -961,6 +1164,8 @@ mod tests {
         Event::GestureEnded,
         Event::SwitchToggled { lid_closed: false },
         Event::SessionLockChanged(false),
+        Event::ShortcutsInhibited(false),
+        Event::PressedOutside,
     ];
 
     /// Pins the wire contract the shell's `CompositorProxy::spawn_app`
@@ -979,6 +1184,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -997,15 +1203,44 @@ mod tests {
         );
     }
 
-    /// Pins the wire member the shell's logout path calls into (pinned on
-    /// that side by `compositor_client.rs`'s
-    /// `quit_member_matches_the_compositor_interface`): member `Quit`
-    /// taking no arguments and returning none. Generated from the live
+    /// Whoever asks hears that the session ends only if the loop has taken it. One that hangs
+    /// finds a request that is over.
+    // Mutation check: answer once it is on its way.
+    #[test]
+    fn a_logout_that_a_hung_loop_does_not_get_to_has_failed() {
+        let (cmd_tx, commands) = crossbeam_channel::unbounded();
+        let (_held, wake) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        let iface = CompositorInterface {
+            cmd_tx,
+            wake,
+            reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
+        };
+        let late = iface.quit_until(Expiry::after(Duration::from_millis(50)));
+        assert!(
+            matches!(late, Err(zbus::fdo::Error::TimedOut(_))),
+            "{late:?}"
+        );
+        let Ok(DbCommand::Quit(until, _)) = commands.try_recv() else {
+            panic!("it was not asked for");
+        };
+        assert_eq!(until.left(), None);
+
+        std::thread::spawn(move || {
+            if let Ok(DbCommand::Quit(_, reply)) = commands.recv() {
+                let _ = reply.send(());
+            }
+        });
+        iface.quit_until(Expiry::of_now()).expect("it is taken");
+    }
+
+    /// Pins the wire member `icedtea-session logout` calls into: member `Quit`
+    /// taking until when it holds and returning none. Generated from the live
     /// interface object, not a repeated literal — removing or renaming the
     /// method fails here instead of degrading to a silent no-method call
     /// (logout doing nothing) at runtime.
     #[test]
-    fn quit_is_exposed_as_quit_with_no_arguments() {
+    fn quit_is_exposed_as_quit_with_an_expiry() {
         let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
         let (_held, wake) =
             std::os::unix::net::UnixStream::pair().expect("wake pair for interface probe");
@@ -1013,6 +1248,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -1022,8 +1258,10 @@ mod tests {
             .expect("Quit member present in introspection XML: {xml}");
         let body = &method[..method.find("</method>").unwrap_or(method.len())];
         assert!(
-            !body.contains("direction=\"in\"") && !body.contains("direction=\"out\""),
-            "Quit takes no arguments and returns nothing: {body}"
+            body.matches("direction=\"in\"").count() == 1
+                && body.contains("type=\"t\"")
+                && !body.contains("direction=\"out\""),
+            "Quit takes an expiry and returns nothing: {body}"
         );
     }
 
@@ -1041,6 +1279,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -1074,6 +1313,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
 
         let answer =
@@ -1106,6 +1346,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: Duration::from_millis(50),
+            locker_socket: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -1157,6 +1398,7 @@ mod tests {
                     cmd_tx,
                     wake,
                     reply_budget: SESSION_LOCK_REPLY_BUDGET,
+                    locker_socket: Default::default(),
                 },
             )
             .expect("register CompositorInterface at COMPOSITOR_PATH")

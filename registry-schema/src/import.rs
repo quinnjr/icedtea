@@ -13,10 +13,13 @@
 //!   old config used (`2`), never on a live version — so a user who removed a
 //!   power binding does not get it resurrected.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::backends::InMemoryBackend;
+use redb::{Database, ReadableDatabase, StorageBackend, TableDefinition, TableError};
 
+use icedtea_registry::store::{catch_unwind_silently, panic_message};
 use icedtea_registry::{RegistryError, Value};
 
 use crate::{appearance, behavior, displays, keybindings, launcher, power, workspaces};
@@ -34,20 +37,49 @@ const T_KEYBINDINGS: TableDefinition<&'static str, &'static [u8]> =
     TableDefinition::new("keybindings");
 
 const K_SCHEMA_VERSION: &str = "schema_version";
-const K_ACTION_COUNT: &str = "action_count";
 const K_ACTION_PREFIX: &str = "action:";
 
 /// The fixed A3 boundary from `icedtea-config`. Gating on this literal (not a
 /// live version) is what makes the backfill one-time.
 const A3_SCHEMA_VERSION: u64 = 2;
 
-/// Read a whole `config.redb` into registry entries. A missing file is a fresh
-/// install and yields no entries; a present-but-broken file is an error.
-pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryError> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let db = Database::open(path).map_err(storage_err)?;
+/// What an old file holds.
+#[derive(Debug)]
+pub struct OldConfig {
+    /// As they are stored in the registry. Never empty.
+    pub entries: Vec<(String, Value)>,
+    /// Whether it has shortcuts, readable or not. Those of `entries` are the defaults
+    /// if not.
+    pub has_shortcuts: bool,
+}
+
+/// Read a whole `config.redb` into registry entries. A file that is missing, broken or
+/// without any settings is an error.
+///
+/// What is there and cannot be read has neither its default nor none if that is a
+/// shortcut, the locker or the idle timeout, which would be no lock: it is a record
+/// without anything in it, which is damaged at each of these places.
+///
+/// The file itself is only read. redb repairs one that was not closed properly,
+/// so it is given a copy to work on.
+pub fn import_config_db(path: &Path) -> Result<OldConfig, RegistryError> {
+    let bytes = std::fs::read(path).map_err(storage_err)?;
+    // redb asserts on some broken files, and not only while opening them.
+    catch_unwind_silently(move || read_config(&bytes)).unwrap_or_else(|payload| {
+        Err(storage_err(format!(
+            "redb panicked: {}",
+            panic_message(&*payload)
+        )))
+    })
+}
+
+fn read_config(bytes: &[u8]) -> Result<OldConfig, RegistryError> {
+    let copy = InMemoryBackend::new();
+    copy.set_len(bytes.len() as u64).map_err(storage_err)?;
+    copy.write(0, bytes).map_err(storage_err)?;
+    let db = Database::builder()
+        .create_with_backend(copy)
+        .map_err(storage_err)?;
     let read = db.begin_read().map_err(storage_err)?;
 
     let mut entries = Vec::new();
@@ -58,8 +90,14 @@ pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryErr
     if let Some(b) = read_json::<behavior::Behavior>(&read, T_BEHAVIOR, "behavior")? {
         entries.extend(b.entries());
     }
-    if let Some(p) = read_json::<power::Power>(&read, T_POWER, "power")? {
-        entries.extend(p.entries());
+    match read_section::<power::Power>(&read, T_POWER, "power")? {
+        Some(Ok(p)) => entries.extend(p.entries()),
+        // To lock before sleep is the default.
+        Some(Err(())) => entries.extend(
+            [power::LOCKER_COMMAND, power::LOCK_IDLE_TIMEOUT_MS]
+                .map(|path| (path.to_string(), damaged())),
+        ),
+        None => {}
     }
     if let Some(names) = read_json::<Vec<String>>(&read, T_WORKSPACES, "workspaces")?
         && !names.is_empty()
@@ -67,9 +105,11 @@ pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryErr
         entries.push((workspaces::NAMES.to_string(), Value::StrList(names)));
     }
     if let Some(displays) =
-        read_json::<Vec<displays::DisplayConfig>>(&read, T_DISPLAYS, "displays")?
+        read_json::<Vec<icedtea_contract::DisplayConfig>>(&read, T_DISPLAYS, "displays")?
     {
-        entries.extend(displays.iter().flat_map(|d| d.entries()));
+        // As it was stored then: with `x` and `y`, which today's does not know.
+        let displays = displays.into_iter().map(displays::DisplayConfig::from);
+        entries.extend(displays.flat_map(|d| d.entries()));
     }
     if let Some(launcher) = read_json::<launcher::LauncherConfig>(&read, T_LAUNCHER, "launcher")? {
         entries.extend(launcher.entries());
@@ -77,86 +117,106 @@ pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryErr
 
     // Keybindings: the stored set replaces the defaults wholesale, exactly as
     // the old read path did; an absent/empty table means the defaults.
-    let stored_bindings = read_keybindings(&read)?;
-    let mut bindings = if stored_bindings.is_empty() {
-        keybindings::default_bindings()
-    } else {
-        stored_bindings
-    };
-    backfill_power_keys(&read, &mut bindings)?;
-    for (action, combo) in &bindings {
-        entries.push((keybindings::path_for(action), Value::Record(combo.record())));
+    let (mut bindings, unreadable) = read_keybindings(&read)?;
+    let has_shortcuts = !bindings.is_empty() || !unreadable.is_empty();
+    if entries.is_empty() && !has_shortcuts {
+        return Err(storage_err("it holds no settings"));
     }
+    if !has_shortcuts {
+        bindings = keybindings::default_bindings();
+    }
+    backfill_power_keys(&read, &mut bindings, &unreadable)?;
+    let mut rows: BTreeMap<String, Value> =
+        keybindings::entries(bindings.iter().map(|(action, combo)| (action, combo)))
+            .into_iter()
+            .collect();
+    for action in &unreadable {
+        rows.insert(keybindings::path_for(action), damaged());
+    }
+    entries.extend(rows);
 
-    Ok(entries)
+    Ok(OldConfig {
+        entries,
+        has_shortcuts,
+    })
 }
 
+/// The keybindings, and the actions of those that cannot be read. How many there are is
+/// stored as well, as `action_count`, but they say that themselves.
+#[allow(
+    clippy::type_complexity,
+    reason = "it is taken apart where it is called"
+)]
 fn read_keybindings(
     read: &redb::ReadTransaction,
-) -> Result<Vec<(String, keybindings::KeyCombo)>, RegistryError> {
-    let Ok(table) = read.open_table(T_KEYBINDINGS) else {
-        return Ok(Vec::new());
+) -> Result<(Vec<(String, keybindings::KeyCombo)>, Vec<String>), RegistryError> {
+    let table = match read.open_table(T_KEYBINDINGS) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), Vec::new())),
+        Err(err) => return Err(storage_err(err)),
     };
-    let count = table
-        .get(K_ACTION_COUNT)
-        .map_err(storage_err)?
-        .and_then(|v| v.value().try_into().ok().map(u64::from_le_bytes))
-        .unwrap_or(0);
-    if count == 0 {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
+    let mut unreadable = Vec::new();
     let cursor = table.range(K_ACTION_PREFIX..).map_err(storage_err)?;
     for entry in cursor {
         let (key, value) = entry.map_err(storage_err)?;
         let Some(action) = key.value().strip_prefix(K_ACTION_PREFIX) else {
             continue;
         };
-        let Ok(combo) = serde_json::from_slice::<keybindings::KeyCombo>(value.value()) else {
-            continue;
-        };
-        out.push((action.to_string(), combo));
+        match serde_json::from_slice::<keybindings::KeyCombo>(value.value()) {
+            Ok(combo) => out.push((action.to_string(), combo)),
+            Err(err) => {
+                tracing::error!(%action, %err, "an old keybinding cannot be read");
+                unreadable.push(action.to_string());
+            }
+        }
     }
-    Ok(out)
+    Ok((out, unreadable))
 }
 
 /// The A3 migration, carried over verbatim in intent: a pre-A3 config whose
 /// stored keybindings predate the power keys regains them, unless the action is
 /// already bound or its chord is taken by another action.
 ///
-/// The chord guard here compares the *canonical* key string and normalized
-/// modifiers, not resolved keysyms. `icedtea-config` resolved keysyms to catch
-/// aliases like `XF86_PowerOff` vs `KEY_XF86PowerOff`; the settings app has
-/// always written the canonical spelling, so the two agree on every value this
-/// importer can actually encounter.
+/// Keys are compared by keysym, as `icedtea-config` did: the default is
+/// `XF86_PowerOff`, and the settings app wrote `KEY_XF86PowerOff`.
 fn backfill_power_keys(
     read: &redb::ReadTransaction,
     bindings: &mut Vec<(String, keybindings::KeyCombo)>,
+    unreadable: &[String],
 ) -> Result<(), RegistryError> {
-    let version = read
-        .open_table(T_META)
-        .ok()
-        .and_then(|table| table.get(K_SCHEMA_VERSION).ok().flatten())
-        .and_then(|v| serde_json::from_slice::<u64>(v.value()).ok());
+    let version = match read.open_table(T_META) {
+        Ok(table) => table
+            .get(K_SCHEMA_VERSION)
+            .map_err(storage_err)?
+            .map(|v| serde_json::from_slice::<u64>(v.value())),
+        Err(TableError::TableDoesNotExist(_)) => None,
+        Err(err) => return Err(storage_err(err)),
+    };
     let pre_a3 = match version {
         None => true,
-        Some(v) => v < A3_SCHEMA_VERSION,
+        Some(Ok(v)) => v < A3_SCHEMA_VERSION,
+        // One that was removed must not come back.
+        Some(Err(err)) => {
+            tracing::error!(%err, "the version of the old settings cannot be read");
+            false
+        }
     };
     if !pre_a3 {
         return Ok(());
     }
     for (action, key) in keybindings::POWER_KEY_BINDINGS {
-        if bindings.iter().any(|(a, _)| a == action) {
+        if bindings.iter().any(|(a, _)| a == action) || unreadable.iter().any(|a| a == action) {
             continue;
         }
         let candidate = keybindings::KeyCombo {
             modifiers: Vec::new(),
             key: key.to_string(),
         };
-        let chord_taken = bindings.iter().any(|(_, combo)| {
-            combo.key == candidate.key && normalized(combo) == normalized(&candidate)
-        });
-        if chord_taken {
+        if bindings
+            .iter()
+            .any(|(_, combo)| combo.is_same_as(&candidate))
+        {
             continue;
         }
         bindings.push((action.to_string(), candidate));
@@ -164,24 +224,39 @@ fn backfill_power_keys(
     Ok(())
 }
 
-fn normalized(combo: &keybindings::KeyCombo) -> Vec<String> {
-    let mut mods: Vec<String> = combo.modifiers.iter().map(|m| m.to_uppercase()).collect();
-    mods.sort();
-    mods.dedup();
-    mods
+fn damaged() -> Value {
+    Value::Record(BTreeMap::new())
 }
 
+/// The section, if it can be read.
 fn read_json<T: serde::de::DeserializeOwned>(
     read: &redb::ReadTransaction,
     table: TableDefinition<&'static str, &'static [u8]>,
     key: &'static str,
 ) -> Result<Option<T>, RegistryError> {
-    let Ok(table) = read.open_table(table) else {
+    Ok(read_section(read, table, key)?.and_then(Result::ok))
+}
+
+/// The section, if it is there. One that cannot be read is logged.
+fn read_section<T: serde::de::DeserializeOwned>(
+    read: &redb::ReadTransaction,
+    table: TableDefinition<&'static str, &'static [u8]>,
+    key: &'static str,
+) -> Result<Option<Result<T, ()>>, RegistryError> {
+    let table = match read.open_table(table) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(err) => return Err(storage_err(err)),
+    };
+    let Some(bytes) = table.get(key).map_err(storage_err)? else {
         return Ok(None);
     };
-    match table.get(key).map_err(storage_err)? {
-        Some(bytes) => Ok(serde_json::from_slice(bytes.value()).ok()),
-        None => Ok(None),
+    match serde_json::from_slice(bytes.value()) {
+        Ok(section) => Ok(Some(Ok(section))),
+        Err(err) => {
+            tracing::error!(section = key, %err, "old settings cannot be read; their defaults apply");
+            Ok(Some(Err(())))
+        }
     }
 }
 
@@ -189,14 +264,43 @@ fn storage_err<E: std::fmt::Display>(err: E) -> RegistryError {
     RegistryError::Storage(err.to_string())
 }
 
-/// Import and persist in one call, stamping the current schema version.
-pub fn import_into(
-    reg: &icedtea_registry::Registry,
-    config_db: &Path,
-) -> Result<usize, RegistryError> {
-    let entries = import_config_db(config_db)?;
-    if !entries.is_empty() {
-        reg.set_many(&entries)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The displays of an old file, as it has them, stay where they were.
+    // Mutation check: read them like those of today, which have no `x` and `y` of their own.
+    #[test]
+    fn old_displays_keep_their_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.redb");
+        let db = Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        let rows = r#"[
+            {"name":"eDP-1","enabled":true,"width":1920,"height":1080,"refresh_mhz":60000,
+             "x":2560,"y":360,"scale":1.0,"transform":0},
+            {"name":"DP-1","enabled":false,"width":2560,"height":1440,"refresh_mhz":144000,
+             "x":0,"y":0,"scale":1.5,"transform":1}]"#;
+        let mut table = write.open_table(T_DISPLAYS).unwrap();
+        table.insert("displays", rows.as_bytes()).unwrap();
+        drop(table);
+        write.commit().unwrap();
+        drop(db);
+
+        let entries = import_config_db(&path).unwrap().entries;
+        let read = |name: &str| {
+            let at = displays::output_root(name);
+            let row = entries.iter().find(|(path, _)| *path == at);
+            let Some((_, Value::Record(row))) = row.cloned() else {
+                panic!("no {name}: {entries:?}");
+            };
+            displays::DisplayConfig::from_record(name, row).unwrap()
+        };
+        let (panel, other) = (read("eDP-1"), read("DP-1"));
+        assert_eq!(panel.place, Some((2560, 360)));
+        assert_eq!((panel.width, panel.scale, panel.enabled), (1920, 1.0, true));
+        assert_eq!(other.place, Some((0, 0)));
+        assert_eq!((other.width, other.scale, other.transform), (2560, 1.5, 1));
+        assert!(!other.enabled);
     }
-    Ok(entries.len())
 }

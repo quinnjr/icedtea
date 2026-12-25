@@ -2,7 +2,7 @@
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
-use crate::{as_str_list, spec};
+use crate::{as_str_list, fixed, spec};
 
 pub const NAMES: &str = "/org/icedtea/workspaces/names";
 
@@ -16,8 +16,7 @@ pub fn specs() -> Vec<KeySpec> {
 }
 
 pub fn load(reg: &Registry) -> Result<Vec<String>, RegistryError> {
-    let (names, _) = reg.get(NAMES)?;
-    as_str_list(names, NAMES)
+    fixed(reg, NAMES, as_str_list)
 }
 
 pub fn save(reg: &Registry, names: &[String]) -> Result<u64, RegistryError> {

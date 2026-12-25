@@ -1,1 +1,5 @@
 window.aboutdialog
+╰── box
+    ├── [image]
+    ╰── [label]
+    ┊

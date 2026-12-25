@@ -525,8 +525,7 @@ fn a_client_without_pointer_focus_cannot_name_the_cursor() {
     let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
 
     // B is mapped FIRST so that A, mapped second, is the topmost window at
-    // the default placement the two share -- `window_at_point` is MRU
-    // ordered, so the pointer put inside that rect belongs to A. Without
+    // the default placement the two share, so the pointer put inside that rect belongs to A. Without
     // this the pointer would land on B and there would be no unfocused
     // client left to test.
     let mut b = TestClient::map_toplevel(&comp.socket, "background.app", "background");
@@ -1089,8 +1088,8 @@ struct GrabFixture {
 ///
 /// Both halves are load-bearing:
 ///
-/// * Outside `other`, because `State::window_at_point` is MRU-ordered -- a
-///   point both windows cover answers with whichever one is focused, and
+/// * Outside `other`, because `State::window_at_point` goes by what is on top -- a
+///   point both windows cover answers with whichever one was raised last, and
 ///   these tests deliberately focus the other one. Cascade placement offsets
 ///   the two frames by `layout::cascade_point`'s step, so such a point
 ///   always exists.
@@ -1211,7 +1210,10 @@ fn window_info(comp: &Compositor, id: icedtea_contract::WindowId) -> icedtea_con
 /// the lock.
 #[test]
 fn a_client_move_request_from_the_pointer_owner_takes_focus() {
-    let comp = Compositor::spawn();
+    // B comes forward as well, even where the focus does not raise.
+    let mut config = icedtea_registry_schema::default_config();
+    config.behavior.raise_on_focus = false;
+    let comp = Compositor::spawn_configured(config);
     let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
     let mut fx = grab_fixture(&comp, &mut vp);
 
@@ -1224,6 +1226,25 @@ fn a_client_move_request_from_the_pointer_owner_takes_focus() {
         !window_info(&comp, fx.a_id).focused,
         "focus must have left A"
     );
+
+    vp.button(BTN_LEFT, false);
+    let [a, b] = [fx.a_id, fx.b_id].map(|id| window_info(&comp, id).geometry);
+    let end = |a: i32, a_size: i32, b: i32, b_size: i32| (a + a_size).min(b + b_size);
+    // In the last part of both.
+    let x = end(a.x, a.width, b.x, b.width) - 5;
+    let y = end(a.y, a.height, b.y, b.height) - 5;
+    assert!(
+        x > a.x.max(b.x) && y > a.y.max(b.y),
+        "control: {a:?}, {b:?}"
+    );
+    let (width, height) = comp.output_size();
+    vp.motion_absolute(f64::from(x), f64::from(y), width as u32, height as u32);
+    vp.frame();
+    vp.button(BTN_LEFT, true);
+    vp.button(BTN_LEFT, false);
+    vp.frame();
+    comp.settle();
+    assert!(window_info(&comp, fx.b_id).focused, "B is still below A");
 
     fx.a.detach();
     fx.b.detach();
@@ -1356,6 +1377,56 @@ fn a_locked_session_refuses_a_client_resize_request() {
     assert!(!comp.session_locked(), "still locked after unlock");
     fx.a.detach();
     fx.b.detach();
+}
+
+/// A client cannot have its window moved or resized off its place by the pointer while it fills
+/// the screen, but for a move of one that is maximized, which floats again by that.
+// Mutation checks: begin either while it is fullscreen; begin a resize while it is maximized;
+// refuse the move of one that is maximized.
+#[test]
+fn a_window_that_fills_the_screen_is_only_dragged_off_if_it_is_maximized() {
+    for (is_fullscreen, is_move) in [(true, true), (true, false), (false, true), (false, false)] {
+        let comp = Compositor::spawn();
+        let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
+        let mut fx = grab_fixture(&comp, &mut vp);
+        let floating = window_info(&comp, fx.b_id).geometry;
+        if is_fullscreen {
+            fx.b.request_fullscreen(true);
+        } else {
+            fx.b.request_maximize(true);
+        }
+        comp.send(icedtea_compositor::dbus::DbCommand::Focus(fx.b_id));
+        comp.settle();
+        let before = window_info(&comp, fx.b_id);
+        assert_eq!(before.fullscreen, is_fullscreen);
+        assert_eq!(before.maximized, !is_fullscreen);
+
+        if is_move {
+            fx.b.request_move(fx.serial);
+        } else {
+            let edge = icedtea_harness::ResizeEdge::BottomRight;
+            fx.b.request_resize(fx.serial, edge);
+        }
+        comp.settle();
+        let (ow, oh) = comp.output_size();
+        let (x, y) = (fx.pointer.0 - 60, fx.pointer.1 + 140);
+        vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+        vp.frame();
+        vp.button(BTN_LEFT, false);
+        vp.frame();
+        comp.settle();
+        let now = window_info(&comp, fx.b_id);
+        if is_move && !is_fullscreen {
+            assert!(!now.maximized);
+            let size = (now.geometry.width, now.geometry.height);
+            assert_eq!(size, (floating.width, floating.height));
+            assert!(now.geometry.contains(x, y), "{:?}", now.geometry);
+        } else {
+            assert_eq!(now.geometry, before.geometry, "{is_fullscreen} {is_move}");
+        }
+        fx.a.detach();
+        fx.b.detach();
+    }
 }
 
 /// A2 batch-2 follow-up (load-bearing): the compositor's own SSD title bar

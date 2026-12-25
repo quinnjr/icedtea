@@ -20,6 +20,8 @@ pub struct WorkerHandles {
     reload: crossbeam_channel::Sender<reload::ReloadRequest>,
     portal: crossbeam_channel::Sender<portal::PortalRequest>,
     fs: crossbeam_channel::Sender<fs::FsRequest>,
+    /// Where an Apply is answered. `None` in tests.
+    answers: Option<InboxSender<crate::app::Msg>>,
     /// Whether a worker thread is really behind each sender.
     ///
     /// Both spawns degrade rather than panic under thread exhaustion
@@ -64,11 +66,16 @@ impl WorkerHandles {
     }
 
     /// Queue a re-read of the registry. Never blocks: the answer arrives
-    /// as `Msg::ConfigLoaded` on the inbox.
-    pub fn load_config(&self, registry: icedtea_registry::Registry) {
+    /// as `Msg::ConfigLoaded` on the inbox, with this `number`. It fails at once if the registry
+    /// does, unless it `insists`.
+    pub fn load_config(&self, registry: icedtea_registry::Registry, number: u64, insists: bool) {
         if self
             .fs
-            .send(fs::FsRequest::LoadConfig { registry })
+            .send(fs::FsRequest::LoadConfig {
+                registry,
+                number,
+                insists,
+            })
             .is_err()
         {
             tracing::warn!("the filesystem worker is gone; Revert was dropped");
@@ -76,23 +83,22 @@ impl WorkerHandles {
     }
 
     /// Queue a save+reload. Never blocks: the answer arrives as
-    /// `Msg::Applied` on the inbox. A closed channel (the worker died) is
-    /// logged once and dropped — the window stays usable.
+    /// `Msg::Applied` on the inbox, or as `Msg::ApplyDropped` if the worker
+    /// died before or over it — the window stays usable.
     pub fn apply(
         &self,
         cfg: icedtea_registry_schema::Config,
+        since: Vec<icedtea_registry_schema::Config>,
         registry: icedtea_registry::Registry,
     ) {
-        if self
-            .reload
-            .send(reload::ReloadRequest::Apply {
-                cfg: Box::new(cfg),
-                registry,
-            })
-            .is_err()
-        {
-            tracing::warn!("the reload worker is gone; Apply was dropped");
-        }
+        let cfg = std::sync::Arc::new(cfg);
+        // One that cannot be sent is dropped here, which answers it.
+        let _ = self.reload.send(reload::ReloadRequest::Apply {
+            answer: reload::Answer::new(self.answers.clone(), cfg.clone()),
+            cfg,
+            since,
+            registry,
+        });
     }
 
     /// Queue a file-portal wallpaper pick. Never blocks: the answer arrives
@@ -129,6 +135,7 @@ pub fn handles_for_test() -> (
             reload: reload_tx,
             portal: portal_tx,
             fs: fs_tx,
+            answers: None,
             reload_alive: true,
             portal_alive: true,
             fs_alive: true,
@@ -156,6 +163,24 @@ pub fn dead_handles_for_test() -> WorkerHandles {
     }
 }
 
+/// Send [`Msg::SettingsChanged`] whenever `registry` has other settings than before, by whomever.
+pub fn watch_registry(registry: icedtea_registry::Registry, tx: InboxSender<Msg>) {
+    let watch = move || {
+        icedtea_registry_schema::loading::until_it_works(|| {
+            let changed = tx.clone();
+            registry.watch("/org/icedtea".to_string(), move |_, _| {
+                let _ = changed.send(Msg::SettingsChanged);
+            })
+        });
+        // It may have been changed between the first read and this.
+        let _ = tx.send(Msg::SettingsChanged);
+    };
+    let thread = std::thread::Builder::new().name("settings-watch".to_string());
+    if let Err(err) = thread.spawn(watch) {
+        tracing::warn!(%err, "not told of settings that are changed elsewhere");
+    }
+}
+
 /// The worker threads themselves, kept by `main` for the whole run.
 ///
 /// Separate from [`WorkerHandles`] because a `JoinHandle` is not `Clone` and
@@ -169,8 +194,9 @@ pub struct Workers {
 }
 
 /// How long [`Workers::shutdown`] waits for a worker to finish what it is
-/// doing. A `redb` commit plus a blocking `ReloadConfig` is the long case.
-pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// doing. The long case is an Apply that waits behind a blocking `ReloadConfig`, which has
+/// 20 s. The reload after those that wait may be cut short: they are saved by then.
+pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl Workers {
     /// The handles the model folds `Cmd::Task`s onto.
@@ -218,6 +244,8 @@ impl Workers {
 
 use icedtea_ui::view::InboxSender;
 
+use crate::app::Msg;
+
 /// Start every worker against `tx` and return their handles.
 ///
 /// P1 starts the reload worker; P2 starts the portal worker here too, from
@@ -232,12 +260,13 @@ pub fn spawn(tx: InboxSender<crate::app::Msg>) -> Workers {
     let (fs_tx, fs_rx) = crossbeam_channel::unbounded();
     let reload = reload::spawn(reload_rx, tx.clone());
     let portal = portal::spawn(portal_rx, tx.clone());
-    let fs = fs::spawn(fs_rx, tx);
+    let fs = fs::spawn(fs_rx, tx.clone());
     Workers {
         handles: WorkerHandles {
             reload: reload_tx,
             portal: portal_tx,
             fs: fs_tx,
+            answers: Some(tx),
             reload_alive: reload.is_some(),
             portal_alive: portal.is_some(),
             fs_alive: fs.is_some(),
@@ -269,12 +298,13 @@ mod tests {
     #[test]
     fn an_apply_reaches_the_worker_with_the_config_and_the_registry() {
         let (handles, reload_rx, _portal_rx, _fs_rx) = super::handles_for_test();
-        let mut cfg = icedtea_registry_schema::default_config();
+        let since = icedtea_registry_schema::default_config();
+        let mut cfg = since.clone();
         cfg.appearance.palette.accent = "#ff00aa".to_string();
-        handles.apply(cfg, crate::app::tests::direct_registry());
+        handles.apply(cfg, vec![since], crate::app::tests::direct_registry());
 
         match reload_rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(super::reload::ReloadRequest::Apply { cfg, registry }) => {
+            Ok(super::reload::ReloadRequest::Apply { cfg, registry, .. }) => {
                 assert_eq!(cfg.appearance.palette.accent, "#ff00aa");
                 assert!(
                     registry.seq().is_ok(),
@@ -293,8 +323,7 @@ mod tests {
     /// middle of `cargo test`). The write path is exercised in full; the
     /// D-Bus half fails fast and is asserted as `CompositorAbsent`.
     ///
-    /// Mutation check: drop the `tx.send(...)` in
-    /// `reload::spawn_worker_on_bus`'s request arm; this test times out and
+    /// Mutation check: drop the `to.send(...)` in `reload::Answer::give`; this test times out and
     /// fails. Restore.
     #[test]
     fn the_reload_worker_writes_the_config_and_answers_on_the_inbox() {
@@ -303,16 +332,18 @@ mod tests {
         let (req_tx, req_rx) = crossbeam_channel::unbounded();
         let worker = super::reload::spawn_worker_on_bus(
             req_rx,
-            tx,
             Some("unix:path=/nonexistent/icedtea-no-such-bus".to_string()),
         )
         .expect("the reload worker starts");
 
         let mut cfg = icedtea_registry_schema::default_config();
         cfg.appearance.palette.accent = "#ff00aa".to_string();
+        let cfg = std::sync::Arc::new(cfg);
         req_tx
             .send(super::reload::ReloadRequest::Apply {
-                cfg: Box::new(cfg),
+                answer: super::reload::Answer::new(Some(tx), cfg.clone()),
+                cfg,
+                since: vec![icedtea_registry_schema::default_config()],
                 registry: registry.clone(),
             })
             .expect("queue the apply");
@@ -325,7 +356,7 @@ mod tests {
         }
         match applied {
             Some(crate::app::Msg::Applied {
-                result: Ok(crate::compositor_reload::ReloadOutcome::CompositorAbsent),
+                result: Ok((crate::compositor_reload::ReloadOutcome::CompositorAbsent, _)),
                 ..
             }) => {}
             other => panic!("expected Msg::Applied(Ok(CompositorAbsent)), got {other:?}"),
@@ -335,6 +366,108 @@ mod tests {
 
         let _ = req_tx.send(super::reload::ReloadRequest::Shutdown);
         worker.join().expect("the worker stops when asked");
+        assert!(inbox.try_recv().is_none(), "one answer");
+    }
+
+    /// The window is closed while more than one Apply waits.
+    // Mutation check: stop as soon as nobody listens to the answers.
+    #[test]
+    fn each_apply_from_before_the_window_was_closed_is_saved() {
+        let registry = crate::app::tests::direct_registry();
+        let (inbox, tx) = icedtea_ui::view::Inbox::<crate::app::Msg>::new().expect("inbox");
+        let (handles, reload_rx, _portal_rx, _fs_rx) = super::handles_for_test();
+        let handles = super::WorkerHandles {
+            answers: Some(tx),
+            ..handles
+        };
+        let mut saved = icedtea_registry_schema::default_config();
+        for accent in ["#000001", "#000002", "#000003"] {
+            let since = saved.clone();
+            saved.appearance.palette.accent = accent.to_string();
+            handles.apply(saved.clone(), vec![since], registry.clone());
+        }
+        drop(inbox);
+        let nowhere = Some("unix:path=/nonexistent/icedtea-no-such-bus".to_string());
+        let workers = super::Workers {
+            reload: super::reload::spawn_worker_on_bus(reload_rx, nowhere),
+            handles,
+            portal: None,
+            fs: None,
+        };
+        workers.shutdown();
+        let stored = icedtea_registry_schema::Config::load(&registry).expect("read back");
+        assert_eq!(stored.appearance.palette.accent, "#000003");
+    }
+
+    /// The worker is gone, before it got a request, over it, or with it still to come: each
+    /// is answered once, the user is told, and only what it had begun to write may be saved,
+    /// which they are still told after the next ones.
+    // Mutation check: answer for what could not be sent only, for the last one only, or
+    // twice; or take any of them for one that may be saved, or none.
+    #[test]
+    fn an_apply_that_the_worker_is_gone_for_is_answered() {
+        use crate::app::{Msg, SettingsModel, update};
+        // How many wait, whether the worker dies over the first of them, and how many come
+        // after that.
+        for (waiting, has_begun, late) in [
+            (0, false, 1),
+            (0, false, 2),
+            (1, false, 0),
+            (3, false, 1),
+            (1, true, 0),
+            (1, true, 1),
+            (3, true, 2),
+        ] {
+            let what = format!("{waiting} waiting, begun: {has_begun}, {late} late");
+            let (inbox, tx) = icedtea_ui::view::Inbox::<Msg>::new().expect("inbox");
+            let (handles, reload_rx, _portal_rx, _fs_rx) = super::handles_for_test();
+            let handles = super::WorkerHandles {
+                answers: Some(tx),
+                ..handles
+            };
+            let mut m = SettingsModel::new(crate::app::tests::direct_registry(), handles);
+            // The worker does not survive to touch it.
+            let schema = icedtea_registry_schema::schema();
+            let store = icedtea_registry::store::Store::in_memory(schema).expect("store");
+            m.registry = icedtea_registry::Registry::direct_failing(
+                std::sync::Arc::new(std::sync::Mutex::new(store)),
+                |_, _| panic!("on purpose"),
+            );
+            let apply = |m: &mut SettingsModel, count: usize| {
+                for _ in 0..count {
+                    // Each is another one.
+                    m.model.working.appearance.bar_height += 1;
+                    match update(m, Msg::Apply) {
+                        icedtea_ui::view::Cmd::Task(task) => task(),
+                        other => panic!("expected a Cmd::Task, got {other:?}"),
+                    }
+                }
+            };
+            let before = m.model.working.clone();
+            apply(&mut m, waiting);
+            assert!(inbox.try_recv().is_none(), "{what}");
+            if has_begun {
+                let nowhere = Some("unix:path=/nonexistent/icedtea-no-such-bus".to_string());
+                let worker = super::reload::spawn_worker_on_bus(reload_rx, nowhere);
+                assert!(worker.expect("it starts").join().is_err(), "{what}");
+            } else {
+                drop(reload_rx);
+            }
+            apply(&mut m, late);
+            for _ in 0..waiting + late {
+                assert!(!m.applying.is_empty(), "{what}");
+                update(&mut m, inbox.try_recv().expect("an answer"));
+                assert!(m.said().contains("saved. Restart"), "{}", m.said());
+                assert_eq!(m.said().contains("may not be"), has_begun, "{what}");
+            }
+            assert!(inbox.try_recv().is_none(), "{what}");
+            assert!(m.applying.is_empty() && m.is_dirty(), "{what}");
+            let status = m.said();
+            update(&mut m, Msg::ConfigReloaded);
+            assert_eq!(m.said(), status, "{what}");
+            m.model.working = before;
+            assert_eq!(m.is_dirty(), has_begun, "{what}");
+        }
     }
 
     /// A worker that could not be started says so, rather than accepting

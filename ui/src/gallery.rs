@@ -19,7 +19,7 @@ use crate::css::node::Node;
 use crate::css::parse::parse_stylesheet_with_base;
 use crate::css::parse::{ColorScheme, Contrast, MediaEnv};
 use crate::css::value::{IconRef, Rgba};
-use crate::icons::IconTheme;
+use crate::icons::{IconEnv, IconTheme};
 use crate::layout::Allocation;
 use crate::layout::Rect;
 use crate::text::FontDatabase;
@@ -851,7 +851,7 @@ pub fn sample(kind: Kind, model: &GalleryModel) -> Sample {
         ),
         Kind::HeaderBar => Sample::Own(
             w::PackExt::pack_start(
-                w::HeaderBarExt::subtitle(w::HeaderBarExt::title(w::header_bar(), "Header"), "bar"),
+                w::HeaderBarExt::title(w::header_bar(), "Header"),
                 w::button("Back").on_click(GalleryMsg::Clicked(Kind::HeaderBar)),
             )
             .width_request(280),
@@ -1019,9 +1019,9 @@ pub fn sample(kind: Kind, model: &GalleryModel) -> Sample {
         ),
         Kind::PopoverMenuBar => Sample::Own(
             w::PopoverMenuBarExt::menu(
-                w::popover_menu_bar([w::popover_menu_item("File").key("file")]),
+                w::popover_menu_bar([]),
                 "File",
-                w::label("File menu"),
+                w::popover_menu([w::popover_menu_item("_Open"), w::popover_menu_item("_Quit")]),
             )
             .on_item_activated(|i| GalleryMsg::Selected(Kind::PopoverMenuBar, i))
             .width_request(200),
@@ -1289,7 +1289,7 @@ pub fn build(opts: &Options) -> Result<Probe<GalleryMsg>, AppError> {
         opts.size,
         compile_sheet(opts),
         FontDatabase::new(),
-        IconTheme::from_env(),
+        IconTheme::from_icon_env(&IconEnv::from_env()),
         Rc::new(MonotonicClock::new()) as Rc<dyn Clock>,
     )
 }
@@ -1877,6 +1877,141 @@ mod tests {
                     point.x,
                     point.y
                 );
+            }
+        }
+    }
+
+    /// The scrolled sample's rows, on the full page and in every theme: the
+    /// ones inside the viewport are rows 0, 1, 2… in order from its top, and
+    /// every other row is below it, scrolled out. That is what lets
+    /// `ui/tests/gallery_gate.rs` skip (`CLIPPING_SAMPLES`) this sample's
+    /// probe points outside its entry: they are rows the viewport clips, not
+    /// content the page's margins pushed somewhere it should not be.
+    ///
+    /// Mutation check: append `scrolledwindow label { margin-top: 40px; }`
+    /// to `compile_sheet`'s rule (content pushed down inside the viewport)
+    /// and the first-row assertion fails.
+    #[test]
+    fn the_scrolled_sample_shows_its_first_rows_and_clips_the_rest_below() {
+        for theme in ["light", "dark", "hc"] {
+            let opts = Options::parse(vec!["--theme".into(), theme.into()]).unwrap();
+            let probe = build(&opts).expect("the page lays out headlessly");
+            let (widget, instance) = entry_instances(&opts, &probe)
+                .into_iter()
+                .find(|(w, _)| *w == "scrolled_window")
+                .expect("the page has a scrolled_window sample");
+            let entry = probe.allocation(&instance.node).expect("entry allocation");
+            let top = entry.border_box.y;
+            let bottom = top + entry.border_box.height;
+            let rows: Vec<ProbePoint> = probe_points_of(instance, widget, &probe)
+                .into_iter()
+                .filter(|p| p.label.starts_with("label"))
+                .collect();
+            assert_eq!(rows.len(), 12, "{theme}: every row has a point");
+            let shown: Vec<&str> = rows
+                .iter()
+                .filter(|p| (top..bottom).contains(&(p.y as f32)))
+                .map(|p| p.label.as_str())
+                .collect();
+            assert!(
+                shown.len() >= 2,
+                "{theme}: an 80px viewport shows a few rows: {shown:?}"
+            );
+            let expected: Vec<String> = (0..shown.len()).map(|i| format!("label{i}")).collect();
+            assert_eq!(
+                shown, expected,
+                "{theme}: the rows shown are the first ones"
+            );
+            assert!(
+                rows[0].y as f32 - top < 24.0,
+                "{theme}: row 0 sits at the viewport's top, not shifted down: {} vs {top}",
+                rows[0].y
+            );
+            for row in &rows[shown.len()..] {
+                assert!(
+                    row.y as f32 >= bottom,
+                    "{theme}: {} is neither shown nor below the viewport: {} vs {bottom}",
+                    row.label,
+                    row.y
+                );
+            }
+        }
+    }
+
+    /// A stack switcher's page buttons show their titles: each `label`
+    /// lays out as tall as one line of text and as wide as its title plus
+    /// Adwaita's 6px side padding, in every theme. Mutation check: drop
+    /// `set_text` from `StackSwitcherC::rebuild` and every label is 0px tall
+    /// and 12px wide.
+    #[test]
+    fn stack_switcher_labels_are_as_big_as_their_titles() {
+        for theme in ["light", "dark", "hc"] {
+            let opts = Options::parse(vec!["--theme".into(), theme.into()]).unwrap();
+            let probe = build(&opts).expect("the page lays out headlessly");
+            let mut labels = 0;
+            for (widget, instance) in entry_instances(&opts, &probe) {
+                if widget != "stack_switcher" {
+                    continue;
+                }
+                for node in instance.node.descendants() {
+                    if &*node.name() != "label" {
+                        continue;
+                    }
+                    let b = probe.allocation(&node).expect("laid out").border_box;
+                    labels += 1;
+                    assert!(
+                        (12.0..=40.0).contains(&b.height),
+                        "{theme}: a title is one line of text tall, got {b:?}"
+                    );
+                    assert!(
+                        b.width > 12.0 + 10.0,
+                        "{theme}: a title is wider than its padding alone, got {b:?}"
+                    );
+                }
+            }
+            assert_eq!(labels, 2, "{theme}: one label per page");
+        }
+    }
+
+    /// The Adwaita rules with negative margins (`scrollbar … slider`,
+    /// `notebook > header > tabs`, `stackswitcher > button > label`), now
+    /// that box children take their CSS margins: each node still lies
+    /// inside its parent, give or take the theme's own 1px overhang, in
+    /// every theme. Mutation check: have `plus_margin` return a CSS px margin
+    /// twentyfold (`length(px * 20.0)`) and the containment fails.
+    #[test]
+    fn adwaitas_negative_margins_keep_each_node_inside_its_parent() {
+        for theme in ["light", "dark", "hc"] {
+            let opts = Options::parse(vec!["--theme".into(), theme.into()]).unwrap();
+            let probe = build(&opts).expect("the page lays out headlessly");
+            for (widget, instance) in entry_instances(&opts, &probe) {
+                if !matches!(widget, "scrolled_window" | "notebook" | "stack_switcher") {
+                    continue;
+                }
+                for node in instance.node.descendants() {
+                    let name = node.name();
+                    if !matches!(&*name, "slider" | "tabs" | "tab" | "label") {
+                        continue;
+                    }
+                    let Some(parent) = node.parent() else {
+                        continue;
+                    };
+                    let (Some(inner), Some(outer)) =
+                        (probe.allocation(&node), probe.allocation(&parent))
+                    else {
+                        continue;
+                    };
+                    let (i, o) = (inner.border_box, outer.border_box);
+                    let slack = 1.5;
+                    assert!(
+                        i.x >= o.x - slack
+                            && i.y >= o.y - slack
+                            && i.x + i.width <= o.x + o.width + slack
+                            && i.y + i.height <= o.y + o.height + slack,
+                        "{theme}/{widget}: {name} {i:?} escapes its {} {o:?}",
+                        parent.name()
+                    );
+                }
             }
         }
     }

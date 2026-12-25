@@ -2,12 +2,16 @@
 name = "icedtea-ui"
 version.workspace = true
 edition.workspace = true
+license = "(MIT OR Apache-2.0) AND LGPL-2.1-or-later"
 rust-version.workspace = true
 
 # A pure-Rust, GTK4-theme-compatible UI layer: no gtk4/gio/glib/pango/cairo/gdk,
 # and no Smithay (these are Wayland *clients*; wlroots is the server side).
 
 [dependencies]
+icedtea-icons = { path = "../icons" }
+# Its `Pixels`: an image from another process, and the one scaler for it.
+icedtea-contract = { path = "../contract" }
 skia-rs-safe = { version = "0.4.0", default-features = false, features = [
     "std",
     "text",
@@ -70,10 +74,6 @@ a11y-bus = ["a11y", "dep:accesskit_unix"]
 
 [dev-dependencies]
 icedtea-harness = { path = "../harness" }
-# `support::wait_for_probe_window` hands back the compositor's own
-# `WindowInfo`; a test's poll loop over `Compositor::snapshot` has nowhere
-# else to name that type.
-icedtea-contract = { path = "../contract" }
 icedtea-compositor = { path = "../compositor" }
 tempfile = "3"
 

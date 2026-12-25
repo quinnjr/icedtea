@@ -1,4 +1,5 @@
-//! Shared test support for the `icedtea-session` integration tests.
+//! Shared test support for the integration tests of `icedtea-session`, and of the other
+//! crates that start one of our daemons.
 //!
 //! [`PrivateBus`] is a private `dbus-daemon` the calling test owns outright,
 //! killed on drop. It mirrors the `settings` crate's hermetic-bus posture:
@@ -41,9 +42,26 @@ pub(crate) struct PrivateBus {
 /// stdout blocks forever if the daemon hangs, so a same-thread `elapsed()`
 /// check would never be reached. The timeout is the only thing that actually
 /// bounds startup.
+#[allow(dead_code)]
 pub(crate) fn spawn() -> Option<PrivateBus> {
+    spawn_with(&[])
+}
+
+/// [`spawn`], at this socket: another one there takes the place of one that has ended.
+#[allow(dead_code)]
+pub(crate) fn spawn_at(socket: &std::path::Path) -> Option<PrivateBus> {
+    let _ = std::fs::remove_file(socket);
+    // Not the address that it prints, which has its own id.
+    let address = format!("unix:path={}", socket.display());
+    let mut bus = spawn_with(&[&format!("--address={address}")])?;
+    bus.address = address;
+    Some(bus)
+}
+
+fn spawn_with(args: &[&str]) -> Option<PrivateBus> {
     let mut child = Command::new("dbus-daemon")
         .args(["--session", "--nofork", "--print-address"])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -76,6 +94,22 @@ pub(crate) fn spawn() -> Option<PrivateBus> {
         return None;
     }
     Some(PrivateBus { address, child })
+}
+
+/// Point this process at the bus at `address`, and with it whatever it starts.
+///
+/// For a file with a single `#[test]`, which calls this before anything else.
+#[allow(dead_code)]
+pub(crate) fn point_session_bus_at(address: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY (icedtea unsafe exception (c)): `Once::call_once` has exactly one
+        // thread write this. An integration test is a process of its own, and with
+        // its only `#[test]` still here no other thread reads the environment.
+        unsafe {
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address);
+        }
+    });
 }
 
 impl Drop for PrivateBus {

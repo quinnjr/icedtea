@@ -72,6 +72,7 @@ pub fn match_action(
     mods: Modifiers,
     keysym: u32,
 ) -> Option<String> {
+    let mut found: Option<(bool, &String)> = None;
     for (action, combo) in bindings {
         let wanted = combo.modifiers.iter().fold(Modifiers::empty(), |acc, m| {
             acc | match m.as_str() {
@@ -121,10 +122,27 @@ pub fn match_action(
         // fix is resolving on the raw/latin keysym first, exactly as this
         // matcher already assumes.
         if wanted == mods && wanted_sym == keysym {
-            return Some(action.clone());
+            // A chord the user chose for one action may be the default of
+            // another, which gives way.
+            let is_default = defaults()
+                .get(action)
+                .is_some_and(|default| default.is_same_as(combo));
+            let candidate = (is_default, action);
+            found = Some(found.map_or(candidate, |best| best.min(candidate)));
         }
     }
-    None
+    found.map(|(_, action)| action.clone())
+}
+
+/// The default binding of each action.
+fn defaults() -> &'static HashMap<String, crate::config_combo::KeyCombo> {
+    static DEFAULTS: std::sync::OnceLock<HashMap<String, crate::config_combo::KeyCombo>> =
+        std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        icedtea_registry_schema::keybindings::default_bindings()
+            .into_iter()
+            .collect()
+    })
 }
 
 /// The model modifier flags a binding's modifier token list names.
@@ -144,6 +162,12 @@ pub fn modifiers_for_tokens(tokens: &[String]) -> Modifiers {
             _ => Modifiers::empty(),
         }
     })
+}
+
+/// Whether `keysym` is that of a modifier key, which is on the way to a shortcut.
+pub fn is_a_modifier(keysym: u32) -> bool {
+    use xkb::keysyms::{KEY_Hyper_R, KEY_ISO_Level3_Shift, KEY_Shift_L};
+    (KEY_Shift_L..=KEY_Hyper_R).contains(&keysym) || keysym == KEY_ISO_Level3_Shift
 }
 
 /// Whether releasing `keysym` releases one of the physical modifier keys
@@ -251,6 +275,8 @@ pub enum DragResult {
 pub struct DragMachine {
     window_id: Option<WindowId>,
     grab_offset: (i32, i32),
+    /// Where the window is by now, once it was moved.
+    position: Option<(i32, i32)>,
     preview_zone: Option<SnapZone>,
 }
 
@@ -265,6 +291,7 @@ impl DragMachine {
         Self {
             window_id: None,
             grab_offset: (0, 0),
+            position: None,
             preview_zone: None,
         }
     }
@@ -272,11 +299,29 @@ impl DragMachine {
     pub fn begin(&mut self, window_id: WindowId, grab_offset: (i32, i32)) {
         self.window_id = Some(window_id);
         self.grab_offset = grab_offset;
+        self.position = None;
         self.preview_zone = None;
     }
 
     pub fn motion(&mut self, pointer: (i32, i32), output: Rectangle, threshold: i32) {
         self.preview_zone = snap_zone_for_point(output, pointer, threshold);
+    }
+
+    /// Take the window along to `pointer`. Returns its top-left corner there.
+    pub fn move_to(&mut self, pointer: (i32, i32)) -> (i32, i32) {
+        let (dx, dy) = self.grab_offset;
+        *self.position.insert((pointer.0 - dx, pointer.1 - dy))
+    }
+
+    /// Where on the window the pointer has it.
+    pub fn grab_offset(&self) -> (i32, i32) {
+        self.grab_offset
+    }
+
+    /// Where `window_id` is shown while it is dragged. The model has it at its old place until
+    /// it is let go of, and so nobody has to be told of each step.
+    pub fn position_of(&self, window_id: WindowId) -> Option<(i32, i32)> {
+        self.position.filter(|_| self.window_id == Some(window_id))
     }
 
     pub fn preview_zone(&self) -> Option<SnapZone> {
@@ -290,13 +335,6 @@ impl DragMachine {
     /// before calling `end()`.
     pub fn window_id(&self) -> Option<WindowId> {
         self.window_id
-    }
-
-    /// The pointer-to-window-origin offset captured at `begin()`, used to
-    /// compute the window's new top-left from the pointer position on a
-    /// plain (non-snapped) move.
-    pub fn grab_offset(&self) -> (i32, i32) {
-        self.grab_offset
     }
 
     // Alias named per the brief's Interfaces section (`drag_result()` for
@@ -394,6 +432,11 @@ impl ResizeMachine {
 
     pub fn window_id(&self) -> Option<WindowId> {
         self.window_id
+    }
+
+    /// The window that is resized, and what it had before.
+    pub fn start(&self) -> Option<(WindowId, Rectangle)> {
+        Some((self.window_id?, self.start_geometry))
     }
 
     /// The geometry the window should have with the pointer at `pointer`,
@@ -515,6 +558,39 @@ mod tests {
             match_action(&m, Modifiers::SUPER, 0x61),
             Some("spawn:menu".into())
         );
+    }
+
+    // Mutation checks: take the first that matches; know a default only as it is spelled.
+    #[test]
+    fn a_chosen_chord_beats_the_default_that_has_it_too() {
+        let mut bindings: HashMap<String, KeyCombo> =
+            icedtea_registry_schema::keybindings::default_bindings()
+                .into_iter()
+                .collect();
+        for mine in ["a:mine", "z:mine"] {
+            let chord = bindings["close"].clone();
+            bindings.insert(mine.into(), chord);
+            // The order in a map is another one each time.
+            for _ in 0..20 {
+                let bindings: HashMap<_, _> = bindings.clone().into_iter().collect();
+                let action = match_action(&bindings, Modifiers::SUPER, xkb::keysyms::KEY_q);
+                assert_eq!(action.as_deref(), Some(mine));
+            }
+            bindings.remove(mine);
+        }
+        // A default as the settings app writes it when it is recorded.
+        let lock = "spawn:icedtea-session lock";
+        let keysym = xkb::keysyms::KEY_XF86PowerOff;
+        let key = icedtea_registry_schema::keysym_to_key_name(keysym);
+        let chord = KeyCombo {
+            modifiers: vec![],
+            key,
+        };
+        assert_ne!(bindings[lock], chord);
+        bindings.insert(lock.into(), chord.clone());
+        bindings.insert("z:mine".into(), chord);
+        let action = match_action(&bindings, Modifiers::empty(), keysym);
+        assert_eq!(action.as_deref(), Some("z:mine"));
     }
 
     /// I4: problems are reported once, by an explicit validation pass, not

@@ -7,6 +7,8 @@
 
 mod support;
 
+use std::time::{Duration, Instant};
+
 use icedtea_harness::{Compositor, ScreencopyClient};
 use icedtea_ui::gallery::{
     GalleryModel, Sample, SampleShape, kind_name, own_kinds, sample, sample_shape,
@@ -78,6 +80,19 @@ fn visible_in_slice(
         .collect()
 }
 
+/// Samples whose entry clips its own content: a scrolling viewport. A probe
+/// point of theirs outside the entry is scrolled out of view, so it is not on
+/// screen at rest wherever the page puts the entry, and is not checked. Only
+/// these: other samples (an expander's label beside its arrow, a popover's
+/// zero-size anchor) have probe points outside the entry that *are* drawn.
+///
+/// That the skipped points really are clipped rows, not content the page's
+/// margins shifted, is pinned by `icedtea_ui::gallery`'s
+/// `the_scrolled_sample_shows_its_first_rows_and_clips_the_rest_below`: the
+/// rows inside the viewport are the first ones from its top, and the rest
+/// lie below it.
+const CLIPPING_SAMPLES: &[&str] = &["scrolled_window"];
+
 /// Widgets whose entry is entirely the page background at rest, tracked as
 /// Part 8 deviation #12
 /// (`docs/superpowers/plans/2026-08-27-m3-part8-gallery-gate-docs.md`) pending
@@ -124,8 +139,7 @@ fn visible_in_slice(
 /// menu name), and it renders that title in every offscreen form; it stays on
 /// this list only because this compositor-driven gate cannot locate its small
 /// top-anchored title inside the short reported box — see the const's own
-/// note. `popover_menu` is the honest permanent exemption: a popup, blank at
-/// rest by design. `scrollbar` (`ScrollbarC::paint`) and `check_button`
+/// note. `scrollbar` (`ScrollbarC::paint`) and `check_button`
 /// (`CheckButtonC::paint`'s empty-box branch) were cleared earlier by M5-D8.
 ///
 /// **`stack_sidebar` is no longer exempt either.** It has a real allocation
@@ -151,29 +165,18 @@ fn visible_in_slice(
 /// branch, `ScrollbarC::paint`). `color_dialog_button` was never on the list.
 /// M6-0 cleared four widget defects (above) and fixed `popover_menu_bar`'s; then
 /// M6-FUP1 fixed the probe layout that had kept `popover_menu_bar`'s short title
-/// unlocatable at page depth. The sole entry left is `popover_menu` (a popup,
-/// blank by design).
+/// unlocatable at page depth. The last was `popover_menu`: it was blank because
+/// its items had no text and were taken away by the reconciler, not because it is
+/// a popup. The list is empty; it stays for a widget that has to be on it.
 ///
 /// Mutation check: re-add `"scrollbar"`; nothing fails, which shows the entry
 /// would now be hiding a widget that paints — that is why it is gone. The
 /// opposite check is the real one: delete `ScrollbarC::paint` and the
 /// light-theme test fails with "scrollbar painted nothing in the light theme".
-const KNOWN_BLANK_AT_REST: &[&str] = &[
-    // A popup: correctly blank until opened. `popover_menu`'s entry is the
-    // closed menu, which draws nothing at rest the same way a real
-    // `GtkPopoverMenu` is unmapped until its button is clicked — no rest-state
-    // paint to assert. It is the sole exemption: the five widgets that used to
-    // sit here were fixed in M6-0 (`link_button` writes its label text and keeps
-    // it past reconcile via `reserved_total`; `window_controls` paints symbolic
-    // icons via `widgets::set_icon`/`paint_row`; `alert_dialog`'s gallery sample
-    // gained a height; `font_dialog`'s chooser lists the matchable families; and
-    // `popover_menu_bar`'s per-menu `item`s carry a `label`) and are now all held
-    // to the full-page assertion below. `popover_menu_bar`'s titles became
-    // locatable once M6-FUP1 made `App::probe` settle to the same layout the live
-    // app renders — before it, the probe stopped after one tick and reported every
-    // widget below a `column_view` above where the running app actually paints it.
-    "popover_menu",
-];
+const KNOWN_BLANK_AT_REST: &[&str] = &[];
+
+/// How long a page may take from its first frame to its last layout.
+const SETTLE: Duration = Duration::from_secs(20);
 
 /// Every own-kind entry paints something, in `theme`.
 ///
@@ -234,13 +237,26 @@ fn every_widget_renders_at_rest(theme: &str) {
                 seen.push(widget);
                 continue;
             }
-            if !paints_something(&frame, rect, page_background) {
+            // The first frame may be of a page that is still settling: a grid
+            // knows its cells' size only once it has drawn them.
+            let end = Instant::now() + SETTLE;
+            let mut painted = paints_something(&frame, rect, page_background);
+            while !painted && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+                painted = paints_something(&screencopy.capture(), rect, page_background);
+            }
+            if !painted {
                 diagnostics.push(format!(
                     "{widget} painted nothing in the {theme} theme; its entry is {rect:?}"
                 ));
             }
             for point in points.iter().filter(|p| p.widget == widget) {
                 let y = point.y - scroll;
+                let (rx, ry, rw, rh) = rect;
+                let in_entry = (rx..rx + rw).contains(&point.x) && (ry..ry + rh).contains(&y);
+                if !in_entry && CLIPPING_SAMPLES.contains(&widget.as_str()) {
+                    continue;
+                }
                 if pixel_at(&frame, point.x as u32, y as u32).is_none() {
                     diagnostics.push(format!(
                         "{widget}/{} is outside the captured frame at ({}, {y})",
@@ -422,7 +438,7 @@ fn probe_pixels(theme: &str) -> std::collections::BTreeMap<(String, String), (u8
 ///
 /// Found by running this test with per-slice diagnostics: both full walks
 /// (light then dark, one compositor each) complete and paint every slice,
-/// and these four are the *only* entries with zero differing probe points.
+/// and these five are the *only* entries with zero differing probe points.
 /// Root-caused against `ui/src/gallery.rs`'s own `sample` or the widget's
 /// own paint, not guessed:
 ///
@@ -454,7 +470,13 @@ fn probe_pixels(theme: &str) -> std::collections::BTreeMap<(String, String), (u8
 /// sampled pixel, so the exemption is the honest record rather than a
 /// workaround for a missing paint.
 ///
-/// None of the four reads `Theme` at all, so failing them here would not be
+/// `Kind::ColorDialogButton` is the same with one colour: the swatch lies on the
+/// button, as in GTK, so the centre of the widget, of the button and of the
+/// swatch are all that colour. Only the button's edge is the theme's
+/// (`widget_pixels::a_color_dialog_button_paints_its_swatch_at_rest` looks at
+/// it).
+///
+/// None of the five reads `Theme` where it is sampled, so failing them here would not be
 /// deviation 6's "the theme never reached them" (a controller wiring gap) —
 /// it would be asserting that a photo, a caller's own drawing, a full-colour
 /// icon and a colour swatch grid must repaint for a stylesheet that was
@@ -462,7 +484,13 @@ fn probe_pixels(theme: &str) -> std::collections::BTreeMap<(String, String), (u8
 ///
 /// Mutation check: remove `"picture"` from this list; the test fails with
 /// `picture` back in the `unchanged` list (it never differs). Restore.
-const THEME_BLIND_BY_DESIGN: &[&str] = &["drawing_area", "image", "picture", "color_dialog"];
+const THEME_BLIND_BY_DESIGN: &[&str] = &[
+    "drawing_area",
+    "image",
+    "picture",
+    "color_dialog",
+    "color_dialog_button",
+];
 
 /// Per widget, at least one probe point must look different in dark Adwaita.
 ///
@@ -470,9 +498,9 @@ const THEME_BLIND_BY_DESIGN: &[&str] = &["drawing_area", "image", "picture", "co
 /// identically in both sheets, legitimately matches across themes — the
 /// contract's test name is kept, its assertion is the honest one (deviation
 /// 6). A widget where *nothing* changes is a widget the theme never reached,
-/// with [`THEME_BLIND_BY_DESIGN`] carved out for the four that are exempt
+/// with [`THEME_BLIND_BY_DESIGN`] carved out for the five that are exempt
 /// from that claim on purpose (M5 contract §6 P0-D9). The list is closed at
-/// four; a fifth needs its own §6 amendment.
+/// five; a sixth needs its own §6 amendment.
 ///
 /// Mutation check: make `Theme::sheet` return the light sheet for
 /// `Theme::Dark`; every widget then matches and this test fails on the first

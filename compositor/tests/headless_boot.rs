@@ -98,7 +98,8 @@ fn a_headless_compositor_boots_runs_and_stops() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -136,7 +137,10 @@ fn a_headless_compositor_boots_runs_and_stops() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -233,7 +237,10 @@ fn a_dbus_command_wakes_an_idle_loop_via_its_wake_pipe() {
     // the channel, then nudge the wake pipe.
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&wake_write);
     });
 
@@ -304,13 +311,16 @@ fn a_config_reload_wakes_an_idle_loop_via_its_wake_pipe() {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let mut reloaded = icedtea_registry_schema::default_config();
         reloaded.workspace_names = vec!["alpha".into(), "beta".into(), "gamma".into()];
-        let _ = reload_tx.send(reloaded);
+        let _ = reload_tx.send(Some(reloaded));
         icedtea_compositor::backend::wake(&reload_wake_write);
 
         // Bounded backstop: give the loop time to wake, drain, and apply
         // the reload before asking it to stop.
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -397,7 +407,10 @@ fn wallpaper_decode_wake_pipe_survives_the_worker_thread_exiting() {
     // read end) before asking the loop to stop.
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -736,8 +749,7 @@ fn a_press_on_an_unfocused_window_moves_focus_at_both_ends() {
     );
 
     // Press inside A's frame, but outside B's: B cascades 24px off A
-    // (`layout::cascade_point_in`, step 24) in both axes, on top of A in
-    // MRU order, so A's *geometric* center (the brief's original point) is
+    // (`layout::cascade_point_in`, step 24) in both axes, on top of A, so A's *geometric* center (the brief's original point) is
     // actually covered by B and would hit the wrong window. A's top-left
     // corner plus a few pixels is inside A's frame and strictly left of/above
     // B's origin (`geo_a.x + 24`, `geo_a.y + 24`), so it can only ever hit A.
@@ -977,7 +989,8 @@ fn a_decoded_wallpaper_gets_one_buffer_node_per_output() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -998,7 +1011,10 @@ fn a_decoded_wallpaper_gets_one_buffer_node_per_output() {
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
+        ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
 
@@ -1090,77 +1106,5 @@ fn snap_preview_rect_is_created_and_torn_down_against_a_live_scene() {
     assert!(
         state.snap_preview_rect().is_none(),
         "clearing the preview must remove the rect"
-    );
-}
-
-/// [HIGH H5] `migrate_windows_from`'s oversized-window guard: when the
-/// migrated window's frame is wider and/or taller than the surviving output,
-/// `(survivor.x + offset).clamp(survivor.x, survivor.x + survivor.width -
-/// geometry.width)` would hand `clamp` a `max` bound below its `min` bound
-/// and panic. The `if geometry.width >= survivor.width { ... } else { ... }`
-/// guard (and its height counterpart) exists to route around the clamp
-/// entirely on that axis -- every other migration test uses a window
-/// (300x200) smaller than its survivor (800x600) on both axes, so this
-/// branch has never run. Task 8, F: the oversized branch now centers
-/// (`survivor.x + (survivor.width - geometry.width) / 2`) rather than
-/// pinning to the survivor's own origin, spreading the unavoidable overflow
-/// symmetrically instead of bleeding it all off one edge. No runtime
-/// needed: `migrate_windows_from` and the model-only window this test uses
-/// (see `windows_migrate_off_a_removed_output` in `state.rs`'s own unit
-/// tests for the identical no-runtime pattern) never touch `wlr`.
-#[test]
-fn migration_centers_an_oversized_window_into_the_survivor_without_panicking() {
-    let (tx, _rx) = crossbeam_channel::unbounded();
-    let mut state = State::new(icedtea_registry_schema::default_config(), tx);
-
-    // The dead output the oversized window is currently on.
-    state.create_output(
-        1,
-        icedtea_contract::Rectangle {
-            x: 800,
-            y: 0,
-            width: 1000,
-            height: 800,
-        },
-    );
-    // The surviving output, smaller on both axes than the window below.
-    state.create_output(
-        0,
-        icedtea_contract::Rectangle {
-            x: 0,
-            y: 0,
-            width: 800,
-            height: 600,
-        },
-    );
-
-    let id = state.window_manager.add_window(
-        "app",
-        "t",
-        1,
-        icedtea_contract::Rectangle {
-            x: 800,
-            y: 0,
-            width: 1000,
-            height: 800,
-        },
-    );
-
-    let dead = state.outputs.remove(&1).expect("output 1").geometry;
-    state.migrate_windows_from(dead);
-
-    let survivor = state.outputs[&0].geometry;
-    let geo = state
-        .window_manager
-        .get(id)
-        .expect("the oversized window survives migration without panicking")
-        .geometry;
-    assert_eq!(
-        (geo.x, geo.y),
-        (
-            survivor.x + (survivor.width - geo.width) / 2,
-            survivor.y + (survivor.height - geo.height) / 2
-        ),
-        "a window wider and taller than the survivor must be centered on it, not pinned to its origin, got {geo:?}"
     );
 }

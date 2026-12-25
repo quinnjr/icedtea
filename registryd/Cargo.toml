@@ -2,6 +2,7 @@
 name = "icedtea-registryd"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
@@ -12,8 +13,13 @@ path = "src/main.rs"
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 crossbeam-channel.workspace = true
+signal-hook = "0.4"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+redb.workspace = true
+rustix = { version = "1", features = ["process"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+zbus.workspace = true
 tempfile = "3"

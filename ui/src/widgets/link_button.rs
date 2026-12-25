@@ -146,6 +146,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LinkButtonC {
             .tree
             .allocation(cx.node)
             .map(|a| crate::layout::Rect::new(0.0, 0.0, a.border_box.width, a.border_box.height));
+        crate::widgets::focus_on_press(ev, cx);
         let clicked = self.pointer.observe(cx.node, ev, bounds);
         if clicked || matches!(ev, Event::Activate) {
             self.visited = true;

@@ -23,20 +23,31 @@
 //! therefore call it *before* building their `EventCx` (which borrows
 //! `Headless` for as long as it lives), not after, since an `EventCx`
 //! already in scope holds `Headless` mutably borrowed and a second
-//! `place_rows` call on it would not compile. Finally, `build_widget`
-//! (used directly by the fixture test) never attaches real children to the
-//! node it builds -- unlike a real `list_box(rows)` view, whose rows are
-//! always real `Kind::ListBoxRow` children in place before `Controller::
-//! build` ever runs -- so `build` appends one placeholder `row` itself
-//! when it finds none, the same accommodation `NotebookC::resize_pages`
-//! makes (there via `PropName::Pages`) for its own bare-controller fixture
-//! test; this is dead code for every real widget instance.
+//! `place_rows` call on it would not compile. Finally, a
+//! controller is built before its children are attached, so the rows are read
+//! when they are needed and marked in `reserved_total`; `build` appends one
+//! placeholder `row` when it finds none, for the bare-controller fixture test
+//! (`NotebookC::resize_pages` does the same), and the first reconcile detaches
+//! it again.
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{BoxDirection, Container, LayoutTree};
 use crate::view::controller::DndState;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
-use crate::widgets::{Universal, local_rect, prop_bool, prop_u16, set_container};
+use crate::widgets::{
+    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_u16,
+    set_container,
+};
+use crate::window::focus::FocusCause;
+
+/// Put a row's own `Activatable` on it, as the class that says so.
+fn mark_activatable(row: &Node) {
+    if crate::widgets::props_of(row).bool(PropName::Activatable, true) {
+        row.add_class("activatable");
+    } else {
+        row.remove_class("activatable");
+    }
+}
 
 /// `GtkListBox`.
 pub struct ListBoxC {
@@ -117,9 +128,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             rows.push(row);
         }
         for row in &rows {
-            if crate::widgets::props_of(row).bool(PropName::Activatable, true) {
-                row.add_class("activatable");
-            }
+            mark_activatable(row);
         }
         Self {
             node: node.clone(),
@@ -171,6 +180,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
         self.selection.retain_below(self.rows.len());
     }
 
+    /// Reserves nothing. The reconciler has just attached the rows, which are
+    /// not there yet when the list is built, and changed what changed on them.
+    fn reserved_total(&self, view_count: usize) -> usize {
+        for row in self.node.children().iter().take(view_count) {
+            mark_activatable(row);
+        }
+        view_count
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
@@ -178,13 +196,22 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
+        // Rows come and go without a word to this controller.
+        self.rows = self.node.children();
+        self.selection.retain_below(self.rows.len());
+        let activatable = |row: Option<&Node>| {
+            row.is_some_and(|row| crate::widgets::props_of(row).bool(PropName::Activatable, true))
+        };
         let mut out = Vec::new();
         let mut changed = false;
         match ev {
             Event::PointerDown { button, local, .. }
                 if *button == crate::window::layer::BTN_LEFT =>
             {
-                if let Some(index) = self.row_at(cx.tree, *local) {
+                if let Some(index) = self
+                    .row_at(cx.tree, *local)
+                    .filter(|&at| !pressed_inside(cx.tree, cx.node, &self.rows[at], *local))
+                {
                     self.cursor = Some(index);
                     changed = self.selection.select(index);
                     self.pressed_row = Some(index);
@@ -201,6 +228,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                 {
                     cx.handled = true;
                     if self.activate_single
+                        && activatable(self.rows.get(index))
                         && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, index)
                     {
                         out.push(msg);
@@ -209,27 +237,54 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             }
             Event::Key(key) if key.pressed => {
                 let count = self.rows.len();
-                let sym = u32::from(key.keysym);
+                let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
+                // The keyboard is at the child that has the focus. On something
+                // inside it, Return and Space are for that.
+                let focused = focused_child(&self.rows, cx.focus);
+                if let Some((index, own)) = focused {
+                    self.cursor = Some(index);
+                    let press = matches!(
+                        sym,
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                    );
+                    if press && !own {
+                        return out;
+                    }
+                }
                 match sym {
                     // Under `Multiple`, arrow keys move the keyboard cursor
                     // only -- GTK reserves actually changing the selection
                     // there for Space/click/Ctrl+A, so a plain Down never
                     // grows a multi-selection on its own.
                     keysyms::KEY_Down => {
-                        self.cursor = Some(
-                            self.cursor
-                                .map_or(0, |c| (c + 1).min(count.saturating_sub(1))),
-                        );
-                        if self.mode != SelectionMode::Multiple {
-                            changed = self.selection.select(self.cursor.unwrap_or(0));
+                        self.cursor = beside(&self.rows, self.cursor, true);
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
                         }
                         cx.handled = true;
                     }
                     keysyms::KEY_Up => {
-                        self.cursor = Some(self.cursor.map_or(0, |c| c.saturating_sub(1)));
-                        if self.mode != SelectionMode::Multiple {
-                            changed = self.selection.select(self.cursor.unwrap_or(0));
+                        self.cursor = beside(&self.rows, self.cursor, false);
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
+                        }
+                        cx.handled = true;
+                    }
+                    keysyms::KEY_Home | keysyms::KEY_End if count > 0 => {
+                        self.cursor = if sym == keysyms::KEY_Home {
+                            beside(&self.rows, None, true)
+                        } else {
+                            beside(&self.rows, Some(count), false)
+                        };
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
                         }
                         cx.handled = true;
                     }
@@ -239,12 +294,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                         }
                         cx.handled = true;
                     }
-                    keysyms::KEY_a if ctrl && self.mode == SelectionMode::Multiple => {
+                    keysyms::KEY_a if ctrl && !shifted && self.mode == SelectionMode::Multiple => {
                         changed = self.selection.select_all(count);
                         cx.handled = true;
                     }
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                         if let Some(cursor) = self.cursor
+                            && activatable(self.rows.get(cursor))
                             && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, cursor)
                         {
                             out.push(msg);
@@ -252,6 +308,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                         }
                     }
                     _ => {}
+                }
+                if let Some((from, _)) = focused
+                    && let Some(at) = self.cursor.filter(|at| *at != from)
+                    && let Some(child) = self.rows.get(at).filter(|child| can_focus(child))
+                {
+                    cx.focus.set_focus(Some(child), FocusCause::Keyboard);
                 }
             }
             _ => {}

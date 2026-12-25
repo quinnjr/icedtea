@@ -251,6 +251,60 @@ pub struct Scroll {
     pub time_ms: u32,
 }
 
+/// How far one notch of a wheel scrolls, in px, in every scroller there is.
+///
+/// About three rows of a list. GTK takes the scroller's height to the power
+/// of 2/3, which is this for one of 460 px.
+pub const WHEEL_STEP: f32 = 60.0;
+
+/// What libinput, and so most compositors, report for a notch, where the
+/// compositor does not count them: 15 degrees.
+const NOTCH_DEGREES: f32 = 15.0;
+
+impl Scroll {
+    /// Take a wheel's distance to the px it scrolls, by the `notches` that the
+    /// compositor counted on each axis. A touchpad's is in px already, and so is one
+    /// of unknown source, unless notches were counted.
+    ///
+    /// A compositor may send the parts of a notch as they come, and count it with the
+    /// last of them (smithay, to a client below version 8). `ahead` is what was
+    /// scrolled on each axis since the last count, which the next one includes.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "nobody turns a wheel by 2^24 notches in a frame"
+    )]
+    pub(crate) fn wheel_steps(&mut self, notches: (i32, i32), ahead: &mut (f32, f32)) {
+        let scale = match self.source {
+            ScrollSource::Finger | ScrollSource::Continuous => return,
+            ScrollSource::Wheel | ScrollSource::WheelTilt => WHEEL_STEP / NOTCH_DEGREES,
+            ScrollSource::Unknown => 1.0,
+        };
+        // What may be a touchpad's is no part of a notch.
+        let is_wheel = self.source != ScrollSource::Unknown;
+        let px = |distance: f32, notches: i32, ahead: &mut f32| {
+            let px = if notches == 0 {
+                distance * scale
+            } else {
+                notches as f32 * WHEEL_STEP
+            };
+            if px * *ahead < 0.0 {
+                // It was turned back.
+                *ahead = 0.0;
+            }
+            if notches == 0 {
+                if is_wheel {
+                    *ahead += px;
+                }
+                return px;
+            }
+            let left = px.abs() - std::mem::take(ahead).abs();
+            left.max(0.0).copysign(px)
+        };
+        self.dx = px(self.dx, notches.0, &mut ahead.0);
+        self.dy = px(self.dy, notches.1, &mut ahead.1);
+    }
+}
+
 /// `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollSource {
@@ -258,6 +312,9 @@ pub enum ScrollSource {
     Finger,
     Continuous,
     WheelTilt,
+    /// The compositor did not say, or something newer than this. It never coasts,
+    /// and may as well be a touchpad as a wheel.
+    Unknown,
 }
 
 /// The fraction of a coast's velocity left after one second.
@@ -698,6 +755,91 @@ mod tests {
 
     const BTN_LEFT: u32 = 0x110;
     const BTN_RIGHT: u32 = 0x111;
+
+    /// What compositors send to a pointer of version 7 for one notch, or for as far on
+    /// a touchpad, frame by frame: the distance, and the notches counted. As the code
+    /// that sends it has it: `wlr_seat_pointer_send_axis` and `PointerInterface::sendAxis`
+    /// hold a notch back until it is whole (KWin: half), `handle_scroll_event` of Mutter
+    /// has 10 for one, and the `axis` of smithay sends every part.
+    ///
+    /// Mutation check: leave the distance as it comes, take an unknown source for a
+    /// wheel, or do not take off what is ahead.
+    #[test]
+    fn a_notch_scrolls_the_same_however_it_is_sent() {
+        use ScrollSource::{Continuous, Finger, Unknown, Wheel, WheelTilt};
+        type Frames = &'static [(f32, i32)];
+        let sent: [(&str, ScrollSource, Frames, f32); 16] = [
+            ("wlroots", Wheel, &[(15.0, 1)], 60.0),
+            ("wlroots, up", Wheel, &[(-15.0, -1)], -60.0),
+            ("wlroots, three at once", Wheel, &[(45.0, 3)], 180.0),
+            ("wlroots, tilted", WheelTilt, &[(15.0, 1)], 60.0),
+            (
+                "wlroots, touchpad",
+                Finger,
+                &[(9.0, 0), (6.0, 0), (0.0, 0)],
+                15.0,
+            ),
+            ("wlroots, trackpoint", Continuous, &[(15.0, 0)], 15.0),
+            ("KWin, two by halves", Wheel, &[(7.0, 1), (15.0, 1)], 120.0),
+            ("KWin, unknown wheel", Unknown, &[(15.0, 1)], 60.0),
+            ("KWin, unknown device", Unknown, &[(9.0, 0), (6.0, 0)], 15.0),
+            ("Mutter", Wheel, &[(10.0, 1)], 60.0),
+            ("Mutter, touchpad", Finger, &[(10.0, 0), (0.0, 0)], 10.0),
+            (
+                "smithay, by quarters",
+                Wheel,
+                &[(3.75, 0), (3.75, 0), (3.75, 0), (3.75, 1)],
+                60.0,
+            ),
+            (
+                "smithay, two, and scaled",
+                Wheel,
+                &[(5.0, 0), (5.0, 1), (5.0, 0), (5.0, 1)],
+                120.0,
+            ),
+            (
+                "turned back half way",
+                Wheel,
+                &[(7.5, 0), (-7.5, 0), (-7.5, -1)],
+                -30.0,
+            ),
+            ("further than a notch", Wheel, &[(20.0, 0), (5.0, 1)], 80.0),
+            ("not counted at all", Wheel, &[(7.5, 0), (7.5, 0)], 60.0),
+        ];
+        for (who, source, frames, expected) in sent {
+            for across in [false, true] {
+                let mut ahead = (0.0, 0.0);
+                let mut total = (0.0, 0.0);
+                for &(distance, count) in frames {
+                    let (dx, dy, notches) = if across {
+                        (distance, 0.0, (count, 0))
+                    } else {
+                        (0.0, distance, (0, count))
+                    };
+                    let mut scroll = Scroll {
+                        source,
+                        ..finger(dx, dy, false)
+                    };
+                    scroll.wheel_steps(notches, &mut ahead);
+                    total.0 += scroll.dx;
+                    total.1 += scroll.dy;
+                }
+                let expected = if across {
+                    (expected, 0.0)
+                } else {
+                    (0.0, expected)
+                };
+                assert_eq!(total, expected, "{who}");
+            }
+        }
+        let mut ahead = (0.0, 0.0);
+        let mut touchpad = Scroll {
+            source: Unknown,
+            ..finger(0.0, 200.0, false)
+        };
+        touchpad.wheel_steps((0, 0), &mut ahead);
+        assert_eq!((touchpad.dy, ahead), (200.0, (0.0, 0.0)));
+    }
 
     fn finger(dx: f32, dy: f32, stop: bool) -> Scroll {
         Scroll {

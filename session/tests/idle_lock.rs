@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_harness::Compositor;
 use icedtea_session::flow::LockFlow;
-use icedtea_session::logind::RecordingLogind;
+use icedtea_session::logind::{LogindCall, RecordingLogind};
 use icedtea_session::wm_client::{RecordingWm, WmCall};
 use wayland_client::Connection;
 
@@ -145,12 +145,8 @@ fn unset_idle_timeout_starts_no_client_and_never_locks() {
         Duration::from_millis(200),
     ));
 
-    let started = icedtea_session::idle::spawn(Arc::clone(&flow), None)
+    icedtea_session::idle::spawn(Arc::clone(&flow), None)
         .expect("None must not need a Wayland connection");
-    assert!(
-        started.is_none(),
-        "lock_idle_timeout_ms=None must not start an idle client"
-    );
 
     std::thread::sleep(Duration::from_millis(400));
     assert!(
@@ -163,4 +159,64 @@ fn unset_idle_timeout_starts_no_client_and_never_locks() {
         "the funnel must not be entered at all"
     );
     assert!(!flow.locker_running());
+}
+
+/// The daemon hangs while the seat goes idle, and goes on when the user is back.
+// Mutation check: act on each event as it is read.
+#[test]
+fn nobody_is_locked_out_who_is_back_by_the_time_we_go_on() {
+    let comp = Compositor::spawn();
+    let logind = Arc::new(RecordingLogind::new(session_path()));
+    let wm = Arc::new(RecordingWm::new(false));
+    let flow = Arc::new(LockFlow::with_timing(
+        logind.clone(),
+        wm,
+        Some("true".to_string()),
+        true,
+        Duration::from_millis(10),
+        Duration::from_millis(200),
+    ));
+    let (goes_on, hangs) = std::sync::mpsc::channel::<()>();
+    let hangs = std::sync::Mutex::new(hangs);
+    logind.set_lock_echo(move || {
+        let _ = hangs.lock().expect("lock").recv();
+    });
+    let locks = || {
+        let calls = logind.calls();
+        calls
+            .iter()
+            .filter(|call| **call == LogindCall::Lock)
+            .count()
+    };
+    let mut time = 0;
+    let mut touches = || {
+        time += 1;
+        comp.inject_touch_down(1.0, 1.0, 0, time);
+        comp.inject_touch_up(0, time);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stream = UnixStream::connect(comp.socket_path()).expect("connect to harness compositor");
+    let conn = Connection::from_socket(stream).expect("wayland connection");
+    let idle_flow = Arc::clone(&flow);
+    let _idle = std::thread::spawn(move || icedtea_session::idle::run(conn, 500, idle_flow));
+    let start = Instant::now();
+    while locks() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "it never idles");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    touches();
+    // Idle again, and back.
+    std::thread::sleep(Duration::from_millis(1500));
+    touches();
+    drop(goes_on);
+    for _ in 0..25 {
+        touches();
+        assert_eq!(locks(), 1, "the user is there");
+    }
+    // It locks all the same once they leave.
+    let start = Instant::now();
+    while locks() == 1 {
+        assert!(start.elapsed() < Duration::from_secs(20), "it never idles");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
