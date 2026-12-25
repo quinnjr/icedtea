@@ -137,7 +137,7 @@ pub fn scene(snap: &DisplaysSnapshot, width: f64, height: f64) -> CanvasScene {
     CanvasScene { view, tiles }
 }
 
-/// What the canvas has its colours from: tokens of the mode (`style.css`).
+/// What the canvas has its colours from: tokens of the mode (`registry-schema/theme`).
 ///
 /// The canvas backdrop, which is that of the area around it.
 pub const CANVAS_BG: &str = "bar_bg";

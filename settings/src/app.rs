@@ -592,6 +592,8 @@ pub enum Msg {
     // --- Appearance (P2) --------------------------------------------------
     /// Light or dark, by its place in the page's list.
     ColorSchemeSelected(usize),
+    /// Title bars are to have the colours of the mode.
+    TitleBarsFollowMode,
     /// A `drop_down` selection, by index into `model::BAR_POSITIONS`.
     BarPositionSelected(usize),
     BarHeightChanged(f64),
@@ -1059,6 +1061,12 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             }
             Cmd::None
         }
+        Msg::TitleBarsFollowMode => {
+            let palette = &mut m.model.working.appearance.palette;
+            palette.background = FOLLOWS_MODE.to_string();
+            palette.foreground = FOLLOWS_MODE.to_string();
+            Cmd::None
+        }
         Msg::BarHeightChanged(v) => {
             let height = crate::pages::appearance::spin_px(v);
             m.model.working.appearance.bar_height =
@@ -1376,6 +1384,7 @@ fn clears_status(msg: &Msg) -> bool {
     match msg {
         Msg::BarPositionSelected(_)
         | Msg::ColorSchemeSelected(_)
+        | Msg::TitleBarsFollowMode
         | Msg::BarHeightChanged(_)
         | Msg::BackgroundPicked(_)
         | Msg::ForegroundPicked(_)
@@ -3407,11 +3416,11 @@ pub(crate) mod tests {
         m: SettingsModel,
         size: (u32, u32),
     ) -> icedtea_ui::view::app::Probe<Msg> {
-        let sheet = icedtea_ui::css::cascade::CompiledSheet::compile(&format!(
-            "{}\n{}",
-            icedtea_ui::BUNDLED_ADWAITA_LIGHT,
-            include_str!("../style.css")
-        ));
+        let sheet = crate::style::sheet_in(
+            icedtea_ui::app::ThemeEnv::default(),
+            ColorScheme::Dark,
+            &icedtea_registry_schema::Palette::default(),
+        );
         icedtea_ui::view::App::new(m, update, view)
             .probe(
                 size,

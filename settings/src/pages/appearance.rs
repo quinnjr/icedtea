@@ -230,6 +230,74 @@ fn accents(m: &SettingsModel) -> View<Msg> {
 pub const MODES: [(ColorScheme, &str); 2] =
     [(ColorScheme::Light, "Light"), (ColorScheme::Dark, "Dark")];
 
+/// How large the picture of a mode is.
+const PREVIEW: (i32, i32) = (196, 92);
+
+/// What is behind the windows in the picture of a mode.
+fn preview_desk(scheme: ColorScheme) -> &'static str {
+    match scheme {
+        ColorScheme::Light => "#a9bfe6",
+        ColorScheme::Dark => "#4a4a4a",
+    }
+}
+
+/// A picture of the desktop in `scheme`, with that `accent`: a window over the taskbar, in the
+/// colours that they have in that mode, whichever there is now.
+fn preview(scheme: ColorScheme, accent: Rgba) -> View<Msg> {
+    let [desk, window, text, bar] = [
+        preview_desk(scheme),
+        scheme.token("raised_bg"),
+        scheme.token("text_dim"),
+        scheme.token("bar_bg"),
+    ]
+    .map(hex_to_rgba);
+    // In px from the top left corner of a picture as large as `PREVIEW`.
+    let parts = [
+        ((0.0, 0.0, 196.0, 92.0), desk),
+        ((43.0, 16.0, 110.0, 50.0), window),
+        ((55.0, 30.0, 50.0, 5.0), text),
+        ((55.0, 42.0, 31.0, 8.0), accent),
+        ((0.0, 79.0, 196.0, 13.0), bar),
+    ];
+    let (width, height) = PREVIEW;
+    w::drawing_area(move |canvas, rect, _cx| {
+        for ((x, y, width, height), colour) in parts {
+            let part = Rect::new(rect.x + x, rect.y + y, width, height);
+            canvas.draw_rect(&part.to_skia(), &fill_paint(colour));
+        }
+    })
+    .content_width(width)
+    .content_height(height)
+}
+
+/// The modes, each with a picture of it, and the one that is chosen marked. It is that of the
+/// desktop, and of this window, once it is applied.
+fn modes(m: &SettingsModel) -> View<Msg> {
+    let a = &m.model.working.appearance;
+    let picks = MODES.iter().enumerate().map(|(index, (scheme, name))| {
+        let accent = a.palette.shown(*scheme).accent;
+        let accent = hex_to_rgba(accent_in(*scheme, &accent));
+        let label = w::label(name).halign(Align::Center).class("pick-name");
+        let content = w::box_(Orientation::Vertical, [preview(*scheme, accent), label]);
+        let is_it = *scheme == a.color_scheme;
+        let pick = w::button_from(content)
+            .class("pick")
+            .id(&format!("appearance_mode_{}", scheme.name()))
+            .accessible_name(&match is_it {
+                true => format!("{name}, selected"),
+                false => name.to_string(),
+            })
+            .key(scheme.name())
+            .on_click(Msg::ColorSchemeSelected(index));
+        match is_it {
+            true => pick.class("chosen"),
+            false => pick,
+        }
+    });
+    let picks = w::box_(Orientation::Horizontal, picks).spacing(16);
+    group("Mode", [picks.halign(Align::Start).class("setting")])
+}
+
 /// What the colours are called that a mode itself has.
 const OWN_NAMES: [&str; 3] = [
     "Title bars of this mode",
@@ -363,6 +431,13 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         let name = w::label(name).valign(Align::Center);
         w::box_(Orientation::Horizontal, [button, name]).spacing(8)
     };
+    let built_in = a.color_scheme.palette();
+    let is_own =
+        palette.background != built_in.background || palette.foreground != built_in.foreground;
+    let follow = w::button("Follow the mode")
+        .id("appearance_title_bars_auto")
+        .sensitive(is_own)
+        .on_click(Msg::TitleBarsFollowMode);
     let title_bars = w::box_(
         Orientation::Horizontal,
         [
@@ -380,7 +455,9 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             ),
         ],
     )
-    .spacing(20);
+    .spacing(16);
+    let title_bars = [title_bars, follow].map(|part| part.halign(Align::Start));
+    let title_bars = w::box_(Orientation::Vertical, title_bars).spacing(6);
     let colours = group(
         "Colours",
         [
@@ -388,7 +465,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             row(m.is_narrow, "Title bars", "", title_bars),
         ],
     );
-    body("Appearance", [colours, wallpaper(m), taskbar(m)]).id("appearance")
+    body("Appearance", [modes(m), colours, wallpaper(m), taskbar(m)]).id("appearance")
 }
 
 /// Where the taskbar is, and how high.
@@ -531,6 +608,9 @@ mod tests {
         let (m, _workers) = crate::app::tests::test_model();
         let ids = ids_of(m);
         for id in [
+            "appearance_mode_light",
+            "appearance_mode_dark",
+            "appearance_title_bars_auto",
             "appearance_bar_position",
             "appearance_bar_position_when",
             "appearance_bar_height",
@@ -676,6 +756,74 @@ mod tests {
         m.model.working.appearance.palette.accent = "#654321".to_string();
         let both = ["appearance_accent_123456", "appearance_accent_654321"];
         assert_eq!(own(&m), both);
+    }
+
+    /// The mode that is chosen is marked, and an accent colour of the list goes along with it, in
+    /// the shade for that mode.
+    // Mutation checks: mark the saved one; leave the accent as it is; mark no shade but that of
+    // the mode.
+    #[test]
+    fn a_mode_is_marked_and_takes_the_accent_along() {
+        use crate::app::{Msg, update};
+        use crate::pages::find::{by_id, ids_with};
+        use icedtea_ui::view::PropName;
+        let selected = |m: &crate::app::SettingsModel| {
+            let page = view(m);
+            let ids = ["appearance_mode_", "appearance_accent_"].map(|it| ids_with(&page, it));
+            let is_selected = |id: &String| {
+                let view = by_id(&page, id).expect("it is there");
+                let name = view.props.str(PropName::AccessibleName);
+                name.is_some_and(|name| name.ends_with(", selected"))
+            };
+            ids.concat()
+                .into_iter()
+                .filter(is_selected)
+                .collect::<Vec<_>>()
+        };
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let [light, dark] = ["appearance_mode_light", "appearance_mode_dark"];
+        assert_eq!(selected(&m), [dark, "appearance_accent_6b9bd8"]);
+        update(&mut m, Msg::ColorSchemeSelected(0));
+        assert_eq!(selected(&m), [light, "appearance_accent_1f5fa8"]);
+        update(&mut m, Msg::AccentPicked(hex_to_packed("#0f6e6a")));
+        assert_eq!(selected(&m), [light, "appearance_accent_0f6e6a"]);
+        update(&mut m, Msg::ColorSchemeSelected(1));
+        assert_eq!(m.model.working.appearance.palette.accent, "#7fd6cc");
+        assert_eq!(selected(&m), [dark, "appearance_accent_7fd6cc"]);
+        // The user's own stays as it is, and so does one that is in the store for the other mode.
+        update(&mut m, Msg::AccentPicked(hex_to_packed("#26a269")));
+        update(&mut m, Msg::ColorSchemeSelected(0));
+        assert_eq!(selected(&m), [light, "appearance_accent_26a269"]);
+        m.model.working.appearance.palette.accent = "#CBA6F7".to_string();
+        assert_eq!(selected(&m), [light, "appearance_accent_6b3fc0"]);
+    }
+
+    /// Title bars have the colours of the mode until others are picked, and again at a click.
+    // Mutation checks: leave one of the two; have the button on always, or for one of them only.
+    #[test]
+    fn title_bars_go_back_to_following_the_mode() {
+        use crate::app::{Msg, update};
+        use crate::pages::find::by_id;
+        use icedtea_registry_schema::theme::FOLLOWS_MODE;
+        use icedtea_ui::view::PropName;
+        let can_follow = |m: &crate::app::SettingsModel| {
+            let page = view(m);
+            let button = by_id(&page, "appearance_title_bars_auto").expect("the button");
+            button.props.bool(PropName::Sensitive, true)
+        };
+        let (mut m, _workers) = crate::app::tests::test_model();
+        assert!(!can_follow(&m));
+        for pick in [Msg::BackgroundPicked, Msg::ForegroundPicked] {
+            update(&mut m, pick(hex_to_packed("#26a269")));
+            assert!(can_follow(&m));
+            update(&mut m, Msg::TitleBarsFollowMode);
+            let palette = &m.model.working.appearance.palette;
+            assert_eq!(
+                [&palette.background, &palette.foreground],
+                [FOLLOWS_MODE; 2]
+            );
+            assert!(!can_follow(&m) && !m.is_dirty());
+        }
     }
 
     /// A relative path is resolved against the directory it was typed in, not

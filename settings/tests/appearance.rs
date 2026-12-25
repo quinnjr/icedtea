@@ -47,8 +47,8 @@ fn the_settings_window_maps_and_reports_its_widgets() {
 /// are containers whose own paint is their children's, and asserting on them
 /// would pass for free. These are the leaves a user can see and touch.
 const APPEARANCE_REST_IDS: &[&str] = &[
-    "appearance_bar_position",
-    "appearance_bar_height",
+    "appearance_mode_light",
+    "appearance_mode_dark",
     "appearance_background",
     "appearance_foreground",
     "appearance_accent",
@@ -56,6 +56,8 @@ const APPEARANCE_REST_IDS: &[&str] = &[
     "appearance_wallpaper_browse",
     "appearance_wallpaper_clear",
     "appearance_wallpaper_status",
+    "appearance_bar_position",
+    "appearance_bar_height",
 ];
 
 /// The same, for Behavior.
@@ -86,6 +88,7 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
         cfg.appearance.wallpaper = None;
     });
     let report = tempfile::NamedTempFile::new().expect("report file");
+    let mut pointer = VirtualPointerClient::spawn(&socket);
     let _settings = spawn_settings(&socket, config.path(), theme, page, report.path());
 
     let first = format!("alloc {} ", ids[0]);
@@ -106,11 +109,48 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
         ),
     );
 
-    let allocations: HashMap<String, EntryAllocation> = latest_allocations(report.path());
-    let points = latest_probe_points(report.path());
+    let window_end = (geometry.height - support::TITLE_BAR_HEIGHT) as f32;
+    let is_shown = |at: &EntryAllocation| at.y >= 0.0 && at.y + at.height <= window_end;
+    let look = |frame| {
+        let allocations: HashMap<String, EntryAllocation> = latest_allocations(report.path());
+        (frame, allocations, latest_probe_points(report.path()))
+    };
+    let top = look(frame);
+    let is_all = ids.iter().all(|id| top.1.get(*id).is_none_or(&is_shown));
+    // The page is longer than the window: the rest of it is seen from its end.
+    let end = (!is_all).then(|| {
+        let (w, h) = (top.0.width, top.0.height);
+        let started = std::time::Instant::now();
+        let last = ids.last().expect("one");
+        while !latest_allocations(report.path())
+            .get(*last)
+            .is_some_and(is_shown)
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{last} is never seen"
+            );
+            // Beside all controls, one of which might take the wheel for itself.
+            let (x, y) = (ox + geometry.width - 12, oy + 200);
+            pointer.motion_absolute(f64::from(x), f64::from(y), w, h);
+            pointer.frame();
+            pointer.axis(0.0, 60.0);
+            pointer.frame();
+            pointer.pump();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        look(screencopy.capture())
+    });
     let mut diagnostics: Vec<String> = Vec::new();
 
     for id in ids {
+        let looks = [Some(&top), end.as_ref()].into_iter().flatten();
+        let mut looks = looks.filter(|(_, all, _)| all.get(*id).is_some_and(is_shown));
+        let Some((frame, allocations, points)) = looks.next() else {
+            diagnostics.push(format!("{id} is in neither look at the page"));
+            continue;
+        };
         let Some(alloc) = allocations.get(*id) else {
             diagnostics.push(format!("{id} reported no allocation at all"));
             continue;
@@ -125,13 +165,13 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
             diagnostics.push(format!("{id} collapsed to {}x{}", rect.2, rect.3));
             continue;
         }
-        if !paints_something(&frame, rect, background) {
+        if !paints_something(frame, rect, background) {
             diagnostics.push(format!(
                 "{id} painted nothing in the {theme} theme; its box is {rect:?}"
             ));
         }
         if let Some(point) = points.iter().find(|p| p.label == *id)
-            && support::pixel_at(&frame, ox + point.x, oy + point.y).is_none()
+            && support::pixel_at(frame, ox + point.x, oy + point.y).is_none()
         {
             diagnostics.push(format!(
                 "{id}'s probe point ({}, {}) is outside the captured frame",

@@ -5,19 +5,10 @@
  * corners (2 px at most), light headings. The colours are those of the mode, by what they are
  * for (`registry-schema/theme/dark.css`). */
 
-#root {
-    background-color: @window_bg;
-    color: @text;
-}
-
 /* The list of the pages. */
 #sidebar {
     background-color: @sidebar_bg;
     padding: 14px 0;
-}
-
-#sidebar list {
-    background-color: transparent;
 }
 
 #sidebar row {
@@ -26,12 +17,6 @@
     margin: 0 0 4px 0;
     border-radius: 0;
     border-left: 4px solid transparent;
-    background-color: transparent;
-    color: @text;
-}
-
-#sidebar row:hover {
-    background-color: alpha(@text, 0.07);
 }
 
 #sidebar row:selected {
@@ -41,12 +26,7 @@
 }
 
 #sidebar row:selected:hover {
-    background-color: alpha(@text, 0.07);
-}
-
-#sidebar row:focus-visible {
-    outline: 2px solid @accent;
-    outline-offset: -2px;
+    background-color: @control_hover_bg;
 }
 
 /* A page. */
@@ -87,23 +67,17 @@
     color: @error_text;
 }
 
-/* Controls: flat, with one line around them. */
+/* Controls: how large they are, and square. The rest is from the look that all our programs have
+   (`ui/themes/controls.css`). */
 #content button,
 #content entry,
 #content spinbutton {
-    background-image: none;
-    background-color: @field_bg;
-    border: 1px solid @control_border;
     border-radius: 2px;
-    box-shadow: none;
-    text-shadow: none;
-    color: @text;
     min-height: 32px;
 }
 
 #content button {
     padding: 0 16px;
-    background-color: @control_bg;
 }
 
 #content entry {
@@ -120,35 +94,20 @@
 
 /* Its list, which is over the page. */
 #content dropdown > popover.menu.background > contents {
-    background-color: @field_bg;
-    border: 1px solid @control_border;
-    border-radius: 0;
-    box-shadow: none;
+    border-radius: 2px;
     padding: 0;
 }
 
 #content dropdown popover listview {
     margin: 0;
-    background-color: transparent;
 }
 
-#content dropdown popover listview > row.activatable {
+#content dropdown popover listview > row.activatable,
+#content dropdown popover listview > row.activatable:selected:hover {
     min-height: 30px;
     padding: 0 12px;
     border-left: 3px solid transparent;
     border-radius: 0;
-    color: @text;
-}
-
-#content dropdown popover listview > row.activatable:hover {
-    background-color: alpha(@text, 0.07);
-}
-
-#content dropdown popover listview > row.activatable:selected,
-#content dropdown popover listview > row.activatable:selected:hover {
-    background-color: alpha(@text, 0.14);
-    border-radius: 0;
-    color: @text;
 }
 
 /* The one that is set. */
@@ -162,6 +121,12 @@
     -gtk-icon-size: 14px;
 }
 
+#content spinbutton button {
+    border: none;
+    min-width: 32px;
+    padding: 0;
+}
+
 #content button.swatch {
     padding: 0 5px;
 }
@@ -170,48 +135,6 @@
 #content button.swatch.chosen {
     padding: 0 3px;
     border: 3px solid @accent;
-}
-
-#content button:hover {
-    background-color: @control_hover_bg;
-}
-
-#content button:active {
-    background-color: @control_active_bg;
-}
-
-#content button:disabled {
-    color: @text_disabled;
-    border-color: @line;
-}
-
-#content button.suggested-action {
-    background-color: @accent_bg;
-    border-color: @accent_bg;
-    color: @accent_fg;
-}
-
-#content button.suggested-action:hover {
-    background-color: @accent_hover_bg;
-}
-
-#content button.suggested-action:disabled {
-    background-color: @line;
-    border-color: transparent;
-    color: @text_disabled;
-}
-
-#content spinbutton button {
-    border: none;
-    min-width: 32px;
-    padding: 0;
-    background-color: transparent;
-}
-
-#content button:focus-visible,
-#content switch:focus-visible {
-    outline: 2px solid @accent;
-    outline-offset: 2px;
 }
 
 #content button.dot {
@@ -224,11 +147,39 @@
 }
 
 #content button.dot:hover {
-    border-color: alpha(@text, 0.35);
+    border-color: @control_border;
 }
 
 #content button.dot.chosen {
     border-color: @text;
+}
+
+/* A mode, with a picture of it. */
+#content button.pick {
+    min-height: 0;
+    padding: 0;
+    border: 2px solid @line;
+    background-color: transparent;
+}
+
+#content button.pick:hover {
+    border-color: @control_border;
+}
+
+#content button.pick.chosen {
+    border-color: @accent;
+}
+
+.pick-name {
+    padding: 8px 0;
+}
+
+/* There is no room for the focus within what is round, or has a mark all around. */
+#content button.dot:focus-visible,
+#content button.pick:focus-visible,
+#content button.swatch:focus-visible {
+    outline: 2px solid @accent;
+    outline-offset: 2px;
 }
 
 .no-wallpaper {
@@ -307,9 +258,4 @@
 
 .narrow #footer {
     padding: 12px 20px;
-}
-
-/* A page whose controls are off until the saved settings are there. */
-#pages .page:disabled {
-    opacity: 0.5;
 }
