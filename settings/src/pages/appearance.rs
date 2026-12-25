@@ -1,5 +1,6 @@
 //! The Appearance page: colours, wallpaper, and where the taskbar is and how high.
 
+use icedtea_registry_schema::appearance::BAR_HEIGHTS;
 use icedtea_registry_schema::{ColorScheme, Palette};
 use icedtea_ui::css::value::Rgba;
 use icedtea_ui::layout::{Align, Rect};
@@ -100,9 +101,6 @@ pub fn spin_px(v: f64) -> i32 {
 /// The upper bound every pixel spin button on this page shares, matching the
 /// GTK `SpinButton::with_range(0.0, 256.0, 1.0)` adjustments.
 pub const SPIN_MAX_PX: i32 = 256;
-
-/// The least bar height the registry takes.
-pub const BAR_HEIGHT_MIN_PX: i32 = 1;
 
 /// How wide and tall a colour swatch draws.
 const SWATCH_W: i32 = 40;
@@ -492,8 +490,8 @@ fn taskbar(m: &SettingsModel) -> View<Msg> {
     let position = w::box_(Orientation::Horizontal, [position, when]).spacing(12);
     let height = w::spin_button(
         f64::from(a.bar_height),
-        f64::from(BAR_HEIGHT_MIN_PX),
-        f64::from(SPIN_MAX_PX),
+        f64::from(*BAR_HEIGHTS.start()),
+        f64::from(*BAR_HEIGHTS.end()),
     )
     .step(1.0)
     .id("appearance_bar_height")

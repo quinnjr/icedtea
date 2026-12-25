@@ -1,6 +1,7 @@
 //! Appearance settings — the registry home of the old `config.appearance`.
 
 use std::ffi::OsStr;
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -8,14 +9,18 @@ use serde::{Deserialize, Serialize};
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
 use crate::theme::{ColorScheme, FOLLOWS_MODE};
-use crate::{as_opt_str, as_str, as_u64, fixed, spec, spec_choices, spec_nullable, spec_range};
+use crate::{
+    as_opt_str, as_opt_u64, as_str, as_u64, fixed, spec, spec_choices, spec_nullable, spec_range,
+};
 
 /// What all of these are under.
 pub const ROOT: &str = "/org/icedtea/appearance";
 /// `light` or `dark`: see [`crate::theme`].
 pub const COLOR_SCHEME: &str = "/org/icedtea/appearance/color_scheme";
 pub const BAR_POSITION: &str = "/org/icedtea/appearance/bar_position";
-pub const BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
+pub const BAR_HEIGHT: &str = "/org/icedtea/appearance/taskbar_height";
+/// Where it was stored while the bar did not go by it. See [`chosen_before`].
+pub const OLD_BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
 pub const CORNER_RADIUS: &str = "/org/icedtea/appearance/corner_radius";
 pub const SNAP_GAP: &str = "/org/icedtea/appearance/snap_gap";
 pub const PALETTE_BACKGROUND: &str = "/org/icedtea/appearance/palette/background";
@@ -44,6 +49,25 @@ pub fn default_wallpaper_of(named: Option<&OsStr>, installed: &Path) -> Option<S
     Some(path.to_string_lossy().into_owned())
 }
 
+/// How high the taskbar can be. Its buttons need the least, and it has that until another is
+/// chosen.
+pub const BAR_HEIGHTS: RangeInclusive<i32> = 28..=96;
+
+/// What was stored of the height for everyone, with a bar that was as high as it is now.
+const OLD_DEFAULT_HEIGHT: u64 = 42;
+
+/// The height that a store from before the bar went by it asks for: none if it is what everyone
+/// had there. There is a new key as 42 can be chosen by now.
+#[must_use]
+pub fn chosen_before(height: u64) -> Option<i32> {
+    (height != OLD_DEFAULT_HEIGHT).then(|| to_bar_height(height))
+}
+
+fn to_bar_height(stored: u64) -> i32 {
+    let height = i32::try_from(stored).unwrap_or(i32::MAX);
+    height.clamp(*BAR_HEIGHTS.start(), *BAR_HEIGHTS.end())
+}
+
 pub fn specs() -> Vec<KeySpec> {
     vec![
         spec_choices(
@@ -63,13 +87,24 @@ pub fn specs() -> Vec<KeySpec> {
             vec![Value::Str("top".into()), Value::Str("bottom".into())],
         ),
         spec_range(
-            BAR_HEIGHT,
+            OLD_BAR_HEIGHT,
             Tag::Uint,
-            Value::Uint(42),
-            "Bar height in logical pixels.",
+            Value::Uint(OLD_DEFAULT_HEIGHT),
+            "What taskbar_height is while that is null, but for 42, which nobody chose.",
             Value::Uint(1),
             Value::Uint(4096),
         ),
+        KeySpec {
+            range: Some((
+                Value::Uint(BAR_HEIGHTS.start().unsigned_abs().into()),
+                Value::Uint(BAR_HEIGHTS.end().unsigned_abs().into()),
+            )),
+            ..spec_nullable(
+                BAR_HEIGHT,
+                Tag::Uint,
+                "Height of the taskbar in logical pixels, or null for the usual one.",
+            )
+        },
         spec_range(
             CORNER_RADIUS,
             Tag::Uint,
@@ -159,7 +194,13 @@ impl Appearance {
                 Ok(ColorScheme::from_name(&name).unwrap_or_default())
             })?,
             bar_position: fixed(reg, BAR_POSITION, as_str)?,
-            bar_height: fixed(reg, BAR_HEIGHT, as_u64)? as i32,
+            bar_height: match fixed(reg, BAR_HEIGHT, as_opt_u64)? {
+                Some(height) => to_bar_height(height),
+                None => {
+                    let before = chosen_before(fixed(reg, OLD_BAR_HEIGHT, as_u64)?);
+                    before.unwrap_or(*BAR_HEIGHTS.start())
+                }
+            },
             corner_radius: fixed(reg, CORNER_RADIUS, as_u64)? as i32,
             snap_gap: fixed(reg, SNAP_GAP, as_u64)? as i32,
             palette: Palette {
@@ -248,9 +289,33 @@ mod tests {
         };
         let paths: Vec<_> = appearance.entries().into_iter().map(|(p, _)| p).collect();
         let mut declared: Vec<_> = specs().into_iter().map(|s| s.path.to_string()).collect();
+        // It is only read.
+        declared.retain(|path| path != OLD_BAR_HEIGHT);
         declared.sort();
         let mut paths = paths;
         paths.sort();
         assert_eq!(paths, declared);
+    }
+
+    /// Everyone has the old default in their store, for a bar that did not go by it, and theirs
+    /// stays as it was. Whoever had chosen another height gets it, and 42 can be chosen now.
+    // Mutation checks: take the old default for a choice; do not read the old key; do not keep the
+    // height within what there can be.
+    #[test]
+    fn the_height_that_everyone_had_stored_is_nobodys_choice() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).expect("a store");
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let reg = Registry::direct(store);
+        let height = || Appearance::load(&reg).expect("load").bar_height;
+        let set = |path: &str, height| reg.set(path, &Value::Uint(height)).expect("set");
+        assert_eq!(height(), 28);
+        for (old, now) in [(42, 28), (50, 50), (4000, 96), (1, 28)] {
+            set(OLD_BAR_HEIGHT, old);
+            assert_eq!(height(), now, "{old}");
+        }
+        set(BAR_HEIGHT, 42);
+        assert_eq!(height(), 42);
+        assert!(reg.set(BAR_HEIGHT, &Value::Uint(27)).is_err());
+        assert!(reg.set(BAR_HEIGHT, &Value::Uint(97)).is_err());
     }
 }

@@ -33,12 +33,13 @@ use crate::launcher::TaskbarPin;
 use crate::launcher_view::{in_full, row_text, text_cells};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 
-/// The bar's committed height, and its exclusive zone.
+/// The height that the bar has until another is chosen, and its exclusive zone then. It has room
+/// for its buttons, and no more.
 ///
 /// layer-shell's `auto_exclusive_zone_enable()` has no `LayerSpec`
 /// equivalent — the field is a concrete `i32` — so the panel names the height
 /// `set_size_request(-1, 28)` used to force (contract §6 P5-D6).
-pub const BAR_HEIGHT: i32 = 28;
+pub const BAR_HEIGHT: i32 = *icedtea_registry_schema::appearance::BAR_HEIGHTS.start();
 
 /// The clipboard popover's surface size.
 pub const POPOVER_SIZE: (u32, u32) = (320, 280);
@@ -74,7 +75,7 @@ impl From<&str> for BarPosition {
 /// the position is already parsed; [`spec`] is the `&str` compatibility
 /// path.
 #[must_use]
-pub fn spec_for(position: BarPosition) -> SurfaceSpec {
+pub fn spec_for(position: BarPosition, height: i32) -> SurfaceSpec {
     let edge = match position {
         BarPosition::Top => zwlr_layer_surface_v1::Anchor::Top,
         BarPosition::Bottom => zwlr_layer_surface_v1::Anchor::Bottom,
@@ -86,14 +87,10 @@ pub fn spec_for(position: BarPosition) -> SurfaceSpec {
                 | zwlr_layer_surface_v1::Anchor::Right
                 | edge,
             margin: [0, 0, 0, 0],
-            exclusive_zone: BAR_HEIGHT,
+            exclusive_zone: height,
             keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::None,
         }),
-        #[allow(
-            clippy::cast_sign_loss,
-            reason = "BAR_HEIGHT is a positive literal constant"
-        )]
-        size: (800, BAR_HEIGHT as u32),
+        size: (800, height.unsigned_abs()),
         // A layer surface has no `namespace` field: `title` is the namespace.
         title: "icedtea-shell".to_string(),
         app_id: "org.icedtea.Shell".to_string(),
@@ -120,13 +117,13 @@ pub fn spec(bar_position: &str) -> SurfaceSpec {
             "unrecognized bar_position, falling back to bottom"
         );
     }
-    spec_for(BarPosition::from(bar_position))
+    spec_for(BarPosition::from(bar_position), BAR_HEIGHT)
 }
 
 /// The panel's surface at the default edge.
 ///
 /// Deprecated: prefer an explicit `spec("bottom")` (or
-/// `spec_for(BarPosition::Bottom)`) so the edge choice stays visible at the
+/// [`spec_for`]) so the edge choice stays visible at the
 /// call site. Kept only for callers written before the position became a
 /// parameter.
 #[must_use]
@@ -152,7 +149,9 @@ pub struct PanelModel {
     /// so does `Cmd::Task`.
     pub wm: Rc<dyn CompositorCommands>,
     pub clip: Rc<dyn ClipCommands>,
-    pub bar_height: i32,
+    /// How high the bar is to be, for the frame hook to ask the compositor for: `update` has no
+    /// `&Window`.
+    pub bar_height: Rc<Cell<i32>>,
     /// The `clip` button's border box, republished once a frame by the
     /// `App::on_frame` hook. `Cmd::OpenPopup`'s anchor rect: `update` has no
     /// `&Window`, and `PopupAnchorPoint::Node` needs a `Node` a handler cannot
@@ -243,7 +242,7 @@ impl PanelModel {
             open_popover_cell: Rc::new(Cell::new(None)),
             wm,
             clip,
-            bar_height: BAR_HEIGHT,
+            bar_height: Rc::new(Cell::new(BAR_HEIGHT)),
             clip_rect: Rc::new(Cell::new(None)),
             history: Rc::new(RefCell::new(Vec::new())),
             clip_query: String::new(),
@@ -336,6 +335,8 @@ pub enum Msg {
     /// Task 13; see `PanelModel::bar_width`'s doc comment for why this has
     /// to be a real message and not a side-channel `Cell` `view` polls).
     SurfaceWidth(i32),
+    /// The bar is to be this high.
+    BarHeightChanged(i32),
     /// One clipboard history update, from the inbox.
     Clip(Arc<ClipUpdate>),
     /// The icons [`sync_icons`] asked for, from the inbox.
@@ -493,6 +494,10 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             m.bar_width = w;
             Cmd::None
         }
+        Msg::BarHeightChanged(height) => {
+            m.bar_height.set(height);
+            Cmd::None
+        }
         Msg::LookChanged => Cmd::None,
         Msg::Tick => {
             m.clock = Some(format_clock(&jiff::Zoned::now()));
@@ -592,7 +597,12 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                         clippy::cast_precision_loss,
                         reason = "the bar width and BAR_HEIGHT are small positive constants"
                     )]
-                    Rect::new(m.bar_width as f32 - 1.0, 0.0, 1.0, m.bar_height as f32)
+                    Rect::new(
+                        m.bar_width as f32 - 1.0,
+                        0.0,
+                        1.0,
+                        m.bar_height.get() as f32,
+                    )
                 });
                 // A new search each time.
                 m.clip_query.clear();
@@ -703,15 +713,21 @@ pub fn view(m: &PanelModel) -> View<Msg> {
     }
     end.push(clip_button(m));
 
+    // Each button is as high as the bar: at the edge of the screen it is found without a look.
+    let group = |parts: Vec<View<Msg>>| {
+        let parts = parts.into_iter().map(|part| part.valign(Align::Fill));
+        box_(Orientation::Horizontal, parts).height_request(m.bar_height.get())
+    };
     center_box(
-        box_(Orientation::Horizontal, start),
+        group(start),
         box_(Orientation::Horizontal, Vec::new()),
-        box_(Orientation::Horizontal, end),
+        group(end),
     )
     .id("bar")
     // See `bar_width`'s doc comment: a pixel width request is the one
     // mechanism that reaches taffy for a plain (non-`ChildLayout`) bar.
     .width_request(m.bar_width)
+    .height_request(m.bar_height.get())
     .on_pointer_down(|_, _| Msg::BarPressed)
 }
 
@@ -795,6 +811,7 @@ fn workspaces(m: &PanelModel) -> View<Msg> {
             }
         })
         .collect();
+    let buttons = buttons.into_iter().map(|it| it.valign(Align::Fill));
     box_(Orientation::Horizontal, buttons).id("workspaces")
 }
 
@@ -1002,6 +1019,7 @@ fn windows(m: &PanelModel) -> View<Msg> {
         }
     }
     buttons.extend(others.into_iter().map(|w| window_button(m, w, fit)));
+    let buttons = buttons.into_iter().map(|it| it.valign(Align::Fill));
     box_(Orientation::Horizontal, buttons)
         .id("windows")
         .hexpand(true)
@@ -1261,15 +1279,18 @@ pub fn write_popup_report(path: &Path, lines: &[String], last: &mut Vec<String>)
 /// changes, diffed against an internally-held last width so an unchanging
 /// surface does not refold (and thus re-render) every frame forever. The width
 /// must arrive as a real `Msg` fold, not a bare `Cell` write, because
-/// `on_frame` has no `&mut PanelModel` (see `PanelModel::bar_width`).
+/// `on_frame` has no `&mut PanelModel` (see `PanelModel::bar_width`). It asks the
+/// compositor once for each other `bar_height`, and for as much of the screen's edge.
 pub fn frame_hook(
     clip_rect: Rc<Cell<Option<Rect>>>,
     open_popover: Rc<Cell<Option<PopupKey>>>,
     popup_report: Option<PathBuf>,
     width_tx: InboxSender<Msg>,
     bar_width: i32,
+    bar_height: Rc<Cell<i32>>,
 ) -> impl FnMut(&Window) {
     let mut last_width = bar_width;
+    let mut last_height = bar_height.get();
     let mut last_popup: Vec<String> = Vec::new();
     move |w: &Window| {
         clip_rect.set(clip_border_box(|id| w.allocation(id)));
@@ -1285,6 +1306,11 @@ pub fn frame_hook(
             reason = "a layer surface's width is well within i32"
         )]
         let width = w.size().0 as i32;
+        let height = bar_height.get();
+        if height != last_height {
+            last_height = height;
+            w.request_layer_size((w.size().0, height.unsigned_abs()), height);
+        }
         if width != last_width {
             last_width = width;
             let _ = width_tx.send(Msg::SurfaceWidth(width));

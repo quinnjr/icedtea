@@ -933,6 +933,59 @@ fn spec_anchors_the_configured_edge_with_an_identical_exclusive_zone() {
     );
 }
 
+/// A height that is chosen is that of the bar at once, and windows make way for it, and take the
+/// room back.
+// Mutation checks: do not ask the compositor in `frame_hook`; leave the exclusive zone; do not
+// give the bar the height in `view`, or its buttons.
+#[test]
+fn the_bar_is_as_high_as_was_chosen() {
+    use icedtea_harness::DbCommand;
+    let mut panel = Panel::spawn(Theme::Dark);
+    let _window = TestClient::map_toplevel(&panel.compositor.socket, "notes", "notes");
+    let id = panel.compositor.snapshot().windows[0].id;
+    panel.compositor.send(DbCommand::Maximize(id, true));
+    panel.send(Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(
+        snapshot(vec![win(1, "Terminal")], Vec::new()),
+    ))));
+    let bar = panel.background();
+    let x = panel.output().0 / 2;
+    let gap = icedtea_registry_schema::default_config()
+        .appearance
+        .snap_gap;
+    for height in [panel::BAR_HEIGHT, 60, 40, panel::BAR_HEIGHT] {
+        panel.send(Msg::BarHeightChanged(height));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let frame = panel.capture();
+            let shows = |y: i32| {
+                let found = support::pixel(&frame, x, y as u32).expect("inside");
+                support::same(found, bar)
+            };
+            let window = panel.compositor.snapshot().windows[0].geometry.y;
+            let fills = |id: &str| {
+                let (_, y, _, h) = panel.allocation(id);
+                (y, h) == (0, height)
+            };
+            let (x, _, width, _) = panel.allocation("clip");
+            let is_there = ["bar", "start", "window_1", "clip"].into_iter().all(fills)
+                && panel.allocation("start").0 <= 4
+                && x + width >= panel.output().0 as i32 - 4
+                && shows(height - 1)
+                && !shows(height)
+                && window == height + gap;
+            if is_there {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{height}: the bar is {:?}, and the window at {window}",
+                panel.allocation("bar")
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// Nothing happening, the panel shows the same thing and commits nothing: a
 /// repaint per frame callback is a core kept busy for as long as the session.
 #[test]

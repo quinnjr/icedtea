@@ -42,7 +42,7 @@ fn a_change_from_elsewhere_is_heard_of() {
     let other = Registry::connect().expect("the registry");
     let height = icedtea_registry_schema::Config::load(&other).expect("load");
     let height = Value::Uint(u64::from(height.appearance.bar_height.unsigned_abs()) + 1);
-    let path = "/org/icedtea/appearance/bar_height";
+    let path = icedtea_registry_schema::appearance::BAR_HEIGHT;
     other.set(path, &height).expect("set");
     assert!(is_told(), "of a change");
     drop(registry);

@@ -195,8 +195,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let position = panel::BarPosition::from(bar_position.as_str());
+    let bar_height = config.appearance.bar_height;
     let window = Window::open(
-        panel::spec_for(position),
+        panel::spec_for(position, bar_height),
         style::sheet_in(&style::look(), style::For::Panel),
         FontDatabase::new(),
     )?;
@@ -204,7 +205,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let width_tx = tx.clone();
     let look_tx = tx.clone();
     let _listening = style::on_change(move || drop(look_tx.send(Msg::LookChanged)));
-    style::follow_settings();
+    let height_tx = tx.clone();
+    let last_height = std::cell::Cell::new(bar_height);
+    style::follow_settings(move |appearance| {
+        if last_height.replace(appearance.bar_height) != appearance.bar_height {
+            let _ = height_tx.send(Msg::BarHeightChanged(appearance.bar_height));
+        }
+    });
     if let Some(late) = late {
         std::thread::spawn(move || {
             if let Ok(config) = late.recv() {
@@ -290,6 +297,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // integration harness calls too (M5 finding #3), so there is a single
     // source of truth for what a frame publishes.
     let mut model = PanelModel::new(wm, clip);
+    model.bar_height.set(bar_height);
     model.launcher_ctl = Some(launcher_tx);
     // Task 7: the taskbar's pinned prefix starts from the launcher's persisted
     // config; the launcher reports later pin/unpin changes as
@@ -303,6 +311,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let clip_rect = model.clip_rect.clone();
     let open_popover = model.open_popover_cell.clone();
     let bar_width = model.bar_width;
+    let bar_height = model.bar_height.clone();
     // The open popover's own probe lines, written beside `$ICEDTEA_PROBE_REPORT`
     // (App::run owns that append-only file for the window's own lines). Only a
     // harness sets the env var, so this is inert in a real session.
@@ -329,6 +338,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             popup_report,
             width_tx,
             bar_width,
+            bar_height,
         ))
         .run(window)?;
     Ok(())

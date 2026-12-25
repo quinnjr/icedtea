@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use icedtea_registry::{RegistryError, Store, Value};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
-const BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
+const BAR_HEIGHT: &str = "/org/icedtea/appearance/taskbar_height";
 const CORNER_RADIUS: &str = "/org/icedtea/appearance/corner_radius";
 const SNAP_GAP: &str = "/org/icedtea/appearance/snap_gap";
 const NAMES: &str = "/org/icedtea/workspaces/names";

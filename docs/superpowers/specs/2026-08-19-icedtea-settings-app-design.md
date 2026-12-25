@@ -159,6 +159,11 @@ pages' order; what a page changes, and how that is saved, is as it was.
   damaged is said to be, in place of its folder. While none is chosen it is the
   default picture that is shown and named, as on the desktop, or the page says
   that there is one plain colour where that picture is not installed.
+- **Taskbar:** its height, from 28 to 96 pixels, applies at once, and its edge at
+  the next login. The bar did not go by `bar_height` before, and had 28 pixels
+  while everyone's store said 42. So it has a new key, `taskbar_height`, that is
+  null until a height is chosen. As long as it is, `bar_height` counts, but not
+  if that is 42, which then was nobody's choice.
 - **Shortcuts** are grouped, each action by what it does and its keys on caps. An
   action in the store that the program does not know has a row under "Other",
   by its name there. What a shortcut is in conflict with is beside it. While one

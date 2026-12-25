@@ -195,14 +195,14 @@ pub fn text_colour() -> Rgba {
 }
 
 /// Go by what the registry has from now on, on a thread of its own, and tell the programs that
-/// are not ours.
-pub fn follow_settings() {
+/// are not ours. `on_appearance` is told of all there is each time, for what is no part of a look.
+pub fn follow_settings(on_appearance: impl Fn(&Appearance) + Send + 'static) {
     use icedtea_registry_schema::loading::until_it_works;
     // Then it is a file, which tells no news, and is for one at a time to open.
     if std::env::var_os("ICEDTEA_REGISTRY_DB").is_some() {
         return;
     }
-    let follow = || {
+    let follow = move || {
         let (changed, changes) = std::sync::mpsc::channel();
         // Watched first, so that nothing is missed in between. It is watched for as long as
         // this handle is there.
@@ -223,6 +223,7 @@ pub fn follow_settings() {
             let appearance = until_it_works(|| Appearance::load(&registry));
             let look = Look::from(&appearance);
             set_look(look.clone());
+            on_appearance(&appearance);
             // Most of what is there to be set has nothing to do with it.
             if told.as_ref() != Some(&look) {
                 apps.tell(&look);

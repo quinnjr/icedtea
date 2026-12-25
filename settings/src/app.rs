@@ -7,6 +7,7 @@
 use std::rc::Rc;
 
 use icedtea_registry_schema::Palette;
+use icedtea_registry_schema::appearance::BAR_HEIGHTS;
 use icedtea_registry_schema::theme::FOLLOWS_MODE;
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::builders::{
@@ -1091,7 +1092,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         Msg::BarHeightChanged(v) => {
             let height = crate::pages::appearance::spin_px(v);
             m.model.working.appearance.bar_height =
-                height.max(crate::pages::appearance::BAR_HEIGHT_MIN_PX);
+                height.clamp(*BAR_HEIGHTS.start(), *BAR_HEIGHTS.end());
             Cmd::None
         }
         Msg::ColorPickerOpened(slot) => {
@@ -1901,23 +1902,17 @@ pub(crate) mod tests {
         assert!(m.model.is_dirty(), "an edit makes the model dirty");
     }
 
-    /// The registry refuses a bar without a height, and all else that is applied with it.
-    // Mutation check: let the control or the message go down to 0.
+    /// The registry refuses a height that the bar cannot have, and all else that is applied with it.
+    // Mutation checks: let the message go below, and above, what there can be.
     #[test]
-    fn the_smallest_bar_height_can_be_saved() {
-        let (mut m, _workers) = test_model();
-        let opened = m.model.saved.clone();
-        update(&mut m, Msg::BarHeightChanged(0.0));
-        assert_eq!(m.model.working.appearance.bar_height, 1);
-        crate::model::apply(&m.model.working, &[&opened], &m.registry).expect("it is taken");
-        let path = icedtea_registry_schema::appearance::BAR_HEIGHT;
-        let spec = icedtea_registry_schema::first_party_schema()
-            .into_iter()
-            .find(|spec| spec.path == path)
-            .and_then(|spec| spec.range)
-            .expect("a range");
-        let low = u64::try_from(crate::pages::appearance::BAR_HEIGHT_MIN_PX).expect("positive");
-        assert_eq!(spec.0, icedtea_registry::Value::Uint(low));
+    fn the_smallest_and_the_largest_bar_height_can_be_saved() {
+        for (asked, is) in [(0.0, 28), (1000.0, 96)] {
+            let (mut m, _workers) = test_model();
+            let opened = m.model.saved.clone();
+            update(&mut m, Msg::BarHeightChanged(asked));
+            assert_eq!(m.model.working.appearance.bar_height, is);
+            crate::model::apply(&m.model.working, &[&opened], &m.registry).expect("it is taken");
+        }
     }
 
     #[test]
@@ -2456,7 +2451,7 @@ pub(crate) mod tests {
             let before = m.model.working.clone();
             m.browse_in_flight = true;
             for msg in [
-                Msg::BarHeightChanged(99.0),
+                Msg::BarHeightChanged(90.0),
                 Msg::CaptureArmed("close".to_string()),
                 Msg::WallpaperBrowse,
                 Msg::WallpaperChosen("/a.png".into()),
@@ -2482,7 +2477,7 @@ pub(crate) mod tests {
                 m.workers = crate::ipc::dead_handles_for_test();
             }
             m.worker_warning = "a worker is missing".to_string();
-            m.model.working.appearance.bar_height = 99;
+            m.model.working.appearance.bar_height = 90;
             (m, workers)
         };
         type Set = fn(&mut SettingsModel);
@@ -3126,8 +3121,8 @@ pub(crate) mod tests {
         assert!(!m.can_edit());
         let result = Err("away".to_string());
         update(&mut m, Msg::ConfigLoaded { number: 1, result });
-        update(&mut m, Msg::BarHeightChanged(99.0));
-        assert_eq!(m.model.working.appearance.bar_height, 99);
+        update(&mut m, Msg::BarHeightChanged(90.0));
+        assert_eq!(m.model.working.appearance.bar_height, 90);
     }
 
     /// A Revert reads only once all that is applied is written, however that ends. The last thing

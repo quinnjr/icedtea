@@ -329,6 +329,7 @@ impl Panel {
             let clip_rect = model.clip_rect.clone();
             let open_popover = model.open_popover_cell.clone();
             let bar_width = model.bar_width;
+            let bar_height = model.bar_height.clone();
             // The popover's own probe lines go beside the probe report (which
             // `App::run` owns, append-only, for the window's own lines).
             let popup_report = thread_report.with_extension("popups");
@@ -351,6 +352,7 @@ impl Panel {
                     Some(popup_report),
                     width_tx,
                     bar_width,
+                    bar_height,
                 ))
                 .with_probe_report(thread_report)
                 .run(window);

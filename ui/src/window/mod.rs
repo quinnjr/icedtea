@@ -1957,6 +1957,17 @@ impl Window {
         }
     }
 
+    /// Ask the compositor for another size of a layer surface, and to keep `exclusive_zone` of the
+    /// screen's edge free for it. The size is that once a configure has it. A no-op for a toplevel
+    /// or a popup.
+    pub fn request_layer_size(&self, size: (u32, u32), exclusive_zone: i32) {
+        if let Surface::Layer(layer) = &self.surface {
+            layer.layer_surface().set_size(size.0.max(1), size.1.max(1));
+            layer.set_exclusive_zone(exclusive_zone);
+            layer.wl_surface().commit();
+        }
+    }
+
     /// Minimise the toplevel. A no-op for a layer surface or a popup.
     pub fn minimize(&self) {
         if let Surface::Toplevel(toplevel) = &self.surface {
