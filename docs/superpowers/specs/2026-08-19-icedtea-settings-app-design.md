@@ -156,7 +156,9 @@ pages' order; what a page changes, and how that is saved, is as it was.
   palette stays as it is.
 - **Wallpaper:** its small picture is decoded and scaled on a thread of its own,
   within the limits for any image that the user chose. One that is gone or
-  damaged is said to be, in place of its folder.
+  damaged is said to be, in place of its folder. While none is chosen it is the
+  default picture that is shown and named, as on the desktop, or the page says
+  that there is one plain colour where that picture is not installed.
 - **Shortcuts** are grouped, each action by what it does and its keys on caps. An
   action in the store that the program does not know has a row under "Other",
   by its name there. What a shortcut is in conflict with is beside it. While one

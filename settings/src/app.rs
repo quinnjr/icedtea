@@ -64,7 +64,10 @@ pub struct SettingsModel {
     /// for, once that is known: the path with its links followed, or none if this is empty.
     wallpaper_typed: Option<(String, Option<Option<String>>)>,
     pub wallpaper_error: Option<String>,
-    /// The wallpaper that there is a small picture of, or that it was asked for.
+    /// What the desktop has while there is no wallpaper, if it is a picture.
+    default_wallpaper: Option<String>,
+    /// The wallpaper that there is a small picture of, or that it was asked for: the default one
+    /// where none is chosen.
     preview_of: Option<String>,
     /// That picture once it is there, or why there is none.
     pub preview: Option<Result<icedtea_ui::widgets::picture::DecodedPicture, String>>,
@@ -358,6 +361,7 @@ impl SettingsModel {
             workers.preview_wallpaper(path.clone());
         }
         SettingsModel {
+            default_wallpaper: None,
             preview_of,
             preview: None,
             closing: Closing::No,
@@ -499,15 +503,32 @@ impl SettingsModel {
         Cmd::None
     }
 
+    /// With the picture that the desktop has while no wallpaper is chosen.
+    #[must_use]
+    pub fn with_default_wallpaper(mut self, path: Option<String>) -> Self {
+        self.default_wallpaper = path;
+        if let Cmd::Task(ask) = self.preview_wallpaper() {
+            ask();
+        }
+        self
+    }
+
+    /// Whether the desktop has a picture where no wallpaper is chosen, as far as is known.
+    #[must_use]
+    pub fn has_default_wallpaper(&self) -> bool {
+        self.default_wallpaper.is_some() && !matches!(self.preview, Some(Err(_)))
+    }
+
     /// Have the small picture made of the wallpaper that there is by now.
     fn preview_wallpaper(&mut self) -> Cmd<Msg> {
-        let wallpaper = &self.model.working.appearance.wallpaper;
-        if self.preview_of == *wallpaper {
+        let chosen = self.model.working.appearance.wallpaper.as_ref();
+        let wallpaper = chosen.or(self.default_wallpaper.as_ref()).cloned();
+        if self.preview_of == wallpaper {
             return Cmd::None;
         }
-        self.preview_of.clone_from(wallpaper);
+        self.preview_of.clone_from(&wallpaper);
         self.preview = None;
-        let (Some(path), workers) = (wallpaper.clone(), self.workers.clone()) else {
+        let (Some(path), workers) = (wallpaper, self.workers.clone()) else {
             return Cmd::None;
         };
         Cmd::Task(Rc::new(move || workers.preview_wallpaper(path.clone())))
@@ -1821,6 +1842,7 @@ pub(crate) mod tests {
             conflicts: Vec::new(),
             wallpaper_typed: None,
             wallpaper_error: None,
+            default_wallpaper: None,
             preview_of: None,
             preview: None,
             closing: super::Closing::No,
@@ -3962,6 +3984,46 @@ pub(crate) mod tests {
         let _m = SettingsModel::with_loaded(direct_registry(), Some(loaded), handles);
         let first = fs.try_recv();
         assert!(matches!(first, Ok(FsRequest::PreviewWallpaper { path }) if path == "/c.png"));
+    }
+
+    /// Without a wallpaper the page has what the desktop has then: the default picture, or a plain
+    /// colour where that is not there or is none.
+    // Mutation checks: leave the default out of `preview_wallpaper`; do not ask in
+    // `with_default_wallpaper`; look only for its path in `has_default_wallpaper`.
+    #[test]
+    fn without_a_wallpaper_the_page_has_what_the_desktop_has() {
+        use crate::ipc::fs::FsRequest;
+        let says = |m: &SettingsModel| {
+            let page = pages::appearance::view(m);
+            let all = pages::find::texts(&page).join("\n");
+            let has = |text: &str| all.contains(text);
+            (has("The default picture"), has("one plain colour"))
+        };
+        let (m, workers) = test_model();
+        assert_eq!(says(&m), (false, true));
+        let mut m = m.with_default_wallpaper(Some("/default.png".to_string()));
+        let asked = || match workers.fs.try_recv() {
+            Ok(FsRequest::PreviewWallpaper { path }) => path,
+            _ => panic!("not asked for"),
+        };
+        assert_eq!(asked(), "/default.png");
+        assert_eq!(says(&m), (true, false));
+
+        m.model.working.appearance.wallpaper = Some("/a.png".to_string());
+        let _ = m.preview_wallpaper();
+        assert_eq!(says(&m), (false, false));
+        m.model.working.appearance.wallpaper = None;
+        match m.preview_wallpaper() {
+            Cmd::Task(ask) => ask(),
+            _ => panic!("not asked for"),
+        }
+        assert_eq!(asked(), "/default.png");
+        let answer = Msg::WallpaperPreviewed {
+            path: "/default.png".to_string(),
+            result: Err(crate::wallpaper::BROKEN.to_string()),
+        };
+        let _ = update(&mut m, answer);
+        assert_eq!(says(&m), (false, true), "nor has the desktop that one");
     }
 
     /// Only the selected page's body is in the tree the stack shows, and the

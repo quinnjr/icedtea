@@ -1,5 +1,8 @@
 //! Appearance settings — the registry home of the old `config.appearance`.
 
+use std::ffi::OsStr;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
@@ -19,6 +22,27 @@ pub const PALETTE_BACKGROUND: &str = "/org/icedtea/appearance/palette/background
 pub const PALETTE_FOREGROUND: &str = "/org/icedtea/appearance/palette/foreground";
 pub const PALETTE_ACCENT: &str = "/org/icedtea/appearance/palette/accent";
 pub const WALLPAPER: &str = "/org/icedtea/appearance/wallpaper";
+
+/// Where the picture is that the desktop has while no wallpaper is chosen. Provisioning copies
+/// `session/assets/default-wallpaper.png` here; tests and unusual installs override it with
+/// `ICEDTEA_DEFAULT_WALLPAPER`.
+pub const DEFAULT_WALLPAPER_PATH: &str = "/usr/share/icedtea/default-wallpaper.png";
+
+/// What the desktop has while no wallpaper is chosen: the picture that the environment names, or
+/// else the installed one if it is there. Without either it has one plain colour.
+#[must_use]
+pub fn default_wallpaper() -> Option<String> {
+    let named = std::env::var_os("ICEDTEA_DEFAULT_WALLPAPER");
+    default_wallpaper_of(named.as_deref(), Path::new(DEFAULT_WALLPAPER_PATH))
+}
+
+/// [`default_wallpaper`], if the environment names `named` and the installed one is `installed`.
+#[must_use]
+pub fn default_wallpaper_of(named: Option<&OsStr>, installed: &Path) -> Option<String> {
+    let installed = || installed.exists().then_some(installed.as_os_str());
+    let path = named.or_else(installed)?;
+    Some(path.to_string_lossy().into_owned())
+}
 
 pub fn specs() -> Vec<KeySpec> {
     vec![

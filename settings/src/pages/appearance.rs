@@ -521,7 +521,7 @@ fn wallpaper(m: &SettingsModel) -> View<Msg> {
     };
     let preview = preview.width_request(PREVIEW_W).height_request(PREVIEW_H);
     let error = match &m.preview {
-        Some(Err(error)) if m.wallpaper_error.is_none() => Some(error),
+        Some(Err(error)) if m.wallpaper_error.is_none() && path.is_some() => Some(error),
         _ => m.wallpaper_error.as_ref(),
     };
     let name = path.and_then(std::path::Path::file_name);
@@ -530,6 +530,9 @@ fn wallpaper(m: &SettingsModel) -> View<Msg> {
     let status = match (error, folder) {
         (Some(error), _) => text(error).classes(&["note", "error"]),
         (None, Some(folder)) => text(&format!("In {}", folder.display())).class("note"),
+        (None, None) if m.has_default_wallpaper() => {
+            text("The desktop has it until you choose one").class("note")
+        }
         (None, None) => text("The desktop has one plain colour").class("note"),
     }
     .id("appearance_wallpaper_status");
@@ -557,7 +560,10 @@ fn wallpaper(m: &SettingsModel) -> View<Msg> {
     .spacing(8)
     .halign(Align::Start);
     let about = column([
-        text(name.as_deref().unwrap_or("No wallpaper")),
+        text(name.as_deref().unwrap_or(match m.has_default_wallpaper() {
+            true => "The default picture",
+            false => "No wallpaper",
+        })),
         status,
         crate::pages::wide_field(field),
         buttons,

@@ -6,6 +6,7 @@
 //! connection is registered with `Window::watch_fd` and mapped to messages by
 //! `App::on_fd`.
 
+use icedtea_registry_schema::appearance::default_wallpaper;
 use icedtea_registry_schema::loading::{in_background, until_it_works};
 use icedtea_settings::app::{MIN_SIZE, Msg, SettingsModel, WIDE_PX, update, view};
 use icedtea_settings::ipc;
@@ -116,8 +117,9 @@ fn main() {
         });
     }
 
-    let mut model =
-        SettingsModel::with_loaded(registry, loaded, workers.handles()).with_outputs(pump.clone());
+    let mut model = SettingsModel::with_loaded(registry, loaded, workers.handles())
+        .with_default_wallpaper(default_wallpaper())
+        .with_outputs(pump.clone());
     model.page = page.unwrap_or(PageId::Appearance);
     let mut is_narrow = model.is_narrow;
     let mut app = App::new(model, update, view)
