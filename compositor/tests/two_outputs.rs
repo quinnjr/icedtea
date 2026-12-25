@@ -5,8 +5,8 @@ mod x11;
 
 use icedtea_contract::{Rectangle, WindowId};
 use icedtea_harness::{
-    Compositor, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient, TestClient,
-    VirtualPointerClient,
+    Compositor, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
+    SessionLockClient, TestClient, VirtualPointerClient,
 };
 use x11::*;
 use x11rb::connection::Connection as _;
@@ -118,6 +118,17 @@ fn windows_follow_their_output_that_is_moved() {
 // edge brought in like a window; never bring it in.
 #[test]
 fn x11_menus_follow_their_window_when_its_output_is_moved() {
+    x11_menus_follow(false);
+}
+
+/// They do so while the session is locked as well, and are there once it is not any more.
+// Mutation check: go through the band as a whole, which is hidden then.
+#[test]
+fn x11_menus_follow_their_window_while_the_session_is_locked() {
+    x11_menus_follow(true);
+}
+
+fn x11_menus_follow(is_locked: bool) {
     let _x11_guard = x11_test_guard();
     if !xwayland_on_path() {
         eprintln!("SKIP: Xwayland is not installed on this host");
@@ -202,6 +213,11 @@ fn x11_menus_follow_their_window_when_its_output_is_moved() {
         let (dx, dy) = (window().x - started.x, window().y - started.y);
         (x + dx, y + dy)
     };
+    let mut locker = is_locked.then(|| SessionLockClient::spawn(&comp.socket));
+    if let Some(locker) = &mut locker {
+        locker.lock();
+    }
+    assert_eq!(comp.session_locked(), is_locked);
     apply(&others[0].name, OutputChange::Move(left - 1280, top - 300));
     let (x, y) = beside_window();
     assert_eq!(
@@ -214,6 +230,16 @@ fn x11_menus_follow_their_window_when_its_output_is_moved() {
     assert_ne!(window(), moved, "it is brought in");
     let (x, y) = beside_window();
     are_at([(x, y), (x + 60, y), (1640, 305)]);
+    // It is gone, and they are on the other one.
+    apply(&home[0].name, OutputChange::Disable);
+    if let Some(locker) = &mut locker {
+        locker.unlock();
+    }
+    comp.settle();
+    assert!(!comp.session_locked());
+    let (x, y) = beside_window();
+    assert!(x < 1280 && y < 720, "{x}, {y}");
+    are_at([(x, y), (x + 60, y), (360, 5)]);
 }
 
 /// A tool that has its own layout may ask for it whenever it is told of another one, which is

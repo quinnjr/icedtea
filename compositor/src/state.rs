@@ -3373,18 +3373,24 @@ impl State {
     /// at that place, and it cannot be told which is this one.
     fn drawn_size(runtime: &wlr::Runtime, was: Rectangle) -> Option<(i32, i32)> {
         let mut drawn = Vec::new();
-        runtime.for_each_buffer(runtime.band_node(wlr::Band::Top)?, |node, x, y| {
-            if (x, y) == (was.x, was.y) {
-                drawn.push(node);
-            }
-        })?;
+        // The band itself is hidden while the session is locked, and wlroots goes through nothing
+        // that is hidden. What is in it is not.
+        let band = runtime.band_node(wlr::Band::Top);
+        let trees = band.and_then(|band| runtime.node_children(band));
+        for tree in trees.unwrap_or_default() {
+            runtime.for_each_buffer(tree, |node, x, y| {
+                if (x, y) == (was.x, was.y) {
+                    drawn.push(node);
+                }
+            });
+        }
         let size = |node: wlr::NodeId| {
             runtime.with_node(node, |node| node.try_as_buffer()?.dest_size())?
         };
         let mut sizes: Vec<(i32, i32)> = drawn.into_iter().filter_map(size).collect();
         sizes.dedup();
         let known = (was.width, was.height);
-        if sizes.contains(&known) {
+        if sizes.is_empty() || sizes.contains(&known) {
             return Some(known);
         }
         sizes.pop().filter(|_| sizes.is_empty())
