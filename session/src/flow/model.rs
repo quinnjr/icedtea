@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicU8;
 use icedtea_contract::LockScreenState;
 use icedtea_registry::signals::Gap;
 use icedtea_registry_schema::power::BACKOFF_MIN;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use super::*;
 use crate::keeper::STARTED;

@@ -21,13 +21,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use icedtea_bus::{Connection, answered};
 use icedtea_contract::Expiry;
 use icedtea_registry::bus;
-use zbus::blocking::Connection;
+use zbus::OwnedVariant;
 use zbus::interface;
 use zbus::message::{Header, Message};
 use zbus::names::ErrorName;
-use zbus::zvariant::OwnedValue;
 
 use crate::logind::{Logind, PowerAction};
 use crate::wm_client::{LockState, WmClient};
@@ -67,7 +67,7 @@ impl From<zbus::fdo::Error> for PowerError {
 impl zbus::DBusError for PowerError {
     fn create_reply(&self, call: &Header<'_>) -> zbus::Result<Message> {
         match self {
-            Self::NoAnswer(what) => Message::error(call, NO_ANSWER)?.build(what),
+            Self::NoAnswer(what) => Message::error(call, NO_ANSWER).build(what),
             Self::Over(err) => err.create_reply(call),
         }
     }
@@ -169,10 +169,10 @@ impl BusCallerAuth {
     /// Open a short-lived connection to resolve a caller's credentials.
     fn open(&self) -> zbus::Result<Connection> {
         let bus = match &self.address {
-            Some(address) => zbus::connection::Builder::address(address.as_str())?,
-            None => zbus::connection::Builder::session()?,
+            Some(address) => zbus::connection::Builder::address(address.as_str()),
+            None => zbus::connection::Builder::session(),
         };
-        bus::connect(bus, bus::PATIENCE)
+        bus::connect_shared(bus, bus::PATIENCE)
     }
 }
 
@@ -193,7 +193,7 @@ impl CallerAuth for BusCallerAuth {
                 tracing::error!(%err, is_timeout, sender, "the bus does not say who calls");
             })
             .ok()?;
-        let creds: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
+        let creds: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
         creds.get("UnixUserID").and_then(|v| u32::try_from(v).ok())
     }
 
@@ -487,10 +487,10 @@ impl SessionInterface {
 fn not_done(what: &str, err: &io::Error) -> zbus::fdo::Error {
     tracing::warn!(%err, what, "org.icedtea.Session logind call failed");
     let cause = err.get_ref().and_then(|err| err.downcast_ref());
-    let Some(zbus::Error::MethodError(name, why, _)) = cause else {
+    let Some((name, why)) = cause.and_then(answered) else {
         return zbus::fdo::Error::Failed(format!("{what} failed: {err}"));
     };
-    let why = why.as_deref().unwrap_or("logind does not say why");
+    let why = why.unwrap_or("logind does not say why");
     match name.as_str() {
         // The second is for a user who may, but not without a password, and has nobody to ask.
         "org.freedesktop.DBus.Error.AccessDenied"
@@ -520,18 +520,19 @@ pub enum Claim {
 pub fn claim(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Claim> {
     // `serve_at`, not `object_server().at()`: calls that came right after the name
     // was claimed could get lost with that, and their callers wait for ever.
-    let bus = zbus::connection::Builder::session()?
-        .serve_at(SESSION_PATH, SessionInterface::new(logind, wm))?;
+    let bus = zbus::connection::Builder::session()
+        .serve_at(SESSION_PATH, SessionInterface::new(logind, wm));
     let conn = bus::connect(bus, bus::PATIENCE)?;
     // By default a name that is taken is waited for, and that is no error.
-    let flags = zbus::fdo::RequestNameFlags::DoNotQueue;
-    match conn.request_name_with_flags(SESSION_BUS_NAME, flags.into()) {
+    let flags = zbus::fdo::RequestNameFlags::DO_NOT_QUEUE;
+    match conn.request_name_with_flags(SESSION_BUS_NAME, flags) {
         Ok(_) => return Ok(Claim::Ours(conn)),
         Err(zbus::Error::NameTaken) => {}
         Err(err) => return Err(err),
     }
-    let bus = zbus::blocking::fdo::DBusProxy::new(&conn)?;
-    let owner = match bus.get_connection_unix_process_id(SESSION_BUS_NAME.try_into()?) {
+    let bus = conn.wait(zbus::fdo::DBusProxy::new(conn.inner()))?;
+    let owner = bus.get_connection_unix_process_id(SESSION_BUS_NAME.try_into()?);
+    let owner = match conn.wait(owner) {
         // It is gone again.
         Err(zbus::fdo::Error::NameHasNoOwner(_)) => return Err(zbus::Error::NameTaken),
         owner => owner?,
@@ -563,9 +564,9 @@ fn executable(pid: u32) -> Option<std::path::PathBuf> {
 /// same-UID gate is exercised over the private bus too.
 pub fn spawn_on_bus(logind: SharedLogind, wm: SharedWm, address: &str) -> zbus::Result<Connection> {
     let iface = SessionInterface::with_auth(logind, wm, Arc::new(BusCallerAuth::at(address)));
-    let conn = zbus::blocking::connection::Builder::address(address)?
-        .serve_at(SESSION_PATH, iface)?
-        .build()?;
+    let conn = icedtea_bus::connect(
+        zbus::connection::Builder::address(address).serve_at(SESSION_PATH, iface),
+    )?;
     conn.request_name(SESSION_BUS_NAME)?;
     Ok(conn)
 }
@@ -578,8 +579,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
+    use zbus::OwnedObjectPath;
     use zbus::object_server::Interface as _;
-    use zbus::zvariant::OwnedObjectPath;
 
     use super::*;
     use crate::logind::{InhibitMode, Logind, LogindCall, RecordingLogind};
@@ -748,10 +749,10 @@ mod tests {
     #[test]
     fn is_locked_mirrors_the_wm_client() {
         let (iface, _logind, _wm) = service(true);
-        assert!(zbus::block_on(iface.is_locked()));
+        assert!(icedtea_bus::block_on(iface.is_locked()));
 
         let (iface, _logind, _wm) = service(false);
-        assert!(!zbus::block_on(iface.is_locked()));
+        assert!(!icedtea_bus::block_on(iface.is_locked()));
     }
 
     /// A failed logind operation must be an error reply, never a success
@@ -787,10 +788,14 @@ mod tests {
     #[test]
     fn what_logind_does_not_do_is_answered_in_words() {
         let answer = |name: &'static str, why: Option<&str>| {
-            let call = Message::method_call("/", "Suspend").expect("a call");
+            let call = Message::method_call("/", "Suspend");
             let call = call.build(&()).expect("a message");
-            let name = ErrorName::from_static_str_unchecked(name).into();
-            let err = zbus::Error::MethodError(name, why.map(str::to_string), call);
+            let answer = Message::error(&call.header(), name);
+            let answer = match why {
+                Some(why) => answer.build(&why),
+                None => answer.build(&()),
+            };
+            let err = zbus::Error::from(answer.expect("a message"));
             not_done("Suspend", &io::Error::other(err))
         };
         for name in [
@@ -883,10 +888,10 @@ mod tests {
         let wm = Arc::new(RecordingWm::new(false));
         let iface = SessionInterface::with_auth(logind.clone(), wm, auth.clone());
         let call = || {
-            let call = zbus::Message::method_call(SESSION_PATH, "Reboot").expect("a call");
-            let call = call.sender(":1.5").expect("a name");
+            let call = zbus::Message::method_call(SESSION_PATH, "Reboot");
+            let call = call.sender(":1.5");
             let call = call.build(&()).expect("a call");
-            zbus::block_on(iface.reboot(Expiry::of_now(), call.header()))
+            icedtea_bus::block_on(iface.reboot(Expiry::of_now(), call.header()))
         };
         call().expect("it is done");
         assert_eq!(logind.calls().len(), 1);
@@ -938,10 +943,11 @@ mod tests {
             }
         };
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| zbus::block_on(iface.is_locked()));
+            let first = scope.spawn(|| icedtea_bus::block_on(iface.is_locked()));
             is_soon("it is not asked", &|| wm.1.load(Ordering::SeqCst) == 1);
             wm.0[1].store(true, Ordering::SeqCst);
-            let others = [(); 20].map(|()| scope.spawn(|| zbus::block_on(iface.is_locked())));
+            let others =
+                [(); 20].map(|()| scope.spawn(|| icedtea_bus::block_on(iface.is_locked())));
             is_soon("not all ask", &|| {
                 iface.looks.asked.load(Ordering::SeqCst) == 21
             });

@@ -149,11 +149,11 @@ impl Signals {
         let mut timer = limit.at.map_or_else(Timer::never, Timer::at);
         let owners = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(BUS)?
-            .interface(BUS)?
-            .member("NameOwnerChanged")?
-            .arg(0, name)?
-            .build();
+            .sender(BUS)
+            .interface(BUS)
+            .member("NameOwnerChanged")
+            .arg(0, name)
+            .build()?;
         let mut signals = Self {
             messages: MessageStream::from(&conn),
             conn: conn.clone(),
@@ -171,9 +171,9 @@ impl Signals {
             ("AddMatch", rule.to_string()),
             ("GetNameOwner", name.to_string()),
         ] {
-            let call = Message::method_call(BUS_PATH, member)?
-                .destination(BUS)?
-                .interface(BUS)?
+            let call = Message::method_call(BUS_PATH, member)
+                .destination(BUS)
+                .interface(BUS)
                 .build(&arg)?;
             conn.send(&call).await?;
             asked.push((call.primary_header().serial_num(), member));
@@ -412,7 +412,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
 
-    use zbus::blocking::MessageIterator;
+    use icedtea_bus::MessageIterator;
     use zbus::connection::Builder;
 
     use super::*;
@@ -436,7 +436,8 @@ mod tests {
         fn with_limit(limit: Duration) -> Self {
             let (heard, hears) = mpsc::channel();
             let mut bus = Self::with(move |conn| {
-                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule(), Some(limit)));
+                let signals =
+                    icedtea_bus::block_on(Signals::subscribe(conn, NAME, rule(), Some(limit)));
                 let mut signals = match signals {
                     Ok(signals) => signals,
                     Err(err) => {
@@ -444,7 +445,7 @@ mod tests {
                         return;
                     }
                 };
-                while let Some(signal) = zbus::block_on(signals.next()) {
+                while let Some(signal) = icedtea_bus::block_on(signals.next()) {
                     if heard.send(signal.map(|signal| number(&signal))).is_err() {
                         return;
                     }
@@ -459,18 +460,16 @@ mod tests {
             let (ours, theirs) = UnixStream::pair().expect("a pair");
             let (listen, listens) = mpsc::channel();
             std::thread::spawn(move || {
-                let conn = Builder::async_io_unix_stream(theirs).p2p();
-                let conn = zbus::block_on(conn.build()).expect("a client");
+                let conn = Builder::unix_stream(theirs).p2p();
+                let conn = icedtea_bus::block_on(icedtea_bus::build(conn)).expect("a client");
                 // Or its first call may go unheard.
                 let _ = listens.recv();
                 client(conn);
             });
             let guid = zbus::Guid::generate();
-            let conn = Builder::async_io_unix_stream(ours)
-                .server(guid)
-                .expect("a server");
-            let conn = zbus::block_on(conn.p2p().build()).expect("a bus");
-            let calls = MessageIterator::from(&zbus::blocking::Connection::from(conn.clone()));
+            let conn = Builder::unix_stream(ours).server(guid);
+            let conn = icedtea_bus::block_on(icedtea_bus::build(conn.p2p())).expect("a bus");
+            let calls = MessageIterator::from(&icedtea_bus::Connection::from(conn.clone()));
             let _ = listen.send(());
             let (receive, received) = mpsc::channel();
             std::thread::spawn(move || {
@@ -502,32 +501,28 @@ mod tests {
 
         fn send(&self, message: zbus::Result<Message>) {
             let message = message.expect("a message");
-            zbus::block_on(self.conn.send(&message)).expect("send");
+            icedtea_bus::block_on(self.conn.send(&message)).expect("send");
         }
 
-        fn answer(
-            &self,
-            call: &Message,
-            body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
-        ) {
-            let reply = Message::method_return(&call.header()).expect("a reply");
-            self.send(reply.sender(BUS).expect("a sender").build(body));
+        fn answer(&self, call: &Message, body: &(impl serde::Serialize + zbus::DynamicType)) {
+            let reply = Message::method_return(&call.header());
+            self.send(reply.sender(BUS).build(body));
         }
 
         fn refuse(&self, call: &Message, error: &str) {
             let error = format!("org.freedesktop.DBus.Error.{error}");
-            let reply = Message::error(&call.header(), error).expect("an error");
-            self.send(reply.sender(BUS).expect("a sender").build(&("no",)));
+            let reply = Message::error(&call.header(), error);
+            self.send(reply.sender(BUS).build(&("no",)));
         }
 
         fn signal(&self, sender: &str, number: u32) {
-            let signal = Message::signal("/", NAME, "Said").expect("a signal");
-            self.send(signal.sender(sender).expect("a sender").build(&(number,)));
+            let signal = Message::signal("/", NAME, "Said");
+            self.send(signal.sender(sender).build(&(number,)));
         }
 
         fn owner(&self, sender: &str, old: &str, new: &str) {
-            let signal = Message::signal(BUS_PATH, BUS, "NameOwnerChanged").expect("a signal");
-            let signal = signal.sender(sender).expect("a sender");
+            let signal = Message::signal(BUS_PATH, BUS, "NameOwnerChanged");
+            let signal = signal.sender(sender);
             self.send(signal.build(&(NAME, old, new)));
         }
 
@@ -539,7 +534,7 @@ mod tests {
 
     fn rule() -> MatchRule<'static> {
         let rule = MatchRule::builder().msg_type(Type::Signal);
-        rule.interface(NAME).expect("a rule").build()
+        rule.interface(NAME).build().expect("a rule")
     }
 
     fn number(message: &Message) -> u32 {
@@ -642,8 +637,8 @@ mod tests {
         let question = bus.subscribed();
         bus.signal(":1.1", 1);
         for _ in 0..=HELD {
-            let other = Message::signal("/", "org.icedtea.Other", "Said").expect("a signal");
-            bus.send(other.sender(":1.66").expect("a sender").build(&(0u32,)));
+            let other = Message::signal("/", "org.icedtea.Other", "Said");
+            bus.send(other.sender(":1.66").build(&(0u32,)));
         }
         bus.signal(":1.1", 2);
         bus.owner(BUS, ":1.1", ":1.2");
@@ -725,10 +720,11 @@ mod tests {
         for (i, (held, happens, expected, asks_more)) in cases.into_iter().enumerate() {
             let (say, said) = mpsc::channel();
             let bus = Bus::with(move |conn| {
-                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
+                let signals =
+                    icedtea_bus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
                 let ask = |owner: &str| {
-                    let question = Message::method_call("/", "Tell")?;
-                    question.destination(owner.to_string())?.build(&())
+                    let question = Message::method_call("/", "Tell");
+                    question.destination(owner.to_string()).build(&())
                 };
                 let hear = |heard: Heard<'_>| {
                     let (mark, message) = match heard {
@@ -738,7 +734,7 @@ mod tests {
                     let _ = say.send(format!("{mark}{}", number(message)));
                     number(message).is_multiple_of(2)
                 };
-                zbus::block_on(signals.expect("subscribed").follow(ask, hear));
+                icedtea_bus::block_on(signals.expect("subscribed").follow(ask, hear));
             });
             let question = bus.subscribed();
             for number in held {
@@ -774,7 +770,7 @@ mod tests {
                 .recv_timeout(crate::bus::BACKOFF_MIN * 2)
                 .is_ok();
             assert_eq!(asks_again, asks_more, "{i}");
-            zbus::block_on(bus.conn.clone().close()).expect("hang up");
+            icedtea_bus::block_on(bus.conn.clone().close()).expect("hang up");
             assert_eq!(said.iter().collect::<Vec<_>>(), expected, "{i}");
         }
     }
@@ -786,14 +782,15 @@ mod tests {
         for answers in [0, 1] {
             let (say, said) = mpsc::channel();
             let bus = Bus::with(move |conn| {
-                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
-                let ask = |_: &str| Message::method_call("/", "Tell")?.build(&());
+                let signals =
+                    icedtea_bus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
+                let ask = |_: &str| Message::method_call("/", "Tell").build(&());
                 let hear = |heard: Heard<'_>| {
                     let (Heard::Signal(message) | Heard::Answer(message)) = heard;
                     let _ = say.send(number(message));
                     true
                 };
-                zbus::block_on(signals.expect("subscribed").follow(ask, hear));
+                icedtea_bus::block_on(signals.expect("subscribed").follow(ask, hear));
             });
             let question = bus.subscribed();
             bus.answer(&question, &":1.1");
@@ -832,12 +829,12 @@ mod tests {
     fn a_flood_does_not_keep_it_from_reading_again() {
         let (say, said) = mpsc::channel();
         let bus = Bus::with(move |conn| {
-            let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
+            let signals = icedtea_bus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
             let mut signals = signals.expect("subscribed");
             // What is there already is as much of a flood as it takes.
             std::thread::sleep(Duration::from_millis(500));
             let due = Some(Instant::now());
-            let _ = say.send(zbus::block_on(signals.next_until(due)).is_none());
+            let _ = say.send(icedtea_bus::block_on(signals.next_until(due)).is_none());
         });
         let question = bus.subscribed();
         bus.answer(&question, &":1.1");
@@ -852,16 +849,16 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().expect("a pair");
         let server = std::thread::spawn(move || {
             let guid = zbus::Guid::generate();
-            let builder = Builder::async_io_unix_stream(ours).server(guid);
-            zbus::block_on(builder.expect("a server").p2p().build()).expect("a bus")
+            let builder = Builder::unix_stream(ours).server(guid);
+            icedtea_bus::block_on(icedtea_bus::build(builder.p2p())).expect("a bus")
         });
-        let conn = Builder::async_io_unix_stream(theirs).p2p();
-        let conn = zbus::block_on(conn.build()).expect("a client");
+        let conn = Builder::unix_stream(theirs).p2p();
+        let conn = icedtea_bus::block_on(icedtea_bus::build(conn)).expect("a client");
         let mut signals = Signals {
             messages: MessageStream::from(&conn),
             conn: conn.clone(),
             name: NAME,
-            rule: MatchRule::builder().build().into(),
+            rule: MatchRule::builder().build().expect("a rule").into(),
             owner: String::new(),
             held: VecDeque::new(),
             asked: Vec::new(),
@@ -869,11 +866,11 @@ mod tests {
         };
         let server = server.join().expect("a bus");
         for number in [1u32, 2] {
-            let signal = Message::signal("/", NAME, "Said").expect("a signal");
+            let signal = Message::signal("/", NAME, "Said");
             let signal = signal.build(&(number,)).expect("a message");
-            zbus::block_on(server.send(&signal)).expect("send");
+            icedtea_bus::block_on(server.send(&signal)).expect("send");
         }
-        let mut receive = |mut limit| zbus::block_on(signals.receive(&mut limit));
+        let mut receive = |mut limit| icedtea_bus::block_on(signals.receive(&mut limit));
         assert!(receive(Timer::never()).is_some());
         std::thread::sleep(Duration::from_millis(200));
         assert!(receive(Timer::after(Duration::ZERO)).is_some());

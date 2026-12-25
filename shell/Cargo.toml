@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+icedtea-bus = { path = "../bus" }
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 icedtea-contract = { path = "../contract" }

@@ -15,7 +15,7 @@ use icedtea_contract::Expiry;
 use icedtea_session::flow::LockFlow;
 use icedtea_session::logind::{InhibitMode, Logind, LogindCall, PowerAction, RecordingLogind};
 use icedtea_session::wm_client::{RecordingWm, WmClient};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 /// A [`WmClient`] whose lock state is "the marker file exists". The stub
 /// locker only marks itself locked by creating that file, so this double

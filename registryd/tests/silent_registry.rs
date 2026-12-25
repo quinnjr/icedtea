@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use icedtea_registry::{REGISTRY_BUS_NAME, REGISTRY_PATH, Registry, RegistryError, Store, service};
 use icedtea_registry_schema::loading::{in_background, until_it_works};
 use icedtea_registry_schema::{Config, connect, default_config, schema};
-use zbus::blocking::connection::Builder;
 
 struct Silent;
 
@@ -33,11 +32,12 @@ fn settings_come_from_the_daemon_that_follows_one_that_hangs() -> Result<(), Reg
         return Ok(());
     };
     private_bus::point_session_bus_at(&bus.address);
-    let silent = Builder::address(bus.address.as_str())
-        .and_then(|builder| builder.serve_at(REGISTRY_PATH, Silent))
-        .and_then(|builder| builder.name(REGISTRY_BUS_NAME))
-        .and_then(|builder| builder.build())
-        .expect("a registry");
+    let silent = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at(REGISTRY_PATH, Silent)
+            .name(REGISTRY_BUS_NAME),
+    )
+    .expect("a registry");
 
     let start = Instant::now();
     let registry = connect()?;

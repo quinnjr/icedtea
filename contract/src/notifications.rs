@@ -8,7 +8,7 @@
 //! what is not on the wire, is a table in the B3 popup spec.)
 
 use serde::{Deserialize, Serialize};
-use zvariant::Type;
+use zbus::Type;
 
 use crate::Pixels;
 
@@ -249,7 +249,7 @@ pub fn tag_end(inside: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zvariant::{LE, serialized::Context, to_bytes};
+    use zbus::wire::{LE, serialized::Context, to_bytes};
 
     /// Mutation check: leave out any part of either comparison, or turn it
     /// round.
@@ -338,7 +338,7 @@ mod tests {
         assert!(n.actions.iter().all(|a| a.label.len() == MAX_LINE));
         assert!(n.actions[0].key.starts_with("00"), "the longest key went");
         let size = |n: &Notification| {
-            let context = Context::new_dbus(LE, 0);
+            let context = Context::new(LE, 0);
             to_bytes(context, n).expect("serializes").len()
         };
         let most = size(&n);

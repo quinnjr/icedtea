@@ -9,12 +9,13 @@
 //! so in the status line and leaves the Browse button live.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use icedtea_registry::bus::connect;
-use zbus::blocking::{Connection, MessageIterator};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use icedtea_bus::{Connection, MessageIterator};
+use icedtea_registry::bus::connect_shared;
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use icedtea_ui::view::InboxSender;
 
@@ -131,7 +132,7 @@ pub enum PortalOutcome {
 #[must_use]
 pub fn response_to_outcome(
     response: u32,
-    results: &HashMap<String, zbus::zvariant::OwnedValue>,
+    results: &HashMap<String, zbus::OwnedVariant>,
 ) -> PortalOutcome {
     match response {
         0 => {}
@@ -174,7 +175,7 @@ pub const PORTAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The deadline zbus itself puts on every method call this worker makes —
 /// `OpenFile` and the post-timeout `Request.Close`, both of which were
-/// unbounded (zbus 5's `method_timeout` is `None` unless asked for).
+/// unbounded (zbus's `method_timeout` is `None` unless asked for).
 pub const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a `Request.Close` is given to make a merely slow portal answer.
@@ -259,8 +260,7 @@ fn open_file_inner(
     current: Option<&std::path::Path>,
     address: Option<&str>,
 ) -> Result<PortalOutcome, String> {
-    let conn = bus_at(address)
-        .and_then(|bus| connect(bus, PORTAL_CALL_TIMEOUT))
+    let conn = connect_shared(bus_at(address), PORTAL_CALL_TIMEOUT)
         .map_err(|err| format!("No session bus for the file portal: {err}"))?;
     let unique = conn
         .unique_name()
@@ -278,27 +278,26 @@ fn open_file_inner(
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(REQUEST_IFACE)
-        .map_err(|err| format!("Bad portal match rule: {err}"))?
         .member("Response")
-        .map_err(|err| format!("Bad portal match rule: {err}"))?
-        .build();
-    let signals = MessageIterator::for_match_rule(rule, &conn, Some(16))
+        .build()
+        .map_err(|err| format!("Bad portal match rule: {err}"))?;
+    let signals = MessageIterator::for_match_rule(rule, &conn, NonZeroUsize::new(16))
         .map_err(|err| format!("Cannot listen for the portal's answer: {err}"))?;
 
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(token.as_str()));
-    options.insert("modal", Value::from(true));
-    options.insert("multiple", Value::from(false));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(token.as_str()));
+    options.insert("modal", Variant::from(true));
+    options.insert("multiple", Variant::from(false));
     options.insert(
         "filters",
-        Value::new(image_filters())
+        Variant::new(image_filters())
             .try_clone()
             .map_err(|err| format!("Cannot build the portal's image filter: {err}"))?,
     );
     if let Some(folder) = current.and_then(std::path::Path::parent) {
         let mut bytes = folder.as_os_str().as_encoded_bytes().to_vec();
         bytes.push(0);
-        options.insert("current_folder", Value::from(bytes));
+        options.insert("current_folder", Variant::from(bytes));
     }
 
     let reply = conn
@@ -365,7 +364,7 @@ fn await_response(signals: MessageIterator, conn: &Connection, path: &str) -> Po
                     continue;
                 }
                 let body = message.body();
-                let outcome = match body.deserialize::<(u32, HashMap<String, OwnedValue>)>() {
+                let outcome = match body.deserialize::<(u32, HashMap<String, OwnedVariant>)>() {
                     Ok((response, results)) => response_to_outcome(response, &results),
                     Err(err) => PortalOutcome::Failed(format!("Unreadable portal answer: {err}")),
                 };
@@ -414,17 +413,17 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use zbus::zvariant::{OwnedValue, Value};
+    use zbus::{OwnedVariant, Variant};
 
     use super::*;
 
-    fn results(pairs: Vec<(&str, Value<'static>)>) -> HashMap<String, OwnedValue> {
+    fn results(pairs: Vec<(&str, Variant<'static>)>) -> HashMap<String, OwnedVariant> {
         pairs
             .into_iter()
             .map(|(k, v)| {
                 (
                     k.to_string(),
-                    OwnedValue::try_from(v).expect("value converts"),
+                    OwnedVariant::try_from(v).expect("value converts"),
                 )
             })
             .collect()
@@ -504,7 +503,7 @@ mod tests {
         let empty: Vec<String> = Vec::new();
         let err = failure(response_to_outcome(
             0,
-            &results(vec![("uris", Value::from(empty))]),
+            &results(vec![("uris", Variant::from(empty))]),
         ));
         assert!(err.contains("no file"), "{err:?}");
     }
@@ -513,7 +512,7 @@ mod tests {
     fn the_first_local_uri_wins() {
         let uris = vec!["file:///tmp/one.png".to_string()];
         assert_eq!(
-            response_to_outcome(0, &results(vec![("uris", Value::from(uris))])),
+            response_to_outcome(0, &results(vec![("uris", Variant::from(uris))])),
             PortalOutcome::Chosen(PathBuf::from("/tmp/one.png"))
         );
     }

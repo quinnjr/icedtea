@@ -36,8 +36,7 @@ fn being_told_to_leave_is_not() {
     let Some((mut compositor, _bus, address)) = compositor(dir.path(), "headless") else {
         return;
     };
-    let conn = zbus::blocking::connection::Builder::address(address.as_str())
-        .and_then(|builder| builder.build())
+    let conn = icedtea_bus::connect(zbus::connection::Builder::address(address.as_str()))
         .expect("connect to the bus");
     let quit = || {
         conn.call_method(

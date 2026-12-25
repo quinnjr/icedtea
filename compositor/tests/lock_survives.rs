@@ -11,13 +11,13 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use binary::{Killed, bus, command, exit, wait_for};
+use icedtea_bus::Connection;
 use icedtea_compositor::lock::ContextSocket;
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, LockScreenState};
 use icedtea_harness::{
     CapturedFrame, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
     SessionLockClient, VirtualKeyboardClient, runtime_dir,
 };
-use zbus::blocking::Connection;
 
 const ABSENT: u8 = LockScreenState::Absent as u8;
 const BLANK: u8 = LockScreenState::Blank as u8;
@@ -46,8 +46,7 @@ struct Session {
 impl Session {
     fn new() -> Option<Self> {
         let (bus, address) = bus()?;
-        let conn = zbus::blocking::connection::Builder::address(address.as_str())
-            .and_then(|builder| builder.build())
+        let conn = icedtea_bus::connect(zbus::connection::Builder::address(address.as_str()))
             .expect("connect to the bus");
         Some(Self {
             _bus: bus,
@@ -85,7 +84,7 @@ impl Session {
 
     fn call<T>(&self, member: &str) -> Option<T>
     where
-        T: serde::de::DeserializeOwned + zbus::zvariant::Type,
+        T: serde::de::DeserializeOwned + zbus::Type,
     {
         self.conn
             .call_method(
@@ -1179,10 +1178,11 @@ fn displays_that_are_read_late_are_applied_and_not_overwritten() {
         icedtea_registry::service::spawn(store, changes_rx, changes_tx).expect("serve it")
     };
     // One that is there, and goes away again without having told any setting.
-    let first = zbus::blocking::connection::Builder::address(session.address.as_str())
-        .and_then(|builder| builder.name(icedtea_registry::REGISTRY_BUS_NAME))
-        .and_then(|builder| builder.build())
-        .expect("take its name");
+    let first = icedtea_bus::connect(
+        zbus::connection::Builder::address(session.address.as_str())
+            .name(icedtea_registry::REGISTRY_BUS_NAME),
+    )
+    .expect("take its name");
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(enabled(&socket).len(), 5, "control");
     first.close().expect("close");
@@ -1324,7 +1324,7 @@ impl Logind {
         _why: &str,
         mode: &str,
         #[zbus(header)] header: zbus::message::Header<'_>,
-    ) -> zbus::zvariant::OwnedFd {
+    ) -> zbus::OwnedFd {
         *self.holder.lock().expect("holder") = header.sender().expect("sender").to_string();
         assert_eq!((what, mode), ("sleep", "delay"));
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -1357,11 +1357,12 @@ fn sleep_without_the_session_daemon(has_settings: bool) {
         holder: std::sync::Arc::clone(&holder),
     };
     // The session's bus is the system's as well, in these tests.
-    let system = zbus::blocking::connection::Builder::address(session.address.as_str())
-        .and_then(|builder| builder.serve_at("/org/freedesktop/login1", logind))
-        .and_then(|builder| builder.name("org.freedesktop.login1"))
-        .and_then(|builder| builder.build())
-        .expect("serve logind");
+    let system = icedtea_bus::connect(
+        zbus::connection::Builder::address(session.address.as_str())
+            .serve_at("/org/freedesktop/login1", logind)
+            .name("org.freedesktop.login1"),
+    )
+    .expect("serve logind");
     let registry = session.unit_dir.path().join("registry.redb");
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
