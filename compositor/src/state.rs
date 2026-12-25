@@ -78,9 +78,9 @@ pub struct OutputSurface {
     /// Defaults to `1.0` for the unit-test outputs built through [`Self::new`];
     /// `new_output` records the real applied scale on a live output.
     pub scale: f64,
-    /// Where clients were last told that it is. They repeat that of an output that they do not
-    /// mean to move.
-    pub told: (i32, i32),
+    /// Where clients were last told that it is, and how large it was then. They repeat that place
+    /// of an output that they do not mean to move.
+    pub told: Rectangle,
     /// `geometry`, `usable` and the gap at the edges as they were when the windows were last
     /// placed by them, see [`State::settle_windows`]. `None` for an output that has no windows yet.
     pub settled: Option<(Rectangle, Rectangle, i32)>,
@@ -105,9 +105,14 @@ impl OutputSurface {
             usable: geometry,
             name: String::new(),
             scale: 1.0,
-            told: (geometry.x, geometry.y),
+            told: geometry,
             settled: None,
         }
+    }
+
+    /// Where clients were last told that it is.
+    fn told_at(&self) -> (i32, i32) {
+        (self.told.x, self.told.y)
     }
 }
 
@@ -920,13 +925,16 @@ pub struct State {
     /// request only while a real button-down backs it, never on the
     /// client's claim alone.
     pub pointer_pressed: bool,
+    /// Every button that is held.
+    held_buttons: HashSet<u32>,
+    /// Where the pointer last was, by its own events or as it was moved with its output. wlroots
+    /// moves it by itself when the layout changes, before anything tells of that.
+    pointer_at: Option<(f64, f64)>,
     /// M7: whether any touch point is currently down. Set by the touch
     /// notification handlers (`touch_down` sets, `touch_up` re-derives
     /// from `Runtime::touch_state`, `touch_cancelled` clears) and by the
     /// test-only `InjectTouch*` command arms the same way, and read by the
     /// `GetState` arm into `Snapshot.touch_active` (which the panel renders
-    /// Every button that is held.
-    held_buttons: HashSet<u32>,
     /// as its touch indicator). A model mirror rather than a live
     /// `touch_state()` read at `GetState` time so `GetState` stays a pure
     /// model read (see that arm's "no model mutation" comment).
@@ -1710,12 +1718,13 @@ impl State {
             socket: None,
             pointer_location: (0, 0),
             pointer_pressed: false,
+            held_buttons: HashSet::new(),
+            pointer_at: None,
             // M7 input mirrors, feeding `Snapshot.cursor_visible` /
             // `cursor_pos` / `touch_active` (see each field's doc).
             // `cursor_visible: false` is the truthful boot state: the
             // crate applies the first cursor image on the first pointer
             // motion (`ensure_cursor_image`), so before that the cursor
-            held_buttons: HashSet::new(),
             // is `Hidden`. `cursor_pos: None` for the same reason: the
             // model has observed no cursor position yet.
             touch_active: false,
@@ -3359,19 +3368,6 @@ impl State {
         self.emit_pending();
     }
 
-    /// Have the menus of X11 windows go along with these, which were where they are in `before`.
-    /// One that does not say whose it is goes along with its output. One whose size is not known
-    /// stays: it can only be moved by giving it a size as well.
-    fn move_x11_popups(&mut self, before: &HashMap<WindowId, Rectangle>) {
-        let Some(runtime) = self.wayland.runtime().cloned() else {
-            return;
-        };
-        let window_of = |popup: wlr::XwaylandSurfaceId| {
-            // A menu of a menu is the window's as well.
-            let above = |sid: &_| runtime.xwayland_surface_parent(*sid);
-            std::iter::successors(above(&popup), above)
-                .take(1 + self.override_redirect.len())
-                .find_map(|sid| self.xwayland_windows.get(&sid))
     /// How large the X11 menu at `was` is now: such a window may resize itself, and `wlr` tells
     /// neither that nor how large it is. But it knows what is drawn. `None` if there are several
     /// at that place, and it cannot be told which is this one.
@@ -3394,6 +3390,19 @@ impl State {
         sizes.pop().filter(|_| sizes.is_empty())
     }
 
+    /// Have the menus of X11 windows go along with these, which were where they are in `before`.
+    /// One that does not say whose it is goes along with its output. One whose size is not known
+    /// stays: it can only be moved by giving it a size as well.
+    fn move_x11_popups(&mut self, before: &HashMap<WindowId, Rectangle>) {
+        let Some(runtime) = self.wayland.runtime().cloned() else {
+            return;
+        };
+        let window_of = |popup: wlr::XwaylandSurfaceId| {
+            // A menu of a menu is the window's as well.
+            let above = |sid: &_| runtime.xwayland_surface_parent(*sid);
+            std::iter::successors(above(&popup), above)
+                .take(1 + self.override_redirect.len())
+                .find_map(|sid| self.xwayland_windows.get(&sid))
         };
         let place = |popup: wlr::XwaylandSurfaceId, was: Rectangle| {
             let window = window_of(popup).and_then(|id| {
@@ -3472,6 +3481,13 @@ impl State {
                 *on,
             )
         })?;
+        Some((on, was))
+    }
+
+    /// The output that a window at `frame` belongs to, as [`Self::output_of`] has it, and where
+    /// it is on it now.
+    fn followed(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
+        let (on, was) = self.output_of(frame, was_on)?;
         let OutputSurface {
             geometry: is,
             usable,
@@ -3484,13 +3500,6 @@ impl State {
             return Some((on, place));
         }
         let (x, y) = Self::clamp_top_left(x, y, frame.width, frame.height, usable);
-        Some((on, was))
-    }
-
-    /// The output that a window at `frame` belongs to, as [`Self::output_of`] has it, and where
-    /// it is on it now.
-    fn followed(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
-        let (on, was) = self.output_of(frame, was_on)?;
         Some((on, Rectangle { x, y, ..frame }))
     }
 
@@ -5250,16 +5259,19 @@ impl State {
             .collect();
         let sizes: Vec<_> = on.iter().map(|(_, size)| *size).collect();
         let places = self.arrangement.places(&on);
-        let at = runtime.pointer_position();
-        let under = self.outputs.iter().find_map(|(index, output)| {
-            let (dx, dy) = (
-                at.0 - f64::from(output.told.0),
-                at.1 - f64::from(output.told.1),
-            );
-            let is_on = (0.0..f64::from(output.geometry.width)).contains(&dx)
-                && (0.0..f64::from(output.geometry.height)).contains(&dy);
-            is_on.then_some((*index, output.told, (dx, dy)))
+        let at = self
+            .pointer_at
+            .unwrap_or_else(|| runtime.pointer_position());
+        let under = ids.iter().filter_map(|(index, _)| {
+            let output = self.outputs.get(index)?;
+            let was = output.told;
+            let (dx, dy) = (at.0 - f64::from(was.x), at.1 - f64::from(was.y));
+            let is_on = (0.0..f64::from(was.width)).contains(&dx)
+                && (0.0..f64::from(was.height)).contains(&dy);
+            // One that has only come now has yet to get its place.
+            is_on.then_some((output.settled.is_none(), *index, was, (dx, dy)))
         });
+        let under = under.min_by_key(|(is_new, index, ..)| (*is_new, *index));
         let mut has_changed = false;
         for ((index, id), ((x, y), (width, height))) in
             ids.iter().zip(places.into_iter().zip(sizes))
@@ -5280,15 +5292,25 @@ impl State {
                 };
                 has_changed |= output.geometry != geometry;
                 output.geometry = geometry;
-                output.told = (x, y);
+                output.told = geometry;
             }
         }
-        // The pointer stays where it is on its output.
-        if let Some((index, was, (dx, dy))) = under
-            && let Some(output) = self.outputs.get(&index)
-            && output.told != was
+        // The pointer stays where it is on its output, or as near as that still goes.
+        if let Some((_, index, was, (dx, dy))) = under
+            && let Some(is) = self.outputs.get(&index).map(|output| output.told)
+            && (has_changed || is != was)
         {
-            runtime.warp_cursor(f64::from(output.told.0) + dx, f64::from(output.told.1) + dy);
+            let to = |at: i32, long: i32, by: f64| {
+                let is_on = by < f64::from(long);
+                f64::from(at) + if is_on { by } else { f64::from(long - 1) }
+            };
+            runtime.warp_cursor(to(is.x, is.width, dx), to(is.y, is.height, dy));
+        }
+        let is_at = runtime.pointer_position();
+        if self.pointer_at.is_some_and(|at| at != is_at) {
+            self.pointer_at = Some(is_at);
+            self.pointer_location = (is_at.0 as i32, is_at.1 as i32);
+            self.note_cursor_at(self.pointer_location);
         }
         has_changed
     }
@@ -5319,7 +5341,7 @@ impl State {
                 all.pop();
                 // The others may go along then. Next to where they are now, so that a client
                 // that says as much of all does not mean another place.
-                let is = self.outputs.values().map(|output| output.told);
+                let is = self.outputs.values().map(OutputSurface::told_at);
                 let first = is.zip(places).min();
                 let by = first.map_or((0, 0), |(is, would)| (is.0 - would.0, is.1 - would.1));
                 off.told = (to_x + by.0, to_y + by.1);
@@ -5340,31 +5362,52 @@ impl State {
     fn asked(&self, runtime: &wlr::Runtime, heads: &[wlr::AppliedHead]) -> Vec<Asked> {
         let on = self.output_ids.iter().filter_map(|(id, index)| {
             let output = self.outputs.get(index)?;
-            Some((*id, &output.name, output.told, true))
+            Some((*id, &output.name, output.told_at(), true))
         });
         let off = self.off_outputs.iter();
         let off = off.map(|(id, off)| (*id, &off.name, off.told, false));
         let is_any_moved = self.outputs.values().any(|output| {
             let mut heads = heads.iter().filter(|head| head.enabled);
             let head = heads.find(|head| head.name.as_ref() == Some(&output.name));
-            head.is_some_and(|head| (head.x, head.y) != output.told)
+            head.is_some_and(|head| (head.x, head.y) != output.told_at())
         });
-        let asked = on.chain(off).filter_map(|(id, name, told, is_on)| {
+        let known: Vec<_> = on.chain(off).collect();
+        let size_of = |id: wlr::OutputId| {
+            let size = runtime.output_layout_box(id);
+            size.map(|(_, _, width, height)| (width, height))
+        };
+        let all = heads;
+        let asked = known.iter().filter_map(|&(id, name, told, is_on)| {
             let mut heads = heads.iter();
             let head = heads.find(|head| head.name.as_ref() == Some(name));
             if !head.map_or(is_on, |head| head.enabled) {
                 return None;
             }
-            let size = runtime.output_layout_box(id);
-            let size = size.map(|(_, _, width, height)| (width, height));
+            let size = size_of(id).or(head.map(|head| (head.width, head.height)))?;
+            // No client is told where one is that is off, and some then say 0,0. They do not
+            // mean it if another one is there.
+            let is_blind = |(x, y): (i32, i32)| {
+                let is_in_the_way = |other: &wlr::AppliedHead| {
+                    let mut known = known.iter();
+                    let of = known.find(|(_, name, ..)| other.name.as_ref() == Some(*name));
+                    let long = of.and_then(|(id, ..)| size_of(*id));
+                    let long = long.unwrap_or((other.width, other.height));
+                    other.enabled
+                        && other.name.as_ref() != Some(name)
+                        && other.x < size.0
+                        && other.y < size.1
+                        && other.x + long.0 > 0
+                        && other.y + long.1 > 0
+                };
+                !is_on && !is_any_moved && (x, y) == (0, 0) && all.iter().any(is_in_the_way)
+            };
             Some(Asked {
                 name: name.clone(),
-                size: size.or(head.map(|head| (head.width, head.height)))?,
+                size,
                 told,
-                // No client is told where one is that is off, and some then say 0,0.
                 place: head
                     .map(|head| (head.x, head.y))
-                    .filter(|place| is_on || is_any_moved || *place != (0, 0)),
+                    .filter(|place| !is_blind(*place)),
             })
         });
         let mut asked: Vec<Asked> = asked.collect();
@@ -5593,7 +5636,7 @@ impl State {
     fn output_went_off(&mut self, id: wlr::OutputId, name: String, why: OffReason) {
         let index = self.output_ids.remove(&id);
         let dead = index.and_then(|index| self.outputs.remove(&index));
-        let told = dead.as_ref().map_or((0, 0), |dead| dead.told);
+        let told = dead.as_ref().map_or((0, 0), OutputSurface::told_at);
         self.off_outputs.insert(id, OffOutput { name, why, told });
         self.stand_in.retain(|other| *other != id);
         self.forget_commits(id);
@@ -10631,6 +10674,7 @@ impl wlr::SeatHandler for State {
         // the layout origin are the same space. `as i32` truncates toward
         // zero, which is what a pixel index wants.
         let pointer = (x as i32, y as i32);
+        self.pointer_at = Some((x, y));
         self.pointer_location = pointer;
         // M7 shell mirror: every motion is an observed cursor position (see
         // `note_cursor_at` for the visibility half). Positions arrive
@@ -10698,6 +10742,7 @@ impl wlr::SeatHandler for State {
         // `pointer_location` correct for whatever left-click/drag comes
         // next.
         let pointer = (x as i32, y as i32);
+        self.pointer_at = Some((x, y));
         self.pointer_location = pointer;
         // M7 shell mirror, same as `pointer_motion`'s: a button event
         // observes the cursor too.
@@ -20140,8 +20185,8 @@ mod tests {
                         let mut on = state.outputs.values();
                         let on = on.find(|output| output.name == name).expect("on");
                         wlr::AppliedHead {
-                            x: on.told.0,
-                            y: on.told.1,
+                            x: on.told.x,
+                            y: on.told.y,
                             width: 1280,
                             height: 720,
                             scale,
@@ -20797,7 +20842,7 @@ mod tests {
                 let index = &state.output_ids[&ids[i].expect("on")];
                 let output = &state.outputs[index];
                 assert_eq!((output.geometry, output.usable), (*to, *to), "{case}: {i}");
-                assert_eq!(output.told, (to.x, to.y), "{case}: what is told of {i}");
+                assert_eq!(output.told, *to, "{case}: what is told of {i}");
                 let node = state.wallpaper_nodes.get(index).expect("a wallpaper");
                 let node = runtime.buffer_node(*node).expect("a node");
                 let is = runtime.node_position(node);

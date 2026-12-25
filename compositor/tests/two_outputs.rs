@@ -114,7 +114,8 @@ fn windows_follow_their_output_that_is_moved() {
 /// with the output it is on, also where the title bar of a window would be out of reach, and is
 /// brought in if that is smaller. One that has another size since it was shown keeps that.
 // Mutation checks: do not have them follow; go by the output for all; take the first window up
-// only; do not tell the client.
+// only; do not tell the client; give it the size that it was shown with; have what is at the
+// edge brought in like a window; never bring it in.
 #[test]
 fn x11_menus_follow_their_window_when_its_output_is_moved() {
     let _x11_guard = x11_test_guard();
@@ -327,25 +328,102 @@ fn a_click_right_after_the_outputs_moved_is_where_the_pointer_is() {
     }
 }
 
-/// The pointer stays where it is on its output when that moves.
-// Mutation check: leave it where it is in the layout.
+/// The pointer stays where it is on its output when that moves, whichever of them does and
+/// although another one is where it was, or as near as it can if that is smaller. The bar is
+/// told where it is.
+// Mutation checks: leave it where it is in the layout; take the output that it is on once
+// wlroots has moved it; go by the size that the output has by then; do not keep it on one that
+// is smaller; do not tell where it is.
 #[test]
 fn the_pointer_follows_its_output() {
     let comp = spawn();
     let outputs = OutputManagerClient::outputs(&comp.socket);
-    let right = outputs.iter().find(|output| output.position == (1280, 0));
-    let right = &right.expect("they are in a row").name;
+    let at = |place| outputs.iter().find(|output| output.position == place);
+    let left = &at((0, 0)).expect("they are in a row").name;
+    let right = &at((1280, 0)).expect("they are in a row").name;
     let mut pointer = VirtualPointerClient::spawn(&comp.socket);
-    pointer.motion_absolute(300.0, 200.0, 2560, 720);
-    pointer.frame();
-    pointer.pump();
-    comp.settle();
-    assert_eq!(comp.cursor_position(), (300.0, 200.0));
+    let mut go = |(x, y): (i32, i32), (width, height)| {
+        pointer.motion_absolute(f64::from(x), f64::from(y), width, height);
+        pointer.frame();
+        pointer.pump();
+        comp.settle();
+        assert_eq!(comp.cursor_position(), (f64::from(x), f64::from(y)));
+    };
+    let is_at = |(x, y): (i32, i32), case: &str| {
+        comp.settle();
+        let is = comp.cursor_position();
+        assert_eq!(is, (f64::from(x), f64::from(y)), "{case}");
+        assert_eq!(comp.snapshot().cursor_pos, Some((x, y)), "{case}: told");
+    };
+    let apply = |name: &str, change| OutputManagerClient::apply(&comp.socket, name, change);
+    let (row, column) = ((2560, 720), (1280, 1440));
     // The other one goes above it, and back to its side.
-    OutputManagerClient::apply(&comp.socket, right, OutputChange::Move(0, -720));
-    assert_eq!(comp.cursor_position(), (300.0, 920.0));
-    OutputManagerClient::apply(&comp.socket, right, OutputChange::Move(1280, 720));
-    assert_eq!(comp.cursor_position(), (300.0, 200.0));
+    go((300, 200), row);
+    apply(right, OutputChange::Move(0, -720));
+    is_at((300, 920), "the other one goes above");
+    apply(right, OutputChange::Move(1280, 720));
+    is_at((300, 200), "and back");
+    // Its own one goes above the other, and back.
+    go((1580, 200), row);
+    apply(right, OutputChange::Move(0, -720));
+    is_at((300, 200), "its own goes above");
+    go((310, 210), column);
+    apply(right, OutputChange::Move(1280, 720));
+    is_at((1590, 210), "its own goes back");
+    // They change places.
+    let swap = |left_x, right_x| {
+        let places = [(&**left, (left_x, 0)), (&**right, (right_x, 0))];
+        OutputManagerClient::insist(&comp.socket, &places);
+    };
+    swap(1280, 0);
+    is_at((310, 210), "a swap");
+    swap(0, 1280);
+    is_at((1590, 210), "a swap back");
+    // The other one gets smaller, and then its own.
+    apply(left, OutputChange::Scale(2.0));
+    is_at((950, 210), "the left one is smaller");
+    apply(left, OutputChange::Scale(1.0));
+    go((1100, 500), row);
+    apply(left, OutputChange::Scale(2.0));
+    is_at((639, 359), "its own is smaller");
+    apply(left, OutputChange::Scale(1.0));
+    is_at((639, 359), "its own is as large as before");
+}
+
+/// One that is switched on goes to where it was if nobody says where, and to 0,0 if a client
+/// says so and nothing is there. A client may say that because it was not told of a place, so
+/// it does not count if another one is there.
+// Mutation checks: ignore 0,0 whenever nothing else moves; never ignore it.
+#[test]
+fn an_output_that_is_switched_on_goes_to_a_free_origin() {
+    icedtea_harness::OUTPUTS.store(4, std::sync::atomic::Ordering::Relaxed);
+    let comp = Compositor::spawn();
+    let outputs = || {
+        let mut all = OutputManagerClient::outputs(&comp.socket);
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
+    };
+    let names: Vec<String> = outputs().into_iter().map(|output| output.name).collect();
+    let places = || -> Vec<_> { outputs().iter().map(|output| output.position).collect() };
+    let have = |to: [(i32, i32); 4]| {
+        let all: Vec<(&str, (i32, i32))> = names.iter().map(|name| &**name).zip(to).collect();
+        OutputManagerClient::insist(&comp.socket, &all);
+        assert_eq!(places(), to);
+    };
+    let last = |change| OutputManagerClient::apply(&comp.socket, &names[3], change);
+    let corner = [(1280, 0), (0, 720), (1280, 720), (2560, 720)];
+    have(corner);
+    last(OutputChange::Disable);
+    last(OutputChange::Enable);
+    assert_eq!(places(), corner, "nobody says where");
+    last(OutputChange::Disable);
+    last(OutputChange::EnableAt(0, 0));
+    assert_eq!(places(), [(1280, 0), (0, 720), (1280, 720), (0, 0)], "free");
+    let row = [(0, 0), (1280, 0), (2560, 0), (3840, 0)];
+    have(row);
+    last(OutputChange::Disable);
+    last(OutputChange::EnableAt(0, 0));
+    assert_eq!(places(), row, "taken");
 }
 
 /// Nothing is shown on an output that is disabled, so the pointer does not get there, and
