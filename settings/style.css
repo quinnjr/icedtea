@@ -102,8 +102,7 @@
     margin: 0;
 }
 
-#content dropdown popover listview > row.activatable,
-#content dropdown popover listview > row.activatable:selected:hover {
+#content dropdown popover listview > row.activatable {
     min-height: 30px;
     padding: 0 12px;
     border-left: 3px solid transparent;

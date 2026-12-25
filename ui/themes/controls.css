@@ -238,7 +238,7 @@ switch:disabled > image {
 }
 
 switch:disabled > slider {
-    background-color: @line;
+    background-color: @text_disabled;
 }
 
 /* The focus, after the states it goes with. */

@@ -179,7 +179,8 @@ mod tests {
 
     /// The marks that tell which one it is can be seen on what they are on: at the page that is
     /// shown, the entry of a list that is set, the mode and the colour that are chosen.
-    // Mutation check: have any of them be `line`.
+    // Mutation checks: have any of them be `line`; have the rows of a list under the pointer be
+    // without a border.
     #[test]
     fn what_is_chosen_can_be_seen_in_both_modes() {
         use icedtea_ui::css::computed::{ComputedStyle, ResolveEnv};
@@ -187,11 +188,14 @@ mod tests {
         use icedtea_ui::css::select::MatchCx;
         use icedtea_ui::css::value::Rgba;
         let surfaces = ["window_bg", "sidebar_bg", "raised_bg", "control_active_bg"];
+        let under_the_pointer =
+            PseudoStates::CHECKED | PseudoStates::SELECTED | PseudoStates::HOVER;
         for scheme in ColorScheme::ALL {
             let sheet = sheet_in(ThemeEnv::default(), scheme, &Palette::default());
             for (name, class, state, on) in [
                 ("row", "", PseudoStates::SELECTED, &surfaces[1..2]),
                 ("row", "activatable", PseudoStates::CHECKED, &surfaces[2..]),
+                ("row", "activatable", under_the_pointer, &surfaces[2..]),
                 ("button", "pick", PseudoStates::empty(), &surfaces[..1]),
                 ("button", "dot", PseudoStates::empty(), &surfaces[..1]),
                 ("button", "swatch", PseudoStates::empty(), &surfaces[..1]),
@@ -239,6 +243,39 @@ mod tests {
                         .map(|c| f32::from(c) / 255.0);
                     let ratio = mark.contrast_on(Rgba { r, g, b, a: 1.0 });
                     assert!(ratio >= 3.0, "{scheme:?} {name} {class} on {on}: {ratio}");
+                }
+            }
+        }
+    }
+
+    /// Which way a switch is can be seen though it cannot be moved now, on a page and on a card.
+    // Mutation check: have the knob be `line`.
+    #[test]
+    fn a_switch_that_is_disabled_says_which_way_it_is() {
+        use icedtea_ui::css::computed::{ComputedStyle, ResolveEnv};
+        use icedtea_ui::css::node::{Node, PseudoStates};
+        use icedtea_ui::css::registry::Prop;
+        use icedtea_ui::css::select::MatchCx;
+        use icedtea_ui::css::value::Rgba;
+        for scheme in ColorScheme::ALL {
+            let sheet = sheet_in(ThemeEnv::default(), scheme, &Palette::default());
+            for state in [PseudoStates::empty(), PseudoStates::CHECKED] {
+                let (switch, knob) = (Node::new("switch"), Node::new("slider"));
+                switch.append_child(&knob);
+                switch.set_states(state | PseudoStates::DISABLED);
+                let env = ResolveEnv::default();
+                let of = |node: &Node| {
+                    let style =
+                        ComputedStyle::resolve(&sheet, node, None, &env, &mut MatchCx::new());
+                    style.get::<Rgba>(Prop::BackgroundColor)
+                };
+                assert_eq!(of(&switch).a, 0.0, "what is behind it is seen");
+                for on in ["window_bg", "raised_bg"] {
+                    let [r, g, b] = icedtea_registry_schema::theme::channels(scheme.token(on))
+                        .expect("a colour")
+                        .map(|c| f32::from(c) / 255.0);
+                    let ratio = of(&knob).contrast_on(Rgba { r, g, b, a: 1.0 });
+                    assert!(ratio >= 3.0, "{scheme:?} {state:?} on {on}: {ratio}");
                 }
             }
         }
