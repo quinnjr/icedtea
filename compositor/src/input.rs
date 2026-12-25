@@ -502,6 +502,11 @@ impl ResizeMachine {
         Some((self.window_id?, self.start_geometry))
     }
 
+    /// The edges that it is resized by, none without a resize.
+    pub fn edges(&self) -> ResizeEdges {
+        self.edges
+    }
+
     /// The geometry the window should have with the pointer at `pointer`,
     /// clamped to [`MIN_WINDOW_SIZE`] and to what its client allows. `None` when no resize is in progress.
     pub fn geometry_for(&self, pointer: (i32, i32)) -> Option<Rectangle> {

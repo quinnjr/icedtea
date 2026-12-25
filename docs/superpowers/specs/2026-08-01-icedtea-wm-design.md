@@ -144,6 +144,7 @@ session bus (per-user, started by systemd); the interface is
 - `WorkspaceList(workspaces)` — rename/add/remove.
 - `AltTabState(active, entries, index)` — shell renders the switcher while the
   compositor holds the Alt+Tab key.
+- `StartMenuRequested` — the shortcut for the start menu was used.
 - `ConfigReloaded(appearance)` — theme colors, bar geometry, fonts.
 
 ### Compositor-side bridge
@@ -210,6 +211,30 @@ raise. A click on the title bar, a drag by it and the taskbar entry raise in
 any case. Pointer drag on an SSD title bar moves a window. Alt+Tab held cycles
 focus compositor-side; the shell renders the switcher; on release focus
 commits, and the chosen window is raised in any case.
+
+A window with our title bar is resized by its edges and corners. The grips are
+6 px wide and lie outside of the frame, so that they take nothing from the
+client; a corner reaches 16 px along either side. The cursor shows which way an
+edge goes, before it is pressed and until it is let go of. A press on one
+focuses and raises the window, no client hears of it, and Escape has the window
+as it was. What is above an edge wins over it: another window, the bar, a menu.
+A window that draws its own decorations has its own edges.
+
+- A maximized or fullscreen window has no edges to take, and a snapped one only
+  those that are not at the side of the screen. It floats once it is resized.
+- A window gets no smaller or larger than its client allows
+  (`xdg_toplevel.set_min_size` and `set_max_size`), nor smaller than
+  `MIN_WINDOW_SIZE`. A width or a height that is fixed has no edge to take. What
+  X11 clients say of their size is not known: `wlr` does not expose it.
+- A client may take another size than it is asked to. The frame goes by what it
+  draws, and the edges that were not taken stay where they are, until the client
+  has answered the resize or something else has placed the window. The title bar
+  does not leave the screen for that.
+- A touch on an edge does nothing yet: `wlr` does not say where a touch was.
+
+Shortcuts act on the press of their key. A modifier that has an action of its
+own (Super opens the start menu) acts on its release, and only if nothing else
+happened since its press: no other key or button, no wheel, no touch.
 
 ### Edge snapping
 
