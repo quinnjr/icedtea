@@ -1579,7 +1579,7 @@ fn run_surface(bridge: &Bridge) {
     let view = NotifView::new(cmds)
         .with_kept(bridge.kept())
         .with_icons(bridge.icons());
-    crate::style::on_change(move || look_tx.send(NotifMsg::LookChanged).is_ok());
+    let _listening = crate::style::on_change(move || drop(look_tx.send(NotifMsg::LookChanged)));
     let mut app = build_app(view, inbox, move |laid| {
         let _ = to_self.send(NotifMsg::Laid(laid));
     })

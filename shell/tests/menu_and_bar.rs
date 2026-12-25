@@ -19,7 +19,7 @@ use icedtea_ui::view::Inbox;
 
 /// The bar looks up again which apps its pins are when a menu opens and when it has closed, as
 /// some may be installed or gone.
-// Mutation checks: leave out either.
+// Mutation checks: leave out either; never drop the menu's `Listening`.
 #[test]
 fn the_bar_looks_its_pins_up_as_a_menu_opens_and_closes() {
     let Some(bus) = private_bus::spawn() else {
@@ -70,4 +70,23 @@ fn the_bar_looks_its_pins_up_as_a_menu_opens_and_closes() {
     assert_eq!(looks(), (1, false), "it opens");
     ctl.send(LauncherCtl::Close).expect("it goes on");
     assert_eq!(looks(), (1, true), "it closes");
+
+    // What a menu has open goes with it. There may be a little more for a moment.
+    let open = || std::fs::read_dir("/proc/self/fd").expect("proc").count();
+    let had = open();
+    for number in 2..10 {
+        ctl.send(LauncherCtl::Open(number)).expect("it goes on");
+        looks();
+        ctl.send(LauncherCtl::Close).expect("it goes on");
+        looks();
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while open() > had && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        open() <= had,
+        "{} descriptors, and {had} after one menu",
+        open()
+    );
 }

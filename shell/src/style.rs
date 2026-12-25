@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use icedtea_registry_schema::{Appearance, ColorScheme, Palette};
 use icedtea_ui::app::append_tokens;
@@ -38,17 +38,20 @@ impl From<&Appearance> for Look {
     }
 }
 
-/// Tells a window that there is another look, until it is gone.
-type Listener = Box<dyn Fn() -> bool + Send>;
+/// Tells a window that there is another look.
+type Listener = Arc<dyn Fn() + Send + Sync>;
 
 struct Shared {
     look: Option<Look>,
-    listeners: Vec<Listener>,
+    /// By the number of their [`Listening`].
+    listeners: Vec<(u64, Listener)>,
+    next: u64,
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     look: None,
     listeners: Vec::new(),
+    next: 0,
 });
 
 fn shared() -> MutexGuard<'static, Shared> {
@@ -63,23 +66,42 @@ pub fn look() -> Look {
 
 /// Have the shell look like `look`. Every window that listens is told if that is something new.
 pub fn set_look(look: Look) {
-    let mut listeners = {
+    let listeners = {
         let mut shared = shared();
         if shared.look.as_ref() == Some(&look) {
             return;
         }
         shared.look = Some(look);
-        std::mem::take(&mut shared.listeners)
+        shared.listeners.clone()
     };
     // Not under the lock: they may ask for the look.
-    listeners.retain(|tell| tell());
-    shared().listeners.append(&mut listeners);
+    for (_, tell) in listeners {
+        tell();
+    }
 }
 
-/// Call `tell` whenever the look has changed, until it returns `false`: whoever it told is gone.
-/// It must not block.
-pub fn on_change(tell: impl Fn() -> bool + Send + 'static) {
-    shared().listeners.push(Box::new(tell));
+/// Is told of another look for as long as it is there: see [`on_change`].
+#[must_use = "nothing is told any more once it is dropped"]
+pub struct Listening(u64);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        // What it holds is dropped after the lock is let go of.
+        let _gone = {
+            let mut shared = shared();
+            let at = shared.listeners.iter().position(|(id, _)| *id == self.0);
+            at.map(|at| shared.listeners.swap_remove(at))
+        };
+    }
+}
+
+/// Call `tell` whenever the look has changed. It must not block.
+pub fn on_change(tell: impl Fn() + Send + Sync + 'static) -> Listening {
+    let mut shared = shared();
+    let id = shared.next;
+    shared.next += 1;
+    shared.listeners.push((id, Arc::new(tell)));
+    Listening(id)
 }
 
 /// The theme `$ICEDTEA_THEME` names, which goes over the user's mode. An unreadable value is
@@ -195,12 +217,17 @@ pub fn follow_settings() {
             )?;
             Ok::<_, icedtea_registry::RegistryError>(registry)
         });
-        let mut apps = crate::apps::Apps::default();
+        let apps = crate::apps::Apps::start();
+        let mut told = None;
         loop {
             let appearance = until_it_works(|| Appearance::load(&registry));
             let look = Look::from(&appearance);
             set_look(look.clone());
-            apps.tell(&look);
+            // Most of what is there to be set has nothing to do with it.
+            if told.as_ref() != Some(&look) {
+                apps.tell(&look);
+                told = Some(look);
+            }
             if changes.recv().is_err() {
                 return;
             }
@@ -263,6 +290,27 @@ pub(crate) mod looks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that is gone is told of nothing, and leaves nothing behind.
+    // Mutation check: leave out `Listening`'s drop.
+    #[test]
+    fn a_listener_ends_with_its_window() {
+        let heard = Arc::new(());
+        let held = Arc::clone(&heard);
+        let listening = on_change(move || {
+            let _ = &held;
+            // It may ask.
+            assert_eq!(look().scheme, ColorScheme::Light);
+        });
+        set_look(Look {
+            scheme: ColorScheme::Light,
+            ..Look::default()
+        });
+        assert_eq!(Arc::strong_count(&heard), 2);
+        drop(listening);
+        assert_eq!(Arc::strong_count(&heard), 1);
+        set_look(Look::default());
+    }
 
     /// Every window has the sheet of the look there is, and the same one until that changes.
     // Mutation check: keep the first; compile it each time.

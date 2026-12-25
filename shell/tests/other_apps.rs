@@ -20,11 +20,13 @@ const WAIT: Duration = Duration::from_secs(20);
 /// Notes what it is asked for. The theme is what the file beside it says.
 const GSETTINGS: &str = r#"#!/bin/sh
 echo "$@" >> "$0.asked"
+if [ -e "$0.hangs" ]; then exec sleep 1000; fi
 if [ "$1" = get ]; then cat "$0.theme"; fi
 "#;
 
 // Mutation checks: say 1 for light; leave out `tell` in `follow_settings`, or the signal; set the
-// theme whatever it is.
+// theme whatever it is; tell of the look each time anything changes; wait for `gsettings` for
+// ever; have the thread that follows the registry wait for it.
 #[test]
 fn other_programs_are_told_of_the_mode() {
     let Some(bus) = private_bus::spawn() else {
@@ -52,7 +54,7 @@ fn other_programs_are_told_of_the_mode() {
     let _daemon = service::spawn(store, changed, changes).expect("a daemon");
 
     let (tx, looks) = mpsc::channel();
-    style::on_change(move || tx.send(style::look()).is_ok());
+    let _listening = style::on_change(move || drop(tx.send(style::look())));
     style::follow_settings();
 
     let client = Connection::session().expect("the bus");
@@ -118,8 +120,8 @@ fn other_programs_are_told_of_the_mode() {
         wanted("prefer-light", "Adwaita"),
     ]
     .concat();
-    let begun = Instant::now();
     let is_as_wanted = |wanted: &[String]| {
+        let begun = Instant::now();
         while begun.elapsed() < WAIT {
             let asked = std::fs::read_to_string(&asked).unwrap_or_default();
             if asked.lines().eq(wanted) {
@@ -139,6 +141,50 @@ fn other_programs_are_told_of_the_mode() {
     wanted.push(format!("set {schema} color-scheme prefer-dark"));
     wanted.push(format!("get {schema} gtk-theme"));
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
-    std::thread::sleep(Duration::from_millis(200));
+
+    // What does not change the look is not told, and nothing is set again.
+    let height = icedtea_registry_schema::appearance::BAR_HEIGHT;
+    registry.set(height, &Stored::Uint(50)).expect("set");
+    std::thread::sleep(Duration::from_millis(500));
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
+
+    // One that does not end holds up nothing here, and is ended; then only the last wish counts.
+    let hangs = dir.path().join("gsettings.hangs");
+    std::fs::write(&hangs, "").expect("a file");
+    let begun = Instant::now();
+    looks.try_iter().for_each(drop);
+    for (mode, scheme) in [
+        (&light, ColorScheme::Light),
+        (&dark, ColorScheme::Dark),
+        (&light, ColorScheme::Light),
+        (&dark, ColorScheme::Dark),
+        (&light, ColorScheme::Light),
+    ] {
+        registry.set(appearance::COLOR_SCHEME, mode).expect("set");
+        let look = looks.recv_timeout(WAIT).expect("a look");
+        assert_eq!(look.scheme, scheme);
+    }
+    assert!(begun.elapsed() < Duration::from_secs(5), "it waited");
+    wanted.push(format!("set {schema} color-scheme prefer-light"));
+    assert!(is_as_wanted(&wanted), "{:?}", asked_for());
+    std::fs::remove_file(&hangs).expect("it goes on");
+    wanted.push(format!("set {schema} color-scheme prefer-light"));
+    wanted.push(format!("get {schema} gtk-theme"));
+    assert!(is_as_wanted(&wanted), "{:?}", asked_for());
+    let me = std::process::id().to_string();
+    let left = || -> Vec<String> {
+        let all = std::fs::read_dir("/proc").expect("proc").flatten();
+        let mine = all.filter_map(|entry| {
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let (name, rest) = stat.rsplit_once(')')?;
+            let is_mine = rest.split_whitespace().nth(1) == Some(&*me);
+            (is_mine && !name.contains("dbus-daemon")).then(|| name.to_string())
+        });
+        mine.collect()
+    };
+    let begun = Instant::now();
+    while !left().is_empty() {
+        assert!(begun.elapsed() < WAIT, "not waited for: {:?}", left());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

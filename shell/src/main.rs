@@ -203,7 +203,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (inbox, tx) = Inbox::<Msg>::new()?;
     let width_tx = tx.clone();
     let look_tx = tx.clone();
-    style::on_change(move || look_tx.send(Msg::LookChanged).is_ok());
+    let _listening = style::on_change(move || drop(look_tx.send(Msg::LookChanged)));
     style::follow_settings();
     if let Some(late) = late {
         std::thread::spawn(move || {

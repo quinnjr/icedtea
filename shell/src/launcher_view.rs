@@ -3468,7 +3468,7 @@ fn run_surface(
     let menu_pending = Rc::clone(&model.menu_pending);
     let frame_tx = inbox.sender();
     let look_tx = inbox.sender();
-    crate::style::on_change(move || look_tx.send(LauncherMsg::LookChanged).is_ok());
+    let _listening = crate::style::on_change(move || drop(look_tx.send(LauncherMsg::LookChanged)));
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_sheet_from(crate::style::following(crate::style::For::Panel))
         .with_inbox(inbox)

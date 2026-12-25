@@ -10,7 +10,9 @@
 //!   other the user has chosen that.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use icedtea_registry_schema::theme::channels;
 use icedtea_registry_schema::{ColorScheme, Palette};
@@ -19,6 +21,7 @@ use zbus::blocking::connection::Builder;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
+use crate::bus_link::{CALL_TIMEOUT, next_pause};
 use crate::style::Look;
 
 /// The portal's name for a backend of this desktop.
@@ -96,70 +99,176 @@ impl Portal {
     }
 }
 
-/// Tells the other programs.
-#[derive(Default)]
+/// Tells the other programs, each kind on a thread of its own: neither the bus nor `gsettings`
+/// may hold up what the shell itself looks like.
 pub struct Apps {
-    bus: Option<Connection>,
+    portal: Sender<News>,
+    gsettings: Option<Sender<ColorScheme>>,
+}
+
+/// What the portal's thread is woken for.
+enum News {
+    Look(Look),
+    /// The connection is gone.
+    Closed,
 }
 
 impl Apps {
-    /// Tell them of `look`, those that ask from now on and those that are running.
-    pub fn tell(&mut self, look: &Look) {
-        if let Err(err) = self.tell_portal(look) {
-            tracing::warn!(%err, "programs that ask the portal do not hear of the mode");
-            self.bus = None;
-        }
-        if std::env::var_os(SETS_GSETTINGS).is_some() {
-            set_gsettings(look.scheme);
-        }
+    #[must_use]
+    pub fn start() -> Self {
+        let (portal, news) = mpsc::channel();
+        let closed = portal.clone();
+        spawn("look-portal", move || keep_portal(&news, &closed));
+        let gsettings = std::env::var_os(SETS_GSETTINGS).map(|_| {
+            let (tx, wishes) = mpsc::channel();
+            spawn("look-gsettings", move || keep_gsettings(&wishes));
+            tx
+        });
+        Apps { portal, gsettings }
     }
 
-    fn tell_portal(&mut self, look: &Look) -> zbus::Result<()> {
-        let bus = self.bus.take().filter(|bus| !bus.inner().is_closed());
-        let Some(bus) = bus else {
-            let portal = Portal { look: look.clone() };
-            let bus = Builder::session()?.serve_at(PATH, portal)?.name(NAME)?;
-            self.bus = Some(bus.build()?);
-            return Ok(());
+    /// Tell them of `look`, those that ask from now on and those that are running. It does not
+    /// wait for that.
+    pub fn tell(&self, look: &Look) {
+        let _ = self.portal.send(News::Look(look.clone()));
+        if let Some(gsettings) = &self.gsettings {
+            let _ = gsettings.send(look.scheme);
+        }
+    }
+}
+
+fn spawn(name: &str, body: impl FnOnce() + Send + 'static) {
+    if let Err(err) = std::thread::Builder::new().name(name.into()).spawn(body) {
+        tracing::warn!(%err, name, "other programs do not hear of the mode");
+    }
+}
+
+/// Have the backend on the bus say the last look there is news of, and be there again when the
+/// bus is.
+fn keep_portal(news: &Receiver<News>, closed: &Sender<News>) {
+    let mut look = None;
+    let mut bus: Option<Connection> = None;
+    let mut pause = Duration::ZERO;
+    loop {
+        // Without a connection there is nothing to wait on: it tries again.
+        let first = match pause {
+            Duration::ZERO => news.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            _ => news.recv_timeout(pause),
         };
-        let portal = bus.object_server().interface::<_, Portal>(PATH)?;
-        let had = values(&std::mem::replace(&mut portal.get_mut().look, look.clone()));
-        for (had, (key, value)) in had.into_iter().zip(values(look)) {
-            if had.1 != value {
-                let told = Portal::setting_changed(portal.signal_emitter(), NAMESPACE, key, value);
-                zbus::block_on(told)?;
+        if matches!(first, Err(RecvTimeoutError::Disconnected)) {
+            return;
+        }
+        for one in first.into_iter().chain(news.try_iter()) {
+            if let News::Look(one) = one {
+                look = Some(one);
             }
         }
-        self.bus = Some(bus);
-        Ok(())
+        let Some(look) = &look else {
+            continue;
+        };
+        match tell_portal(&mut bus, look, closed) {
+            Ok(()) => pause = Duration::ZERO,
+            Err(err) => {
+                if pause.is_zero() {
+                    tracing::warn!(%err, "programs that ask the portal do not hear of the mode");
+                }
+                if let Some(bus) = bus.take() {
+                    let _ = bus.close();
+                }
+                pause = next_pause(pause);
+            }
+        }
+    }
+}
+
+fn tell_portal(
+    bus: &mut Option<Connection>,
+    look: &Look,
+    closed: &Sender<News>,
+) -> zbus::Result<()> {
+    let there = bus.take().filter(|bus| !bus.is_closed());
+    let is_new = there.is_none();
+    let bus = match there {
+        Some(there) => bus.insert(there),
+        None => {
+            let portal = Portal { look: look.clone() };
+            let builder = Builder::session()?.method_timeout(CALL_TIMEOUT);
+            let there = builder.serve_at(PATH, portal)?.name(NAME)?.build()?;
+            let (watched, closed) = (there.clone(), closed.clone());
+            spawn("look-bus", move || {
+                watched.closed();
+                let _ = closed.send(News::Closed);
+            });
+            bus.insert(there)
+        }
+    };
+    let portal = bus.object_server().interface::<_, Portal>(PATH)?;
+    let had = values(&std::mem::replace(&mut portal.get_mut().look, look.clone()));
+    for (had, (key, value)) in had.into_iter().zip(values(look)) {
+        // The portal may have been there before this, and asked in vain.
+        if is_new || had.1 != value {
+            let told = Portal::setting_changed(portal.signal_emitter(), NAMESPACE, key, value);
+            zbus::block_on(told)?;
+        }
+    }
+    Ok(())
+}
+
+/// Set GNOME's settings to the last of `wishes`, unless they are there.
+fn keep_gsettings(wishes: &Receiver<ColorScheme>) {
+    let mut is_set = None;
+    while let Ok(wish) = wishes.recv() {
+        let wish = wishes.try_iter().last().unwrap_or(wish);
+        if is_set == Some(wish) {
+            continue;
+        }
+        is_set = match set_gsettings(wish) {
+            Ok(()) => Some(wish),
+            Err(err) => {
+                tracing::warn!(err, "GTK programs do not hear of the mode");
+                None
+            }
+        };
     }
 }
 
 /// `gsettings` is part of GLib, and what it writes every GTK program is told of.
-fn set_gsettings(scheme: ColorScheme) {
+fn set_gsettings(scheme: ColorScheme) -> Result<(), String> {
     const SCHEMA: &str = "org.gnome.desktop.interface";
-    let run = |args: &[&str]| -> Result<String, String> {
-        let output = Command::new("gsettings").args(args).output();
-        let output = output.map_err(|err| err.to_string())?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-        } else {
-            let said = String::from_utf8_lossy(&output.stderr);
-            Err(said.trim().to_string())
-        }
-    };
     let (wanted, theme) = match scheme {
         ColorScheme::Dark => ("prefer-dark", "Adwaita-dark"),
         ColorScheme::Light => ("prefer-light", "Adwaita"),
     };
-    let set = run(&["set", SCHEMA, "color-scheme", wanted]).and_then(|_| {
-        let had = run(&["get", SCHEMA, "gtk-theme"])?;
-        match had.trim_matches('\'') {
-            "Adwaita" | "Adwaita-dark" => run(&["set", SCHEMA, "gtk-theme", theme]),
-            _ => Ok(had),
-        }
-    });
-    if let Err(err) = set {
-        tracing::warn!(err, "GTK programs do not hear of the mode");
+    gsettings(&["set", SCHEMA, "color-scheme", wanted])?;
+    let had = gsettings(&["get", SCHEMA, "gtk-theme"])?;
+    if matches!(had.trim_matches('\''), "Adwaita" | "Adwaita-dark") {
+        gsettings(&["set", SCHEMA, "gtk-theme", theme])?;
     }
+    Ok(())
+}
+
+/// What `gsettings` says, which has to be done within [`CALL_TIMEOUT`]: it waits for a service.
+fn gsettings(args: &[&str]) -> Result<String, String> {
+    const LOOK_AGAIN: Duration = Duration::from_millis(20);
+    let mut command = Command::new("gsettings");
+    command.args(args).stdin(Stdio::null());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|err| err.to_string())?;
+    let begun = Instant::now();
+    // It says a line at most, for which nobody has to read along.
+    while child.try_wait().map_err(|err| err.to_string())?.is_none() {
+        if begun.elapsed() > CALL_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("gsettings does not end".to_string());
+        }
+        std::thread::sleep(LOOK_AGAIN);
+    }
+    let output = child.wait_with_output().map_err(|err| err.to_string())?;
+    let (of, is_well) = match output.status.success() {
+        true => (output.stdout, true),
+        false => (output.stderr, false),
+    };
+    let said = String::from_utf8_lossy(&of).trim().to_string();
+    if is_well { Ok(said) } else { Err(said) }
 }
