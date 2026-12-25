@@ -71,13 +71,15 @@ fn other_programs_are_told_of_the_mode() {
     assert_eq!(*scheme, Value::from(1_u32), "dark");
     assert!(read("font").is_err());
 
-    let mut signals = portal.receive_signal("SettingChanged").expect("a match");
+    let incoming = portal.receive_signal("SettingChanged").expect("a match");
+    let (tx, signals) = mpsc::channel();
+    std::thread::spawn(move || incoming.for_each(|signal| drop(tx.send(signal))));
     let registry = Registry::connect().expect("the registry");
     let light = Stored::Str("light".to_string());
     registry.set(appearance::COLOR_SCHEME, &light).expect("set");
     let mut told = HashMap::new();
     for _ in 0..2 {
-        let signal = signals.next().expect("a signal");
+        let signal = signals.recv_timeout(WAIT).expect("a signal");
         let body = signal.body();
         let (namespace, key, value): (String, String, Value<'_>) =
             body.deserialize().expect("three things");
@@ -134,7 +136,6 @@ fn other_programs_are_told_of_the_mode() {
     std::fs::write(&theme, "'Other'\n").expect("a theme");
     let dark = Stored::Str("dark".to_string());
     registry.set(appearance::COLOR_SCHEME, &dark).expect("set");
-    let _ = signals.next();
     wanted.push(format!("set {schema} color-scheme prefer-dark"));
     wanted.push(format!("get {schema} gtk-theme"));
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
