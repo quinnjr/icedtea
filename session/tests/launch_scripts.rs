@@ -684,17 +684,18 @@ fn a_link_to_nowhere_is_a_folder_of_the_user() {
     assert!(file.contains("XDG_MUSIC_DIR=\"$HOME/Music\"\n"), "{file}");
 }
 
-/// The unit stops it after a while.
-// Mutation check: have only the trap for EXIT.
+/// The unit stops it after a while, and kills it if it hangs in a look at a folder.
+// Mutation checks: have only the trap for EXIT; make the new file before the folders.
 #[test]
 fn nothing_is_left_behind_when_it_is_stopped() {
-    let home = Home::new();
-    fs::create_dir(home.path("home/.config")).expect("a dir");
-    home.replace("mkdir", "kill -TERM \"$PPID\"");
-    assert!(!home.login());
-    assert_eq!(home.now(), (Vec::new(), None));
-    let config = fs::read_dir(home.path("home/.config")).expect("a dir");
-    assert_eq!(config.count(), 0);
+    for (tool, signal) in [("mkdir", "KILL"), ("mv", "TERM")] {
+        let home = Home::new();
+        fs::create_dir(home.path("home/.config")).expect("a dir");
+        home.replace(tool, &format!("kill -{signal} \"$PPID\""));
+        assert!(!home.login(), "{tool}");
+        let config = fs::read_dir(home.path("home/.config")).expect("a dir");
+        assert_eq!(config.count(), 0, "{tool}");
+    }
 }
 
 /// `enabled` in user-dirs.conf, of the system and of the user, who has the last word.

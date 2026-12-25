@@ -100,6 +100,19 @@ esac
 
 # Only for the user, if it is made here. Others make it at the first login as well.
 [ -d "$config" ] || mkdir -p -m 0700 "$config"
+lines=
+# The user-dirs.defaults of xdg-user-dirs 0.20.
+for folder in DESKTOP=Desktop DOWNLOAD=Downloads TEMPLATES=Templates PUBLICSHARE=Public \
+  DOCUMENTS=Documents MUSIC=Music PICTURES=Pictures VIDEOS=Videos PROJECTS=Projects; do
+  name=${folder#*=}
+  # It may be a link to a disk that is not mounted yet. Something else may have the name, or
+  # somebody else make it just now.
+  if [ -L "$HOME/$name" ] || [ -d "$HOME/$name" ] || mkdir "$HOME/$name" || [ -d "$HOME/$name" ]; then
+    lines="${lines}XDG_${folder%%=*}_DIR=\"\$HOME/$name\"
+"
+  fi
+done
+# Only now, as a look at a folder may hang until this is killed, and the new file would stay.
 new=
 trap 'rm -f "$new"' EXIT
 # Not every shell does that when it is stopped.
@@ -108,17 +121,8 @@ new=$(mktemp "$config/user-dirs.dirs.XXXXXX")
 {
   echo '# Written by icedtea-user-dirs, as xdg-user-dirs is not installed.'
   echo '# A folder is "$HOME/name" or an absolute path. "$HOME/" switches it off.'
+  printf '%s' "$lines"
 } >"$new"
-# The user-dirs.defaults of xdg-user-dirs 0.20.
-for folder in DESKTOP=Desktop DOWNLOAD=Downloads TEMPLATES=Templates PUBLICSHARE=Public \
-  DOCUMENTS=Documents MUSIC=Music PICTURES=Pictures VIDEOS=Videos PROJECTS=Projects; do
-  name=${folder#*=}
-  # It may be a link to a disk that is not mounted yet. Something else may have the name, or
-  # somebody else make it just now.
-  if [ -L "$HOME/$name" ] || [ -d "$HOME/$name" ] || mkdir "$HOME/$name" || [ -d "$HOME/$name" ]; then
-    echo "XDG_${folder%%=*}_DIR=\"\$HOME/$name\"" >>"$new"
-  fi
-done
 # Not over one that somebody else has written meanwhile.
 mv -n "$new" "$dirs" || :
 if [ -e "$new" ]; then
