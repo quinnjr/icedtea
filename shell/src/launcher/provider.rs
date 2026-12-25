@@ -583,6 +583,10 @@ mod tests {
             ("behavior", "Windows"),
             ("Keybindings", "Shortcuts"),
             ("wallpaper", "Appearance"),
+            ("dark", "Appearance"),
+            ("light", "Appearance"),
+            ("mode", "Appearance"),
+            ("theme", "Appearance"),
             ("monitor", "Displays"),
         ] {
             let found = SettingsProvider.search(query);

@@ -47,7 +47,17 @@ pub const SETTINGS_PAGES: &[SettingsPage] = &[
         name: "appearance",
         title: "Appearance",
         icon: "preferences-desktop-appearance-symbolic",
-        keywords: &["accent", "colours", "colors", "wallpaper", "taskbar"],
+        keywords: &[
+            "accent",
+            "colours",
+            "colors",
+            "dark",
+            "light",
+            "mode",
+            "theme",
+            "wallpaper",
+            "taskbar",
+        ],
     },
     SettingsPage {
         name: "behavior",
