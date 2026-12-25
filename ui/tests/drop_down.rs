@@ -30,6 +30,7 @@ const SHEET: &str = "
     popover { margin-top: 6px; }
     contents { background-color: rgb(0, 0, 255); border: 1px solid rgb(0, 0, 255); }
     row { min-height: 20px; color: transparent; }
+    row:checked { background-color: rgb(255, 255, 0); }
     row:selected { background-color: rgb(255, 0, 0); }";
 
 #[derive(Clone, Copy)]
@@ -431,4 +432,18 @@ fn the_button_says_what_is_selected() {
         let seen = button(page, &[&[open(page)][..], &keys].concat());
         assert!(seen == with(then), "{instead:?}");
     }
+}
+
+/// The row of what is selected is marked, wherever the keyboard goes.
+// Mutation checks: mark none; mark the one that the keyboard is at.
+#[test]
+fn the_selected_row_is_marked() {
+    let page = Page {
+        selected: 1,
+        ..PAGE
+    };
+    let seen = run(page, &[open(page), Key(keysyms::KEY_Down)]);
+    let list = seen.list().expect("open");
+    let rows = [0.0, 1.0, 2.0].map(|at| seen.color(list.0 + 20.0, list.1 + 11.0 + 20.0 * at));
+    assert_eq!(rows, [(0, 0, 255), (255, 255, 0), (255, 0, 0)]);
 }
