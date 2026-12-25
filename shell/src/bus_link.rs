@@ -601,9 +601,10 @@ mod tests {
         link.command("lost", |line| line.call("org.example", "Do", &()).map(drop));
         assert_eq!(settle(), [true]);
         link.command("refused", |_| {
-            let name = "org.example.Refused".try_into().expect("a valid name");
-            let msg = signal(None, "Any").build(&()).expect("builds");
-            Err(zbus::Error::MethodError(name, None, msg))
+            let call = Message::method_call("/", "Do").build(&()).expect("builds");
+            let name = "org.freedesktop.DBus.Error.AccessDenied";
+            let answer = Message::error(&call.header(), name).build(&());
+            Err(zbus::Error::from(answer.expect("builds")))
         });
         assert!(settle().is_empty(), "refused is an answer");
         // One that takes its time, and more behind it than there is room for.

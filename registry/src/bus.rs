@@ -1,12 +1,9 @@
 //! Connections to a bus that nobody waits on for ever.
 
-use std::future::Future;
 use std::io::ErrorKind;
-use std::pin::{Pin, pin};
-use std::task::Poll;
 use std::time::Duration;
 
-use icedtea_bus::Connection;
+use icedtea_bus::{Connection, within};
 use zbus::connection::Builder;
 
 /// How long an answer may take where nothing is held up by waiting for it. Whoever holds
@@ -50,18 +47,6 @@ fn connect_within(
     built.map(Connection::from)
 }
 
-/// What comes of `work`, if it does within `limit`.
-pub fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
-    let mut work = pin!(work);
-    let mut timer = async_io::Timer::after(limit);
-    icedtea_bus::block_on(std::future::poll_fn(|cx| {
-        if let Poll::Ready(done) = work.as_mut().poll(cx) {
-            return Poll::Ready(Some(done));
-        }
-        Pin::new(&mut timer).poll(cx).map(|_| None)
-    }))
-}
-
 /// Whether there was no answer in time. What was asked for may still be done.
 #[must_use]
 pub fn is_timeout(err: &zbus::Error) -> bool {
@@ -73,7 +58,7 @@ mod tests {
     use super::*;
 
     /// A bus that accepts and says nothing.
-    // Mutation check: do not look at the timer.
+    // Mutation check: wait for it without a limit.
     #[test]
     fn a_bus_that_hangs_is_not_waited_for_for_ever() {
         let dir = tempfile::tempdir().expect("a directory");

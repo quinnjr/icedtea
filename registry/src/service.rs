@@ -15,7 +15,7 @@
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
-use icedtea_bus::{Connection, block_on};
+use icedtea_bus::Connection;
 use zbus::interface;
 
 use crate::error::RegistryError;
@@ -251,7 +251,7 @@ impl RegistryIface {
 pub fn is_served() -> zbus::Result<bool> {
     let conn = Connection::session()?;
     let name = zbus::names::BusName::try_from(REGISTRY_BUS_NAME)?;
-    Ok(block_on(async {
+    Ok(conn.wait(async {
         zbus::fdo::DBusProxy::new(conn.inner())
             .await?
             .name_has_owner(name)

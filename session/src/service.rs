@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use icedtea_bus::{Connection, answered, block_on};
+use icedtea_bus::{Connection, answered};
 use icedtea_contract::Expiry;
 use icedtea_registry::bus;
 use zbus::OwnedVariant;
@@ -530,9 +530,9 @@ pub fn claim(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Claim> {
         Err(zbus::Error::NameTaken) => {}
         Err(err) => return Err(err),
     }
-    let bus = block_on(zbus::fdo::DBusProxy::new(conn.inner()))?;
+    let bus = conn.wait(zbus::fdo::DBusProxy::new(conn.inner()))?;
     let owner = bus.get_connection_unix_process_id(SESSION_BUS_NAME.try_into()?);
-    let owner = match block_on(owner) {
+    let owner = match conn.wait(owner) {
         // It is gone again.
         Err(zbus::fdo::Error::NameHasNoOwner(_)) => return Err(zbus::Error::NameTaken),
         owner => owner?,
@@ -790,8 +790,12 @@ mod tests {
         let answer = |name: &'static str, why: Option<&str>| {
             let call = Message::method_call("/", "Suspend");
             let call = call.build(&()).expect("a message");
-            let name = ErrorName::from_static_str_unchecked(name).into();
-            let err = zbus::Error::MethodError(name, why.map(str::to_string), call);
+            let answer = Message::error(&call.header(), name);
+            let answer = match why {
+                Some(why) => answer.build(&why),
+                None => answer.build(&()),
+            };
+            let err = zbus::Error::from(answer.expect("a message"));
             not_done("Suspend", &io::Error::other(err))
         };
         for name in [

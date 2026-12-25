@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
-use icedtea_bus::{Connection, MessageIterator, block_on};
+use icedtea_bus::{Connection, MessageIterator};
 use icedtea_registry::{Registry, RegistryError, bus};
 use icedtea_registry_schema::power::{
     INHIBIT_DELAY_MAX, Policy, backoff, is_damage, own_lock_after,
@@ -169,8 +169,8 @@ fn hold_sleep(
     policy: &Mutex<Option<Power>>,
     delay_max: &mut Duration,
 ) -> zbus::Result<()> {
-    let bus = block_on(DBusProxy::new(system.inner()))?;
-    block_on(
+    let bus = system.wait(DBusProxy::new(system.inner()))?;
+    system.wait(
         bus.add_match_rule(
             MatchRule::builder()
                 .msg_type(message::Type::Signal)
@@ -181,7 +181,7 @@ fn hold_sleep(
         ),
     )?;
     // Whoever restarts logind has it forget who holds it.
-    block_on(
+    system.wait(
         bus.add_match_rule(
             MatchRule::builder()
                 .msg_type(message::Type::Signal)
@@ -199,7 +199,7 @@ fn hold_sleep(
     let mut refusals = 0;
     let mut due = Some(Instant::now() + SILENCE);
     // Anyone may send anything to us, but not in the name of logind.
-    let mut logind = match block_on(bus.get_name_owner(LOGIND.try_into()?)) {
+    let mut logind = match system.wait(bus.get_name_owner(LOGIND.try_into()?)) {
         Ok(owner) => Some(owner.to_string()),
         Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
         Err(err) => return Err(err.into()),

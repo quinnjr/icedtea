@@ -175,7 +175,7 @@ pub const PORTAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The deadline zbus itself puts on every method call this worker makes —
 /// `OpenFile` and the post-timeout `Request.Close`, both of which were
-/// unbounded (zbus 5's `method_timeout` is `None` unless asked for).
+/// unbounded (zbus's `method_timeout` is `None` unless asked for).
 pub const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a `Request.Close` is given to make a merely slow portal answer.

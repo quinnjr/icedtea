@@ -1,6 +1,6 @@
 //! Connections straight from one end to the other, without a bus.
 
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -10,14 +10,15 @@ use zbus::connection::Builder;
 use zbus::object_server::Interface;
 
 const LONG: Duration = Duration::from_secs(10);
+const SHORT: Duration = Duration::from_millis(200);
 const PATH: &str = "/org/icedtea/Test";
 const IFACE: &str = "org.icedtea.Test";
 
-/// Who serves `iface`, and who calls it.
+/// Who serves `iface`, for whom a call may take [`SHORT`], and who calls it.
 fn pair(iface: impl Interface) -> (Connection, Connection) {
     let (ours, theirs) = UnixStream::pair().expect("a pair");
     let server = Builder::unix_stream(ours).server(zbus::Guid::generate());
-    let server = server.p2p().serve_at(PATH, iface);
+    let server = server.p2p().method_timeout(SHORT).serve_at(PATH, iface);
     let server = std::thread::spawn(|| connect(server).expect("a server"));
     let client = Builder::unix_stream(theirs).p2p().method_timeout(LONG);
     let client = connect(client).expect("a client");
@@ -27,6 +28,10 @@ fn pair(iface: impl Interface) -> (Connection, Connection) {
 fn ask(conn: &Connection, member: &str) -> zbus::Result<u32> {
     let reply = conn.call_method(None::<&str>, PATH, Some(IFACE), member, &())?;
     reply.body().deserialize()
+}
+
+fn is_late(answer: zbus::Result<u32>) -> bool {
+    matches!(answer, Err(zbus::Error::InputOutput(err)) if err.kind() == ErrorKind::TimedOut)
 }
 
 struct Answers;
@@ -41,6 +46,11 @@ impl Answers {
     fn passed_on(&self) -> zbus::fdo::Result<u32> {
         let (_server, client) = pair(Answers);
         Ok(ask(&client, "Number")?)
+    }
+
+    /// Asks whoever asks, who cannot be heard until this is over. Returns whether it was given up.
+    fn asks_back(&self, #[zbus(connection)] conn: &zbus::Connection) -> bool {
+        is_late(ask(&Connection::from(conn.clone()), "Number"))
     }
 
     fn refused(&self) -> zbus::fdo::Result<u32> {
@@ -82,6 +92,40 @@ fn a_connection_that_is_held_up_holds_up_no_other() {
     go.send(()).expect("it waits");
     let slow = slow.join().expect("no panic");
     assert_eq!(slow.expect("an answer"), 8);
+}
+
+/// Who answers holds up the connection, and what is asked over it in the meantime takes no longer
+/// for that than it may.
+// Mutation check: leave the limit to zbus.
+#[test]
+fn a_call_has_its_limit_while_another_is_answered() {
+    let (asked, is_asked) = mpsc::channel();
+    let (go, waits) = mpsc::channel();
+    let (server, client) = pair(Hangs(asked, waits.into()));
+    let slow = std::thread::spawn(move || ask(&client, "Number"));
+    is_asked.recv_timeout(LONG).expect("it is asked");
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let late = is_late(ask(&server, "Number"));
+        let _ = tell.send((late, started.elapsed()));
+    });
+    let given_up = told.recv_timeout(LONG / 2);
+    go.send(()).expect("it waits");
+    let (late, took) = given_up.expect("it is given up");
+    assert!(late);
+    assert!(took >= SHORT, "{took:?}");
+    let slow = slow.join().expect("no panic");
+    assert_eq!(slow.expect("an answer"), 8);
+}
+
+// Mutation check: leave the limit to zbus.
+#[test]
+fn who_asks_back_while_it_answers_is_not_held_up_for_ever() {
+    let (_server, client) = pair(Answers);
+    let reply = client.call_method(None::<&str>, PATH, Some(IFACE), "AsksBack", &());
+    let reply = reply.expect("an answer");
+    assert!(reply.body().deserialize::<bool>().expect("a bool"));
 }
 
 /// The other end never says anything, and sees ours go.
@@ -135,50 +179,4 @@ fn an_error_that_is_an_answer_is_told_by_its_name() {
         assert_eq!((said.as_str(), why), (name, None));
     }
     assert!(answered(&zbus::Error::NameTaken).is_none());
-}
-
-/// How many threads there are, and how often they have gone to sleep.
-fn threads() -> (usize, u64) {
-    let tasks = std::fs::read_dir("/proc/self/task").expect("our threads");
-    let sleeps = tasks.filter_map(|task| {
-        // It may have ended.
-        let status = std::fs::read_to_string(task.ok()?.path().join("status")).ok()?;
-        let sleeps = status
-            .lines()
-            .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
-        sleeps?.trim().parse::<u64>().ok()
-    });
-    sleeps.fold((0, 0), |(count, sum), sleeps| (count + 1, sum + sleeps))
-}
-
-fn wait_for_threads(count: usize) {
-    let started = Instant::now();
-    while threads().0 != count {
-        assert!(
-            started.elapsed() < LONG,
-            "{} threads, not {count}",
-            threads().0
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// One thread for each, which sleeps while there is nothing to do and goes with it.
-// Only one test may run in the process, as with nextest.
-#[test]
-fn an_idle_connection_costs_one_thread_that_sleeps() {
-    if std::env::var_os("NEXTEST").is_none() {
-        return;
-    }
-    let before = threads().0;
-    let (server, client) = pair(Answers);
-    assert_eq!(ask(&client, "Number").expect("an answer"), 7);
-    wait_for_threads(before + 2);
-    std::thread::sleep(Duration::from_millis(200));
-    let (_, slept) = threads();
-    std::thread::sleep(Duration::from_secs(1));
-    let (_, sleeps) = threads();
-    assert!(sleeps - slept <= 2, "woke {} times", sleeps - slept);
-    drop((server, client));
-    wait_for_threads(before);
 }

@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use icedtea_bus::{Connection, answered, block_on};
+use icedtea_bus::{Connection, answered, within};
 use icedtea_contract::Expiry;
-use icedtea_registry::bus::{PATIENCE, within};
+use icedtea_registry::bus::PATIENCE;
 use icedtea_registry::signals::{Heard, Signals};
 use icedtea_registry_schema::power::inhibitor_holds_for;
 use zbus::Message;
@@ -123,7 +123,7 @@ pub trait SessionResolver {
 
 impl SessionResolver for Connection {
     fn get_session(&self, session_id: &str) -> zbus::Result<OwnedObjectPath> {
-        block_on(async {
+        self.wait(async {
             ManagerProxy::new(self.inner())
                 .await?
                 .get_session(session_id)
@@ -131,7 +131,7 @@ impl SessionResolver for Connection {
         })
     }
     fn get_session_by_pid(&self, pid: u32) -> zbus::Result<OwnedObjectPath> {
-        block_on(async {
+        self.wait(async {
             ManagerProxy::new(self.inner())
                 .await?
                 .get_session_by_pid(pid)
@@ -392,16 +392,20 @@ impl Logind for ZbusLogind {
     }
 
     fn inhibit(&self, what: &str, why: &str, mode: InhibitMode) -> io::Result<OwnedFd> {
-        let fd = block_on(async {
-            let manager = self.manager().await?;
-            manager.inhibit(what, INHIBIT_WHO, why, mode.as_str()).await
-        })
-        .map_err(io::Error::other)?;
+        let fd = self
+            .conn
+            .wait(async {
+                let manager = self.manager().await?;
+                manager.inhibit(what, INHIBIT_WHO, why, mode.as_str()).await
+            })
+            .map_err(io::Error::other)?;
         Ok(fd.into())
     }
 
     fn inhibit_delay_max(&self) -> Duration {
-        let max = block_on(async { self.manager().await?.inhibit_delay_max_usec().await });
+        let max = self
+            .conn
+            .wait(async { self.manager().await?.inhibit_delay_max_usec().await });
         let mut known = self.delay_max.lock().unwrap_or_else(|e| e.into_inner());
         match max {
             Ok(max) => *known = Duration::from_micros(max),
@@ -411,11 +415,15 @@ impl Logind for ZbusLogind {
     }
 
     fn lock(&self) -> io::Result<()> {
-        block_on(async { self.session().await?.lock().await }).map_err(io::Error::other)
+        self.conn
+            .wait(async { self.session().await?.lock().await })
+            .map_err(io::Error::other)
     }
 
     fn unlock(&self) -> io::Result<()> {
-        block_on(async { self.session().await?.unlock().await }).map_err(io::Error::other)
+        self.conn
+            .wait(async { self.session().await?.unlock().await })
+            .map_err(io::Error::other)
     }
 
     /// Over a connection of its own: zbus has one limit for all calls of a connection, and that
@@ -1023,7 +1031,8 @@ mod tests {
         let method_error = |name: &'static str| {
             let call = zbus::message::Message::method_call("/", "GetSession");
             let call = call.build(&()).expect("a message");
-            zbus::Error::MethodError(name.try_into().expect("a name"), None, call)
+            let answer = zbus::message::Message::error(&call.header(), name).build(&());
+            zbus::Error::from(answer.expect("a message"))
         };
         let (long, short) = (PATIENCE, LOGIND_CALL_TIMEOUT);
         for (takes, is_gone, asks) in [

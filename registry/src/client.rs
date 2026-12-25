@@ -483,12 +483,10 @@ mod tests {
             .build(&())
             .expect("a message");
         let name = "org.freedesktop.DBus.Error.UnknownMethod";
-        let err = zbus::Error::MethodError(
-            name.try_into().expect("an error name"),
-            Some("Unknown method 'Replace'".to_string()),
-            call,
-        );
-        let said = unavailable(err).to_string();
+        let answer = zbus::message::Message::error(&call.header(), name)
+            .build(&"Unknown method 'Replace'")
+            .expect("a message");
+        let said = unavailable(zbus::Error::from(answer)).to_string();
         assert!(said.contains("log out and in again"), "{said}");
     }
 }

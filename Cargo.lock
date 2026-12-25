@@ -1393,6 +1393,7 @@ name = "icedtea-bus"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "rustix 1.1.7",
  "serde",
  "zbus 6.8.0",
 ]

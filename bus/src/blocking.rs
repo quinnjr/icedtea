@@ -1,5 +1,7 @@
 //! What zbus has, for a thread that waits for it.
 
+use std::future::Future;
+use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::time::Duration;
@@ -14,7 +16,7 @@ use zbus::object_server::{Interface, InterfaceRef};
 use zbus::wire::ObjectPath;
 use zbus::{AsyncDrop as _, DynamicType, Message, MessageStream, OwnedMatchRule, Type};
 
-use crate::block_on;
+use crate::{block_on, within};
 
 /// A [`zbus::Connection`] whose calls wait for the answer.
 #[derive(Debug, Clone)]
@@ -28,6 +30,18 @@ pub struct Connection(zbus::Connection);
 /// When there is no such bus, or no thread.
 pub fn connect(builder: Builder<'static>) -> zbus::Result<Connection> {
     block_on(crate::build(builder)).map(Connection)
+}
+
+/// What comes of `work`, or the error that zbus has for no answer if that takes longer than
+/// `limit`.
+fn wait<T, E: From<zbus::Error>>(
+    limit: Option<Duration>,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    within(limit.unwrap_or(Duration::MAX), work).unwrap_or_else(|| {
+        let late = std::io::Error::new(ErrorKind::TimedOut, "timed out");
+        Err(zbus::Error::from(late).into())
+    })
 }
 
 impl Connection {
@@ -59,7 +73,21 @@ impl Connection {
         M: TryInto<MemberName<'m>, Error: Into<zbus::Error>>,
         B: Serialize + DynamicType,
     {
-        block_on(self.0.call_method(destination, path, iface, member, body))
+        self.wait(self.0.call_method(destination, path, iface, member, body))
+    }
+
+    /// Wait for `work`, which asks something over this connection, for no longer than a call may
+    /// take, all of it together. That holds while a call that came over the connection is still
+    /// being answered, also if it is that which waits: there is no answer then.
+    ///
+    /// # Errors
+    ///
+    /// Those of `work`, and `InputOutput` with `TimedOut` when it takes longer.
+    pub fn wait<T, E: From<zbus::Error>>(
+        &self,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        wait(self.method_timeout(), work)
     }
 
     /// # Errors
@@ -97,7 +125,7 @@ impl Connection {
     where
         W: TryInto<WellKnownName<'w>, Error: Into<zbus::Error>>,
     {
-        block_on(self.0.request_name(name))
+        self.wait(self.0.request_name(name))
     }
 
     /// # Errors
@@ -111,7 +139,7 @@ impl Connection {
     where
         W: TryInto<WellKnownName<'w>, Error: Into<zbus::Error>>,
     {
-        block_on(self.0.request_name_with_flags(name, flags))
+        self.wait(self.0.request_name_with_flags(name, flags))
     }
 
     /// # Errors
@@ -121,7 +149,7 @@ impl Connection {
     where
         W: TryInto<WellKnownName<'w>, Error: Into<zbus::Error>>,
     {
-        block_on(self.0.release_name(name))
+        self.wait(self.0.release_name(name))
     }
 
     /// Serve `iface` too. Calls that came before it was may be lost: what has a name on the bus
@@ -201,7 +229,12 @@ impl From<zbus::Connection> for Connection {
 
 /// The messages that come in, one after the other. They end when the connection does.
 #[derive(Debug)]
-pub struct MessageIterator(Option<MessageStream>);
+pub struct MessageIterator {
+    /// There until this is dropped.
+    stream: Option<MessageStream>,
+    /// How long a call may take.
+    limit: Option<Duration>,
+}
 
 impl MessageIterator {
     /// Those that `rule` is for, of which `max_queued` may be there at once.
@@ -218,13 +251,18 @@ impl MessageIterator {
         R: TryInto<OwnedMatchRule, Error: Into<zbus::Error>>,
     {
         let stream = MessageStream::for_match_rule(rule, conn.inner(), max_queued);
-        block_on(stream).map(|stream| Self(Some(stream)))
+        let stream = Some(conn.wait(stream)?);
+        let limit = conn.method_timeout();
+        Ok(Self { stream, limit })
     }
 }
 
 impl From<&Connection> for MessageIterator {
     fn from(conn: &Connection) -> Self {
-        Self(Some(MessageStream::from(conn.inner())))
+        Self {
+            stream: Some(MessageStream::from(conn.inner())),
+            limit: conn.method_timeout(),
+        }
     }
 }
 
@@ -232,7 +270,7 @@ impl Iterator for MessageIterator {
     type Item = zbus::Result<Message>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let stream = self.0.as_mut()?;
+        let stream = self.stream.as_mut()?;
         block_on(std::future::poll_fn(|cx| {
             Pin::new(&mut *stream).poll_next(cx)
         }))
@@ -240,10 +278,10 @@ impl Iterator for MessageIterator {
 }
 
 impl Drop for MessageIterator {
-    /// The bus has forgotten the rule when this is over.
+    /// The bus has forgotten the rule when this is over, if it answers in time.
     fn drop(&mut self) {
-        if let Some(stream) = self.0.take() {
-            block_on(stream.async_drop());
+        if let Some(stream) = self.stream.take() {
+            let _ = within(self.limit.unwrap_or(Duration::MAX), stream.async_drop());
         }
     }
 }
@@ -274,7 +312,10 @@ impl Proxy {
         B: Serialize + DynamicType,
         R: DeserializeOwned + Type,
     {
-        block_on(self.0.call(member, body))
+        wait(
+            self.connection().method_timeout(),
+            self.0.call(member, body),
+        )
     }
 
     #[must_use]

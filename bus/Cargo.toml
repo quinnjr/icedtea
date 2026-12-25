@@ -6,9 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-async-channel = "2"
+async-channel = "2.5"
 serde.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
+rustix = { version = "1", features = ["process"] }
 zbus = { workspace = true, features = ["p2p"] }
