@@ -137,6 +137,7 @@ fn only_the_compositor_says_what_windows_there_are() {
     forge();
     emit(&first, None, "GestureBegan", &4u64);
     emit(&first, None, "PressedOutside", &4u64);
+    emit(&first, None, "StartMenuRequested", &4u64);
     emit(&first, None, "SessionLockChanged", &(4u64, false));
     emit(&first, None, "SessionLockChanged", &(4u64, true));
     // This one is over by the time of the state.
@@ -151,6 +152,7 @@ fn only_the_compositor_says_what_windows_there_are() {
     assert_eq!(state.windows, [window(1)]);
     assert!(matches!(next(), CompositorUpdate::GestureBegan));
     assert!(matches!(next(), CompositorUpdate::PressedOutside));
+    assert!(matches!(next(), CompositorUpdate::StartMenuRequested));
     assert!(matches!(next(), CompositorUpdate::Locked));
     assert!(matches!(next(), CompositorUpdate::Opened(it) if it.id == WindowId(2)));
     forge();

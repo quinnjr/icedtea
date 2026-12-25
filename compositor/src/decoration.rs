@@ -1,7 +1,14 @@
 use icedtea_contract::Rectangle;
 
+use crate::input::ResizeEdges;
+
 pub const TITLE_BAR_HEIGHT: i32 = 28;
 pub const BUTTON_WIDTH: i32 = 40;
+/// How far outside a frame its edges can be taken to resize it. Nothing of it is inside, where
+/// all is the client's or the title bar's.
+pub const GRIP_WIDTH: i32 = 6;
+/// How far from a corner, along an edge, both edges of that corner are taken.
+const GRIP_CORNER: i32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecorationAction {
@@ -157,6 +164,65 @@ pub fn frame_rect(content: Rectangle, ssd: bool) -> Rectangle {
     }
 }
 
+/// Which of the `free` edges of `frame` a press at `point` takes. `None` inside the frame, and
+/// further away than [`GRIP_WIDTH`]. It is `Some` for just the points in [`grip_rects`].
+pub fn grip_at(frame: Rectangle, free: ResizeEdges, point: (i32, i32)) -> Option<ResizeEdges> {
+    let is_on = |rect: Rectangle| {
+        (rect.x..rect.x + rect.width).contains(&point.0)
+            && (rect.y..rect.y + rect.height).contains(&point.1)
+    };
+    if !grip_rects(frame, free).into_iter().flatten().any(is_on) {
+        return None;
+    }
+    let near = |at: i32, long: i32| {
+        let corner = GRIP_CORNER.min(long / 2);
+        (at < corner, at >= long - corner)
+    };
+    let (x, y) = (point.0 - frame.x, point.1 - frame.y);
+    let (left, right) = near(x, frame.width);
+    let (top, bottom) = near(y, frame.height);
+    Some(ResizeEdges {
+        top: free.top && top,
+        bottom: free.bottom && bottom,
+        left: free.left && left,
+        right: free.right && right,
+    })
+}
+
+/// Where the grips of the `free` edges of `frame` are: above, below, left and right of it. The
+/// corners are part of the first two.
+pub fn grip_rects(frame: Rectangle, free: ResizeEdges) -> [Option<Rectangle>; 4] {
+    let width_of = |is_free: bool| if is_free { GRIP_WIDTH } else { 0 };
+    let across = Rectangle {
+        x: frame.x - width_of(free.left),
+        width: frame.width + width_of(free.left) + width_of(free.right),
+        height: GRIP_WIDTH,
+        ..frame
+    };
+    let along = Rectangle {
+        width: GRIP_WIDTH,
+        ..frame
+    };
+    [
+        free.top.then_some(Rectangle {
+            y: frame.y - GRIP_WIDTH,
+            ..across
+        }),
+        free.bottom.then_some(Rectangle {
+            y: frame.y + frame.height,
+            ..across
+        }),
+        free.left.then_some(Rectangle {
+            x: frame.x - GRIP_WIDTH,
+            ..along
+        }),
+        free.right.then_some(Rectangle {
+            x: frame.x + frame.width,
+            ..along
+        }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +363,78 @@ mod tests {
         let content = content_rect(tiny, true);
         assert_eq!(content.width, 1);
         assert_eq!(content.height, 1);
+    }
+
+    /// Each side takes its edge, and near a corner both. An edge that is not free has no grip,
+    /// and is not taken along at a corner either. Hit test and rectangles agree everywhere.
+    // Mutation checks: have the corner be the square outside alone; ignore `free` at a corner, or
+    // for a rectangle; have a grip inside; be off by one.
+    #[test]
+    fn the_grips_are_around_the_frame() {
+        let edges = |names: &str| ResizeEdges {
+            top: names.contains('t'),
+            bottom: names.contains('b'),
+            left: names.contains('l'),
+            right: names.contains('r'),
+        };
+        let all = edges("tblr");
+        // The frame is from 50, 50 to 650, 450.
+        for (point, expected) in [
+            ((300, 49), "t"),
+            ((300, 44), "t"),
+            ((300, 43), ""),
+            ((300, 50), ""),
+            ((300, 450), "b"),
+            ((300, 455), "b"),
+            ((300, 456), ""),
+            ((49, 250), "l"),
+            ((43, 250), ""),
+            ((650, 250), "r"),
+            ((656, 250), ""),
+            ((44, 44), "tl"),
+            ((65, 49), "tl"),
+            ((66, 49), "t"),
+            ((49, 65), "tl"),
+            ((49, 66), "l"),
+            ((634, 49), "tr"),
+            ((633, 49), "t"),
+            ((655, 455), "br"),
+            ((49, 434), "bl"),
+            ((49, 433), "l"),
+        ] {
+            let taken = grip_at(GEO, all, point).unwrap_or_default();
+            assert_eq!(taken, edges(expected), "{point:?}");
+        }
+        for (free, point, expected) in [
+            ("tb", (44, 44), ""),
+            ("tb", (50, 49), "t"),
+            ("tb", (49, 250), ""),
+            ("r", (650, 50), "r"),
+            ("r", (650, 49), ""),
+            ("", (300, 49), ""),
+        ] {
+            let taken = grip_at(GEO, edges(free), point).unwrap_or_default();
+            assert_eq!(taken, edges(expected), "{free}: {point:?}");
+        }
+        let tiny = Rectangle {
+            width: 7,
+            height: 5,
+            ..GEO
+        };
+        for frame in [GEO, tiny] {
+            for free in ["tblr", "lr", "bl", ""] {
+                let rects = grip_rects(frame, edges(free));
+                for y in 40..470 {
+                    for x in 40..670 {
+                        let on = rects.iter().flatten().filter(|r| {
+                            (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+                        });
+                        let taken = grip_at(frame, edges(free), (x, y));
+                        assert_eq!(on.count(), usize::from(taken.is_some()), "{x}, {y}");
+                        assert!(taken.is_none_or(|taken| !taken.is_empty()), "{x}, {y}");
+                    }
+                }
+            }
+        }
     }
 }

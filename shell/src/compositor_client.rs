@@ -143,6 +143,7 @@ pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::R
                 | CompositorUpdate::SwitchToggled { .. }
                 | CompositorUpdate::Locked
                 | CompositorUpdate::PressedOutside
+                | CompositorUpdate::StartMenuRequested
         );
         if seq <= seen && !is_signal_only {
             continue;
@@ -217,6 +218,10 @@ fn update_of(signal: &zbus::Message) -> Option<(u64, CompositorUpdate)> {
         "GestureBegan" => (body.deserialize().ok()?, CompositorUpdate::GestureBegan),
         "GestureEnded" => (body.deserialize().ok()?, CompositorUpdate::GestureEnded),
         "PressedOutside" => (body.deserialize().ok()?, CompositorUpdate::PressedOutside),
+        "StartMenuRequested" => (
+            body.deserialize().ok()?,
+            CompositorUpdate::StartMenuRequested,
+        ),
         "SwitchToggled" => {
             let (seq, lid_closed) = body.deserialize::<(u64, bool)>().ok()?;
             (seq, CompositorUpdate::SwitchToggled { lid_closed })

@@ -218,8 +218,9 @@ fn key_caps(keys: Vec<String>, room: i32) -> Vec<View<Msg>> {
 /// workspace count. Kept in the same order the compositor's own defaults
 /// insert them (`icedtea_registry_schema::defaults::default_config`) purely so the
 /// row order is stable/predictable, not because order carries meaning here.
-pub const FIXED_ACTIONS: [&str; 10] = [
+pub const FIXED_ACTIONS: [&str; 11] = [
     "close",
+    icedtea_registry_schema::keybindings::START_MENU,
     "fullscreen",
     "reload",
     "quit",
@@ -734,7 +735,7 @@ mod tests {
     fn the_pure_surface_is_public() {
         fn takes_fn(_: fn(&icedtea_registry_schema::Config) -> Vec<String>) {}
         takes_fn(crate::pages::keybindings::action_list);
-        assert_eq!(crate::pages::keybindings::FIXED_ACTIONS.len(), 10);
+        assert_eq!(crate::pages::keybindings::FIXED_ACTIONS.len(), 11);
     }
 
     use icedtea_ui::window::keyboard::{KeyEvent, Mods};

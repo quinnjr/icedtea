@@ -60,6 +60,8 @@ pub enum CompositorUpdate {
     ShortcutsInhibited(bool),
     /// A window or the desktop was pressed.
     PressedOutside,
+    /// The shortcut for the start menu was pressed.
+    StartMenuRequested,
 }
 
 impl TaskbarModel {
@@ -97,7 +99,8 @@ impl TaskbarModel {
             // The panel's: see its `update`.
             CompositorUpdate::Locked
             | CompositorUpdate::ShortcutsInhibited(_)
-            | CompositorUpdate::PressedOutside => {}
+            | CompositorUpdate::PressedOutside
+            | CompositorUpdate::StartMenuRequested => {}
         }
     }
 }
