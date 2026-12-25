@@ -102,6 +102,17 @@ impl Desktop {
         self.button(button, false);
     }
 
+    /// Without the time that a hand takes.
+    fn click_at_once(&mut self, (x, y): (f64, f64)) {
+        self.pointer.motion_absolute(x, y, 2560, 720);
+        self.pointer.frame();
+        for is_pressed in [true, false] {
+            self.pointer.button(LEFT, is_pressed);
+            self.pointer.frame();
+        }
+        self.pointer.pump();
+    }
+
     fn open(&mut self, start: (f64, f64), case: &str) {
         self.click(LEFT, start);
         self.wait(&format!("the menu before {case}"), |it| {
@@ -119,6 +130,17 @@ impl Desktop {
         assert!(self.window.toplevel_has_keyboard(), "{case}: it is open");
     }
 
+    /// It has yet to come, and what was there before may just have gone.
+    fn wait_open(&mut self, case: &str) {
+        let since = std::cell::Cell::new(Instant::now());
+        self.wait(&format!("{case}: it opens"), |it| {
+            if it.window.toplevel_has_keyboard() {
+                since.set(Instant::now());
+            }
+            since.get().elapsed() >= Duration::from_millis(500)
+        });
+    }
+
     fn assert_open(&mut self, case: &str) {
         std::thread::sleep(Duration::from_millis(500));
         self.window.pump();
@@ -134,7 +156,8 @@ impl Desktop {
 // Mutation checks: have no signal; go by the left button alone; take the shadow for the menu; go
 // by the release; have a press on Start close it as well; leave the popover to its client; have
 // a second button close it while the first is held; have the signal for a press in the menu, or
-// in a menu of it; close the menu with the press on the clipboard's button, or not at all.
+// in a menu of it; close the menu with the press on the clipboard's button, or not at all; have a
+// menu paint its first frame after it was told to close.
 #[test]
 fn a_press_outside_the_menu_closes_it() {
     let Some(bus) = private_bus::spawn() else {
@@ -313,7 +336,7 @@ fn a_press_outside_the_menu_closes_it() {
 
         it.click(LEFT, start);
         it.wait("Start", |it| !is_there(it));
-        it.assert_open("Start with the popover open");
+        it.wait_open("Start with the popover open");
         // The menu has it, and there is nothing beneath.
         keyboard.key_press(ESCAPE);
         it.assert_closed("Escape");
@@ -326,6 +349,48 @@ fn a_press_outside_the_menu_closes_it() {
         std::thread::sleep(Duration::from_millis(300));
         it.click(LEFT, clip);
         it.assert_closed(&case);
+    }
+
+    // The menu is still on its way. Once it paints its first frame it comes on screen, whatever
+    // it is told meanwhile, and the popover does not stay. It reports its nodes right before that,
+    // so an attempt whose press came when it had and the menu was not there yet does not count.
+    let painted = || std::fs::metadata(&menu).map_or(0, |it| it.len());
+    for (delay, attempts) in [(0, 10), (10, 2), (20, 2), (100, 1), (300, 1), (500, 1)] {
+        let case = format!("the clipboard's button {delay} ms after Start");
+        let mut counts = false;
+        for _ in 0..attempts {
+            let before = painted();
+            it.go(start);
+            it.click_at_once(start);
+            std::thread::sleep(Duration::from_millis(delay));
+            it.window.pump();
+            let is_open = !it.window.toplevel_has_keyboard();
+            if is_open {
+                // For the bar to have heard of it.
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            it.click_at_once(clip);
+            std::thread::sleep(Duration::from_millis(700));
+            counts = is_open || painted() == before;
+            if counts {
+                it.wait(&case, has_text);
+                keyboard.key_press(Z);
+                it.wait("the search", |it| !has_text(it));
+                assert!(is_there(&mut it), "{case}: the popover is there");
+                it.click(LEFT, clip);
+            } else if is_there(&mut it) {
+                it.click(LEFT, clip);
+            }
+            // There is no menu beneath.
+            it.assert_closed(&case);
+            if counts {
+                break;
+            }
+        }
+        assert!(
+            counts || delay > 0,
+            "{case}: the menu was painted each time"
+        );
     }
     // This opens no popover.
     it.open(start, "the clipboard's button");
