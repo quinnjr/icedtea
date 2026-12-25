@@ -8,6 +8,7 @@
 //! tracks the Workspaces page's row count.
 
 use icedtea_registry_schema::KeyCombo;
+use icedtea_registry_schema::keybindings::START_MENU;
 use icedtea_ui::layout::Align;
 use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::View;
@@ -220,7 +221,7 @@ fn key_caps(keys: Vec<String>, room: i32) -> Vec<View<Msg>> {
 /// row order is stable/predictable, not because order carries meaning here.
 pub const FIXED_ACTIONS: [&str; 11] = [
     "close",
-    icedtea_registry_schema::keybindings::START_MENU,
+    START_MENU,
     "fullscreen",
     "reload",
     "quit",
@@ -232,8 +233,6 @@ pub const FIXED_ACTIONS: [&str; 11] = [
     "snap:down",
 ];
 pub const SNAP_RESTORE: &str = "snap:restore";
-/// It has a row if the defaults know of it.
-const START_MENU: &str = "start_menu";
 
 /// The modifiers that are held while a shortcut is being set.
 #[derive(Clone, Copy, Debug, Default)]
@@ -366,8 +365,6 @@ fn write_binding_line(
 pub fn action_list(cfg: &icedtea_registry_schema::Config) -> Vec<String> {
     let mut actions: Vec<String> = FIXED_ACTIONS.iter().map(|s| s.to_string()).collect();
     actions.push(SNAP_RESTORE.to_string());
-    let defaults = icedtea_registry_schema::default_config().keybindings;
-    actions.extend(defaults.into_keys().filter(|action| action == START_MENU));
     for n in 1..=cfg.workspace_names.len() {
         actions.push(format!("workspace:{n}"));
         actions.push(format!("move_to_workspace:{n}"));
@@ -536,9 +533,7 @@ mod tests {
         assert!(actions.contains(&"move_to_workspace:1".to_string()));
         assert!(actions.contains(&"move_to_workspace:2".to_string()));
         assert!(!actions.contains(&"workspace:3".to_string()));
-        let defaults = icedtea_registry_schema::default_config().keybindings;
-        let menu = usize::from(defaults.contains_key(START_MENU));
-        assert_eq!(actions.len(), FIXED_ACTIONS.len() + 1 + menu + 2 * 2);
+        assert_eq!(actions.len(), FIXED_ACTIONS.len() + 1 + 2 * 2);
     }
 
     #[test]

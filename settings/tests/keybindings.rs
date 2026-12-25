@@ -704,6 +704,43 @@ fn a_modifier_alone_is_recorded_end_to_end() {
     s.keyboard.pump();
     let line = s.wait_for_line("binding close ").expect("a binding");
     assert_eq!(line, "binding close - KEY_Super_L");
+
+    // It is what opens the start menu, but not while it is recorded.
+    let menus = |s: &Settings| {
+        s.compositor.settle();
+        let events = s.compositor.events.try_iter();
+        let menu = icedtea_contract::Event::StartMenuRequested;
+        events.filter(|it| it.event == menu).count()
+    };
+    assert_eq!(menus(&s), 0);
+    std::thread::sleep(Duration::from_millis(400));
+    s.keyboard.key_press(KEY_LEFTMETA);
+    s.keyboard.pump();
+    assert_eq!(menus(&s), 1, "control: nothing is recorded any more");
+}
+
+/// The start menu has a row, with the key that opens it unless the user has another: Super alone.
+/// Another one is recorded there.
+// Mutation checks: leave out the row; record nothing for a modifier alone.
+#[test]
+fn the_start_menu_has_its_shortcut_end_to_end() {
+    let menu = icedtea_registry_schema::keybindings::START_MENU;
+    let default = &icedtea_registry_schema::default_config().keybindings[menu];
+    assert_eq!(
+        (default.key.as_str(), default.modifiers.len()),
+        ("KEY_Super_L", 0)
+    );
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    s.click_id("kb_set_start_menu");
+    s.wait_for_line("msg CaptureArmed(\"start_menu\")")
+        .expect("armed");
+    assert!(waits(&s, true), "it asks for the keys");
+    s.keyboard.key_press(KEY_LEFTSHIFT);
+    s.keyboard.pump();
+    let line = s.wait_for_line("binding start_menu ").expect("a binding");
+    assert_eq!(line, "binding start_menu - KEY_Shift_L");
 }
 
 /// Leaving the page disarms, so a keystroke typed after the switch cannot
