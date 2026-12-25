@@ -608,7 +608,7 @@ fn current_uid() -> Option<u32> {
 /// rare enough that one extra connection setup each is negligible.
 fn caller_uid(sender: &str) -> Option<u32> {
     let reply =
-        bus::connect(zbus::connection::Builder::session(), bus::PATIENCE).and_then(|conn| {
+        bus::connect_shared(zbus::connection::Builder::session(), bus::PATIENCE).and_then(|conn| {
             conn.call_method(
                 Some("org.freedesktop.DBus"),
                 "/org/freedesktop/DBus",

@@ -276,7 +276,7 @@ impl Line {
             Bus::Session => zbus::connection::Builder::session(),
             Bus::At(address) => zbus::connection::Builder::address(address.as_str()),
         };
-        let conn = icedtea_bus::build(builder.method_timeout(CALL_TIMEOUT)).await?;
+        let conn = icedtea_bus::build_shared(builder.method_timeout(CALL_TIMEOUT)).await?;
         // Both before the owner is asked for: whatever changes from here on
         // is heard of.
         let mut heard = futures_util::stream::select(

@@ -243,7 +243,7 @@ fn goes_on() -> bool {
     const TARGET: &str = "/org/freedesktop/systemd1/unit/icedtea_2dsession_2etarget";
     const COMPOSITOR: &str = "/org/freedesktop/systemd1/unit/icedtea_2dcompositor_2eservice";
     let bus = zbus::connection::Builder::session();
-    let Ok(bus) = bus::connect(bus, Duration::from_secs(1)) else {
+    let Ok(bus) = bus::connect_shared(bus, Duration::from_secs(1)) else {
         return false;
     };
     let get = |path: &str, iface: &str, property: &str| -> zbus::Result<String> {
@@ -321,7 +321,7 @@ fn tell_of_logout() -> std::io::Result<()> {
     };
     let tell = |asked: &str| -> zbus::Result<bool> {
         let bus = zbus::connection::Builder::session();
-        let bus = bus::connect(bus, Duration::from_secs(1))?;
+        let bus = bus::connect_shared(bus, Duration::from_secs(1))?;
         let now = owner_of(&bus, COMPOSITOR_BUS_NAME)?;
         let is_lost = now.is_some_and(|now| now != asked);
         if is_lost {
@@ -497,7 +497,7 @@ fn ask(
     std::thread::Builder::new()
         .name("icedtea-session-ask".to_string())
         .spawn(move || {
-            let conn = bus::connect(zbus::connection::Builder::session(), Duration::MAX);
+            let conn = bus::connect_shared(zbus::connection::Builder::session(), Duration::MAX);
             let iface = Some(iface);
             let result = conn.and_then(|conn| {
                 let mut name = name.to_string();

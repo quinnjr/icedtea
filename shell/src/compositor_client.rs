@@ -166,7 +166,7 @@ pub fn end_with(conn: icedtea_bus::Connection, to: &'static str) {
 }
 
 pub(crate) async fn connect(address: Option<&str>) -> zbus::Result<zbus::Connection> {
-    icedtea_bus::build(match address {
+    icedtea_bus::build_shared(match address {
         Some(address) => zbus::connection::Builder::address(address),
         None => zbus::connection::Builder::session(),
     })
