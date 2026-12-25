@@ -4934,6 +4934,71 @@ mod tests {
         assert_eq!(focused("absent"), ["first"]);
     }
 
+    /// A button that has nothing more to do once it was pressed is off, and Tab goes on from there.
+    // Mutation check: have `navigate` start over from what is disabled.
+    #[test]
+    fn tab_goes_on_from_a_button_that_is_off_now() {
+        use crate::view::builders::{box_, button};
+        use crate::widgets::types::Orientation;
+        use crate::window::keyboard::{KeyEvent, Mods};
+        use xkbcommon::xkb::Keysym;
+        let run = |tab: Keysym| {
+            let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            let tap = |keysym: Keysym| {
+                [true, false].map(|pressed| {
+                    ScriptStep::Event(crate::window::InputEvent::Key(KeyEvent {
+                        keycode: 0,
+                        keysym,
+                        base: keysym,
+                        utf8: None,
+                        mods: Mods::empty(),
+                        consumed: Mods::empty(),
+                        pressed,
+                        repeat: false,
+                        serial: 0,
+                        time_ms: 0,
+                    }))
+                })
+            };
+            let keys = [Keysym::space, Keysym::space, tab, Keysym::space];
+            App::new(
+                false,
+                move |is_done: &mut bool, msg: &'static str| {
+                    sink.borrow_mut().push(msg);
+                    *is_done |= msg == "c";
+                    Cmd::None
+                },
+                |is_done| {
+                    let all = ["a", "b", "c", "d"].map(|it| {
+                        let is_on = it != "c" || !is_done;
+                        button(it).id(it).sensitive(is_on).on_click(it)
+                    });
+                    box_(Orientation::Vertical, all)
+                },
+            )
+            .with_autofocus_id("c")
+            .with_fonts(crate::text::FontDatabase::probe_only())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                Vec::new(),
+            ))
+            .run_offscreen(
+                (200, 240),
+                Rc::new(crate::anim::ManualClock::new()),
+                std::iter::once(ScriptStep::Event(
+                    crate::window::InputEvent::keyboard_enter(0),
+                ))
+                .chain(keys.into_iter().flat_map(tap))
+                .collect(),
+            )
+            .expect("the offscreen loop runs");
+            log.take()
+        };
+        assert_eq!(run(Keysym::Tab), ["c", "d"]);
+        assert_eq!(run(Keysym::ISO_Left_Tab), ["c", "b"]);
+    }
+
     /// Tab and Shift+Tab go on from the node that the app tells, and from the focus while it tells
     /// none, or one that is not there.
     // Mutation check: go on from the focus always, or never; do not tell the one that has it, or

@@ -37,7 +37,7 @@ pub const FOCUSABLE_CLASS: &str = "focusable";
 /// one the reconciler added after the last layout pass.
 #[must_use]
 pub fn is_focusable(node: &Node, tree: &LayoutTree) -> bool {
-    if node.states().contains(PseudoStates::DISABLED) {
+    if is_disabled(node) {
         return false;
     }
     if !node
@@ -72,11 +72,22 @@ fn centre(node: &Node, tree: &LayoutTree) -> Option<(f32, f32)> {
 /// to the tie-break cannot apply to only half of them.
 #[must_use]
 pub fn focus_sort(parent: &Node, tree: &LayoutTree, dir: FocusDirection) -> Vec<Node> {
+    sorted(parent, tree, dir, None)
+}
+
+fn is_disabled(node: &Node) -> bool {
+    node.states().contains(PseudoStates::DISABLED)
+}
+
+/// [`focus_sort`], with the child that is or has `kept` as well if that is disabled.
+fn sorted(parent: &Node, tree: &LayoutTree, dir: FocusDirection, kept: Option<&Node>) -> Vec<Node> {
     let rtl = parent.direction() == Direction::Rtl;
+    let has_kept =
+        |child: &Node| kept.is_some_and(|kept| child.ptr_eq(kept) || child.is_ancestor_of(kept));
     let mut candidates: Vec<(Node, (f32, f32))> = parent
         .children()
         .into_iter()
-        .filter(|child| !child.states().contains(PseudoStates::DISABLED))
+        .filter(|child| !is_disabled(child) || has_kept(child))
         .filter_map(|child| centre(&child, tree).map(|c| (child, c)))
         .collect();
 
@@ -244,7 +255,8 @@ impl FocusRing {
 
 /// The next focus from `from` in `dir`, recursing into containers.
 ///
-/// `None` at the end of the ring: wrapping is the caller's policy, because a
+/// It goes on from the place of `from`, also if that has been disabled since,
+/// as a button is that has nothing more to do. `None` at the end of the ring: wrapping is the caller's policy, because a
 /// popup's ring pops to its parent's instead of wrapping.
 #[must_use]
 pub fn navigate(
@@ -254,13 +266,13 @@ pub fn navigate(
     dir: FocusDirection,
 ) -> Option<Node> {
     let mut ring = Vec::new();
-    collect(root, tree, dir, &mut ring, 0);
+    collect(root, tree, dir, from, &mut ring, 0);
     let Some(from) = from else {
         return ring.into_iter().next();
     };
     match ring.iter().position(|node| node.ptr_eq(from)) {
-        // The current focus is no longer in the ring (it was removed, or
-        // disabled): start over rather than trapping focus.
+        // The current focus is no longer in the ring (it was removed): start
+        // over rather than trapping focus.
         None => ring.into_iter().next(),
         Some(index) => ring.into_iter().nth(index + 1),
     }
@@ -277,7 +289,7 @@ pub fn navigate_line(
     down: bool,
 ) -> Option<Node> {
     let mut ring = Vec::new();
-    collect(root, tree, FocusDirection::TabForward, &mut ring, 0);
+    collect(root, tree, FocusDirection::TabForward, None, &mut ring, 0);
     if !down {
         ring.reverse();
     }
@@ -313,11 +325,13 @@ pub fn navigate_line(
         .cloned()
 }
 
-/// Every focus candidate under `parent`, in `dir` order, depth first.
+/// Every focus candidate under `parent`, in `dir` order, depth first, and `kept` where it is, or
+/// where what it is in is, though that is disabled.
 fn collect(
     parent: &Node,
     tree: &LayoutTree,
     dir: FocusDirection,
+    kept: Option<&Node>,
     out: &mut Vec<Node>,
     depth: usize,
 ) {
@@ -325,11 +339,15 @@ fn collect(
         tracing::warn!(depth, "focus walk stopped at the depth guard");
         return;
     }
-    for child in focus_sort(parent, tree, dir) {
+    for child in sorted(parent, tree, dir, kept) {
+        if is_disabled(&child) {
+            out.extend(kept.cloned());
+            continue;
+        }
         if is_focusable(&child, tree) {
             out.push(child.clone());
         }
-        collect(&child, tree, dir, out, depth + 1);
+        collect(&child, tree, dir, kept, out, depth + 1);
     }
 }
 
@@ -750,6 +768,39 @@ mod tests {
             .as_str(),
             "d"
         );
+    }
+
+    /// From one that was disabled while it had the focus, or that is in something that was, it goes
+    /// on to the one after it or before it. Nothing else that is disabled is in the ring.
+    // Mutation checks: start over; keep every disabled one; keep none that is in another.
+    #[test]
+    fn navigate_goes_on_from_what_is_disabled() {
+        let mut grid = grid();
+        let children = grid.container.children();
+        let find = |id: &str| {
+            let mut all = children.iter();
+            let found = all.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+            found.expect("one of the four").clone()
+        };
+        let next = |grid: &Grid, from: &Node, dir| {
+            let next = navigate(&grid.root, &grid.tree, Some(from), dir);
+            next.map(|node| node.id().expect("an id").as_str().to_string())
+        };
+        let (forward, backward) = (FocusDirection::TabForward, FocusDirection::TabBackward);
+        // In the order of Tab they are b, a, d, c.
+        let (a, d) = (find("a"), find("d"));
+        d.set_state(PseudoStates::DISABLED, true);
+        assert_eq!(next(&grid, &d, forward).as_deref(), Some("c"));
+        assert_eq!(next(&grid, &d, backward).as_deref(), Some("a"));
+        assert_eq!(next(&grid, &a, forward).as_deref(), Some("c"));
+        d.set_state(PseudoStates::DISABLED, false);
+
+        let inner = Node::with_classes("button", &[FOCUSABLE_CLASS]);
+        a.append_child(&inner);
+        relayout(&mut grid);
+        a.set_state(PseudoStates::DISABLED, true);
+        assert_eq!(next(&grid, &inner, forward).as_deref(), Some("d"));
+        assert_eq!(next(&grid, &inner, backward).as_deref(), Some("b"));
     }
 
     #[test]
