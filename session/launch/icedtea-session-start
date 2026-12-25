@@ -15,12 +15,18 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 # Not over those of a session that is running: its daemon would lock this one,
 # and nothing once this one is closed.
 systemctl --user --quiet is-active icedtea-session.target || {
-    systemctl --user import-environment XDG_SESSION_TYPE XDG_SESSION_ID || true
+    # By the name of the desktop the portal finds our icedtea-portals.conf. The login has it from
+    # icedtea.desktop.
+    export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-icedtea}"
+    systemctl --user import-environment \
+        XDG_SESSION_TYPE XDG_SESSION_ID XDG_CURRENT_DESKTOP || true
     # The manager may still have the one of an earlier login, which is gone.
     [ -n "${XDG_SESSION_ID:-}" ] || systemctl --user unset-environment XDG_SESSION_ID || true
     # The word of the logout that ended the last one, which may have been in this same login. The
     # daemon would take the new compositor for the last one, back after a crash.
     rm -f "$XDG_RUNTIME_DIR/icedtea-session-Quit.lock" || true
+    # One that runs already reads neither again. It is started when somebody asks it.
+    systemctl --user --no-block try-restart xdg-desktop-portal.service || true
 }
 
 # What the last session gave up on starts with a clean count: a compositor that
@@ -57,6 +63,9 @@ while [ "$status" -ne 0 ]; do
     esac
     sleep 1
 done
+# The next login may be to another desktop, unless there is one to this already.
+systemctl --user --quiet is-active "$target" ||
+    systemctl --user unset-environment XDG_CURRENT_DESKTOP || true
 # What --wait said was of the bus then.
 [ -z "$went_on" ] || exit 0
 exit "$status"

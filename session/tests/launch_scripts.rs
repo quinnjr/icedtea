@@ -276,6 +276,17 @@ fn name_mode_ignores_activatable_names() {
 /// Run the session's start script against a `systemctl` that says whether the
 /// session is running already, and return what else it was asked.
 fn session_start(tag: &str, is_running: bool, id: Option<&str>) -> String {
+    session_start_of(tag, is_running, id, Some("icedtea"))
+}
+
+/// [`session_start`], in a login that is to `desktop`. The answer begins with the name that was
+/// there to import.
+fn session_start_of(
+    tag: &str,
+    is_running: bool,
+    id: Option<&str>,
+    desktop: Option<&str>,
+) -> String {
     let dir = tmpdir(tag);
     let runtime = dir.join("runtime");
     fs::create_dir_all(&runtime).expect("runtime dir");
@@ -286,8 +297,10 @@ fn session_start(tag: &str, is_running: bool, id: Option<&str>) -> String {
     let recorded = dir.join("systemctl.argv");
     let status = i32::from(!is_running);
     let script = format!(
-        "#!/bin/sh\ncase \"$*\" in *is-active*) exit {status};; esac\nprintf '%s\\n' \"$@\" >> {}\n",
-        recorded.display()
+        "#!/bin/sh\ncase \"$*\" in\n*is-active*) exit {status};;\n\
+         *import-environment*) echo \"desktop $XDG_CURRENT_DESKTOP\" >> {to};;\nesac\n\
+         printf '%s\\n' \"$@\" >> {to}\n",
+        to = recorded.display()
     );
     let tool = tools.join("systemctl");
     fs::write(&tool, script).expect("write");
@@ -304,6 +317,10 @@ fn session_start(tag: &str, is_running: bool, id: Option<&str>) -> String {
     match id {
         Some(id) => start.env("XDG_SESSION_ID", id),
         None => start.env_remove("XDG_SESSION_ID"),
+    };
+    match desktop {
+        Some(desktop) => start.env("XDG_CURRENT_DESKTOP", desktop),
+        None => start.env_remove("XDG_CURRENT_DESKTOP"),
     };
     let out = start.output().expect("run");
     assert!(
@@ -423,6 +440,44 @@ fn an_id_of_an_earlier_login_is_not_left_to_the_session() {
             "{tag}: {argv}"
         );
     }
+}
+
+/// The user manager is told which desktop it is before any of it starts, and no longer when it
+/// is over: xdg-desktop-portal goes by that. One that runs already is started again, and one that
+/// does not is not.
+// Mutation checks: leave each of these out of the script; have no name where the login has none;
+// do them all for a second login as well.
+#[test]
+fn the_portal_can_know_the_desktop() {
+    for (tag, desktop, name) in [
+        ("desktop", Some("icedtea"), "desktop icedtea"),
+        (
+            "desktop-more",
+            Some("icedtea:wlroots"),
+            "desktop icedtea:wlroots",
+        ),
+        ("desktop-none", None, "desktop icedtea"),
+        ("desktop-empty", Some(""), "desktop icedtea"),
+    ] {
+        let argv = session_start_of(tag, false, Some("c1"), desktop);
+        let lines: Vec<&str> = argv.lines().collect();
+        let at = |arg| lines.iter().position(|line| *line == arg);
+        assert_eq!(lines[0], name, "{tag}");
+        let imported = at("XDG_CURRENT_DESKTOP").expect("imported");
+        let again = at("try-restart").expect("restarted");
+        assert_eq!(lines[again + 1], "xdg-desktop-portal.service");
+        assert!(imported < again && Some(again) < at("start"), "{argv}");
+        let end = &argv[argv.find("--wait").expect("started")..];
+        assert!(
+            end.ends_with("unset-environment\nXDG_CURRENT_DESKTOP\n"),
+            "{argv}"
+        );
+    }
+    let argv = session_start("desktop-second", true, Some("c2"));
+    assert!(
+        !argv.contains("XDG_CURRENT_DESKTOP") && !argv.contains("try-restart"),
+        "{argv}"
+    );
 }
 
 /// Another login of the same user: the session daemon goes on with its own.
