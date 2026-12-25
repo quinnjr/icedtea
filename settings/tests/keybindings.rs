@@ -921,16 +921,13 @@ fn rest_state_gate(
     // The window's real client area, from the compositor's own geometry: what
     // `wait_for_click_target` trusts for the same "is this on screen" question.
     let (win_w, win_h) = s.content_size;
-    let frame = s.capture();
     // The page background: in the padding of the page, beside the list of the pages.
     let (nx, _, nw, _) = s.wait_for_alloc("sidebar");
     let (bx, by) = s.to_screen(nx + nw + 10, 40);
-    let background =
-        pixel_at(&frame, bx, by).expect("the client area's corner is inside the captured frame");
 
     let batch = s.batch();
     let mut checked: Vec<String> = Vec::new();
-    let mut blank: Vec<String> = Vec::new();
+    let mut places: Vec<(String, (i32, i32, i32, i32))> = Vec::new();
     for line in &batch {
         let Some(rest) = line.strip_prefix("alloc ") else {
             continue;
@@ -951,11 +948,23 @@ fn rest_state_gate(
             continue;
         }
         let (sx, sy) = s.to_screen(x, y);
-        if !paints_something(&frame, (sx, sy, w, h), background) {
-            blank.push(format!("#{id} ({x},{y},{w},{h})"));
-        }
+        places.push((format!("#{id} ({x},{y},{w},{h})"), (sx, sy, w, h)));
         checked.push(id.to_string());
     }
+    // Where the widgets are is reported before the frame with them is on the screen.
+    let started = Instant::now();
+    let (frame, blank) = loop {
+        let frame = s.capture();
+        let background = pixel_at(&frame, bx, by)
+            .expect("the client area's corner is inside the captured frame");
+        let is_blank = |place| !paints_something(&frame, place, background);
+        let blank = places.iter().filter(|(_, place)| is_blank(*place));
+        let blank: Vec<&str> = blank.map(|(name, _)| name.as_str()).collect();
+        if blank.is_empty() || started.elapsed() > REPORT_TIMEOUT {
+            break (frame, blank);
+        }
+        std::thread::sleep(POLL);
+    };
 
     assert!(
         blank.is_empty(),
