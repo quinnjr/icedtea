@@ -721,7 +721,7 @@ fn a_modifier_alone_is_recorded_end_to_end() {
 
 /// The start menu has a row, with the key that opens it unless the user has another: Super alone.
 /// Another one is recorded there.
-// Mutation checks: leave out the row; record nothing for a modifier alone.
+// Mutation check: record nothing for a modifier alone.
 #[test]
 fn the_start_menu_has_its_shortcut_end_to_end() {
     let menu = icedtea_registry_schema::keybindings::START_MENU;

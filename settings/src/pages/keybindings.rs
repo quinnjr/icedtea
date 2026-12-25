@@ -533,6 +533,9 @@ mod tests {
         assert!(actions.contains(&"move_to_workspace:1".to_string()));
         assert!(actions.contains(&"move_to_workspace:2".to_string()));
         assert!(!actions.contains(&"workspace:3".to_string()));
+        // Nothing opens it now, and it has a row all the same, to set that again.
+        let menus = actions.iter().filter(|action| *action == START_MENU);
+        assert_eq!(menus.count(), 1);
         assert_eq!(actions.len(), FIXED_ACTIONS.len() + 1 + 2 * 2);
     }
 
