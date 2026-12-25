@@ -4188,13 +4188,14 @@ impl State {
 
     /// Ask window `id` to close.
     ///
-    /// It may ask back, say about what is not saved. Where it is not to be seen, as after a click
-    /// on its button in the taskbar, that button calls for the user until it is.
+    /// It may ask back, say about what is not saved. Where the user is not at it, as after a click
+    /// on its button in the taskbar, that button calls for them until they are: it may be minimized,
+    /// on another workspace, or behind another window.
     pub fn request_close(&mut self, id: WindowId) {
         if self.wayland.close(id) {
             // A real client: the model row stays until the client actually
             // destroys its toplevel, which lands in `forget_toplevel`.
-            if !self.window_manager.is_visible_id(id) {
+            if self.focused_id() != Some(id) {
                 self.raise_attention_if_answerable(id);
                 self.emit_pending();
             }
@@ -9114,6 +9115,9 @@ impl wlr::ToplevelHandler for State {
         self.wayland.set_visible(window, false);
         let previous = self.focused_id();
         self.window_manager.set_mapped(window, false);
+        // Nothing could answer it: see `raise_attention_if_answerable`. The window may have
+        // hidden instead of closing, which it was asked to do.
+        self.window_manager.clear_attention(window);
         // Review finding I2: this used to re-pick only when the unmapping
         // window was the *active* workspace's focus, so an unmap on an
         // inactive workspace left that workspace's `focused_window` pointing

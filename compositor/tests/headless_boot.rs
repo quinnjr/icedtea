@@ -614,9 +614,10 @@ fn a_toplevel_becomes_a_model_window_and_releases_it_on_destroy() {
 
 /// `request_close` on a backed window asks the client and leaves the model
 /// row alone; on an unbacked one it removes the row synchronously, because
-/// no destroy will ever arrive for it. One that is not to be seen calls for the user, as it may ask
-/// back.
-// Mutation checks: do not have it call; have it call always.
+/// no destroy will ever arrive for it. One that the user is not at calls for them, as it may ask
+/// back, and no more once it is gone.
+// Mutation checks: do not have it call; have it call always; go by whether it is on the workspace;
+// keep the call of one that hides.
 #[test]
 fn closing_distinguishes_a_real_client_from_a_model_only_window() {
     use icedtea_compositor::wayland::ToplevelKey;
@@ -663,8 +664,17 @@ fn closing_distinguishes_a_real_client_from_a_model_only_window() {
 
     let calls = |state: &State| state.window_manager.get(backed).expect("it").attention;
     state.window_manager.set_mapped(backed, true);
+    state.window_manager.focus(backed);
     state.request_close(backed);
-    assert!(!calls(&state), "it is to be seen");
+    assert!(!calls(&state), "the user is at it");
+    let geometry = state.window_manager.get(backed).expect("it").geometry;
+    let over = state.window_manager.add_window("over", "Over", 1, geometry);
+    state.window_manager.focus(over);
+    state.request_close(backed);
+    assert!(calls(&state), "behind another one");
+    wlr::ToplevelHandler::unmapped(&mut state, wlr::ToplevelId::dangling_nth_for_test(9));
+    assert!(!calls(&state), "it hides, and nothing could answer that");
+    state.window_manager.set_mapped(backed, true);
     state.window_manager.set_minimized(backed, true);
     state.request_close(backed);
     assert!(calls(&state), "minimized");
