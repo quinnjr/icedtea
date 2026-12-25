@@ -2158,18 +2158,22 @@ impl FocusPlace {
 
     /// What can have the focus and is nearest to that, in the innermost that there still is
     /// around it and has any. Of two that are as near it is the later one, which took the place
-    /// of the one that is gone.
+    /// of the one that is gone. One that would have to be scrolled to is only for when no other
+    /// is left.
     fn nearest(&self, root: &Node, tree: &LayoutTree) -> Option<Node> {
         let is_in_view = |node: &Node| {
             let Some(at) = tree.allocation(node).map(|it| it.border_box) else {
                 return false;
             };
             let clips = node.ancestors().filter_map(|it| tree.viewport_clip(&it));
+            // All of it, or as much as there is room for.
+            let shows = |from: f32, to: f32, start: f32, end: f32| {
+                let has_room = to - from <= end - start;
+                (start <= from && to <= end) || (!has_room && from < end && start < to)
+            };
             clips.into_iter().all(|clip| {
-                at.x < clip.right()
-                    && clip.x < at.right()
-                    && at.y < clip.bottom()
-                    && clip.y < at.bottom()
+                shows(at.x, at.right(), clip.x, clip.right())
+                    && shows(at.y, at.bottom(), clip.y, clip.bottom())
             })
         };
         let distance = |node: &Node| {
@@ -2184,19 +2188,22 @@ impl FocusPlace {
             x.hypot(y)
         };
         let is_there = |it: &&Node| it.ptr_eq(root) || root.is_ancestor_of(it);
-        self.ancestors.iter().filter(is_there).find_map(|around| {
+        let within = |around: &Node, is_shown: bool| {
             let all: Vec<Node> = around
                 .descendants()
                 .filter(|node| crate::window::focus::is_focusable(node, tree))
                 .filter(|node| !is_insensitive(node) && !is_hidden(tree, node))
-                .filter(is_in_view)
+                .filter(|node| !is_shown || is_in_view(node))
                 .collect();
             let nearest = all
                 .iter()
                 .rev()
                 .min_by(|a, b| distance(a).total_cmp(&distance(b)));
             nearest.cloned()
-        })
+        };
+        let there: Vec<&Node> = self.ancestors.iter().filter(is_there).collect();
+        let find = |is_shown| there.iter().find_map(|around| within(around, is_shown));
+        find(true).or_else(|| find(false))
     }
 }
 

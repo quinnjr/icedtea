@@ -2049,13 +2049,14 @@ fn a_hidden_text_is_edited_by_its_letters() {
 /// A widget that goes with what it does leaves the focus to the nearest that is in view, for the
 /// window to have keys still; in a list to the one that took its place.
 // Mutation checks, in `FocusPlace::nearest`: find none; the first of all; also what is scrolled
-// away, or insensitive; of two that are as near the earlier; and in `repair_focus`, do without.
+// away, or partly, or insensitive; of two that are as near the earlier; and in `repair_focus`,
+// do without.
 #[test]
 fn the_focus_of_a_widget_that_goes_is_taken_by_the_nearest() {
     let named = |name: &str| w::button(name).key(name).on_click(name.to_string());
     let bar = move || {
         let rows = (0..20).map(|i| named(&format!("row {i}")));
-        let rows = w::scrolled_window(w::box_(Orientation::Vertical, rows)).height_request(100);
+        let rows = w::scrolled_window(w::box_(Orientation::Vertical, rows)).height_request(90);
         let off = named("off").sensitive(false);
         let mut all = vec![named("first"), rows, off];
         if TOLD.get() == 0 {
@@ -2067,11 +2068,8 @@ fn the_focus_of_a_widget_that_goes_is_taken_by_the_nearest() {
     TOLD.set(0);
     let told_all = told(bar, &[back, SPACE, SPACE]);
     assert_eq!(told_all[0], "bar");
-    let row = told_all[1].strip_prefix("row ").expect("one of the rows");
-    assert!(
-        (1..8).contains(&row.parse::<u32>().expect("a number")),
-        "{row}"
-    );
+    // Each is 20 px high: of the fifth there is but a half within those 90.
+    assert_eq!(told_all[1], "row 3", "the last that is all in view");
 
     let list = move || {
         let is_there = |i: &usize| TOLD.get() == 0 || *i != 1;
