@@ -494,7 +494,9 @@ impl FolderReader {
                 break;
             }
         }
-        if !state.reading_recent.start() {
+        // While the folders are asked, those that are well are in `asked` too. The look ends with an
+        // index of its own.
+        if state.is_reading || !state.reading_recent.start() {
             return;
         }
         loop {
@@ -502,6 +504,10 @@ impl FolderReader {
             drop(state);
             let recent = (self.find_recent)(&places.recent, &places.home, &hung);
             state = self.state();
+            if state.is_reading {
+                state.reading_recent.is_on = false;
+                return;
+            }
             state.recent = recent;
             state.refresh_files();
             if !state.reading_recent.goes_on() {
@@ -878,15 +884,35 @@ mod tests {
     }
 
     /// Until a new look at the folders ends, the last one counts.
-    // Mutation check: forget what is there when the look starts, or take each answer as it comes.
+    // Mutation checks: forget what is there when the look starts, or take each answer as it comes;
+    // read the recent files meanwhile, or go on with them.
     #[test]
     fn files_do_not_vanish_while_the_folders_are_asked() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static HANGS: AtomicBool = AtomicBool::new(false);
-        let mut home = Home::new(&["Documents", "Music"]);
+        static HANGS_RECENT: AtomicBool = AtomicBool::new(true);
+        static IS_READING: AtomicBool = AtomicBool::new(false);
+        let mut home = Home::new(&["Documents/old", "Music"]);
         std::fs::write(home.path("home/Documents/letter"), b"x").expect("a file");
+        home.use_lately(&["home/Documents/old/letter"]);
         let _ = home.open();
         HANGS.store(true, Ordering::SeqCst);
+        // A read of the recent files that is to be done again, and ends while the folders are asked.
+        home.reader.find_recent = |recent, home, hung| {
+            IS_READING.store(true, Ordering::SeqCst);
+            while HANGS_RECENT.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            FilesProvider::recent(recent, home, hung)
+        };
+        let places = home.reader.places.clone().expect("places");
+        let (reader, its_places) = (home.reader.clone(), places.clone());
+        let recent = std::thread::spawn(move || reader.index(&its_places));
+        while !IS_READING.load(Ordering::SeqCst) {
+            assert!(!recent.is_finished(), "it is not read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        home.reader.index(&places);
         home.reader.is_there = |path| {
             while path.ends_with("Documents") && HANGS.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -900,11 +926,19 @@ mod tests {
             assert!(start.elapsed() < LONG, "none answers");
             std::thread::sleep(Duration::from_millis(5));
         }
-        home.reader
-            .index(home.reader.places.as_ref().expect("places"));
-        let files = home.reader.state().files.clone().expect("files");
+        let count = || {
+            let files = home.reader.state().files.clone();
+            files.expect("files").search("letter").len()
+        };
+        HANGS_RECENT.store(false, Ordering::SeqCst);
+        recent.join().expect("it ends");
+        assert_eq!(count(), 2, "one that ends");
+        assert!(!home.reader.state().reading_recent.is_on);
+        IS_READING.store(false, Ordering::SeqCst);
+        home.reader.index(&places);
+        assert!(!IS_READING.load(Ordering::SeqCst), "none starts");
+        assert_eq!(count(), 2);
         HANGS.store(false, Ordering::SeqCst);
-        assert_eq!(files.search("letter").len(), 1);
     }
 
     /// The folders are the same, but not what is in them.
