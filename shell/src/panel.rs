@@ -217,6 +217,8 @@ pub struct PanelModel {
     pub launcher_ctl: Option<std::sync::mpsc::Sender<LauncherCtl>>,
     /// The number of the last [`LauncherCtl::Open`].
     pub launcher_opened: u64,
+    /// Whether that menu had its first frame, and with it the keyboard.
+    pub launcher_shown: bool,
     /// What the press that is under way was on, see [`Msg::OpenerPressed`].
     pub pressed_opener: Option<Opener>,
     /// App ids pinned to the taskbar (the launcher's write-back target),
@@ -261,6 +263,7 @@ impl PanelModel {
             launcher_open: false,
             launcher_ctl: None,
             launcher_opened: 0,
+            launcher_shown: false,
             pressed_opener: None,
             taskbar_pinned: Vec::new(),
             icons: BarIcons::default(),
@@ -307,6 +310,7 @@ fn toggle_launcher(m: &mut PanelModel) {
     m.launcher_open = !m.launcher_open;
     let ctl = if m.launcher_open {
         m.launcher_opened += 1;
+        m.launcher_shown = false;
         LauncherCtl::Open(m.launcher_opened)
     } else {
         LauncherCtl::Close
@@ -356,11 +360,13 @@ pub enum Msg {
     OpenerPressed(Opener),
     /// A button went down anywhere on the bar. What is open closes, unless this was on its own
     /// opener. The press does what it does besides. On the clipboard's button it leaves the menu
-    /// to [`Self::PopoverOpened`].
+    /// to [`Self::PopoverOpened`], if that is on screen.
     BarPressed,
     /// A pinned-but-not-running taskbar button was clicked: launch the app
     /// through the same compositor `spawn_app` path the launcher uses.
     PinnedAppClicked(String),
+    /// The menu that was opened by that number had its first frame.
+    LauncherShown(u64),
     /// The launcher surface closed itself (B1 Task 5: Escape, successful
     /// launch), reported back by the supervisor thread through
     /// the panel inbox, with the number it was opened by. Clears `launcher_open` so
@@ -511,14 +517,26 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             let on = m.pressed_opener.take();
             // The menu had the keyboard, and as it goes a window gets that. The compositor takes
             // the user to be in that window then, and lets the bar open no popover that takes the
-            // keyboard, with the click that is still to come.
-            if m.launcher_open && on.is_none() {
+            // keyboard, with the click that is still to come. A menu that is not on screen yet has
+            // to go now, though: it would come over the popover, and close it.
+            let goes = match on {
+                None => true,
+                Some(Opener::Clip) => !m.launcher_shown,
+                Some(Opener::Start) => false,
+            };
+            if m.launcher_open && goes {
                 toggle_launcher(m);
             }
             match m.open_popover.filter(|_| on != Some(Opener::Clip)) {
                 Some(key) => close_popover(m, key),
                 None => Cmd::None,
             }
+        }
+        Msg::LauncherShown(number) => {
+            if number == m.launcher_opened {
+                m.launcher_shown = true;
+            }
+            Cmd::None
         }
         Msg::LauncherClosed(number) => {
             // One that was open before takes its time to go, and says so when there is
@@ -2882,6 +2900,7 @@ mod tests {
             let case = format!("{presses:?}");
             let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
             let _ = update(&mut m, Msg::StartClicked);
+            let _ = update(&mut m, Msg::LauncherShown(1));
             assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
             for press in presses {
                 let _ = update(&mut m, press);
@@ -2909,6 +2928,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         m.launcher_ctl = Some(tx);
         let _ = update(&mut m, Msg::StartClicked);
+        let _ = update(&mut m, Msg::LauncherShown(1));
         assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
         let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
         let _ = update(&mut m, Msg::BarPressed);
@@ -2923,6 +2943,36 @@ mod tests {
             assert!(!m.launcher_open);
             assert_eq!(rx.try_recv(), closes);
         }
+    }
+
+    /// A menu that is not on screen yet never had the keyboard, and closes with the press. That
+    /// the one before it was shown does not count, nor if that is only heard now.
+    // Mutation checks: leave it open; take the report whatever its number; keep what is known of
+    // the last menu.
+    #[test]
+    fn a_menu_that_is_not_shown_yet_closes_with_the_press() {
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        for shown in [1, 1, 3] {
+            let _ = update(&mut m, Msg::StartClicked);
+            let _ = update(&mut m, Msg::LauncherShown(shown));
+            let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+            let _ = update(&mut m, Msg::BarPressed);
+            let number = m.launcher_opened;
+            assert_eq!(m.launcher_open, shown == number, "{number}");
+            assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(number)));
+            assert_eq!(rx.try_recv().is_err(), shown == number, "{number}");
+            if m.launcher_open {
+                let _ = update(&mut m, Msg::BarPressed);
+                assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+            }
+        }
+        // Nor is anything heard of this one.
+        let _ = update(&mut m, Msg::StartClicked);
+        let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
+        let _ = update(&mut m, Msg::BarPressed);
+        assert!(!m.launcher_open);
     }
 
     // Mutation checks: leave it open; open it with a lock.
