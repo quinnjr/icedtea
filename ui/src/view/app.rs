@@ -3631,6 +3631,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     other => tracing::debug!(?other, "command not applicable to a window"),
                 }
             }
+            // All that was asked for with it is done by now. Another frame would even show a
+            // window that has yet to have its first, and give it the keyboard.
+            if rt.quit {
+                break;
+            }
             if let Some(wanted) = self.shortcuts_hook {
                 window.keep_shortcuts(wanted(&self.model));
             }

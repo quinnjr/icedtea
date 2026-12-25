@@ -15,7 +15,7 @@ use icedtea_harness::Compositor;
 use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::builders::{box_, button};
-use icedtea_ui::view::{App, Cmd, View};
+use icedtea_ui::view::{App, Cmd, Inbox, View};
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::window::{Role, SurfaceSpec, Window};
 
@@ -26,6 +26,43 @@ use icedtea_ui::window::{Role, SurfaceSpec, Window};
 )]
 enum Msg {
     Never,
+}
+
+/// An app that is told to quit before its first frame has none, and does the rest of what it was
+/// told with that.
+// Mutation checks: paint once more; stop before the commands are done.
+#[test]
+fn an_app_that_quits_before_its_first_frame_shows_none() {
+    let compositor = Compositor::spawn();
+    let spec = SurfaceSpec {
+        role: Role::Toplevel,
+        size: (200, 60),
+        title: "quits".to_string(),
+        app_id: "org.icedtea.Quits".to_string(),
+    };
+    let sheet = CompiledSheet::compile("window { background-color: #ffffff; }");
+    let path = compositor.socket_path();
+    let window = Window::open_at_path(path, spec, sheet, FontDatabase::new()).expect("a window");
+    let (inbox, tx) = Inbox::new().expect("an inbox");
+    let (order, done) = std::sync::mpsc::channel();
+    for n in 0..2 {
+        tx.send(n).expect("it is there");
+    }
+    let is_done = order.clone();
+    App::new(
+        (),
+        move |_m: &mut (), n: i32| {
+            let order = order.clone();
+            let task = Cmd::Task(std::rc::Rc::new(move || order.send(n).expect("sent")));
+            Cmd::Batch(vec![Cmd::Quit, task])
+        },
+        |_m: &()| -> View<i32> { box_(Orientation::Horizontal, []) },
+    )
+    .with_inbox(inbox)
+    .on_frame(move |_| is_done.send(-1).expect("sent"))
+    .run(window)
+    .expect("it ends");
+    assert_eq!(done.iter().collect::<Vec<_>>(), [0, 1]);
 }
 
 #[test]
