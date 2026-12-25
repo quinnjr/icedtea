@@ -2706,6 +2706,16 @@ fn a_press_outside_the_panels_is_told_of() {
             assert_eq!(told(&mut vp), expected, "{on}: {is_pressed}");
         }
     }
+    // Whichever is first.
+    for (is_pressed, expected) in [(true, 1), (false, 0)] {
+        vp.button(BTN_RIGHT, is_pressed);
+        assert_eq!(told(&mut vp), expected, "the right one: {is_pressed}");
+        for is_pressed in [is_pressed, false] {
+            vp.button(BTN_LEFT, is_pressed);
+        }
+        vp.frame();
+        assert_eq!(told(&mut vp), 0, "the left one while it is held");
+    }
     let _backdrop = TestClient::map_layer_backdrop(&comp.socket);
     vp.button(BTN_LEFT, true);
     vp.frame();

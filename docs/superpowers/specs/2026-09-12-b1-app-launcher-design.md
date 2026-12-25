@@ -36,8 +36,10 @@ One new surface in the existing shell process (the panel's own pattern:
   panel closes the menu. The press does what it does besides. The bar is
   the shell's own, and closes the menu itself for a press anywhere on it
   but the Start button, whose click toggles. A press on a notification
-  card or on the words of an input method leaves the menu open, and so do
-  the wheel and a drag that begins in the menu. A touch outside does not
+  card, on a panel of another program above the windows (a dock, an
+  on-screen keyboard: `wlr` does not say whose a layer surface is) or on
+  the words of an input method leaves the menu open, and so do the wheel
+  and a drag that begins in the menu. A touch outside does not
   close it yet: `wlr` does not say where a touch was. A
   compositor-driven unmap or kill is covered by the supervisor's
   done-channel reap, which frees the menu slot exactly as a

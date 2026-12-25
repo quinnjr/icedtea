@@ -152,8 +152,13 @@ impl Asked {
 /// Where all outputs are to each other that are known, on or off, plugged in or saved.
 ///
 /// Only a client changes that. Where those are that are on follows from it alone, so it is the
-/// same whatever went and came meanwhile, and after a login. The areas are as when that was last
-/// said: another size since moves the others on, but changes nobody's side.
+/// same whatever went and came meanwhile. The areas are as when that was last said: another size
+/// since moves the others on, but changes nobody's side.
+///
+/// It is the same after a login as well, but for one case: only where the outputs are with their
+/// present sizes is saved, not the sizes that they were placed with. So if one had another size
+/// at the login than when it was placed, its neighbours can be on other sides once it is as large
+/// as before, or once others are on than when that was saved.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Arrangement(Vec<(String, Area)>);
 

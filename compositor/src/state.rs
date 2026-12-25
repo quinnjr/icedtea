@@ -925,6 +925,8 @@ pub struct State {
     /// from `Runtime::touch_state`, `touch_cancelled` clears) and by the
     /// test-only `InjectTouch*` command arms the same way, and read by the
     /// `GetState` arm into `Snapshot.touch_active` (which the panel renders
+    /// Every button that is held.
+    held_buttons: HashSet<u32>,
     /// as its touch indicator). A model mirror rather than a live
     /// `touch_state()` read at `GetState` time so `GetState` stays a pure
     /// model read (see that arm's "no model mutation" comment).
@@ -1713,6 +1715,7 @@ impl State {
             // `cursor_visible: false` is the truthful boot state: the
             // crate applies the first cursor image on the first pointer
             // motion (`ensure_cursor_image`), so before that the cursor
+            held_buttons: HashSet::new(),
             // is `Hidden`. `cursor_pos: None` for the same reason: the
             // model has observed no cursor position yet.
             touch_active: false,
@@ -10674,8 +10677,13 @@ impl wlr::SeatHandler for State {
         // clears it (spuriously rejecting a legit move grab), and a lone
         // right-click press wrongly sets it. "Left button held" is the only
         // reading that matches the grab semantics throughout this file.
-        // The press of another button while that one is held goes to where that was pressed.
-        let is_first = pressed && !self.pointer_pressed;
+        // The press of a button while another one is held goes to where that was pressed.
+        let is_first = pressed && self.held_buttons.is_empty();
+        if pressed {
+            self.held_buttons.insert(button);
+        } else {
+            self.held_buttons.remove(&button);
+        }
         if button == BTN_LEFT {
             self.pointer_pressed = pressed;
         }
