@@ -2887,7 +2887,8 @@ pub(crate) mod tests {
                 }
                 Event::ChangedElsewhere => {
                     self.next += 1;
-                    let height = icedtea_registry::Value::Uint(self.next.unsigned_abs().into());
+                    let height = super::BAR_HEIGHTS.start() + self.next;
+                    let height = icedtea_registry::Value::Uint(height.unsigned_abs().into());
                     let path = icedtea_registry_schema::appearance::BAR_HEIGHT;
                     self.m.registry.set(path, &height).expect("set");
                 }
