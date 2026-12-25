@@ -191,7 +191,7 @@ pub async fn run(conn: &Connection, door: &Door<PowerState, Command>) {
     let dirty = Rc::new(Flag::default());
     let follow = |spec| {
         let flags = vec![Rc::clone(&dirty)];
-        Upstream::new(conn, spec, flags, Box::new(|_, _, _| {}))
+        Upstream::new(conn, spec, flags, Box::new(|_| {}))
     };
     let (upower, new, old) = (follow(&BATTERIES), follow(&NEW), follow(&OLD));
     let service = || {

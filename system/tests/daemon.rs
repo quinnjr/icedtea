@@ -17,6 +17,7 @@ fn daemon(world: &support::World) -> Command {
         .env("DBUS_SYSTEM_BUS_ADDRESS", world.system())
         .env("XDG_RUNTIME_DIR", world.runtime.path())
         .env_remove("PULSE_SERVER")
+        .env_remove("PULSE_RUNTIME_PATH")
         .stderr(Stdio::null());
     daemon
 }
@@ -76,4 +77,22 @@ fn a_system_bus_that_says_nothing_holds_up_nobody() {
     assert!(network.scan().is_err());
     assert!(!network.get_state().unwrap().available);
     assert!(began.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// Mutation check: give the quiet as a directive, which a more exact one overrides.
+#[test]
+fn zbus_is_kept_quiet_whatever_is_asked_for() {
+    let Some(mut world) = world() else { return };
+    let client = world.start();
+    let network = NetworkProxyBlocking::new(&client).unwrap();
+    network.get_state().unwrap();
+    let log = world.log();
+    assert!(log.contains("DEBUG icedtea_system"), "{log}");
+    for line in log.lines() {
+        assert!(
+            !line.contains("TRACE zbus") && !line.contains("DEBUG zbus"),
+            "{line}"
+        );
+        assert!(!line.contains("INFO zbus"), "{line}");
+    }
 }

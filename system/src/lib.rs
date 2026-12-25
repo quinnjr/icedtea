@@ -18,5 +18,6 @@ pub mod power;
 pub mod service;
 mod task;
 mod upstream;
+mod watch;
 
 pub use fail::Fail;

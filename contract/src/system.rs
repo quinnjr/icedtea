@@ -18,6 +18,12 @@
 //! take a while ([`COMMAND_LASTS`]), so a UI must not wait for it on the thread
 //! that draws.
 //!
+//! Commands are carried out for the user of the session, as with our other
+//! daemons. Any of the user's programs can give them, so **a sandboxed one must not
+//! be let near this name**: neither `--talk-name=org.icedtea.System` nor the whole
+//! session bus for a Flatpak. (Without either, its bus proxy keeps it out.) It
+//! could join networks and pair devices, and read the names of those around.
+//!
 //! Much of this was picked by whoever is in radio range or plays a sound, so
 //! the most of each is fixed here, and `bound` holds a state to it.
 
@@ -267,7 +273,9 @@ pub struct BluetoothDevice {
     pub battery: u32,
 }
 
-/// A question about the device that a client pairs, sent to that client alone.
+/// A question about the device that a client pairs, sent to that client alone. A
+/// device without a way to show or take a code may be paired without any: the user
+/// has said which one by `Pair`.
 /// It answers `AnswerPairing(id, yes, code)`, within
 /// [`PAIRING_ANSWER_WITHIN`]. A new question takes the place of the one before,
 /// and the end of `Pair` ends the last.
@@ -362,7 +370,7 @@ pub enum PeripheralKind {
 pub fn readable(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
-        let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+        let hidden = matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
         let c = if c.is_control() || hidden { ' ' } else { c };
         if out.len() + c.len_utf8() > MAX_NAME {
             break;
@@ -489,6 +497,8 @@ mod tests {
         assert_eq!(readable(" Caf\u{e9}\n\u{7}net "), "Caf\u{e9}  net");
         // Would show as "Homegnp.exe" otherwise.
         assert_eq!(readable("Home\u{202e}exe"), "Home exe");
+        // The Arabic letter mark is one of those too, far from the others.
+        assert_eq!(readable("Home\u{61c}1"), "Home 1");
         let long = readable(&"\u{fc}".repeat(1000));
         assert_eq!(long.len(), MAX_NAME);
     }

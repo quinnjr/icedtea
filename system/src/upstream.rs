@@ -13,8 +13,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use async_io::Timer;
 use event_listener::Event;
 use futures_util::StreamExt as _;
 use icedtea_contract::system::SystemError;
@@ -32,12 +33,15 @@ const OBJECTS: &str = "org.freedesktop.DBus.ObjectManager";
 /// How long a call that only asks may take.
 pub const ASK: Duration = Duration::from_secs(10);
 /// The longest pause before a service that doesn't answer is asked again.
-const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+pub const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 /// The most messages that wait to be looked at. With more, everything is asked
 /// for again instead.
 const MAX_WAITING: usize = 4096;
 /// The most objects that are followed.
 const MAX_OBJECTS: usize = 2048;
+/// Where there were more, and some went, everything is asked for again; but not
+/// sooner than this after the last time, however they come and go.
+const AGAIN: Duration = Duration::from_secs(10);
 
 /// How to find a service's objects.
 pub enum Layout {
@@ -70,18 +74,24 @@ type Interfaces = BTreeMap<&'static str, Properties>;
 
 /// The objects of a service, by path.
 #[derive(Default)]
-pub struct Mirror(BTreeMap<String, Interfaces>);
+pub struct Mirror {
+    objects: BTreeMap<String, Interfaces>,
+    /// There are more than fit.
+    more: bool,
+}
 
 impl Mirror {
     pub fn paths(&self, iface: &str) -> impl Iterator<Item = &str> {
-        self.0
+        self.objects
             .iter()
             .filter(move |(_, ifaces)| ifaces.contains_key(iface))
             .map(|(path, _)| path.as_str())
     }
 
     pub fn has(&self, path: &str, iface: &str) -> bool {
-        self.0.get(path).is_some_and(|i| i.contains_key(iface))
+        self.objects
+            .get(path)
+            .is_some_and(|i| i.contains_key(iface))
     }
 
     pub fn get<'a, T>(&'a self, path: &str, iface: &str, property: &str) -> Option<T>
@@ -89,7 +99,7 @@ impl Mirror {
         T: TryFrom<&'a Value<'a>>,
         <T as TryFrom<&'a Value<'a>>>::Error: Into<zbus::zvariant::Error>,
     {
-        let value = self.0.get(path)?.get(iface)?.get(property)?;
+        let value = self.objects.get(path)?.get(iface)?.get(property)?;
         value.downcast_ref::<T>().ok()
     }
 
@@ -106,7 +116,7 @@ impl Mirror {
 
     pub fn bytes(&self, path: &str, iface: &str, property: &str) -> Vec<u8> {
         let Some(value) = self
-            .0
+            .objects
             .get(path)
             .and_then(|i| i.get(iface))
             .and_then(|p| p.get(property))
@@ -128,16 +138,17 @@ impl Mirror {
             return;
         };
         if fresh {
-            if self.0.len() >= MAX_OBJECTS && !self.0.contains_key(path) {
+            if self.objects.len() >= MAX_OBJECTS && !self.objects.contains_key(path) {
+                self.more = true;
                 return;
             }
-            self.0
+            self.objects
                 .entry(path.to_owned())
                 .or_default()
                 .insert(iface, Properties::new());
         }
         // Changes to one that is not there tell nothing: it comes with them.
-        let Some(kept) = self.0.get_mut(path).and_then(|i| i.get_mut(iface)) else {
+        let Some(kept) = self.objects.get_mut(path).and_then(|i| i.get_mut(iface)) else {
             return;
         };
         for (name, value) in properties {
@@ -147,11 +158,16 @@ impl Mirror {
         }
     }
 
+    /// Whether some that did not fit would now.
+    fn has_room_for_more(&self) -> bool {
+        self.more && self.objects.len() < MAX_OBJECTS
+    }
+
     fn forget(&mut self, path: &str, ifaces: &[String]) {
-        if let Some(object) = self.0.get_mut(path) {
+        if let Some(object) = self.objects.get_mut(path) {
             object.retain(|iface, _| !ifaces.iter().any(|gone| gone == iface));
             if object.is_empty() {
-                self.0.remove(path);
+                self.objects.remove(path);
             }
         }
     }
@@ -165,8 +181,16 @@ pub fn bytes(value: &Value<'_>) -> Vec<u8> {
     array.iter().filter_map(|b| u8::try_from(b).ok()).collect()
 }
 
-/// Something else that a service said: the path, the member, the message.
-type Heard = Box<dyn Fn(&str, &str, &Message)>;
+/// What happened, for those to whom it matters even if it is undone a moment
+/// later, when nothing can be seen of it in the mirror.
+pub enum Heard<'a> {
+    /// The service went, or does not answer: what it did for us, it may have ended.
+    Lost,
+    /// It said this: the object's path, the member, the message.
+    Signal(&'a str, &'a str, &'a Message),
+}
+
+type Hear = Box<dyn Fn(&Heard<'_>)>;
 
 pub struct Upstream {
     conn: Connection,
@@ -184,7 +208,7 @@ pub struct Upstream {
     changed: Event,
     /// Raised with each change.
     dirty: Vec<Rc<Flag>>,
-    heard: Heard,
+    hear: Hear,
 }
 
 impl Upstream {
@@ -192,7 +216,7 @@ impl Upstream {
         conn: &Connection,
         spec: &'static Spec,
         dirty: Vec<Rc<Flag>>,
-        heard: Heard,
+        hear: Hear,
     ) -> Rc<Self> {
         Rc::new(Upstream {
             conn: conn.clone(),
@@ -205,7 +229,7 @@ impl Upstream {
             newest: RefCell::default(),
             changed: Event::new(),
             dirty,
-            heard,
+            hear,
         })
     }
 
@@ -252,6 +276,7 @@ impl Upstream {
             return std::future::pending().await;
         }
         let mut pause = Duration::ZERO;
+        let mut asked = Instant::now();
         loop {
             if self.stale.get() {
                 self.catch_up(messages);
@@ -259,6 +284,7 @@ impl Upstream {
             let owned = self.owner.borrow().is_some();
             if owned && (!self.ready.get() || self.stale.get()) {
                 self.stale.set(false);
+                asked = Instant::now();
                 let moved = self.moved.listen();
                 let load = within(ASK, self.load());
                 let said = or(async { Some(load.await) }, async {
@@ -308,7 +334,20 @@ impl Upstream {
                 }
                 continue;
             }
-            let Ok(msg) = messages.recv().await else {
+            let room = self.mirror.borrow().has_room_for_more();
+            let again = async {
+                if !room {
+                    std::future::pending::<()>().await;
+                }
+                Timer::at(asked + AGAIN).await;
+                None
+            };
+            // In this order, as there may always be a message.
+            let Some(msg) = or(again, async { Some(messages.recv().await) }).await else {
+                self.stale.set(true);
+                continue;
+            };
+            let Ok(msg) = msg else {
                 return;
             };
             if self.apply(&msg) {
@@ -336,6 +375,7 @@ impl Upstream {
     fn lost(&self) {
         *self.mirror.borrow_mut() = Mirror::default();
         self.ready.set(false);
+        (self.hear)(&Heard::Lost);
         self.tell();
     }
 
@@ -504,6 +544,8 @@ impl Upstream {
                     return false;
                 };
                 mirror.put(self.spec, path, &iface, changed, false);
+                drop(mirror);
+                (self.hear)(&Heard::Signal(path, member, msg));
                 return true;
             }
             (OBJECTS, "InterfacesAdded") => {
@@ -525,6 +567,8 @@ impl Upstream {
                     return false;
                 };
                 mirror.forget(&path, &ifaces);
+                drop(mirror);
+                (self.hear)(&Heard::Signal(&path, member, msg));
                 return true;
             }
             _ => {}
@@ -532,7 +576,7 @@ impl Upstream {
         if let Layout::Listed { added, removed, .. } = &self.spec.layout {
             if member == *removed {
                 if let Ok(path) = body.deserialize::<OwnedObjectPath>() {
-                    mirror.0.remove(path.as_str());
+                    mirror.objects.remove(path.as_str());
                 }
                 return true;
             }
@@ -543,7 +587,7 @@ impl Upstream {
             }
         }
         drop(mirror);
-        (self.heard)(path, member, msg);
+        (self.hear)(&Heard::Signal(path, member, msg));
         true
     }
 
@@ -645,30 +689,35 @@ pub mod serde_body {
     impl<T: serde::Serialize + DynamicType> Body for T {}
 }
 
-/// The last few of something, by key: what an object said before it went.
+/// The last few of something, by key: what an object said before it went. Each
+/// has a number, by which to tell it from what the same object said before.
 #[derive(Default)]
-pub struct Recent(RefCell<VecDeque<(String, u32)>>);
+pub struct Recent {
+    kept: RefCell<VecDeque<(String, u32, u64)>>,
+    count: Cell<u64>,
+}
 
 impl Recent {
     pub fn put(&self, key: &str, value: u32) {
-        let mut kept = self.0.borrow_mut();
-        kept.retain(|(k, _)| k != key);
+        self.count.set(self.count.get() + 1);
+        let mut kept = self.kept.borrow_mut();
+        kept.retain(|(k, _, _)| k != key);
         if kept.len() >= 16 {
             kept.pop_front();
         }
-        kept.push_back((key.to_owned(), value));
+        kept.push_back((key.to_owned(), value, self.count.get()));
     }
 
-    pub fn forget(&self, key: &str) {
-        self.0.borrow_mut().retain(|(k, _)| k != key);
+    /// The number of the last one.
+    pub fn now(&self) -> u64 {
+        self.count.get()
     }
 
-    pub fn clear(&self) {
-        self.0.borrow_mut().clear();
-    }
-
-    pub fn get(&self, key: &str) -> Option<u32> {
-        let kept = self.0.borrow();
-        kept.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
+    /// What was said after that number.
+    pub fn since(&self, number: u64, key: &str) -> Option<u32> {
+        let kept = self.kept.borrow();
+        kept.iter()
+            .find(|(k, _, n)| k == key && *n > number)
+            .map(|(_, v, _)| *v)
     }
 }

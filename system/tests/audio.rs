@@ -2,13 +2,15 @@
 
 mod support;
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use icedtea_contract::system::{AUDIO_IFACE, AudioState, SystemError};
 use icedtea_system::client::audio::AudioProxyBlocking;
 use pulseaudio::protocol::{Command, SubscriptionEventFacility as Facility};
 use support::sound::{Sound, volume};
 use support::{changes, error, wait, world};
+use zbus::message::Type;
 
 fn state(audio: &AudioProxyBlocking<'_>, when: impl Fn(&AudioState) -> bool) -> AudioState {
     wait("a state", || {
@@ -88,6 +90,7 @@ fn a_storm_of_events_is_told_a_few_times_and_no_change_never() {
     let told = changes::<AudioState>(&client, AUDIO_IFACE);
     std::thread::sleep(Duration::from_millis(300));
     let rounds = sound.room.lock().unwrap().rounds;
+    let began = Instant::now();
     for percent in (0..=100).cycle().take(1000) {
         sound.change(Facility::Sink, |room| {
             room.outputs[0].cvolume = volume(&[percent % 100, 0]);
@@ -101,9 +104,11 @@ fn a_storm_of_events_is_told_a_few_times_and_no_change_never() {
     std::thread::sleep(Duration::from_millis(300));
     let all: Vec<AudioState> = told.try_iter().collect();
     assert_eq!(all.last().unwrap().outputs[1].volume, 33);
-    assert!(all.len() < 40, "{} signals", all.len());
+    // Ten a second, however long the machine took for it.
+    let most = began.elapsed().as_millis() as usize / 100 + 2;
+    assert!(all.len() <= most, "{} signals, not {most}", all.len());
     let asked = sound.room.lock().unwrap().rounds - rounds;
-    assert!(asked < 40, "{asked} rounds");
+    assert!(asked <= most, "{asked} rounds, not {most}");
 
     // Events that change nothing we tell of.
     for _ in 0..20 {
@@ -119,11 +124,14 @@ fn a_storm_of_events_is_told_a_few_times_and_no_change_never() {
 fn a_dragged_slider_ends_where_it_was_let_go() {
     let Some(mut world) = world() else { return };
     let sound = Sound::room();
+    // It takes its time, so that the slider is ahead of it.
+    sound.room.lock().unwrap().takes = Duration::from_millis(300);
     sound.listen(&world.socket());
     let client = world.start();
     let audio = AudioProxyBlocking::new(&client).unwrap();
     state(&audio, |s| s.available);
-    let calls: Vec<_> = (1..=25)
+    let mut answers = zbus::blocking::MessageIterator::from(&client);
+    let mut calls: HashSet<_> = (1..=25)
         .map(|percent| {
             // In the order of the slider, without a wait for the answers.
             let call = zbus::message::Message::method_call(
@@ -138,13 +146,31 @@ fn a_dragged_slider_ends_where_it_was_let_go() {
             .build(&("", percent * 2_u32))
             .unwrap();
             client.send(&call).unwrap();
-            call
+            call.primary_header().serial_num()
         })
         .collect();
     assert_eq!(calls.len(), 25);
+    // Each is answered, and none with an error.
+    while !calls.is_empty() {
+        let answer = answers.next().unwrap().unwrap();
+        let to = answer.header().reply_serial();
+        if to.is_some_and(|to| calls.remove(&to)) {
+            assert_eq!(answer.message_type(), Type::MethodReturn, "{answer:?}");
+        }
+    }
     state(&audio, |s| s.outputs[1].volume == 50);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(audio.get_state().unwrap().outputs[1].volume, 50);
+    let is_volume = |c: &&Command| matches!(c, Command::SetSinkVolume(_));
+    let sent = sound
+        .room
+        .lock()
+        .unwrap()
+        .asked
+        .iter()
+        .filter(is_volume)
+        .count();
+    assert!((1..=8).contains(&sent), "{sent} volumes for 25");
 }
 
 /// Mutation check: don't watch for the socket, or don't try again.

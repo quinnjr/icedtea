@@ -55,6 +55,8 @@ pub fn from_upstream(err: &zbus::Error, secret: bool) -> Fail {
         | "NotAuthorized"
         | "AuthenticationRejected"
         | "AuthenticationCanceled"
+        | "AuthenticationFailed"
+        | "NotYourDevice"
         | "InteractiveAuthorizationRequired"
         | "Rejected" => SystemError::Refused,
         "UnknownObject"
@@ -62,7 +64,9 @@ pub fn from_upstream(err: &zbus::Error, secret: bool) -> Fail {
         | "UnknownDevice"
         | "DoesNotExist"
         | "ConnectionNotActive" => SystemError::NotFound,
-        "InProgress" | "AlreadyActive" | "NotAllowed" => SystemError::Busy,
+        "InProgress" | "AlreadyActive" | "AlreadyEnabledOrDisabled" | "NotAllowed" => {
+            SystemError::Busy
+        }
         "ServiceUnknown" | "NameHasNoOwner" | "NoReply" | "Disconnected" => {
             SystemError::NotAvailable
         }
@@ -75,4 +79,29 @@ pub fn from_upstream(err: &zbus::Error, secret: bool) -> Fail {
         _ => readable(name),
     };
     Fail { error, text }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_refusal_means() {
+        let of = |name: &'static str| {
+            let msg = Message::method_call("/", "M").unwrap().build(&()).unwrap();
+            let name = ErrorName::from_static_str_unchecked(name).into();
+            from_upstream(&zbus::Error::MethodError(name, None, msg), false).error
+        };
+        // The other device hung up, or took the code for wrong.
+        assert_eq!(
+            of("org.bluez.Error.AuthenticationFailed"),
+            SystemError::Refused
+        );
+        assert_eq!(of("org.bluez.Error.InProgress"), SystemError::Busy);
+        assert_eq!(
+            of("org.freedesktop.NetworkManager.AlreadyEnabledOrDisabled"),
+            SystemError::Busy
+        );
+        assert_eq!(of("org.example.Whatever"), SystemError::Failed);
+    }
 }

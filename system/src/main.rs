@@ -1,21 +1,25 @@
 //! `icedtea-system`: see the library.
 
 use icedtea_contract::system::SYSTEM_BUS_NAME;
-use icedtea_system::bluetooth::Times;
-use icedtea_system::daemon;
+use icedtea_system::daemon::{self, Options};
 use icedtea_system::service::ServeError;
+use tracing::Level;
+use tracing_subscriber::filter::{FilterExt as _, filter_fn};
+use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 fn main() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+    let wanted = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // It can log whole messages, and there are passphrases in some.
-    let quiet = "zbus=warn".parse().expect("a valid directive");
-    tracing_subscriber::fmt()
-        .with_env_filter(filter.add_directive(quiet))
+    // It can log whole messages, and there are passphrases in some. A directive
+    // would give way to a more exact one in `RUST_LOG`; this doesn't.
+    let quiet = filter_fn(|of| !of.target().starts_with("zbus") || *of.level() <= Level::WARN);
+    let log = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .init();
+        .with_filter(wanted.and(quiet));
+    tracing_subscriber::registry().with(log).init();
 
-    match async_io::block_on(Box::pin(daemon::run(Times::default()))) {
+    match async_io::block_on(Box::pin(daemon::run(Options::default()))) {
         Ok(()) => {
             eprintln!("icedtea-system: the bus connection ended");
         }

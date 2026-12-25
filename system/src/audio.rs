@@ -9,7 +9,6 @@
 mod session;
 
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -17,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer};
 use icedtea_contract::system::AudioState;
-use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 
 use crate::service::{Ask, Door};
 use crate::task::{next_pause, or, within};
+use crate::watch::Watch;
 use session::Session;
 
 /// What a command is about. A device by the server's name for it, or the
@@ -73,41 +72,6 @@ fn socket() -> Option<PathBuf> {
 fn core() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
     Some(Path::new(&dir).join("pipewire-0"))
-}
-
-/// Tells of changes in the nearest directory that there is above each path.
-struct Watch(Option<Async<OwnedFd>>);
-
-impl Watch {
-    fn above<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
-        let watch = || {
-            let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok()?;
-            let what = WatchFlags::CREATE
-                | WatchFlags::MOVED_TO
-                | WatchFlags::DELETE_SELF
-                | WatchFlags::MOVE_SELF
-                | WatchFlags::ONLYDIR;
-            for path in paths {
-                path.ancestors()
-                    .skip(1)
-                    .find(|dir| inotify::add_watch(&fd, *dir, what).is_ok())?;
-            }
-            Async::new(fd).ok()
-        };
-        Watch(watch())
-    }
-
-    async fn change(&self) {
-        let Some(fd) = &self.0 else {
-            return std::future::pending().await;
-        };
-        if fd.readable().await.is_err() {
-            return std::future::pending().await;
-        }
-        // What it was doesn't matter: whoever waits looks for itself.
-        let mut events = [0u8; 4096];
-        while rustix::io::read(fd.get_ref(), &mut events[..]).is_ok_and(|read| read > 0) {}
-    }
 }
 
 /// Which socket this is, to know a new one by.

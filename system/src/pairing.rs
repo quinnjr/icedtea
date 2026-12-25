@@ -1,9 +1,18 @@
 //! The agent: whom BlueZ asks about the device that is being paired.
 //!
 //! It is registered only for the length of a pairing that the user began, and
-//! it answers for that one device. It is never the default agent, so BlueZ does
-//! not come to it with a device that pairs by itself. It decides nothing: a
-//! question goes to the user, and one without an answer is a no.
+//! it answers for that one device. It decides nothing: a question goes to the
+//! user, and one without an answer is a no.
+//!
+//! We never ask to be the default agent, but BlueZ makes the first one there is
+//! just that. So for that time it comes to us with any other device too: one that
+//! begins to pair by itself, or one that is paired and wants to connect. Those are
+//! turned down, which is what happens without an agent.
+//!
+//! A device that has no way to show or take a code (a mouse, most headsets) is
+//! paired without a question if the user began it: BlueZ doesn't ask then, and the
+//! user has already said which device. If the other side began it, BlueZ does ask,
+//! by `RequestAuthorization`, and so it is one of those above.
 
 use std::sync::{Arc, Mutex, PoisonError};
 

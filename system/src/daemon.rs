@@ -1,4 +1,4 @@
-//! What runs when: the interfaces always, sound by itself, and the three
+//! What runs when: the interfaces always, sound by itself, and the
 //! domains of the system bus for as long as there is one.
 
 use std::time::Duration;
@@ -19,9 +19,26 @@ const CONNECT: Duration = Duration::from_secs(10);
 /// once; those that come right after it, together.
 pub const PACE: Duration = Duration::from_millis(100);
 
+/// What the tests have otherwise.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub times: Times,
+    /// Whose commands are carried out.
+    pub owner: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            times: Times::default(),
+            owner: rustix::process::geteuid().as_raw(),
+        }
+    }
+}
+
 /// Run until the session bus is gone.
-pub async fn run(times: Times) -> Result<(), ServeError> {
-    let (session, doors) = serve().await?;
+pub async fn run(options: Options) -> Result<(), ServeError> {
+    let (session, doors) = serve(options.owner).await?;
     or(
         work(&session),
         or(
@@ -32,7 +49,7 @@ pub async fn run(times: Times) -> Result<(), ServeError> {
             async {
                 futures_util::future::join(
                     Box::pin(audio::run(&doors.audio)),
-                    Box::pin(system(&doors, times)),
+                    Box::pin(system(&doors, &options)),
                 )
                 .await;
                 Ok(())
@@ -49,7 +66,7 @@ async fn closed(conn: &Connection) {
     while let Some(Ok(_)) = messages.next().await {}
 }
 
-async fn system(doors: &Doors, times: Times) {
+async fn system(doors: &Doors, options: &Options) {
     let mut pause = Duration::ZERO;
     // Whoever asks for something without a system bus is told so.
     let closed_doors = || async {
@@ -80,7 +97,7 @@ async fn system(doors: &Doors, times: Times) {
                         // Boxed, as they are large.
                         join3(
                             Box::pin(network::run(&conn, &doors.network)),
-                            Box::pin(bluetooth::run(&conn, &doors.bluetooth, times)),
+                            Box::pin(bluetooth::run(&conn, &doors.bluetooth, options.times)),
                             Box::pin(power::run(&conn, &doors.power)),
                         )
                         .await;

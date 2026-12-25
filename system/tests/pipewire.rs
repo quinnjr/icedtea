@@ -1,8 +1,10 @@
 //! The one test with a real `pipewire-pulse`, which plays into nothing: with a
 //! runtime directory of its own, no session manager and no device.
 //!
-//! It is skipped, visibly, where there is none. `ICEDTEA_PIPEWIRE_ROOT` names a
-//! directory to look in instead of `/`, with the programs in its `usr/bin`.
+//! It is ignored unless it is asked for (`--ignored`, in nextest `--run-ignored
+//! all`), and then it fails where there is no PipeWire: a test that does nothing
+//! must not look like one that is passed. `ICEDTEA_PIPEWIRE_ROOT` names a directory
+//! to look in instead of `/`, with the programs in its `usr/bin`.
 
 mod support;
 
@@ -12,7 +14,7 @@ use std::time::Duration;
 
 use icedtea_contract::system::{AUDIO_IFACE, AudioState};
 use icedtea_system::client::audio::AudioProxyBlocking;
-use support::{SKIP_MARKER, changes, wait, world};
+use support::{changes, wait, world};
 
 struct Program(Child);
 
@@ -63,14 +65,12 @@ pulse.properties = { server.address = [ "unix:native" ] server.dbus-name = "" }
 "#;
 
 #[test]
+#[ignore = "needs PipeWire: --run-ignored all, and maybe ICEDTEA_PIPEWIRE_ROOT"]
 fn a_real_server_is_followed_and_told() {
     let root = std::env::var("ICEDTEA_PIPEWIRE_ROOT").unwrap_or_default();
     let binary = format!("{root}/usr/bin/pipewire");
-    if !Path::new(&binary).exists() {
-        eprintln!("{SKIP_MARKER} no pipewire");
-        return;
-    }
-    let Some(mut world) = world() else { return };
+    assert!(Path::new(&binary).exists(), "there is no {binary}");
+    let mut world = world().expect("a dbus-daemon");
     let runtime = world.runtime.path().to_owned();
     std::fs::write(runtime.join("core.conf"), CORE).unwrap();
     std::fs::write(runtime.join("pulse.conf"), PULSE).unwrap();

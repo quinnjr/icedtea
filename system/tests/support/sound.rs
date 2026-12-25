@@ -7,6 +7,7 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pulseaudio::protocol::{
     self as pulse, AuthReply, ChannelVolume, Command, Prop, PulseError, ServerInfo, SinkInfo,
@@ -26,6 +27,8 @@ pub struct Room {
     pub default_input: String,
     /// Take what is said, and say nothing.
     pub hangs: bool,
+    /// How long it takes to set a volume.
+    pub takes: Duration,
     /// What was asked, but for the lists.
     pub asked: Vec<Command>,
     /// How often there was a request for a list.
@@ -155,6 +158,10 @@ impl Sound {
         let mut reader = BufReader::new(client.try_clone().unwrap());
         let version = SPOKEN;
         while let Ok((seq, command)) = pulse::read_command_message(&mut reader, version) {
+            if let Command::SetSinkVolume(_) = command {
+                let takes = self.room.lock().unwrap().takes;
+                std::thread::sleep(takes);
+            }
             let mut room = self.room.lock().unwrap();
             if room.hangs {
                 continue;

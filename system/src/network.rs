@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use futures_util::future::join3;
@@ -21,8 +21,8 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use crate::daemon::PACE;
 use crate::fail::{Fail, fail};
 use crate::service::{Ask, Dict, Door, Secret};
-use crate::task::{Flag, or, within};
-use crate::upstream::{ASK, Layout, Mirror, Recent, Spec, Upstream, bytes};
+use crate::task::{Flag, next_pause, or};
+use crate::upstream::{ASK, Heard, LONGEST_PAUSE, Layout, Mirror, Recent, Spec, Upstream, bytes};
 
 const MANAGER: &str = "org.freedesktop.NetworkManager";
 const ROOT: &str = "/org/freedesktop/NetworkManager";
@@ -53,7 +53,7 @@ static SPEC: Spec = Spec {
             POINT,
             &["Ssid", "Strength", "Flags", "WpaFlags", "RsnFlags"],
         ),
-        (ACTIVE, &["Uuid", "State"]),
+        (ACTIVE, &["Uuid", "State", "Devices"]),
         (PROFILE, &["Flags"]),
     ],
     signals: &[
@@ -198,6 +198,37 @@ fn steady(now: u32, before: Option<u32>) -> u32 {
     }
 }
 
+/// How far a saved connection is; the furthest, if it is up more than once.
+fn link_of(mirror: &Mirror, uuid: &str) -> Link {
+    mirror
+        .paths(ACTIVE)
+        .filter(|path| mirror.text(path, ACTIVE, "Uuid") == uuid)
+        .map(|path| link(mirror.get(path, ACTIVE, "State")))
+        .min_by_key(|link| rank(*link))
+        .unwrap_or_default()
+}
+
+/// One that is not the user's: NetworkManager made it up for a device that another
+/// program set up, or it is gone when it ends, as with ours that try a passphrase.
+fn passing(mirror: &Mirror, path: &str) -> bool {
+    mirror.get::<u32>(path, PROFILE, "Flags").unwrap_or(0) & (2 | 4) != 0
+}
+
+/// The saved connection for a network. Of several, the one in use.
+fn known<'a>(
+    mirror: &Mirror,
+    profiles: &'a Profiles,
+    ssid: &[u8],
+    security: WifiSecurity,
+) -> Option<(&'a str, &'a Profile)> {
+    profiles
+        .iter()
+        .filter(|(_, p)| p.kind == ConnectionKind::Wifi && !p.uuid.is_empty())
+        .filter(|(path, p)| p.ssid == ssid && p.security == security && !passing(mirror, path))
+        .min_by_key(|(_, p)| rank(link_of(mirror, &p.uuid)))
+        .map(|(path, p)| (path.as_str(), p))
+}
+
 fn state(
     mirror: &Mirror,
     profiles: &Profiles,
@@ -206,16 +237,6 @@ fn state(
 ) -> NetworkState {
     let flag = |name| mirror.get::<bool>(ROOT, MANAGER, name).unwrap_or(false);
     let number = |name| mirror.get::<u32>(ROOT, MANAGER, name).unwrap_or(0);
-
-    let mut links: HashMap<&str, Link> = HashMap::new();
-    for path in mirror.paths(ACTIVE) {
-        let now = link(mirror.get(path, ACTIVE, "State"));
-        let kept = links.entry(mirror.text(path, ACTIVE, "Uuid")).or_default();
-        if rank(now) < rank(*kept) {
-            *kept = now;
-        }
-    }
-    let link_of = |uuid: &str| links.get(uuid).copied().unwrap_or_default();
 
     // The access points in use, and how far each is.
     let mut in_use: HashMap<String, Link> = HashMap::new();
@@ -241,12 +262,8 @@ fn state(
             .entry((ssid.clone(), security as u8))
             .or_insert_with(|| WifiNetwork {
                 name: readable(&String::from_utf8_lossy(&ssid)),
-                uuid: profiles
-                    .values()
-                    .filter(|p| p.ssid == ssid && p.security == security)
-                    // Of several, the one in use.
-                    .min_by_key(|p| rank(link_of(&p.uuid)))
-                    .map(|p| p.uuid.clone())
+                uuid: known(mirror, profiles, &ssid, security)
+                    .map(|(_, p)| p.uuid.clone())
                     .unwrap_or_default(),
                 ssid,
                 security,
@@ -271,16 +288,14 @@ fn state(
         key(a).cmp(&key(b)).then_with(|| a.name.cmp(&b.name))
     });
 
-    // One that NetworkManager made up for a device that another program set up.
-    let made_up = |path: &str| mirror.get::<u32>(path, PROFILE, "Flags").unwrap_or(0) & 2 != 0;
     let mut connections: Vec<Saved> = profiles
         .iter()
-        .filter(|(path, p)| !p.uuid.is_empty() && !made_up(path))
+        .filter(|(path, p)| !p.uuid.is_empty() && !passing(mirror, path))
         .map(|(_, p)| Saved {
             uuid: p.uuid.clone(),
             name: p.name.clone(),
             kind: p.kind,
-            link: link_of(&p.uuid),
+            link: link_of(mirror, &p.uuid),
         })
         .collect();
     connections.sort_by(|a, b| (&a.name, &a.uuid).cmp(&(&b.name, &b.uuid)));
@@ -365,10 +380,15 @@ pub async fn run(conn: &Connection, door: &Door<NetworkState, Command>) {
     let reasons = Rc::new(Recent::default());
     let heard = {
         let (outdated, reasons) = (Rc::clone(&outdated), Rc::clone(&reasons));
-        move |path: &str, member: &str, msg: &zbus::Message| {
+        move |what: &Heard<'_>| {
+            let Heard::Signal(path, member, msg) = what else {
+                return;
+            };
             let body = msg.body();
-            if member == "Updated" {
-                outdated.borrow_mut().insert(path.to_owned());
+            if *member == "Updated" {
+                outdated.borrow_mut().insert((*path).to_owned());
+            } else if *member != "StateChanged" {
+                // The mirror has it.
             } else if let Ok((4, reason)) = body.deserialize::<(u32, u32)>() {
                 // Of an active connection: it is over.
                 reasons.put(path, reason);
@@ -410,8 +430,6 @@ impl Network<'_> {
                     &last,
                 )
             } else {
-                // Another one counts its connections from the start.
-                self.reasons.clear();
                 NetworkState::default()
             };
             self.door.publish(now).await;
@@ -421,6 +439,9 @@ impl Network<'_> {
 
     /// Read each saved connection once, and again when it was changed.
     async fn read_profiles(&self) {
+        // Those that got no answer, to be asked for again after a pause.
+        let mut silent: HashSet<String> = HashSet::new();
+        let (mut pause, mut again) = (Duration::ZERO, None);
         loop {
             let unread = {
                 let mirror = self.nm.mirror.borrow();
@@ -428,8 +449,10 @@ impl Network<'_> {
                 let mut outdated = self.outdated.borrow_mut();
                 profiles.retain(|path, _| mirror.has(path, PROFILE));
                 outdated.retain(|path| mirror.has(path, PROFILE));
+                silent.retain(|path| mirror.has(path, PROFILE));
                 let next = mirror
                     .paths(PROFILE)
+                    .filter(|path| !silent.contains(*path))
                     .find(|path| !profiles.contains_key(*path) || outdated.contains(*path))
                     .map(str::to_owned);
                 if let Some(path) = &next {
@@ -438,15 +461,41 @@ impl Network<'_> {
                 next
             };
             let Some(path) = unread else {
-                self.unread.taken().await;
+                if silent.is_empty() {
+                    (pause, again) = (Duration::ZERO, None);
+                    self.unread.taken().await;
+                    continue;
+                }
+                // Not later for what happens in between.
+                let at = *again.get_or_insert_with(|| {
+                    pause = next_pause(pause, LONGEST_PAUSE);
+                    Instant::now() + pause
+                });
+                let over = async {
+                    Timer::at(at).await;
+                    true
+                };
+                let more = async {
+                    self.unread.taken().await;
+                    false
+                };
+                if or(over, more).await {
+                    again = None;
+                    self.outdated.borrow_mut().extend(silent.drain());
+                }
                 continue;
             };
-            // Another user's says no, and is none of ours.
-            let read = self
-                .settings(&path)
-                .await
-                .ok()
-                .and_then(|settings| profile(&settings));
+            let read = match self.settings(&path).await {
+                Ok(settings) => profile(&settings),
+                Err(err)
+                    if matches!(err.error, SystemError::TimedOut | SystemError::NotAvailable) =>
+                {
+                    silent.insert(path);
+                    continue;
+                }
+                // Another user's says no, and is none of ours.
+                Err(_) => None,
+            };
             self.profiles
                 .borrow_mut()
                 .insert(path, read.unwrap_or_default());
@@ -494,10 +543,14 @@ impl Network<'_> {
                     .set(ROOT, MANAGER, "WirelessEnabled", Value::from(*on))
                     .await
             }
-            Command::SetNetworking(on) if *on == self.door.last().enabled => Ok(()),
+            // Whatever the state says: it may be about to change.
             Command::SetNetworking(on) => {
                 let done = self.nm.call((ROOT, MANAGER, "Enable"), &(*on,), ASK).await;
-                done.map(|_| ())
+                match done {
+                    // It is that already.
+                    Err(err) if err.error == SystemError::Busy => Ok(()),
+                    done => done.map(|_| ()),
+                }
             }
         };
         ask.answer(answer);
@@ -559,7 +612,7 @@ impl Network<'_> {
     }
 
     async fn bring_up(&self, profile: &str, device: &str, point: &str) -> Result<(), Fail> {
-        self.reasons.forget(device);
+        let since = self.reasons.now();
         let reply = self
             .nm
             .call(
@@ -569,7 +622,7 @@ impl Network<'_> {
             )
             .await?;
         let active: OwnedObjectPath = reply.body().deserialize().map_err(|_| garbled())?;
-        self.come_up(&active, device).await
+        self.come_up(&active, device, since).await
     }
 
     async fn deactivate(&self, uuid: &str) -> Result<(), Fail> {
@@ -627,17 +680,18 @@ impl Network<'_> {
         security: WifiSecurity,
         passphrase: &Secret,
     ) -> Result<(), Fail> {
-        let known = self
-            .profiles
-            .borrow()
-            .iter()
-            .filter(|(_, p)| p.kind == ConnectionKind::Wifi)
-            .find(|(_, p)| p.ssid == ssid && p.security == security && !p.uuid.is_empty())
-            .map(|(path, _)| path.clone());
+        // The one that the state names.
+        let known = known(
+            &self.nm.mirror.borrow(),
+            &self.profiles.borrow(),
+            ssid,
+            security,
+        )
+        .map(|(path, p)| (path.to_owned(), p.uuid.clone()));
         let Some((device, point)) = self.best(ssid, security) else {
             return Err(fail(SystemError::NotFound, "the network is out of reach"));
         };
-        if let Some(path) = &known
+        if let Some((path, _)) = &known
             && passphrase.0.is_empty()
         {
             return self.bring_up(path, &device, &point).await;
@@ -648,24 +702,96 @@ impl Network<'_> {
             flags("WpaFlags") | flags("RsnFlags")
         };
         let keys = keys(security, ways, passphrase)?;
-        if let Some(path) = known {
-            // Another passphrase for one that is known: the router has a new one.
-            let mut settings = self.settings(&path).await?;
-            if let Some(keys) = keys {
-                let group = settings
-                    .entry("802-11-wireless-security".to_owned())
-                    .or_default();
-                for (key, value) in keys {
-                    let value = value.try_to_owned().map_err(|_| garbled())?;
-                    group.insert(key.to_owned(), value);
-                }
+        match (known, keys) {
+            (Some((path, uuid)), Some(keys)) => {
+                let new = Keys { keys, ways };
+                self.renew(&path, &uuid, &new, &device, &point).await
             }
-            self.nm
-                .call_with(&path, PROFILE, "Update", &(settings,), ASK, true)
-                .await?;
-            return self.bring_up(&path, &device, &point).await;
+            // It needs none.
+            (Some((path, _)), None) => self.bring_up(&path, &device, &point).await,
+            (None, keys) => self.add(ssid, keys, &device, &point).await,
         }
-        self.add(ssid, keys, &device, &point).await
+    }
+
+    /// Another passphrase for a network that is known: its router has a new one, or
+    /// the user mistyped it.
+    ///
+    /// What is saved is not touched before the new one has worked. It is tried with
+    /// a copy that NetworkManager keeps in memory, for as long as it is up and we
+    /// are on the bus: whoever of the two ends in between, nothing is left of it.
+    async fn renew(
+        &self,
+        path: &str,
+        uuid: &str,
+        new: &Keys<'_>,
+        device: &str,
+        point: &str,
+    ) -> Result<(), Fail> {
+        let was_up = link_of(&self.nm.mirror.borrow(), uuid) == Link::On;
+        let mut copy = self.settings(path).await?;
+        new.put(&mut copy)?;
+        let mine = self.for_this_user().await;
+        let connection = copy.entry("connection".to_owned()).or_default();
+        // It gets one of its own.
+        connection.remove("uuid");
+        connection.remove("timestamp");
+        if let Some(mine) = mine {
+            let mine = mine.try_to_owned().map_err(|_| garbled())?;
+            connection.insert("permissions".to_owned(), mine);
+        }
+        let options = Dict::from([
+            ("persist", "volatile".into()),
+            ("bind-activation", "dbus-client".into()),
+        ]);
+        let since = self.reasons.now();
+        let reply = self
+            .nm
+            .call_with(
+                ROOT,
+                MANAGER,
+                "AddAndActivateConnection2",
+                &(copy, object(device)?, object(point)?, options),
+                ASK,
+                true,
+            )
+            .await?;
+        type Added = (
+            OwnedObjectPath,
+            OwnedObjectPath,
+            HashMap<String, OwnedValue>,
+        );
+        let (_, active, _): Added = reply.body().deserialize().map_err(|_| garbled())?;
+        let saved = async {
+            self.come_up(&active, device, since).await?;
+            // It may have been changed in the meantime.
+            let mut settings = self.settings(path).await?;
+            new.put(&mut settings)?;
+            self.nm
+                .call_with(path, PROFILE, "Update", &(settings,), ASK, true)
+                .await
+        };
+        if let Err(err) = saved.await {
+            // Not left up: it would be gone at some time, and nobody knew why.
+            self.take_down(&active).await;
+            if was_up {
+                // With what is saved, as before. Nobody waits for that.
+                let before = (object(path)?, object(device)?, object("/")?);
+                let _ = self
+                    .nm
+                    .call((ROOT, MANAGER, "ActivateConnection"), &before, ASK)
+                    .await;
+            }
+            return Err(err);
+        }
+        self.bring_up(path, device, point).await
+    }
+
+    async fn take_down(&self, active: &str) {
+        let Ok(active) = object(active) else {
+            return;
+        };
+        let call = (ROOT, MANAGER, "DeactivateConnection");
+        let _ = self.nm.call(call, &(active,), ASK).await;
     }
 
     /// Save a new connection, and forget it again if it does not come up: it
@@ -678,23 +804,16 @@ impl Network<'_> {
         point: &str,
     ) -> Result<(), Fail> {
         let mut connection = Dict::from([("type", "802-11-wireless".into())]);
-        if !self.may_share().await
-            && let Ok(user) = std::env::var("USER")
-        {
-            // For this user alone, which needs no administrator.
-            connection.insert("permissions", Value::from(vec![format!("user:{user}:")]));
+        if let Some(mine) = self.for_this_user().await {
+            connection.insert("permissions", mine);
         }
-        let mut settings = HashMap::from([
-            ("connection", connection),
-            (
-                "802-11-wireless",
-                Dict::from([("ssid", Value::from(ssid.to_vec()))]),
-            ),
-        ]);
+        let wireless = Dict::from([("ssid", Value::from(ssid.to_vec()))]);
+        let mut settings =
+            HashMap::from([("connection", connection), ("802-11-wireless", wireless)]);
         if let Some(keys) = keys {
             settings.insert("802-11-wireless-security", keys);
         }
-        self.reasons.forget(device);
+        let since = self.reasons.now();
         let reply = self
             .nm
             .call_with(
@@ -708,7 +827,7 @@ impl Network<'_> {
             .await?;
         let (profile, active): (OwnedObjectPath, OwnedObjectPath) =
             reply.body().deserialize().map_err(|_| garbled())?;
-        let up = self.come_up(&active, device).await;
+        let up = self.come_up(&active, device, since).await;
         if up.is_err() {
             let gone = self.nm.call((&profile, PROFILE, "Delete"), &(), ASK).await;
             if let Err(err) = gone
@@ -718,6 +837,16 @@ impl Network<'_> {
             }
         }
         up
+    }
+
+    /// Who may use a new connection, unless it is for all: this user alone, which
+    /// needs no administrator.
+    async fn for_this_user(&self) -> Option<Value<'static>> {
+        if self.may_share().await {
+            return None;
+        }
+        let user = std::env::var("USER").ok()?;
+        Some(Value::from(vec![format!("user:{user}:")]))
     }
 
     /// Whether this user may save a connection for all users.
@@ -735,18 +864,27 @@ impl Network<'_> {
         })
     }
 
-    /// Wait until a connection is up, or is not going to be.
-    async fn come_up(&self, active: &str, device: &str) -> Result<(), Fail> {
+    /// Wait until a connection is up, or is not going to be. `since`: the last
+    /// reason before it was begun.
+    async fn come_up(&self, active: &str, device: &str, since: u64) -> Result<(), Fail> {
         let mut seen = false;
+        // Those that it is on, which NetworkManager may have chosen. It names none
+        // any more when it is over.
+        let mut devices = BTreeSet::from([device.to_owned()]);
         let up = self
             .nm
             .until(CONNECT, |mirror| {
                 let there = mirror.has(active, ACTIVE);
                 seen |= there;
+                if let Some(on) = mirror.get::<&Value<'_>>(active, ACTIVE, "Devices") {
+                    devices.extend(paths(on));
+                }
                 match mirror.get::<u32>(active, ACTIVE, "State") {
                     Some(2) => Some(true),
                     Some(3 | 4) => Some(false),
-                    _ if self.reasons.get(active).is_some() || (seen && !there) => Some(false),
+                    _ if self.reasons.since(since, active).is_some() || (seen && !there) => {
+                        Some(false)
+                    }
                     _ => None,
                 }
             })
@@ -754,37 +892,69 @@ impl Network<'_> {
         match up {
             Some(true) => return Ok(()),
             None => {
-                let _ = self
-                    .nm
-                    .call(
-                        (ROOT, MANAGER, "DeactivateConnection"),
-                        &(object(active)?,),
-                        ASK,
-                    )
-                    .await;
+                self.take_down(active).await;
                 return Err(fail(SystemError::TimedOut, "it does not get connected"));
             }
             Some(false) => {}
         }
         // The reason comes by a message of its own.
-        let reason = within(Duration::from_millis(300), async {
-            while self.reasons.get(active).is_none() {
-                self.nm.until(ASK, |_| self.reasons.get(active)).await;
-            }
-        });
-        reason.await;
+        let why = self
+            .nm
+            .until(Duration::from_millis(300), |_| {
+                self.reasons.since(since, active)
+            })
+            .await;
+        // The device's, which comes before that. For Wi-Fi only this one tells: the
+        // connection has no more to say than that the device gave up.
+        let of_device = |reason| {
+            devices
+                .iter()
+                .any(|device| self.reasons.since(since, device) == Some(reason))
+        };
         // `NMActiveConnectionStateReason`: 9 no secrets, 10 login failed;
-        // `NMDeviceStateReason`: 7 no secrets.
-        let no_secrets =
-            matches!(self.reasons.get(active), Some(9 | 10)) || self.reasons.get(device) == Some(7);
-        Err(if no_secrets {
+        // `NMDeviceStateReason`: 7 no secrets, 53 no such network.
+        Err(if matches!(why, Some(9 | 10)) || of_device(7) {
             fail(
                 SystemError::BadPassphrase,
                 "the passphrase is wrong or missing",
             )
+        } else if of_device(53) {
+            fail(SystemError::NotFound, "the network is out of reach")
         } else {
             fail(SystemError::Failed, "it did not get connected")
         })
+    }
+}
+
+/// New keys for a connection that is saved.
+struct Keys<'a> {
+    keys: Dict<'a>,
+    /// The ways to the keys that the access point knows.
+    ways: u32,
+}
+
+impl Keys<'_> {
+    fn put(&self, settings: &mut Settings) -> Result<(), Fail> {
+        let owned = |value: &Value<'_>| value.try_to_owned().map_err(|_| garbled());
+        let group = settings
+            .entry("802-11-wireless-security".to_owned())
+            .or_default();
+        let is_sae = group
+            .get("key-mgmt")
+            .is_some_and(|way| way.downcast_ref::<&str>() == Ok("sae"));
+        for (key, value) in &self.keys {
+            // Not back to the older way, if the network still has the new one.
+            if *key == "key-mgmt" && is_sae && self.ways & SAE != 0 {
+                continue;
+            }
+            group.insert((*key).to_owned(), owned(value)?);
+        }
+        if self.keys.contains_key("psk") {
+            // Kept by NetworkManager. Saved by another desktop, it may be that one's
+            // to keep, or nobody's; then the one that we send would not be used.
+            group.insert("psk-flags".to_owned(), owned(&0_u32.into())?);
+        }
+        Ok(())
     }
 }
 

@@ -1,7 +1,7 @@
 //! Bluetooth, by BlueZ (5.66 and later: that of Debian 12).
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use crate::fail::{Fail, fail};
 use crate::pairing::{AGENT_PATH, Agent, Question, Turn};
 use crate::service::{Ask, Door, Secret, left};
 use crate::task::{Flag, or, within};
-use crate::upstream::{ASK, Layout, Mirror, Spec, Upstream};
+use crate::upstream::{ASK, Heard, Layout, Mirror, Spec, Upstream};
 
 pub const BLUEZ: &str = "org.bluez";
 const ADAPTER: &str = "org.bluez.Adapter1";
@@ -87,8 +87,14 @@ pub enum Command {
     Remove(String),
 }
 
-/// The adapter that is used: one that is on, or else the first.
-fn adapter(mirror: &Mirror) -> Option<String> {
+/// The adapter that is used: the one that searches, or one that is on, or else
+/// the first.
+fn adapter(mirror: &Mirror, searching: Option<&str>) -> Option<String> {
+    if let Some(path) = searching
+        && mirror.has(path, ADAPTER)
+    {
+        return Some(path.to_owned());
+    }
     let on = |path: &&str| mirror.get::<bool>(path, ADAPTER, "Powered") == Some(true);
     let path = mirror
         .paths(ADAPTER)
@@ -97,8 +103,9 @@ fn adapter(mirror: &Mirror) -> Option<String> {
     path.map(str::to_owned)
 }
 
-fn state(mirror: &Mirror, discovering: bool) -> BluetoothState {
-    let Some(adapter) = adapter(mirror) else {
+fn state(mirror: &Mirror, searching: Option<&str>) -> BluetoothState {
+    let discovering = searching.is_some();
+    let Some(adapter) = adapter(mirror, searching) else {
         return BluetoothState {
             available: true,
             ..BluetoothState::default()
@@ -145,6 +152,88 @@ fn devices_of<'a>(mirror: &'a Mirror, adapter: &'a str) -> impl Iterator<Item = 
         .filter(move |path| mirror.object(path, DEVICE, "Adapter").as_deref() == Some(adapter))
 }
 
+/// The search that BlueZ makes for us: one, for all clients that want it.
+struct Search {
+    /// Those clients, and which of its searches each is at.
+    clients: RefCell<BTreeMap<String, u64>>,
+    count: Cell<u64>,
+    changed: Event,
+    /// Held by whoever starts or stops it: BlueZ turns down the one while the
+    /// other is under way.
+    turn: async_lock::Mutex<()>,
+    /// The adapter that was told to search, and whether it does by now.
+    on: RefCell<Option<(String, bool)>>,
+    dirty: Rc<Flag>,
+}
+
+impl Search {
+    fn new(dirty: &Rc<Flag>) -> Rc<Self> {
+        Rc::new(Search {
+            clients: RefCell::default(),
+            count: Cell::new(0),
+            changed: Event::new(),
+            turn: async_lock::Mutex::new(()),
+            on: RefCell::default(),
+            dirty: Rc::clone(dirty),
+        })
+    }
+
+    /// The adapter that searches.
+    fn adapter(&self) -> Option<String> {
+        let on = self.on.borrow();
+        on.as_ref()
+            .filter(|(_, does)| *does)
+            .map(|(path, _)| path.clone())
+    }
+
+    fn is(&self, client: &str, this: u64) -> bool {
+        self.clients.borrow().get(client) == Some(&this)
+    }
+
+    /// It could not be started for this client.
+    fn give_up(&self, client: &str) {
+        self.clients.borrow_mut().remove(client);
+        *self.on.borrow_mut() = None;
+    }
+
+    /// There is none any more, for nobody.
+    fn end(&self) {
+        self.clients.borrow_mut().clear();
+        *self.on.borrow_mut() = None;
+        self.changed.notify(usize::MAX);
+        self.dirty.raise();
+    }
+
+    /// BlueZ forgets all searches of an adapter that goes, or goes off, and does
+    /// not take them up again when it is back.
+    fn hear(&self, what: &Heard<'_>) {
+        let (path, member, msg) = match what {
+            Heard::Lost => return self.end(),
+            Heard::Signal(path, member, msg) => (*path, *member, msg),
+        };
+        if self.on.borrow().as_ref().is_none_or(|(on, _)| on != path) {
+            return;
+        }
+        let body = msg.body();
+        let over = match member {
+            "PropertiesChanged" => {
+                type Changed<'a> = (&'a str, HashMap<&'a str, Value<'a>>, Vec<&'a str>);
+                body.deserialize::<Changed<'_>>()
+                    .is_ok_and(|(iface, new, _)| {
+                        iface == ADAPTER && new.get("Powered") == Some(&Value::Bool(false))
+                    })
+            }
+            "InterfacesRemoved" => body
+                .deserialize::<(ObjectPath<'_>, Vec<&str>)>()
+                .is_ok_and(|(_, ifaces)| ifaces.contains(&ADAPTER)),
+            _ => false,
+        };
+        if over {
+            self.end();
+        }
+    }
+}
+
 /// The pairing that is going on.
 struct Pairing {
     client: String,
@@ -158,10 +247,7 @@ struct Bluetooth<'a> {
     bluez: Rc<Upstream>,
     door: &'a Door<BluetoothState, Command>,
     times: Times,
-    /// The clients that search, and which of its searches each is at.
-    searchers: RefCell<BTreeMap<String, u64>>,
-    searches: Cell<u64>,
-    searchers_changed: Event,
+    search: Rc<Search>,
     turn: Turn,
     questions: async_channel::Receiver<Question>,
     pairing: RefCell<Option<Pairing>>,
@@ -177,13 +263,16 @@ pub async fn run(conn: &Connection, door: &Door<BluetoothState, Command>, times:
     if let Err(err) = conn.object_server().at(AGENT_PATH, agent).await {
         tracing::warn!(%err, "no Bluetooth device can be paired");
     }
+    let search = Search::new(&dirty);
+    let hear = {
+        let search = Rc::clone(&search);
+        move |what: &Heard<'_>| search.hear(what)
+    };
     let bluetooth = Bluetooth {
-        bluez: Upstream::new(conn, &SPEC, vec![Rc::clone(&dirty)], Box::new(|_, _, _| {})),
+        bluez: Upstream::new(conn, &SPEC, vec![Rc::clone(&dirty)], Box::new(hear)),
         door,
         times,
-        searchers: RefCell::default(),
-        searches: Cell::new(0),
-        searchers_changed: Event::new(),
+        search,
         turn,
         questions,
         pairing: RefCell::new(None),
@@ -202,13 +291,15 @@ impl Bluetooth<'_> {
         loop {
             self.dirty.taken().await;
             let now = if self.bluez.ready() {
-                let discovering = !self.searchers.borrow().is_empty();
-                state(&self.bluez.mirror.borrow(), discovering)
-            } else {
-                // Their search went with BlueZ.
-                if !self.searchers.borrow().is_empty() {
-                    self.end_searches();
+                let mirror = self.bluez.mirror.borrow();
+                // The word of it may have been among more signals than are kept.
+                if let Some(on) = self.search.adapter()
+                    && mirror.get::<bool>(&on, ADAPTER, "Powered") != Some(true)
+                {
+                    self.search.end();
                 }
+                state(&mirror, self.search.adapter().as_deref())
+            } else {
                 BluetoothState::default()
             };
             self.door.publish(now).await;
@@ -217,7 +308,8 @@ impl Bluetooth<'_> {
     }
 
     fn adapter(&self) -> Result<String, Fail> {
-        adapter(&self.bluez.mirror.borrow())
+        let searching = self.search.adapter();
+        adapter(&self.bluez.mirror.borrow(), searching.as_deref())
             .ok_or_else(|| fail(SystemError::NotFound, "there is no Bluetooth adapter"))
     }
 
@@ -236,14 +328,7 @@ impl Bluetooth<'_> {
             return;
         }
         let answer = match &ask.command {
-            Command::SetPowered(on) => match self.adapter() {
-                Ok(path) => {
-                    self.bluez
-                        .set(&path, ADAPTER, "Powered", Value::from(*on))
-                        .await
-                }
-                Err(err) => Err(err),
-            },
+            Command::SetPowered(on) => self.power(*on).await,
             Command::StartDiscovery => self.search(&ask).await,
             Command::StopDiscovery => {
                 self.end_search(&ask.client, None).await;
@@ -282,40 +367,48 @@ impl Bluetooth<'_> {
         Ok(())
     }
 
+    /// Turn one adapter on, or all of them off: off is what the user sees then.
+    async fn power(&self, on: bool) -> Result<(), Fail> {
+        let one = self.adapter()?;
+        let adapters: Vec<String> = if on {
+            vec![one]
+        } else {
+            let mirror = self.bluez.mirror.borrow();
+            mirror
+                .paths(ADAPTER)
+                .filter(|path| mirror.get::<bool>(path, ADAPTER, "Powered") != Some(false))
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut done = Ok(());
+        for path in adapters {
+            let value = Value::from(on);
+            // One that can't be is no reason to leave the others.
+            done = done.and(self.bluez.set(&path, ADAPTER, "Powered", value).await);
+        }
+        done
+    }
+
     /// Search until the client stops it or leaves, or the time is up.
     async fn search(&self, ask: &Ask<Command>) -> Result<(), Fail> {
-        let adapter = self.adapter()?;
+        self.adapter()?;
         let client = ask.client.as_str();
-        let this = self.searches.get() + 1;
-        self.searches.set(this);
-        let first = {
-            let mut searchers = self.searchers.borrow_mut();
-            if searchers.len() >= MAX_SEARCHERS && !searchers.contains_key(client) {
+        let this = self.search.count.get() + 1;
+        self.search.count.set(this);
+        {
+            let mut clients = self.search.clients.borrow_mut();
+            if clients.len() >= MAX_SEARCHERS && !clients.contains_key(client) {
                 return Err(fail(SystemError::Busy, "too many search already"));
             }
-            let first = searchers.is_empty();
-            searchers.insert(client.to_owned(), this);
-            first
-        };
-        self.searchers_changed.notify(usize::MAX);
-        if first {
-            let started = self
-                .bluez
-                .call((&adapter, ADAPTER, "StartDiscovery"), &(), ASK)
-                .await;
-            if let Err(err) = started
-                && err.error != SystemError::Busy
-            {
-                self.end_searches();
-                return Err(err);
-            }
+            clients.insert(client.to_owned(), this);
         }
-        self.dirty.raise();
+        self.search.changed.notify(usize::MAX);
+        self.start_search(client, this).await?;
         ask.answer(Ok(()));
         let superseded = async {
             loop {
-                let next = self.searchers_changed.listen();
-                if self.searchers.borrow().get(client) != Some(&this) {
+                let next = self.search.changed.listen();
+                if !self.search.is(client, this) {
                     return;
                 }
                 next.await;
@@ -336,30 +429,66 @@ impl Bluetooth<'_> {
         Ok(())
     }
 
-    /// There is no search any more, for nobody.
-    fn end_searches(&self) {
-        self.searchers.borrow_mut().clear();
-        self.searchers_changed.notify(usize::MAX);
+    /// Have BlueZ search, if it doesn't yet.
+    async fn start_search(&self, client: &str, this: u64) -> Result<(), Fail> {
+        let _turn = self.search.turn.lock().await;
+        match self.search.clients.borrow().get(client) {
+            Some(now) if *now == this => {}
+            // It asked again, and that one is at it.
+            Some(_) => return Ok(()),
+            None => return Err(fail(SystemError::Failed, "the search was ended")),
+        }
+        // Another client may have begun it.
+        if self.search.on.borrow().is_some() {
+            return Ok(());
+        }
+        let adapter = self
+            .adapter()
+            .inspect_err(|_| self.search.give_up(client))?;
+        *self.search.on.borrow_mut() = Some((adapter.clone(), false));
+        let tell = async |member| {
+            let asked = self.bluez.call((&adapter, ADAPTER, member), &(), ASK).await;
+            asked.map(|_| ())
+        };
+        let mut started = tell("StartDiscovery").await;
+        if started
+            .as_ref()
+            .is_err_and(|e| e.error == SystemError::Busy)
+        {
+            // One of ours that we gave up on, which may be at its end.
+            let _ = tell("StopDiscovery").await;
+            started = tell("StartDiscovery").await;
+        }
+        // Whoever waits for its turn tries for itself.
+        started.inspect_err(|_| self.search.give_up(client))?;
+        match &mut *self.search.on.borrow_mut() {
+            Some((_, does)) => *does = true,
+            None => return Err(fail(SystemError::Failed, "the adapter went off")),
+        }
         self.dirty.raise();
+        Ok(())
     }
 
     /// End a client's search: any, or only this one.
     async fn end_search(&self, client: &str, this: Option<u64>) {
         {
-            let mut searchers = self.searchers.borrow_mut();
-            match searchers.get(client) {
-                Some(at) if this.is_none_or(|this| this == *at) => searchers.remove(client),
+            let mut clients = self.search.clients.borrow_mut();
+            match clients.get(client) {
+                Some(at) if this.is_none_or(|this| this == *at) => clients.remove(client),
                 _ => return,
             };
-            self.searchers_changed.notify(usize::MAX);
-            if !searchers.is_empty() {
-                return;
-            }
         }
-        self.dirty.raise();
-        let Ok(adapter) = self.adapter() else {
+        self.search.changed.notify(usize::MAX);
+        let _turn = self.search.turn.lock().await;
+        // Another may want one by now, and has it.
+        if !self.search.clients.borrow().is_empty() {
+            return;
+        }
+        // That adapter, whichever is used by now.
+        let Some((adapter, _)) = self.search.on.borrow_mut().take() else {
             return;
         };
+        self.dirty.raise();
         let stopped = self
             .bluez
             .call((&adapter, ADAPTER, "StopDiscovery"), &(), ASK)

@@ -44,6 +44,12 @@ behind it is required.
 8. **What comes from outside is not trusted.** Names, lists, numbers and messages
    have limits, in what is kept and in what is passed on. Signals count only from
    the owner of the service's name.
+9. **Commands are for the user of the session**, as with the other daemons: the caller
+   is looked up on the bus, and one that is another's or not known is `Refused`. That
+   keeps none of the user's own programs out, so **a sandboxed app must not be given
+   `org.icedtea.System`** (for a Flatpak, neither `--talk-name=org.icedtea.System` nor
+   `--socket=session-bus`): it could join networks, pair devices, and see the names of
+   those around.
 
 ## Following a system service (`upstream.rs`)
 
@@ -52,7 +58,8 @@ code. A `Spec` says which interfaces and properties are of interest, and nothing
 else is subscribed to. It subscribes first, then asks for everything once, then
 applies the signals in the order of the bus. A pump takes messages off the
 connection at all times, so that no reply is held up; if its queue runs over,
-everything is asked for again.
+everything is asked for again. So it is, at most every 10 s, when there were more
+objects than are followed (2048) and some have gone.
 
 - Not there: the domain is not `available`. UPower, BlueZ and the profiles are asked
   of the bus once (they can be bus-activated); NetworkManager is not, since who has
@@ -107,14 +114,23 @@ codec, and nothing that came later is needed.
 - Saved connections of all kinds, VPN too, by uuid: `Activate`, `Deactivate`,
   `Forget`.
 - `ConnectWifi(ssid, security, passphrase)`: with an empty passphrase, a known
-  network is just joined. A new one is saved by NetworkManager; for this user alone
+  network is just joined, by the connection that the state names for it. A new one is saved by NetworkManager; for this user alone
   if saving it for all would take an administrator. One that does not come up is
-  deleted again. A wrong passphrase is `BadPassphrase`.
+  deleted again. A wrong passphrase is `BadPassphrase`, from `Activate` as well: for
+  Wi-Fi, NetworkManager gives that reason to the device and not to the connection.
+- **A new passphrase for a known network** is tried before it is saved, with a copy of
+  the connection that is `volatile` and bound to our place on the bus
+  (`AddAndActivateConnection2`). Only when that is up is the saved one updated, and
+  brought up in its place, which costs a second of being offline. `UpdateUnsaved` and
+  `Save` would be shorter, but NetworkManager doesn't tell the old passphrase to
+  everybody, and nobody would put it back if we ended in between.
+- Saved with it is that NetworkManager keeps the passphrase (`psk-flags` 0). Another
+  desktop may have left it to its own agent, and there is none here.
 - Networks with a login (802.1X) are shown, and so is WEP; to set one up is
   `NotSupported`. If it was saved elsewhere, it can be joined.
 - **A passphrase** is in no state, log, `Debug` output or error. NetworkManager's
   words are left out of an error where the call had one. zbus, which can log whole
-  messages, is held to warnings whatever `RUST_LOG` says.
+  messages, is held to warnings by a filter of its own, which no `RUST_LOG` undoes.
 - Not here: a network that hides its name, and a secret agent. A connection whose
   secrets are not saved (a VPN that asks each time) fails until roadmap A8.
 
@@ -122,15 +138,21 @@ codec, and nothing that came later is needed.
 
 - The adapter that is on, or else the first. Paired devices always; the others only
   in a search, and only with a name. Battery where BlueZ knows it.
+- Off is all adapters off.
 - A search belongs to the client that began it. It ends by `StopDiscovery`, when
-  the client leaves the bus, or after 60 s.
+  the client leaves the bus, or after 60 s; and when its adapter goes or goes off, as
+  BlueZ forgets it then. BlueZ is told to start and to stop one after the other.
 - **Pairing** asks the user. There is no agent that accepts everything: an agent is
-  registered while a client pairs one device, answers for that device alone, and is
-  never the default one. BlueZ's questions go to that client only, by the signal
+  registered while a client pairs one device, and answers for that device alone. (It
+  doesn't ask to be the default one, but BlueZ makes the first agent just that. So
+  other devices are asked about too in that time, and are turned down.) BlueZ's questions go to that client only, by the signal
   `PairingRequest`; `AnswerPairing` from another client is an error. No answer within
   50 s is a no, and so is a client that leaves. Codes are in no log. After a yes the
   device is trusted and connected.
-- Not here: a device that begins the pairing by itself is turned down.
+- A device with nothing to show or take a code, as a mouse, is paired without a
+  question: BlueZ asks for none if the user began it, and the user has said which
+  device. If the *device* begins it, BlueZ does ask, and the answer is no, whatever
+  the device.
 
 ## Domain: Power (UPower; power-profiles-daemon or `tuned-ppd`)
 
@@ -171,8 +193,9 @@ privileges and has Unix sockets only.
 - The daemon runs as a process on two private buses, with mocks of NetworkManager,
   BlueZ, UPower and power-profiles-daemon in Rust, and a sound server that speaks
   the protocol over a socket. Never the machine's own bus, sound or network.
-- One test runs against a real `pipewire-pulse` with a null sink, where there is
-  one; elsewhere it says that it was skipped.
+- One test runs against a real `pipewire-pulse` with a null sink. It is `#[ignore]`d,
+  so that it counts as skipped and not as passed; `--run-ignored all` runs it, and
+  then it fails without PipeWire (`ICEDTEA_PIPEWIRE_ROOT`: where to find one).
 - What the mocks can't show needs hardware: joining WPA2/WPA3 networks, pairing by
   each of the methods, a battery that runs down.
 

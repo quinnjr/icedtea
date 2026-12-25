@@ -3,6 +3,8 @@
 mod support;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use icedtea_contract::system::{
@@ -44,73 +46,204 @@ fn settings(of: &[(&str, &str, Value<'_>)]) -> Settings {
     settings
 }
 
-/// What is saved: a Wi-Fi network, a VPN, and the loopback device.
-fn known(path: &str) -> Option<Settings> {
-    if path == saved(1) {
-        Some(settings(&[
-            ("connection", "id", "Home".into()),
-            ("connection", "uuid", "uuid-home".into()),
-            ("connection", "type", "802-11-wireless".into()),
-            ("802-11-wireless", "ssid", b"home".to_vec().into()),
-            ("802-11-wireless-security", "key-mgmt", "wpa-psk".into()),
-        ]))
-    } else if path == saved(2) {
-        Some(settings(&[
+fn home(id: &str, uuid: &str) -> Settings {
+    settings(&[
+        ("connection", "id", id.into()),
+        ("connection", "uuid", uuid.into()),
+        ("connection", "type", "802-11-wireless".into()),
+        ("802-11-wireless", "ssid", b"home".to_vec().into()),
+        ("802-11-wireless-security", "key-mgmt", "wpa-psk".into()),
+        ("802-11-wireless-security", "psk", SECRET.into()),
+    ])
+}
+
+/// What NetworkManager has on disk, and the radio around it.
+#[derive(Clone)]
+struct Air {
+    /// Each with its secrets, which are not told.
+    saved: Arc<Mutex<HashMap<String, Settings>>>,
+    /// Have an update fail, with the passphrase in the words for it.
+    refuses: Arc<AtomicBool>,
+    /// Have the VPN fail, for a reason of its own.
+    vpn_fails: Arc<AtomicBool>,
+    /// How many questions for a connection's settings get no answer.
+    silent: Arc<AtomicU32>,
+    count: Arc<AtomicU32>,
+    /// The copy that is being tried: its profile, and its active connection.
+    copy: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl Air {
+    /// A Wi-Fi network, a VPN, and the loopback device.
+    fn new() -> Self {
+        let vpn = settings(&[
             ("connection", "id", "Work VPN".into()),
             ("connection", "uuid", "uuid-vpn".into()),
             ("connection", "type", "vpn".into()),
-        ]))
-    } else if path == saved(3) {
-        Some(settings(&[
+        ]);
+        let lo = settings(&[
             ("connection", "id", "lo".into()),
             ("connection", "uuid", "uuid-lo".into()),
             ("connection", "type", "loopback".into()),
-        ]))
-    } else {
-        None
+        ]);
+        let saved = [
+            (saved(1), home("Home", "uuid-home")),
+            (saved(2), vpn),
+            (saved(3), lo),
+        ];
+        Air {
+            saved: Arc::new(Mutex::new(saved.into())),
+            refuses: Arc::default(),
+            vpn_fails: Arc::default(),
+            silent: Arc::default(),
+            count: Arc::default(),
+            copy: Arc::default(),
+        }
+    }
+
+    fn put(&self, path: &str, group: &str, key: &str, value: &Value<'_>) {
+        let mut saved = self.saved.lock().unwrap();
+        let group = saved.get_mut(path).unwrap().get_mut(group).unwrap();
+        group.insert(key.to_owned(), value.try_to_owned().unwrap());
+    }
+
+    fn next(&self) -> u32 {
+        100 + self.count.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// The end of the copy, with its connection.
+    fn drop_copy(&self, nm: &Stage) {
+        if let Some((profile, active)) = self.copy.lock().unwrap().take() {
+            nm.remove(&active);
+            nm.remove(&profile);
+        }
+    }
+
+    /// Bring one up on the Wi-Fi device; a VPN is on it, too.
+    fn bring_up(&self, nm: &Stage, settings: &Settings, uuid: &str) -> String {
+        let active = format!("{ROOT}/ActiveConnection/{}", self.next());
+        let wifi = settings.contains_key("802-11-wireless");
+        let on = vec![path_of(WLAN)];
+        let of = [
+            ("Uuid", uuid.into()),
+            ("State", 1_u32.into()),
+            ("Devices", on.into()),
+        ];
+        nm.add(&active, ACTIVE, &of);
+        // NetworkManager asks an agent for one that is not its own to keep.
+        let good = !settings.contains_key("802-11-wireless-security")
+            || (passphrase(settings) == SECRET && flags(settings) == 0);
+        let (nm, path, air) = (nm.clone(), active.clone(), self.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            if !wifi && air.vpn_fails.load(Ordering::SeqCst) {
+                // 5: what it was given for an address is none.
+                nm.emit(&path, ACTIVE, "StateChanged", &(4_u32, 5_u32));
+                nm.remove(&path);
+                return;
+            }
+            over(&nm, &path, good);
+            if !good
+                && air
+                    .copy
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|c| c.1 == path)
+            {
+                air.drop_copy(&nm);
+            }
+        });
+        active
     }
 }
 
-fn become_active(nm: &Stage, n: u32, uuid: &str) -> String {
-    let active = format!("{ROOT}/ActiveConnection/{n}");
-    nm.add(
-        &active,
-        ACTIVE,
-        &[("Uuid", uuid.into()), ("State", 1_u32.into())],
-    );
-    active
+fn path_of(path: &str) -> OwnedObjectPath {
+    path.try_into().unwrap()
 }
 
-/// The end of an attempt, as NetworkManager tells of it.
-fn over(nm: &Stage, active: &str, up: bool, reason: u32) {
-    let state = if up { 2_u32 } else { 4 };
-    nm.set(active, ACTIVE, &[("State", state.into())]);
+/// The end of an attempt, as NetworkManager tells of it: for a wrong passphrase,
+/// the device says that it has no secrets (7), and the connection says no more
+/// than that its device is gone (3).
+fn over(nm: &Stage, active: &str, good: bool) {
+    if !good {
+        nm.emit(WLAN, DEVICE, "StateChanged", &(120_u32, 60_u32, 7_u32));
+    }
+    let (state, reason) = if good { (2_u32, 1_u32) } else { (4, 3) };
+    let mut of = vec![("State", state.into())];
+    if !good {
+        of.push(("Devices", Vec::<OwnedObjectPath>::new().into()));
+    }
     nm.emit(active, ACTIVE, "StateChanged", &(state, reason));
-    if !up {
+    nm.set(active, ACTIVE, &of);
+    if !good {
         nm.remove(active);
     }
 }
 
+fn in_security<T: TryFrom<OwnedValue>>(settings: &Settings, key: &str) -> Option<T> {
+    let value = settings.get("802-11-wireless-security")?.get(key)?;
+    T::try_from(value.try_clone().unwrap()).ok()
+}
+
 /// The passphrase in the settings of a call that adds a connection.
 fn passphrase(settings: &Settings) -> String {
-    settings
-        .get("802-11-wireless-security")
-        .and_then(|group| group.get("psk"))
-        .and_then(|psk| psk.downcast_ref::<String>().ok())
-        .unwrap_or_default()
+    in_security(settings, "psk").unwrap_or_default()
+}
+
+fn flags(settings: &Settings) -> u32 {
+    in_security(settings, "psk-flags").unwrap_or_default()
+}
+
+fn uuid(settings: &Settings) -> String {
+    let uuid = &settings["connection"]["uuid"];
+    uuid.downcast_ref::<String>().unwrap()
 }
 
 fn network_manager(address: &str) -> Mock {
-    let nm = Mock::new(address, NM, |nm, path, member, call| {
+    network_manager_in(address, &Air::new())
+}
+
+fn network_manager_in(address: &str, air: &Air) -> Mock {
+    let world = air.clone();
+    let nm = Mock::new(address, NM, move |nm, path, member, call| {
         let body = call.body();
+        let air = &world;
+        let saved_at = |path: &str| -> Option<Settings> {
+            let saved = air.saved.lock().unwrap();
+            let copy = |group: &HashMap<String, OwnedValue>| {
+                let value = |(k, v): (&String, &OwnedValue)| (k.clone(), v.try_clone().unwrap());
+                group.iter().map(value).collect()
+            };
+            let groups = saved.get(path)?.iter();
+            Some(
+                groups
+                    .map(|(name, group)| (name.clone(), copy(group)))
+                    .collect(),
+            )
+        };
         match member {
-            "GetSettings" => match known(path) {
-                Some(settings) => Reply::Settings(settings),
-                None => Reply::Error(
-                    "org.freedesktop.NetworkManager.Settings.PermissionDenied",
-                    "no".into(),
-                ),
-            },
+            "GetSettings" => {
+                // One thread answers, and so nothing falls between.
+                let left = air.silent.load(Ordering::SeqCst);
+                if path == saved(2) && left > 0 {
+                    air.silent.store(left - 1, Ordering::SeqCst);
+                    let name = "org.freedesktop.DBus.Error.NoReply";
+                    return Reply::Error(name, "no answer".to_owned());
+                }
+                match saved_at(path) {
+                    Some(mut settings) => {
+                        if let Some(group) = settings.get_mut("802-11-wireless-security") {
+                            group.remove("psk");
+                        }
+                        Reply::Settings(settings)
+                    }
+                    None => Reply::Error(
+                        "org.freedesktop.NetworkManager.Settings.PermissionDenied",
+                        "no".into(),
+                    ),
+                }
+            }
             "GetPermissions" => Reply::Names(HashMap::from([(
                 "org.freedesktop.NetworkManager.settings.modify.system".to_owned(),
                 "auth".to_owned(),
@@ -118,38 +251,70 @@ fn network_manager(address: &str) -> Mock {
             "ActivateConnection" => {
                 let (profile, _, _): (OwnedObjectPath, OwnedObjectPath, OwnedObjectPath) =
                     body.deserialize().unwrap();
-                let uuid = known(&profile).unwrap()["connection"]["uuid"]
-                    .downcast_ref::<String>()
-                    .unwrap();
-                let active = become_active(nm, 5, &uuid);
-                let (nm, path) = (nm.clone(), active.clone());
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(150));
-                    over(&nm, &path, true, 1);
-                });
-                Reply::Path(active)
+                let settings = saved_at(&profile).unwrap();
+                if settings.contains_key("802-11-wireless") {
+                    air.drop_copy(nm);
+                }
+                Reply::Path(air.bring_up(nm, &settings, &uuid(&settings)))
             }
             "AddAndActivateConnection" => {
                 let (settings, _, _): (Settings, OwnedObjectPath, OwnedObjectPath) =
                     body.deserialize().unwrap();
                 nm.add(&saved(9), PROFILE, &[("Flags", 0_u32.into())]);
-                let n = nm.called("AddAndActivateConnection").len() as u32;
-                let active = become_active(nm, 100 + n, "uuid-new");
-                let good = passphrase(&settings) == SECRET;
-                let (nm, path) = (nm.clone(), active.clone());
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(150));
-                    over(&nm, &path, good, if good { 1 } else { 9 });
-                });
-                Reply::Two(saved(9), active)
+                Reply::Two(saved(9), air.bring_up(nm, &settings, "uuid-new"))
+            }
+            "AddAndActivateConnection2" => {
+                let (mut settings, _, _, options): (
+                    Settings,
+                    OwnedObjectPath,
+                    OwnedObjectPath,
+                    HashMap<String, OwnedValue>,
+                ) = body.deserialize().unwrap();
+                let option = |name: &str| options[name].downcast_ref::<String>().unwrap();
+                assert_eq!(option("persist"), "volatile");
+                assert_eq!(option("bind-activation"), "dbus-client");
+                let connection = settings.get_mut("connection").unwrap();
+                assert!(!connection.contains_key("uuid"), "that one is taken");
+                let uuid = "uuid-copy";
+                connection.insert("uuid".to_owned(), Value::from(uuid).try_into().unwrap());
+                let profile = saved(air.next());
+                let active = air.bring_up(nm, &settings, uuid);
+                *air.copy.lock().unwrap() = Some((profile.clone(), active.clone()));
+                air.saved.lock().unwrap().insert(profile.clone(), settings);
+                // In memory only, and gone when it ends.
+                nm.add(&profile, PROFILE, &[("Flags", 5_u32.into())]);
+                Reply::TwoAnd(profile, active)
             }
             "Update" => {
                 let (settings,): (Settings,) = body.deserialize().unwrap();
-                // Its words have the passphrase in them.
-                Reply::Error(
-                    "org.freedesktop.NetworkManager.Settings.Connection.InvalidProperty",
-                    format!("psk: {} is not valid", passphrase(&settings)),
-                )
+                if air.refuses.load(Ordering::SeqCst) {
+                    // Its words have the passphrase in them.
+                    return Reply::Error(
+                        "org.freedesktop.NetworkManager.Settings.Connection.InvalidProperty",
+                        format!("psk: {} is not valid", passphrase(&settings)),
+                    );
+                }
+                air.saved.lock().unwrap().insert(path.to_owned(), settings);
+                nm.emit(path, PROFILE, "Updated", &());
+                Reply::Done
+            }
+            "Enable" => {
+                let (on,): (bool,) = body.deserialize().unwrap();
+                if nm.is(ROOT, NM, "NetworkingEnabled") == on {
+                    return Reply::Error(
+                        "org.freedesktop.NetworkManager.AlreadyEnabledOrDisabled",
+                        "Already so".to_owned(),
+                    );
+                }
+                // It is told a little later.
+                let nm = nm.clone();
+                nm.put_value(ROOT, NM, "NetworkingEnabled", on.into());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let now = nm.is(ROOT, NM, "NetworkingEnabled");
+                    nm.set(ROOT, NM, &[("NetworkingEnabled", now.into())]);
+                });
+                Reply::Done
             }
             "Delete" => {
                 nm.remove(path);
@@ -158,6 +323,10 @@ fn network_manager(address: &str) -> Mock {
             "DeactivateConnection" => {
                 let (active,): (OwnedObjectPath,) = body.deserialize().unwrap();
                 nm.remove(&active);
+                let is = |copy: &(String, String)| copy.1 == active.as_str();
+                if air.copy.lock().unwrap().as_ref().is_some_and(is) {
+                    air.drop_copy(nm);
+                }
                 Reply::Done
             }
             _ => Reply::Done,
@@ -267,9 +436,14 @@ fn what_there_is() {
     // The switch.
     network.set_wifi_enabled(false).unwrap();
     state(&network, |s| !s.wifi_enabled);
+    // Off, and on again before the state says that it was.
     network.set_networking_enabled(false).unwrap();
-    let (on,): (bool,) = nm.wait_for("Enable").body().deserialize().unwrap();
-    assert!(!on);
+    network.set_networking_enabled(true).unwrap();
+    assert!(nm.is(ROOT, NM, "NetworkingEnabled"));
+    assert_eq!(nm.called("Enable").len(), 2);
+    network.set_networking_enabled(true).unwrap();
+    network.set_networking_enabled(false).unwrap();
+    state(&network, |s| !s.enabled);
 }
 
 #[test]
@@ -305,7 +479,8 @@ fn a_saved_connection_goes_up_and_down() {
 #[test]
 fn a_new_network_and_its_passphrase() {
     let Some(mut world) = world() else { return };
-    let nm = network_manager(world.system());
+    let air = Air::new();
+    let nm = network_manager_in(world.system(), &air);
     nm.appear();
     let client = world.start();
     let network = NetworkProxyBlocking::new(&client).unwrap();
@@ -333,9 +508,12 @@ fn a_new_network_and_its_passphrase() {
         .unwrap();
     assert_eq!(whose, ["user:somebody:"]);
 
-    // Another passphrase for a known one, which NetworkManager turns down.
+    // Another passphrase for a known one, which NetworkManager doesn't save.
+    air.refuses.store(true, Ordering::SeqCst);
     let answer = connect(b"home", WifiSecurity::Personal, SECRET).unwrap_err();
     assert!(!format!("{answer:?} {answer}").contains(SECRET));
+    assert_eq!(nm.called("Update").len(), 1);
+    assert!(air.copy.lock().unwrap().is_none(), "nor is it left up");
 
     let short = connect(b"next door", WifiSecurity::Personal, "short").unwrap_err();
     assert!(!format!("{short:?}").contains("short"));
@@ -352,6 +530,141 @@ fn a_new_network_and_its_passphrase() {
         assert!(!log.contains(secret), "in the log");
         assert!(!state.contains(secret), "in the state");
     }
+}
+
+/// Mutation check: save the passphrase before it has worked; look for the reason
+/// under the device that was asked for, or in the connection's own; leave the
+/// flags, or show the copy.
+#[test]
+fn a_new_passphrase_for_a_known_network_is_saved_once_it_has_worked() {
+    let Some(mut world) = world() else { return };
+    let air = Air::new();
+    let old = "the one before it";
+    let group = "802-11-wireless-security";
+    air.put(&saved(1), group, "psk", &old.into());
+    // Saved by another desktop, whose agent has the passphrase.
+    air.put(&saved(1), group, "psk-flags", &1_u32.into());
+    let nm = network_manager_in(world.system(), &air);
+    nm.appear();
+    let client = world.start();
+    let network = NetworkProxyBlocking::new(&client).unwrap();
+    state(&network, told);
+    let news = changes::<NetworkState>(&client, NETWORK_IFACE);
+    // Both ways say what is missing, so that the user can be asked.
+    let wants = |answer| assert_eq!(error(answer), SystemError::BadPassphrase);
+    wants(network.activate("uuid-home"));
+    wants(network.connect_wifi(b"home", WifiSecurity::Personal, ""));
+    let wrong = "wrong horse battery";
+    wants(network.connect_wifi(b"home", WifiSecurity::Personal, wrong));
+    let kept = || {
+        let all = air.saved.lock().unwrap();
+        let home = &all[&saved(1)];
+        (passphrase(home), flags(home))
+    };
+    assert_eq!(kept(), (old.to_owned(), 1), "not touched");
+    assert_eq!(nm.called("Update").len(), 0);
+    assert_eq!(nm.called("UpdateUnsaved").len(), 0);
+
+    network
+        .connect_wifi(b"home", WifiSecurity::Personal, SECRET)
+        .unwrap();
+    assert_eq!(kept(), (SECRET.to_owned(), 0));
+    let now = state(&network, |s| s.connections[0].link == Link::On);
+    assert_eq!(now.connections[0].uuid, "uuid-home", "and not the copy");
+    assert!(air.copy.lock().unwrap().is_none());
+    // It was up, and so it is again after one that fails.
+    let before = nm.called("ActivateConnection").len();
+    wants(network.connect_wifi(b"home", WifiSecurity::Personal, wrong));
+    assert_eq!(nm.called("ActivateConnection").len(), before + 1);
+    state(&network, |s| s.connections[0].link == Link::On);
+    // What the device said of that one is not taken for the reason of the next.
+    air.vpn_fails.store(true, Ordering::SeqCst);
+    assert_eq!(error(network.activate("uuid-vpn")), SystemError::Failed);
+    for state in news.try_iter() {
+        assert_eq!(state.connections.len(), 2, "the copy is nobody's business");
+        assert!(state.networks.iter().all(|n| n.uuid != "uuid-copy"));
+    }
+    for secret in [SECRET, wrong, old] {
+        assert!(!world.log().contains(secret), "in the log");
+    }
+}
+
+/// Mutation check: join by the first that is saved, and not by the one in use.
+#[test]
+fn of_two_for_a_network_it_is_the_one_that_is_told() {
+    let Some(mut world) = world() else { return };
+    let air = Air::new();
+    let more = home("Home, too", "uuid-too");
+    air.saved.lock().unwrap().insert(saved(4), more);
+    let nm = network_manager_in(world.system(), &air);
+    nm.put(&saved(4), PROFILE, &[("Flags", 0_u32.into())]);
+    nm.appear();
+    let client = world.start();
+    let network = NetworkProxyBlocking::new(&client).unwrap();
+    state(&network, |s| s.connections.len() == 3);
+    network.activate("uuid-too").unwrap();
+    state(&network, |s| s.networks[0].uuid == "uuid-too");
+    network
+        .connect_wifi(b"home", WifiSecurity::Personal, "")
+        .unwrap();
+    let call = nm.called("ActivateConnection").pop().unwrap();
+    let (profile, _, _): (OwnedObjectPath, OwnedObjectPath, OwnedObjectPath) =
+        call.body().deserialize().unwrap();
+    assert_eq!(profile.as_str(), saved(4));
+}
+
+/// Mutation check: take no answer for a connection that can't be read.
+#[test]
+fn a_connection_that_is_not_answered_for_is_asked_for_again() {
+    let Some(mut world) = world() else { return };
+    let air = Air::new();
+    air.silent.store(2, Ordering::SeqCst);
+    let nm = network_manager_in(world.system(), &air);
+    nm.appear();
+    let client = world.start();
+    let network = NetworkProxyBlocking::new(&client).unwrap();
+    state(&network, |s| s.connections.len() == 1);
+    // What happens in between does not put it off.
+    for n in 0..100_u32 {
+        nm.set(ROOT, NM, &[("Connectivity", (n % 5).into())]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    state(&network, told);
+}
+
+/// More than are followed; and when some go, there is room for the others.
+///
+/// Mutation check: don't ask again; ask again with each that goes.
+#[test]
+fn what_did_not_fit_is_found_when_there_is_room() {
+    let Some(mut world) = world() else { return };
+    let nm = network_manager(world.system());
+    let far = |ssid: &str, strength: u8| {
+        [
+            ("Ssid", ssid.as_bytes().to_vec().into()),
+            ("Strength", strength.into()),
+            ("Flags", 0_u32.into()),
+            ("WpaFlags", 0_u32.into()),
+            ("RsnFlags", 0_u32.into()),
+        ]
+    };
+    nm.appear();
+    let client = world.start();
+    let network = NetworkProxyBlocking::new(&client).unwrap();
+    state(&network, told);
+    for n in 1000..3100 {
+        nm.add(&point(n), POINT, &far(&format!("net {n}"), 10));
+    }
+    nm.add(&point(9999), POINT, &far("the last", 100));
+    let is = |s: &NetworkState| s.networks.iter().any(|n| n.ssid == b"the last");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!is(&network.get_state().unwrap()), "it does not fit");
+    let asked = nm.called("GetManagedObjects").len();
+    for n in 1000..1200 {
+        nm.remove(&point(n));
+    }
+    state(&network, is);
+    assert_eq!(nm.called("GetManagedObjects").len(), asked + 1);
 }
 
 /// Mutation check: end a scan by nothing but the time.
@@ -384,6 +697,7 @@ fn a_crowd_is_cut_down_and_told_once() {
     let network = NetworkProxyBlocking::new(&client).unwrap();
     state(&network, told);
     let news = changes::<NetworkState>(&client, NETWORK_IFACE);
+    let began = std::time::Instant::now();
     for n in 100..1100 {
         nm.add(
             &point(n),
@@ -401,7 +715,9 @@ fn a_crowd_is_cut_down_and_told_once() {
     assert_eq!(now.networks[0].ssid, b"home", "what is known comes first");
     std::thread::sleep(Duration::from_millis(500));
     let count = news.try_iter().count();
-    assert!(count <= 20, "{count} signals");
+    // Ten a second.
+    let most = began.elapsed().as_millis() as usize / 100 + 2;
+    assert!(count <= most, "{count} signals, not {most}");
     for n in 100..1100 {
         nm.remove(&point(n));
     }

@@ -70,6 +70,31 @@ pub fn bluez(address: &str) -> Mock {
                 bluez.remove(&device);
                 Reply::Done
             }
+            // As BlueZ: one per client, none without power, and none while the last
+            // one is being ended, which takes a moment.
+            "StartDiscovery" if !bluez.is(at, ADAPTER, "Powered") => {
+                Reply::Error("org.bluez.Error.NotReady", "Resource Not Ready".to_owned())
+            }
+            "StartDiscovery" => {
+                if bluez.at_work.lock().unwrap().insert(at.to_owned()) {
+                    Reply::Done
+                } else {
+                    let text = "Operation already in progress".to_owned();
+                    Reply::Error("org.bluez.Error.InProgress", text)
+                }
+            }
+            "StopDiscovery" if !bluez.at_work.lock().unwrap().contains(at) => {
+                Reply::Error("org.bluez.Error.Failed", "No discovery started".to_owned())
+            }
+            "StopDiscovery" => {
+                let (bluez, at, call) = (bluez.clone(), at.to_owned(), call.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    bluez.at_work.lock().unwrap().remove(&at);
+                    let _ = bluez.conn.reply(&call.header(), &());
+                });
+                Reply::Hang
+            }
             _ => Reply::Done,
         },
     );

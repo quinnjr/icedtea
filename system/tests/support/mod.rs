@@ -8,7 +8,8 @@
 pub mod private_bus;
 pub mod sound;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -24,10 +25,11 @@ pub(crate) use private_bus::{PrivateBus, SKIP_MARKER, spawn};
 
 pub const LONG: Duration = Duration::from_secs(15);
 
-/// `None`, visibly, without a `dbus-daemon`.
+/// `None` without a `dbus-daemon`, which is said past the test runner's capture.
 pub fn world() -> Option<World> {
     let (Some(session), Some(system)) = (private_bus::spawn(), private_bus::spawn()) else {
-        eprintln!("{} no dbus-daemon", SKIP_MARKER);
+        // `eprintln!` would be shown for a test that fails only.
+        let _ = writeln!(std::io::stderr(), "{SKIP_MARKER} no dbus-daemon");
         return None;
     };
     Some(World {
@@ -64,7 +66,9 @@ impl World {
             .env_remove("PULSE_SERVER")
             .env_remove("PULSE_RUNTIME_PATH")
             .env("USER", "somebody")
-            .env("RUST_LOG", "trace")
+            .env("NO_COLOR", "1")
+            // As much as anybody could ask for.
+            .env("RUST_LOG", "trace,zbus::connection=trace,zbus=trace")
             .stderr(Stdio::from(log))
             .spawn()
             .unwrap();
@@ -113,6 +117,23 @@ pub fn connect(address: &str) -> Connection {
     zbus::blocking::connection::Builder::address(address)
         .and_then(|builder| builder.build())
         .unwrap()
+}
+
+/// Run the daemon in this process, on the buses of a world. For a file with one
+/// test, which does this first.
+pub fn run_here(world: &World, options: icedtea_system::daemon::Options) -> Connection {
+    private_bus::point_session_bus_at(&world.session.address);
+    // SAFETY (icedtea unsafe exception (c)): no other thread yet; see above.
+    unsafe {
+        std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", world.system());
+        std::env::set_var("XDG_RUNTIME_DIR", world.runtime.path());
+        std::env::remove_var("PULSE_SERVER");
+        std::env::remove_var("PULSE_RUNTIME_PATH");
+    }
+    std::thread::spawn(move || async_io::block_on(Box::pin(icedtea_system::daemon::run(options))));
+    let client = world.client();
+    world.wait_for_name(&client);
+    client
 }
 
 /// Look until there is something to see.
@@ -194,6 +215,8 @@ pub enum Reply {
     Path(String),
     Paths(Vec<String>),
     Two(String, String),
+    /// And a dictionary with nothing in it.
+    TwoAnd(String, String),
     Names(HashMap<String, String>),
     Settings(HashMap<String, HashMap<String, OwnedValue>>),
     Error(&'static str, String),
@@ -211,6 +234,8 @@ pub struct Stage {
     calls: Arc<Mutex<Vec<Message>>>,
     /// How long it takes to say what there is.
     slow: Arc<Mutex<Duration>>,
+    /// The objects that do something, which ends when they lose their power.
+    pub at_work: Arc<Mutex<HashSet<String>>>,
 }
 
 /// A service on the system bus: a tree of objects with their properties, and a
@@ -246,6 +271,7 @@ impl Mock {
             objects: Arc::default(),
             calls: Arc::default(),
             slow: Arc::default(),
+            at_work: Arc::default(),
         };
         let messages = MessageIterator::from(&conn);
         let actor = stage.clone();
@@ -267,6 +293,7 @@ impl Mock {
 
     pub fn vanish(&self) {
         self.stage.conn.release_name(self.name).unwrap();
+        self.stage.at_work.lock().unwrap().clear();
     }
 }
 
@@ -334,6 +361,14 @@ impl Stage {
                         ObjectPath::try_from(b).unwrap(),
                     ),
                 ),
+                Reply::TwoAnd(a, b) => conn.reply(
+                    &header,
+                    &(
+                        ObjectPath::try_from(a).unwrap(),
+                        ObjectPath::try_from(b).unwrap(),
+                        HashMap::<String, OwnedValue>::new(),
+                    ),
+                ),
                 Reply::Names(names) => conn.reply(&header, &(names,)),
                 Reply::Settings(settings) => conn.reply(&header, &(settings,)),
                 Reply::Error(name, text) => conn.reply_error(&header, name, &(text,)),
@@ -352,11 +387,29 @@ impl Stage {
         self.objects.lock().unwrap().contains_key(path)
     }
 
+    pub fn get(&self, path: &str, iface: &str, name: &str) -> Option<OwnedValue> {
+        let objects = self.objects.lock().unwrap();
+        let value = objects.get(path)?.get(iface)?.get(name)?;
+        Some(value.try_clone().unwrap())
+    }
+
+    pub fn is(&self, path: &str, iface: &str, name: &str) -> bool {
+        self.get(path, iface, name)
+            .is_some_and(|value| bool::try_from(value).unwrap())
+    }
+
     /// Put an object there without a word.
     pub fn put(&self, path: &str, iface: &str, of: &[(&str, Value<'_>)]) {
         let mut objects = self.objects.lock().unwrap();
         let ifaces = objects.entry(path.to_owned()).or_default();
         ifaces.insert(iface.to_owned(), properties(of));
+    }
+
+    /// Change a property without a word.
+    pub fn put_value(&self, path: &str, iface: &str, name: &str, value: Value<'_>) {
+        let mut objects = self.objects.lock().unwrap();
+        let kept = objects.get_mut(path).unwrap().get_mut(iface).unwrap();
+        kept.insert(name.to_owned(), value.try_to_owned().unwrap());
     }
 
     /// Give an object that is there another interface.
@@ -405,6 +458,12 @@ impl Stage {
     /// Change properties, and tell.
     pub fn set(&self, path: &str, iface: &str, of: &[(&str, Value<'_>)]) {
         let new = properties(of);
+        if new
+            .get("Powered")
+            .is_some_and(|on| **on == Value::Bool(false))
+        {
+            self.at_work.lock().unwrap().remove(path);
+        }
         {
             let mut objects = self.objects.lock().unwrap();
             let Some(kept) = objects.get_mut(path).and_then(|i| i.get_mut(iface)) else {
