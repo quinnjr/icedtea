@@ -79,14 +79,8 @@ fn enumerates_heads_and_applies_a_configuration() {
         client.roundtrip().expect("roundtrip");
         for msg in drain(&rx) {
             match msg {
-                OutputsMsg::ApplySucceeded { is_test } => {
-                    assert!(
-                        !is_test,
-                        "build_and_send_configuration is an apply, not a test"
-                    );
-                    result = Some(Ok(()));
-                }
-                OutputsMsg::ApplyFailed { .. } => result = Some(Err("failed")),
+                OutputsMsg::ApplySucceeded => result = Some(Ok(())),
+                OutputsMsg::ApplyFailed => result = Some(Err("failed")),
                 OutputsMsg::ApplyCancelled => result = Some(Err("cancelled")),
                 _ => {}
             }
@@ -130,9 +124,7 @@ fn the_last_display_that_stays_on_is_reported() {
             said.extend(drain(&rx));
         }
         let has = |is: fn(&OutputsMsg) -> bool| said.iter().any(is);
-        assert!(has(
-            |msg| *msg == OutputsMsg::ApplySucceeded { is_test: false }
-        ));
+        assert!(has(|msg| *msg == OutputsMsg::ApplySucceeded));
         let is_refused =
             |msg: &OutputsMsg| matches!(msg, OutputsMsg::NotApplied(heads) if heads[0].enabled);
         assert_eq!(has(is_refused), !enabled, "{said:?}");

@@ -110,7 +110,7 @@ pub struct SettingsModel {
     pub displays_unsettled: bool,
     pub outputs_available: bool,
     /// The second Wayland connection, when there is one. `Cmd::Task` reaches
-    /// Test/Apply through it (P4); `None` means output management is absent.
+    /// Apply through it (P4); `None` means output management is absent.
     pub outputs: Option<crate::outputs::pump::OutputsPump>,
     /// Worker senders, so `update` can `Cmd::Task` onto them.
     pub workers: crate::ipc::WorkerHandles,
@@ -710,8 +710,6 @@ pub enum Msg {
     /// The control panel's Transform dropdown, by index into
     /// `TRANSFORM_VALUES`.
     TransformSelected(usize),
-    /// The Displays footer's Test button.
-    DisplaysTest,
     /// The Displays footer's Revert button.
     DisplaysRevert,
     /// The Displays footer's Apply button.
@@ -1281,12 +1279,8 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             crate::pages::displays::controls::pick_transform(&mut m.displays, i);
             Cmd::None
         }
-        Msg::DisplaysTest => {
-            crate::pages::displays::submit(m, true);
-            Cmd::None
-        }
         Msg::DisplaysApply => {
-            crate::pages::displays::submit(m, false);
+            crate::pages::displays::submit(m);
             Cmd::None
         }
         Msg::DisplaysRevert => {
@@ -1439,7 +1433,6 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::RefreshSelected(_)
         | Msg::HeadScaleChanged(_)
         | Msg::TransformSelected(_)
-        | Msg::DisplaysTest
         | Msg::DisplaysRevert
         | Msg::DisplaysApply => false,
     }
@@ -3795,8 +3788,8 @@ pub(crate) mod tests {
             let msg = answer(&m, true);
             assert!(!quits(&update(&mut m, msg)), "the displays are to come");
             let msg = match works {
-                true => OutputsMsg::ApplySucceeded { is_test: false },
-                false => OutputsMsg::ApplyFailed { is_test: false },
+                true => OutputsMsg::ApplySucceeded,
+                false => OutputsMsg::ApplyFailed,
             };
             let is_over = quits(&update(&mut m, reply(msg)));
             assert!(!is_over, "the compositor may take it back");
@@ -3809,7 +3802,7 @@ pub(crate) mod tests {
             m.closing = super::Closing::Applying;
             m.displays_in_flight = true;
             m.displays.submitted = Some(m.displays.wishes.clone());
-            update(&mut m, reply(OutputsMsg::ApplySucceeded { is_test: false }));
+            update(&mut m, reply(OutputsMsg::ApplySucceeded));
             let heads = m.displays.heads.clone();
             let msg = match is_kept {
                 true => OutputsMsg::Settled,
@@ -4130,29 +4123,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// A reply's own `is_test` tag decides what it means — never a shared
-    /// in-flight flag, which an overlapped Test/Apply pair would misread.
+    /// The answer to an Apply reaches the page as any message does.
+    // Mutation check: fold nothing of it but `Disconnected`.
     #[test]
-    fn an_apply_reply_clears_in_flight_by_its_own_is_test_tag() {
+    fn an_apply_reply_ends_what_is_in_flight() {
         let (mut m, _dir, _workers) = model();
         let is_edited = |m: &SettingsModel| crate::pages::displays::state::is_edited(&m.displays);
         m.displays.heads = vec![head("DP-1")];
         crate::pages::displays::state::place(&mut m.displays, 0, (640, 480));
-        m.displays_in_flight = true;
-        update(
-            &mut m,
-            Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded { is_test: true })),
-        );
-        assert!(!m.displays_in_flight);
-        assert!(is_edited(&m), "a successful *test* keeps the pending edits");
-        assert_eq!(m.displays_status, "Test succeeded");
-
+        assert!(is_edited(&m));
         m.displays_in_flight = true;
         m.displays.submitted = Some(m.displays.wishes.clone());
-        update(
-            &mut m,
-            Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded { is_test: false })),
-        );
+        update(&mut m, Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded)));
         assert!(!m.displays_in_flight);
         assert!(
             !is_edited(&m),

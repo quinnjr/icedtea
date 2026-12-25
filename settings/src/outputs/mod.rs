@@ -17,5 +17,5 @@ pub mod protocol;
 pub mod pump;
 
 pub use protocol::{
-    ConfigData, Head, HeadEdit, Mode, ModeRequest, OutputsConnection, OutputsError, OutputsMsg,
+    Head, HeadEdit, Mode, ModeRequest, OutputsConnection, OutputsError, OutputsMsg,
 };

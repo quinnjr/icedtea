@@ -5,9 +5,9 @@
 //!
 //! Unlike the other pages this one does **not** go through the redb `Config`
 //! working-copy — the compositor persists applied layouts on its side. Edits
-//! accumulate into a per-head [`crate::outputs::HeadEdit`] set; **Test** and
-//! **Apply** ship that set down the protocol, and results (or a lost
-//! connection) come back on the toolkit's `App::on_fd` pump.
+//! accumulate into a per-head [`crate::outputs::HeadEdit`] set; **Apply**
+//! ships that set down the protocol, and results (or a lost connection) come
+//! back on the toolkit's `App::on_fd` pump.
 
 pub mod canvas;
 pub mod controls;
@@ -103,19 +103,13 @@ pub const UNAVAILABLE_TEXT: &str =
     "output management unavailable \u{2014} is the icedtea compositor running?";
 /// A hotplug discarded unapplied edits.
 pub const STATUS_DROPPED: &str = "Displays changed \u{2014} pending edits discarded";
-/// A preview was accepted.
-pub const STATUS_TEST_OK: &str = "Test succeeded";
-/// A preview was rejected.
-pub const STATUS_TEST_REJECTED: &str = "Test rejected by the compositor";
-/// A real apply landed.
+/// An Apply landed.
 pub const STATUS_APPLIED: &str = "Applied";
-/// A real apply was rejected.
+/// An Apply was rejected.
 pub const STATUS_REJECTED: &str = "Configuration rejected by the compositor";
 /// The compositor superseded the request.
 pub const STATUS_SUPERSEDED: &str = "Configuration superseded \u{2014} re-reading";
-/// A preview is in flight.
-pub const STATUS_TESTING: &str = "Testing\u{2026}";
-/// A real apply is in flight.
+/// An Apply is in flight.
 pub const STATUS_APPLYING: &str = "Applying\u{2026}";
 /// Recompute and publish the canvas view for the current edits.
 ///
@@ -135,29 +129,25 @@ pub fn republish_view(st: &mut DisplaysState) {
     );
 }
 
-/// Clear an outstanding Test/Apply latch. Returns what was to be applied.
+/// Clear an outstanding Apply latch. Returns what was to be applied.
 fn end_request(m: &mut SettingsModel) -> Option<Wishes> {
     m.displays_in_flight = false;
     m.displays.submitted.take()
 }
 
-/// Latch a Test/Apply of the current edits, which was sent.
-fn begin_request(m: &mut SettingsModel, is_test: bool) {
+/// Latch an Apply of the current edits, which was sent.
+fn begin_request(m: &mut SettingsModel) {
     m.displays_in_flight = true;
-    m.displays.submitted = (!is_test).then(|| m.displays.wishes.clone());
-    m.displays_status = if is_test {
-        STATUS_TESTING.to_string()
-    } else {
-        STATUS_APPLYING.to_string()
-    };
+    m.displays.submitted = Some(m.displays.wishes.clone());
+    m.displays_status = STATUS_APPLYING.to_string();
 }
 
-/// Submit the current edit set as a preview (`is_test`) or a real apply.
+/// Submit the current edit set.
 ///
 /// Runs on the loop thread, inside `update`: this is a wayland request build
 /// plus a flush, not a blocking D-Bus round trip, and its synchronous error is
 /// the only thing that can keep the in-flight latch honest (plan P4-D8).
-pub fn submit(m: &mut SettingsModel, is_test: bool) {
+pub fn submit(m: &mut SettingsModel) {
     if m.displays_in_flight {
         return;
     }
@@ -167,20 +157,9 @@ pub fn submit(m: &mut SettingsModel, is_test: bool) {
         return;
     };
     let edits = state::request(&m.displays);
-    let result = if is_test {
-        pump.test_configuration(&edits)
-    } else {
-        pump.build_and_send_configuration(&edits)
-    };
-    match result {
-        Ok(()) => begin_request(m, is_test),
-        Err(err) => {
-            m.displays_status = if is_test {
-                format!("Test failed: {err}")
-            } else {
-                format!("Apply failed: {err}")
-            };
-        }
+    match pump.build_and_send_configuration(&edits) {
+        Ok(()) => begin_request(m),
+        Err(err) => m.displays_status = format!("Apply failed: {err}"),
     }
 }
 
@@ -197,13 +176,13 @@ pub fn revert(m: &mut SettingsModel) {
 /// Whether `status` says that what was asked for is done.
 #[must_use]
 pub fn is_success(status: &str) -> bool {
-    [STATUS_APPLIED, STATUS_TEST_OK].contains(&status)
+    status == STATUS_APPLIED
 }
 
 /// Whether `status` says that it is not, and is not to be.
 #[must_use]
 pub(crate) fn is_failure(status: &str) -> bool {
-    let is_under_way = [STATUS_APPLYING, STATUS_TESTING].contains(&status);
+    let is_under_way = status == STATUS_APPLYING;
     !status.is_empty() && !is_success(status) && !is_under_way
 }
 
@@ -214,7 +193,7 @@ pub(crate) fn forget_news(m: &mut SettingsModel) {
     }
 }
 
-/// Have the page idle, unless a Test or an Apply is under way.
+/// Have the page idle, unless an Apply is under way.
 pub(crate) fn clear_status(m: &mut SettingsModel) {
     if !m.displays_in_flight {
         m.displays_status = String::new();
@@ -236,10 +215,6 @@ pub fn can_revert(m: &SettingsModel) -> bool {
 /// Fold one `zwlr_output_management_v1` message into the model.
 ///
 /// The arm-for-arm equivalent of the glib source's `match` in the GTK page.
-/// Which kind of request a reply answers rides on the reply itself as
-/// `is_test`, never on `displays_in_flight` — an overlapped Test/Apply pair
-/// can never have one reply read with the other's meaning.
-///
 /// This does not decide `Cmd`: the caller (`app::update`'s `Msg::Outputs`
 /// arm) still issues `Cmd::Unwatch` for `Disconnected` — retiring the dead
 /// fd's watch is a loop-level concern `on_outputs` (which only ever touches
@@ -253,7 +228,7 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             controls::repopulate(st);
             republish_view(st);
             // A `HeadsChanged` is NOT a terminal reply for an outstanding
-            // Test/Apply: the compositor still owes a
+            // Apply: the compositor still owes a
             // Succeeded/Failed/Cancelled, and clearing the latch here would let
             // a second request overlap the first (state.rs finding #15).
             if is_dropped {
@@ -263,35 +238,24 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
                 clear_status(m);
             }
         }
-        OutputsMsg::ApplySucceeded { is_test } => {
-            let applied = end_request(m);
-            if *is_test {
-                // A preview succeeded: keep the edits, and Apply, live.
-                m.displays_status = STATUS_TEST_OK.to_string();
-            } else {
-                if let Some(applied) = applied {
-                    m.displays.drag = None;
-                    state::accept(&mut m.displays, &applied);
-                }
-                m.displays_status = STATUS_APPLIED.to_string();
-                m.displays_unsettled = true;
+        OutputsMsg::ApplySucceeded => {
+            if let Some(applied) = end_request(m) {
+                m.displays.drag = None;
+                state::accept(&mut m.displays, &applied);
             }
+            m.displays_status = STATUS_APPLIED.to_string();
+            m.displays_unsettled = true;
         }
-        OutputsMsg::ApplyFailed { is_test } => {
+        OutputsMsg::ApplyFailed => {
             let refused = end_request(m);
-            if *is_test {
-                // A preview was rejected: leave the edits intact to adjust.
-                m.displays_status = STATUS_TEST_REJECTED.to_string();
-            } else {
-                let st = &mut m.displays;
-                if let Some(refused) = refused {
-                    st.drag = None;
-                    state::refuse(st, &refused);
-                }
-                controls::repopulate(st);
-                republish_view(st);
-                m.displays_status = STATUS_REJECTED.to_string();
+            let st = &mut m.displays;
+            if let Some(refused) = refused {
+                st.drag = None;
+                state::refuse(st, &refused);
             }
+            controls::repopulate(st);
+            republish_view(st);
+            m.displays_status = STATUS_REJECTED.to_string();
         }
         OutputsMsg::NotApplied(heads) => {
             // Not the end of a request: that was the `ApplySucceeded` before it.
@@ -356,7 +320,7 @@ mod tests {
         m.displays_in_flight = true;
         m.displays.submitted = Some(m.displays.wishes.clone());
         let heads = m.displays.heads.clone();
-        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded);
         on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.clone()));
         assert_eq!(m.displays_status, STATUS_APPLIED);
         on_outputs(&mut m, &OutputsMsg::ApplyCancelled);
@@ -365,31 +329,15 @@ mod tests {
         assert_eq!(m.displays_status, "", "they are read again");
     }
 
-    /// Contract §2.8's named unit test.
-    ///
-    /// Mutation check: have the `ApplySucceeded` arm read
-    /// `m.displays_in_flight` to decide whether it was a test, instead of the
-    /// reply's own `is_test`; the second assertion fails. Restore.
+    /// Mutation check: leave the latch in `end_request`; the first assertion fails. Restore.
     #[test]
-    fn an_apply_reply_clears_in_flight_by_its_own_is_test_tag() {
+    fn an_apply_reply_ends_what_is_in_flight() {
         let mut m = dirty_model();
-        begin_request(&mut m, true);
-        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: true });
+        begin_request(&mut m);
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded);
         assert!(!m.displays_in_flight, "a terminal reply clears the latch");
-        assert_eq!(m.displays_status, STATUS_TEST_OK);
-        assert!(
-            state::is_edited(&m.displays),
-            "a preview keeps the edits live to commit"
-        );
-
-        begin_request(&mut m, false);
-        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
-        assert!(!m.displays_in_flight);
         assert_eq!(m.displays_status, STATUS_APPLIED);
-        assert!(
-            !state::is_edited(&m.displays),
-            "a real apply leaves nothing to apply"
-        );
+        assert!(!state::is_edited(&m.displays), "it leaves nothing to apply");
     }
 
     /// The only display that is on cannot be switched off, and the page says why. What the
@@ -421,27 +369,22 @@ mod tests {
         assert!(can_switch(&m));
         controls::set_enabled(&mut m.displays, false);
         assert!(!edits(&m.displays)[0].enabled);
-        begin_request(&mut m, false);
-        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
+        begin_request(&mut m);
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded);
         assert_eq!(m.displays_status, STATUS_APPLIED);
         on_outputs(&mut m, &OutputsMsg::NotApplied(heads));
         assert_eq!(m.displays_status, STATUS_REJECTED);
         assert!(edits(&m.displays)[0].enabled && !state::is_edited(&m.displays));
     }
 
-    /// Mutation check: make the `ApplyFailed { is_test: true }` arm reset the
-    /// edits like the `false` arm; the retained-position assertion fails.
-    /// Restore.
+    /// Mutation check: do not `refuse` in the `ApplyFailed` arm; the position is still the one
+    /// that was asked for. Restore.
     #[test]
-    fn a_rejected_test_keeps_the_edits_and_a_rejected_apply_resets_them() {
+    fn a_rejected_apply_resets_the_edits() {
         let mut m = dirty_model();
-        m.displays_in_flight = true;
-        on_outputs(&mut m, &OutputsMsg::ApplyFailed { is_test: true });
         assert_eq!(edits(&m.displays)[0].position, Some((640, 480)));
-        assert_eq!(m.displays_status, STATUS_TEST_REJECTED);
-
-        begin_request(&mut m, false);
-        on_outputs(&mut m, &OutputsMsg::ApplyFailed { is_test: false });
+        begin_request(&mut m);
+        on_outputs(&mut m, &OutputsMsg::ApplyFailed);
         assert_eq!(
             edits(&m.displays)[0].position,
             Some((0, 0)),
@@ -542,9 +485,7 @@ mod tests {
     fn a_submit_without_a_pump_never_latches() {
         let mut m = dirty_model();
         assert!(m.outputs.is_none(), "the test model has no pump");
-        submit(&mut m, true);
-        assert!(!m.displays_in_flight);
-        submit(&mut m, false);
+        submit(&mut m);
         assert!(!m.displays_in_flight);
     }
 
@@ -556,10 +497,10 @@ mod tests {
     fn a_submit_while_one_is_outstanding_is_refused() {
         let mut m = dirty_model();
         m.displays_in_flight = true;
-        m.displays_status = STATUS_TESTING.to_string();
-        submit(&mut m, false);
+        m.displays_status = STATUS_APPLYING.to_string();
+        submit(&mut m);
         assert_eq!(
-            m.displays_status, STATUS_TESTING,
+            m.displays_status, STATUS_APPLYING,
             "the outstanding request's status survives"
         );
     }
@@ -599,15 +540,14 @@ mod tests {
                 |m| {
                     let heads = m.displays.heads.clone();
                     on_outputs(m, &OutputsMsg::HeadsChanged(heads));
-                    on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: true });
                 },
                 (1920, 1000),
             ),
             (
                 "applied",
                 |m| {
-                    begin_request(m, false);
-                    on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false });
+                    begin_request(m);
+                    on_outputs(m, &OutputsMsg::ApplySucceeded);
                 },
                 (1920, 0),
             ),
@@ -1180,7 +1120,7 @@ mod tests {
                 assert_eq!(st.wishes, was.page.wishes, "a click sets nothing");
             }
             Do::Apply if was.sent.is_none() => {
-                begin_request(m, false);
+                begin_request(m);
                 world.sent = Some(Some(before.map(|(edit, _)| edit).to_vec()));
                 world.log.push(Happened::Sent);
             }
@@ -1193,7 +1133,7 @@ mod tests {
                         *head = state::applied_to(head, edit);
                     }
                     world.origin = origin(&world.live);
-                    on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false });
+                    on_outputs(m, &OutputsMsg::ApplySucceeded);
                     world.log.push(Happened::Answered(true));
                     world.page = m.displays.clone();
                     world.in_flight = false;
@@ -1201,7 +1141,7 @@ mod tests {
                     world.tell(m, world.live.clone());
                 }
                 Some(_) => {
-                    on_outputs(m, &OutputsMsg::ApplyFailed { is_test: false });
+                    on_outputs(m, &OutputsMsg::ApplyFailed);
                     world.log.push(Happened::Answered(false));
                     world
                         .log
