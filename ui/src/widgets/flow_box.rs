@@ -447,7 +447,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                         changed = self.selection.select_all(count);
                         cx.handled = true;
                     }
-                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                    // Both also select the child, as a click does. Tab gets to one that is not.
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
+                        if let Some(cursor) = self.cursor
+                            && self.mode != SelectionMode::Multiple
+                        {
+                            changed = self.selection.select(cursor);
+                            cx.handled |= changed;
+                        }
                         if let Some(cursor) = self.cursor
                             && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, cursor)
                         {

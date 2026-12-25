@@ -740,6 +740,32 @@ fn the_keyboard_goes_past_an_insensitive_row() {
     }
 }
 
+/// Tab gets to a row that is not selected, and Space or Return then does what a click on it does.
+// Mutation checks: have either do no more than to activate, or Space nothing.
+#[test]
+fn space_and_return_select_the_row_with_the_focus() {
+    for (flow, key) in [
+        (false, SPACE),
+        (false, RETURN),
+        (true, SPACE),
+        (true, RETURN),
+    ] {
+        let view = move || {
+            let labels = ["a", "b", "c"].map(w::label);
+            let list = if flow {
+                let child = |label| View::new(Kind::FlowBoxChild).child(label);
+                let all = labels.map(child).into_iter();
+                all.fold(View::new(Kind::FlowBox), View::child)
+            } else {
+                w::list_box(labels.map(w::list_box_row))
+            };
+            list.on_selected(|i| i)
+        };
+        let told = play(ROWS, view, &[TAB, TAB, key, TAB, key]).0;
+        assert_eq!(told, ["1", "2"], "flow box: {flow}");
+    }
+}
+
 /// Mutation check: swap any two keys of a widget, or drop one.
 #[test]
 fn the_keys_of_each_widget_work() {
