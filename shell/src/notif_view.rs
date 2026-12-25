@@ -1707,6 +1707,7 @@ mod tests {
     fn a_symbolic_icon_has_the_colour_of_the_cards_text() {
         use icedtea_registry_schema::ColorScheme;
         use icedtea_ui::view::app::ScriptStep;
+        let _alone = crate::style::tests::alone();
         // A square that is all there, in the first of the palette's colours.
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path fill="#222" d="M0 0h16v16H0z"/></svg>"##;
         let dir = tempfile::tempdir().expect("a directory");

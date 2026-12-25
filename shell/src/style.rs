@@ -288,13 +288,31 @@ pub(crate) mod looks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The look is one for the whole process, and tests run at the same time. Whoever sets it
+    /// holds this, and it is the default one at both ends.
+    pub(crate) struct Alone(#[expect(dead_code, reason = "held")] MutexGuard<'static, ()>);
+
+    pub(crate) fn alone() -> Alone {
+        static ONE: Mutex<()> = Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        shared().look = None;
+        Alone(one)
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            shared().look = None;
+        }
+    }
 
     /// A window that is gone is told of nothing, and leaves nothing behind.
     // Mutation check: leave out `Listening`'s drop.
     #[test]
     fn a_listener_ends_with_its_window() {
+        let _alone = alone();
         let heard = Arc::new(());
         let held = Arc::clone(&heard);
         let listening = on_change(move || {
@@ -309,13 +327,13 @@ mod tests {
         assert_eq!(Arc::strong_count(&heard), 2);
         drop(listening);
         assert_eq!(Arc::strong_count(&heard), 1);
-        set_look(Look::default());
     }
 
     /// Every window has the sheet of the look there is, and the same one until that changes.
     // Mutation check: keep the first; compile it each time.
     #[test]
     fn a_sheet_follows_the_look() {
+        let _alone = alone();
         let sheet = following::<()>(For::Panel);
         let first = sheet(&());
         assert!(Rc::ptr_eq(&first, &sheet(&())));
