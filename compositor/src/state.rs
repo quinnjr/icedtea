@@ -723,8 +723,8 @@ pub enum PointerEvent {
 /// `associate` and reparented above `Band::Toplevel` on map.
 #[derive(Debug, Clone, Copy)]
 struct OverrideRedirectSurface {
-    /// The pop-up's client-requested absolute geometry, refreshed on every
-    /// `request_configure`. `x`/`y` drive the scene-node placement; the size is
+    /// The pop-up's client-requested absolute geometry when it mapped, or as it was moved with
+    /// its window since. `x`/`y` drive the scene-node placement; the size is
     /// kept so a later reposition can be re-clamped if needed.
     geometry: Rectangle,
 }
@@ -3357,7 +3357,8 @@ impl State {
     }
 
     /// Have the menus of X11 windows go along with these, which were where they are in `before`.
-    /// One that does not say whose it is goes along with its output.
+    /// One that does not say whose it is goes along with its output. One whose size is not known
+    /// stays: it can only be moved by giving it a size as well.
     fn move_x11_popups(&mut self, before: &HashMap<WindowId, Rectangle>) {
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
@@ -3368,6 +3369,28 @@ impl State {
             std::iter::successors(above(&popup), above)
                 .take(1 + self.override_redirect.len())
                 .find_map(|sid| self.xwayland_windows.get(&sid))
+    /// How large the X11 menu at `was` is now: such a window may resize itself, and `wlr` tells
+    /// neither that nor how large it is. But it knows what is drawn. `None` if there are several
+    /// at that place, and it cannot be told which is this one.
+    fn drawn_size(runtime: &wlr::Runtime, was: Rectangle) -> Option<(i32, i32)> {
+        let mut drawn = Vec::new();
+        runtime.for_each_buffer(runtime.band_node(wlr::Band::Top)?, |node, x, y| {
+            if (x, y) == (was.x, was.y) {
+                drawn.push(node);
+            }
+        })?;
+        let size = |node: wlr::NodeId| {
+            runtime.with_node(node, |node| node.try_as_buffer()?.dest_size())?
+        };
+        let mut sizes: Vec<(i32, i32)> = drawn.into_iter().filter_map(size).collect();
+        sizes.dedup();
+        let known = (was.width, was.height);
+        if sizes.contains(&known) {
+            return Some(known);
+        }
+        sizes.pop().filter(|_| sizes.is_empty())
+    }
+
         };
         let place = |popup: wlr::XwaylandSurfaceId, was: Rectangle| {
             let window = window_of(popup).and_then(|id| {
@@ -3380,15 +3403,33 @@ impl State {
                     y: was.y + is.y - before.y,
                     ..was
                 }),
-                None => self.followed(was, None).map(|(_, is)| is),
+                None => {
+                    let (on, on_was) = self.output_of(was, None)?;
+                    let is = self.outputs[&on].geometry;
+                    let (x, y) = (was.x + is.x - on_was.x, was.y + is.y - on_was.y);
+                    let is_smaller = is.width < on_was.width || is.height < on_was.height;
+                    let (x, y) = match is_smaller {
+                        true => Self::clamp_top_left(x, y, was.width, was.height, is),
+                        false => (x, y),
+                    };
+                    Some(Rectangle { x, y, ..was })
+                }
             }
         };
         let popups = self.override_redirect.iter();
-        let places = popups.filter_map(|(sid, popup)| Some((*sid, place(*sid, popup.geometry)?)));
+        let places = popups.filter_map(|(sid, popup)| {
+            let (width, height) = Self::drawn_size(&runtime, popup.geometry)?;
+            let was = Rectangle {
+                width,
+                height,
+                ..popup.geometry
+            };
+            let is = place(*sid, was)?;
+            Some((*sid, is, (is.x, is.y) != (was.x, was.y)))
+        });
         let places: Vec<_> = places.collect();
-        for (sid, is) in places {
-            let popup = self.override_redirect.get_mut(&sid);
-            let Some(popup) = popup.filter(|popup| popup.geometry != is) else {
+        for (sid, is, is_moved) in places {
+            let Some(popup) = self.override_redirect.get_mut(&sid).filter(|_| is_moved) else {
                 continue;
             };
             popup.geometry = is;
@@ -3407,8 +3448,8 @@ impl State {
     }
 
     /// The output that a window at `frame` belongs to, which `was_on` that one if it is there yet,
-    /// and where it is on it now.
-    fn followed(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
+    /// and where that was when the window was placed.
+    fn output_of(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
         let first = *self.outputs.keys().min()?;
         // Where they were when the window was placed. One that was not there yet does not count,
         // unless there is no other.
@@ -3440,6 +3481,13 @@ impl State {
             return Some((on, place));
         }
         let (x, y) = Self::clamp_top_left(x, y, frame.width, frame.height, usable);
+        Some((on, was))
+    }
+
+    /// The output that a window at `frame` belongs to, as [`Self::output_of`] has it, and where
+    /// it is on it now.
+    fn followed(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
+        let (on, was) = self.output_of(frame, was_on)?;
         Some((on, Rectangle { x, y, ..frame }))
     }
 

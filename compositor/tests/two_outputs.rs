@@ -111,7 +111,8 @@ fn windows_follow_their_output_that_is_moved() {
 
 /// A menu of an X11 window goes along with it, and so does the menu of that one, to where the
 /// window is brought if its output is smaller now. One that does not say whose it is goes along
-/// with the output it is on.
+/// with the output it is on, also where the title bar of a window would be out of reach, and is
+/// brought in if that is smaller. One that has another size since it was shown keeps that.
 // Mutation checks: do not have them follow; go by the output for all; take the first window up
 // only; do not tell the client.
 #[test]
@@ -167,11 +168,17 @@ fn x11_menus_follow_their_window_when_its_output_is_moved() {
     let (x, y) = (started.x + 30, started.y + 60);
     let first = menu(x, y, Some(win));
     let second = menu(x + 60, y, Some(first));
-    let tip = menu(left + 5, top + 5, None);
+    let tip = menu(left + 1240, top + 5, None);
+    let larger = ConfigureWindowAux::new().width(50).height(90);
+    conn.configure_window(first, &larger).expect("resize it");
+    conn.flush().expect("flush");
+    // Until it is drawn like that.
+    std::thread::sleep(std::time::Duration::from_millis(500));
     let are_at = |expected: [(i32, i32); 3]| {
-        for (menu, expected) in [first, second, tip].into_iter().zip(expected) {
+        let sizes = [(50, 90), (60, 40), (60, 40)];
+        for ((menu, expected), size) in [first, second, tip].into_iter().zip(expected).zip(sizes) {
             let is = |at: &x11rb::protocol::xproto::GetGeometryReply| {
-                (i32::from(at.x), i32::from(at.y)) == expected && (at.width, at.height) == (60, 40)
+                (i32::from(at.x), i32::from(at.y)) == expected && (at.width, at.height) == size
             };
             assert!(
                 poll_x_geometry(&conn, menu, map_timeout(), is),
@@ -185,7 +192,7 @@ fn x11_menus_follow_their_window_when_its_output_is_moved() {
         let shown: Vec<_> = shown.iter().map(|popup| popup.position).collect();
         assert_eq!(shown, expected, "drawn");
     };
-    are_at([(x, y), (x + 60, y), (left + 5, top + 5)]);
+    are_at([(x, y), (x + 60, y), (left + 1240, top + 5)]);
     let apply = |name: &str, change| {
         OutputManagerClient::apply(&comp.socket, name, change);
         comp.settle();
@@ -200,12 +207,12 @@ fn x11_menus_follow_their_window_when_its_output_is_moved() {
         (window().x, window().y),
         (started.x - left + 1280, started.y - top + 300)
     );
-    are_at([(x, y), (x + 60, y), (1285, 305)]);
+    are_at([(x, y), (x + 60, y), (2520, 305)]);
     let moved = window();
     apply(&home[0].name, OutputChange::Resize(420, 340));
     assert_ne!(window(), moved, "it is brought in");
     let (x, y) = beside_window();
-    are_at([(x, y), (x + 60, y), (1285, 305)]);
+    are_at([(x, y), (x + 60, y), (1640, 305)]);
 }
 
 /// A tool that has its own layout may ask for it whenever it is told of another one, which is
