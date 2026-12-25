@@ -3346,7 +3346,7 @@ fn a_switch_shows_its_track_and_whether_it_is_on() {
 }
 
 /// A text that is longer than its field, and a picture that covers its box, end where that does.
-// Mutation checks: paint without the clip in `TextEditState::paint_within`, or in the picture.
+// Mutation checks: paint without the clip in `TextEditState::paint`, or in the picture.
 #[test]
 fn what_is_larger_than_its_widget_ends_with_it() {
     use icedtea_ui::layout::Align;

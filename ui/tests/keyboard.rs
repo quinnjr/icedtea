@@ -1912,3 +1912,136 @@ fn a_notebook_can_be_told_to_show_a_tab_it_just_got() {
     let last = |x, y| frames.pixel(2, x, y) == Some((0, 0, 255, 255));
     assert!((0..SIZE.1).any(|y| (0..SIZE.0).any(|x| last(x, y))));
 }
+
+/// The three kinds of a field, for a text of one line.
+const FIELDS: [fn(&str) -> View<String>; 3] = [
+    |text| w::entry(text).on_change(str::to_owned),
+    |text| w::search_entry(text).on_change(str::to_owned),
+    |text| w::password_entry(text).on_change(str::to_owned),
+];
+
+/// Do `all` to a field that is `width` wide, both by the number of messages, and see where its
+/// caret is, after each.
+fn carets(
+    field: fn(&str) -> View<String>,
+    text: fn(usize) -> String,
+    width: fn(usize) -> i32,
+    all: &[Do],
+) -> (Vec<String>, Vec<Option<u32>>, Frames) {
+    TOLD.set(0);
+    let sheet = "entry { min-width: 0; min-height: 30px; color: rgb(255, 0, 0); }";
+    let view = move || {
+        let field = field(&text(TOLD.get())).hexpand(true);
+        let beside = SIZE.0.cast_signed() - width(TOLD.get());
+        let beside = w::box_(Orientation::Vertical, []).width_request(beside);
+        let field = field.halign(Align::Fill).valign(Align::Center);
+        w::box_(Orientation::Horizontal, [field, beside]).halign(Align::Fill)
+    };
+    let (told, frames) = play(sheet, view, all);
+    let is_red = |frame, x, y| frames.pixel(frame, x, y).is_some_and(|p| p.0 > 100);
+    // Nothing of the text is as high.
+    let is_caret = |frame, x| (0..SIZE.1).filter(|y| is_red(frame, x, *y)).count() > 12;
+    let all = 0..=all.len();
+    let carets = all.map(|frame| (0..SIZE.0).find(|x| is_caret(frame, *x)));
+    let carets = carets.collect();
+    (told, carets, frames)
+}
+
+/// A text that is longer than its field is moved, for the caret to be in there, whatever that is
+/// moved by; and what is clicked is where it is seen.
+// Mutation checks, in `TextEditState`: never move it; do not go back with the caret; click
+// without the offset; paint the selection without it; keep it without the focus.
+#[test]
+fn the_caret_of_a_long_text_is_in_its_field() {
+    const X: Do = Do::With(Mods::SHIFT, keysyms::KEY_x);
+    const SELECT: Do = Do::With(Mods::SHIFT, keysyms::KEY_Left);
+    let long = |_| format!("W{}", ".".repeat(60));
+    for (kind, field) in FIELDS.into_iter().enumerate() {
+        let all = [
+            TAB, HOME, END, LEFT, LEFT, LEFT, END, SELECT, SELECT, SELECT, END, X,
+        ];
+        let (told, carets, frames) = carets(field, long, |_| 100, &all);
+        assert_eq!(carets[0], None, "{kind}");
+        let at: Vec<u32> = carets[1..].iter().map(|x| x.expect("a caret")).collect();
+        let [first, home, end, a, b, c, ..] = at[..] else {
+            panic!("{kind}: {at:?}");
+        };
+        assert!((90..=100).contains(&first), "{kind}: {at:?}");
+        assert!(home <= 1, "{kind}: {at:?}");
+        assert!((90..=100).contains(&end), "{kind}: {at:?}");
+        assert!(end > a && a > b && b > c && c > 60, "{kind}: {at:?}");
+        assert!((90..=100).contains(&at[11]), "{kind}: {at:?}");
+        assert!(told[0].ends_with(".x"), "{kind}: {told:?}");
+        // What it shows without the focus is its start.
+        assert!(changed((&frames, 0), (&frames, 2)) <= 40, "{kind}");
+        assert!(changed((&frames, 0), (&frames, 3)) > 40, "{kind}");
+        // Selected is what the caret has gone over.
+        let differs = |x: &u32| {
+            (0..SIZE.1).any(|y| {
+                let is = |frame| frames.pixel(frame, *x, y);
+                is(6) != is(10)
+            })
+        };
+        let selected: Vec<u32> = (0..SIZE.0).filter(differs).collect();
+        let (Some(from), Some(to)) = (selected.first(), selected.last()) else {
+            panic!("{kind}: nothing is selected");
+        };
+        assert!(
+            from.abs_diff(c) <= 1 && to.abs_diff(end) <= 1,
+            "{kind}: {selected:?}"
+        );
+
+        let (told, carets, _) =
+            self::carets(field, long, |_| 100, &[TAB, Do::Click(40.0, 130.0), X]);
+        let clicked = carets[2].expect("a caret");
+        assert!(clicked.abs_diff(40) <= 5, "{kind}: {carets:?}");
+        let typed = told[0].find('x').expect("typed");
+        assert!((25..61).contains(&typed), "{kind}: {told:?}");
+    }
+}
+
+/// So it is when the field gets narrower, or its text another by the application.
+// Mutation check: see to it only with a key.
+#[test]
+fn the_caret_stays_in_a_field_that_changes() {
+    const X: Do = Do::With(Mods::SHIFT, keysyms::KEY_x);
+    for (kind, field) in FIELDS.into_iter().enumerate() {
+        let text = |_| ".".repeat(30);
+        let narrower = |told| if told == 0 { 200 } else { 60 };
+        let (_, at, _) = carets(field, text, narrower, &[TAB, X]);
+        assert!(at[1].is_some_and(|x| x > 70), "{kind}: {at:?}");
+        assert!(
+            at[2].is_some_and(|x| (50..=60).contains(&x)),
+            "{kind}: {at:?}"
+        );
+
+        let longer = |told| ".".repeat(if told == 0 { 3 } else { 90 });
+        let (_, at, _) = carets(field, longer, |_| 100, &[TAB, X]);
+        assert!(at[1].is_some_and(|x| x < 60), "{kind}: {at:?}");
+        assert!(
+            at[2].is_some_and(|x| (90..=100).contains(&x)),
+            "{kind}: {at:?}"
+        );
+        let shorter = |told| ".".repeat(if told == 0 { 90 } else { 3 });
+        let (_, at, _) = carets(field, shorter, |_| 100, &[TAB, X]);
+        assert!(at[2].is_some_and(|x| x < 60), "{kind}: {at:?}");
+    }
+}
+
+/// A key goes by what is typed, and not by what is shown for it.
+// Mutation check: ask the layout without a look at what is hidden.
+#[test]
+fn a_hidden_text_is_edited_by_its_letters() {
+    const X: Do = Do::With(Mods::SHIFT, keysyms::KEY_x);
+    const BACK: Do = Do::Key(keysyms::KEY_BackSpace);
+    const DELETE: Do = Do::Key(keysyms::KEY_Delete);
+    let field = || w::password_entry("ab\u{e9}de").on_change(str::to_owned);
+    let keys = |all: &[Do]| told(field, all).pop();
+    assert_eq!(keys(&[TAB, BACK]).as_deref(), Some("ab\u{e9}d"));
+    assert_eq!(keys(&[TAB, LEFT, LEFT, X]).as_deref(), Some("ab\u{e9}xde"));
+    assert_eq!(
+        keys(&[TAB, HOME, RIGHT, DELETE]).as_deref(),
+        Some("a\u{e9}de")
+    );
+    assert_eq!(keys(&[TAB, LEFT, LEFT, BACK]).as_deref(), Some("abde"));
+}

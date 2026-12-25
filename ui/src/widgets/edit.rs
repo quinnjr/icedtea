@@ -187,6 +187,8 @@ pub struct TextEditState {
     pub anchor: Option<usize>,
     /// Horizontal scroll of the text inside the entry, in px.
     pub scroll_offset: f32,
+    /// How wide the part of the line is that was painted last.
+    shown_width: f32,
     /// How far into the content box the text begins: an entry's icon is there.
     pub inset: f32,
     /// The undo stack.
@@ -240,6 +242,7 @@ impl TextEditState {
             cursor: text.len(),
             anchor: None,
             scroll_offset: 0.0,
+            shown_width: f32::INFINITY,
             inset: 0.0,
             undo: UndoStack::new(true),
             overwrite: false,
@@ -323,7 +326,7 @@ impl TextEditState {
         )
     }
 
-    /// The buffer byte offset a point inside the shaped line names.
+    /// The buffer byte offset that a point of what is shown of the line names.
     ///
     /// [`TextLayout::byte_at`] answers in offsets into
     /// [`TextEditState::display`], which is the buffer itself only while
@@ -333,18 +336,38 @@ impl TextEditState {
     /// `buffer` offset).
     #[must_use]
     pub fn buffer_offset_at(&self, local: (f32, f32)) -> usize {
-        let display_offset = self.layout.byte_at(local);
+        let display_offset = self.layout.byte_at((local.0 + self.scroll_offset, local.1));
+        self.of_display(display_offset)
+    }
+
+    /// Where in the buffer that is what is at `offset` of [`Self::display`].
+    fn of_display(&self, offset: usize) -> usize {
         if self.visibility {
-            return clamp_to_boundary(&self.buffer, display_offset);
+            return clamp_to_boundary(&self.buffer, offset);
         }
-        let display = self.display();
-        let chars = display
-            .get(..display_offset)
-            .map_or_else(|| display.chars().count(), |head| head.chars().count());
-        self.buffer
-            .char_indices()
-            .nth(chars)
-            .map_or(self.buffer.len(), |(byte, _)| byte)
+        let mut chars = self.buffer.char_indices();
+        let at = chars.nth(offset / Self::INVISIBLE.len_utf8());
+        at.map_or(self.buffer.len(), |(byte, _)| byte)
+    }
+
+    /// Where in [`Self::display`], and so in the layout, that is what is at `offset` of the
+    /// buffer.
+    fn in_display(&self, offset: usize) -> usize {
+        if self.visibility {
+            return offset;
+        }
+        let before = &self.buffer[..clamp_to_boundary(&self.buffer, offset)];
+        before.chars().count() * Self::INVISIBLE.len_utf8()
+    }
+
+    /// Where the caret is on the line.
+    fn caret(&self) -> crate::layout::Rect {
+        self.layout.caret_rect(self.in_display(self.cursor))
+    }
+
+    /// Where the caret comes to by a `step` of the layout.
+    fn stepped(&self, step: fn(&TextLayout, usize) -> usize) -> usize {
+        self.of_display(step(&self.layout, self.in_display(self.cursor)))
     }
 
     /// The ordered, clamped selection range.
@@ -432,7 +455,7 @@ impl TextEditState {
         tree: &LayoutTree,
         node: &Node,
     ) -> Cmd<Msg> {
-        let caret = self.layout.caret_rect(self.cursor);
+        let caret = self.caret();
         let above = tree.allocation(node).map_or(0.0, |at| {
             self.line_rect(at.content_box).y - at.content_box.y
         });
@@ -446,7 +469,7 @@ impl TextEditState {
                 tree,
                 node,
                 &caret,
-                (self.scroll_offset - self.inset, -above),
+                (self.scroll_for(self.shown_width, 0.0) - self.inset, -above),
             ),
         ))
     }
@@ -579,7 +602,7 @@ impl TextEditState {
         let Some(text) = self.preedit_display() else {
             return;
         };
-        let caret = self.layout.caret_rect(self.cursor);
+        let caret = self.caret();
         paint_preedit_run(
             canvas,
             content,
@@ -591,32 +614,80 @@ impl TextEditState {
         );
     }
 
-    /// Paint with `paint` only what is within `content`, and the caret at its end: a text that is
-    /// longer does not go on over what is beside the field.
-    pub fn paint_within(
-        &self,
+    /// How far the line is moved to the left for the caret, and the `composed` width of what is
+    /// being composed there, to be in the `width` that is shown. Without the focus the line shows
+    /// its start.
+    fn scroll_for(&self, width: f32, composed: f32) -> f32 {
+        if !self.has_focus {
+            return 0.0;
+        }
+        let caret = self.caret().x;
+        let end = caret + composed;
+        let longest = (self.layout.size().0.max(end) - width).max(0.0);
+        let least = (end - width).min(caret).max(0.0);
+        self.scroll_offset
+            .clamp(least, caret.max(least))
+            .min(longest)
+    }
+
+    /// Paint the line into `content`: the selection behind the text, then what is being composed
+    /// and the caret. A text that is longer than that is moved to where the caret is, and does
+    /// not go on over what is beside the field.
+    pub fn paint(
+        &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
         content: crate::layout::Rect,
-        paint: impl FnOnce(&mut skia_rs_safe::canvas::Canvas<'_>),
+        style: &ComputedStyle,
+        cx: &mut crate::paint::PaintCx<'_>,
     ) {
-        let size = self.layout.size();
-        if size.0 <= content.width && self.preedit.is_none() {
-            paint(canvas);
-            return;
+        let composed = self.preedit_layout(style, cx);
+        let composed_width = composed.as_ref().map_or(0.0, |layout| layout.size().0);
+        self.scroll_offset = self.scroll_for(content.width, composed_width);
+        self.shown_width = content.width;
+        let is_whole = self.layout.size().0 <= content.width && composed.is_none();
+        if !is_whole {
+            // With the caret at its end.
+            let shown = crate::layout::Rect {
+                width: content.width + 1.0,
+                ..content
+            };
+            let op = skia_rs_safe::canvas::ClipOp::Intersect;
+            canvas.save();
+            crate::paint::geometry::clip_rounded(canvas, shown, &[[0.0; 2]; 4], op);
         }
-        let shown = crate::layout::Rect {
-            width: content.width + 1.0,
-            ..content
-        };
-        let op = skia_rs_safe::canvas::ClipOp::Intersect;
-        canvas.save();
-        crate::paint::geometry::clip_rounded(canvas, shown, &[[0.0; 2]; 4], op);
-        paint(canvas);
-        canvas.restore();
+        let origin = (content.x - self.scroll_offset, content.y);
+        let selected = self.selection();
+        let selected = self.in_display(selected.start)..self.in_display(selected.end);
+        for rect in self.layout.selection_rects(selected) {
+            let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
+            let placed = crate::layout::Rect::new(x, y, rect.width, rect.height);
+            canvas.draw_rect(&placed.to_skia(), &selection_paint(style, cx));
+        }
+        self.layout.draw(canvas, origin, style.color());
+        self.paint_placeholder(canvas, &content, style, cx);
+        if let Some(composed) = composed {
+            let caret = self.caret();
+            let at = (origin.0 + caret.x, origin.1 + caret.y);
+            composed.draw(canvas, at, style.color());
+        }
+        self.paint_caret(canvas, &content, style);
+        if !is_whole {
+            canvas.restore();
+        }
+    }
+
+    /// The preedit as one line, if one is staged.
+    fn preedit_layout(
+        &self,
+        style: &ComputedStyle,
+        cx: &mut crate::paint::PaintCx<'_>,
+    ) -> Option<TextLayout> {
+        self.preedit_display()
+            .map(|text| preedit_layout(&text, style, cx))
     }
 
     /// Paint the caret, if this has the focus.
-    pub fn paint_caret(
+    fn paint_caret(
         &self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
         content: &crate::layout::Rect,
@@ -625,7 +696,7 @@ impl TextEditState {
         if !self.has_focus {
             return;
         }
-        let caret = self.layout.caret_rect(self.cursor);
+        let caret = self.caret();
         let x = content.x - self.scroll_offset + caret.x;
         let placed = crate::layout::Rect::new(x, content.y + caret.y, 1.0, caret.height);
         canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
@@ -634,7 +705,7 @@ impl TextEditState {
     /// Paint the placeholder at the content origin, at the half strength
     /// GTK gives `text > placeholder`, while the buffer and any composition
     /// are empty.
-    pub fn paint_placeholder(
+    fn paint_placeholder(
         &self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
         content: &crate::layout::Rect,
@@ -732,18 +803,18 @@ impl TextEditState {
         let outcome = match sym {
             keysyms::KEY_Left => {
                 let to = if ctrl {
-                    self.layout.prev_word(self.cursor)
+                    self.stepped(TextLayout::prev_word)
                 } else {
-                    self.layout.prev_grapheme(self.cursor)
+                    self.stepped(TextLayout::prev_grapheme)
                 };
                 move_to(self, to);
                 EditOutcome::Moved
             }
             keysyms::KEY_Right => {
                 let to = if ctrl {
-                    self.layout.next_word(self.cursor)
+                    self.stepped(TextLayout::next_word)
                 } else {
-                    self.layout.next_grapheme(self.cursor)
+                    self.stepped(TextLayout::next_grapheme)
                 };
                 move_to(self, to);
                 EditOutcome::Moved
@@ -822,7 +893,7 @@ impl TextEditState {
                 let before = self.buffer.clone();
                 let range = self.selection();
                 if range.is_empty() {
-                    let from = self.layout.prev_grapheme(self.cursor);
+                    let from = self.stepped(TextLayout::prev_grapheme);
                     if from == self.cursor {
                         return EditOutcome::Ignored;
                     }
@@ -840,7 +911,7 @@ impl TextEditState {
                 let before = self.buffer.clone();
                 let range = self.selection();
                 if range.is_empty() {
-                    let to = self.layout.next_grapheme(self.cursor);
+                    let to = self.stepped(TextLayout::next_grapheme);
                     if to == self.cursor {
                         return EditOutcome::Ignored;
                     }
@@ -893,6 +964,22 @@ pub fn selection_paint(
     crate::paint::fill_paint(crate::css::value::Rgba { a: 0.4, ..color })
 }
 
+fn preedit_layout(
+    text: &str,
+    style: &ComputedStyle,
+    cx: &mut crate::paint::PaintCx<'_>,
+) -> TextLayout {
+    let style = TextStyle::from_computed(style);
+    TextLayout::build(
+        text,
+        &style,
+        cx.fonts,
+        None,
+        WrapMode::None,
+        Ellipsize::None,
+    )
+}
+
 /// Paint one preedit run at `caret` (line-local), scrolled by `scroll`.
 ///
 /// The shared tail of [`TextEditState::paint_preedit`] for controllers that
@@ -908,14 +995,7 @@ pub fn paint_preedit_run(
     text: &str,
     cx: &mut crate::paint::PaintCx<'_>,
 ) {
-    let preedit = TextLayout::build(
-        text,
-        &TextStyle::from_computed(style),
-        cx.fonts,
-        None,
-        WrapMode::None,
-        Ellipsize::None,
-    );
+    let preedit = preedit_layout(text, style, cx);
     preedit.draw(
         canvas,
         (
