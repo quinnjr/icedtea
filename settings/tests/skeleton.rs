@@ -143,6 +143,63 @@ fn the_first_toplevel_app_run_paints_and_navigates() {
     );
 }
 
+/// The window that is made smaller by a corner of it stops at the least size, where all there is on
+/// the page is within it, and another corner stays where it was.
+// Mutation checks: do not say the least size; say half of it.
+#[test]
+fn a_resize_stops_at_the_least_size() {
+    use icedtea_settings::app::MIN_SIZE;
+    let comp = icedtea_harness::Compositor::spawn();
+    let config = support::seeded_config_dir(|_| {});
+    let report = tempfile::NamedTempFile::new().expect("report file");
+    let mut pointer = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
+    let _app = support::spawn_settings(
+        &comp.socket,
+        config.path(),
+        "",
+        "keybindings",
+        report.path(),
+    );
+    let first = support::wait_for_prefix(report.path(), "alloc sidebar ", SETTLE);
+    first.expect("the first frame");
+    let was = support::wait_for_window(&comp);
+    let (out_w, out_h) = comp.output_size();
+    // Just outside, where a window with our title bar is held to be resized.
+    let from = (was.x + was.width + 2, was.y + was.height + 2);
+    let mut go = |(x, y): (i32, i32), is_down: Option<bool>| {
+        for _ in 0..4 {
+            pointer.motion_absolute(f64::from(x), f64::from(y), out_w as u32, out_h as u32);
+            pointer.frame();
+            pointer.pump();
+            comp.settle();
+        }
+        if let Some(is_down) = is_down {
+            pointer.button(icedtea_ui::wayland::BTN_LEFT, is_down);
+            pointer.frame();
+            pointer.pump();
+            comp.settle();
+        }
+    };
+    go(from, Some(true));
+    go((was.x + 200, was.y + 200), None);
+    go((was.x + 60, was.y + 60), Some(false));
+    let least = (MIN_SIZE.0 as i32, MIN_SIZE.1 as i32 + TITLE_BAR_HEIGHT);
+    let started = Instant::now();
+    let now = loop {
+        let now = support::wait_for_window(&comp);
+        let all = support::latest_allocations(report.path());
+        let page = all.get("keybindings").expect("the page");
+        let is_drawn = page.x + page.width <= least.0 as f32;
+        if ((now.width, now.height) == least && is_drawn) || started.elapsed() > SETTLE {
+            break (now, page.x + page.width);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!((now.0.x, now.0.y), (was.x, was.y));
+    assert_eq!((now.0.width, now.0.height), least);
+    assert_eq!(now.1, least.0 as f32, "the page ends where the window does");
+}
+
 /// The compositor is told how small the window may get, which is what a small screen has room for.
 // Mutation check: do not say it.
 #[test]
