@@ -222,8 +222,7 @@ const SESSION: &str = "icedtea-session.target";
 const COMPOSITOR: &str = "icedtea-compositor.service";
 
 // Mutation checks: leave out `BindsTo=graphical-session.target`, its `Before=` or
-// `PropagatesStopTo=`, or `Wants=graphical-session-pre.target`; bind the target to the compositor; leave out the
-// compositor's `ExecStop=`.
+// `PropagatesStopTo=`, `Wants=graphical-session-pre.target`, or the compositor's `ExecStop=`.
 #[test]
 fn a_desktop_is_a_graphical_session_from_its_start_to_its_logout() {
     let Some(systemd) = Manager::spawn() else {
