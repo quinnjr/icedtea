@@ -110,9 +110,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for BoxC {
         // arm inside `GenericC`, and D19 keys off `cx.handled`, which
         // nothing here ever set for a `Key` event either way.
         match ev {
-            Event::Key(key) if key.pressed => cx
+            Event::Key(key) => cx
                 .handlers
-                .fire_key(EventKind::KeyPressed, key)
+                .fire_key(EventKind::of_key(key), key)
                 .into_iter()
                 .inspect(|_| cx.handled = true)
                 .collect(),

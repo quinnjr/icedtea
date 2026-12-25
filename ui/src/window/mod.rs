@@ -1949,6 +1949,14 @@ impl Window {
         }
     }
 
+    /// Have the compositor make the toplevel no smaller than `size`, once it is painted next. A
+    /// no-op for a layer surface or a popup.
+    pub fn set_min_size(&self, size: (u32, u32)) {
+        if let Surface::Toplevel(toplevel) = &self.surface {
+            toplevel.set_min_size(size);
+        }
+    }
+
     /// Minimise the toplevel. A no-op for a layer surface or a popup.
     pub fn minimize(&self) {
         if let Surface::Toplevel(toplevel) = &self.surface {

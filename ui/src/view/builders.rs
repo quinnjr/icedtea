@@ -1154,6 +1154,12 @@ impl<Msg: Clone + 'static> View<Msg> {
         self.on(EventKind::KeyPressed, Handler::Key(Rc::new(f)))
     }
 
+    /// The same for a key that is let go, which [`Self::on_key`] does not hear of.
+    #[must_use]
+    pub fn on_key_released(self, f: impl Fn(&KeyEvent) -> Option<Msg> + 'static) -> Self {
+        self.on(EventKind::KeyReleased, Handler::Key(Rc::new(f)))
+    }
+
     /// A raw pointer press, with the point in this node's border box.
     #[must_use]
     pub fn on_pointer_down(self, f: impl Fn(f64, f64) -> Msg + 'static) -> Self {

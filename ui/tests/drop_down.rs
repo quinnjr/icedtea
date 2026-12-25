@@ -65,6 +65,7 @@ const PAGE: Page = Page {
 enum Msg {
     Chosen(usize),
     Clicked,
+    LetGo,
     Items(usize),
     Off,
     Gone,
@@ -75,11 +76,15 @@ enum Do {
     Press(f32, f32, u32),
     Wheel(f32, f32),
     Key(u32),
+    /// The pointer goes there.
+    Move(f32, f32),
     /// The user goes to another window.
     Leave,
+    /// And comes back.
+    Enter,
     Tell(Msg),
 }
-use Do::{Key, Leave, Press, Tell, Wheel};
+use Do::{Enter, Key, Leave, Move, Press, Tell, Wheel};
 
 type Box4 = (f32, f32, f32, f32);
 
@@ -125,7 +130,8 @@ fn view(m: &Page) -> View<Msg> {
         all.push(row.halign(Align::Start));
     }
     all.push(w::button("").on_click(Msg::Clicked).id("next"));
-    all.push(w::label("").height_request(m.after));
+    let rest = w::label("").height_request(m.after);
+    all.push(rest.on_pointer_up(|_, _| Msg::LetGo));
     let page = w::box_(Orientation::Vertical, all).spacing(0);
     w::scrolled_window(page)
         .width_request(m.size.0 as i32)
@@ -189,6 +195,11 @@ fn run(page: Page, all: &[Do]) -> Seen {
                     time_ms: 0,
                 }))
             })),
+            Move(x, y) => steps.push(point(x, y)),
+            Enter => steps.push(ScriptStep::Event(InputEvent::KeyboardEnter {
+                serial: 5,
+                target: SurfaceTarget::Window,
+            })),
             Leave => steps.push(ScriptStep::Event(InputEvent::KeyboardLeave)),
             Tell(msg) => steps.push(ScriptStep::Message(msg)),
         }
@@ -201,7 +212,7 @@ fn run(page: Page, all: &[Do]) -> Seen {
         sink.borrow_mut().push(format!("{msg:?}"));
         match msg {
             Msg::Chosen(at) => m.selected = m.instead.unwrap_or(at),
-            Msg::Clicked => {}
+            Msg::Clicked | Msg::LetGo => {}
             Msg::Items(count) => m.items = count,
             Msg::Off => m.is_on = false,
             Msg::Gone => m.is_there = false,
@@ -342,7 +353,10 @@ fn a_press_is_for_the_list_or_closes_it() {
         for (x, y) in beside {
             let seen = run(PAGE, &[open(PAGE), Press(x, y, button)]);
             assert!(seen.list().is_none(), "{x} {y} {button}");
-            assert!(seen.told.is_empty(), "{x} {y} {button}: {:?}", seen.told);
+            // The right one goes on to what is there.
+            let goes_on = button == RIGHT && y == 200.0;
+            let told: &[&str] = if goes_on { &["LetGo"] } else { &[] };
+            assert_eq!(seen.told, told, "{x} {y} {button}");
         }
     }
     let (x, y) = (280.0, next.1);
@@ -357,7 +371,7 @@ fn a_press_is_for_the_list_or_closes_it() {
 /// The wheel scrolls the list, and the page never through it; beside the list it closes that, and
 /// scrolls the page. The keyboard goes on where it was after each of what closes the list, and
 /// not to the page while it is open.
-// Mutation checks: pass the wheel on at the list's end; leave the list open; pass on Page Down;
+// Mutation checks: pass the wheel on at the list's end; leave the list open; leave Page Down to the page;
 // leave it open in a window that the user left.
 #[test]
 fn the_page_and_the_window_close_the_list() {
@@ -371,8 +385,19 @@ fn the_page_and_the_window_close_the_list() {
     let seen = run(page, &many);
     assert_eq!(seen.at("next"), run(page, &[]).at("next"));
     assert_eq!(seen.list(), Some(list));
-    let down = run(page, &[open(page), Key(keysyms::KEY_Page_Down)]);
-    assert_eq!(down.list(), Some(list), "the page stays");
+    // Nor where there is nothing to scroll in the list.
+    let short = run(PAGE, &[open(PAGE), inside()]);
+    assert_eq!(short.at("next"), run(PAGE, &[]).at("next"));
+    assert!(short.list().is_some());
+    // By as many rows as there are to be seen.
+    let [up, down, enter] = [
+        keysyms::KEY_Page_Up,
+        keysyms::KEY_Page_Down,
+        keysyms::KEY_Return,
+    ]
+    .map(|key| Key(key));
+    let seen = run(page, &[open(page), down.clone(), down, up, enter]);
+    assert_eq!(seen.told, ["Chosen(7)"]);
 
     let seen = run(page, &[open(page), Wheel(290.0, 250.0)]);
     assert!(seen.list().is_none());
@@ -446,4 +471,28 @@ fn the_selected_row_is_marked() {
     let list = seen.list().expect("open");
     let rows = [0.0, 1.0, 2.0].map(|at| seen.color(list.0 + 20.0, list.1 + 11.0 + 20.0 * at));
     assert_eq!(rows, [(0, 0, 255), (255, 255, 0), (255, 0, 0)]);
+}
+
+/// The keys are for the list however it was opened: also by the pointer, which goes on over it,
+/// and by the press that has the window get the keyboard, before or after.
+// Mutation checks: leave the focus where it was with a press; have the row below the pointer be
+// the one that the keyboard is at.
+#[test]
+fn the_keys_are_for_a_list_that_the_pointer_opened() {
+    let list = run(PAGE, &[open(PAGE)]).list().expect("open");
+    let over = Move(list.0 + 20.0, list.1 + 51.0);
+    let space = Key(keysyms::KEY_space);
+    for before in [
+        vec![open(PAGE)],
+        vec![open(PAGE), over.clone()],
+        vec![Leave, Enter, open(PAGE), over.clone()],
+        vec![Leave, open(PAGE), Enter, over],
+        vec![open(PAGE), Key(keysyms::KEY_Escape), space],
+    ] {
+        let keys = [keysyms::KEY_Down, keysyms::KEY_Return].map(Key);
+        assert_eq!(
+            run(PAGE, &[before, keys.to_vec()].concat()).told,
+            ["Chosen(1)"]
+        );
+    }
 }

@@ -1221,6 +1221,7 @@ pub enum EventKind {
     FocusIn,
     FocusOut,
     KeyPressed,
+    KeyReleased,
     ActivateLink,
     Reordered,
     Search,
@@ -1251,6 +1252,14 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Which of the two `key` is.
+    pub(crate) fn of_key(key: &crate::window::keyboard::KeyEvent) -> EventKind {
+        match key.pressed {
+            true => EventKind::KeyPressed,
+            false => EventKind::KeyReleased,
+        }
+    }
+
     /// Every event kind, in declaration order.
     pub const ALL: &'static [EventKind] = &[
         EventKind::Click,
@@ -1267,6 +1276,7 @@ impl EventKind {
         EventKind::FocusIn,
         EventKind::FocusOut,
         EventKind::KeyPressed,
+        EventKind::KeyReleased,
         EventKind::ActivateLink,
         EventKind::Reordered,
         EventKind::Search,
