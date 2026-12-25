@@ -6550,6 +6550,13 @@ impl State {
                 // keyboard grab for a focus assertion that never actually
                 // happened.
                 self.release_layer_focus();
+                // The user has asked for it, in the taskbar or by starting it again, and wants
+                // to see it, wherever it is.
+                let workspace = self.window_manager.get(id)?.workspace;
+                if workspace != self.window_manager.active_workspace() {
+                    self.switch_workspace(workspace)?;
+                    self.dismiss_popups_of_hidden_roots();
+                }
                 self.sync_focus_change(previous);
                 self.bring_forward(id);
             }
@@ -17845,6 +17852,30 @@ mod tests {
         assert!(state.window_manager.get(a).unwrap().focused);
     }
 
+    /// Who asks for a window that is on another workspace gets to see it. One that cannot be
+    /// focused takes nobody anywhere.
+    // Mutation checks: do not switch; switch before it is known that it can be focused.
+    #[test]
+    fn a_window_that_is_asked_for_brings_its_workspace() {
+        use crate::dbus::DbCommand;
+        let (mut state, _rx) = state_with_output(1000, 800);
+        let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
+        let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
+        state.handle_command(DbCommand::SetWorkspace(1)).unwrap();
+        let c = state.window_manager.add_window("c", "c", 3, DEFAULT_GEO);
+        let is = |state: &State| {
+            let focused = state.window_manager.focused_window().map(|w| w.id);
+            (state.window_manager.active_workspace(), focused)
+        };
+        for (id, workspace) in [(a, 0), (c, 1), (b, 0), (a, 0)] {
+            state.handle_command(DbCommand::Focus(id)).unwrap();
+            assert_eq!(is(&state), (workspace, Some(id)));
+        }
+        state.window_manager.set_mapped(c, false);
+        assert_eq!(state.handle_command(DbCommand::Focus(c)), None);
+        assert_eq!(is(&state), (0, Some(a)));
+    }
+
     /// Round-2 re-review finding Important-2: `release_layer_focus()` ran
     /// *before* the fallible `window_manager.focus(id)?` in both
     /// `DbCommand::Focus` and `handle_pointer_press`, so a focus request
@@ -20251,6 +20282,29 @@ mod tests {
         }
     }
 
+    /// A test for each quarter of what can be first: they take long, and run beside each other.
+    macro_rules! in_parts {
+        ($start:expr) => {
+            #[test]
+            fn part_1() {
+                super::the_outputs_keep_their_arrangement($start, 0);
+            }
+            #[test]
+            fn part_2() {
+                super::the_outputs_keep_their_arrangement($start, 1);
+            }
+            #[test]
+            fn part_3() {
+                super::the_outputs_keep_their_arrangement($start, 2);
+            }
+            #[test]
+            fn part_4() {
+                super::the_outputs_keep_their_arrangement($start, 3);
+            }
+        };
+    }
+    use in_parts;
+
     /// Whatever clients ask for, and whatever goes, comes, or is read from the settings, in any
     /// order: the outputs start at 0,0, none is over another, and the pointer gets to each. They
     /// are to each other as a client had asked last, whatever was off since, and so they are
@@ -20260,22 +20314,19 @@ mod tests {
     // change the arrangement; let a shift of all be one; have clients told in the middle of a
     // request; keep nothing but what was saved from somebody else; take 0,0 of one that is off for
     // a place, or no place that is saved for 0,0; keep each request until they are read.
-    #[test]
-    fn outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement() {
-        the_outputs_keep_their_arrangement(Start::Row);
+    mod outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement {
+        super::in_parts!(super::Start::Row);
     }
 
     /// The same if they are saved, with two others that are saved to be at one place.
-    #[test]
-    fn saved_outputs_start_at_the_origin_and_keep_their_arrangement() {
-        the_outputs_keep_their_arrangement(Start::Saved);
+    mod saved_outputs_start_at_the_origin_and_keep_their_arrangement {
+        super::in_parts!(super::Start::Saved);
     }
 
     /// The same if clients ask for something before that is read.
     // Mutation check: do not apply that to what is read.
-    #[test]
-    fn outputs_that_are_read_late_start_at_the_origin_and_keep_their_arrangement() {
-        the_outputs_keep_their_arrangement(Start::Late);
+    mod outputs_that_are_read_late_start_at_the_origin_and_keep_their_arrangement {
+        super::in_parts!(super::Start::Late);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20285,19 +20336,23 @@ mod tests {
         Late,
     }
 
-    fn the_outputs_keep_their_arrangement(start: Start) {
+    fn the_outputs_keep_their_arrangement(start: Start, part: usize) {
         const COUNT: usize = 26;
-        for number in 0..COUNT.pow(3) {
-            let steps = [0, 1, 2].map(|i| number / COUNT.pow(i) % COUNT);
+        // How far the last run got before there was nothing to do for a step.
+        let went = std::rc::Rc::new(std::cell::Cell::new(3));
+        let mut number = 0;
+        while number < COUNT.pow(3) {
+            let steps = [2, 1, 0].map(|i| number / COUNT.pow(i) % COUNT);
+            number += 1;
             // The last kind is that they are read.
             let reads = steps.iter().filter(|step| **step == COUNT - 1).count();
-            if reads > usize::from(start == Start::Late) {
+            if steps[0] % 4 != part || reads > usize::from(start == Start::Late) {
                 continue;
             }
             // Each start of the backend counts on in the same process.
             static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let number = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let names = [1, 2, 3].map(|i| format!("HEADLESS-{}", 3 * number + i));
+            let started = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let names = [1, 2, 3].map(|i| format!("HEADLESS-{}", 3 * started + i));
             // Above, on the left, and in the middle. The others were once on the left above.
             let places = [(0, -720), (-1280, 0), (0, 0), (-1280, -720), (-1280, -720)];
             let gone = ["X".to_string(), "Y".to_string()];
@@ -20323,9 +20378,15 @@ mod tests {
                     state.config.displays = known;
                 }
             };
+            let went_to = went.clone();
             with_headless_outputs(3, before, move |state, runtime| {
-                outputs_keep_their_arrangement(state, runtime, &names, steps, start, &saved);
+                went_to.set(outputs_keep_their_arrangement(
+                    state, runtime, &names, steps, start, &saved,
+                ));
             });
+            // All that begin like this end there too.
+            let alike = COUNT.pow(2_u32.saturating_sub(went.get() as u32));
+            number = number.next_multiple_of(alike);
         }
     }
 
@@ -20613,7 +20674,7 @@ mod tests {
         steps: [usize; 3],
         start_as: Start,
         saved_displays: &[icedtea_registry_schema::DisplayConfig],
-    ) {
+    ) -> usize {
         use wlr::OutputHandler as _;
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Does {
@@ -20798,7 +20859,7 @@ mod tests {
             match does {
                 Does::Above | Does::Left => {
                     if first == last {
-                        return;
+                        return step;
                     }
                     let mut all = is.clone();
                     all[last] = Some(match does {
@@ -20818,7 +20879,7 @@ mod tests {
                     };
                     asks = asked.take().filter(|asked| on(asked) == on(&is));
                     if asks.is_none() {
-                        return;
+                        return step;
                     }
                 }
                 Does::Scale => {
@@ -20828,7 +20889,7 @@ mod tests {
                 Does::Switch(i, is_left) => {
                     let mut all = is.clone();
                     if ids[i].is_none() || on == [i] {
-                        return;
+                        return step;
                     }
                     let row = on.iter().map(|i| at(*i));
                     all[i] = match is[i] {
@@ -20843,7 +20904,7 @@ mod tests {
                 Does::On(i) | Does::OnScaled(i) | Does::Blind(i) => {
                     // `wlr` fills in what it knows of it.
                     let Some(id) = ids[i].filter(|_| is[i].is_none()) else {
-                        return;
+                        return step;
                     };
                     let mut all = is.clone();
                     all[i] = Some(match does {
@@ -20857,11 +20918,11 @@ mod tests {
                 }
                 Does::Power(i) => {
                     let (Some(id), false) = (ids[i], on == [i]) else {
-                        return;
+                        return step;
                     };
                     let is_disabled = state.off_outputs.get(&id);
                     if is_disabled.is_some_and(|off| off.why == OffReason::Disabled) {
-                        return;
+                        return step;
                     }
                     let mode = match is[i] {
                         Some(_) => wlr::PowerMode::Off,
@@ -20888,7 +20949,7 @@ mod tests {
                     let saved = displays.find(|saved| saved.name == names[last]);
                     let (Some(saved), Some(left), true) = (saved, left, state.displays_loaded)
                     else {
-                        return;
+                        return step;
                     };
                     let (_, y) = saved.place.unwrap_or_default();
                     saved.place = Some((left - 1280, y));
@@ -20896,7 +20957,7 @@ mod tests {
                 }
                 Does::Bare => {
                     if !state.displays_loaded || at(last).width != 1280 {
-                        return;
+                        return step;
                     }
                     let mut config = state.config.clone();
                     let mut displays = config.displays.iter();
@@ -20957,7 +21018,7 @@ mod tests {
                     config.displays = saved_displays.to_vec();
                     state.apply_reloaded_config(config);
                 }
-                Does::Reload if !state.displays_loaded => return,
+                Does::Reload if !state.displays_loaded => return step,
                 Does::Reload => {
                     state.arrangement.reload(&state.config.displays);
                     state.apply_saved_displays(&[]);
@@ -20965,7 +21026,7 @@ mod tests {
                 Does::Unplug(i) => {
                     // Nothing can be unplugged there: it is only told.
                     let Some(id) = ids[i].filter(|_| on != [i]) else {
-                        return;
+                        return step;
                     };
                     let output = runtime.output(id).expect("it is there");
                     output.disable().expect("off");
@@ -21242,6 +21303,7 @@ mod tests {
                 }
             }
         }
+        steps.len()
     }
 
     #[test]

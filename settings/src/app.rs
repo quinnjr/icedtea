@@ -561,6 +561,8 @@ impl SettingsModel {
 pub enum Msg {
     /// A page in the list of them, by index.
     PageSelected(usize),
+    /// Somebody has started the settings again, on this page if any, and has this window instead.
+    Wanted(Option<PageId>),
     /// Whether the window is narrower than [`WIDE_PX`] by now.
     Narrowed(bool),
     /// What the bar says is said for long enough, if it is the one with this number.
@@ -911,6 +913,16 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 *is_seen |= is_active;
             }
             Cmd::None
+        }
+        Msg::Wanted(page) => {
+            // It would be gone as soon as they have it.
+            if m.closing == Closing::Applying {
+                m.closing = Closing::No;
+            }
+            match page {
+                Some(page) => update(m, Msg::PageSelected(page.index())),
+                None => Cmd::None,
+            }
         }
         Msg::PageSelected(index) => {
             // That it went well is read by now. What did not is still to be seen to.
@@ -1425,6 +1437,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::KeyCaptured { .. }
         | Msg::KeyReleased { .. } => true,
         Msg::PageSelected(_)
+        | Msg::Wanted(_)
         | Msg::Narrowed(_)
         | Msg::SaidLongEnough(_)
         | Msg::ApplyAll
@@ -3848,6 +3861,34 @@ pub(crate) mod tests {
         assert!(bar_text(&m).contains("is set for"));
         assert!(!quits(&update(&mut m, Msg::CloseApplied)));
         assert_eq!(m.closing, super::Closing::No);
+    }
+
+    /// One that is to close once all is applied stays if somebody wants it meanwhile. What was
+    /// asked before it closes is still to be answered.
+    // Mutation checks: let it close, with a page or without; answer the question.
+    #[test]
+    fn a_window_that_is_wanted_again_does_not_close() {
+        for page in [None, Some(PageId::Displays)] {
+            let (mut m, _workers) = test_model();
+            let was = m.page;
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            update(&mut m, Msg::CloseAsked);
+            let asked = m.closing;
+            update(&mut m, Msg::Wanted(page));
+            assert_eq!(m.closing, asked);
+            update(&mut m, Msg::CloseApplied);
+            assert_eq!(m.closing, super::Closing::Applying);
+            update(&mut m, Msg::Wanted(page));
+            let shipped = std::sync::Arc::new(m.model.working.clone());
+            let result = Ok((ReloadOutcome::Reloaded, Vec::new()));
+            let msg = Msg::Applied { shipped, result };
+            assert!(!quits(&update(&mut m, msg)));
+            assert!(!m.is_unsaved(), "it is applied");
+            assert_eq!(
+                (m.closing, m.page),
+                (super::Closing::No, page.unwrap_or(was))
+            );
+        }
     }
 
     /// A window that is to close does not wait for good for a compositor, or a worker, that does not

@@ -42,10 +42,7 @@ impl Asked {
     /// Go to this page, or stay on the one there is if there is none of that name. False once the
     /// window is closed.
     fn show_page(&self, page: String) -> bool {
-        let Some(page) = page_named(&page) else {
-            return true;
-        };
-        self.tx.send(Msg::PageSelected(page.index())).is_ok()
+        self.tx.send(Msg::Wanted(page_named(&page))).is_ok()
     }
 }
 
@@ -80,14 +77,23 @@ pub fn start(address: Option<&str>, page: Option<PageId>, tx: InboxSender<Msg>) 
     }
 }
 
-/// Whether the window that has the name shows `page` now.
+/// Whether another window that has the name shows `page` now. If it has ended meanwhile, the name
+/// is this one's.
 fn is_shown_elsewhere(conn: &Connection, page: Option<PageId>) -> bool {
     let page = page.map_or("", PageId::name);
-    let name = Some(SETTINGS_APP_ID);
-    let answer = conn
-        .call_method(name, SETTINGS_PATH, name, "ShowPage", &(page,))
-        .and_then(|answer| answer.body().deserialize::<bool>());
-    match answer {
+    let is_shown = || -> zbus::Result<bool> {
+        let bus = Some("org.freedesktop.DBus");
+        let path = "/org/freedesktop/DBus";
+        let owner = conn.call_method(bus, path, bus, "GetNameOwner", &(SETTINGS_APP_ID,))?;
+        let owner: String = owner.body().deserialize()?;
+        if conn.unique_name().is_some_and(|own| **own == *owner) {
+            return Ok(false);
+        }
+        let (owner, iface) = (Some(owner.as_str()), Some(SETTINGS_APP_ID));
+        let answer = conn.call_method(owner, SETTINGS_PATH, iface, "ShowPage", &(page,))?;
+        answer.body().deserialize()
+    };
+    match is_shown() {
         Ok(true) => {}
         Ok(false) => return false,
         Err(err) => {
@@ -101,7 +107,7 @@ fn is_shown_elsewhere(conn: &Connection, page: Option<PageId>) -> bool {
     true
 }
 
-/// Have the compositor focus the settings window. One that is not mapped yet gets there itself.
+/// Have the compositor focus the settings window, which brings its workspace. One that is not mapped yet gets there itself.
 fn bring_forward(conn: &Connection) -> zbus::Result<()> {
     let (name, iface) = (Some(COMPOSITOR_BUS_NAME), Some(COMPOSITOR_IFACE));
     let state = conn.call_method(name, COMPOSITOR_PATH, iface, "GetState", &())?;
@@ -115,8 +121,27 @@ fn bring_forward(conn: &Connection) -> zbus::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../../session/tests/support/mod.rs"]
+mod private_bus;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one that had the name may have ended before it is asked, and this one has it then.
+    // Mutation check: ask whoever has it.
+    #[test]
+    fn a_window_does_not_hand_over_to_itself() {
+        let Some(bus) = private_bus::spawn() else {
+            eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+            return;
+        };
+        let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        let Start::Window(Some(conn)) = start(Some(&bus.address), None, tx) else {
+            panic!("there is no other");
+        };
+        assert!(!is_shown_elsewhere(&conn, Some(PageId::Displays)));
+    }
 
     // Mutation check: take the first argument for the name.
     #[test]

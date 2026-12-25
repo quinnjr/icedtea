@@ -159,7 +159,7 @@ impl Drop for Reaper {
 /// A harness compositor plus one `icedtea-settings` process, its probe report
 /// and its injectors.
 pub struct SettingsDriver {
-    _compositor: Compositor,
+    pub compositor: Compositor,
     _child: Reaper,
     /// Kept alive: dropping it deletes the isolated config store and report.
     _home: tempfile::TempDir,
@@ -256,7 +256,7 @@ impl SettingsDriver {
 
         let pointer = VirtualPointerClient::spawn(&socket);
         let mut driver = SettingsDriver {
-            _compositor: compositor,
+            compositor,
             _child: Reaper(child),
             _home: home,
             report,
@@ -301,7 +301,7 @@ impl SettingsDriver {
         let started = Instant::now();
         while started.elapsed() < BOOT {
             if let Some(window) = self
-                ._compositor
+                .compositor
                 .snapshot()
                 .windows
                 .into_iter()
