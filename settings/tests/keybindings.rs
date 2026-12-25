@@ -673,52 +673,37 @@ fn escape_cancels_a_capture() {
     assert_eq!(line, "binding close - KEY_b");
 }
 
-/// A lone Shift press mid-capture leaves the row armed and binds nothing --
-/// the GTK behaviour verbatim -- and the real key that follows binds
-/// normally, without a second click on Set.
+/// A modifier that is let go with another key in between leaves the row armed and binds nothing;
+/// one by itself is a shortcut, also that which the compositor has for its own.
 ///
-/// Mutation check: make `apply_capture` return `true` when
-/// `combo_from_keysym` returned `None`; the second assertion fails, because
-/// the row disarms and the following `a` binds nothing. Restore.
+/// Mutation checks: do not fire the handler of a key that is let go; have `Held::release` leave
+/// out what is in between.
 ///
-/// Reconciliation: waits for its own `msg CaptureArmed("close")` before
-/// sending Shift, for the same reason `escape_cancels_a_capture` does --
-/// without it, a Shift sent before the click's own arm has reached the
-/// root `.on_key` closure is silently dropped by `capture_key`'s `!armed`
-/// gate, and the following `a` would never have been armed to begin with.
+/// Each waits for its own `msg CaptureArmed`, for the same reason `escape_cancels_a_capture` does.
 #[test]
-fn a_lone_modifier_press_leaves_the_capture_armed_end_to_end() {
+fn a_modifier_alone_is_recorded_end_to_end() {
+    const KEY_LEFTMETA: u32 = 125;
     let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
     s.select_page(PAGE_KEYBINDINGS);
     s.wait_for_alloc("keybindings_list");
 
     s.click_id("kb_set_close");
     s.wait_for_line("msg CaptureArmed(\"close\")")
-        .unwrap_or_else(|| {
-            panic!(
-                "the Set click never armed the capture; report:\n{}",
-                s.lines().join("\n")
-            )
-        });
+        .expect("armed");
+    assert!(waits(&s, true), "it asks for the keys");
+    s.keyboard.key_down(KEY_LEFTMETA);
     s.keyboard.key_press(KEY_LEFTSHIFT);
+    s.keyboard.key_up(KEY_LEFTMETA);
     s.keyboard.pump();
     std::thread::sleep(Duration::from_millis(400));
-    assert!(
-        !s.lines().iter().any(|l| l.starts_with("binding ")),
-        "a bare Shift must not become a binding; report:\n{}",
-        s.lines().join("\n")
-    );
+    let report = s.lines().join("\n");
+    assert!(!report.contains("\nbinding "), "{report}");
 
     // Still armed: no second click on Set.
-    s.keyboard.key_press(KEY_A);
+    s.keyboard.key_press(KEY_LEFTMETA);
     s.keyboard.pump();
-    let line = s.wait_for_line("binding close ").unwrap_or_else(|| {
-        panic!(
-            "the capture did not stay armed; report:\n{}",
-            s.lines().join("\n")
-        )
-    });
-    assert_eq!(line, "binding close - KEY_a");
+    let line = s.wait_for_line("binding close ").expect("a binding");
+    assert_eq!(line, "binding close - KEY_Super_L");
 }
 
 /// Leaving the page disarms, so a keystroke typed after the switch cannot

@@ -54,6 +54,8 @@ pub struct SettingsModel {
     pub worker_warning: String,
     /// The action whose binding is being captured, if any (P3 arms it).
     pub capturing: Option<String>,
+    /// The modifiers that are held for it.
+    pub held: pages::keybindings::Held,
     /// Conflicting bindings, recomputed from `working` after every message.
     pub conflicts: Vec<(icedtea_registry_schema::KeyCombo, Vec<String>)>,
     /// What the user has typed for the wallpaper, or chosen, and the wallpaper that it stands
@@ -141,6 +143,9 @@ enum Failure {
 
 /// How wide the window is at least for the names of the pages to be beside them.
 pub const WIDE_PX: u32 = 940;
+
+/// The least that all pages can be used in. It fits a screen of 640x480 beside the taskbar.
+pub const MIN_SIZE: (u32, u32) = (630, 360);
 
 /// How long the bar says something that is well, and that nothing has to be done about.
 const SAID_FOR: std::time::Duration = std::time::Duration::from_secs(5);
@@ -363,6 +368,7 @@ impl SettingsModel {
             status: String::new(),
             failures: Vec::new(),
             capturing: None,
+            held: Default::default(),
             conflicts,
             wallpaper_typed: None,
             wallpaper_error: None,
@@ -662,6 +668,11 @@ pub enum Msg {
         keysym: u32,
         mods: crate::model::CaptureMods,
     },
+    /// A key was let go while a row was armed: a modifier that was pressed by itself is what is
+    /// set.
+    KeyReleased {
+        keysym: u32,
+    },
     /// The window-root capture handler saw Escape while a row was armed. Its
     /// arm clears `m.capturing`.
     CaptureCancelled,
@@ -856,6 +867,8 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::Activated(is_active) => {
             m.is_active = is_active;
+            // What is let go now is not heard of.
+            m.held = Default::default();
             if let Closing::Asked { is_seen } = &mut m.closing {
                 *is_seen |= is_active;
             }
@@ -1197,6 +1210,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // the view renders "Press a key…" from `capturing` alone, so the
             // superseded row's button goes back to "Set" on the same frame.
             m.capturing = Some(action);
+            m.held = Default::default();
             Cmd::None
         }
         Msg::CaptureCancelled => {
@@ -1258,16 +1272,27 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::KeyCaptured { keysym, mods } => {
-            // `false` means `combo_from_keysym` declined -- a lone modifier
-            // press. Stay armed and wait for the real key (contract §2.7
-            // rule 5), the GTK behaviour verbatim. Nothing armed is inert:
+            // `false` means `combo_from_keysym` declined -- a modifier, which is
+            // on the way to a shortcut or one by itself, as is known once it is
+            // let go. Nothing armed is inert:
             // `capture_key` already declines an unarmed press (deviation
             // P3-D1); this is the second gate, for a message that reached
             // the queue some other way.
-            if let Some(action) = m.capturing.clone()
-                && pages::keybindings::apply_capture(&mut m.model.working, &action, keysym, mods)
+            if let Some(action) = m.capturing.clone() {
+                if pages::keybindings::apply_capture(&mut m.model.working, &action, keysym, mods) {
+                    m.capturing = None;
+                } else {
+                    m.held.press(keysym, mods);
+                }
+            }
+            Cmd::None
+        }
+        Msg::KeyReleased { keysym } => {
+            let alone = m.held.release(keysym);
+            if let Some(combo) = alone
+                && let Some(action) = m.capturing.take()
             {
-                m.capturing = None;
+                pages::keybindings::set_binding(&mut m.model.working, &action, combo);
             }
             Cmd::None
         }
@@ -1349,7 +1374,8 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::WorkspaceRenamed(..)
         | Msg::WorkspaceAdded
         | Msg::WorkspaceRemoved(_)
-        | Msg::KeyCaptured { .. } => true,
+        | Msg::KeyCaptured { .. }
+        | Msg::KeyReleased { .. } => true,
         Msg::PageSelected(_)
         | Msg::Narrowed(_)
         | Msg::SaidLongEnough(_)
@@ -1559,25 +1585,33 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         true => root.class("narrow"),
         false => root,
     };
-    root.id("root").halign(Align::Fill).vexpand(true).on_key({
-        // Armed from the model each frame (deviation P3-D1): an unarmed
-        // handler must decline, or `GenericC::on_event` sets `cx.handled`
-        // for every key press and M3's P4-D19 whole-dispatch stop swallows
-        // the keystroke a focused `Entry` was waiting for.
-        let armed = m.capturing.is_some();
-        let is_asked = m.is_asked_to_close();
-        let has_picker = m.page == PageId::Appearance && m.color_picker.is_some();
-        move |ev| {
-            let is_escape = ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape;
-            if is_escape && is_asked {
-                return Some(Msg::CloseCancelled);
+    root.id("root")
+        .halign(Align::Fill)
+        .vexpand(true)
+        .on_key({
+            // Armed from the model each frame (deviation P3-D1): an unarmed
+            // handler must decline, or `GenericC::on_event` sets `cx.handled`
+            // for every key press and M3's P4-D19 whole-dispatch stop swallows
+            // the keystroke a focused `Entry` was waiting for.
+            let armed = m.capturing.is_some();
+            let is_asked = m.is_asked_to_close();
+            let has_picker = m.page == PageId::Appearance && m.color_picker.is_some();
+            move |ev| {
+                let is_escape =
+                    ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape;
+                if is_escape && is_asked {
+                    return Some(Msg::CloseCancelled);
+                }
+                if is_escape && has_picker {
+                    return Some(Msg::ColorPickerClosed);
+                }
+                pages::keybindings::capture_key(armed, ev)
             }
-            if is_escape && has_picker {
-                return Some(Msg::ColorPickerClosed);
-            }
-            pages::keybindings::capture_key(armed, ev)
-        }
-    })
+        })
+        .on_key_released({
+            let armed = m.capturing.is_some();
+            move |ev| pages::keybindings::release_key(armed, ev)
+        })
 }
 
 /// One stack page over a body that sizes itself: scrollable, because the
@@ -1756,6 +1790,7 @@ pub(crate) mod tests {
             failures: Vec::new(),
             worker_warning: String::new(),
             capturing: None,
+            held: Default::default(),
             conflicts: Vec::new(),
             wallpaper_typed: None,
             wallpaper_error: None,
@@ -3405,9 +3440,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every control is as wide as it is to be, and in the window, down to 640 px.
+    /// Every control is as wide as it is to be, and all there is on each page is in the window,
+    /// from the smallest that there is: nothing scrolls sideways.
     // Mutation checks: keep the wide column of names, or the wide padding, in a narrow window; have
-    // it narrow only below 800 px; put the button beside the colours.
+    // it narrow only below 800 px; put the button beside the colours; have the page scroll sideways.
     #[test]
     fn there_is_room_for_the_controls() {
         let closing = (PageId::Appearance, super::Closing::Asked { is_seen: true });
@@ -3428,19 +3464,37 @@ pub(crate) mod tests {
                 second.description = "Some Great Company Inc. PA32UCDM 0x1234".to_string();
                 second.x = 5000;
                 m.displays.heads.push(second);
-                let probe = probe_in(m, (width, 460));
-                let nodes = probe.root().descendants();
-                let nodes = nodes.filter(|node| ["button", "switch"].contains(&&*node.name()));
-                let boxes = nodes.filter_map(|node| {
-                    let place = probe.allocation(&node)?.border_box;
-                    Some((node.id()?.as_str().to_string(), place))
-                });
-                boxes.collect::<Vec<_>>()
+                let probe = probe_in(m, (width, super::MIN_SIZE.1));
+                let shown = probe.root().descendants();
+                let shown =
+                    shown.filter_map(|node| Some((probe.allocation(&node)?.border_box, node)));
+                shown.collect::<Vec<_>>()
             };
-            let free = layout(1400);
+            let controls = |all: &[(icedtea_ui::layout::Rect, icedtea_ui::css::node::Node)]| {
+                let nodes = all.iter();
+                let nodes = nodes.filter(|(_, node)| ["button", "switch"].contains(&&*node.name()));
+                let named =
+                    nodes.filter_map(|(at, node)| Some((node.id()?.as_str().to_string(), *at)));
+                named.collect::<Vec<_>>()
+            };
+            let free = controls(&layout(1400));
             assert!(!free.is_empty());
-            for width in [640, 853, super::WIDE_PX, 960] {
-                for ((id, it), (_, free)) in layout(width).iter().zip(&free) {
+            let least = super::MIN_SIZE.0;
+            let widths = (least..960).step_by(30).chain([super::WIDE_PX - 1, 960]);
+            for width in widths {
+                let all = layout(width);
+                for (at, node) in &all {
+                    let is_within = at.x >= -0.5 && at.right() <= width as f32 + 0.5;
+                    let what = (node.name(), node.id(), node.classes());
+                    assert!(
+                        is_within || at.width < 0.5,
+                        "{page:?} in {width}: {what:?} {at:?}"
+                    );
+                    let is_bar = node.classes().iter().any(|it| it.as_str() == "horizontal")
+                        && &*node.name() == "scrollbar";
+                    assert!(!is_bar || at.height < 0.5, "{page:?} in {width}: {at:?}");
+                }
+                for ((id, it), (_, free)) in controls(&all).iter().zip(&free) {
                     let is_whole = (it.width - free.width).abs() < 0.5;
                     let is_within = it.right() <= width as f32 - 12.0;
                     assert!(is_whole && is_within, "{id} in {width}: {it:?}, {free:?}");

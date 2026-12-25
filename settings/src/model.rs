@@ -138,8 +138,8 @@ fn is_bare_modifier(key_name: &str) -> bool {
 /// `key` is `keysym_to_key_name(keysym)`.
 ///
 /// Returns `None` when `keysym` itself names a bare modifier key (see
-/// `is_bare_modifier`) -- a lone Shift/Ctrl/Alt/Super press mid-capture
-/// should never become a binding.
+/// `is_bare_modifier`) -- that is on the way to a shortcut, or one by itself once it is let go:
+/// see [`combo_of_modifier`].
 pub fn combo_from_keysym(keysym: u32, modifiers: CaptureMods) -> Option<KeyCombo> {
     let key = keysym_to_key_name(keysym);
     if is_bare_modifier(&key) {
@@ -164,6 +164,22 @@ pub fn combo_from_keysym(keysym: u32, modifiers: CaptureMods) -> Option<KeyCombo
     Some(KeyCombo {
         modifiers: mods,
         key,
+    })
+}
+
+/// The combo of a modifier key by itself, or `None` for any other key and for one that locks. It
+/// has the name of the key on the left, which the one on the right counts as.
+pub fn combo_of_modifier(keysym: u32) -> Option<KeyCombo> {
+    let key = match keysym_to_key_name(keysym).as_str() {
+        "KEY_Super_L" | "KEY_Super_R" => "KEY_Super_L",
+        "KEY_Control_L" | "KEY_Control_R" => "KEY_Control_L",
+        "KEY_Alt_L" | "KEY_Alt_R" => "KEY_Alt_L",
+        "KEY_Shift_L" | "KEY_Shift_R" => "KEY_Shift_L",
+        _ => return None,
+    };
+    Some(KeyCombo {
+        modifiers: Vec::new(),
+        key: key.to_string(),
     })
 }
 

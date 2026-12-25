@@ -142,3 +142,44 @@ fn the_first_toplevel_app_run_paints_and_navigates() {
         app.lines()
     );
 }
+
+/// The compositor is told how small the window may get, which is what a small screen has room for.
+// Mutation check: do not say it.
+#[test]
+fn the_window_has_a_least_size() {
+    let comp = icedtea_harness::Compositor::spawn();
+    let config = tempfile::tempdir().expect("config dir");
+    let report = config.path().join("report");
+    let log = config.path().join("wire");
+    let app = std::process::Command::new(env!("CARGO_BIN_EXE_icedtea-settings"))
+        .env("WAYLAND_DISPLAY", &comp.socket)
+        .env("WAYLAND_DEBUG", "client")
+        .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env(
+            "ICEDTEA_REGISTRY_DB",
+            support::registry_db_path(config.path()),
+        )
+        .env("DBUS_SESSION_BUS_ADDRESS", icedtea_harness::NO_SUCH_BUS)
+        .env("ICEDTEA_PROBE_REPORT", &report)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log).expect("the log"))
+        .spawn();
+    let _app = support::Reaper(app.expect("the settings"));
+    let _ = support::wait_for_window(&comp);
+    let wire = std::fs::read_to_string(&log).expect("the log");
+    let (width, height) = icedtea_settings::app::MIN_SIZE;
+    let said = wire.lines().any(|line| {
+        line.contains("set_min_size") && line.contains(&format!("({width}, {height})"))
+    });
+    let lines: Vec<&str> = wire
+        .lines()
+        .filter(|line| line.contains("xdg_toplevel"))
+        .collect();
+    assert!(said, "{lines:?}");
+    let bars = icedtea_registry_schema::default_config()
+        .appearance
+        .bar_height
+        + TITLE_BAR_HEIGHT;
+    assert!(width <= 640 && height as i32 + bars <= 480);
+}

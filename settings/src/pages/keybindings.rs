@@ -66,6 +66,7 @@ fn describe(action: &str) -> (Group, String) {
         "snap:up" => (Group::Windows, "Snap up"),
         "snap:down" => (Group::Windows, "Snap down"),
         SNAP_RESTORE => (Group::Windows, "Restore a snapped window"),
+        START_MENU => (Group::System, "Open the start menu"),
         "spawn:terminal" => (Group::System, "Open a terminal"),
         "reload" => (Group::System, "Reload the settings"),
         "quit" => (Group::System, "Log out"),
@@ -131,8 +132,10 @@ fn action_row(m: &SettingsModel, taken: &[String], action: &str) -> View<Msg> {
     let rivals = rivals(m, taken, action);
     let armed = m.capturing.as_deref() == Some(action);
     let room = if m.is_narrow { KEYS_NARROW_PX } else { KEYS_PX };
+    let held = m.held.names();
     let keys = match m.model.working.keybindings.get(action) {
-        Some(combo) => key_caps(combo, room),
+        _ if armed && !held.is_empty() => key_caps(held, room),
+        Some(combo) => key_caps(key_names(combo), room),
         None => vec![label("Not set").class("note").halign(Align::Start)],
     };
     let keys = crate::pages::column(keys)
@@ -185,11 +188,11 @@ fn cap_px(name: &str) -> i32 {
     20 + chars * 15 / 2
 }
 
-/// The keys of `combo`, each on a cap of its own, in as many lines as they take in `room` px.
-fn key_caps(combo: &KeyCombo, room: i32) -> Vec<View<Msg>> {
+/// Each of the `keys` on a cap of its own, in as many lines as they take in `room` px.
+fn key_caps(keys: Vec<String>, room: i32) -> Vec<View<Msg>> {
     let mut lines: Vec<Vec<String>> = Vec::new();
     let mut left = 0;
-    for name in key_names(combo) {
+    for name in keys {
         let needed = cap_px(&name) + CAP_GAP_PX;
         match lines.last_mut() {
             Some(line) if needed <= left => line.push(name),
@@ -228,15 +231,71 @@ pub const FIXED_ACTIONS: [&str; 10] = [
     "snap:down",
 ];
 pub const SNAP_RESTORE: &str = "snap:restore";
+/// It has a row if the defaults know of it.
+const START_MENU: &str = "start_menu";
+
+/// The modifiers that are held while a shortcut is being set.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Held {
+    mods: CaptureMods,
+    /// The key that was pressed with nothing else held, and nothing since.
+    alone: Option<u32>,
+}
+
+impl Held {
+    /// `keysym` is pressed, with `mods` held before.
+    pub fn press(&mut self, keysym: u32, mods: CaptureMods) {
+        let is_first = mods == CaptureMods::default();
+        self.alone = is_first.then_some(keysym);
+        self.mods = mods;
+        self.set(keysym, true);
+    }
+
+    /// `keysym` is let go. Returns the shortcut that it is by itself.
+    pub fn release(&mut self, keysym: u32) -> Option<KeyCombo> {
+        self.set(keysym, false);
+        let alone = self.alone.take().filter(|key| *key == keysym);
+        alone.and_then(crate::model::combo_of_modifier)
+    }
+
+    fn set(&mut self, keysym: u32, is_held: bool) {
+        use xkbcommon::xkb::keysyms;
+        let held = match keysym {
+            keysyms::KEY_Super_L | keysyms::KEY_Super_R => &mut self.mods.logo,
+            keysyms::KEY_Control_L | keysyms::KEY_Control_R => &mut self.mods.ctrl,
+            keysyms::KEY_Alt_L | keysyms::KEY_Alt_R => &mut self.mods.alt,
+            keysyms::KEY_Shift_L | keysyms::KEY_Shift_R => &mut self.mods.shift,
+            _ => return,
+        };
+        *held = is_held;
+    }
+
+    /// What is on the keys that are held, in the order of a shortcut.
+    fn names(self) -> Vec<String> {
+        let CaptureMods {
+            ctrl,
+            alt,
+            shift,
+            logo,
+        } = self.mods;
+        let all = [
+            (logo, "Super"),
+            (ctrl, "Ctrl"),
+            (alt, "Alt"),
+            (shift, "Shift"),
+        ];
+        let held = all.into_iter().filter(|(is_held, _)| *is_held);
+        held.map(|(_, name)| name.to_string()).collect()
+    }
+}
 
 /// Store a captured binding.
 ///
 /// Returns `true` when a combo was stored -- the caller clears
 /// `m.capturing` and recomputes `m.conflicts` -- and `false` when
-/// `combo_from_keysym` declined the sym, which is what a lone
+/// `combo_from_keysym` declined the sym, which is what a
 /// Shift/Ctrl/Alt/Super press produces. In that case the capture stays
-/// armed and waits for the real key: the GTK handler's behaviour verbatim
-/// (contract §2.7 rule 5).
+/// armed and waits for another key, or for that one to be let go: see [`Held`].
 ///
 /// A conflicting combo is stored like any other. It is [`SettingsModel::new_conflicts`]
 /// that keeps it from being applied.
@@ -249,9 +308,14 @@ pub fn apply_capture(
     let Some(combo) = crate::model::combo_from_keysym(keysym, mods) else {
         return false;
     };
+    set_binding(cfg, action, combo);
+    true
+}
+
+/// Store `combo` for `action`.
+pub fn set_binding(cfg: &mut icedtea_registry_schema::Config, action: &str, combo: KeyCombo) {
     report_binding(action, &combo);
     cfg.keybindings.insert(action.to_string(), combo);
-    true
 }
 
 /// Append one `binding` line to `$ICEDTEA_PROBE_REPORT`, when it is set.
@@ -301,6 +365,8 @@ fn write_binding_line(
 pub fn action_list(cfg: &icedtea_registry_schema::Config) -> Vec<String> {
     let mut actions: Vec<String> = FIXED_ACTIONS.iter().map(|s| s.to_string()).collect();
     actions.push(SNAP_RESTORE.to_string());
+    let defaults = icedtea_registry_schema::default_config().keybindings;
+    actions.extend(defaults.into_keys().filter(|action| action == START_MENU));
     for n in 1..=cfg.workspace_names.len() {
         actions.push(format!("workspace:{n}"));
         actions.push(format!("move_to_workspace:{n}"));
@@ -336,6 +402,14 @@ fn key_name(key: &str) -> String {
         keysyms::KEY_Right => "\u{2192}",
         keysyms::KEY_Down => "\u{2193}",
         keysyms::KEY_space => "Space",
+        keysyms::KEY_Super_L => "Super",
+        keysyms::KEY_Control_L => "Ctrl",
+        keysyms::KEY_Alt_L => "Alt",
+        keysyms::KEY_Shift_L => "Shift",
+        keysyms::KEY_Super_R => "Right Super",
+        keysyms::KEY_Control_R => "Right Ctrl",
+        keysyms::KEY_Alt_R => "Right Alt",
+        keysyms::KEY_Shift_R => "Right Shift",
         keysyms::KEY_Page_Up => "Page Up",
         keysyms::KEY_Page_Down => "Page Down",
         keysyms::KEY_XF86PowerOff => "Power button",
@@ -431,6 +505,13 @@ pub fn capture_key(armed: bool, ev: &KeyEvent) -> Option<Msg> {
     })
 }
 
+/// The same for a key that is let go. What it was pressed for may be over by then.
+#[must_use]
+pub fn release_key(armed: bool, ev: &KeyEvent) -> Option<Msg> {
+    let keysym = normalise_keysym(ev.base.raw(), ev.keysym.raw());
+    armed.then_some(Msg::KeyReleased { keysym })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,7 +535,9 @@ mod tests {
         assert!(actions.contains(&"move_to_workspace:1".to_string()));
         assert!(actions.contains(&"move_to_workspace:2".to_string()));
         assert!(!actions.contains(&"workspace:3".to_string()));
-        assert_eq!(actions.len(), FIXED_ACTIONS.len() + 1 + 2 * 2);
+        let defaults = icedtea_registry_schema::default_config().keybindings;
+        let menu = usize::from(defaults.contains_key(START_MENU));
+        assert_eq!(actions.len(), FIXED_ACTIONS.len() + 1 + menu + 2 * 2);
     }
 
     #[test]
@@ -1183,6 +1266,88 @@ mod tests {
             "still waiting for the real key"
         );
         assert_eq!(m.model.working.keybindings, before);
+    }
+
+    /// A modifier that is pressed and let go with nothing in between is a shortcut by itself, by
+    /// the name of the one on the left. What is held is shown until then.
+    // Mutation checks: take it with another key in between; or after another window had the
+    // keyboard; or one that was held before; take one that locks; keep the name of the right one;
+    // show the shortcut that was set.
+    #[test]
+    fn a_modifier_alone_is_a_shortcut_once_it_is_let_go() {
+        use keysyms::{
+            KEY_Alt_R, KEY_Caps_Lock, KEY_Control_L, KEY_Shift_L, KEY_Shift_R, KEY_Super_L,
+            KEY_Super_R,
+        };
+        let armed = |keys: &[(u32, Mods, bool)]| {
+            let mut m = model_with_workspaces(1);
+            m.model.working.keybindings.remove("close");
+            let _ = crate::app::update(&mut m, Msg::CaptureArmed("close".to_string()));
+            for &(key, mods, is_pressed) in keys {
+                let mut ev = press(1, key, key, mods);
+                ev.pressed = is_pressed;
+                let armed = m.capturing.is_some();
+                let msg = match is_pressed {
+                    true => capture_key(armed, &ev),
+                    false => release_key(armed, &ev),
+                };
+                if let Some(msg) = msg {
+                    let _ = crate::app::update(&mut m, msg);
+                }
+            }
+            m
+        };
+        let caps = |m: &SettingsModel| texts(by_id(&view(m), "kb_combo_close").expect("its keys"));
+        let none = Mods::empty();
+        for (key, held, name, cap) in [
+            (KEY_Super_L, Mods::LOGO, "KEY_Super_L", "Super"),
+            (KEY_Super_R, Mods::LOGO, "KEY_Super_L", "Super"),
+            (KEY_Control_L, Mods::CTRL, "KEY_Control_L", "Ctrl"),
+            (KEY_Alt_R, Mods::ALT, "KEY_Alt_L", "Alt"),
+            (KEY_Shift_R, Mods::SHIFT, "KEY_Shift_L", "Shift"),
+        ] {
+            let m = armed(&[(key, none, true)]);
+            assert!(m.capturing.is_some() && !m.model.working.keybindings.contains_key("close"));
+            assert_eq!(caps(&m), [cap]);
+            let m = armed(&[(key, none, true), (key, held, false)]);
+            assert!(m.capturing.is_none(), "{name}");
+            let combo = &m.model.working.keybindings["close"];
+            assert_eq!((&*combo.key, combo.modifiers.len()), (name, 0));
+            assert_eq!(caps(&m), [cap]);
+        }
+
+        let (logo, both) = (Mods::LOGO, Mods::LOGO | Mods::SHIFT);
+        let down = (KEY_Super_L, none, true);
+        let m = armed(&[down, (KEY_Shift_L, logo, true)]);
+        assert_eq!(caps(&m), ["Super", "Shift"]);
+        let two = [
+            down,
+            (KEY_Shift_L, logo, true),
+            (KEY_Shift_L, both, false),
+            (KEY_Super_L, logo, false),
+        ];
+        for end in 3..=4 {
+            let m = armed(&two[..end]);
+            assert!(m.capturing.is_some(), "{end}");
+            assert_eq!(caps(&m), [["Super"], ["Not set"]][end - 3]);
+        }
+        for keys in [
+            // Held since before, or one that locks.
+            &[(KEY_Super_L, logo, false)][..],
+            &[(KEY_Caps_Lock, none, true), (KEY_Caps_Lock, none, false)],
+        ] {
+            assert!(armed(keys).capturing.is_some(), "{keys:?}");
+        }
+        let mut m = armed(&[down]);
+        let _ = crate::app::update(&mut m, Msg::Activated(false));
+        assert_eq!(caps(&m), ["Not set"]);
+        let keysym = KEY_Super_L;
+        let _ = crate::app::update(&mut m, Msg::KeyReleased { keysym });
+        assert!(m.capturing.is_some(), "it was let go elsewhere");
+
+        let m = armed(&[down, (keysyms::KEY_a, logo, true)]);
+        assert_eq!(m.model.working.keybindings["close"].modifiers, ["SUPER"]);
+        assert_eq!(action_name(START_MENU), "Open the start menu");
     }
 
     /// `Msg::KeyCaptured` with nothing armed is inert -- the belt to

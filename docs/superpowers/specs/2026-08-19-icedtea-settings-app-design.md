@@ -118,7 +118,7 @@ pages' order; what a page changes, and how that is saved, is as it was.
   at the left (212 px: icon, name, and a stripe in the accent colour at the
   current one), the page beside it, at the top, and scrolls. Below 940 px of
   width the list has only its icons, and the names of the settings a column of
-  160 px.
+  160 px. It gets no smaller than 630x360, where nothing scrolls sideways.
 - **Pages:** Appearance, Windows (`behavior`), Workspaces, Shortcuts
   (`keybindings`), Displays. The names in brackets stay for
   `$ICEDTEA_SETTINGS_PAGE`. Name, title, icon and the words that the start menu
@@ -152,7 +152,9 @@ pages' order; what a page changes, and how that is saved, is as it was.
 - **Shortcuts** are grouped, each action by what it does and its keys on caps. An
   action in the store that the program does not know has a row under "Other",
   by its name there. What a shortcut is in conflict with is beside it. While one
-  is recorded, Escape alone cancels; with a modifier it is a key like any.
+  is recorded, Escape alone cancels; with a modifier it is a key like any. The
+  modifiers that are held are shown, and one that is let go with nothing in
+  between is a shortcut by itself.
 - **Displays by keyboard:** with more than one screen, the card starts with a list
   of them (Screen), and one of the places at each side of every other that is on
   (Place). "As shown above" is for a screen that is at none of those.

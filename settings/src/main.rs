@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use icedtea_registry_schema::loading::{in_background, until_it_works};
-use icedtea_settings::app::{Msg, SettingsModel, WIDE_PX, update, view};
+use icedtea_settings::app::{MIN_SIZE, Msg, SettingsModel, WIDE_PX, update, view};
 use icedtea_settings::ipc;
 use icedtea_settings::model::load;
 use icedtea_settings::outputs::pump::OutputsPump;
@@ -87,6 +87,8 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    window.set_min_size(MIN_SIZE);
 
     let (inbox, tx) = match Inbox::new() {
         Ok(pair) => pair,
