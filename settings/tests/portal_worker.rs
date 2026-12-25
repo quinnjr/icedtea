@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use icedtea_settings::app::Msg;
 use icedtea_settings::ipc::portal::{self, PortalRequest};
 use icedtea_ui::view::Inbox;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 /// The hard ceiling: `icedtea_registry::bus::PATIENCE` (10s) plus room for a loaded
 /// machine. It is only the *ceiling* — [`BUDGET`] is what these tests really
@@ -115,12 +115,12 @@ impl DismissedPortal {
         #[zbus(header)] call: zbus::message::Header<'_>,
         _parent: String,
         _title: String,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
     ) -> OwnedObjectPath {
         let sender = call.sender().expect("a sender").to_string();
         let token = String::try_from(options["handle_token"].clone()).expect("a token");
         let path = portal::request_object_path(&sender, &token);
-        let answer = (self.0, HashMap::<&str, Value<'_>>::new());
+        let answer = (self.0, HashMap::<&str, Variant<'_>>::new());
         bus.emit_signal(
             Some(sender.as_str()),
             path.as_str(),
@@ -150,11 +150,12 @@ fn a_dismissed_dialog_is_no_failure_of_the_portal() {
     let address = address.trim().to_string();
 
     for code in [1, 2] {
-        let _portal = zbus::blocking::connection::Builder::address(address.as_str())
-            .and_then(|it| it.name(portal::PORTAL_BUS))
-            .and_then(|it| it.serve_at(portal::PORTAL_PATH, DismissedPortal(code)))
-            .and_then(|it| it.build())
-            .expect("a portal");
+        let _portal = icedtea_bus::connect(
+            zbus::connection::Builder::address(address.as_str())
+                .name(portal::PORTAL_BUS)
+                .serve_at(portal::PORTAL_PATH, DismissedPortal(code)),
+        )
+        .expect("a portal");
         let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
         let (req_tx, req_rx) = crossbeam_channel::unbounded();
         let worker = portal::spawn_on_bus(req_rx, tx, Some(address.clone()))

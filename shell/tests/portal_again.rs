@@ -1,17 +1,19 @@
 //! The shell as the portal's backend for settings, on a bus that comes late and goes.
 
+#[path = "support/portal.rs"]
+mod portal;
 #[path = "../../session/tests/support/mod.rs"]
 mod private_bus;
 
 use std::collections::HashMap;
-use std::sync::mpsc;
 use std::time::Duration;
 
+use icedtea_bus::Proxy;
 use icedtea_registry_schema::ColorScheme;
 use icedtea_shell::apps::{Apps, NAME, PATH};
 use icedtea_shell::style::Look;
-use zbus::blocking::{Proxy, connection::Builder};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::connection::Builder;
+use zbus::{OwnedVariant, Variant};
 
 /// The backend comes to each bus there is by itself, and says how it is: whoever was there before
 /// has asked in vain.
@@ -35,23 +37,17 @@ fn the_backend_is_on_the_bus_whenever_there_is_one() {
             eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
             return;
         };
-        let client = Builder::address(&*bus.address).expect("an address");
-        let client = client.build().expect("the bus");
+        let client = icedtea_bus::connect(Builder::address(&*bus.address)).expect("the bus");
         let interface = "org.freedesktop.impl.portal.Settings";
         let portal = Proxy::new(&client, NAME, PATH, interface).expect("a proxy");
-        let signals = portal.receive_signal("SettingChanged").expect("a match");
-        let (tx, told) = mpsc::channel();
-        std::thread::spawn(move || signals.for_each(|signal| drop(tx.send(signal))));
+        let told = portal::Told::by(&client, NAME, interface);
         let mut all = HashMap::new();
         while all.len() < 2 {
-            let signal = told.recv_timeout(Duration::from_secs(20)).expect(time);
-            let body = signal.body();
-            let (_, key, value): (String, String, Value<'_>) =
-                body.deserialize().expect("three things");
-            all.insert(key, value.try_to_owned().expect("no descriptor"));
+            let (_, key, value) = told.next();
+            all.insert(key, value);
         }
-        assert_eq!(*all["color-scheme"], Value::from(2_u32), "{time}");
-        let read: OwnedValue = portal
+        assert_eq!(*all["color-scheme"], Variant::from(2_u32), "{time}");
+        let read: OwnedVariant = portal
             .call("Read", &("org.freedesktop.appearance", "color-scheme"))
             .expect("an answer");
         assert_eq!(read, all["color-scheme"], "{time}");

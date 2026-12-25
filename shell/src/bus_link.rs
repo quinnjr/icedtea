@@ -119,7 +119,7 @@ pub struct Line {
 /// The process that owns the service's name, and the connection to it.
 #[derive(Clone)]
 struct Peer {
-    conn: zbus::blocking::Connection,
+    conn: icedtea_bus::Connection,
     /// Its own name on the bus.
     owner: String,
 }
@@ -169,8 +169,8 @@ impl BusLink {
     /// The service's own error reply, or no (usable) reply.
     pub fn read<A, T>(&self, iface: &str, member: &str, args: &A) -> zbus::Result<T>
     where
-        A: serde::Serialize + zbus::zvariant::DynamicType,
-        T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+        A: serde::Serialize + zbus::DynamicType,
+        T: for<'d> serde::Deserialize<'d> + zbus::Type,
     {
         self.commands.drain();
         self.line.call(iface, member, args)?.body().deserialize()
@@ -207,7 +207,7 @@ impl Line {
     /// As [`BusLink::read`]; `NotConnected` when there is none.
     pub fn call<A>(&self, iface: &str, member: &str, args: &A) -> zbus::Result<Message>
     where
-        A: serde::Serialize + zbus::zvariant::DynamicType,
+        A: serde::Serialize + zbus::DynamicType,
     {
         let peer = self.peer().clone();
         let Some(Peer { conn, owner }) = peer else {
@@ -234,11 +234,8 @@ impl Line {
     /// Run `command`. An error reply is an answer; anything else leaves open
     /// whether the service did what it was told.
     fn obey(&self, command: Command) {
-        match command(self) {
-            Ok(()) | Err(zbus::Error::MethodError(..)) => {}
-            Err(_) => {
-                self.tell(LinkEvent::Stale);
-            }
+        if command(self).is_err_and(|err| icedtea_bus::answered(&err).is_none()) {
+            self.tell(LinkEvent::Stale);
         }
     }
 
@@ -252,7 +249,7 @@ impl Line {
         let mut pause = Duration::ZERO;
         loop {
             let began = Instant::now();
-            let ended = zbus::block_on(self.listen());
+            let ended = icedtea_bus::block_on(self.listen());
             *self.peer() = None;
             let Err(err) = ended else {
                 return;
@@ -276,10 +273,10 @@ impl Line {
     /// any more.
     async fn listen(&self) -> zbus::Result<()> {
         let builder = match &self.bus {
-            Bus::Session => zbus::connection::Builder::session()?,
-            Bus::At(address) => zbus::connection::Builder::address(address.as_str())?,
+            Bus::Session => zbus::connection::Builder::session(),
+            Bus::At(address) => zbus::connection::Builder::address(address.as_str()),
         };
-        let conn = builder.method_timeout(CALL_TIMEOUT).build().await?;
+        let conn = icedtea_bus::build(builder.method_timeout(CALL_TIMEOUT)).await?;
         // Both before the owner is asked for: whatever changes from here on
         // is heard of.
         let mut heard = futures_util::stream::select(
@@ -334,9 +331,9 @@ impl Line {
     async fn signals(&self, conn: &zbus::Connection) -> zbus::Result<zbus::MessageStream> {
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
-            .sender(self.service.name)?
-            .path(self.service.path)?
-            .build();
+            .sender(self.service.name)
+            .path(self.service.path)
+            .build()?;
         zbus::MessageStream::for_match_rule(rule, conn, None).await
     }
 
@@ -344,12 +341,12 @@ impl Line {
     async fn owner_changes(&self, conn: &zbus::Connection) -> zbus::Result<zbus::MessageStream> {
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
-            .sender(BUS)?
-            .path("/org/freedesktop/DBus")?
-            .interface(BUS)?
-            .member("NameOwnerChanged")?
-            .arg(0, self.service.name)?
-            .build();
+            .sender(BUS)
+            .path("/org/freedesktop/DBus")
+            .interface(BUS)
+            .member("NameOwnerChanged")
+            .arg(0, self.service.name)
+            .build()?;
         zbus::MessageStream::for_match_rule(rule, conn, None).await
     }
 }
@@ -478,10 +475,9 @@ mod tests {
     const OWNER: &str = ":1.42";
 
     fn signal(sender: Option<&str>, member: &str) -> zbus::message::Builder<'static> {
-        let builder = Message::signal("/org/example", "org.example.Iface", member.to_owned())
-            .expect("a valid signal");
+        let builder = Message::signal("/org/example", "org.example.Iface", member.to_owned());
         match sender {
-            Some(sender) => builder.sender(sender.to_owned()).expect("a valid sender"),
+            Some(sender) => builder.sender(sender.to_owned()),
             None => builder,
         }
     }
@@ -605,9 +601,10 @@ mod tests {
         link.command("lost", |line| line.call("org.example", "Do", &()).map(drop));
         assert_eq!(settle(), [true]);
         link.command("refused", |_| {
-            let name = "org.example.Refused".try_into().expect("a valid name");
-            let msg = signal(None, "Any").build(&()).expect("builds");
-            Err(zbus::Error::MethodError(name, None, msg))
+            let call = Message::method_call("/", "Do").build(&()).expect("builds");
+            let name = "org.freedesktop.DBus.Error.AccessDenied";
+            let answer = Message::error(&call.header(), name).build(&());
+            Err(zbus::Error::from(answer.expect("builds")))
         });
         assert!(settle().is_empty(), "refused is an answer");
         // One that takes its time, and more behind it than there is room for.

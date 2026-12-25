@@ -8,15 +8,12 @@ mod private_bus;
 use std::os::unix::fs::MetadataExt as _;
 
 use binary::{Killed, command, wait_for};
+use icedtea_bus::{Connection, MessageIterator};
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH};
 use icedtea_harness::{SessionLockClient, runtime_dir};
-use zbus::blocking::connection::Builder;
-use zbus::blocking::{Connection, MessageIterator};
 
 fn connect(address: &str) -> Connection {
-    Builder::address(address)
-        .and_then(Builder::build)
-        .expect("a connection")
+    icedtea_bus::connect(zbus::connection::Builder::address(address)).expect("a connection")
 }
 
 fn call(conn: &Connection, member: &str) -> Option<zbus::Message> {
@@ -62,9 +59,9 @@ fn a_compositor_that_the_bus_dropped_is_on_the_next_bus() {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(COMPOSITOR_IFACE)
-        .and_then(|rule| rule.member("SessionLockChanged"))
-        .expect("a rule")
-        .build();
+        .member("SessionLockChanged")
+        .build()
+        .expect("a rule");
     let mut signals = MessageIterator::for_match_rule(rule, &conn, None).expect("subscribe");
     let mut locker = SessionLockClient::spawn(&lockers);
     locker.lock();

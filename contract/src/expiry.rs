@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize};
-use zvariant::Type;
+use zbus::Type;
 
 /// How long a request to end or suspend the session is good for. Nobody expects it after that.
 pub const POWER_REQUEST_LASTS: Duration = Duration::from_secs(25);

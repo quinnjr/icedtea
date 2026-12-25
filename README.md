@@ -19,6 +19,7 @@ wrapper over wlroots 0.20.
 | `icedtea-shell` | Shell surfaces (taskbar) driving the compositor over D-Bus. |
 | `icedtea-ui` | Pure-Rust, GTK4-theme-compatible widget toolkit shared by settings and shell: CSS engine, layout, widgets, reactive view layer (no GTK). |
 | `icedtea-contract` | Shared IPC vocabulary (D-Bus names, wire types) every component depends on. |
+| `icedtea-bus` | D-Bus for threads that wait: blocking calls over zbus, and a thread for each connection. |
 | `icedtea-registry` | The hierarchical, typed, live-notifying registry: value model, redb store, `org.icedtea.Registry` client and daemon interface. |
 | `icedtea-registry-schema` | The first-party schema union, typed domain structs, and the one-shot `config.redb` importer. |
 | `icedtea-registryd` | The registry broker daemon — sole opener of `registry.redb`. |

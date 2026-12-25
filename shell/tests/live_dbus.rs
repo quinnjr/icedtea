@@ -48,7 +48,7 @@ fn clip_proxy_commands_reach_the_real_service() {
 
     // get_history over the wire (the shell's clip_client uses "GetHistory"): a
     // raw proxy call must return the seeded entry, proving the member exists.
-    let blocking = zbus::blocking::Connection::session().expect("session bus");
+    let blocking = icedtea_bus::Connection::session().expect("session bus");
     let reply = blocking
         .call_method(
             Some(icedtea_contract::CLIP_BUS_NAME),

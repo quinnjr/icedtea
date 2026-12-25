@@ -1,19 +1,20 @@
 //! The mode as other programs ask for it: from the real `xdg-desktop-portal`, which has to find
 //! the shell by the files of `session/launch/portal` and the name of the desktop.
 
+#[path = "support/portal.rs"]
+mod portal;
 #[path = "../../session/tests/support/mod.rs"]
 mod private_bus;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use icedtea_bus::{Connection, Proxy};
 use icedtea_registry_schema::ColorScheme;
 use icedtea_shell::apps::Apps;
 use icedtea_shell::style::Look;
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -78,20 +79,19 @@ fn the_real_portal_hears_of_the_mode_in_our_desktop_only() {
         Killed(portal.spawn().expect("it starts"))
     };
     let client = Connection::session().expect("the bus");
-    let settings = Proxy::new(
-        &client,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-    )
-    .expect("a proxy");
-    let read = || -> zbus::Result<OwnedValue> {
+    let name = "org.freedesktop.portal.Desktop";
+    let interface = "org.freedesktop.portal.Settings";
+    let settings = Proxy::new(&client, name, "/org/freedesktop/portal/desktop", interface);
+    let settings = settings.expect("a proxy");
+    let read = || -> zbus::Result<OwnedVariant> {
         settings.call("ReadOne", &("org.freedesktop.appearance", "color-scheme"))
     };
     let owner = || {
-        let bus = zbus::blocking::fdo::DBusProxy::new(&client).expect("a proxy");
-        let name = settings.destination().clone();
-        bus.get_name_owner(name).ok()
+        let owner = client.wait(async {
+            let bus = zbus::fdo::DBusProxy::new(client.inner()).await?;
+            bus.get_name_owner(name.try_into()?).await
+        });
+        owner.ok()
     };
     let wait_for = |what: &str, is_so: &dyn Fn() -> bool| {
         let begun = Instant::now();
@@ -104,16 +104,11 @@ fn the_real_portal_hears_of_the_mode_in_our_desktop_only() {
     // It is there before the shell, as after a login.
     let first = start("icedtea");
     wait_for("the portal", &|| owner().is_some());
-    let signals = settings.receive_signal("SettingChanged").expect("a match");
-    let (tx, told) = mpsc::channel();
-    std::thread::spawn(move || signals.for_each(|signal| drop(tx.send(signal))));
+    let told = portal::Told::by(&client, name, interface);
     let next = || loop {
-        let signal = told.recv_timeout(WAIT).expect("a signal");
-        let body = signal.body();
-        let (_, key, value): (String, String, Value<'_>) =
-            body.deserialize().expect("three things");
+        let (_, key, value) = told.next();
         if key == "color-scheme" {
-            break value.try_to_owned().expect("no descriptor");
+            break value;
         }
     };
     let apps = Apps::start();
@@ -122,8 +117,12 @@ fn the_real_portal_hears_of_the_mode_in_our_desktop_only() {
             scheme,
             ..Look::default()
         });
-        assert_eq!(*next(), Value::from(says), "{scheme:?}");
-        assert_eq!(*read().expect("an answer"), Value::from(says), "{scheme:?}");
+        assert_eq!(*next(), Variant::from(says), "{scheme:?}");
+        assert_eq!(
+            *read().expect("an answer"),
+            Variant::from(says),
+            "{scheme:?}"
+        );
     }
     drop(first);
 

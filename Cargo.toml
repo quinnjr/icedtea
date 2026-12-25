@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["contract", "compositor", "desktop-entry", "icons", "clipboard", "harness", "shell", "settings", "notifications", "ui", "session", "registry", "registry-schema", "registryd", "registry-cli"]
+members = ["contract", "bus", "compositor", "desktop-entry", "icons", "clipboard", "harness", "shell", "settings", "notifications", "ui", "session", "registry", "registry-schema", "registryd", "registry-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,8 @@ rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-zbus = "5"
+# `unixexec` addresses are part of the specification, and a session may be given one.
+zbus = { version = "6.8", features = ["unixexec"] }
 redb = "3"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 xkbcommon = "0.9"

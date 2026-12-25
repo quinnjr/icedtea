@@ -22,11 +22,11 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crossbeam_channel::{Receiver, Sender};
+use icedtea_bus::Connection;
 use icedtea_contract::{
     CloseReason, Icon, NOTIF_BUS_NAME, NOTIF_PATH, Notification, NotificationAction,
     NotificationKey,
 };
-use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::message::Header;
 
@@ -367,8 +367,8 @@ impl From<zbus::Error> for SpawnError {
 /// so every `Change` — whether produced synchronously by a method call or
 /// asynchronously by an expiry — flows through one ordered channel (no
 /// `Select` racing two channels, which could otherwise emit a Closed before
-/// its own Added; see #7). Requests the name with `DoNotQueue` only (no
-/// `AllowReplacement`/`ReplaceExisting`): if another daemon already owns the
+/// its own Added; see #7). Requests the name with `DO_NOT_QUEUE` only (no
+/// `ALLOW_REPLACEMENT`/`REPLACE_EXISTING`): if another daemon already owns the
 /// name, this returns [`SpawnError::NameTaken`] and the caller (`main`)
 /// treats that as fatal-but-clean; this daemon itself is never replaceable,
 /// so it can't silently lose the name to a later process either — see the
@@ -387,17 +387,18 @@ pub fn spawn(
 
     // `serve_at`, not `object_server().at()`: calls that came right after the name
     // was claimed could get lost with that, and their callers wait for ever.
-    let conn = zbus::blocking::connection::Builder::session()?
-        .serve_at(NOTIF_PATH, StdInterface(shared.clone()))?
-        .serve_at(NOTIF_PATH, IcedteaInterface(shared.clone()))?
-        .build()?;
+    let conn = icedtea_bus::connect(
+        zbus::connection::Builder::session()
+            .serve_at(NOTIF_PATH, StdInterface(shared.clone()))
+            .serve_at(NOTIF_PATH, IcedteaInterface(shared.clone())),
+    )?;
     watch_holders(&conn, shared)?;
-    // `request_name`'s default flags are `AllowReplacement | ReplaceExisting
-    // | DoNotQueue` (see zbus's own fdo/dbus.rs test), which would let us
+    // `request_name`'s default flags are `ALLOW_REPLACEMENT | REPLACE_EXISTING
+    // | DO_NOT_QUEUE` (see zbus's own fdo/dbus.rs test), which would let us
     // steal the name from a replacement-allowing owner and would mark
     // *this* daemon replaceable so a later process could silently steal it
-    // back — the opposite of "fatal+loud" on name conflict. `DoNotQueue`
-    // alone (no `AllowReplacement`/`ReplaceExisting`) is what the design
+    // back — the opposite of "fatal+loud" on name conflict. `DO_NOT_QUEUE`
+    // alone (no `ALLOW_REPLACEMENT`/`REPLACE_EXISTING`) is what the design
     // spec's Decision 6 actually calls for: fail loudly if anyone else owns
     // the name, and never let anyone take it from us.
     let name_taken = || {
@@ -407,15 +408,12 @@ pub fn spawn(
     };
     // A conflict surfaces two ways depending on the bus: as `Err(NameTaken)`
     // from `request_name_with_flags` itself, or as an `Ok(_)` reply that
-    // isn't `PrimaryOwner` (`DoNotQueue` yields `Exists` rather than queuing).
+    // isn't `PrimaryOwner` (`DO_NOT_QUEUE` yields `Exists` rather than queuing).
     // Both mean "someone else owns it" and both must exit cleanly (Decision 6:
     // fatal + loud, never steal the name), so map both to `NameTaken` — never
     // the generic `Bus` variant that `main` would treat as a restartable
     // failure and crash-loop on.
-    match conn.request_name_with_flags(
-        NOTIF_BUS_NAME,
-        zbus::fdo::RequestNameFlags::DoNotQueue.into(),
-    ) {
+    match conn.request_name_with_flags(NOTIF_BUS_NAME, zbus::fdo::RequestNameFlags::DO_NOT_QUEUE) {
         Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {}
         Ok(_) => return Err(name_taken()),
         Err(zbus::Error::NameTaken) => return Err(name_taken()),
@@ -444,13 +442,13 @@ fn watch_holders(conn: &Connection, shared: Arc<Shared>) -> zbus::Result<()> {
     // An empty new owner: a name that went, not one that came.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender("org.freedesktop.DBus")?
-        .path("/org/freedesktop/DBus")?
-        .interface("org.freedesktop.DBus")?
-        .member("NameOwnerChanged")?
-        .arg(2, "")?
-        .build();
-    let gone = zbus::blocking::MessageIterator::for_match_rule(rule, conn, None)?;
+        .sender("org.freedesktop.DBus")
+        .path("/org/freedesktop/DBus")
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg(2, "")
+        .build()?;
+    let gone = icedtea_bus::MessageIterator::for_match_rule(rule, conn, None)?;
     std::thread::spawn(move || {
         for msg in gone.flatten() {
             if let Ok((name, _, _)) = msg.body().deserialize::<(String, String, String)>() {

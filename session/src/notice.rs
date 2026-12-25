@@ -10,10 +10,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use icedtea_bus::{Connection, answered};
 use icedtea_registry_schema::Power;
-use zbus::blocking::Connection;
+use zbus::Variant;
 use zbus::connection::Builder;
-use zbus::zvariant::Value;
 
 /// When the session is locked without anyone asking for it, by the settings that are in
 /// force: with what stands in for a damaged one.
@@ -386,7 +386,7 @@ pub enum Undone {
 /// When it does not, or there is none.
 pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
     let note = Note::of_undone(member, undone, false);
-    let bus = icedtea_registry::bus::connect(Builder::session()?, AT_ONCE)?;
+    let bus = icedtea_registry::bus::connect(Builder::session(), AT_ONCE)?;
     show(&bus, Some(note), 0).map(|_| ())
 }
 
@@ -489,11 +489,11 @@ impl Note {
 /// One that hangs is told of nothing. It would get it with each try, and show them all if it
 /// ever went on.
 fn open() -> zbus::Result<Connection> {
-    let bus = icedtea_registry::bus::connect(Builder::session()?, ANSWER)?;
+    let bus = icedtea_registry::bus::connect(Builder::session(), ANSWER)?;
     match bus.call_method(Some(NAME), PATH, Some(NAME), "GetServerInformation", &()) {
         // That it does not know the question is an answer.
-        Ok(_) | Err(zbus::Error::MethodError(..)) => Ok(bus),
-        Err(err) => Err(err),
+        Err(err) if answered(&err).is_none() => Err(err),
+        _ => Ok(bus),
     }
 }
 
@@ -501,9 +501,9 @@ fn open() -> zbus::Result<Connection> {
 fn show(bus: &Connection, note: Option<Note>, replaces: u32) -> zbus::Result<u32> {
     let Some(note) = note else {
         return match bus.call_method(Some(NAME), PATH, Some(NAME), "CloseNotification", &replaces) {
-            // It was dismissed.
-            Ok(_) | Err(zbus::Error::MethodError(..)) => Ok(0),
-            Err(err) => Err(err),
+            Err(err) if answered(&err).is_none() => Err(err),
+            // An error if it was dismissed.
+            _ => Ok(0),
         };
     };
     let content = content(note, replaces);
@@ -512,7 +512,7 @@ fn show(bus: &Connection, note: Option<Note>, replaces: u32) -> zbus::Result<u32
         .deserialize()
 }
 
-type Hints = HashMap<&'static str, Value<'static>>;
+type Hints = HashMap<&'static str, Variant<'static>>;
 type Content = (
     &'static str,
     u32,
@@ -527,7 +527,7 @@ type Content = (
 /// What `Notify` takes.
 fn content(Note { title, text, stays }: Note, replaces: u32) -> Content {
     let (urgency, timeout) = if stays { (2, 0) } else { (1, -1) };
-    let hints = HashMap::from([("urgency", Value::U8(urgency))]);
+    let hints = HashMap::from([("urgency", Variant::U8(urgency))]);
     let (app, icon, actions) = ("icedtea", "dialog-warning", Vec::new());
     (app, replaces, icon, title, text, actions, hints, timeout)
 }

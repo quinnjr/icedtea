@@ -94,7 +94,7 @@ impl Drop for PrivateBus {
 /// name on `org.icedtea.Compositor` at `COMPOSITOR_PATH`, as the compositor or as
 /// someone else. The watcher never deserialises the body, so it is always the empty tuple.
 struct Emitter {
-    conn: zbus::blocking::Connection,
+    conn: icedtea_bus::Connection,
 }
 
 impl Emitter {
@@ -106,17 +106,16 @@ impl Emitter {
     }
 
     fn someone_else(address: &str) -> Emitter {
-        let conn = zbus::blocking::connection::Builder::address(address)
-            .expect("address is well formed")
-            .build()
+        let conn = icedtea_bus::connect(zbus::connection::Builder::address(address))
             .expect("connect to the private bus");
         Emitter { conn }
     }
 
     /// To each connection there is by itself, for which nobody has to subscribe.
     fn emit_to_each(&self, member: &str) {
-        let bus = zbus::blocking::fdo::DBusProxy::new(&self.conn).expect("the bus");
-        for name in bus.list_names().expect("the names") {
+        let bus =
+            icedtea_bus::block_on(zbus::fdo::DBusProxy::new(self.conn.inner())).expect("the bus");
+        for name in icedtea_bus::block_on(bus.list_names()).expect("the names") {
             if name.starts_with(':') {
                 self.conn
                     .emit_signal(
@@ -292,11 +291,12 @@ fn what_waits_when_the_window_is_closed_is_saved_before_the_next_reload() {
     };
     let (called, is_called) = crossbeam_channel::unbounded();
     let (answer, may_answer) = crossbeam_channel::unbounded();
-    let _compositor = zbus::blocking::connection::Builder::address(bus.address.as_str())
-        .and_then(|it| it.serve_at(COMPOSITOR_PATH, SlowCompositor(called, may_answer)))
-        .and_then(|it| it.name(COMPOSITOR_BUS_NAME))
-        .and_then(|it| it.build())
-        .expect("a compositor");
+    let _compositor = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at(COMPOSITOR_PATH, SlowCompositor(called, may_answer))
+            .name(COMPOSITOR_BUS_NAME),
+    )
+    .expect("a compositor");
     let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
     let store = std::sync::Mutex::new(store.expect("a store"));
     let registry = icedtea_registry::Registry::direct(std::sync::Arc::new(store));
@@ -355,11 +355,12 @@ fn both_connections_are_made_again_after_the_bus_dropped_them() {
     let compositor = |bus: &PrivateBus| {
         let (called, _) = crossbeam_channel::unbounded();
         let (_, may_answer) = crossbeam_channel::unbounded();
-        let conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .and_then(|it| it.serve_at(COMPOSITOR_PATH, SlowCompositor(called, may_answer)))
-            .and_then(|it| it.name(COMPOSITOR_BUS_NAME))
-            .and_then(|it| it.build())
-            .expect("a compositor");
+        let conn = icedtea_bus::connect(
+            zbus::connection::Builder::address(bus.address.as_str())
+                .serve_at(COMPOSITOR_PATH, SlowCompositor(called, may_answer))
+                .name(COMPOSITOR_BUS_NAME),
+        )
+        .expect("a compositor");
         Emitter { conn }
     };
     let first = compositor(&bus);

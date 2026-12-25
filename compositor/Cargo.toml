@@ -14,6 +14,7 @@ name = "icedtea-compositor"
 path = "src/main.rs"
 
 [dependencies]
+icedtea-bus = { path = "../bus" }
 icedtea-contract = { path = "../contract" }
 # Title-bar app icons and button symbols, looked up as the shell does.
 icedtea-icons = { path = "../icons" }

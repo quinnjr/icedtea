@@ -10,6 +10,7 @@ name = "icedtea-settings"
 path = "src/main.rs"
 
 [dependencies]
+icedtea-bus = { path = "../bus" }
 icedtea-contract = { path = "../contract" }
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }

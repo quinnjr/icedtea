@@ -2,7 +2,7 @@
 //! daemon (which serves the interface) and `icedtea-shell` (which renders it).
 
 use serde::{Deserialize, Serialize};
-use zvariant::Type;
+use zbus::Type;
 
 /// Well-known bus name the clipboard daemon claims.
 pub const CLIP_BUS_NAME: &str = "org.icedtea.Clipboard";
@@ -37,7 +37,7 @@ pub struct ClipEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zvariant::Type;
+    use zbus::Type;
 
     #[test]
     fn clip_entry_wire_signature_is_locked() {

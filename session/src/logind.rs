@@ -2,8 +2,8 @@
 //!
 //! Everything the daemon asks logind to do goes through the [`Logind`] trait,
 //! so policy decisions are unit-testable with [`RecordingLogind`] and no
-//! system bus. [`ZbusLogind`] is the thin production adapter over
-//! `zbus::blocking::Connection::system()` and the `Manager`/`Session` proxies.
+//! system bus. [`ZbusLogind`] is the thin production adapter over a connection
+//! to the system bus and the `Manager`/`Session` proxies.
 //!
 //! Discovery resolves *this* login session in two steps (spec §logind
 //! session/seat discovery): `$XDG_SESSION_ID` via `Manager.GetSession` when
@@ -17,14 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use icedtea_bus::{Connection, answered, within};
 use icedtea_contract::Expiry;
-use icedtea_registry::bus::{PATIENCE, within};
+use icedtea_registry::bus::PATIENCE;
 use icedtea_registry::signals::{Heard, Signals};
 use icedtea_registry_schema::power::inhibitor_holds_for;
 use zbus::Message;
-use zbus::blocking::Connection;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 /// Named the daemon claims in the `who` field of every `Inhibit` call.
 pub const INHIBIT_WHO: &str = "icedtea-session";
@@ -96,13 +96,7 @@ trait Manager {
     #[zbus(name = "GetSessionByPID")]
     fn get_session_by_pid(&self, pid: u32) -> zbus::Result<OwnedObjectPath>;
 
-    fn inhibit(
-        &self,
-        what: &str,
-        who: &str,
-        why: &str,
-        mode: &str,
-    ) -> zbus::Result<zbus::zvariant::OwnedFd>;
+    fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<zbus::OwnedFd>;
 
     #[zbus(property(emits_changed_signal = "false"), name = "InhibitDelayMaxUSec")]
     fn inhibit_delay_max_usec(&self) -> zbus::Result<u64>;
@@ -129,10 +123,20 @@ pub trait SessionResolver {
 
 impl SessionResolver for Connection {
     fn get_session(&self, session_id: &str) -> zbus::Result<OwnedObjectPath> {
-        ManagerProxyBlocking::new(self)?.get_session(session_id)
+        self.wait(async {
+            ManagerProxy::new(self.inner())
+                .await?
+                .get_session(session_id)
+                .await
+        })
     }
     fn get_session_by_pid(&self, pid: u32) -> zbus::Result<OwnedObjectPath> {
-        ManagerProxyBlocking::new(self)?.get_session_by_pid(pid)
+        self.wait(async {
+            ManagerProxy::new(self.inner())
+                .await?
+                .get_session_by_pid(pid)
+                .await
+        })
     }
 }
 
@@ -206,10 +210,7 @@ pub const LOGIN_GONE: u8 = 78;
 /// login session cannot be locked, but goes on.
 #[must_use]
 pub fn is_login_gone(err: &zbus::Error) -> bool {
-    let zbus::Error::MethodError(name, ..) = err else {
-        return false;
-    };
-    name.as_str() == "org.freedesktop.login1.NoSuchSession"
+    answered(err).is_some_and(|(name, _)| name == "org.freedesktop.login1.NoSuchSession")
 }
 
 /// The `logind` operations the session daemon performs. Abstracted so the
@@ -341,7 +342,7 @@ impl ZbusLogind {
     /// binary treats that as fatal.
     pub fn connect(xdg_session_id: Option<&str>, pid: u32) -> zbus::Result<Self> {
         let connect = |limit| {
-            let bus = zbus::connection::Builder::system()?;
+            let bus = zbus::connection::Builder::system();
             icedtea_registry::bus::connect(bus, limit)
         };
         Self::with_connections(connect, xdg_session_id, pid)
@@ -369,17 +370,19 @@ impl ZbusLogind {
         self.conn.clone()
     }
 
-    fn manager(&self) -> zbus::Result<ManagerProxyBlocking<'_>> {
+    async fn manager(&self) -> zbus::Result<ManagerProxy<'_>> {
         // To fill the cache takes a call that has no time limit.
-        ManagerProxyBlocking::builder(&self.conn)
+        ManagerProxy::builder(self.conn.inner())
             .cache_properties(CacheProperties::No)
             .build()
+            .await
     }
 
-    fn session(&self) -> zbus::Result<SessionProxyBlocking<'_>> {
-        SessionProxyBlocking::builder(&self.conn)
-            .path(self.session_path.clone())?
+    async fn session(&self) -> zbus::Result<SessionProxy<'_>> {
+        SessionProxy::builder(self.conn.inner())
+            .path(self.session_path.clone())
             .build()
+            .await
     }
 }
 
@@ -390,15 +393,19 @@ impl Logind for ZbusLogind {
 
     fn inhibit(&self, what: &str, why: &str, mode: InhibitMode) -> io::Result<OwnedFd> {
         let fd = self
-            .manager()
-            .map_err(io::Error::other)?
-            .inhibit(what, INHIBIT_WHO, why, mode.as_str())
+            .conn
+            .wait(async {
+                let manager = self.manager().await?;
+                manager.inhibit(what, INHIBIT_WHO, why, mode.as_str()).await
+            })
             .map_err(io::Error::other)?;
         Ok(fd.into())
     }
 
     fn inhibit_delay_max(&self) -> Duration {
-        let max = self.manager().and_then(|it| it.inhibit_delay_max_usec());
+        let max = self
+            .conn
+            .wait(async { self.manager().await?.inhibit_delay_max_usec().await });
         let mut known = self.delay_max.lock().unwrap_or_else(|e| e.into_inner());
         match max {
             Ok(max) => *known = Duration::from_micros(max),
@@ -408,16 +415,14 @@ impl Logind for ZbusLogind {
     }
 
     fn lock(&self) -> io::Result<()> {
-        self.session()
-            .map_err(io::Error::other)?
-            .lock()
+        self.conn
+            .wait(async { self.session().await?.lock().await })
             .map_err(io::Error::other)
     }
 
     fn unlock(&self) -> io::Result<()> {
-        self.session()
-            .map_err(io::Error::other)?
-            .unlock()
+        self.conn
+            .wait(async { self.session().await?.unlock().await })
             .map_err(io::Error::other)
     }
 
@@ -770,7 +775,7 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 };
 
 /// Subscribe to logind's `PrepareForSleep` and this session's `Lock`/`Unlock`
-/// on a dedicated thread (`zbus::block_on`, no tokio), forwarding each to
+/// on a dedicated thread (`icedtea_bus::block_on`, no tokio), forwarding each to
 /// `events`.
 ///
 /// The thread is supervised, not detached into silence: whenever
@@ -813,21 +818,21 @@ fn supervise_signal_loop(
     started: Receiver<()>,
 ) -> ! {
     let look: SharedLook = Arc::new(move |limit| {
-        let bus = zbus::connection::Builder::system()?;
+        let bus = zbus::connection::Builder::system();
         let conn = icedtea_registry::bus::connect(bus, limit)?;
         resolve(&conn).map(|_| ())
     });
     supervise_with(
         SUPERVISE_POLICY,
         || {
-            let bus = zbus::connection::Builder::system()?;
+            let bus = zbus::connection::Builder::system();
             let conn = icedtea_registry::bus::connect(bus, PATIENCE)?;
-            let signals = zbus::block_on(subscribe(conn.clone().into_inner()))?;
+            let signals = icedtea_bus::block_on(subscribe(conn.clone().into_inner()))?;
             look_for_login(&look, &events);
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());
             let _ = started.recv();
-            zbus::block_on(dispatch(signals, &session_path, &*events));
+            icedtea_bus::block_on(dispatch(signals, &session_path, &*events));
             Ok(())
         },
         exit_process,
@@ -956,22 +961,22 @@ async fn subscribe(conn: zbus::Connection) -> zbus::Result<Signals> {
     // from the same well-known sender, so dispatch is by interface/path below.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender(LOGIND_BUS_NAME)?
-        .build();
+        .sender(LOGIND_BUS_NAME)
+        .build()?;
     Signals::subscribe(conn, LOGIND_BUS_NAME, rule, Some(PATIENCE)).await
 }
 
 async fn dispatch(signals: Signals, session_path: &OwnedObjectPath, events: &dyn LogindEvents) {
     let ask = |logind: &str| {
-        Message::method_call(MANAGER_PATH, "Get")?
-            .destination(logind.to_string())?
-            .interface("org.freedesktop.DBus.Properties")?
+        Message::method_call(MANAGER_PATH, "Get")
+            .destination(logind.to_string())
+            .interface("org.freedesktop.DBus.Properties")
             .build(&(MANAGER_IFACE, "PreparingForSleep"))
     };
     let hear = |heard: Heard<'_>| match heard {
         Heard::Signal(signal) => tell(signal, session_path, events),
         Heard::Answer(answer) => {
-            let is_near = answer.body().deserialize::<OwnedValue>();
+            let is_near = answer.body().deserialize::<OwnedVariant>();
             let is_near = is_near.ok().and_then(|it| bool::try_from(it).ok());
             is_near
                 .inspect(|is_near| events.sleep_is_near(*is_near))
@@ -1025,8 +1030,9 @@ mod tests {
         }
         let method_error = |name: &'static str| {
             let call = zbus::message::Message::method_call("/", "GetSession");
-            let call = call.and_then(|call| call.build(&())).expect("a message");
-            zbus::Error::MethodError(name.try_into().expect("a name"), None, call)
+            let call = call.build(&()).expect("a message");
+            let answer = zbus::message::Message::error(&call.header(), name).build(&());
+            zbus::Error::from(answer.expect("a message"))
         };
         let (long, short) = (PATIENCE, LOGIND_CALL_TIMEOUT);
         for (takes, is_gone, asks) in [

@@ -211,7 +211,7 @@ impl SettingsDriver {
     /// `icedtea_settings::compositor_reload::ReloadClient::new` (used by the
     /// production reload worker, `ipc::reload::spawn_worker_on_bus(.., None)`)
     /// resolves `$DBUS_SESSION_BUS_ADDRESS` through
-    /// `zbus::blocking::Connection::session()` — that env var is the *only*
+    /// `icedtea_bus::Connection::session()` — that env var is the *only*
     /// knob it reads, so pointing the child's own copy of it at an isolated
     /// bus (never the developer's live session bus) is what lets a gate
     /// observe the real binary's `ReloadConfig` call land on a test-owned

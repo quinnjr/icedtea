@@ -8,6 +8,8 @@ cd ~/icedtea-wm
 # rsync keeps the host's file times. With a branch whose files are older than the
 # last build cargo would keep the old binaries, so another revision counts as new.
 if ! grep -qxF "rev=${ICEDTEA_BUILD_REV:-unknown}" /etc/icedtea/BUILD_INFO 2>/dev/null; then
+  # Until this build is through nothing is known of what is in target/.
+  sudo rm -f /etc/icedtea/BUILD_INFO
   find . -path ./target -prune -o -type f -exec touch {} +
 fi
 cargo build --release

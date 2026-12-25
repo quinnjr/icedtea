@@ -2,7 +2,7 @@
 //!
 //! Values cross the bus as `(y tag, ay payload)` using the canonical codec in
 //! [`crate::value`] — one codec for disk and wire. (The design spec sketched a
-//! `zvariant` variant payload; the tag stays on the wire so a generic client
+//! `zbus` variant payload; the tag stays on the wire so a generic client
 //! can still tell a key's type, and the payload is the same bytes the store
 //! holds, which removes a whole second encoding to keep honest.)
 //!
@@ -15,7 +15,7 @@
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
-use zbus::blocking::Connection;
+use icedtea_bus::Connection;
 use zbus::interface;
 
 use crate::error::RegistryError;
@@ -251,7 +251,12 @@ impl RegistryIface {
 pub fn is_served() -> zbus::Result<bool> {
     let conn = Connection::session()?;
     let name = zbus::names::BusName::try_from(REGISTRY_BUS_NAME)?;
-    Ok(zbus::blocking::fdo::DBusProxy::new(&conn)?.name_has_owner(name)?)
+    Ok(conn.wait(async {
+        zbus::fdo::DBusProxy::new(conn.inner())
+            .await?
+            .name_has_owner(name)
+            .await
+    })?)
 }
 
 /// Register the interface, claim [`REGISTRY_BUS_NAME`], and start the emitter
@@ -267,20 +272,17 @@ pub fn spawn(
     };
     // `serve_at`, not `object_server().at()`: calls that came right after the name
     // was claimed could get lost with that, and their callers wait for ever.
-    let conn = zbus::blocking::connection::Builder::session()
-        .and_then(|builder| builder.serve_at(REGISTRY_PATH, iface))
-        .and_then(|builder| builder.build())
-        .map_err(SpawnError::Bus)?;
+    let conn =
+        icedtea_bus::connect(zbus::connection::Builder::session().serve_at(REGISTRY_PATH, iface))
+            .map_err(SpawnError::Bus)?;
 
     let name_taken = || {
         SpawnError::NameTaken(format!(
             "another registry daemon already owns {REGISTRY_BUS_NAME}"
         ))
     };
-    match conn.request_name_with_flags(
-        REGISTRY_BUS_NAME,
-        zbus::fdo::RequestNameFlags::DoNotQueue.into(),
-    ) {
+    match conn.request_name_with_flags(REGISTRY_BUS_NAME, zbus::fdo::RequestNameFlags::DO_NOT_QUEUE)
+    {
         Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {}
         Ok(_) => return Err(name_taken()),
         Err(zbus::Error::NameTaken) => return Err(name_taken()),

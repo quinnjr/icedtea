@@ -13,7 +13,7 @@ use icedtea_contract::notifications::MAX_ICON_SIDE;
 use icedtea_contract::pixels::ImageData;
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use zbus::zvariant::{Signature, Type, Value};
+use zbus::{Signature, Type};
 
 /// The hints this daemon knows, of the notification spec's every version.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub struct Hints {
 
 impl Type for Hints {
     const SIGNATURE: &'static Signature =
-        <std::collections::HashMap<String, Value<'static>> as Type>::SIGNATURE;
+        <std::collections::HashMap<String, zbus::Variant<'static>> as Type>::SIGNATURE;
 }
 
 impl<'de> Deserialize<'de> for Hints {
@@ -157,16 +157,17 @@ impl<'de> Deserialize<'de> for Hint<'de> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use zbus::zvariant::{LE, serialized::Context, to_bytes};
+    use zbus::Variant;
+    use zbus::wire::{LE, serialized::Context, to_bytes};
 
-    fn read(hints: &[(&str, Value<'_>)]) -> Hints {
-        let sent: HashMap<&str, &Value<'_>> = hints.iter().map(|(k, v)| (*k, v)).collect();
-        let message = to_bytes(Context::new_dbus(LE, 0), &sent).expect("serializes");
+    fn read(hints: &[(&str, Variant<'_>)]) -> Hints {
+        let sent: HashMap<&str, &Variant<'_>> = hints.iter().map(|(k, v)| (*k, v)).collect();
+        let message = to_bytes(Context::new(LE, 0), &sent).expect("serializes");
         message.deserialize().expect("whatever they hold").0
     }
 
-    fn image(level: u8, bits: i32) -> Value<'static> {
-        Value::from((1i32, 1i32, 3i32, false, bits, 3i32, vec![level; 3]))
+    fn image(level: u8, bits: i32) -> Variant<'static> {
+        Variant::from((1i32, 1i32, 3i32, false, bits, 3i32, vec![level; 3]))
     }
 
     fn grey(level: u8) -> Option<Pixels> {
@@ -208,13 +209,13 @@ mod tests {
     /// nothing.
     #[test]
     fn a_number_is_read_at_any_width() {
-        for critical in [Value::from(2i64), Value::from(2u64)] {
+        for critical in [Variant::from(2i64), Variant::from(2u64)] {
             assert_eq!(read(&[("urgency", critical)]).urgency, Some(2));
         }
-        for set in [Value::from(1i64), Value::from(u64::MAX)] {
+        for set in [Variant::from(1i64), Variant::from(u64::MAX)] {
             assert!(read(&[("transient", set)]).transient);
         }
-        for out_of_range in [Value::from(-1i64), Value::from(u64::MAX)] {
+        for out_of_range in [Variant::from(-1i64), Variant::from(u64::MAX)] {
             let hints = read(&[("urgency", out_of_range), ("category", "im".into())]);
             assert_eq!(hints.urgency, None);
             assert_eq!(hints.category.as_deref(), Some("im"));
@@ -226,17 +227,17 @@ mod tests {
     /// Mutation check: have `Hint::Other` leave its value unread.
     #[test]
     fn unknown_and_mistyped_hints_are_passed_over() {
-        let nested: HashMap<&str, Value<'_>> = HashMap::from([
-            ("list", Value::from(vec!["a", "b"])),
-            ("pair", Value::from((1u8, 2.5f64))),
-            ("none", Value::from(Vec::<u64>::new())),
+        let nested: HashMap<&str, Variant<'_>> = HashMap::from([
+            ("list", Variant::from(vec!["a", "b"])),
+            ("pair", Variant::from((1u8, 2.5f64))),
+            ("none", Variant::from(Vec::<u64>::new())),
         ]);
         let sent = |name| {
             read(&[
-                (name, Value::from(nested.clone())),
-                ("x-variant", Value::Value(Box::new("inside".into()))),
+                (name, Variant::from(nested.clone())),
+                ("x-variant", Variant::Variant(Box::new("inside".into()))),
                 ("x-double", 1.5f64.into()),
-                ("x-bytes", Value::from(vec![7u8; 1000])),
+                ("x-bytes", Variant::from(vec![7u8; 1000])),
                 ("urgency", "very".into()),
                 ("image-data", "not an image".into()),
                 ("image-path", 7u32.into()),

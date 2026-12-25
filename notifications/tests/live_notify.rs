@@ -22,9 +22,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use icedtea_bus::Connection;
 use icedtea_contract::{NOTIF_BUS_NAME, NOTIF_PATH, Notification, NotificationKey};
-use zbus::blocking::Connection;
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 const ICEDTEA_IFACE: &str = "org.icedtea.Notifications";
 /// How long to wait for the subprocess daemon to boot and claim the bus name.
@@ -107,20 +107,17 @@ fn wait_for_name_owner(conn: &Connection, name: &str, timeout: Duration) -> bool
 /// delivery against when it happens to start listening.
 fn subscribe<T>(iface: &str, member: &'static str) -> mpsc::Receiver<T>
 where
-    T: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type + Send + 'static,
+    T: for<'de> serde::Deserialize<'de> + zbus::Type + Send + 'static,
 {
     let conn = Connection::session().expect("session bus for signal subscription");
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(iface)
-        .expect("interface")
         .path(NOTIF_PATH)
-        .expect("path")
         .member(member)
-        .expect("member")
-        .build();
-    let iter =
-        zbus::blocking::MessageIterator::for_match_rule(rule, &conn, None).expect("subscribe");
+        .build()
+        .expect("member");
+    let iter = icedtea_bus::MessageIterator::for_match_rule(rule, &conn, None).expect("subscribe");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for msg in iter.flatten() {
@@ -140,15 +137,15 @@ fn try_call<A>(
     args: &A,
 ) -> zbus::Result<zbus::Message>
 where
-    A: serde::Serialize + zbus::zvariant::DynamicType,
+    A: serde::Serialize + zbus::DynamicType,
 {
     conn.call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, args)
 }
 
 fn call<A, R>(conn: &Connection, iface: &str, member: &str, args: &A) -> R
 where
-    A: serde::Serialize + zbus::zvariant::DynamicType,
-    R: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type,
+    A: serde::Serialize + zbus::DynamicType,
+    R: for<'de> serde::Deserialize<'de> + zbus::Type,
 {
     try_call(conn, iface, member, args)
         .unwrap_or_else(|err| panic!("{member} call failed: {err}"))
@@ -160,7 +157,7 @@ where
 /// A call of the icedtea interface that answers nothing.
 fn tell<A>(conn: &Connection, member: &str, args: &A)
 where
-    A: serde::Serialize + zbus::zvariant::DynamicType,
+    A: serde::Serialize + zbus::DynamicType,
 {
     try_call(conn, ICEDTEA_IFACE, member, args)
         .unwrap_or_else(|err| panic!("{member} call failed: {err}"));
@@ -174,10 +171,10 @@ fn close(conn: &Connection, id: u32) -> zbus::Result<zbus::Message> {
 fn notify(
     conn: &Connection,
     replaces_id: u32,
-    hints: &[(&str, Value<'_>)],
+    hints: &[(&str, Variant<'_>)],
     expire_timeout: i32,
 ) -> u32 {
-    let hints: HashMap<&str, &Value<'_>> = hints.iter().map(|(k, v)| (*k, v)).collect();
+    let hints: HashMap<&str, &Variant<'_>> = hints.iter().map(|(k, v)| (*k, v)).collect();
     let actions = ["default", "Open"].as_slice();
     call(
         conn,
@@ -229,7 +226,7 @@ fn closed(signals: &mpsc::Receiver<(u32, u32)>, id: u32, timeout: Duration) -> O
     })
 }
 
-const CRITICAL: (&str, Value<'static>) = ("urgency", Value::U8(2));
+const CRITICAL: (&str, Variant<'static>) = ("urgency", Variant::U8(2));
 
 #[test]
 fn full_notify_lifecycle_over_the_real_bus() {
@@ -307,13 +304,13 @@ fn full_notify_lifecycle_over_the_real_bus() {
     let (w, h, stride, alpha, bits, channels) = screenshot;
     let pixels = vec![0x40u8; 3600 * 1000];
     let hints = [
-        ("transient", Value::I32(1)),
+        ("transient", Variant::I32(1)),
         ("category", "im".into()),
-        ("x-unknown", Value::from(vec![("a", 1u64)])),
+        ("x-unknown", Variant::from(vec![("a", 1u64)])),
         ("image_path", "/some/file.png".into()),
         (
             "icon_data",
-            Value::from((w, h, stride, alpha, bits, channels, pixels)),
+            Variant::from((w, h, stride, alpha, bits, channels, pixels)),
         ),
     ];
     let id = notify(&conn, 0, &hints, -1);

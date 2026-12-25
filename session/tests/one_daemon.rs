@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zbus::blocking::Connection;
-use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue};
+use icedtea_bus::Connection;
+use zbus::{OwnedFd, OwnedObjectPath, OwnedVariant};
 
 mod support;
 
@@ -94,7 +94,7 @@ impl Notifications {
         summary: &str,
         body: &str,
         _actions: Vec<String>,
-        _hints: std::collections::HashMap<String, OwnedValue>,
+        _hints: std::collections::HashMap<String, OwnedVariant>,
         _timeout: i32,
     ) -> u32 {
         self.1.lock().expect("lock").push(body.to_string());
@@ -121,7 +121,7 @@ impl Slow {
         summary: &str,
         body: &str,
         actions: Vec<String>,
-        hints: std::collections::HashMap<String, OwnedValue>,
+        hints: std::collections::HashMap<String, OwnedVariant>,
         timeout: i32,
     ) -> u32 {
         std::thread::sleep(Duration::from_secs(1));
@@ -201,11 +201,12 @@ impl Login {
     fn new() -> Option<Self> {
         let bus = spawn()?;
         let inhibited = Logind::default();
-        let conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .and_then(|builder| builder.serve_at(LOGIND_PATH, inhibited.clone()))
-            .and_then(|builder| builder.name("org.freedesktop.login1"))
-            .and_then(|builder| builder.build())
-            .expect("a fake logind");
+        let conn = icedtea_bus::connect(
+            zbus::connection::Builder::address(bus.address.as_str())
+                .serve_at(LOGIND_PATH, inhibited.clone())
+                .name("org.freedesktop.login1"),
+        )
+        .expect("a fake logind");
         Some(Self {
             bus,
             conn,
@@ -297,7 +298,7 @@ impl Login {
     fn notifications(&self) -> Notifications {
         let told = Notifications::default();
         let path = "/org/freedesktop/Notifications";
-        let served = self.conn.object_server().at(path, told.clone());
+        let served = self.conn.serve_at(path, told.clone());
         assert!(served.expect("serve"));
         self.conn
             .request_name("org.freedesktop.Notifications")
@@ -459,9 +460,8 @@ fn a_slow_bus_is_waited_for() {
         .conn
         .call_method(name, path, interface, "Suspend", &until);
     // The logind here cannot, but it was asked.
-    let Err(zbus::Error::MethodError(error, text, _)) = called else {
-        panic!("{called:?}");
-    };
+    let called = called.expect_err("it cannot");
+    let (error, text) = icedtea_bus::answered(&called).expect("an answer");
     assert_eq!(
         error.as_str(),
         "org.freedesktop.DBus.Error.Failed",
@@ -487,7 +487,7 @@ fn the_command_waits_for_what_becomes_of_it() {
         return;
     };
     use icedtea_session::service::{SESSION_BUS_NAME, SESSION_PATH as PATH};
-    let served = login.conn.object_server().at(PATH, Slow);
+    let served = login.conn.serve_at(PATH, Slow);
     assert!(served.expect("serve"));
     login.conn.request_name(SESSION_BUS_NAME).expect("the name");
     let status = login.command(Stdio::null()).arg("suspend").status();
@@ -503,10 +503,11 @@ fn a_registry_that_hangs_is_told_of() {
         return;
     };
     let told = login.notifications();
-    let _hung = zbus::blocking::connection::Builder::address(login.bus.address.as_str())
-        .and_then(|builder| builder.name(icedtea_registry::REGISTRY_BUS_NAME))
-        .and_then(|builder| builder.build())
-        .expect("one that takes calls and answers none");
+    let _hung = icedtea_bus::connect(
+        zbus::connection::Builder::address(login.bus.address.as_str())
+            .name(icedtea_registry::REGISTRY_BUS_NAME),
+    )
+    .expect("one that takes calls and answers none");
     let mut daemon = login.command(Stdio::null());
     daemon.env_remove("ICEDTEA_REGISTRY_DB");
     let _daemon = Daemon(daemon.spawn().expect("the daemon"));
@@ -531,9 +532,10 @@ fn a_program_that_takes_the_name_does_not_end_the_locking() {
     });
     assert!(daemon.0.try_wait().expect("wait").is_none(), "it ended");
     login.conn.release_name(name).expect("release");
-    let bus = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+    let bus =
+        icedtea_bus::block_on(zbus::fdo::DBusProxy::new(login.conn.inner())).expect("the bus");
     wait_for("owner of the name", || {
-        bus.name_has_owner(name.try_into().expect("a name"))
+        icedtea_bus::block_on(bus.name_has_owner(name.try_into().expect("a name")))
             .expect("an answer")
     });
 }
@@ -558,9 +560,11 @@ fn a_daemon_that_lost_what_it_is_asked_by_ends() {
                 *sink.lock().expect("lock") = conn.try_clone().ok();
             }
         });
-        let names = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+        let names =
+            icedtea_bus::block_on(zbus::fdo::DBusProxy::new(login.conn.inner())).expect("the bus");
         let name = icedtea_session::service::SESSION_BUS_NAME;
-        let has_name = || names.name_has_owner(name.try_into().expect("a name"));
+        let has_name =
+            || icedtea_bus::block_on(names.name_has_owner(name.try_into().expect("a name")));
         wait_for("name", || has_name().expect("an answer"));
         wait_for(sent, || found.lock().expect("lock").is_some());
         std::thread::sleep(Duration::from_millis(300));
@@ -595,9 +599,10 @@ fn a_name_that_is_free_by_now_is_taken_at_once() {
         }
     });
     wait_for("question", || released.lock().expect("lock").is_some());
-    let bus = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+    let bus =
+        icedtea_bus::block_on(zbus::fdo::DBusProxy::new(login.conn.inner())).expect("the bus");
     wait_for("owner of the name", || {
-        bus.name_has_owner(name.try_into().expect("a name"))
+        icedtea_bus::block_on(bus.name_has_owner(name.try_into().expect("a name")))
             .expect("an answer")
     });
     let took = released.lock().expect("lock").expect("a time").elapsed();
@@ -634,20 +639,21 @@ fn that_there_is_no_locker_is_told_once() {
         return;
     };
     let told = login.notifications();
-    let server = login.conn.object_server();
+    let server = &login.conn;
     let path = icedtea_contract::COMPOSITOR_PATH;
-    assert!(server.at(path, Open).expect("serve"));
-    assert!(server.at(SESSION_PATH, LoginSession).expect("serve"));
+    assert!(server.serve_at(path, Open).expect("serve"));
+    assert!(server.serve_at(SESSION_PATH, LoginSession).expect("serve"));
     let name = icedtea_contract::COMPOSITOR_BUS_NAME;
     login.conn.request_name(name).expect("a name");
     let owner = login.conn.unique_name().expect("a name");
     let notice = login.dir.path().join("icedtea-session-notice");
     std::fs::write(&notice, format!("{owner} 5")).expect("write");
     let _daemon = login.start();
-    let bus = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+    let bus =
+        icedtea_bus::block_on(zbus::fdo::DBusProxy::new(login.conn.inner())).expect("the bus");
     let name = icedtea_session::service::SESSION_BUS_NAME;
     wait_for("daemon", || {
-        let owner = bus.name_has_owner(name.try_into().expect("a name"));
+        let owner = icedtea_bus::block_on(bus.name_has_owner(name.try_into().expect("a name")));
         owner.expect("an answer")
     });
     let mut lock = login.command(Stdio::null());
@@ -876,10 +882,10 @@ fn lose(row: Logout) {
         return;
     };
     let path = |unit: &str| format!("/org/freedesktop/systemd1/unit/icedtea_2d{unit}");
-    let server = login.conn.object_server();
-    let served = server.at(path("session_2etarget"), Unit("active"));
+    let server = &login.conn;
+    let served = server.serve_at(path("session_2etarget"), Unit("active"));
     assert!(served.expect("serve"));
-    let served = server.at(path("compositor_2eservice"), Service("signal"));
+    let served = server.serve_at(path("compositor_2eservice"), Service("signal"));
     assert!(served.expect("serve"));
     let named = login.conn.request_name("org.freedesktop.systemd1");
     named.expect("a systemd");
@@ -891,11 +897,12 @@ fn lose(row: Logout) {
             answers,
             is_silent,
         };
-        zbus::blocking::connection::Builder::address(login.bus.address.as_str())
-            .and_then(|builder| builder.serve_at(icedtea_contract::COMPOSITOR_PATH, crashes))
-            .and_then(|builder| builder.name(icedtea_contract::COMPOSITOR_BUS_NAME))
-            .and_then(|builder| builder.build())
-            .expect("a compositor")
+        icedtea_bus::connect(
+            zbus::connection::Builder::address(login.bus.address.as_str())
+                .serve_at(icedtea_contract::COMPOSITOR_PATH, crashes)
+                .name(icedtea_contract::COMPOSITOR_BUS_NAME),
+        )
+        .expect("a compositor")
     };
     let first = compositor(row.asker == Asker::Answered, false);
     let mut daemon = Some(login.start());
@@ -933,7 +940,7 @@ fn lose(row: Logout) {
     }
     let told = (row.asker == Asker::Waits).then(|| {
         let (told, path) = (Notifications::default(), "/org/freedesktop/Notifications");
-        assert!(server.at(path, Slow(told.clone())).expect("serve"));
+        assert!(server.serve_at(path, Slow(told.clone())).expect("serve"));
         let named = login.conn.request_name("org.freedesktop.Notifications");
         named.expect("the notifications");
         told
@@ -1008,10 +1015,11 @@ fn a_lock_that_is_asked_for_at_once_is_not_lost() {
     // The first is for calls, which have a limit.
     let slow = Duration::from_millis(500);
     let _daemon = login.start_with_slow("DBUS_SYSTEM_BUS_ADDRESS", 1, slow);
-    let bus = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+    let bus =
+        icedtea_bus::block_on(zbus::fdo::DBusProxy::new(login.conn.inner())).expect("the bus");
     let name = icedtea_session::service::SESSION_BUS_NAME;
     wait_for("daemon", || {
-        let owner = bus.name_has_owner(name.try_into().expect("a name"));
+        let owner = icedtea_bus::block_on(bus.name_has_owner(name.try_into().expect("a name")));
         owner.expect("an answer")
     });
     let session = "org.freedesktop.login1.Session";
@@ -1035,13 +1043,14 @@ fn a_notification_daemon_that_hangs_is_not_waited_for() {
         eprintln!("{SKIP_MARKER} no dbus-daemon");
         return;
     };
-    let hung = zbus::blocking::connection::Builder::address(login.bus.address.as_str())
-        .and_then(|builder| builder.name("org.freedesktop.Notifications"))
-        .and_then(|builder| builder.build())
-        .expect("one that takes calls and answers none");
+    let hung = icedtea_bus::connect(
+        zbus::connection::Builder::address(login.bus.address.as_str())
+            .name("org.freedesktop.Notifications"),
+    )
+    .expect("one that takes calls and answers none");
     let calls = Arc::new(Mutex::new(Vec::new()));
     let (heard, taken) = (
-        zbus::blocking::MessageIterator::from(&hung),
+        icedtea_bus::MessageIterator::from(&hung),
         Arc::clone(&calls),
     );
     std::thread::spawn(move || {
@@ -1191,16 +1200,10 @@ fn a_lock_takes_back_what_an_earlier_request_has_said() {
     let is_locked = Arc::new(AtomicBool::new(true));
     let closed = Arc::new(Mutex::new(Vec::new()));
     let path = "/org/freedesktop/Notifications";
-    let served = login
-        .conn
-        .object_server()
-        .at(path, Closes(Arc::clone(&closed)));
+    let served = login.conn.serve_at(path, Closes(Arc::clone(&closed)));
     assert!(served.expect("serve"));
     let path = icedtea_contract::COMPOSITOR_PATH;
-    let served = login
-        .conn
-        .object_server()
-        .at(path, Locking(Arc::clone(&is_locked)));
+    let served = login.conn.serve_at(path, Locking(Arc::clone(&is_locked)));
     assert!(served.expect("serve"));
     for name in [
         "org.freedesktop.Notifications",

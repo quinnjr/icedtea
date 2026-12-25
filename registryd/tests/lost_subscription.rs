@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use icedtea_registry::{Registry, Store};
 use icedtea_registry_schema::{power, schema};
-use zbus::blocking::connection::Builder;
 
 /// Changes are heard of again once that is possible, and not to be able to is told.
 // Mutation check: have `watch` return without having subscribed.
@@ -25,7 +24,7 @@ fn a_subscription_that_fails_is_tried_again() {
         if is_gone.swap(true, Ordering::SeqCst) {
             return Err(zbus::Error::Failure("no more connections".to_string()));
         }
-        Builder::address(address.as_str())?.build()
+        icedtea_bus::connect(zbus::connection::Builder::address(address.as_str()))
     })
     .expect("a registry");
     let connect = || {
@@ -73,10 +72,11 @@ fn a_watch_that_is_dropped_is_made_again() {
         return;
     };
     let address = bus.address.clone();
-    let daemon = Builder::address(address.as_str())
-        .and_then(|bus| bus.name(icedtea_registry::REGISTRY_BUS_NAME))
-        .and_then(|bus| bus.build())
-        .expect("the name");
+    let daemon = icedtea_bus::connect(
+        zbus::connection::Builder::address(address.as_str())
+            .name(icedtea_registry::REGISTRY_BUS_NAME),
+    )
+    .expect("the name");
     let log = warnings();
     let (opened, connections) = mpsc::channel();
     let tries = Arc::new(AtomicUsize::new(0));
@@ -86,7 +86,7 @@ fn a_watch_that_is_dropped_is_made_again() {
         if [2, 3].contains(&count.fetch_add(1, Ordering::SeqCst)) {
             return Err(zbus::Error::Failure("no more connections".to_string()));
         }
-        let conn = Builder::address(address.as_str())?.build()?;
+        let conn = icedtea_bus::connect(zbus::connection::Builder::address(address.as_str()))?;
         let _ = opened.send(conn.clone());
         Ok(conn)
     })
@@ -158,11 +158,12 @@ fn a_connection_for_calls_that_is_dropped_is_made_again() {
         return;
     };
     let address = bus.address.clone();
-    let _daemon = Builder::address(address.as_str())
-        .and_then(|bus| bus.serve_at(icedtea_registry::REGISTRY_PATH, Counts(0)))
-        .and_then(|bus| bus.name(icedtea_registry::REGISTRY_BUS_NAME))
-        .and_then(|bus| bus.build())
-        .expect("a daemon");
+    let _daemon = icedtea_bus::connect(
+        zbus::connection::Builder::address(address.as_str())
+            .serve_at(icedtea_registry::REGISTRY_PATH, Counts(0))
+            .name(icedtea_registry::REGISTRY_BUS_NAME),
+    )
+    .expect("a daemon");
     let (opened, connections) = mpsc::channel();
     let tries = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&tries);
@@ -170,7 +171,7 @@ fn a_connection_for_calls_that_is_dropped_is_made_again() {
         if count.fetch_add(1, Ordering::SeqCst) == 1 {
             return Err(zbus::Error::Failure("no more connections".to_string()));
         }
-        let conn = Builder::address(address.as_str())?.build()?;
+        let conn = icedtea_bus::connect(zbus::connection::Builder::address(address.as_str()))?;
         let _ = opened.send(conn.clone());
         Ok(conn)
     })

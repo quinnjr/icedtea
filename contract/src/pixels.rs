@@ -2,7 +2,7 @@
 //! the shell, and the one place an image is made smaller.
 
 use serde::{Deserialize, Serialize};
-use zvariant::Type;
+use zbus::Type;
 
 /// Rows of 8-bit RGBA, straight (not premultiplied) alpha, with nothing in
 /// between. One read off the bus may claim any size: [`Pixels::fit`] checks.

@@ -1,14 +1,14 @@
 use serde::{Deserialize, Serialize};
-use zvariant::Type;
+use zbus::Type;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Type,
 )]
-#[zvariant(signature = "u")]
+#[zbus(signature = "u")]
 pub struct WindowId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
-#[zvariant(signature = "(iiii)")]
+#[zbus(signature = "(iiii)")]
 pub struct Rectangle {
     pub x: i32,
     pub y: i32,
@@ -187,13 +187,13 @@ mod tests {
     /// Review finding M4: the Plan-3 shell is not Rust and must marshal
     /// these signatures explicitly, so the wire encoding is part of the
     /// contract, not an implementation detail. Nothing used to fail if the
-    /// `option-as-array` feature were dropped from `zvariant` in
+    /// `option-as-array` feature were dropped from `zbus` in
     /// `contract/Cargo.toml` -- the round-trip tests below still pass while
     /// the wire format silently changes from `as`/`au`/`ab` to a
     /// variant-based `Option` encoding. These assertions lock it.
     #[test]
     fn wire_signatures_are_locked() {
-        use zvariant::Type;
+        use zbus::Type;
         assert_eq!(
             WindowUpdate::SIGNATURE.to_string(),
             "(asa(iiii)auabababababab)"
@@ -283,10 +283,10 @@ mod tests {
     }
 
     #[test]
-    fn window_info_zvariant_round_trip() {
+    fn window_info_wire_round_trip() {
         let w = sample_window();
-        let ctxt = zvariant::serialized::Context::new_dbus(zvariant::LE, 0);
-        let encoded = zvariant::to_bytes(ctxt, &w).unwrap();
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::LE, 0);
+        let encoded = zbus::wire::to_bytes(ctxt, &w).unwrap();
         let decoded: WindowInfo = encoded.deserialize().unwrap().0;
         assert_eq!(w, decoded);
     }
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn window_update_option_round_trip() {
-        let ctxt = zvariant::serialized::Context::new_dbus(zvariant::LE, 0);
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::LE, 0);
         let some = WindowUpdate {
             title: Some("New title".into()),
             geometry: Some(Rectangle {
@@ -323,21 +323,21 @@ mod tests {
         let none = WindowUpdate::default();
 
         for update in [&some, &none] {
-            let encoded = zvariant::to_bytes(ctxt, update).unwrap();
+            let encoded = zbus::wire::to_bytes(ctxt, update).unwrap();
             let decoded: WindowUpdate = encoded.deserialize().unwrap().0;
             assert_eq!(update, &decoded);
         }
 
         // option-as-array encodes None as a 0-length array: in the all-None
         // WindowUpdate the first field (`title`, an `as`) is an empty array.
-        let none_bytes = zvariant::to_bytes(ctxt, &none).unwrap();
+        let none_bytes = zbus::wire::to_bytes(ctxt, &none).unwrap();
         assert_eq!(&none_bytes[..4], &[0, 0, 0, 0]);
         // A bare Option<u32> is `au`: None is only the 4-byte length prefix.
-        let empty = zvariant::to_bytes(ctxt, &None::<u32>).unwrap();
+        let empty = zbus::wire::to_bytes(ctxt, &None::<u32>).unwrap();
         assert_eq!(empty.len(), 4);
         assert!(empty.iter().all(|b| *b == 0));
         // Some(7) adds one u32 element: 4-byte length + 4-byte value.
-        let filled = zvariant::to_bytes(ctxt, &Some(7u32)).unwrap();
+        let filled = zbus::wire::to_bytes(ctxt, &Some(7u32)).unwrap();
         assert_eq!(filled.len(), 8);
     }
 }

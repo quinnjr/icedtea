@@ -2,7 +2,7 @@
 //!
 //! The session daemon reads the compositor's lock state through [`WmClient`], so
 //! that is unit-testable with [`RecordingWm`] and no session bus. [`ZbusWmClient`] is the production
-//! adapter over `zbus::blocking::Connection::session()`, mirroring
+//! adapter over `icedtea_bus::Connection::session()`, mirroring
 //! `shell/src/compositor_client.rs`'s `CompositorProxy`.
 
 use icedtea_contract::LockScreenState;
@@ -11,14 +11,14 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use icedtea_bus::{Connection, answered};
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
 use icedtea_registry::bus::PATIENCE;
 use icedtea_registry::signals::{Heard, Signals};
 use zbus::Message;
-use zbus::blocking::Connection;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 /// First delay between lock-change re-subscription attempts.
 const LOCK_CHANGED_BACKOFF: Duration = Duration::from_millis(500);
@@ -220,7 +220,7 @@ impl ZbusWmClient {
     /// made through it. `Err` if the bus is unavailable.
     pub fn new() -> zbus::Result<Self> {
         Self::with_connections(|| {
-            let bus = zbus::connection::Builder::session()?;
+            let bus = zbus::connection::Builder::session();
             icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)
         })
     }
@@ -274,8 +274,8 @@ impl ZbusWmClient {
             &get,
         );
         let version = match reply {
-            Ok(reply) => reply.body().deserialize::<OwnedValue>()?,
-            Err(zbus::Error::MethodError(name, ..)) if is_without_property(&name) => {
+            Ok(reply) => reply.body().deserialize::<OwnedVariant>()?,
+            Err(err) if answered(&err).is_some_and(|(name, _)| is_without_property(&name)) => {
                 return Ok(None);
             }
             Err(err) => return Err(err),
@@ -437,7 +437,7 @@ fn supervise_lock_changed_loop(
     let mut backoff = LOCK_CHANGED_BACKOFF;
     loop {
         let ended = connect().and_then(|conn| {
-            zbus::block_on(run_lock_changed_loop_on(
+            icedtea_bus::block_on(run_lock_changed_loop_on(
                 conn.into_inner(),
                 on_look,
                 on_change,
@@ -474,16 +474,16 @@ pub async fn run_lock_changed_loop_on(
 ) -> zbus::Result<()> {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender(COMPOSITOR_BUS_NAME)?
-        .interface(COMPOSITOR_IFACE)?
-        .path(COMPOSITOR_PATH)?
-        .member(SESSION_LOCK_CHANGED_MEMBER)?
-        .build();
+        .sender(COMPOSITOR_BUS_NAME)
+        .interface(COMPOSITOR_IFACE)
+        .path(COMPOSITOR_PATH)
+        .member(SESSION_LOCK_CHANGED_MEMBER)
+        .build()?;
     let signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, Some(PATIENCE)).await?;
     let ask = |compositor: &str| {
-        Message::method_call(COMPOSITOR_PATH, LOCK_SCREEN_MEMBER)?
-            .destination(compositor.to_string())?
-            .interface(COMPOSITOR_IFACE)?
+        Message::method_call(COMPOSITOR_PATH, LOCK_SCREEN_MEMBER)
+            .destination(compositor.to_string())
+            .interface(COMPOSITOR_IFACE)
             .build(&())
     };
     let hear = |heard: Heard<'_>| match heard {
