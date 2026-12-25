@@ -84,6 +84,7 @@
    looks like a button. */
 #popover {
     background-color: @raised_bg;
+    border: 1px solid @line;
 }
 
 #history button {

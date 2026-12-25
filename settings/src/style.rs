@@ -139,10 +139,15 @@ mod tests {
     }
 
     /// So can what no page has now, or only while it is pulled past its end.
-    // Mutation check: leave `frame` or `overshoot` out of `controls.css`.
+    // Mutation checks: leave `frame` or `overshoot` out of `controls.css`; give the latter a
+    // background, or a border on another side.
     #[test]
     fn a_frame_and_the_end_of_a_list_are_grey_too() {
+        use icedtea_ui::css::computed::{ComputedStyle, ResolveEnv};
         use icedtea_ui::css::node::Node;
+        use icedtea_ui::css::registry::Prop;
+        use icedtea_ui::css::select::MatchCx;
+        use icedtea_ui::css::value::Rgba;
         for scheme in ColorScheme::ALL {
             let window = Node::with_classes("window", &["background"]);
             let list = Node::new("scrolledwindow");
@@ -150,10 +155,19 @@ mod tests {
             window.append_child(&frame);
             window.append_child(&list);
             frame.append_child(&Node::new("label"));
-            for edge in ["top", "bottom", "left", "right"] {
-                list.append_child(&Node::with_classes("overshoot", &[edge]));
-            }
             let sheet = sheet_in(ThemeEnv::default(), scheme, &Palette::default());
+            // What is under it is still there to be read: it is a line on that side.
+            for (side, edge) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
+                let node = Node::with_classes("overshoot", &[edge]);
+                list.append_child(&node);
+                let env = ResolveEnv::default();
+                let style = ComputedStyle::resolve(&sheet, &node, None, &env, &mut MatchCx::new());
+                assert_eq!(style.get::<Rgba>(Prop::BackgroundColor).a, 0.0, "{edge}");
+                assert!(style.background_layers().is_empty(), "{edge}");
+                let mut line = [0.0; 4];
+                line[side] = 2.0;
+                assert_eq!(style.border_widths(), line, "{edge}");
+            }
             let found = icedtea_ui::legible::complaints(&window, &sheet, &scheme.hues());
             assert!(found.is_empty(), "{scheme:?}: {found:#?}");
         }

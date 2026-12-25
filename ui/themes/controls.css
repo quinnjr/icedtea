@@ -53,10 +53,26 @@ frame,
     border-color: @line;
 }
 
-/* Pulled past its end. */
+/* Pulled past its end: a line there. The node is as deep as the pull, over the rows. */
 scrolledwindow > overshoot {
-    background-color: @control_hover_bg;
+    background-color: transparent;
     background-image: none;
+}
+
+scrolledwindow > overshoot.top {
+    border-top: 2px solid @line;
+}
+
+scrolledwindow > overshoot.bottom {
+    border-bottom: 2px solid @line;
+}
+
+scrolledwindow > overshoot.left {
+    border-left: 2px solid @line;
+}
+
+scrolledwindow > overshoot.right {
+    border-right: 2px solid @line;
 }
 
 /* Buttons are a surface without a border. */
