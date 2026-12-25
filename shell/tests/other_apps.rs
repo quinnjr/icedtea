@@ -147,8 +147,11 @@ fn other_programs_are_told_of_the_mode() {
     // What does not change the look is not told, and nothing is set again.
     let height = icedtea_registry_schema::appearance::BAR_HEIGHT;
     registry.set(height, &Stored::Uint(50)).expect("set");
-    let mut told = heights.iter().skip_while(|height| *height != 50);
-    assert_eq!(told.next(), Some(50), "whoever goes by it is");
+    while heights
+        .recv_timeout(Duration::from_secs(20))
+        .expect("whoever goes by it is")
+        != 50
+    {}
     std::thread::sleep(Duration::from_millis(500));
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
 

@@ -713,7 +713,7 @@ pub fn view(m: &PanelModel) -> View<Msg> {
     }
     end.push(clip_button(m));
 
-    // Each button is as high as the bar: at the edge of the screen it is found without a look.
+    // They make the bar as high as its surface. So is each button: at the edge of the screen it is found without a look.
     let group = |parts: Vec<View<Msg>>| {
         let parts = parts.into_iter().map(|part| part.valign(Align::Fill));
         box_(Orientation::Horizontal, parts).height_request(m.bar_height.get())
@@ -727,7 +727,6 @@ pub fn view(m: &PanelModel) -> View<Msg> {
     // See `bar_width`'s doc comment: a pixel width request is the one
     // mechanism that reaches taffy for a plain (non-`ChildLayout`) bar.
     .width_request(m.bar_width)
-    .height_request(m.bar_height.get())
     .on_pointer_down(|_, _| Msg::BarPressed)
 }
 

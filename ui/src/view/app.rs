@@ -2266,7 +2266,7 @@ impl FocusPlace {
 }
 
 /// Whether typing or an arrow key changes the value that `node` has: it is where a text or a
-/// number is written, or a slider, or in one.
+/// number is written, or a slider.
 fn is_changed_by_keys(node: &Node) -> bool {
     let kinds = [
         Kind::Entry,
@@ -2275,8 +2275,7 @@ fn is_changed_by_keys(node: &Node) -> bool {
         Kind::SpinButton,
         Kind::Scale,
     ];
-    let is_one = |node: &Node| kinds.iter().any(|kind| *node.name() == *kind.css_name());
-    is_one(node) || node.ancestors().any(|around| is_one(&around))
+    kinds.iter().any(|kind| *node.name() == *kind.css_name())
 }
 
 /// Whether `key` presses what has the focus.

@@ -210,6 +210,20 @@ fn the_first_start_takes_over_the_old_settings_once() {
     assert_eq!(desk.stored(BAR_HEIGHT), None);
 }
 
+/// The height that everyone had stored for the bar is not what they chose, and does not change it.
+// Mutation check: leave the height in what is imported.
+#[test]
+fn a_height_of_the_bar_that_nobody_chose_is_not_taken_over() {
+    let Some(desk) = Desk::new() else { return };
+    let mut appearance = icedtea_registry_schema::Config::default().appearance;
+    (appearance.bar_height, appearance.corner_radius) = (42, 5);
+    let json = serde_json::to_string(&appearance).unwrap();
+    old_config(&desk.path("config.redb"), &[("appearance", &json)]);
+    drop(desk.serve(&[]));
+    assert_eq!(desk.stored(CORNER_RADIUS), Some(Value::Uint(5)));
+    assert_eq!(desk.stored(BAR_HEIGHT), None);
+}
+
 /// There is no reason to keep note of what is reset for an import that will not be.
 #[test]
 fn a_registry_without_old_settings_has_a_version_too() {

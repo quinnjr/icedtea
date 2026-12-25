@@ -2116,7 +2116,7 @@ fn the_focus_of_a_widget_that_goes_is_taken_by_the_nearest() {
 /// Nobody chose to write in what the focus gets to by itself: it goes past the fields to what is
 /// further away, and to one of them only where there is nothing else.
 // Mutation checks: do not look for what is safe in `FocusPlace::nearest`; drop a kind of
-// `is_changed_by_keys`; do not look around the node there; leave out the last two wishes.
+// `is_changed_by_keys`; leave out the last two wishes.
 #[test]
 fn the_focus_of_a_widget_that_goes_does_not_land_where_typing_writes() {
     type Field = fn() -> View<String>;

@@ -936,7 +936,7 @@ fn spec_anchors_the_configured_edge_with_an_identical_exclusive_zone() {
 /// A height that is chosen is that of the bar at once, and windows make way for it, and take the
 /// room back.
 // Mutation checks: do not ask the compositor in `frame_hook`; leave the exclusive zone; do not
-// give the bar the height in `view`, or its buttons.
+// give the buttons the height in `view`.
 #[test]
 fn the_bar_is_as_high_as_was_chosen() {
     use icedtea_harness::DbCommand;
