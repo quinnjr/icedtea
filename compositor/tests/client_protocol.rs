@@ -1198,11 +1198,15 @@ fn ssd_is_negotiated_for_a_client_that_defers() {
     client.detach();
 }
 
-/// Where the harness client's grey content begins on the screen.
+/// Where the harness client's grey content begins on the screen. The edges of a title's letters
+/// may be as grey, but no more than that.
 fn shown_at(screen: &mut icedtea_harness::ScreencopyClient) -> Option<(i32, i32)> {
     let frame = screen.capture();
-    let is_grey = |x, y| frame.rgb(x, y).iter().all(|c| c.abs_diff(0x80) <= 2);
     let (width, height) = (frame.width as usize, frame.height as usize);
+    let is_grey = |x: usize, y| {
+        let mut row = x..(x + 16).min(width);
+        row.all(|x| frame.rgb(x, y).iter().all(|c| c.abs_diff(0x80) <= 2))
+    };
     let mut all = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
     let (x, y) = all.find(|(x, y)| is_grey(*x, *y))?;
     Some((x as i32, y as i32))
@@ -2507,7 +2511,9 @@ fn screencopy_of_empty_output_is_the_wallpaper_color() {
     };
 
     let [r, g, b, _a] = icedtea_compositor::render::wallpaper_color(
-        &icedtea_registry_schema::default_config().appearance,
+        &icedtea_registry_schema::default_config()
+            .appearance
+            .with_palette_shown(),
     );
     let expect = |c: f32| (c * 255.0).round() as i32;
     let (er, eg, eb) = (expect(r), expect(g), expect(b));

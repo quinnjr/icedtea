@@ -41,6 +41,7 @@ struct Session {
     conn: Connection,
     /// The unit's `RuntimeDirectory=`.
     unit_dir: tempfile::TempDir,
+    settings: tempfile::TempDir,
 }
 
 impl Session {
@@ -49,12 +50,24 @@ impl Session {
         let conn = zbus::blocking::connection::Builder::address(address.as_str())
             .and_then(|builder| builder.build())
             .expect("connect to the bus");
-        Some(Self {
+        let session = Self {
             _bus: bus,
             address,
             conn,
             unit_dir: tempfile::tempdir().expect("tempdir"),
-        })
+            settings: tempfile::tempdir().expect("tempdir"),
+        };
+        let schema = icedtea_registry_schema::schema();
+        let store = icedtea_registry::store::Store::open(&session.registry(), schema);
+        let color = icedtea_registry::Value::Str("#204060".to_string());
+        let path = icedtea_registry_schema::appearance::PALETTE_BACKGROUND;
+        store.expect("registry").set(path, &color).expect("set");
+        Some(session)
+    }
+
+    /// The settings: the desktop has a color, for [`desktop_shows`].
+    fn registry(&self) -> std::path::PathBuf {
+        self.settings.path().join("registry.redb")
     }
 
     /// Start a compositor, as systemd would after a crash as well, and return it
@@ -71,6 +84,7 @@ impl Session {
 
     fn start_with(&self, set: impl FnOnce(&mut Command)) -> (Killed, String) {
         let mut compositor = command(runtime_dir(), "headless", &self.address);
+        compositor.env("ICEDTEA_REGISTRY_DB", self.registry());
         set(&mut compositor);
         compositor.env("RUNTIME_DIRECTORY", self.unit_dir.path());
         let mut compositor = Killed(compositor.spawn().expect("spawn the compositor"));
@@ -556,7 +570,7 @@ fn only_safe_key_bindings_work_while_locked() {
         let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(tools.join(tool), executable).expect("chmod");
     }
-    let registry = session.unit_dir.path().join("registry.redb");
+    let registry = session.registry();
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
     for (action, key) in [
@@ -620,8 +634,8 @@ fn it_does_not_start_where_it_cannot_record_the_lock() {
     assert_ne!(exit(&mut compositor).code(), Some(0));
 }
 
-/// Whether an output shows any of the desktop, which has colors. The notice and
-/// the lock screen of these tests have none.
+/// Whether an output shows any of the desktop, which has a color
+/// ([`Session::registry`]). The notice and the lock screen of these tests have none.
 fn desktop_shows(socket: &str) -> Vec<bool> {
     let frames = ScreencopyClient::spawn(socket).capture_all();
     frames
@@ -863,7 +877,7 @@ fn an_output_that_the_user_disabled_is_not_powered_on() {
     let Some(session) = Session::new() else {
         return;
     };
-    let registry = session.unit_dir.path().join("registry.redb");
+    let registry = session.registry();
     let disabled = icedtea_registry_schema::displays::DisplayConfig {
         name: "HEADLESS-1".to_string(),
         enabled: false,
@@ -920,7 +934,7 @@ fn login_with_disabled<'a>(
     outputs: u32,
     names: impl IntoIterator<Item = &'a str>,
 ) -> (Killed, String) {
-    let registry = session.unit_dir.path().join("registry.redb");
+    let registry = session.registry();
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
     for name in names {
@@ -983,7 +997,7 @@ fn an_output_that_is_enabled_after_the_login_goes_where_it_was() {
     let Some(session) = Session::new() else {
         return;
     };
-    let registry = session.unit_dir.path().join("registry.redb");
+    let registry = session.registry();
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
     for (name, enabled, y) in [("HEADLESS-1", false, 720), ("HEADLESS-2", true, 0)] {
@@ -1055,7 +1069,7 @@ fn an_output_that_is_disabled_while_it_is_powered_off_stays_off() {
     assert_eq!(enabled(&socket), ["HEADLESS-2"], "by a power request");
     drop(power);
     // The settings are saved on another thread.
-    let registry = session.unit_dir.path().join("registry.redb");
+    let registry = session.registry();
     std::thread::sleep(Duration::from_secs(1));
     session.crash(compositor);
     let schema = icedtea_registry_schema::schema();
@@ -1080,7 +1094,7 @@ fn an_output_that_is_not_as_saved_does_not_undo_what_is_said_of_another() {
     let Some(session) = Session::new() else {
         return;
     };
-    let registry = session.unit_dir.path().join("registry.redb");
+    let registry = session.registry();
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
     let saved = icedtea_registry_schema::displays::DisplayConfig {
@@ -1362,7 +1376,7 @@ fn sleep_without_the_session_daemon(has_settings: bool) {
         .and_then(|builder| builder.name("org.freedesktop.login1"))
         .and_then(|builder| builder.build())
         .expect("serve logind");
-    let registry = session.unit_dir.path().join("registry.redb");
+    let registry = session.registry();
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
     let locker = icedtea_registry::Value::Str("true".to_string());
