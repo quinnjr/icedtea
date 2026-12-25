@@ -2170,7 +2170,8 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
 ///
 /// It returns to the window's own last focus, or where that is gone as well,
 /// for an app that autofocuses, to the first widget. In another app it goes to
-/// the nearest widget: without a focus the window has no keys.
+/// the nearest widget that typing does not change: without a focus the window has
+/// no keys, and nobody chose to write there.
 fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
     if let Some(node) = rt.focus.focus() {
         if rt.root.is_ancestor_of(&node) {
@@ -2210,7 +2211,8 @@ impl FocusPlace {
     /// What can have the focus and is nearest to that, in the innermost that there still is
     /// around it and has any. Of two that are as near it is the later one, which took the place
     /// of the one that is gone. One that would have to be scrolled to is only for when no other
-    /// is left.
+    /// is left, and one that keys [change](is_changed_by_keys) for when there is none at all but
+    /// such.
     fn nearest(&self, root: &Node, tree: &LayoutTree) -> Option<Node> {
         let is_in_view = |node: &Node| {
             let Some(at) = tree.allocation(node).map(|it| it.border_box) else {
@@ -2239,11 +2241,12 @@ impl FocusPlace {
             x.hypot(y)
         };
         let is_there = |it: &&Node| it.ptr_eq(root) || root.is_ancestor_of(it);
-        let within = |around: &Node, is_shown: bool| {
+        let within = |around: &Node, is_shown: bool, is_safe: bool| {
             let all: Vec<Node> = around
                 .descendants()
                 .filter(|node| crate::window::focus::is_focusable(node, tree))
                 .filter(|node| !is_insensitive(node) && !is_hidden(tree, node))
+                .filter(|node| !is_safe || !is_changed_by_keys(node))
                 .filter(|node| !is_shown || is_in_view(node))
                 .collect();
             let nearest = all
@@ -2253,9 +2256,27 @@ impl FocusPlace {
             nearest.cloned()
         };
         let there: Vec<&Node> = self.ancestors.iter().filter(is_there).collect();
-        let find = |is_shown| there.iter().find_map(|around| within(around, is_shown));
-        find(true).or_else(|| find(false))
+        let find = |(is_shown, is_safe)| {
+            let mut around = there.iter();
+            around.find_map(|around| within(around, is_shown, is_safe))
+        };
+        let wishes = [(true, true), (false, true), (true, false), (false, false)];
+        wishes.into_iter().find_map(find)
     }
+}
+
+/// Whether typing or an arrow key changes the value that `node` has: it is where a text or a
+/// number is written, or a slider, or in one.
+fn is_changed_by_keys(node: &Node) -> bool {
+    let kinds = [
+        Kind::Entry,
+        Kind::TextView,
+        Kind::EditableLabel,
+        Kind::SpinButton,
+        Kind::Scale,
+    ];
+    let is_one = |node: &Node| kinds.iter().any(|kind| *node.name() == *kind.css_name());
+    is_one(node) || node.ancestors().any(|around| is_one(&around))
 }
 
 /// Whether `key` presses what has the focus.

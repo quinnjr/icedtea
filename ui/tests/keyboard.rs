@@ -2112,3 +2112,57 @@ fn the_focus_of_a_widget_that_goes_is_taken_by_the_nearest() {
     let told = told(list, &[TAB, TAB, TAB, TAB, SPACE, SPACE]);
     assert_eq!(told, ["remove 1", "remove 2"]);
 }
+
+/// Nobody chose to write in what the focus gets to by itself: it goes past the fields to what is
+/// further away, and to one of them only where there is nothing else.
+// Mutation checks: do not look for what is safe in `FocusPlace::nearest`; drop a kind of
+// `is_changed_by_keys`; do not look around the node there; leave out the last two wishes.
+#[test]
+fn the_focus_of_a_widget_that_goes_does_not_land_where_typing_writes() {
+    type Field = fn() -> View<String>;
+    let fields: [(&str, Field); 5] = [
+        ("entry", || w::entry("").on_change(|t| format!("field {t}"))),
+        ("text", || {
+            w::text_view("").on_change(|t| format!("field {t}"))
+        }),
+        ("spin", || {
+            w::spin_button(5.0, 0.0, 9.0).on_value_changed(|v| format!("field {v}"))
+        }),
+        ("scale", || {
+            w::scale(0.0, 9.0).on_value_changed(|v| format!("field {v}"))
+        }),
+        ("label", || {
+            w::editable_label("x").on_change(|t| format!("field {t}"))
+        }),
+    ];
+    for (kind, field) in fields {
+        for has_other in [true, false] {
+            let page = move || {
+                let named = |name: &str| w::button(name).key(name).on_click(name.to_string());
+                let mut all = vec![];
+                if has_other {
+                    all.push(named("far"));
+                }
+                all.push(field().key("field"));
+                if TOLD.get() == 0 {
+                    all.push(named("apply"));
+                }
+                w::box_(Orientation::Vertical, all)
+            };
+            TOLD.set(0);
+            let back = Do::With(Mods::SHIFT, keysyms::KEY_Tab);
+            let next = match has_other {
+                true => SPACE,
+                false => Do::With(Mods::SHIFT, keysyms::KEY_x),
+            };
+            let told = told(page, &[back, SPACE, next]);
+            assert_eq!(told[0], "apply", "{kind}");
+            let second = told.get(1).map(String::as_str);
+            if has_other {
+                assert_eq!(second, Some("far"), "{kind}");
+            } else if kind == "entry" {
+                assert_eq!(second, Some("field x"), "it is all there is");
+            }
+        }
+    }
+}
