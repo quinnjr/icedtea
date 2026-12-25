@@ -740,7 +740,9 @@ impl LayoutTree {
         let mut style = Style {
             display: Display::Grid,
             grid_template_columns: vec![if spec.fit_width {
-                minmax(length(0.0), fr(1.0))
+                // Not a `fr`: for how wide that would like to be, taffy 0.14
+                // leaves out the margins of the content.
+                minmax(length(0.0), percent(1.0))
             } else {
                 minmax(min_content(), fr(1.0))
             }],
