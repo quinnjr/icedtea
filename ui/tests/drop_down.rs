@@ -345,9 +345,9 @@ fn a_press_is_for_the_list_or_closes_it() {
         }
     }
     let (x, y) = (280.0, next.1);
-    let on_next = Press(x, y, LEFT);
-    assert_eq!(run(PAGE, &[on_next.clone()]).told, ["Clicked"]);
-    let twice = run(PAGE, &[open(PAGE), on_next.clone(), on_next]);
+    let on_next = || Press(x, y, LEFT);
+    assert_eq!(run(PAGE, &[on_next()]).told, ["Clicked"]);
+    let twice = run(PAGE, &[open(PAGE), on_next(), on_next()]);
     assert_eq!(twice.told, ["Clicked"]);
     let again = run(PAGE, &[open(PAGE), open(PAGE), open(PAGE)]);
     assert!(again.list().is_some(), "its button opens it again");
