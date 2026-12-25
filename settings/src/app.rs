@@ -60,6 +60,10 @@ pub struct SettingsModel {
     /// for, once that is known: the path with its links followed, or none if this is empty.
     wallpaper_typed: Option<(String, Option<Option<String>>)>,
     pub wallpaper_error: Option<String>,
+    /// The wallpaper that there is a small picture of, or that it was asked for.
+    preview_of: Option<String>,
+    /// That picture once it is there, or why there is none.
+    pub preview: Option<Result<icedtea_ui::widgets::picture::DecodedPicture, String>>,
     pub portal_available: bool,
     /// A file chooser is open. A second Browse click while one is up served
     /// a second, unprompted dialog once the first closed — the same latch
@@ -72,6 +76,7 @@ pub struct SettingsModel {
     /// What failed to be written, or seemed to: it may be saved all the same. It is
     /// not known which until an Apply succeeds or the settings are read again.
     pub maybe_applied: Vec<icedtea_registry_schema::Config>,
+    pub closing: Closing,
     /// Counts each Revert and Apply. The answer to a Revert is only for that one: what it read
     /// may be from before a later Apply.
     pub asked: u64,
@@ -100,6 +105,16 @@ pub struct SettingsModel {
     pub workers: crate::ipc::WorkerHandles,
 }
 
+/// What is to be of a window that the user wants closed though something is not applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closing {
+    No,
+    /// The bar asks what to do about that.
+    Asked,
+    /// It closes as soon as all is applied. It stays if that fails.
+    Applying,
+}
+
 /// The kinds of what can be wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
@@ -122,6 +137,9 @@ const SAID_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What there is to say of changes that are not applied.
 pub const UNSAVED: &str = "You have changes that aren't applied yet";
+
+/// The same when the window is to be closed.
+const CLOSING: &str = "Unsaved changes. Apply them before Settings closes?";
 
 const APPLYING: &str = "Applying\u{2026}";
 
@@ -195,11 +213,7 @@ impl SettingsModel {
     fn fleeting_text(&self) -> String {
         let is_over = self.failures.is_empty() && self.status != APPLYING;
         let own = if is_over { self.status.as_str() } else { "" };
-        let displays = [
-            pages::displays::STATUS_APPLIED,
-            pages::displays::STATUS_TEST_OK,
-        ];
-        let is_well = displays.contains(&self.displays_status.as_str());
+        let is_well = pages::displays::is_success(&self.displays_status);
         let displays = if is_well { &self.displays_status } else { "" };
         format!("{own}{displays}")
     }
@@ -242,6 +256,11 @@ impl SettingsModel {
             Failure::Left => is_damaged,
             Failure::Worker | Failure::Read | Failure::Chooser => true,
         });
+        // The row that waits for a key may be gone, with its workspace.
+        let working = &self.model.working;
+        let is_gone =
+            |action: &mut String| !pages::keybindings::action_list(working).contains(action);
+        self.capturing.take_if(is_gone);
         let text = worker_text(self);
         for (what, said) in &mut self.failures {
             if *what == Failure::Worker {
@@ -314,7 +333,14 @@ impl SettingsModel {
     ) -> Self {
         let model = crate::model::Model::new(loaded);
         let conflicts = crate::model::duplicate_bindings(&model.working);
+        let preview_of = model.working.appearance.wallpaper.clone();
+        if let Some(path) = &preview_of {
+            workers.preview_wallpaper(path.clone());
+        }
         SettingsModel {
+            preview_of,
+            preview: None,
+            closing: Closing::No,
             model,
             registry,
             page: PageId::Appearance,
@@ -415,6 +441,48 @@ impl SettingsModel {
         self.model.is_dirty() || !self.maybe_applied.is_empty()
     }
 
+    /// Whether something would be lost if the window closed now: what is sent to be written, or
+    /// set, is not.
+    #[must_use]
+    pub fn is_unsaved(&self) -> bool {
+        let is_unsent = match self.applying.last() {
+            Some(sent) => self.model.working != *sent,
+            None => self.is_dirty(),
+        };
+        is_unsent && !self.is_reverting() || pages::displays::is_unsent(self)
+    }
+
+    /// What becomes of a window that is to be closed, after each message.
+    fn close(&mut self) -> Cmd<Msg> {
+        let is_busy = !self.applying.is_empty() || self.displays_in_flight;
+        match self.closing {
+            Closing::Asked if !self.is_unsaved() => self.closing = Closing::No,
+            Closing::Applying if !is_busy => {
+                self.closing = Closing::No;
+                let is_well = self.failures.is_empty() && !self.is_unsaved();
+                if is_well && !pages::displays::is_failure(&self.displays_status) {
+                    return Cmd::Quit;
+                }
+            }
+            _ => {}
+        }
+        Cmd::None
+    }
+
+    /// Have the small picture made of the wallpaper that there is by now.
+    fn preview_wallpaper(&mut self) -> Cmd<Msg> {
+        let wallpaper = &self.model.working.appearance.wallpaper;
+        if self.preview_of == *wallpaper {
+            return Cmd::None;
+        }
+        self.preview_of.clone_from(wallpaper);
+        self.preview = None;
+        let (Some(path), workers) = (wallpaper.clone(), self.workers.clone()) else {
+            return Cmd::None;
+        };
+        Cmd::Task(Rc::new(move || workers.preview_wallpaper(path.clone())))
+    }
+
     /// Attach the outputs connection, if the window got one.
     #[must_use]
     pub fn with_outputs(mut self, pump: Option<crate::outputs::pump::OutputsPump>) -> Self {
@@ -449,6 +517,12 @@ pub enum Msg {
     ApplyAll,
     /// The bar's Revert, of the same.
     RevertAll,
+    /// The user wants the window closed, and something is not applied.
+    CloseAsked,
+    /// What the bar has for that: apply it before, or drop it, or stay.
+    CloseApplied,
+    CloseDiscarded,
+    CloseCancelled,
     Apply,
     Revert,
     /// From the reload worker, through the inbox.
@@ -534,6 +608,11 @@ pub enum Msg {
     WallpaperValidated {
         text: String,
         result: Result<String, String>,
+    },
+    /// The small picture of the wallpaper at `path`, or why there is none.
+    WallpaperPreviewed {
+        path: String,
+        result: Result<icedtea_ui::widgets::picture::DecodedPicture, String>,
     },
 
     // --- Workspaces (P3) --------------------------------------------------
@@ -687,9 +766,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 if m.failures.is_empty() && m.status != APPLYING {
                     m.status.clear();
                 }
-                if m.displays_status == pages::displays::STATUS_APPLIED
-                    || m.displays_status == pages::displays::STATUS_TEST_OK
-                {
+                if pages::displays::is_success(&m.displays_status) {
                     m.displays_status.clear();
                 }
             }
@@ -697,6 +774,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         // Each for itself: a shortcut that cannot be applied keeps no display from it.
         Msg::ApplyAll => {
+            m.capturing = None;
             let (saves, displays) = (m.can_save(), pages::displays::can_apply(m));
             let all = [(displays, Msg::DisplaysApply), (saves, Msg::Apply)];
             fold_all(m, all)
@@ -706,9 +784,29 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             let all = [(displays, Msg::DisplaysRevert), (reloads, Msg::Revert)];
             fold_all(m, all)
         }
+        Msg::CloseAsked => {
+            m.closing = Closing::Asked;
+            m.capturing = None;
+            let first = if can_apply_all(m) {
+                "close_apply"
+            } else {
+                "close_cancel"
+            };
+            Cmd::FocusId(first.to_string())
+        }
+        Msg::CloseApplied => {
+            let cmd = update(m, Msg::ApplyAll);
+            m.closing = Closing::Applying;
+            cmd
+        }
+        Msg::CloseDiscarded => Cmd::Quit,
+        Msg::CloseCancelled => {
+            m.closing = Closing::No;
+            Cmd::None
+        }
         Msg::PageSelected(index) => {
-            // What came of the displays is read by now.
-            pages::displays::clear_status(m);
+            // That it went well is read by now. What did not is still to be seen to.
+            pages::displays::forget_news(m);
             m.page = PageId::from_index(index);
             // Leaving the Keybindings page disarms a capture — the GTK
             // `connect_unmap`/`EventControllerFocus` reset, in one line.
@@ -717,6 +815,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::Apply if !m.model.is_loaded || !m.new_conflicts().is_empty() => Cmd::None,
         Msg::Apply => {
+            m.capturing = None;
             for action in m.taken_over() {
                 m.model.working.keybindings.remove(&action);
             }
@@ -952,12 +1051,21 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             if let Some((_, stands_for)) = m.wallpaper_typed.as_mut().filter(|it| it.0 == text) {
                 match result {
                     Ok(path) => {
+                        // It may be another picture by now.
+                        m.preview_of.take_if(|of| *of == path);
                         *stands_for = Some(Some(path.clone()));
                         m.wallpaper_error = None;
                         m.model.working.appearance.wallpaper = Some(path);
                     }
                     Err(reason) => m.wallpaper_error = Some(reason),
                 }
+            }
+            Cmd::None
+        }
+        Msg::WallpaperPreviewed { path, result } => {
+            // There may be another wallpaper by now.
+            if m.preview_of.as_ref() == Some(&path) {
+                m.preview = Some(result);
             }
             Cmd::None
         }
@@ -1109,10 +1217,11 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         read => Cmd::Batch(vec![cmd, read]),
     };
     m.settle();
-    let cmd = match m.let_it_rest() {
+    let more = [m.preview_wallpaper(), m.let_it_rest(), m.close()];
+    let cmd = more.into_iter().fold(cmd, |cmd, more| match more {
         Cmd::None => cmd,
-        rest => Cmd::Batch(vec![cmd, rest]),
-    };
+        more => Cmd::Batch(vec![cmd, more]),
+    });
     crate::probe::report(&format!("page {}", m.page.name()));
     crate::probe::report(&format!("status {}", bar_text(m)));
     for line in state_report_lines(m) {
@@ -1180,6 +1289,11 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::SaidLongEnough(_)
         | Msg::ApplyAll
         | Msg::RevertAll
+        | Msg::CloseAsked
+        | Msg::CloseApplied
+        | Msg::CloseDiscarded
+        | Msg::CloseCancelled
+        | Msg::WallpaperPreviewed { .. }
         | Msg::Apply
         | Msg::Revert
         | Msg::Applied { .. }
@@ -1263,6 +1377,23 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 /// After that, what is damaged, as long as it is.
 #[must_use]
 pub fn footer_text(m: &SettingsModel) -> String {
+    let (first, damage) = footer_texts(m);
+    sentences([first, damage])
+}
+
+/// `texts` that say something, each once.
+fn sentences<const N: usize>(texts: [String; N]) -> String {
+    let mut all: Vec<String> = Vec::new();
+    for text in texts {
+        if !text.is_empty() && !all.contains(&text) {
+            all.push(text);
+        }
+    }
+    all.join(". ")
+}
+
+/// The first of those that there is, and what is damaged.
+fn footer_texts(m: &SettingsModel) -> (String, String) {
     let is_save_path_down = !m.workers.reload_available() || !m.workers.fs_available();
     let said = m.said();
     let conflict = conflict_text(m);
@@ -1283,25 +1414,34 @@ pub fn footer_text(m: &SettingsModel) -> String {
     } else {
         &m.worker_warning
     };
-    let damage = damage_text(&m.model.damaged);
-    match first.is_empty() || damage.is_empty() {
-        true => format!("{first}{damage}"),
-        false => format!("{first}. {damage}"),
-    }
+    (first.to_string(), damage_text(&m.model.damaged))
 }
 
 /// What the bar says: [`footer_text`], after what there is to say of the displays.
 #[must_use]
 pub fn bar_text(m: &SettingsModel) -> String {
-    let own = footer_text(m);
-    let displays = m.displays_status.as_str();
-    let is_same = own == displays;
-    match (displays.is_empty() || is_same, own.is_empty()) {
-        (true, true) if pages::displays::can_revert(m) => UNSAVED.to_string(),
-        (true, _) => own,
-        (false, true) => displays.to_string(),
-        (false, false) => format!("{displays}. {own}"),
+    let (mut own, damage) = footer_texts(m);
+    if m.closing == Closing::Asked {
+        return sentences([CLOSING.to_string(), conflict_text(m)]);
     }
+    let displays = m.displays_status.clone();
+    if own.is_empty() && displays.is_empty() && pages::displays::can_revert(m) {
+        own = UNSAVED.to_string();
+    }
+    sentences([displays, own, damage])
+}
+
+/// Whether the bar's Apply does anything.
+fn can_apply_all(m: &SettingsModel) -> bool {
+    m.can_save() || pages::displays::can_apply(m)
+}
+
+/// What a request to close the window is to come as, if it is not to close.
+///
+/// Only the first is not: nothing here can keep the window open for good.
+#[must_use]
+pub fn instead_of_closing(m: &SettingsModel) -> Option<Msg> {
+    (m.closing == Closing::No && m.is_unsaved()).then_some(Msg::CloseAsked)
 }
 
 /// Which shortcut is for which actions, if that is why nothing can be applied.
@@ -1352,9 +1492,14 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         // for every key press and M3's P4-D19 whole-dispatch stop swallows
         // the keystroke a focused `Entry` was waiting for.
         let armed = m.capturing.is_some();
+        let is_asked = m.closing == Closing::Asked;
         let has_picker = m.page == PageId::Appearance && m.color_picker.is_some();
         move |ev| {
-            if has_picker && ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape {
+            let is_escape = ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape;
+            if is_escape && is_asked {
+                return Some(Msg::CloseCancelled);
+            }
+            if is_escape && has_picker {
                 return Some(Msg::ColorPickerClosed);
             }
             pages::keybindings::capture_key(armed, ev)
@@ -1397,27 +1542,34 @@ fn bar(m: &SettingsModel) -> Option<View<Msg>> {
         .valign(Align::Center)
         .hexpand(true);
     let mut parts = vec![status];
+    let choice = |id: &str, name: &str, msg: Msg| {
+        button(name).id(id).key(id).valign(Align::End).on_click(msg)
+    };
+    let is_asked = m.closing == Closing::Asked;
+    if is_asked {
+        parts.extend([
+            choice("close_cancel", "Cancel", Msg::CloseCancelled),
+            choice("close_discard", "Discard", Msg::CloseDiscarded),
+            choice("close_apply", "Apply", Msg::CloseApplied)
+                .class("suggested-action")
+                .sensitive(can_apply_all(m)),
+        ]);
+    }
     let is_changed = m.is_dirty() || !m.model.is_loaded || pages::displays::can_revert(m);
-    if is_changed {
+    if is_changed && !is_asked {
         // Something to apply is not enough: a worker that never started accepts the
         // request and never answers, so the button would stay live and
         // the bar would park on "Applying…" for the session. Revert
         // reads the store on the filesystem worker; Apply writes it on
         // the reload worker.
         parts.push(
-            button("Revert")
-                .id("revert")
-                .valign(Align::End)
-                .sensitive(m.can_reload() || pages::displays::can_revert(m))
-                .on_click(Msg::RevertAll),
+            choice("revert", "Revert", Msg::RevertAll)
+                .sensitive(m.can_reload() || pages::displays::can_revert(m)),
         );
         parts.push(
-            button("Apply")
-                .id("apply")
+            choice("apply", "Apply", Msg::ApplyAll)
                 .class("suggested-action")
-                .valign(Align::End)
-                .sensitive(m.can_save() || pages::displays::can_apply(m))
-                .on_click(Msg::ApplyAll),
+                .sensitive(can_apply_all(m)),
         );
     }
     let bar = box_(Orientation::Horizontal, parts).spacing(10);
@@ -1493,6 +1645,10 @@ pub(crate) mod tests {
                                 .map(|path| path.display().to_string()),
                         }
                     }
+                    crate::ipc::fs::FsRequest::PreviewWallpaper { path } => {
+                        let result = crate::wallpaper::preview(std::path::Path::new(&path));
+                        Msg::WallpaperPreviewed { path, result }
+                    }
                     crate::ipc::fs::FsRequest::LoadConfig {
                         registry, number, ..
                     } => {
@@ -1530,6 +1686,9 @@ pub(crate) mod tests {
             conflicts: Vec::new(),
             wallpaper_typed: None,
             wallpaper_error: None,
+            preview_of: None,
+            preview: None,
+            closing: super::Closing::No,
             portal_available: true,
             browse_in_flight: false,
             chosen: None,
@@ -2693,9 +2852,32 @@ pub(crate) mod tests {
 
     /// A Revert disarms the row that waits for a key: the next one the user presses may be for
     /// anything.
-    // Mutation check: leave it armed.
+    // Mutation check: leave it armed, by each of what ends it.
     #[test]
     fn a_revert_ends_the_wait_for_a_key() {
+        for end in [
+            Msg::Apply,
+            Msg::ApplyAll,
+            Msg::RevertAll,
+            Msg::CloseAsked,
+            Msg::PageSelected(0),
+        ] {
+            let (mut m, _workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            update(&mut m, Msg::CaptureArmed("close".to_string()));
+            assert!(m.capturing.is_some());
+            let what = format!("{end:?}");
+            update(&mut m, end);
+            assert_eq!(m.capturing, None, "{what}");
+        }
+        // Its row goes, with the workspace.
+        let (mut m, _workers) = test_model();
+        let count = m.model.working.workspace_names.len();
+        update(&mut m, Msg::CaptureArmed(format!("workspace:{count}")));
+        assert!(m.capturing.is_some());
+        update(&mut m, Msg::WorkspaceRemoved(0));
+        assert_eq!(m.capturing, None);
+
         let (mut m, workers) = test_model();
         update(&mut m, Msg::CaptureArmed("close".to_string()));
         run_task(&update(&mut m, Msg::Revert));
@@ -3064,7 +3246,10 @@ pub(crate) mod tests {
     }
 
     /// The same in a window of that `size`.
-    fn probe_in(m: SettingsModel, size: (u32, u32)) -> icedtea_ui::view::app::Probe<Msg> {
+    pub(crate) fn probe_in(
+        m: SettingsModel,
+        size: (u32, u32),
+    ) -> icedtea_ui::view::app::Probe<Msg> {
         let sheet = icedtea_ui::css::cascade::CompiledSheet::compile(&format!(
             "{}\n{}",
             icedtea_ui::BUNDLED_ADWAITA_LIGHT,
@@ -3142,13 +3327,17 @@ pub(crate) mod tests {
     // it narrow only below 800 px; put the button beside the colours.
     #[test]
     fn there_is_room_for_the_controls() {
-        for page in PageId::ALL {
+        let closing = (PageId::Appearance, super::Closing::Asked);
+        let pages = PageId::ALL.map(|page| (page, super::Closing::No));
+        for (page, closing) in pages.into_iter().chain([closing]) {
             let layout = |width: u32| {
                 let (mut m, _dir, _workers) = model();
                 m.page = page;
+                m.closing = closing;
                 m.is_narrow = width < super::WIDE_PX;
                 // A colour more than there is by itself.
                 m.model.working.appearance.palette.accent = "#123456".to_string();
+                m.model.saved.appearance.palette.accent = "#654321".to_string();
                 m.model.working.appearance.bar_height += 1;
                 m.capturing = Some("snap:left".to_string());
                 edit_display(&mut m);
@@ -3276,6 +3465,225 @@ pub(crate) mod tests {
         assert!(bar_text(&m).contains("It did not work"));
     }
 
+    /// Another page is no answer to what went wrong with the displays. That it went well is read
+    /// by then.
+    // Mutation checks: clear it all; clear nothing.
+    #[test]
+    fn what_is_wrong_with_the_displays_is_said_on_another_page() {
+        use pages::displays::{STATUS_APPLIED, STATUS_DROPPED, STATUS_REJECTED};
+        for (status, stays) in [
+            (STATUS_REJECTED, true),
+            ("Apply failed: no way", true),
+            (STATUS_APPLIED, false),
+            (STATUS_DROPPED, false),
+        ] {
+            let (mut m, _workers) = test_model();
+            m.displays_status = status.to_string();
+            update(&mut m, Msg::PageSelected(2));
+            assert_eq!(bar_text(&m), if stays { status } else { "" });
+        }
+    }
+
+    /// The bar says each thing once, though the settings and the displays are applied together.
+    // Mutation checks: compare only what is all the same; leave out what is damaged.
+    #[test]
+    fn the_bar_does_not_repeat_itself() {
+        let (mut m, _workers) = test_model();
+        m.model.damaged = vec!["/org/icedtea/a".to_string()];
+        let damage = super::damage_text(&m.model.damaged);
+        m.displays_status = pages::displays::STATUS_APPLIED.to_string();
+        m.status = "Applied".to_string();
+        assert_eq!(bar_text(&m), format!("Applied. {damage}"));
+        m.status = String::new();
+        assert_eq!(bar_text(&m), format!("Applied. {damage}"));
+        m.displays_status = String::new();
+        assert_eq!(bar_text(&m), damage);
+        edit_display(&mut m);
+        assert_eq!(bar_text(&m), format!("{UNSAVED}. {damage}"));
+    }
+
+    fn quits(cmd: &Cmd<Msg>) -> bool {
+        match cmd {
+            Cmd::Quit => true,
+            Cmd::Batch(all) => all.iter().any(quits),
+            _ => false,
+        }
+    }
+
+    /// The window asks before it closes over changes that are not applied, once: to be asked again
+    /// closes it, so nothing waits for it for good. What is sent to be written is not lost.
+    // Mutation checks: never ask; ask each time; ask with an Apply under way; do not look at the
+    // displays; ask while the settings are being reverted.
+    #[test]
+    fn a_window_with_changes_asks_before_it_closes() {
+        let asks = |m: &SettingsModel| super::instead_of_closing(m).is_some();
+        let (mut m, _workers) = test_model();
+        assert!(!asks(&m), "nothing is changed");
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        let asked = super::instead_of_closing(&m).expect("it asks");
+        let cmd = update(&mut m, asked);
+        assert!(matches!(cmd, Cmd::FocusId(id) if id == "close_apply"));
+        assert!(!asks(&m), "the second time it closes");
+        assert!(bar_text(&m).contains("Unsaved changes"));
+        let ids = node_ids(&probe_of(m));
+        let has = |id: &str| ids.iter().any(|it| it == id);
+        assert!(has("close_cancel") && has("close_discard") && has("close_apply"));
+        assert!(!has("apply") && !has("revert"));
+
+        let (mut m, _workers) = test_model();
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        update(&mut m, Msg::Apply);
+        assert!(!asks(&m), "it is on its way");
+        update(&mut m, Msg::BarHeightChanged(51.0));
+        assert!(asks(&m), "and that is not");
+        update(&mut m, Msg::Revert);
+        assert!(!asks(&m), "the user has dropped it");
+
+        let (mut m, _workers) = test_model();
+        edit_display(&mut m);
+        assert!(asks(&m));
+        m.displays.submitted = Some(m.displays.wishes.clone());
+        m.displays_in_flight = true;
+        assert!(!asks(&m), "it is on its way");
+
+        // The user puts it back by hand, or stays.
+        let (mut m, _workers) = test_model();
+        let height = m.model.working.appearance.bar_height;
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        update(&mut m, Msg::CloseAsked);
+        update(&mut m, Msg::BarHeightChanged(f64::from(height)));
+        assert_eq!((m.closing, bar_text(&m).as_str()), (super::Closing::No, ""));
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        update(&mut m, Msg::CloseAsked);
+        assert!(!quits(&update(&mut m, Msg::CloseCancelled)));
+        assert!(asks(&m) && bar_text(&m) == UNSAVED);
+        update(&mut m, Msg::CloseAsked);
+        assert!(quits(&update(&mut m, Msg::CloseDiscarded)));
+    }
+
+    /// Apply closes the window once all is applied, and not if it is not.
+    // Mutation checks: close at once; close whatever comes of it; do not wait for the displays;
+    // stay for good.
+    #[test]
+    fn apply_before_closing_closes_only_when_it_worked() {
+        let answer = |m: &SettingsModel, works: bool| Msg::Applied {
+            shipped: std::sync::Arc::new(m.model.working.clone()),
+            result: match works {
+                true => Ok((ReloadOutcome::Reloaded, Vec::new())),
+                false => Err("no room".to_string()),
+            },
+        };
+        for works in [true, false] {
+            let (mut m, _workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            update(&mut m, Msg::CloseAsked);
+            assert!(!quits(&update(&mut m, Msg::CloseApplied)));
+            assert_eq!(bar_text(&m), APPLYING);
+            let msg = answer(&m, works);
+            assert_eq!(quits(&update(&mut m, msg)), works);
+            assert_eq!(m.closing, super::Closing::No);
+            assert_eq!(bar_text(&m).contains("no room"), !works);
+        }
+
+        let reply = |msg| Msg::Outputs(std::sync::Arc::new(msg));
+        for works in [true, false] {
+            use crate::outputs::OutputsMsg;
+            let (mut m, _workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            edit_display(&mut m);
+            m.closing = super::Closing::Applying;
+            m.displays_in_flight = true;
+            m.displays.submitted = Some(m.displays.wishes.clone());
+            update(&mut m, Msg::Apply);
+            let msg = answer(&m, true);
+            assert!(!quits(&update(&mut m, msg)), "the displays are to come");
+            let msg = match works {
+                true => OutputsMsg::ApplySucceeded { is_test: false },
+                false => OutputsMsg::ApplyFailed { is_test: false },
+            };
+            assert_eq!(quits(&update(&mut m, reply(msg))), works);
+        }
+
+        // What cannot be applied says why, and is there still.
+        let (mut m, _workers) = test_model();
+        let combo = m.model.working.keybindings["close"].clone();
+        m.model.working.keybindings.insert("quit".into(), combo);
+        let cmd = update(&mut m, Msg::CloseAsked);
+        assert!(matches!(cmd, Cmd::FocusId(id) if id == "close_cancel"));
+        assert!(bar_text(&m).contains("is set for"));
+        assert!(!quits(&update(&mut m, Msg::CloseApplied)));
+        assert_eq!(m.closing, super::Closing::No);
+    }
+
+    /// The small picture of the wallpaper is made elsewhere, for each wallpaper once: not again
+    /// for the palette, which takes the place of the page. One that cannot be made says why.
+    // Mutation checks: ask with each message; take an answer for another wallpaper; keep the
+    // picture of the last one; do not say what is wrong.
+    #[test]
+    fn the_picture_of_the_wallpaper_is_made_once_and_elsewhere() {
+        use crate::ipc::fs::FsRequest;
+        fn run_all(cmd: &Cmd<Msg>) {
+            match cmd {
+                Cmd::Batch(all) => all.iter().for_each(run_all),
+                Cmd::Task(task) => task(),
+                _ => {}
+            }
+        }
+        let says = |m: &SettingsModel| {
+            let page = pages::appearance::view(m);
+            let status = pages::find::by_id(&page, "appearance_wallpaper_status");
+            pages::find::texts(status.expect("a status")).join(" ")
+        };
+        let (mut m, workers) = test_model();
+        let asked = |workers: &TestWorkers| {
+            let asked = workers.fs.try_iter().map(|request| match request {
+                FsRequest::PreviewWallpaper { path } => path,
+                _ => panic!("not asked for"),
+            });
+            asked.collect::<Vec<_>>()
+        };
+        m.model.working.appearance.wallpaper = Some("/a.png".to_string());
+        run_all(&update(&mut m, Msg::PageSelected(0)));
+        assert_eq!(asked(&workers), ["/a.png"]);
+        let whole = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ui/tests/fixtures/images/red-2x2.png"
+        );
+        let picture = crate::wallpaper::preview(std::path::Path::new(whole)).expect("a picture");
+        let answer = |path: &str, result| Msg::WallpaperPreviewed {
+            path: path.to_string(),
+            result,
+        };
+        run_all(&update(&mut m, answer("/a.png", Ok(picture.clone()))));
+        assert!(matches!(m.preview, Some(Ok(_))));
+        run_all(&update(&mut m, Msg::ColorPickerOpened(ColorSlot::Accent)));
+        run_all(&update(&mut m, Msg::ColorPickerClosed));
+        run_all(&update(&mut m, Msg::BarHeightChanged(50.0)));
+        assert!(asked(&workers).is_empty() && m.preview.is_some());
+        assert_eq!(says(&m), "In /");
+
+        m.model.working.appearance.wallpaper = Some("/b.png".to_string());
+        run_all(&update(&mut m, Msg::PageSelected(0)));
+        assert!(m.preview.is_none());
+        assert_eq!(asked(&workers), ["/b.png"]);
+        update(&mut m, answer("/a.png", Ok(picture)));
+        assert!(m.preview.is_none(), "that was for the last one");
+        let missing = crate::wallpaper::MISSING;
+        update(&mut m, answer("/b.png", Err(missing.to_string())));
+        assert_eq!(says(&m), missing);
+        run_all(&update(&mut m, Msg::WallpaperCleared));
+        assert!(m.preview.is_none() && asked(&workers).is_empty());
+
+        // The one that the program starts with.
+        let mut cfg = icedtea_registry_schema::default_config();
+        cfg.appearance.wallpaper = Some("/c.png".to_string());
+        let loaded = (std::sync::Arc::new(cfg), Vec::new());
+        let (handles, _reload, _portal, fs) = crate::ipc::handles_for_test();
+        let _m = SettingsModel::with_loaded(direct_registry(), Some(loaded), handles);
+        let first = fs.try_recv();
+        assert!(matches!(first, Ok(FsRequest::PreviewWallpaper { path }) if path == "/c.png"));
+    }
+
     /// Only the selected page's body is in the tree the stack shows, and the
     /// selection follows the model.
     #[test]
@@ -3353,6 +3761,9 @@ pub(crate) mod tests {
             let has_one = wallpaper.is_some();
             m.model.working.appearance.wallpaper = wallpaper;
             m.wallpaper_typed = Some((path.display().to_string(), None));
+            if has_one {
+                m.preview = Some(crate::wallpaper::preview(&path));
+            }
             let probe = probe_of(m);
             let ids: &[&str] = match has_one {
                 true => &["appearance_wallpaper_preview", "appearance_wallpaper_entry"],

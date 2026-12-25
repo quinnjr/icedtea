@@ -267,7 +267,7 @@ fn a_colour_pick_changes_the_swatch() {
 
     // Pick the third palette entry: a mid-blue no theme uses for a control.
     let index = 2usize;
-    let expected = icedtea_settings::pages::appearance::picker_palette()[index];
+    let expected = icedtea_settings::pages::appearance::picker_palette()[index].1;
     let expected_rgb = (
         (expected.r * 255.0).round() as u8,
         (expected.g * 255.0).round() as u8,

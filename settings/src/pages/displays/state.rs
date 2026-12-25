@@ -565,8 +565,12 @@ pub fn refreshes_for(modes: &[Mode], w: i32, h: i32) -> Vec<i32> {
     out
 }
 
+/// What a refresh rate is called. A screen in a window, or over the network, has none of its own.
 pub fn format_refresh(mhz: i32) -> String {
-    format!("{:.2} Hz", mhz as f64 / 1000.0)
+    match mhz {
+        ..=0 => "Automatic".to_string(),
+        _ => format!("{:.2} Hz", f64::from(mhz) / 1000.0),
+    }
 }
 
 /// The layout rect of `head` as `edit` has it, sized from the edit's mode, else one that it

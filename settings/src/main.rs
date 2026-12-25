@@ -163,7 +163,8 @@ fn main() {
             }
         })
         // A shortcut that is being set is not to be carried out.
-        .with_shortcuts_while(|m| m.capturing.is_some());
+        .with_shortcuts_while(|m| m.capturing.is_some())
+        .with_close(icedtea_settings::app::instead_of_closing);
     if let (Some(id), Some(pump)) = (watch, pump) {
         app = app.on_fd(id, move || pump.drain());
     }

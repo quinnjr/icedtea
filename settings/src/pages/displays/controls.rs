@@ -336,6 +336,15 @@ mod tests {
             vec!["1920\u{d7}1080", "1280\u{d7}720"]
         );
         assert_eq!(refresh_labels(&st), vec!["144.00 Hz", "60.00 Hz"]);
+        // A screen in a window has none of its own.
+        let st = state_with(head_with_modes(
+            "WL-1",
+            vec![mode(800, 600, 0, true)],
+            0,
+            0,
+            true,
+        ));
+        assert_eq!(refresh_labels(&st), ["Automatic"]);
     }
 
     /// Mutation check: have `resolution_index` return `0` unconditionally;

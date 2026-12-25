@@ -432,6 +432,18 @@ impl Settings {
         }
     }
 
+    /// Whether the settings app ends by itself.
+    fn ends(&mut self) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < REPORT_TIMEOUT {
+            if self._reaper.0.try_wait().is_ok_and(|end| end.is_some()) {
+                return true;
+            }
+            std::thread::sleep(POLL);
+        }
+        false
+    }
+
     /// Click the centre of the widget with this id.
     fn click_id(&mut self, id: &str) {
         self.scroll_to(id);
@@ -1071,4 +1083,99 @@ fn keybindings_page_paints_every_probe_point_at_rest_in_the_high_contrast_theme(
         ],
         8,
     );
+}
+
+const KEY_ENTER: u32 = 28;
+const KEY_SPACE: u32 = 57;
+
+/// Set the shortcut of `action` to `key`, which is one of the letters.
+fn set_shortcut(s: &mut Settings, action: &str, key: u32) {
+    let armed = format!("msg CaptureArmed(\"{action}\")");
+    let before = s.count_lines(&armed);
+    s.click_id(&format!("kb_set_{action}"));
+    s.wait_for_line_after(&armed, before).expect("armed");
+    s.keyboard.key_press(key);
+    s.keyboard.pump();
+    s.wait_for_line(&format!("binding {action} "))
+        .expect("a binding");
+}
+
+/// To apply while a shortcut is being set ends that, and gives the compositor its shortcuts back.
+/// The button goes with what there was to apply, and the keys go on from what is near it.
+// Mutation checks: leave the row armed in `Msg::Apply` and `Msg::ApplyAll`; leave the focus with
+// the button that is gone.
+#[test]
+fn the_keys_are_there_after_an_apply() {
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    set_shortcut(&mut s, "close", KEY_B);
+    s.wait_for_click_target("apply");
+    s.click_id("kb_set_fullscreen");
+    s.wait_for_line("msg CaptureArmed(\"fullscreen\")")
+        .expect("armed");
+    assert!(waits(&s, true));
+    let (x, y, w, h) = s.wait_for_click_target("apply");
+    let (x, y) = s.to_screen(x + w / 2, y + h / 2);
+    s.click(x, y);
+    s.wait_for_line("status Saved").expect("it is applied");
+    assert!(waits(&s, false));
+    s.wait_for_layout_after("status Saved");
+    assert!(s.alloc("apply").is_none());
+
+    let armed = s.count_lines("msg CaptureArmed(");
+    s.keyboard.key_press(KEY_SPACE);
+    s.keyboard.pump();
+    s.wait_for_line_after("msg CaptureArmed(", armed)
+        .expect("a button near it has the focus");
+}
+
+/// A window with something that is not applied asks before it closes, and Escape is to stay. To
+/// ask again closes it whatever there is.
+// Mutation checks: close at once; have `Window::stay_open` do nothing; ask each time.
+#[test]
+fn a_window_with_changes_asks_before_it_is_closed() {
+    use icedtea_harness::DbCommand;
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    set_shortcut(&mut s, "close", KEY_B);
+    s.wait_for_click_target("apply");
+    let close = |s: &Settings| {
+        let window = s.compositor.snapshot().windows[0].id;
+        s.compositor.send(DbCommand::Close(window));
+    };
+    close(&s);
+    s.wait_for_click_target("close_apply");
+    s.keyboard.key_press(KEY_ESC);
+    s.keyboard.pump();
+    s.wait_for_line("msg CloseCancelled").expect("it stays");
+    s.wait_for_layout_after("msg CloseCancelled");
+    assert!(s.alloc("close_apply").is_none() && s.alloc("apply").is_some());
+
+    // The focus is on the button that applies it.
+    let asked = s.count_lines("msg CloseAsked");
+    close(&s);
+    s.wait_for_line_after("msg CloseAsked", asked)
+        .expect("asked");
+    s.wait_for_click_target("close_apply");
+    s.keyboard.key_press(KEY_ENTER);
+    s.keyboard.pump();
+    s.wait_for_line("msg Applied").expect("it is applied");
+    assert!(s.ends(), "and the window closes then");
+    let path = s._config.path().join("registry.redb");
+    let store = icedtea_registry::Store::open(&path, icedtea_registry_schema::schema());
+    let store = std::sync::Mutex::new(store.expect("the registry"));
+    let registry = icedtea_registry::Registry::direct(std::sync::Arc::new(store));
+    let saved = icedtea_registry_schema::Config::load(&registry).expect("the settings");
+    assert_eq!(saved.keybindings["close"].key, "KEY_b");
+
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    set_shortcut(&mut s, "close", KEY_B);
+    close(&s);
+    s.wait_for_click_target("close_apply");
+    close(&s);
+    assert!(s.ends());
 }

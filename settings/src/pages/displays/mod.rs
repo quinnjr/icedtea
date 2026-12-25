@@ -194,6 +194,32 @@ pub fn revert(m: &mut SettingsModel) {
     clear_status(m);
 }
 
+/// Whether `status` says that what was asked for is done.
+#[must_use]
+pub fn is_success(status: &str) -> bool {
+    [STATUS_APPLIED, STATUS_TEST_OK].contains(&status)
+}
+
+/// Whether `status` says that it is not, and is not to be.
+#[must_use]
+pub(crate) fn is_failure(status: &str) -> bool {
+    let is_under_way = [STATUS_APPLYING, STATUS_TESTING].contains(&status);
+    !status.is_empty() && !is_success(status) && !is_under_way
+}
+
+/// Say no more what has only to be read, and leaves nothing to do.
+pub(crate) fn forget_news(m: &mut SettingsModel) {
+    if is_success(&m.displays_status) || m.displays_status == STATUS_DROPPED {
+        m.displays_status.clear();
+    }
+}
+
+/// Whether something is set here that is not sent either.
+#[must_use]
+pub fn is_unsent(m: &SettingsModel) -> bool {
+    can_revert(m) && m.displays.submitted.as_ref() != Some(&m.displays.wishes)
+}
+
 /// Have the page idle, unless a Test or an Apply is under way.
 pub(crate) fn clear_status(m: &mut SettingsModel) {
     if !m.displays_in_flight {
@@ -238,7 +264,8 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             // a second request overlap the first (state.rs finding #15).
             if is_dropped {
                 m.displays_status = STATUS_DROPPED.to_string();
-            } else {
+            } else if !is_success(&m.displays_status) {
+                // It comes of the Apply, right after the reply to that.
                 clear_status(m);
             }
         }
@@ -320,6 +347,24 @@ mod tests {
         state::place(&mut m.displays, 0, (640, 480));
         m.outputs_available = true;
         m
+    }
+
+    /// The compositor tells of the displays as they are right after it says that they are set.
+    /// That it did is to be read all the same, for as long as the bar says such things.
+    // Mutation checks: clear the text with the displays; keep whatever else there was.
+    #[test]
+    fn applied_is_said_though_the_displays_have_changed() {
+        let mut m = dirty_model();
+        m.displays_in_flight = true;
+        m.displays.submitted = Some(m.displays.wishes.clone());
+        let heads = m.displays.heads.clone();
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.clone()));
+        assert_eq!(m.displays_status, STATUS_APPLIED);
+        on_outputs(&mut m, &OutputsMsg::ApplyCancelled);
+        assert_eq!(m.displays_status, STATUS_SUPERSEDED);
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads));
+        assert_eq!(m.displays_status, "", "they are read again");
     }
 
     /// Contract §2.8's named unit test.

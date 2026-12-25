@@ -9,11 +9,12 @@
 
 use icedtea_registry_schema::KeyCombo;
 use icedtea_ui::layout::Align;
+use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{BoxExt, box_};
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::widgets::button::button;
-use icedtea_ui::widgets::label::label;
+use icedtea_ui::widgets::label::{LabelExt, label};
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 
 use crate::app::{Msg, SettingsModel};
@@ -129,13 +130,14 @@ fn action_row(m: &SettingsModel, taken: &[String], action: &str) -> View<Msg> {
     let name = action_name(action);
     let rivals = rivals(m, taken, action);
     let armed = m.capturing.as_deref() == Some(action);
+    let room = if m.is_narrow { KEYS_NARROW_PX } else { KEYS_PX };
     let keys = match m.model.working.keybindings.get(action) {
-        Some(combo) => key_caps(combo),
+        Some(combo) => key_caps(combo, room),
         None => vec![label("Not set").class("note").halign(Align::Start)],
     };
-    let keys = crate::pages::line(keys)
-        .spacing(5)
-        .width_request(if m.is_narrow { KEYS_NARROW_PX } else { KEYS_PX })
+    let keys = crate::pages::column(keys)
+        .spacing(CAP_GAP_PX)
+        .width_request(room)
         .hexpand(false)
         .id(&format!("kb_combo_{action}"));
     let keys = match rivals.is_empty() {
@@ -171,12 +173,42 @@ fn action_row(m: &SettingsModel, taken: &[String], action: &str) -> View<Msg> {
     row.key(action.to_string()).id(&format!("kb_row_{action}"))
 }
 
-/// The keys of `combo`, each on a cap of its own.
-fn key_caps(combo: &KeyCombo) -> Vec<View<Msg>> {
-    let names = key_names(combo).into_iter();
-    names
-        .map(|name| label(&name).class("key").halign(Align::Start))
-        .collect()
+/// The space between two caps, in px.
+const CAP_GAP_PX: i32 = 5;
+
+/// How long the name on a cap gets before it is cut.
+const CAP_CHARS: usize = 18;
+
+/// How wide the cap of a key is at most.
+fn cap_px(name: &str) -> i32 {
+    let chars = i32::try_from(name.chars().count().min(CAP_CHARS)).unwrap_or(0);
+    20 + chars * 15 / 2
+}
+
+/// The keys of `combo`, each on a cap of its own, in as many lines as they take in `room` px.
+fn key_caps(combo: &KeyCombo, room: i32) -> Vec<View<Msg>> {
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    let mut left = 0;
+    for name in key_names(combo) {
+        let needed = cap_px(&name) + CAP_GAP_PX;
+        match lines.last_mut() {
+            Some(line) if needed <= left => line.push(name),
+            _ => {
+                left = room + CAP_GAP_PX;
+                lines.push(vec![name]);
+            }
+        }
+        left -= needed;
+    }
+    let cap = |name: &String| {
+        label(name)
+            .class("key")
+            .ellipsize(Ellipsize::End)
+            .max_width_chars(CAP_CHARS as i32)
+            .halign(Align::Start)
+    };
+    let line = |names: Vec<String>| crate::pages::line(names.iter().map(cap)).spacing(CAP_GAP_PX);
+    lines.into_iter().map(line).collect()
 }
 
 /// The fixed part of the action set -- always present regardless of
@@ -292,21 +324,47 @@ pub fn key_names(combo: &KeyCombo) -> Vec<String> {
         "ALT" => "Alt".to_string(),
         name => name.to_string(),
     });
-    let key = combo.key.strip_prefix("KEY_").unwrap_or(&combo.key);
-    let mut letters = key.chars();
-    let key = match (key, letters.next(), letters.next()) {
-        ("Left", ..) => "\u{2190}".to_string(),
-        ("Up", ..) => "\u{2191}".to_string(),
-        ("Right", ..) => "\u{2192}".to_string(),
-        ("Down", ..) => "\u{2193}".to_string(),
-        ("space", ..) => "Space".to_string(),
-        ("XF86_PowerOff", ..) => "Power button".to_string(),
-        ("XF86_Sleep", ..) => "Sleep key".to_string(),
-        ("XF86_Hibernate", ..) => "Hibernate key".to_string(),
-        (_, Some(letter), None) => letter.to_uppercase().collect(),
-        _ => key.trim_start_matches("XF86_").replace('_', " "),
+    modifiers.chain([key_name(&combo.key)]).collect()
+}
+
+/// What is on the key that is stored as `key`. More than one name may stand for the same.
+fn key_name(key: &str) -> String {
+    use xkbcommon::xkb::keysyms;
+    let known = match icedtea_registry_schema::key_name_to_keysym(key) {
+        keysyms::KEY_Left => "\u{2190}",
+        keysyms::KEY_Up => "\u{2191}",
+        keysyms::KEY_Right => "\u{2192}",
+        keysyms::KEY_Down => "\u{2193}",
+        keysyms::KEY_space => "Space",
+        keysyms::KEY_Page_Up => "Page Up",
+        keysyms::KEY_Page_Down => "Page Down",
+        keysyms::KEY_XF86PowerOff => "Power button",
+        keysyms::KEY_XF86Sleep => "Sleep key",
+        keysyms::KEY_XF86Hibernate => "Hibernate key",
+        _ => "",
     };
-    modifiers.chain([key]).collect()
+    if !known.is_empty() {
+        return known.to_string();
+    }
+    let bare = key.strip_prefix("KEY_").unwrap_or(key);
+    let mut letters = bare.chars();
+    if let (Some(letter), None) = (letters.next(), letters.next()) {
+        return letter.to_uppercase().collect();
+    }
+    let Some(bare) = bare.strip_prefix("XF86") else {
+        return bare.replace('_', " ");
+    };
+    // `AudioRaiseVolume`, of a key for just that.
+    let mut words = String::new();
+    for letter in bare.trim_start_matches('_').chars() {
+        if letter.is_uppercase() && words.ends_with(char::is_lowercase) {
+            words.push(' ');
+            words.extend(letter.to_lowercase());
+        } else {
+            words.push(letter);
+        }
+    }
+    words
 }
 
 /// `combo` as it is called in a text: `Super+Shift+Q`.
@@ -357,7 +415,9 @@ pub fn capture_key(armed: bool, ev: &KeyEvent) -> Option<Msg> {
         return None;
     }
     let keysym = normalise_keysym(ev.base.raw(), ev.keysym.raw());
-    if keysym == xkbcommon::xkb::keysyms::KEY_Escape {
+    let held = Mods::CTRL | Mods::ALT | Mods::SHIFT | Mods::LOGO;
+    // With others it is a shortcut like any.
+    if keysym == xkbcommon::xkb::keysyms::KEY_Escape && !ev.mods.intersects(held) {
         return Some(Msg::CaptureCancelled);
     }
     Some(Msg::KeyCaptured {
@@ -463,7 +523,19 @@ mod tests {
             names(&["SUPER", "CTRL", "ALT"], "KEY_Left"),
             "Super Ctrl Alt \u{2190}"
         );
-        assert_eq!(names(&[], "XF86_PowerOff"), "Power button");
+        for (key, name) in [
+            ("XF86_PowerOff", "Power button"),
+            ("KEY_XF86PowerOff", "Power button"),
+            ("XF86_Sleep", "Sleep key"),
+            ("KEY_XF86Sleep", "Sleep key"),
+            ("KEY_Prior", "Page Up"),
+            ("KEY_Page_Up", "Page Up"),
+            ("KEY_Next", "Page Down"),
+            ("KEY_XF86AudioRaiseVolume", "Audio raise volume"),
+            ("KEY_KP_Add", "KP Add"),
+        ] {
+            assert_eq!(names(&[], key), name);
+        }
         assert_eq!(names(&["SHIFT"], "KEY_Page_Down"), "Shift Page Down");
         assert_eq!(names(&[], "KEY_\u{e9}"), "\u{c9}");
 
@@ -498,6 +570,55 @@ mod tests {
         );
         let listed = action_list(&m.model.working);
         assert!(!listed.contains(&"workspace:3".to_string()) && all.contains_key("workspace:3"));
+    }
+
+    /// The keys stay in their column, whatever they are: what has no room is in another line, and
+    /// a name that is longer than the column is cut.
+    // Mutation checks: have them all in one line; do not cut a name.
+    #[test]
+    fn the_caps_of_a_shortcut_stay_in_their_column() {
+        for (is_narrow, room) in [(false, KEYS_PX), (true, KEYS_NARROW_PX)] {
+            for (key, modifiers) in [
+                ("KEY_w", 4),
+                ("KEY_XF86AudioRaiseVolume", 4),
+                ("KEY_Page_Down", 3),
+                ("KEY_WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", 0),
+                ("KEY_a", 2),
+            ] {
+                let (mut m, _workers) = crate::app::tests::test_model();
+                m.page = crate::pages::PageId::Keybindings;
+                m.is_narrow = is_narrow;
+                let all = ["SUPER", "CTRL", "ALT", "SHIFT"];
+                let modifiers = all[..modifiers].iter().map(|it| (*it).to_string());
+                let (modifiers, key) = (modifiers.collect(), key.to_string());
+                let keys = &mut m.model.working.keybindings;
+                keys.insert("close".to_string(), KeyCombo { modifiers, key });
+                let count = key_names(&m.model.working.keybindings["close"]).len();
+                let size = if is_narrow { (640, 480) } else { (1200, 700) };
+                let probe = crate::app::tests::probe_in(m, size);
+                let place = |node: &icedtea_ui::css::node::Node| {
+                    probe.allocation(node).expect("a place").border_box
+                };
+                let mut nodes = probe.root().descendants();
+                let column = nodes.find(|node| {
+                    let id = node.id();
+                    id.is_some_and(|id| id.as_str() == "kb_combo_close")
+                });
+                let column = column.expect("the column");
+                let at = place(&column);
+                assert!((at.width - room as f32).abs() < 0.5, "{at:?}");
+                let caps = column.descendants();
+                let caps = caps.filter(|node| node.classes().iter().any(|it| it.as_str() == "key"));
+                let caps: Vec<_> = caps.map(|node| place(&node)).collect();
+                assert_eq!(caps.len(), count);
+                assert!(
+                    caps.iter().all(|cap| cap.right() <= at.right() + 0.5),
+                    "{caps:?}"
+                );
+                let lines = caps.iter().filter(|cap| (cap.x - at.x).abs() < 0.5);
+                assert_eq!(lines.count() == 1, count <= 3, "{caps:?}");
+            }
+        }
     }
 
     /// `KEY_NoSymbol` is 0; a keycode the keymap does not map reports it as
@@ -604,6 +725,16 @@ mod tests {
     /// Restore.
     #[test]
     fn escape_cancels_the_capture() {
+        // It is a key like any with another held, but for one that is only on.
+        for (mods, cancels) in [
+            (Mods::LOGO, false),
+            (Mods::SHIFT, false),
+            (Mods::CAPS, true),
+        ] {
+            let ev = press(1, keysyms::KEY_Escape, keysyms::KEY_Escape, mods);
+            let is_cancel = matches!(capture_key(true, &ev), Some(Msg::CaptureCancelled));
+            assert_eq!(is_cancel, cancels, "{mods:?}");
+        }
         let ev = press(1, keysyms::KEY_Escape, keysyms::KEY_Escape, Mods::empty());
         assert!(matches!(
             capture_key(true, &ev),

@@ -1,8 +1,8 @@
 /* icedtea-settings' own sheet, layered over the GTK theme as a user-origin
  * overlay, the mechanism the user's ~/.config/gtk-4.0/gtk.css uses.
  *
- * Flat, as the settings of Windows 10 are: no boxes but on Displays, corners of
- * 2 px, light headings. The colours are those of the mode, by what they are
+ * Flat, as the settings of Windows 10 are: no boxes but on Displays, no round
+ * corners (2 px at most), light headings. The colours are those of the mode, by what they are
  * for (`registry-schema/theme/dark.css`). */
 
 /* TOKENS: until the modes are there, the same names for the colours of the
@@ -90,18 +90,14 @@
     font-weight: 400;
 }
 
+/* What takes more lines than usual keeps its distance as well. */
 .setting {
-    min-height: 52px;
+    min-height: 40px;
+    padding: 6px 0;
 }
 
 .setting.slim {
-    min-height: 44px;
-}
-
-/* The names have more lines there. */
-.narrow .page .setting {
-    padding-top: 5px;
-    padding-bottom: 5px;
+    min-height: 32px;
 }
 
 .note {
@@ -148,6 +144,12 @@
 
 #content button.swatch {
     padding: 0 5px;
+}
+
+/* The colour that there is. */
+#content button.swatch.chosen {
+    padding: 0 3px;
+    border: 3px solid @accent;
 }
 
 #content button:hover {
@@ -242,13 +244,13 @@
 
 #displays_desk {
     background-color: @bar_bg;
-    border-radius: 10px;
+    border-radius: 2px;
 }
 
 .settings-card {
     background-color: @raised_bg;
     border: 1px solid @line;
-    border-radius: 10px;
+    border-radius: 2px;
 }
 
 .settings-card .setting {
@@ -259,11 +261,6 @@
 
 .settings-card .setting:first-child {
     border-top-color: transparent;
-}
-
-.settings-card button,
-.settings-card spinbutton {
-    border-radius: 7px;
 }
 
 /* The canvas: `Event::PointerDown`'s `local` is border-box relative
