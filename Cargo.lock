@@ -1604,7 +1604,6 @@ dependencies = [
  "icedtea-registry",
  "icedtea-registry-schema",
  "icedtea-session",
- "icedtea-settings",
  "icedtea-ui",
  "jiff",
  "rustix 1.1.7",
