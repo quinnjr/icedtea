@@ -116,7 +116,7 @@ pages' order; what a page changes, and how that is saved, is as it was.
 
 - **Window:** 960x700, or what the output has room for. The list of the pages is
   at the left (212 px: icon, name, and a stripe in the accent colour at the
-  current one), the page beside it, at the top, and scrolls. Below 930 px of
+  current one), the page beside it, at the top, and scrolls. Below 940 px of
   width the list has only its icons, and the names of the settings a column of
   160 px.
 - **Pages:** Appearance, Windows (`behavior`), Workspaces, Shortcuts

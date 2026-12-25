@@ -83,7 +83,7 @@ pub fn action_name(action: &str) -> String {
 }
 
 /// How wide the column of the keys is, in px, and how wide it is in a narrow window.
-const KEYS_PX: i32 = 210;
+const KEYS_PX: i32 = 190;
 const KEYS_NARROW_PX: i32 = 170;
 
 /// The page called Shortcuts.

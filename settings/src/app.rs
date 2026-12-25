@@ -115,7 +115,7 @@ enum Failure {
 }
 
 /// How wide the window is at least for the names of the pages to be beside them.
-pub const WIDE_PX: u32 = 930;
+pub const WIDE_PX: u32 = 940;
 
 /// How long the bar says something that is well, and that nothing has to be done about.
 const SAID_FOR: std::time::Duration = std::time::Duration::from_secs(5);
