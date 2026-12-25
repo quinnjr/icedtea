@@ -385,6 +385,39 @@ impl ResizeEdges {
 /// zero (or negative) size by dragging past the opposite edge.
 pub const MIN_WINDOW_SIZE: (i32, i32) = (160, 80);
 
+/// How small and how large a client lets its window be: width and height of the frame. It has
+/// no say in what is 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SizeLimits {
+    pub min: (i32, i32),
+    pub max: (i32, i32),
+}
+
+impl SizeLimits {
+    /// Whether the width, and the height, can be only what they are.
+    pub fn is_fixed(self) -> (bool, bool) {
+        let is_fixed = |min: i32, max: i32| max > 0 && min >= max;
+        (
+            is_fixed(self.min.0, self.max.0),
+            is_fixed(self.min.1, self.max.1),
+        )
+    }
+
+    /// `size` as near as it can be, for a window that had `before`: no smaller than
+    /// [`MIN_WINDOW_SIZE`], but for one that was so already or has to be.
+    fn clamp(self, size: (i32, i32), before: (i32, i32)) -> (i32, i32) {
+        let clamp = |size: i32, before: i32, floor: i32, min: i32, max: i32| {
+            let size = size.max(floor.min(before.max(1))).max(min);
+            if max > 0 { size.min(max) } else { size }
+        };
+        let floor = MIN_WINDOW_SIZE;
+        (
+            clamp(size.0, before.0, floor.0, self.min.0, self.max.0),
+            clamp(size.1, before.1, floor.1, self.min.1, self.max.1),
+        )
+    }
+}
+
 /// Pointer-driven interactive resize, the counterpart of [`DragMachine`].
 /// Started by the xdg `resize_request` handler (the client asks for it while
 /// already holding the button down) and stepped by the same pointer
@@ -394,6 +427,7 @@ pub struct ResizeMachine {
     edges: ResizeEdges,
     start_geometry: Rectangle,
     start_pointer: (i32, i32),
+    limits: SizeLimits,
 }
 
 impl Default for ResizeMachine {
@@ -414,7 +448,13 @@ impl ResizeMachine {
                 height: 0,
             },
             start_pointer: (0, 0),
+            limits: SizeLimits::default(),
         }
+    }
+
+    /// The size that it has to keep to, until the next [`Self::begin`].
+    pub fn set_limits(&mut self, limits: SizeLimits) {
+        self.limits = limits;
     }
 
     pub fn begin(
@@ -428,6 +468,7 @@ impl ResizeMachine {
         self.edges = edges;
         self.start_geometry = geometry;
         self.start_pointer = pointer;
+        self.limits = SizeLimits::default();
     }
 
     pub fn window_id(&self) -> Option<WindowId> {
@@ -440,7 +481,7 @@ impl ResizeMachine {
     }
 
     /// The geometry the window should have with the pointer at `pointer`,
-    /// clamped to [`MIN_WINDOW_SIZE`]. `None` when no resize is in progress.
+    /// clamped to [`MIN_WINDOW_SIZE`] and to what its client allows. `None` when no resize is in progress.
     pub fn geometry_for(&self, pointer: (i32, i32)) -> Option<Rectangle> {
         self.window_id?;
         let (dx, dy) = (
@@ -449,18 +490,19 @@ impl ResizeMachine {
         );
         let g = self.start_geometry;
         let (mut x, mut y, mut width, mut height) = (g.x, g.y, g.width, g.height);
+        let clamp = |width, height| self.limits.clamp((width, height), (g.width, g.height));
         if self.edges.right {
-            width = (g.width + dx).max(MIN_WINDOW_SIZE.0);
+            width = clamp(g.width + dx, height).0;
         }
         if self.edges.left {
-            width = (g.width - dx).max(MIN_WINDOW_SIZE.0);
+            width = clamp(g.width - dx, height).0;
             x = g.x + g.width - width;
         }
         if self.edges.bottom {
-            height = (g.height + dy).max(MIN_WINDOW_SIZE.1);
+            height = clamp(width, g.height + dy).1;
         }
         if self.edges.top {
-            height = (g.height - dy).max(MIN_WINDOW_SIZE.1);
+            height = clamp(width, g.height - dy).1;
             y = g.y + g.height - height;
         }
         Some(Rectangle {
@@ -847,5 +889,73 @@ mod tests {
         assert!(keysym_is_modifier(watched, xkb::keysyms::KEY_Control_L));
         assert!(keysym_is_modifier(watched, xkb::keysyms::KEY_Alt_L));
         assert!(!keysym_is_modifier(watched, xkb::keysyms::KEY_Shift_L));
+    }
+
+    /// A size that the client asks for counts, also below the smallest one that we would have,
+    /// and the edge across stays where it is. A window that is small already does not jump.
+    // Mutation checks: leave out the client's min, or max; have our own smallest size win over
+    // its max; have it apply to one that is smaller already; keep the limits for the next resize.
+    #[test]
+    fn a_resize_keeps_to_what_the_client_allows() {
+        let all = |top_left: bool| ResizeEdges {
+            top: top_left,
+            left: top_left,
+            bottom: !top_left,
+            right: !top_left,
+        };
+        let limits = |min, max| SizeLimits { min, max };
+        let none = limits((0, 0), (0, 0));
+        let (large, small) = ((600, 400), (120, 60));
+        for (limits, before, by, expected) in [
+            (none, large, (-1000, -1000), MIN_WINDOW_SIZE),
+            (none, large, (10, 20), (610, 420)),
+            (
+                limits((300, 200), (0, 0)),
+                large,
+                (-1000, -1000),
+                (300, 200),
+            ),
+            (limits((0, 0), (700, 500)), large, (1000, 1000), (700, 500)),
+            (limits((0, 0), (700, 0)), large, (1000, 1000), (700, 1400)),
+            (limits((0, 0), (100, 50)), small, (1000, 1000), (100, 50)),
+            (none, small, (1, 1), (121, 61)),
+            (none, small, (-1000, -1000), small),
+        ] {
+            for top_left in [false, true] {
+                let before = Rectangle {
+                    x: 50,
+                    y: 70,
+                    width: before.0,
+                    height: before.1,
+                };
+                let mut resize = ResizeMachine::new();
+                resize.begin(WindowId(1), all(top_left), before, (0, 0));
+                resize.set_limits(limits);
+                let sign = if top_left { -1 } else { 1 };
+                let is = resize.geometry_for((by.0 * sign, by.1 * sign)).unwrap();
+                assert_eq!((is.width, is.height), expected, "{limits:?}, {by:?}");
+                let corner = |it: Rectangle| {
+                    if top_left {
+                        (it.x + it.width, it.y + it.height)
+                    } else {
+                        (it.x, it.y)
+                    }
+                };
+                assert_eq!(corner(is), corner(before), "{limits:?}, {by:?}");
+            }
+        }
+        let mut resize = ResizeMachine::new();
+        let before = Rectangle {
+            x: 0,
+            y: 0,
+            width: 600,
+            height: 400,
+        };
+        resize.set_limits(limits((0, 0), (600, 400)));
+        resize.begin(WindowId(1), all(false), before, (0, 0));
+        assert_eq!(resize.geometry_for((10, 0)).unwrap().width, 610);
+        assert_eq!(limits((5, 5), (5, 0)).is_fixed(), (true, false));
+        assert_eq!(limits((4, 0), (5, 5)).is_fixed(), (false, false));
+        assert_eq!(none.is_fixed(), (false, false));
     }
 }

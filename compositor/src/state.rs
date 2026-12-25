@@ -584,6 +584,21 @@ fn layer_holds_keyboard_focus(
     layer_focus.is_some_and(|id| layers.get(&id).is_some_and(|entry| entry.mapped))
 }
 
+/// The cursor for a pointer that has hold of `edges`, or could.
+fn resize_cursor(edges: input::ResizeEdges) -> wlr::CursorShape {
+    use wlr::CursorShape;
+    match (edges.top, edges.bottom, edges.left, edges.right) {
+        (true, _, true, _) => CursorShape::NwResize,
+        (true, _, _, true) => CursorShape::NeResize,
+        (_, true, true, _) => CursorShape::SwResize,
+        (_, true, _, true) => CursorShape::SeResize,
+        (true, ..) => CursorShape::NResize,
+        (_, true, ..) => CursorShape::SResize,
+        (_, _, true, _) => CursorShape::WResize,
+        _ => CursorShape::EResize,
+    }
+}
+
 /// Finding 6, testing: the client's `wlr::Edges` -> `input::ResizeEdges`
 /// mapping [`State::begin_client_resize`] uses, extracted as a pure
 /// field-by-field translation so it is unit-testable without a live
@@ -927,6 +942,13 @@ pub struct State {
     pub pointer_pressed: bool,
     /// Every button that is held.
     held_buttons: HashSet<u32>,
+    /// The edges that the pointer is on, or that it has hold of. Its cursor says so.
+    grip: Option<input::ResizeEdges>,
+    /// It is over all that there is while the button is held that took an edge. No client gets to
+    /// have the pointer, or the release of a press that it knows nothing of.
+    grip_shield: Option<wlr::RectId>,
+    /// What clients said of the size of their windows, without the title bar.
+    size_limits: HashMap<WindowId, input::SizeLimits>,
     /// Where the pointer last was, by its own events or as it was moved with its output. wlroots
     /// moves it by itself when the layout changes, before anything tells of that.
     pointer_at: Option<(f64, f64)>,
@@ -1719,6 +1741,9 @@ impl State {
             pointer_location: (0, 0),
             pointer_pressed: false,
             held_buttons: HashSet::new(),
+            grip: None,
+            grip_shield: None,
+            size_limits: HashMap::new(),
             pointer_at: None,
             // M7 input mirrors, feeding `Snapshot.cursor_visible` /
             // `cursor_pos` / `touch_active` (see each field's doc).
@@ -3611,6 +3636,7 @@ impl State {
             // (review finding M1): the row vanished without going through
             // it, so the raster it left behind has to be collected here.
             self.title_rasters.remove(&id);
+            self.size_limits.remove(&id);
             self.title_icons.forget_window(id);
             if self.ssd_hover.is_some_and(|(hid, _)| hid == id) {
                 self.ssd_hover = None;
@@ -3705,6 +3731,7 @@ impl State {
         // or fullscreen window's title is never drawn, and shaping it would
         // be pure waste on the most common client kind there is.
         let decorated = ssd && visible;
+        let grips = crate::decoration::grip_rects(geo, self.free_edges(id));
         let (gw, gh) = button_cell(bar);
         let button_fg = self.button_fg(id, focused);
         if decorated {
@@ -3762,7 +3789,200 @@ impl State {
             title_px,
             button_glyph_px,
             active_button,
+            grips,
         );
+    }
+
+    /// The edges by which the user can resize window `id`: none that its client draws itself, or
+    /// that lie against the screen's, or that cannot move.
+    fn free_edges(&self, id: WindowId) -> input::ResizeEdges {
+        let Some(w) = self.window_manager.get(id) else {
+            return input::ResizeEdges::default();
+        };
+        let ssd =
+            crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, w.fullscreen);
+        if !ssd || w.maximized {
+            return input::ResizeEdges::default();
+        }
+        let all = input::ResizeEdges {
+            top: true,
+            bottom: true,
+            left: true,
+            right: true,
+        };
+        let zone = self.floating.get(&id).and_then(|it| it.snapped);
+        let edges = zone.map_or(all, layout::SnapZone::free_edges);
+        let limits = self.size_limits.get(&id).copied().unwrap_or_default();
+        let (is_wide, is_high) = limits.is_fixed();
+        input::ResizeEdges {
+            top: edges.top && !is_high,
+            bottom: edges.bottom && !is_high,
+            left: edges.left && !is_wide,
+            right: edges.right && !is_wide,
+        }
+    }
+
+    /// The window that can be resized at `(x, y)`, and by which edges. What lies above its grip
+    /// there wins: another window, the bar, a menu.
+    fn grip_at(&self, x: f64, y: f64) -> Option<(WindowId, input::ResizeEdges)> {
+        if self.session_locked {
+            return None;
+        }
+        let point = (x.floor() as i32, y.floor() as i32);
+        for w in self.window_manager.painted_windows() {
+            let Rectangle {
+                x: left,
+                y: top,
+                width,
+                height,
+            } = w.geometry;
+            let is_in =
+                (left..left + width).contains(&point.0) && (top..top + height).contains(&point.1);
+            if is_in {
+                return None;
+            }
+            let free = self.free_edges(w.id);
+            if let Some(edges) = crate::decoration::grip_at(w.geometry, free, point) {
+                // The scene knows of all that is not a window, and of what a client draws outside
+                // its own.
+                let is_there = self.wayland.is_on_grip(w.id, x, y);
+                return is_there.then_some((w.id, edges));
+            }
+        }
+        None
+    }
+
+    /// Have the cursor say whether there is an edge to take where the pointer is.
+    fn update_grip(&mut self, x: f64, y: f64) {
+        let is_held = !self.held_buttons.is_empty();
+        let grip = if self.grip_shield.is_some() && self.resize.window_id().is_some() {
+            self.grip
+        } else if is_held || self.pointer_locked_for_focus() {
+            None
+        } else {
+            self.grip_at(x, y).map(|(_, edges)| edges)
+        };
+        if grip != self.grip {
+            self.grip = grip;
+            let shape = grip.map_or(wlr::CursorShape::Default, resize_cursor);
+            self.apply_cursor_shape(shape);
+        }
+    }
+
+    /// Have the cursor of an edge be there still after all else that this turn of the loop did:
+    /// the window may be gone from below the pointer, and a client that the pointer leaves for
+    /// the edge takes the cursor's shape with it.
+    fn keep_grip_cursor(&mut self) {
+        if self.grip.is_none() {
+            return;
+        }
+        if let Some((x, y)) = self.pointer_at {
+            self.update_grip(x, y);
+        }
+        let Some(shape) = self.grip.map(resize_cursor) else {
+            return;
+        };
+        let runtime = self.wayland.runtime();
+        if runtime.is_some_and(|rt| rt.cursor_shape() != Some(shape)) {
+            self.apply_cursor_shape(shape);
+        }
+    }
+
+    /// Begin to resize window `id` by `edges`, with the pointer at `pointer`.
+    fn begin_grip_resize(
+        &mut self,
+        id: WindowId,
+        edges: input::ResizeEdges,
+        pointer: (i32, i32),
+    ) -> Option<()> {
+        self.focus_pressed_window(id)?;
+        self.bring_forward(id);
+        self.begin_resize(id, edges, pointer)?;
+        self.grip = Some(edges);
+        self.apply_cursor_shape(resize_cursor(edges));
+        self.shield_clients();
+        self.emit_pending();
+        Some(())
+    }
+
+    fn begin_resize(
+        &mut self,
+        id: WindowId,
+        edges: input::ResizeEdges,
+        pointer: (i32, i32),
+    ) -> Option<()> {
+        let geometry = self.window_manager.get(id)?.geometry;
+        self.resize.begin(id, edges, geometry, pointer);
+        self.resize.set_limits(self.frame_limits(id));
+        self.held = self.held_as_it_is(id);
+        Some(())
+    }
+
+    /// What the client of window `id` allows for the frame.
+    fn frame_limits(&self, id: WindowId) -> input::SizeLimits {
+        let limits = self.size_limits.get(&id).copied().unwrap_or_default();
+        let ssd = self.window_manager.get(id).is_some_and(|w| {
+            crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, w.fullscreen)
+        });
+        let bar = if ssd {
+            crate::decoration::TITLE_BAR_HEIGHT
+        } else {
+            0
+        };
+        let with_bar = |(width, height): (i32, i32)| {
+            let height = if height > 0 {
+                height.saturating_add(bar)
+            } else {
+                0
+            };
+            (width, height)
+        };
+        input::SizeLimits {
+            min: with_bar(limits.min),
+            max: with_bar(limits.max),
+        }
+    }
+
+    /// Take note of what the client of window `id` allows, which decides on its grips.
+    fn note_size_limits(&mut self, id: WindowId, state: wlr::ToplevelState) {
+        let limits = input::SizeLimits {
+            min: (state.min_width, state.min_height),
+            max: (state.max_width, state.max_height),
+        };
+        let before = self.size_limits.insert(id, limits).unwrap_or_default();
+        if before.is_fixed() != limits.is_fixed() && !self.session_locked {
+            self.sync_decoration(id);
+        }
+    }
+
+    fn shield_clients(&mut self) {
+        let Some(runtime) = self.wayland.runtime().cloned() else {
+            return;
+        };
+        let all = self.outputs.values().map(|output| output.geometry);
+        let Some(all) = all.reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rectangle {
+                x,
+                y,
+                width: (a.x + a.width).max(b.x + b.width) - x,
+                height: (a.y + a.height).max(b.y + b.height) - y,
+            }
+        }) else {
+            return;
+        };
+        self.drop_grip_shield();
+        let band = wlr::Band::Overlay;
+        if let Ok(rect) = runtime.add_rect_in_band(band, all.width, all.height, [0.0; 4]) {
+            runtime.set_rect_position(rect, all.x, all.y);
+            self.grip_shield = Some(rect);
+        }
+    }
+
+    fn drop_grip_shield(&mut self) {
+        if let (Some(rect), Some(runtime)) = (self.grip_shield.take(), self.wayland.runtime()) {
+            runtime.remove_rect(rect);
+        }
     }
 
     /// The three title-bar button colors, in `decoration::button_rects`'
@@ -4329,6 +4549,7 @@ impl State {
         self.title_icons.forget_window(id);
         self.wayland.forget(id);
         self.window_manager.remove_window(id);
+        self.size_limits.remove(&id);
         self.fullscreen_saved_geometry.remove(&id);
         self.floating.remove(&id);
         self.end_stale_grab();
@@ -7844,13 +8065,9 @@ impl State {
             return;
         }
         let w = self.window_manager.get(id);
-        let w = w.filter(|w| !w.fullscreen && !w.maximized);
-        let Some(geo) = w.map(|w| w.geometry) else {
-            return;
-        };
-        self.resize
-            .begin(id, resize_edges_from_wlr(edges), geo, pointer);
-        self.held = self.held_as_it_is(id);
+        if w.is_some_and(|w| !w.fullscreen && !w.maximized) {
+            self.begin_resize(id, resize_edges_from_wlr(edges), pointer);
+        }
     }
 
     /// Pointer motion at `pointer` (output logical coordinates) during an
@@ -9231,6 +9448,7 @@ impl wlr::LoopHandler for State {
         self.drain_wallpaper();
         self.drain_title_icons();
         self.tell_of_inhibitors();
+        self.keep_grip_cursor();
         self.quitting
     }
 }
@@ -9336,6 +9554,7 @@ impl wlr::ToplevelHandler for State {
         // scheduled has not gone out yet, so the reframe's size replaces
         // it rather than following it.
         if let Some(window_id) = window {
+            self.note_size_limits(window_id, toplevel.state());
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
             self.fit_on_output(window_id, self.usable_geo_for_pointer());
         }
@@ -9469,15 +9688,16 @@ impl wlr::ToplevelHandler for State {
         let Some(toplevel) = wlr::Toplevel::from_surface(surface) else {
             return;
         };
-        if toplevel.configure_pending() {
-            return;
-        }
         let key = crate::wayland::ToplevelKey::new(toplevel.id());
         let Some(window_id) = self.wayland.window_for(key) else {
             // Not modelled yet: this is the commit that maps the window,
             // which `mapped` adopts itself once the row exists.
             return;
         };
+        self.note_size_limits(window_id, toplevel.state());
+        if toplevel.configure_pending() {
+            return;
+        }
         self.adopt_drawn_size(window_id, toplevel.window_geometry());
     }
 
@@ -10705,6 +10925,7 @@ impl wlr::SeatHandler for State {
         // allocating `window_at_point` on every single pointer motion.
         let over = self.window_at_point(pointer);
         self.handle_pointer_motion_with_hit(pointer, over);
+        self.update_grip(x, y);
         self.emit_pending();
     }
 
@@ -10772,6 +10993,10 @@ impl wlr::SeatHandler for State {
                 // (review finding I1).
                 // It does not know of what else is above the windows, though.
                 let unmoved = self.focus_at_popup == self.model_focus();
+                if let Some((id, edges)) = self.grip_at(x, y) {
+                    self.begin_grip_resize(id, edges, pointer);
+                    return;
+                }
                 match self.press_above_windows(x, y) {
                     Some(Some(id)) => {
                         self.focus_pressed_window(id);
@@ -10791,6 +11016,8 @@ impl wlr::SeatHandler for State {
             }
         } else {
             self.handle_pointer(PointerEvent::Release { pointer });
+            self.drop_grip_shield();
+            self.update_grip(x, y);
         }
         self.emit_pending();
     }
@@ -10944,6 +11171,8 @@ impl wlr::SeatHandler for State {
             self.leave_lock();
         }
         self.session_locked = locked;
+        self.grip = None;
+        self.drop_grip_shield();
         if locked {
             // Not told again if another locker takes over.
             let runtime = self.wayland.runtime();

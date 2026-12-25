@@ -1,5 +1,7 @@
 use icedtea_contract::Rectangle;
 
+use crate::input::ResizeEdges;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapZone {
     Left,
@@ -10,6 +12,19 @@ pub enum SnapZone {
     TopRight,
     BottomLeft,
     BottomRight,
+}
+
+impl SnapZone {
+    /// The edges of a window that is snapped here that do not lie against one of the screen.
+    pub fn free_edges(self) -> ResizeEdges {
+        use SnapZone::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
+        ResizeEdges {
+            top: matches!(self, Bottom | BottomLeft | BottomRight),
+            bottom: matches!(self, Top | TopLeft | TopRight),
+            left: matches!(self, Right | TopRight | BottomRight),
+            right: matches!(self, Left | TopLeft | BottomLeft),
+        }
+    }
 }
 
 pub fn snap_zone_for_point(

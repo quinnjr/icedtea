@@ -3669,6 +3669,14 @@ impl TestClient {
         self.conn.flush().expect("flush");
     }
 
+    /// Say how small and how large the window may be. 0 is no limit.
+    pub fn set_size_limits(&mut self, min: (i32, i32), max: (i32, i32)) {
+        self.toplevel.set_min_size(min.0, min.1);
+        self.toplevel.set_max_size(max.0, max.1);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+    }
+
     pub fn request_maximize(&mut self, on: bool) {
         if on {
             self.toplevel.set_maximized();
@@ -3739,6 +3747,19 @@ impl TestClient {
         (self.shm_file, self.pool, self.buffer) = create_shm_buffer(&shm, &qh, w, h);
         self.mapped_size = (w, h);
         self.remap();
+    }
+
+    /// Draw the size that the window was last configured to have, as a real client does.
+    pub fn redraw(&mut self) {
+        let _ = self.queue.roundtrip(&mut self.state);
+        let shm = self.state.shm.clone().expect("it was bound");
+        let (w, h) = self.state.configured.expect("no configure");
+        (self.shm_file, self.pool, self.buffer) = create_shm_buffer(&shm, &self.qh, w, h);
+        self.mapped_size = (w, h);
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, w, h);
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).expect("redraw");
     }
 
     /// Map again after [`TestClient::unmap`], with the same buffer: the
