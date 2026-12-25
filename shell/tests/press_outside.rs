@@ -131,15 +131,25 @@ impl Desktop {
         assert!(self.window.toplevel_has_keyboard(), "{case}: it is open");
     }
 
-    /// It may have yet to come and go.
-    fn wait_closed(&mut self, case: &str) {
-        let since = std::cell::Cell::new(Instant::now());
-        self.wait(&format!("{case}: it is gone"), |it| {
-            if !it.window.toplevel_has_keyboard() {
-                since.set(Instant::now());
+    /// It may have yet to come and go. So may the popover, however long the shell takes for that,
+    /// and that one stays unless it is told to go.
+    fn wait_closed(&mut self, keyboard: &mut VirtualKeyboardClient, popover: &Path, case: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut since, mut told) = (Instant::now(), None::<Instant>);
+        while since.elapsed() < Duration::from_millis(1500) {
+            assert!(Instant::now() < deadline, "timed out: {case}: it is gone");
+            std::thread::sleep(Duration::from_millis(20));
+            self.window.pump();
+            if self.window.toplevel_has_keyboard() {
+                continue;
             }
-            since.get().elapsed() >= Duration::from_millis(1500)
-        });
+            since = Instant::now();
+            let is_there = std::fs::metadata(popover).is_ok_and(|it| it.len() > 0);
+            if is_there && told.is_none_or(|told| told.elapsed() > Duration::from_secs(1)) {
+                keyboard.key_press(ESCAPE);
+                told = Some(Instant::now());
+            }
+        }
     }
 
     /// It has yet to come, and what was there before may just have gone.
@@ -384,6 +394,10 @@ fn a_press_outside_the_menu_closes_it() {
             }
             it.click_at_once(clip);
             std::thread::sleep(Duration::from_millis(700));
+            if !is_open {
+                // The shell may have done neither yet.
+                it.wait(&case, |it| has_text(it) || painted() != before);
+            }
             counts = is_open || painted() == before;
             if counts {
                 it.wait(&case, has_text);
@@ -391,15 +405,13 @@ fn a_press_outside_the_menu_closes_it() {
                 it.wait("the search", |it| !has_text(it));
                 assert!(is_there(&mut it), "{case}: the popover is there");
                 it.click(LEFT, clip);
-            } else if is_there(&mut it) {
-                it.click(LEFT, clip);
             }
             // There is no menu beneath.
             if counts {
                 it.assert_closed(&case);
                 break;
             }
-            it.wait_closed(&case);
+            it.wait_closed(&mut keyboard, &popover, &case);
         }
         assert!(
             counts || delay > 0,
