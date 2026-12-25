@@ -126,15 +126,25 @@ pages' order; what a page changes, and how that is saved, is as it was.
 - **A page** is its title, then groups of rows: the name of the setting in a
   column of 260 px, with a note under it if one is needed, and the control
   beside it. No boxes, but on Displays, which has the arrangement and the
-  settings of the selected display in cards.
+  settings of the selected display in cards. Corners are square: 2 px at most,
+  on the cards as well.
 - **One bar** at the bottom, for as long as there is something to say, with one
   Revert and one Apply for all pages, for as long as there is something to
   apply. Each part (the saved settings, the displays) is applied if nothing is
   in its own way. What is well is said for five seconds; what is wrong stays
   until something is done about it.
+- **To close** the window over something that is not applied has the bar ask:
+  Cancel (or Escape), Discard, or Apply, which closes it once all is applied.
+  Only the first request asks, so nothing waits for the window for good.
+- **Wallpaper:** its small picture is decoded and scaled on a thread of its own,
+  within the limits for any image that the user chose. One that is gone or
+  damaged is said to be, in place of its folder.
 - **Shortcuts** are grouped, each action by what it does and its keys on caps. An
   action in the store that the program does not know has a row under "Other",
-  by its name there. What a shortcut is in conflict with is beside it.
+  by its name there. What a shortcut is in conflict with is beside it. While one
+  is recorded, Escape alone cancels; with a modifier it is a key like any.
+- **Gone:** the Test button of Displays. A refused Apply leaves the displays as
+  they were, which is all that a Test told.
 - **Not shown:** the corner radius (nothing draws it; the stored value stays) and
   a display's position in numbers.
 - **Colours** are the tokens of the mode, by what they are for; the sheet and the
