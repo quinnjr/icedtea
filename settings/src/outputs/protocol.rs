@@ -116,6 +116,9 @@ pub enum OutputsMsg {
     /// A configuration was reported as applied, but a display is on that was to be off, or the
     /// other way round: the compositor took that back. Carries what the displays are like.
     NotApplied(Vec<Head>),
+    /// It was not taken back: the displays are as they were asked to be. After each apply that
+    /// succeeded comes either this or [`Self::NotApplied`].
+    Settled,
     /// A submitted configuration was cancelled (superseded by a change the
     /// compositor made meanwhile); the client should re-read and retry.
     ApplyCancelled,
@@ -715,6 +718,8 @@ impl Dispatch<WlCallback, Asked> for OutputsState {
         if state.heads.iter().any(is_otherwise) {
             let heads = state.heads.iter().map(HeadEntry::snapshot).collect();
             state.emit(OutputsMsg::NotApplied(heads));
+        } else {
+            state.emit(OutputsMsg::Settled);
         }
     }
 }

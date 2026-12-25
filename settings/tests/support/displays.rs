@@ -280,6 +280,12 @@ impl SettingsDriver {
         driver
     }
 
+    /// Press a key, by its evdev code, and let go of it.
+    pub fn press_key(&mut self, key: u32) {
+        self.keyboard.key_press(key);
+        self.keyboard.pump();
+    }
+
     /// Look where the window is: it goes along with its output.
     pub fn find_window(&mut self) {
         (self.origin, self.window_size) = self.wait_for_window_origin();

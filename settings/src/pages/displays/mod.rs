@@ -274,6 +274,7 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
                     state::accept(&mut m.displays, &applied);
                 }
                 m.displays_status = STATUS_APPLIED.to_string();
+                m.displays_unsettled = true;
             }
         }
         OutputsMsg::ApplyFailed { is_test } => {
@@ -294,18 +295,21 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
         }
         OutputsMsg::NotApplied(heads) => {
             // Not the end of a request: that was the `ApplySucceeded` before it.
+            m.displays_unsettled = false;
             let st = &mut m.displays;
             state::follow(st, heads);
             controls::repopulate(st);
             republish_view(st);
             m.displays_status = STATUS_REJECTED.to_string();
         }
+        OutputsMsg::Settled => m.displays_unsettled = false,
         OutputsMsg::ApplyCancelled => {
             end_request(m);
             m.displays_status = STATUS_SUPERSEDED.to_string();
         }
         OutputsMsg::ManagerUnavailable | OutputsMsg::Disconnected => {
             end_request(m);
+            m.displays_unsettled = false;
             m.outputs_available = false;
             m.displays_status = String::new();
         }

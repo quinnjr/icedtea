@@ -135,7 +135,10 @@ pages' order; what a page changes, and how that is saved, is as it was.
   until something is done about it.
 - **To close** the window over something that is not applied has the bar ask:
   Cancel (or Escape), Discard, or Apply, which closes it once all is applied.
-  Only the first request asks, so nothing waits for the window for good.
+  A second request closes it, so nothing waits for the window for good, but only
+  if it was the active window since it asked. One that is minimized or on another
+  workspace calls for the user in the taskbar, and asks again. Apply waits until
+  the compositor is known to have kept the displays, and for five seconds at most.
 - **Wallpaper:** its small picture is decoded and scaled on a thread of its own,
   within the limits for any image that the user chose. One that is gone or
   damaged is said to be, in place of its folder.
@@ -143,6 +146,9 @@ pages' order; what a page changes, and how that is saved, is as it was.
   action in the store that the program does not know has a row under "Other",
   by its name there. What a shortcut is in conflict with is beside it. While one
   is recorded, Escape alone cancels; with a modifier it is a key like any.
+- **Displays by keyboard:** with more than one screen, the card starts with a list
+  of them (Screen), and one of the places at each side of every other that is on
+  (Place). "As shown above" is for a screen that is at none of those.
 - **Gone:** the Test button of Displays. A refused Apply leaves the displays as
   they were, which is all that a Test told.
 - **Not shown:** the corner radius (nothing draws it; the stored value stays) and

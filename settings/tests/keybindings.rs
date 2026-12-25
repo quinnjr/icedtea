@@ -1179,3 +1179,44 @@ fn a_window_with_changes_asks_before_it_is_closed() {
     close(&s);
     assert!(s.ends());
 }
+
+/// A window that is minimized, or on another workspace, calls for the user when it has something to
+/// ask, and another click on its button in the taskbar closes nothing that they have not seen.
+// Mutation checks: take the question for seen; have the compositor not call; never tell that the
+// window is active.
+#[test]
+fn a_window_that_is_not_to_be_seen_asks_until_it_is() {
+    use icedtea_harness::DbCommand;
+    for is_minimized in [true, false] {
+        let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+        s.select_page(PAGE_KEYBINDINGS);
+        s.wait_for_alloc("keybindings_list");
+        set_shortcut(&mut s, "close", KEY_B);
+        s.wait_for_click_target("apply");
+        let window = s.compositor.snapshot().windows[0].id;
+        let hide = |on: bool| match is_minimized {
+            true => DbCommand::Minimize(window, on),
+            false => DbCommand::SetWorkspace(u32::from(on)),
+        };
+        s.wait_for_line("msg Activated(true)").expect("active");
+        let left = s.count_lines("msg Activated(false)");
+        s.compositor.send(hide(true));
+        s.wait_for_line_after("msg Activated(false)", left)
+            .expect("it hears that the user is elsewhere");
+        for times in 0..3 {
+            s.compositor.send(DbCommand::Close(window));
+            s.wait_for_line_after("msg CloseAsked", times)
+                .expect("it asks each time");
+        }
+        assert!(s.compositor.snapshot().windows[0].attention);
+        let came = s.count_lines("msg Activated(true)");
+        s.compositor.send(hide(false));
+        s.compositor.send(DbCommand::Focus(window));
+        s.wait_for_line_after("msg Activated(true)", came)
+            .expect("the user is there");
+        s.wait_for_click_target("close_apply");
+        assert!(!s.compositor.snapshot().windows[0].attention);
+        s.compositor.send(DbCommand::Close(window));
+        assert!(s.ends());
+    }
+}

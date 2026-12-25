@@ -105,7 +105,8 @@ fn enumerates_heads_and_applies_a_configuration() {
 
 /// The compositor keeps the last display on, after wlroots has said that it is off. The page
 /// hears of it, and only then.
-// Mutation check: do not look at what the displays are like after a success.
+// Mutation checks: do not look at what the displays are like after a success; do not say that they
+// are as asked, or say so always.
 #[test]
 fn the_last_display_that_stays_on_is_reported() {
     let comp = Compositor::spawn();
@@ -135,5 +136,6 @@ fn the_last_display_that_stays_on_is_reported() {
         let is_refused =
             |msg: &OutputsMsg| matches!(msg, OutputsMsg::NotApplied(heads) if heads[0].enabled);
         assert_eq!(has(is_refused), !enabled, "{said:?}");
+        assert_eq!(has(|msg| *msg == OutputsMsg::Settled), enabled, "{said:?}");
     }
 }

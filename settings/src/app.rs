@@ -77,6 +77,10 @@ pub struct SettingsModel {
     /// not known which until an Apply succeeds or the settings are read again.
     pub maybe_applied: Vec<icedtea_registry_schema::Config>,
     pub closing: Closing,
+    /// How often the window was to close once all is applied.
+    closings: u64,
+    /// Whether the user is at this window.
+    pub is_active: bool,
     /// Counts each Revert and Apply. The answer to a Revert is only for that one: what it read
     /// may be from before a later Apply.
     pub asked: u64,
@@ -97,6 +101,9 @@ pub struct SettingsModel {
     pub displays: DisplaysState,
     pub displays_status: String,
     pub displays_in_flight: bool,
+    /// The last Apply of the displays succeeded, and it is still to be told whether the
+    /// compositor has left it at that.
+    pub displays_unsettled: bool,
     pub outputs_available: bool,
     /// The second Wayland connection, when there is one. `Cmd::Task` reaches
     /// Test/Apply through it (P4); `None` means output management is absent.
@@ -109,8 +116,11 @@ pub struct SettingsModel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing {
     No,
-    /// The bar asks what to do about that.
-    Asked,
+    /// The bar asks what to do about that. The user has not seen it while they are at another
+    /// window.
+    Asked {
+        is_seen: bool,
+    },
     /// It closes as soon as all is applied. It stays if that fails.
     Applying,
 }
@@ -140,6 +150,9 @@ pub const UNSAVED: &str = "You have changes that aren't applied yet";
 
 /// The same when the window is to be closed.
 const CLOSING: &str = "Unsaved changes. Apply them before Settings closes?";
+
+/// How long a window that is to close waits for the answers to what it has applied.
+const CLOSING_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
 
 const APPLYING: &str = "Applying\u{2026}";
 
@@ -341,6 +354,8 @@ impl SettingsModel {
             preview_of,
             preview: None,
             closing: Closing::No,
+            closings: 0,
+            is_active: false,
             model,
             registry,
             page: PageId::Appearance,
@@ -366,6 +381,7 @@ impl SettingsModel {
             displays: DisplaysState::new(),
             displays_status: String::new(),
             displays_in_flight: false,
+            displays_unsettled: false,
             outputs_available: false,
             outputs: None,
             workers,
@@ -452,11 +468,17 @@ impl SettingsModel {
         is_unsent && !self.is_reverting() || pages::displays::can_revert(self)
     }
 
+    /// Whether the bar asks what to do before the window closes.
+    fn is_asked_to_close(&self) -> bool {
+        matches!(self.closing, Closing::Asked { .. })
+    }
+
     /// What becomes of a window that is to be closed, after each message.
     fn close(&mut self) -> Cmd<Msg> {
-        let is_busy = !self.applying.is_empty() || self.displays_in_flight;
+        let is_applying = !self.applying.is_empty() || self.displays_in_flight;
+        let is_busy = is_applying || self.displays_unsettled;
         match self.closing {
-            Closing::Asked if !self.is_unsaved() => self.closing = Closing::No,
+            Closing::Asked { .. } if !self.is_unsaved() => self.closing = Closing::No,
             Closing::Applying if !is_busy => {
                 self.closing = Closing::No;
                 let is_well = self.failures.is_empty() && !self.is_unsaved();
@@ -523,6 +545,10 @@ pub enum Msg {
     CloseApplied,
     CloseDiscarded,
     CloseCancelled,
+    /// [`CLOSING_TAKES`] is over for the time with this number that the window was to close.
+    CloseWaited(u64),
+    /// The user is at this window now, or no more.
+    Activated(bool),
     Apply,
     Revert,
     /// From the reload worker, through the inbox.
@@ -650,6 +676,11 @@ pub enum Msg {
     HeadDragged(f64, f64),
     /// The pointer released over the canvas, at canvas-space `(x, y)`.
     HeadDragEnded(f64, f64),
+    /// The control panel's list of the screens, by index into `DisplaysState::heads`.
+    HeadSelected(usize),
+    /// The control panel's list of the places beside the others: see
+    /// `pages::displays::controls::pick_place`.
+    HeadPlaced(usize),
     /// The control panel's Enabled switch. Its arm writes the selected head's
     /// `enabled` flag via `pages::displays::controls::set_enabled`.
     HeadEnabledToggled(bool),
@@ -786,7 +817,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             fold_all(m, all)
         }
         Msg::CloseAsked => {
-            m.closing = Closing::Asked;
+            m.closing = Closing::Asked {
+                is_seen: m.is_active,
+            };
             m.capturing = None;
             let first = if can_apply_all(m) {
                 "close_apply"
@@ -796,13 +829,36 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::FocusId(first.to_string())
         }
         Msg::CloseApplied => {
+            // What went wrong before says nothing of this.
+            m.failures.retain(|(what, _)| *what != Failure::Chooser);
+            pages::displays::clear_status(m);
             let cmd = update(m, Msg::ApplyAll);
             m.closing = Closing::Applying;
-            cmd
+            m.closings += 1;
+            let number = m.closings;
+            let waited = Cmd::After(CLOSING_TAKES, Rc::new(move || Msg::CloseWaited(number)));
+            Cmd::Batch(vec![cmd, waited])
         }
         Msg::CloseDiscarded => Cmd::Quit,
         Msg::CloseCancelled => {
             m.closing = Closing::No;
+            Cmd::None
+        }
+        Msg::CloseWaited(number) => {
+            if m.closing == Closing::Applying && number == m.closings {
+                // All that was asked for may be done, and only that is not told.
+                m.displays_unsettled = false;
+                if !m.applying.is_empty() || m.displays_in_flight {
+                    m.closing = Closing::No;
+                }
+            }
+            Cmd::None
+        }
+        Msg::Activated(is_active) => {
+            m.is_active = is_active;
+            if let Closing::Asked { is_seen } = &mut m.closing {
+                *is_seen |= is_active;
+            }
             Cmd::None
         }
         Msg::PageSelected(index) => {
@@ -1161,6 +1217,14 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             crate::pages::displays::canvas::drag_ended(&mut m.displays, x, y);
             Cmd::None
         }
+        Msg::HeadSelected(i) => {
+            crate::pages::displays::controls::select(&mut m.displays, i);
+            Cmd::None
+        }
+        Msg::HeadPlaced(i) => {
+            crate::pages::displays::controls::pick_place(&mut m.displays, i);
+            Cmd::None
+        }
         Msg::HeadEnabledToggled(on) => {
             crate::pages::displays::controls::set_enabled(&mut m.displays, on);
             Cmd::None
@@ -1243,6 +1307,7 @@ fn is_display_edit(msg: &Msg) -> bool {
     matches!(
         msg,
         Msg::HeadDragBegan(..)
+            | Msg::HeadPlaced(_)
             | Msg::HeadEnabledToggled(_)
             | Msg::ResolutionSelected(_)
             | Msg::RefreshSelected(_)
@@ -1294,6 +1359,8 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::CloseApplied
         | Msg::CloseDiscarded
         | Msg::CloseCancelled
+        | Msg::CloseWaited(_)
+        | Msg::Activated(_)
         | Msg::WallpaperPreviewed { .. }
         | Msg::Apply
         | Msg::Revert
@@ -1316,6 +1383,8 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::HeadDragBegan(..)
         | Msg::HeadDragged(..)
         | Msg::HeadDragEnded(..)
+        | Msg::HeadSelected(_)
+        | Msg::HeadPlaced(_)
         | Msg::HeadEnabledToggled(_)
         | Msg::ResolutionSelected(_)
         | Msg::RefreshSelected(_)
@@ -1422,7 +1491,7 @@ fn footer_texts(m: &SettingsModel) -> (String, String) {
 #[must_use]
 pub fn bar_text(m: &SettingsModel) -> String {
     let (mut own, damage) = footer_texts(m);
-    if m.closing == Closing::Asked {
+    if m.is_asked_to_close() {
         return sentences([CLOSING.to_string(), conflict_text(m)]);
     }
     let displays = m.displays_status.clone();
@@ -1439,10 +1508,13 @@ fn can_apply_all(m: &SettingsModel) -> bool {
 
 /// What a request to close the window is to come as, if it is not to close.
 ///
-/// Only the first is not: nothing here can keep the window open for good.
+/// It closes the second time, so that nothing here can keep it open for good, but only if the user
+/// was at the window since the first: that may have been a click in the taskbar on one that is
+/// minimized, or on another workspace, where nobody has seen what it asks.
 #[must_use]
 pub fn instead_of_closing(m: &SettingsModel) -> Option<Msg> {
-    (m.closing == Closing::No && m.is_unsaved()).then_some(Msg::CloseAsked)
+    let is_answered = !matches!(m.closing, Closing::No | Closing::Asked { is_seen: false });
+    (!is_answered && m.is_unsaved()).then_some(Msg::CloseAsked)
 }
 
 /// Which shortcut is for which actions, if that is why nothing can be applied.
@@ -1493,7 +1565,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         // for every key press and M3's P4-D19 whole-dispatch stop swallows
         // the keystroke a focused `Entry` was waiting for.
         let armed = m.capturing.is_some();
-        let is_asked = m.closing == Closing::Asked;
+        let is_asked = m.is_asked_to_close();
         let has_picker = m.page == PageId::Appearance && m.color_picker.is_some();
         move |ev| {
             let is_escape = ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape;
@@ -1546,7 +1618,7 @@ fn bar(m: &SettingsModel) -> Option<View<Msg>> {
     let choice = |id: &str, name: &str, msg: Msg| {
         button(name).id(id).key(id).valign(Align::End).on_click(msg)
     };
-    let is_asked = m.closing == Closing::Asked;
+    let is_asked = m.is_asked_to_close();
     if is_asked {
         parts.extend([
             choice("close_cancel", "Cancel", Msg::CloseCancelled),
@@ -1690,6 +1762,9 @@ pub(crate) mod tests {
             preview_of: None,
             preview: None,
             closing: super::Closing::No,
+            closings: 0,
+            is_active: true,
+            displays_unsettled: false,
             portal_available: true,
             browse_in_flight: false,
             chosen: None,
@@ -3335,7 +3410,7 @@ pub(crate) mod tests {
     // it narrow only below 800 px; put the button beside the colours.
     #[test]
     fn there_is_room_for_the_controls() {
-        let closing = (PageId::Appearance, super::Closing::Asked);
+        let closing = (PageId::Appearance, super::Closing::Asked { is_seen: true });
         let pages = PageId::ALL.map(|page| (page, super::Closing::No));
         for (page, closing) in pages.into_iter().chain([closing]) {
             let layout = |width: u32| {
@@ -3349,6 +3424,10 @@ pub(crate) mod tests {
                 m.model.working.appearance.bar_height += 1;
                 m.capturing = Some("snap:left".to_string());
                 edit_display(&mut m);
+                let mut second = head("DP-2");
+                second.description = "Some Great Company Inc. PA32UCDM 0x1234".to_string();
+                second.x = 5000;
+                m.displays.heads.push(second);
                 let probe = probe_in(m, (width, 460));
                 let nodes = probe.root().descendants();
                 let nodes = nodes.filter(|node| ["button", "switch"].contains(&&*node.name()));
@@ -3521,7 +3600,8 @@ pub(crate) mod tests {
     /// The window asks before it closes over changes that are not applied, once: to be asked again
     /// closes it, so nothing waits for it for good. What is sent to be written is not lost.
     // Mutation checks: never ask; ask each time; ask with an Apply under way; do not look at the
-    // displays; ask while the settings are being reverted.
+    // displays; ask while the settings are being reverted; take a question for seen that was asked
+    // while the user was at another window, or for not seen by one who came and left.
     #[test]
     fn a_window_with_changes_asks_before_it_closes() {
         let asks = |m: &SettingsModel| super::instead_of_closing(m).is_some();
@@ -3532,6 +3612,15 @@ pub(crate) mod tests {
         let cmd = update(&mut m, asked);
         assert!(matches!(cmd, Cmd::FocusId(id) if id == "close_apply"));
         assert!(!asks(&m), "the second time it closes");
+        m.closing = super::Closing::Asked { is_seen: false };
+        assert!(asks(&m), "nobody has seen that");
+        update(&mut m, Msg::Activated(false));
+        assert!(asks(&m));
+        update(&mut m, Msg::Activated(true));
+        update(&mut m, Msg::Activated(false));
+        assert!(!asks(&m), "the user has been there");
+        update(&mut m, Msg::CloseAsked);
+        assert!(asks(&m), "and is not by now");
         assert!(bar_text(&m).contains("Unsaved changes"));
         let ids = node_ids(&probe_of(m));
         let has = |id: &str| ids.iter().any(|it| it == id);
@@ -3570,8 +3659,8 @@ pub(crate) mod tests {
     }
 
     /// Apply closes the window once all is applied, and not if it is not.
-    // Mutation checks: close at once; close whatever comes of it; do not wait for the displays;
-    // stay for good.
+    // Mutation checks: close at once; close whatever comes of it; do not wait for the displays, or
+    // for whether the compositor leaves it at that; stay for good.
     #[test]
     fn apply_before_closing_closes_only_when_it_worked() {
         let answer = |m: &SettingsModel, works: bool| Msg::Applied {
@@ -3609,7 +3698,25 @@ pub(crate) mod tests {
                 true => OutputsMsg::ApplySucceeded { is_test: false },
                 false => OutputsMsg::ApplyFailed { is_test: false },
             };
-            assert_eq!(quits(&update(&mut m, reply(msg))), works);
+            let is_over = quits(&update(&mut m, reply(msg)));
+            assert!(!is_over, "the compositor may take it back");
+            assert_eq!(m.closing == super::Closing::Applying, works);
+        }
+        for is_kept in [true, false] {
+            use crate::outputs::OutputsMsg;
+            let (mut m, _workers) = test_model();
+            edit_display(&mut m);
+            m.closing = super::Closing::Applying;
+            m.displays_in_flight = true;
+            m.displays.submitted = Some(m.displays.wishes.clone());
+            update(&mut m, reply(OutputsMsg::ApplySucceeded { is_test: false }));
+            let heads = m.displays.heads.clone();
+            let msg = match is_kept {
+                true => OutputsMsg::Settled,
+                false => OutputsMsg::NotApplied(heads),
+            };
+            assert_eq!(quits(&update(&mut m, reply(msg))), is_kept);
+            assert_eq!(m.closing, super::Closing::No);
         }
 
         // What cannot be applied says why, and is there still.
@@ -3621,6 +3728,59 @@ pub(crate) mod tests {
         assert!(bar_text(&m).contains("is set for"));
         assert!(!quits(&update(&mut m, Msg::CloseApplied)));
         assert_eq!(m.closing, super::Closing::No);
+    }
+
+    /// A window that is to close does not wait for good for a compositor, or a worker, that does not
+    /// answer: it closes if all was applied as far as is known, and else it stays.
+    // Mutation checks: do not start the wait; take that of an earlier time; close whatever is
+    // still to come; stay when only the last word is.
+    #[test]
+    fn a_window_that_closes_does_not_wait_for_good() {
+        fn waited(cmd: &Cmd<Msg>) -> Option<Msg> {
+            match cmd {
+                Cmd::After(after, msg) if *after == super::CLOSING_TAKES => {
+                    Some(msg()).filter(|msg| matches!(msg, Msg::CloseWaited(_)))
+                }
+                Cmd::Batch(all) => all.iter().find_map(waited),
+                _ => None,
+            }
+        }
+        for (is_unsettled, closes) in [(true, true), (false, false)] {
+            let (mut m, _workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            update(&mut m, Msg::CloseAsked);
+            let old = waited(&update(&mut m, Msg::CloseApplied)).expect("a wait");
+            update(&mut m, Msg::CloseCancelled);
+            let new = waited(&update(&mut m, Msg::CloseApplied)).expect("a wait");
+            m.displays_unsettled = is_unsettled;
+            while is_unsettled && !m.applying.is_empty() {
+                let shipped = std::sync::Arc::new(m.model.working.clone());
+                let result = Ok((ReloadOutcome::Reloaded, Vec::new()));
+                update(&mut m, Msg::Applied { shipped, result });
+            }
+            assert!(!quits(&update(&mut m, old)));
+            assert_eq!(m.closing, super::Closing::Applying);
+            assert_eq!(quits(&update(&mut m, new)), closes);
+            assert_eq!(m.closing, super::Closing::No);
+            assert!(super::instead_of_closing(&m).is_none());
+        }
+    }
+
+    /// What went wrong before, and is no matter of what is applied, keeps no window open. It is said
+    /// until then.
+    // Mutation checks: keep either; drop them with the question already.
+    #[test]
+    fn an_old_failure_does_not_keep_the_window_open() {
+        let (mut m, _workers) = test_model();
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        m.fail(Failure::Chooser, "no chooser");
+        m.displays_status = pages::displays::STATUS_REJECTED.to_string();
+        update(&mut m, Msg::CloseAsked);
+        assert_eq!(m.failures.len(), 1);
+        update(&mut m, Msg::CloseApplied);
+        let shipped = std::sync::Arc::new(m.model.working.clone());
+        let result = Ok((ReloadOutcome::Reloaded, Vec::new()));
+        assert!(quits(&update(&mut m, Msg::Applied { shipped, result })));
     }
 
     /// The small picture of the wallpaper is made elsewhere, for each wallpaper once: not again

@@ -136,6 +136,10 @@
     min-width: 136px;
 }
 
+#content dropdown > button > arrow {
+    margin-left: 8px;
+}
+
 #content spinbutton {
     min-width: 108px;
     padding: 0 0 0 10px;

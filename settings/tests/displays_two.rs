@@ -45,6 +45,36 @@ fn dragging_a_head_snaps_it_and_updates_the_model() {
     assert_eq!(driver.state("displays.selected").as_deref(), Some("0"));
 }
 
+/// Without a pointer over the canvas: the second display is chosen in a list, and goes to the other
+/// side of the first by another.
+// Mutation checks: leave out either list; have `pick_place` place nothing.
+#[test]
+fn the_other_display_is_chosen_and_moved_by_the_keys() {
+    let [key_tab, key_enter, key_space, key_down] = [15, 28, 57, 108];
+    let mut driver = open();
+    assert!(driver.wait_state("displays.position", "1280 0", REACT));
+    driver.wait_shown("displays_screen", true);
+    let list = driver.alloc("displays_screen");
+    driver.click(list.x + list.w / 2, list.y + list.h / 2);
+    std::thread::sleep(Duration::from_millis(500));
+    // It is open now, at the first display. The other list is the next one.
+    for (keys, position) in [
+        (&[key_down, key_enter][..], "0 0"),
+        (&[key_tab, key_space, key_down, key_enter][..], "2560 0"),
+    ] {
+        for key in keys {
+            driver.press_key(*key);
+        }
+        assert!(
+            driver.wait_state("displays.position", position, REACT),
+            "{position}: {:?}",
+            driver.state("displays.position")
+        );
+    }
+    assert_eq!(driver.state("displays.selected").as_deref(), Some("1"));
+    assert!(driver.wait_state("displays.dirty", "true", REACT));
+}
+
 /// The bar is there for as long as there is something to apply, or to say, and its buttons are in
 /// the same place each time.
 // Mutation checks: do not have the text take the rest of the bar; keep the bar; keep "Applied".
