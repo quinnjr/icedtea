@@ -547,6 +547,10 @@ fn check_keys(events: &[Event]) -> Result<(), String> {
     }
     let opened = opened.borrow().first().cloned();
     let is_it = match (&marked, &opened) {
+        // Each page of the settings is in the one app.
+        (Some(marked), Some(opened)) if marked.starts_with("settings_") => {
+            opened == "org.icedtea.Settings"
+        }
         (Some(marked), Some(opened)) => marked.ends_with(&format!("_{opened}")),
         (None, None) => true,
         _ => false,
