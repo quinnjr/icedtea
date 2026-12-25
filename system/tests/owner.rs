@@ -33,6 +33,7 @@ fn another_user_can_look_and_do_nothing() {
         audio.set_stream_mute(1, true),
         network.scan(),
         network.connect_wifi(b"a", WifiSecurity::Open, ""),
+        network.connect_hidden_wifi(b"a", ""),
         network.activate("a"),
         network.deactivate("a"),
         network.forget("a"),

@@ -24,6 +24,8 @@ const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const WLAN: &str = "/org/freedesktop/NetworkManager/Devices/3";
 
 const SECRET: &str = "correct horse battery";
+/// The name that one of the access points doesn't tell.
+const HIDDEN: &[u8] = b"under the stairs";
 
 fn point(n: u32) -> String {
     format!("{ROOT}/AccessPoint/{n}")
@@ -314,6 +316,17 @@ fn network_manager_in(address: &str, air: &Air) -> Mock {
                     let now = nm.is(ROOT, NM, "NetworkingEnabled");
                     nm.set(ROOT, NM, &[("NetworkingEnabled", now.into())]);
                 });
+                Reply::Done
+            }
+            "RequestScan" => {
+                let (options,): (HashMap<String, OwnedValue>,) = body.deserialize().unwrap();
+                let called = options.get("ssids").map(|ssids| {
+                    let all: Vec<Vec<u8>> = ssids.try_clone().unwrap().try_into().unwrap();
+                    all
+                });
+                if called.is_some_and(|all| all.contains(&HIDDEN.to_vec())) {
+                    nm.set(&point(6), POINT, &[("Ssid", HIDDEN.to_vec().into())]);
+                }
                 Reply::Done
             }
             "Delete" => {
@@ -630,6 +643,41 @@ fn a_connection_that_is_not_answered_for_is_asked_for_again() {
         std::thread::sleep(Duration::from_millis(50));
     }
     state(&network, told);
+}
+
+/// Mutation check: save it as one that tells its name; join an open one that has
+/// taken the name.
+#[test]
+fn a_network_that_hides_is_joined_by_its_name() {
+    let Some(mut world) = world() else { return };
+    let nm = network_manager(world.system());
+    nm.appear();
+    let client = world.start();
+    let network = NetworkProxyBlocking::new(&client).unwrap();
+    state(&network, told);
+    let listed = |s: &NetworkState| s.networks.iter().any(|n| n.ssid == HIDDEN);
+    assert!(!listed(&network.get_state().unwrap()));
+    // Now it is seen that it needs one.
+    let answer = network.connect_hidden_wifi(HIDDEN, "");
+    assert_eq!(error(answer), SystemError::BadPassphrase);
+    network.connect_hidden_wifi(HIDDEN, SECRET).unwrap();
+    let call = nm.called("AddAndActivateConnection").pop().unwrap();
+    let (sent, _, _): (Settings, OwnedObjectPath, OwnedObjectPath) =
+        call.body().deserialize().unwrap();
+    let wireless = &sent["802-11-wireless"];
+    assert_eq!(wireless["hidden"].downcast_ref::<bool>(), Ok(true));
+    assert_eq!(passphrase(&sent), SECRET);
+    assert!(!world.log().contains(SECRET));
+    let long = network.connect_hidden_wifi(&[b'a'; 33], SECRET);
+    assert_eq!(error(long), SystemError::NotFound);
+
+    // There is one by this name, which is open: it doesn't get the user, who
+    // thinks that it is theirs.
+    let added = nm.called("AddAndActivateConnection").len();
+    let answer = network.connect_hidden_wifi(b"caf\xe9\n", SECRET);
+    assert_eq!(error(answer), SystemError::NotFound);
+    assert_eq!(nm.called("AddAndActivateConnection").len(), added);
+    state(&network, |s| !s.scanning);
 }
 
 /// More than are followed; and when some go, there is room for the others.

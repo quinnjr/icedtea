@@ -10,7 +10,7 @@
 //! | interface | methods besides `GetState` |
 //! |---|---|
 //! | [`AUDIO_IFACE`] | `SetOutputVolume(su)`, `SetOutputMute(sb)`, `SetDefaultOutput(s)`, the same three for `Input`, `SetStreamVolume(uu)`, `SetStreamMute(ub)` |
-//! | [`NETWORK_IFACE`] | `Scan()`, `ConnectWifi(ayus)`, `Activate(s)`, `Deactivate(s)`, `Forget(s)`, `SetWifiEnabled(b)`, `SetNetworkingEnabled(b)` |
+//! | [`NETWORK_IFACE`] | `Scan()`, `ConnectWifi(ayus)`, `ConnectHiddenWifi(ays)`, `Activate(s)`, `Deactivate(s)`, `Forget(s)`, `SetWifiEnabled(b)`, `SetNetworkingEnabled(b)` |
 //! | [`BLUETOOTH_IFACE`] | `SetPowered(b)`, `StartDiscovery()`, `StopDiscovery()`, `Pair(s)`, `AnswerPairing(tbs)`, `CancelPairing()`, `Connect(s)`, `Disconnect(s)`, `Remove(s)`; the signal `PairingRequest` |
 //! | [`POWER_IFACE`] | `SetProfile(s)` |
 //!

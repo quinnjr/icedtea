@@ -131,8 +131,13 @@ codec, and nothing that came later is needed.
 - **A passphrase** is in no state, log, `Debug` output or error. NetworkManager's
   words are left out of an error where the call had one. zbus, which can log whole
   messages, is held to warnings by a filter of its own, which no `RUST_LOG` undoes.
-- Not here: a network that hides its name, and a secret agent. A connection whose
-  secrets are not saved (a VPN that asks each time) fails until roadmap A8.
+- `ConnectHiddenWifi(ssid, passphrase)`, for a network that doesn't tell its name:
+  each device calls it by that name for up to 15 s, and when it answers, it is seen how
+  it is secured, and it is joined as any other, with `hidden` set. With a passphrase it
+  is never an open network that is joined, which anybody can put up by that name; without
+  one, `BadPassphrase` says that one is needed.
+- Not here: a secret agent. A connection whose secrets are not saved (a VPN that asks
+  each time) fails until roadmap A8.
 
 ## Domain: Bluetooth (BlueZ ≥ 5.66)
 

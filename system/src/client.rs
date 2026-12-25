@@ -53,6 +53,7 @@ pub mod network {
             security: WifiSecurity,
             passphrase: &str,
         ) -> zbus::Result<()>;
+        fn connect_hidden_wifi(&self, ssid: &[u8], passphrase: &str) -> zbus::Result<()>;
         fn activate(&self, uuid: &str) -> zbus::Result<()>;
         fn deactivate(&self, uuid: &str) -> zbus::Result<()>;
         fn forget(&self, uuid: &str) -> zbus::Result<()>;

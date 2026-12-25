@@ -388,6 +388,20 @@ impl Network {
         self.0.ask(command, &header, session).await
     }
 
+    /// The same for one that hides its name, by the name that the user typed. How
+    /// it is secured is seen when it answers.
+    async fn connect_hidden_wifi(
+        &self,
+        ssid: Vec<u8>,
+        passphrase: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] session: &Connection,
+    ) -> Result<(), Fail> {
+        let passphrase = Secret(passphrase);
+        let command = network::Command::ConnectHidden { ssid, passphrase };
+        self.0.ask(command, &header, session).await
+    }
+
     async fn activate(
         &self,
         uuid: String,

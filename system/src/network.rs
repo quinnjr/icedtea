@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use async_io::Timer;
 use futures_util::future::join3;
 use icedtea_contract::system::{
-    Connection as Saved, ConnectionKind, Link, NetworkState, Reach, SystemError, WifiNetwork,
-    WifiSecurity, readable,
+    Connection as Saved, ConnectionKind, Link, MAX_SSID, NetworkState, Reach, SystemError,
+    WifiNetwork, WifiSecurity, readable,
 };
 use zbus::Connection;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -21,7 +21,7 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use crate::daemon::PACE;
 use crate::fail::{Fail, fail};
 use crate::service::{Ask, Dict, Door, Secret};
-use crate::task::{Flag, next_pause, or};
+use crate::task::{Flag, next_pause, or, within};
 use crate::upstream::{ASK, Heard, LONGEST_PAUSE, Layout, Mirror, Recent, Spec, Upstream, bytes};
 
 const MANAGER: &str = "org.freedesktop.NetworkManager";
@@ -69,6 +69,9 @@ static SPEC: Spec = Spec {
 const CONNECT: Duration = Duration::from_secs(60);
 /// A scan takes a few seconds; after this it is over, whatever we heard.
 const SCAN: Duration = Duration::from_secs(15);
+/// How long a network that hides its name has to answer to it, before it is
+/// called again.
+const CALL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -76,6 +79,10 @@ pub enum Command {
     ConnectWifi {
         ssid: Vec<u8>,
         security: WifiSecurity,
+        passphrase: Secret,
+    },
+    ConnectHidden {
+        ssid: Vec<u8>,
         passphrase: Secret,
     },
     Activate(String),
@@ -528,7 +535,10 @@ impl Network<'_> {
                 ssid,
                 security,
                 passphrase,
-            } => self.connect_wifi(ssid, *security, passphrase).await,
+            } => self.connect_wifi(ssid, *security, passphrase, false).await,
+            Command::ConnectHidden { ssid, passphrase } => {
+                self.connect_hidden(ssid, passphrase).await
+            }
             Command::Activate(uuid) => self.activate(uuid).await,
             Command::Deactivate(uuid) => self.deactivate(uuid).await,
             Command::Forget(uuid) => match self.profile_path(uuid) {
@@ -679,6 +689,7 @@ impl Network<'_> {
         ssid: &[u8],
         security: WifiSecurity,
         passphrase: &Secret,
+        hidden: bool,
     ) -> Result<(), Fail> {
         // The one that the state names.
         let known = known(
@@ -704,12 +715,12 @@ impl Network<'_> {
         let keys = keys(security, ways, passphrase)?;
         match (known, keys) {
             (Some((path, uuid)), Some(keys)) => {
-                let new = Keys { keys, ways };
+                let new = Keys { keys, ways, hidden };
                 self.renew(&path, &uuid, &new, &device, &point).await
             }
             // It needs none.
             (Some((path, _)), None) => self.bring_up(&path, &device, &point).await,
-            (None, keys) => self.add(ssid, keys, &device, &point).await,
+            (None, keys) => self.add(ssid, keys, hidden, &device, &point).await,
         }
     }
 
@@ -794,12 +805,51 @@ impl Network<'_> {
         let _ = self.nm.call(call, &(active,), ASK).await;
     }
 
+    /// Join a network that does not tell its name: call it by that until it
+    /// answers, and then it is like any other.
+    async fn connect_hidden(&self, ssid: &[u8], passphrase: &Secret) -> Result<(), Fail> {
+        let out_of_reach = || fail(SystemError::NotFound, "no network answers to that name");
+        if ssid.is_empty() || ssid.len() > MAX_SSID {
+            return Err(out_of_reach());
+        }
+        let devices: Vec<String> = {
+            let mirror = self.nm.mirror.borrow();
+            mirror.paths(WIRELESS).map(str::to_owned).collect()
+        };
+        if devices.is_empty() {
+            return Err(fail(SystemError::NotFound, "there is no Wi-Fi"));
+        }
+        self.scans.set(self.scans.get() + 1);
+        self.dirty.raise();
+        let found = within(SCAN, async {
+            loop {
+                for device in &devices {
+                    let options = Dict::from([("ssids", Value::from(vec![ssid.to_vec()]))]);
+                    let scan = (device.as_str(), WIRELESS, "RequestScan");
+                    // It says no while it scans, and it does scan then.
+                    let _ = self.nm.call(scan, &(options,), ASK).await;
+                }
+                let answers =
+                    |mirror: &Mirror| answer(mirror, &self.profiles.borrow(), ssid, passphrase);
+                if let Some(security) = self.nm.until(CALL, answers).await {
+                    return security;
+                }
+            }
+        })
+        .await;
+        self.scans.set(self.scans.get() - 1);
+        self.dirty.raise();
+        let security = found.ok_or_else(out_of_reach)?;
+        self.connect_wifi(ssid, security, passphrase, true).await
+    }
+
     /// Save a new connection, and forget it again if it does not come up: it
     /// would be tried again and again, and stand there as a known one.
     async fn add(
         &self,
         ssid: &[u8],
         keys: Option<Dict<'_>>,
+        hidden: bool,
         device: &str,
         point: &str,
     ) -> Result<(), Fail> {
@@ -807,7 +857,10 @@ impl Network<'_> {
         if let Some(mine) = self.for_this_user().await {
             connection.insert("permissions", mine);
         }
-        let wireless = Dict::from([("ssid", Value::from(ssid.to_vec()))]);
+        let mut wireless = Dict::from([("ssid", Value::from(ssid.to_vec()))]);
+        if hidden {
+            wireless.insert("hidden", true.into());
+        }
         let mut settings =
             HashMap::from([("connection", connection), ("802-11-wireless", wireless)]);
         if let Some(keys) = keys {
@@ -926,16 +979,48 @@ impl Network<'_> {
     }
 }
 
+/// How the network that answered to a name is secured, if that is one to join.
+fn answer(
+    mirror: &Mirror,
+    profiles: &Profiles,
+    ssid: &[u8],
+    passphrase: &Secret,
+) -> Option<WifiSecurity> {
+    use WifiSecurity::{Enhanced, Enterprise, Open, Personal, Wep};
+    let there: Vec<WifiSecurity> = mirror
+        .paths(POINT)
+        .filter(|point| mirror.bytes(point, POINT, "Ssid") == ssid)
+        .map(|point| point_security(mirror, point))
+        .collect();
+    let first = |of: &[WifiSecurity]| of.iter().copied().find(|way| there.contains(way));
+    if !passphrase.0.is_empty() {
+        // Not an open one: with a passphrase, the user means one that has it, and
+        // anybody can put up another by that name. The last two are turned down.
+        return first(&[Personal, Enterprise, Wep]);
+    }
+    let saved = there
+        .iter()
+        .copied()
+        .find(|way| known(mirror, profiles, ssid, *way).is_some());
+    // One that needs a passphrase says so.
+    saved.or_else(|| first(&[Enhanced, Open, Personal, Enterprise, Wep]))
+}
+
 /// New keys for a connection that is saved.
 struct Keys<'a> {
     keys: Dict<'a>,
     /// The ways to the keys that the access point knows.
     ways: u32,
+    hidden: bool,
 }
 
 impl Keys<'_> {
     fn put(&self, settings: &mut Settings) -> Result<(), Fail> {
         let owned = |value: &Value<'_>| value.try_to_owned().map_err(|_| garbled());
+        if self.hidden {
+            let wireless = settings.entry("802-11-wireless".to_owned()).or_default();
+            wireless.insert("hidden".to_owned(), owned(&true.into())?);
+        }
         let group = settings
             .entry("802-11-wireless-security".to_owned())
             .or_default();
