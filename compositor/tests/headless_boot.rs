@@ -614,7 +614,9 @@ fn a_toplevel_becomes_a_model_window_and_releases_it_on_destroy() {
 
 /// `request_close` on a backed window asks the client and leaves the model
 /// row alone; on an unbacked one it removes the row synchronously, because
-/// no destroy will ever arrive for it.
+/// no destroy will ever arrive for it. One that is not to be seen calls for the user, as it may ask
+/// back.
+// Mutation checks: do not have it call; have it call always.
 #[test]
 fn closing_distinguishes_a_real_client_from_a_model_only_window() {
     use icedtea_compositor::wayland::ToplevelKey;
@@ -658,6 +660,19 @@ fn closing_distinguishes_a_real_client_from_a_model_only_window() {
         state.window_manager.get(backed).is_some(),
         "a real client keeps its model row until it destroys its toplevel"
     );
+
+    let calls = |state: &State| state.window_manager.get(backed).expect("it").attention;
+    state.window_manager.set_mapped(backed, true);
+    state.request_close(backed);
+    assert!(!calls(&state), "it is to be seen");
+    state.window_manager.set_minimized(backed, true);
+    state.request_close(backed);
+    assert!(calls(&state), "minimized");
+    state.window_manager.set_minimized(backed, false);
+    state.window_manager.set_attention(backed, false);
+    state.window_manager.set_workspace(backed, 1);
+    state.request_close(backed);
+    assert!(calls(&state), "on another workspace");
 }
 
 /// Modifier translation is the seam between the library's four booleans and

@@ -4187,10 +4187,17 @@ impl State {
     }
 
     /// Ask window `id` to close.
+    ///
+    /// It may ask back, say about what is not saved. Where it is not to be seen, as after a click
+    /// on its button in the taskbar, that button calls for the user until it is.
     pub fn request_close(&mut self, id: WindowId) {
         if self.wayland.close(id) {
             // A real client: the model row stays until the client actually
             // destroys its toplevel, which lands in `forget_toplevel`.
+            if !self.window_manager.is_visible_id(id) {
+                self.raise_attention_if_answerable(id);
+                self.emit_pending();
+            }
             return;
         }
         self.wayland.forget(id);
