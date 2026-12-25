@@ -51,9 +51,7 @@ fn each_subcommand_reaches_exactly_one_service_call() {
     let _service = service::spawn_on_bus(logind.clone(), wm.clone(), &bus.address)
         .expect("register the service on the private bus");
 
-    let client = zbus::blocking::connection::Builder::address(bus.address.as_str())
-        .expect("private bus address")
-        .build()
+    let client = icedtea_bus::connect(zbus::connection::Builder::address(bus.address.as_str()))
         .expect("client connects to the private bus");
     let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
     let locked = client.call_method(name, SESSION_PATH, iface, "Lock", &());
@@ -188,7 +186,7 @@ impl Notifications {
         title: String,
         text: String,
         _actions: Vec<String>,
-        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _hints: std::collections::HashMap<String, zbus::OwnedVariant>,
         _timeout: i32,
     ) -> u32 {
         let mut shown = self.0.lock().expect("not poisoned");
@@ -218,7 +216,7 @@ struct Desktop {
     /// What the last one says below its title.
     text: Arc<Mutex<String>>,
     runtime_dir: tempfile::TempDir,
-    served: zbus::blocking::Connection,
+    served: icedtea_bus::Connection,
 }
 
 impl Desktop {
@@ -234,16 +232,17 @@ impl Desktop {
         let is_locked = Arc::new(AtomicBool::new(false));
         let shown = Arc::new(Mutex::new(Vec::new()));
         let text = Arc::new(Mutex::new(String::new()));
-        let served = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .and_then(|b| b.serve_at(COMPOSITOR_PATH, Compositor(Arc::clone(&is_locked))))
-            .and_then(|b| {
-                let shown = Notifications(Arc::clone(&shown), Arc::clone(&text), delay);
-                b.serve_at("/org/freedesktop/Notifications", shown)
-            })
-            .and_then(|b| b.name(COMPOSITOR_BUS_NAME))
-            .and_then(|b| b.name("org.freedesktop.Notifications"))
-            .and_then(|b| b.build())
-            .expect("a desktop");
+        let served = icedtea_bus::connect(
+            zbus::connection::Builder::address(bus.address.as_str())
+                .serve_at(COMPOSITOR_PATH, Compositor(Arc::clone(&is_locked)))
+                .serve_at(
+                    "/org/freedesktop/Notifications",
+                    Notifications(Arc::clone(&shown), Arc::clone(&text), delay),
+                )
+                .name(COMPOSITOR_BUS_NAME)
+                .name("org.freedesktop.Notifications"),
+        )
+        .expect("a desktop");
         Some(Self {
             bus,
             is_locked,
@@ -255,16 +254,17 @@ impl Desktop {
     }
 
     /// A session daemon that hangs.
-    fn daemon(&self, asked: &Arc<AtomicU32>) -> zbus::blocking::Connection {
+    fn daemon(&self, asked: &Arc<AtomicU32>) -> icedtea_bus::Connection {
         self.serve(Hangs(Arc::clone(asked)))
     }
 
-    fn serve(&self, daemon: impl zbus::object_server::Interface) -> zbus::blocking::Connection {
-        zbus::blocking::connection::Builder::address(self.bus.address.as_str())
-            .and_then(|b| b.serve_at(SESSION_PATH, daemon))
-            .and_then(|b| b.name(SESSION_BUS_NAME))
-            .and_then(|b| b.build())
-            .expect("a daemon")
+    fn serve(&self, daemon: impl zbus::object_server::Interface) -> icedtea_bus::Connection {
+        icedtea_bus::connect(
+            zbus::connection::Builder::address(self.bus.address.as_str())
+                .serve_at(SESSION_PATH, daemon)
+                .name(SESSION_BUS_NAME),
+        )
+        .expect("a daemon")
     }
 
     /// The real daemon, which hangs until it is told otherwise, and what it asks of logind.
@@ -273,7 +273,7 @@ impl Desktop {
     ) -> (
         Arc<RecordingLogind>,
         Arc<AtomicBool>,
-        zbus::blocking::Connection,
+        icedtea_bus::Connection,
     ) {
         let logind = Arc::new(RecordingLogind::new("/session"));
         let hangs = Arc::new(AtomicBool::new(true));
@@ -287,10 +287,11 @@ impl Desktop {
         let daemon = service::spawn_on_bus(logind.clone(), Arc::new(screen), address);
         let daemon = daemon.expect("a daemon");
         let stuck = Stuck(Arc::clone(&hangs));
-        daemon.object_server().at("/stuck", stuck).expect("serve");
-        let client = zbus::blocking::connection::Builder::address(address)
-            .and_then(|b| b.method_timeout(Duration::from_millis(200)).build())
-            .expect("a client");
+        daemon.serve_at("/stuck", stuck).expect("serve");
+        let client = icedtea_bus::connect(
+            zbus::connection::Builder::address(address).method_timeout(Duration::from_millis(200)),
+        )
+        .expect("a client");
         let (name, iface) = (Some(SESSION_BUS_NAME), Some("org.icedtea.Stuck"));
         let held = client.call_method(name, "/stuck", iface, "Hang", &());
         held.expect_err("it hangs");
@@ -339,7 +340,7 @@ impl Stuck {
 fn no_call_waits_for_what_another_one_waits_for() {
     struct Slow(Arc<RecordingLogind>, Arc<AtomicBool>);
     impl Logind for Slow {
-        fn session_path(&self) -> zbus::zvariant::OwnedObjectPath {
+        fn session_path(&self) -> zbus::OwnedObjectPath {
             self.0.session_path()
         }
         fn inhibit(
@@ -407,9 +408,8 @@ fn no_call_waits_for_what_another_one_waits_for() {
     hangs.store(true, Ordering::SeqCst);
     let (before, start) = (count(&logind, &suspended), Instant::now());
     let client = || {
-        let bus = zbus::blocking::connection::Builder::address(bus.address.as_str());
-        let bus = bus.and_then(|bus| bus.method_timeout(Duration::from_secs(10)).build());
-        bus.expect("a client")
+        let bus = zbus::connection::Builder::address(bus.address.as_str());
+        icedtea_bus::connect(bus.method_timeout(Duration::from_secs(10))).expect("a client")
     };
     let locks = count(&logind, &LogindCall::Lock);
     let waits = ["IsLocked", "Lock"].map(|member| {
@@ -781,17 +781,19 @@ fn a_logout_goes_ahead_without_a_word_of_it() {
     };
     let name = COMPOSITOR_BUS_NAME;
     desktop.served.release_name(name).expect("it goes");
-    let compositor = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
-        .and_then(|b| b.serve_at(COMPOSITOR_PATH, Leaves(AtomicU32::new(0))))
-        .and_then(|b| b.name(name)?.build())
-        .expect("a compositor");
+    let compositor = icedtea_bus::connect(
+        zbus::connection::Builder::address(desktop.bus.address.as_str())
+            .serve_at(COMPOSITOR_PATH, Leaves(AtomicU32::new(0)))
+            .name(name),
+    )
+    .expect("a compositor");
     let word = desktop.runtime_dir.path().join("icedtea-session-Quit.lock");
     std::os::unix::fs::symlink("/dev/full", word).expect("a full disk");
     let output = desktop.ask("logout").output().expect("run it");
     assert!(output.status.success(), "{output:?}");
-    let server = compositor.object_server();
-    let asked = server.interface::<_, Leaves>(COMPOSITOR_PATH);
-    let asked = asked.expect("it is there").get().0.load(Ordering::SeqCst);
+    let asked = compositor.interface::<_, Leaves>(COMPOSITOR_PATH);
+    let asked = asked.expect("it is there");
+    let asked = icedtea_bus::block_on(asked.get()).0.load(Ordering::SeqCst);
     assert_eq!((asked, desktop.shown().len()), (1, 0));
 }
 
@@ -815,21 +817,25 @@ impl EndsToo {
     }
 }
 
-fn compositor(desktop: &Desktop, compositor: EndsToo) -> zbus::blocking::Connection {
-    zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
-        .and_then(|b| b.serve_at(COMPOSITOR_PATH, compositor))
-        .and_then(|b| b.name(COMPOSITOR_BUS_NAME)?.build())
-        .expect("a compositor")
+fn compositor(desktop: &Desktop, compositor: EndsToo) -> icedtea_bus::Connection {
+    icedtea_bus::connect(
+        zbus::connection::Builder::address(desktop.bus.address.as_str())
+            .serve_at(COMPOSITOR_PATH, compositor)
+            .name(COMPOSITOR_BUS_NAME),
+    )
+    .expect("a compositor")
 }
 
-fn systemd(desktop: &Desktop, units: &Units) -> zbus::blocking::Connection {
+fn systemd(desktop: &Desktop, units: &Units) -> icedtea_bus::Connection {
     let unit = |name: &str| format!("/org/freedesktop/systemd1/unit/icedtea_2d{name}");
     let (target, service) = (unit("session_2etarget"), unit("compositor_2eservice"));
-    zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
-        .and_then(|b| b.serve_at(target, Target(Arc::clone(units))))
-        .and_then(|b| b.serve_at(service, Service(Arc::clone(units))))
-        .and_then(|b| b.name("org.freedesktop.systemd1")?.build())
-        .expect("a systemd")
+    icedtea_bus::connect(
+        zbus::connection::Builder::address(desktop.bus.address.as_str())
+            .serve_at(target, Target(Arc::clone(units)))
+            .serve_at(service, Service(Arc::clone(units)))
+            .name("org.freedesktop.systemd1"),
+    )
+    .expect("a systemd")
 }
 
 /// What systemd has as the state of the target, and as the result of the compositor.
@@ -974,13 +980,12 @@ fn there_is_one_notice_for_all_requests() {
 
     let name = "org.freedesktop.Notifications";
     desktop.served.release_name(name).expect("it ends");
-    let other = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
-        .and_then(|b| {
-            let shown = Notifications(Arc::clone(&desktop.shown), Arc::default(), Duration::ZERO);
-            b.serve_at("/org/freedesktop/Notifications", shown)
-        })
-        .and_then(|b| b.name(name))
-        .and_then(|b| b.build());
+    let shown = Notifications(Arc::clone(&desktop.shown), Arc::default(), Duration::ZERO);
+    let other = icedtea_bus::connect(
+        zbus::connection::Builder::address(desktop.bus.address.as_str())
+            .serve_at("/org/freedesktop/Notifications", shown)
+            .name(name),
+    );
     let _other = other.expect("another one");
     assert_eq!(lock(), Some(1));
     assert_eq!(desktop.shown(), [NOT_LOCKED]);

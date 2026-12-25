@@ -166,11 +166,12 @@ fn a_press_outside_the_menu_closes_it() {
         return;
     };
     private_bus::point_session_bus_at(&bus.address);
-    let _clipboard = zbus::blocking::connection::Builder::address(bus.address.as_str())
-        .and_then(|builder| builder.serve_at(CLIP_PATH, Clipboard))
-        .and_then(|builder| builder.name(CLIP_BUS_NAME))
-        .and_then(zbus::blocking::connection::Builder::build)
-        .expect("a clipboard");
+    let _clipboard = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at(CLIP_PATH, Clipboard)
+            .name(CLIP_BUS_NAME),
+    )
+    .expect("a clipboard");
     let home = TempDir::new("outside");
     let apps = home.path().join("applications");
     std::fs::create_dir_all(&apps).expect("a dir");

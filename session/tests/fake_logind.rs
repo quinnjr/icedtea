@@ -26,7 +26,7 @@ use icedtea_session::logind::{
     LogindEvents, PowerAction, SharedLogindEvents, SleepInhibitor, ZbusLogind, run_signal_loop_on,
 };
 use icedtea_session::wm_client::RecordingWm;
-use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
+use zbus::{OwnedFd as ZOwnedFd, OwnedObjectPath};
 
 mod support;
 
@@ -176,7 +176,7 @@ impl SessionIface {
 struct FakeLogind {
     bus: PrivateBus,
     recorded: Arc<Recorded>,
-    service: zbus::blocking::Connection,
+    service: icedtea_bus::Connection,
 }
 
 impl FakeLogind {
@@ -185,26 +185,23 @@ impl FakeLogind {
     fn spawn() -> Result<FakeLogind, String> {
         let bus = spawn().ok_or_else(|| NO_BUS.to_string())?;
         let recorded = Arc::new(Recorded::default());
-        let service = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .map_err(|e| format!("address: {e}"))?
-            .name(LOGIN1_NAME)
-            .map_err(|e| format!("claim {LOGIN1_NAME}: {e}"))?
-            .serve_at(
-                MANAGER_PATH,
-                ManagerIface {
-                    recorded: Arc::clone(&recorded),
-                },
-            )
-            .map_err(|e| format!("serve Manager: {e}"))?
-            .serve_at(
-                SESSION_PATH,
-                SessionIface {
-                    recorded: Arc::clone(&recorded),
-                },
-            )
-            .map_err(|e| format!("serve Session: {e}"))?
-            .build()
-            .map_err(|e| format!("build service: {e}"))?;
+        let service = icedtea_bus::connect(
+            zbus::connection::Builder::address(bus.address.as_str())
+                .name(LOGIN1_NAME)
+                .serve_at(
+                    MANAGER_PATH,
+                    ManagerIface {
+                        recorded: Arc::clone(&recorded),
+                    },
+                )
+                .serve_at(
+                    SESSION_PATH,
+                    SessionIface {
+                        recorded: Arc::clone(&recorded),
+                    },
+                ),
+        )
+        .map_err(|e| format!("build service: {e}"))?;
         Ok(FakeLogind {
             bus,
             recorded,
@@ -216,9 +213,9 @@ impl FakeLogind {
     fn logind(&self, xdg_session_id: Option<&str>, pid: u32) -> ZbusLogind {
         let address = self.bus.address.clone();
         let connect = move |limit| {
-            zbus::blocking::connection::Builder::address(address.as_str())?
-                .method_timeout(limit)
-                .build()
+            icedtea_bus::connect(
+                zbus::connection::Builder::address(address.as_str()).method_timeout(limit),
+            )
         };
         ZbusLogind::with_connections(connect, xdg_session_id, pid)
             .expect("resolve the fake session")
@@ -471,9 +468,9 @@ fn nothing_is_asked_of_logind_once_the_request_is_over() {
     let delay = Duration::from_millis(300);
     let connect = move |limit| {
         std::thread::sleep(delay);
-        zbus::blocking::connection::Builder::address(address.as_str())?
-            .method_timeout(limit)
-            .build()
+        icedtea_bus::connect(
+            zbus::connection::Builder::address(address.as_str()).method_timeout(limit),
+        )
     };
     let logind = ZbusLogind::with_connections(connect, None, 4242).expect("the session");
     fake.clear_calls();
@@ -538,14 +535,12 @@ fn logind_signals_reach_the_events_sink() {
     let sink = Arc::new(RecordingEvents::default());
     let events: SharedLogindEvents = sink.clone();
     let path = OwnedObjectPath::try_from(SESSION_PATH).expect("a valid object path");
-    let conn = zbus::block_on(async {
-        zbus::connection::Builder::address(fake.bus.address.as_str())?
-            .build()
-            .await
-    })
+    let conn = icedtea_bus::block_on(icedtea_bus::build(zbus::connection::Builder::address(
+        fake.bus.address.as_str(),
+    )))
     .expect("client connection to the private bus");
     let _loop_thread = std::thread::spawn(move || {
-        zbus::block_on(async move {
+        icedtea_bus::block_on(async move {
             let _ = run_signal_loop_on(conn, &path, events).await;
         });
     });
@@ -582,9 +577,10 @@ fn only_logind_is_taken_for_logind() {
         return;
     };
     let connect = || {
-        zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
-            .and_then(|bus| bus.build())
-            .expect("a connection to the private bus")
+        icedtea_bus::connect(zbus::connection::Builder::address(
+            fake.bus.address.as_str(),
+        ))
+        .expect("a connection to the private bus")
     };
     let sink = Arc::new(RecordingEvents::default());
     let events: SharedLogindEvents = sink.clone();
@@ -592,7 +588,7 @@ fn only_logind_is_taken_for_logind() {
     let conn = connect();
     let to = conn.unique_name().expect("a name").to_string();
     let _loop_thread = std::thread::spawn(move || {
-        zbus::block_on(run_signal_loop_on(conn.into_inner(), &path, events))
+        icedtea_bus::block_on(run_signal_loop_on(conn.into_inner(), &path, events))
     });
     let is_heard = |count: usize| {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -602,7 +598,7 @@ fn only_logind_is_taken_for_logind() {
         }
     };
     // Sent to it alone, so that it does not have to be subscribed yet.
-    let send = |from: &zbus::blocking::Connection, what: &str| {
+    let send = |from: &icedtea_bus::Connection, what: &str| {
         from.emit_signal(Some(to.as_str()), SESSION_PATH, SESSION_IFACE, what, &())
             .expect("send");
     };
@@ -656,13 +652,15 @@ fn sleep_that_was_missed_is_asked_for() {
     ));
     let path = OwnedObjectPath::try_from(SESSION_PATH).expect("a valid object path");
     let listen_until = |is_done: &dyn Fn() -> bool| {
-        let conn = zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
-            .and_then(|bus| bus.build())
-            .expect("a connection to the private bus");
+        let conn = icedtea_bus::connect(zbus::connection::Builder::address(
+            fake.bus.address.as_str(),
+        ))
+        .expect("a connection to the private bus");
         let (events, path): (SharedLogindEvents, _) = (flow.clone(), path.clone());
         let ours = conn.clone().into_inner();
-        let listens =
-            std::thread::spawn(move || zbus::block_on(run_signal_loop_on(ours, &path, events)));
+        let listens = std::thread::spawn(move || {
+            icedtea_bus::block_on(run_signal_loop_on(ours, &path, events))
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
         while !is_done() {
             assert!(Instant::now() < deadline, "it was missed");

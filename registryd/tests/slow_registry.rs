@@ -6,7 +6,6 @@ mod private_bus;
 use std::time::Duration;
 
 use icedtea_registry::{REGISTRY_BUS_NAME, REGISTRY_PATH, Registry, RegistryError, bus};
-use zbus::blocking::connection::Builder;
 
 struct Slow;
 
@@ -31,11 +30,12 @@ fn only_who_must_not_wait_gives_up_on_a_slow_registry() {
         return;
     };
     private_bus::point_session_bus_at(&bus.address);
-    let _slow = Builder::address(bus.address.as_str())
-        .and_then(|builder| builder.serve_at(REGISTRY_PATH, Slow))
-        .and_then(|builder| builder.name(REGISTRY_BUS_NAME))
-        .and_then(|builder| builder.build())
-        .expect("a registry");
+    let _slow = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at(REGISTRY_PATH, Slow)
+            .name(REGISTRY_BUS_NAME),
+    )
+    .expect("a registry");
     let patient = Registry::connect().expect("a registry");
     let hasty = Registry::connect_in_time().expect("a registry");
     // It is there, and not the registry that is away.

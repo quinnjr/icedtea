@@ -34,7 +34,7 @@ pub fn follow(tx: &Sender<ClipUpdate>, address: Option<&str>) {
     let mut failures = 0;
     loop {
         let began = Instant::now();
-        let Err(err) = zbus::block_on(run(tx, address)) else {
+        let Err(err) = icedtea_bus::block_on(run(tx, address)) else {
             return;
         };
         if began.elapsed() > BACKOFF_MAX {
@@ -71,18 +71,18 @@ async fn run(tx: &Sender<ClipUpdate>, address: Option<&str>) -> zbus::Result<()>
 
 /// Issues `org.icedtea.Clipboard` commands from the panel's loop thread.
 pub struct ClipProxy {
-    conn: zbus::blocking::Connection,
+    conn: icedtea_bus::Connection,
 }
 
 impl ClipProxy {
     pub fn new() -> zbus::Result<Self> {
         Ok(ClipProxy {
-            conn: zbus::blocking::Connection::session()?,
+            conn: icedtea_bus::Connection::session()?,
         })
     }
 
     /// The one that all commands go over.
-    pub fn connection(&self) -> zbus::blocking::Connection {
+    pub fn connection(&self) -> icedtea_bus::Connection {
         self.conn.clone()
     }
 }

@@ -5,11 +5,10 @@ mod private_bus;
 
 use std::time::Duration;
 
+use icedtea_bus::Connection;
 use icedtea_contract::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry};
 use icedtea_shell::clip_client;
 use icedtea_shell::clipboard::ClipUpdate;
-use zbus::blocking::Connection;
-use zbus::blocking::connection::Builder;
 
 struct Fake;
 
@@ -21,11 +20,12 @@ impl Fake {
 }
 
 fn clipboard(address: &str) -> Connection {
-    Builder::address(address)
-        .and_then(|builder| builder.serve_at(CLIP_PATH, Fake))
-        .and_then(|builder| builder.name(CLIP_BUS_NAME))
-        .and_then(Builder::build)
-        .expect("a clipboard")
+    icedtea_bus::connect(
+        zbus::connection::Builder::address(address)
+            .serve_at(CLIP_PATH, Fake)
+            .name(CLIP_BUS_NAME),
+    )
+    .expect("a clipboard")
 }
 
 /// It has the history of the clipboard that is there after that, and hears of its changes. Once

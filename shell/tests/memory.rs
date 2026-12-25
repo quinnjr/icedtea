@@ -171,6 +171,10 @@ fn what_the_menu_took_is_given_back() {
     let taken = || memory(shell.0.id()).0 - at_start;
     assert!(taken() > 25.0, "the menu is to take much: {:.1}", taken());
     wait_for("the memory to be given back", || {
+        // Under load the menu may get the keyboard only after the keys, and still be open.
+        keyboard.key_press(ESCAPE);
+        keyboard.pump();
+        std::thread::sleep(Duration::from_millis(500));
         (taken() < 15.0).then_some(())
     });
     show("a while later");

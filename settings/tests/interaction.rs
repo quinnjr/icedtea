@@ -10,7 +10,7 @@
 //!
 //! The brief this test file was written from (and `zbus`'s worked-example
 //! idiom generally) claims `org.icedtea.Compositor` on
-//! `zbus::blocking::connection::Builder::session()` — the developer's own,
+//! `zbus::connection::Builder::session()` — the developer's own,
 //! real session bus. `settings/src/compositor_reload.rs`'s `ReloadClient::
 //! on_bus` doc (read-only, not edited here) already records why that is
 //! wrong for a test: "a unit test that reached the developer's live bus
@@ -22,7 +22,7 @@
 //! rather than calling `ReloadClient` directly, so it cannot pass a bus
 //! address the way those unit tests do — the only knob the production
 //! reload worker reads is `$DBUS_SESSION_BUS_ADDRESS`
-//! (`ReloadClient::new` -> `zbus::blocking::Connection::session()`). So this
+//! (`ReloadClient::new` -> `icedtea_bus::Connection::session()`). So this
 //! test starts its own private `dbus-daemon`, serves the recording mock
 //! there, and points the spawned child's `DBUS_SESSION_BUS_ADDRESS` at it
 //! (via `SettingsDriver::open_on_bus`) — the developer's real session bus is
@@ -135,19 +135,17 @@ fn apply_reaches_reload_config_on_the_mock() {
     };
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let _service = zbus::blocking::connection::Builder::address(bus.address.as_str())
-        .expect("connect to the private bus")
-        .name(COMPOSITOR_BUS_NAME)
-        .expect("claim the bus name")
-        .serve_at(
-            COMPOSITOR_PATH,
-            RecordingCompositor {
-                calls: Arc::clone(&calls),
-            },
-        )
-        .expect("serve the interface")
-        .build()
-        .expect("build the service");
+    let _service = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .name(COMPOSITOR_BUS_NAME)
+            .serve_at(
+                COMPOSITOR_PATH,
+                RecordingCompositor {
+                    calls: Arc::clone(&calls),
+                },
+            ),
+    )
+    .expect("build the service");
 
     let mut driver = SettingsDriver::open_on_bus(TEST_THEME, "behavior", Some(&bus.address));
 
