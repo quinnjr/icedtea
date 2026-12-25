@@ -3069,7 +3069,11 @@ fn drain<M: 'static, Msg: Clone + 'static>(
     }
     if folded {
         if let Some(of) = &app.sheet_hook {
-            *sheet = of(&app.model);
+            let next = of(&app.model);
+            if !Rc::ptr_eq(sheet, &next) {
+                *sheet = next;
+                rt.tip.sheet_changed();
+            }
         }
         rt.tab_from = app.tab_hook.and_then(|from| from(&app.model));
         rebuild(app, rt, sheet, fonts, icons, clock);
