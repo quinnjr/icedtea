@@ -144,12 +144,17 @@ fn display_name(head: &Head) -> String {
     let is_built_in = ["eDP", "LVDS", "DSI"]
         .iter()
         .any(|kind| head.name.starts_with(kind));
-    let said = head.description.trim();
+    // The compositor's library writes these for a maker or a model that it does not know.
+    let is_known = |word: &&str| !matches!(*word, "(null)" | "Unknown");
+    let words = head.description.split_whitespace().filter(is_known);
+    let said = words.collect::<Vec<_>>().join(" ");
+    let connector = format!("({})", head.name);
+    let said = if said == connector { "" } else { &said };
     match (is_built_in, said.is_empty()) {
         (true, _) => format!("Built-in screen ({})", head.name),
         (false, true) => head.name.clone(),
         (false, false) if said.contains(&head.name) => said.to_string(),
-        (false, false) => format!("{said} ({})", head.name),
+        (false, false) => format!("{said} {connector}"),
     }
 }
 
@@ -670,7 +675,7 @@ mod tests {
     }
 
     /// What the card is about: a laptop's own screen by where it is, others by what they say.
-    // Mutation check: change the order of the arms.
+    // Mutation checks: change the order of the arms; keep what is not known; keep a connector alone.
     #[test]
     fn a_display_has_a_name_that_tells_it_apart() {
         for (name, description, called) in [
@@ -678,6 +683,9 @@ mod tests {
             ("DP-2", "Dell U2720Q", "Dell U2720Q (DP-2)"),
             ("DP-2", "Dell U2720Q (DP-2)", "Dell U2720Q (DP-2)"),
             ("HDMI-A-1", " ", "HDMI-A-1"),
+            ("Virtual-2", "(null) (null) (Virtual-2)", "Virtual-2"),
+            ("DP-2", "Dell (null) (DP-2)", "Dell (DP-2)"),
+            ("DP-2", "Unknown Unknown (DP-2)", "DP-2"),
         ] {
             let mut head = multi_mode_head();
             head.name = name.to_string();
