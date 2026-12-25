@@ -25,6 +25,9 @@
 //! session bus for a Flatpak. (Without either, its bus proxy keeps it out.) It
 //! could join networks and pair devices, and read the names of those around.
 //!
+//! A key for the brightness sets [`BrightnessState::step`], which moves even a screen
+//! with few levels.
+//!
 //! Much of this was picked by whoever is in radio range or plays a sound, so
 //! the most of each is fixed here, and `bound` holds a state to it.
 
@@ -333,6 +336,40 @@ pub struct PowerState {
 pub struct BrightnessState {
     pub available: bool,
     pub percent: u32,
+    /// How many there are above dark. A few screens have less than ten, and then
+    /// most percentages are not one of them.
+    pub levels: u32,
+}
+
+impl BrightnessState {
+    /// The level for a percentage: the nearest, and never 0.
+    pub fn level(levels: u32, percent: u32) -> u32 {
+        let percent = u64::from(percent.clamp(MIN_BRIGHTNESS, 100));
+        let level = (u64::from(levels) * percent + 50) / 100;
+        u32::try_from(level).unwrap_or(levels).max(1)
+    }
+
+    /// The percentage of a level.
+    pub fn percent_of(levels: u32, level: u32) -> u32 {
+        let (all, level) = (u64::from(levels.max(1)), u64::from(level));
+        u32::try_from((level.min(all) * 100 + all / 2) / all).unwrap_or(100)
+    }
+
+    /// What to set for a key that makes it lighter or darker by so many percent. It
+    /// is at least one level away, unless there is none in that direction: with few
+    /// levels, `percent + by` can be the one that it is at.
+    pub fn step(&self, by: i32) -> u32 {
+        let to = self
+            .percent
+            .saturating_add_signed(by)
+            .clamp(MIN_BRIGHTNESS, 100);
+        let now = Self::level(self.levels, self.percent);
+        if by == 0 || Self::level(self.levels, to) != now {
+            return to;
+        }
+        let next = now.saturating_add_signed(by.signum());
+        Self::percent_of(self.levels, next.clamp(1, self.levels.max(1)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -499,7 +536,7 @@ mod tests {
         assert_eq!(sig(NetworkState::SIGNATURE), "(bbusbbbba(aysuusu)a(ssuu))");
         assert_eq!(sig(BluetoothState::SIGNATURE), "(bbbba(sssbbbu))");
         assert_eq!(sig(PairingRequest::SIGNATURE), "(tssus)");
-        assert_eq!(sig(BrightnessState::SIGNATURE), "(bu)");
+        assert_eq!(sig(BrightnessState::SIGNATURE), "(buu)");
         assert_eq!(sig(PowerState::SIGNATURE), "(bbbuuuua(suub)ass)");
     }
 
@@ -554,5 +591,48 @@ mod tests {
         bluetooth.bound();
         assert_eq!(bluetooth.devices.len(), MAX_BLUETOOTH_DEVICES);
         assert!(bluetooth.devices[0].connected);
+    }
+
+    /// Mutation check: give `percent + by` alone.
+    #[test]
+    fn a_step_of_brightness_always_moves() {
+        for levels in [1, 2, 7, 15, 20, 99, 100, 101, 255, 1000, u32::MAX] {
+            for at in 1..=levels.min(300) {
+                let state = BrightnessState {
+                    available: true,
+                    percent: BrightnessState::percent_of(levels, at),
+                    levels,
+                };
+                for by in [-10, -5, -1, 1, 5, 10] {
+                    let to = BrightnessState::level(levels, state.step(by));
+                    let text = format!("{levels} levels, at {at}, by {by}: to {to}");
+                    if by > 0 {
+                        assert!(to > at || state.percent == 100, "{text}");
+                    } else {
+                        assert!(to < at || state.percent <= 1 || at == 1, "{text}");
+                    }
+                }
+            }
+        }
+        // 4 of 7, and 5 % more would be 4 again.
+        let state = BrightnessState {
+            available: true,
+            percent: 57,
+            levels: 7,
+        };
+        assert_eq!((state.step(5), state.step(-5)), (71, 43));
+        assert_eq!(state.step(20), 77);
+        assert_eq!(state.step(0), 57);
+        assert_eq!(BrightnessState::default().step(5), 100);
+    }
+
+    /// Mutation check: leave out one of the two limits.
+    #[test]
+    fn a_screen_is_never_set_to_dark() {
+        assert_eq!(BrightnessState::level(1000, 0), 10);
+        assert_eq!(BrightnessState::level(1000, 50), 500);
+        assert_eq!(BrightnessState::level(1000, 4000), 1000);
+        assert_eq!(BrightnessState::level(7, 1), 1);
+        assert_eq!(BrightnessState::level(u32::MAX, 100), u32::MAX);
     }
 }

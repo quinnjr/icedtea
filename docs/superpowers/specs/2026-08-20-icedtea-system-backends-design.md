@@ -180,6 +180,8 @@ codec, and nothing that came later is needed.
   front may, without a privilege or a udev rule. Another way to write is not offered.
   Never below 1 %, and never 0: many screens are black then. Of a dragged slider, the
   last one counts.
+- The state has the number of `levels`, too. With seven, 5 % more can be the level that
+  it is at; so a key sets `BrightnessState::step(by)`, which is at least one away.
 - Not `available` without such a light, or without logind.
 - Not here: keyboard lights, and external screens (DDC/CI needs `i2c` and so a
   privilege). A light that appears later is noticed when logind does, or by the next

@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use async_io::Timer;
 use futures_util::future::join;
-use icedtea_contract::system::{BrightnessState, MIN_BRIGHTNESS, SystemError};
+use icedtea_contract::system::{BrightnessState, SystemError};
 use zbus::Connection;
 
 use crate::daemon::PACE;
@@ -74,16 +74,8 @@ impl Light {
     }
 
     fn percent(&self) -> Option<u32> {
-        let now = u64::from(number(&self.dir.join("brightness"))?);
-        let max = u64::from(self.max);
-        u32::try_from((now.min(max) * 100 + max / 2) / max).ok()
-    }
-
-    /// What to write for that much. Never 0, with which many screens are dark.
-    fn raw(&self, percent: u32) -> u32 {
-        let percent = u64::from(percent.clamp(MIN_BRIGHTNESS, 100));
-        let raw = (u64::from(self.max) * percent + 50) / 100;
-        u32::try_from(raw).unwrap_or(self.max).max(1)
+        let now = number(&self.dir.join("brightness"))?;
+        Some(BrightnessState::percent_of(self.max, now))
     }
 }
 
@@ -104,11 +96,12 @@ pub async fn run(conn: &Connection, door: &Door<BrightnessState, Command>, light
             let watch = light
                 .as_ref()
                 .map(|light| Watch::written(&light.dir.join("actual_brightness")));
-            let percent = light.as_ref().and_then(Light::percent);
-            let state = match percent {
-                Some(percent) if logind.ready() => BrightnessState {
+            let now = light.as_ref().and_then(|l| Some((l.percent()?, l.max)));
+            let state = match now {
+                Some((percent, levels)) if logind.ready() => BrightnessState {
                     available: true,
                     percent,
+                    levels,
                 },
                 _ => BrightnessState::default(),
             };
@@ -131,7 +124,7 @@ pub async fn run(conn: &Connection, door: &Door<BrightnessState, Command>, light
         };
         let light = Light::find(lights)
             .ok_or_else(|| fail(SystemError::NotFound, "this screen's light can't be set"))?;
-        let raw = light.raw(percent);
+        let raw = BrightnessState::level(light.max, percent);
         let call = (SESSION, "org.freedesktop.login1.Session", "SetBrightness");
         logind
             .call(call, &("backlight", light.name.as_str(), raw), ASK)
@@ -152,24 +145,4 @@ pub async fn run(conn: &Connection, door: &Door<BrightnessState, Command>, light
         join(publish, commands).await;
     })
     .await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Mutation check: leave out one of the two limits.
-    #[test]
-    fn a_screen_is_never_set_to_dark() {
-        let light = |max| Light {
-            dir: PathBuf::new(),
-            name: String::new(),
-            max,
-        };
-        assert_eq!(light(1000).raw(0), 10);
-        assert_eq!(light(1000).raw(50), 500);
-        assert_eq!(light(1000).raw(4000), 1000);
-        assert_eq!(light(7).raw(1), 1);
-        assert_eq!(light(u32::MAX).raw(100), u32::MAX);
-    }
 }

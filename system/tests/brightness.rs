@@ -74,6 +74,7 @@ fn the_light_is_told_and_set() {
         })
     };
     until(50);
+    assert_eq!(brightness.get_state().unwrap().levels, 1000);
     // By the computer's own keys.
     shine(&lights, "b_acpi", 700);
     until(70);
