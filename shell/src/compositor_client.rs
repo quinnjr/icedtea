@@ -40,7 +40,7 @@ const SPAWN_APP_MEMBER: &str = "SpawnApp";
 /// so any error out of `run` takes the process down with it.
 pub fn spawn(tx: Sender<CompositorUpdate>) {
     std::thread::spawn(move || {
-        zbus::block_on(async move {
+        icedtea_bus::block_on(async move {
             if let Err(err) = run(tx, None).await {
                 tracing::error!(
                     %err,
@@ -87,18 +87,18 @@ pub fn version_mismatch(remote: Option<u32>, local: u32) -> Option<String> {
 pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::Result<()> {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender(COMPOSITOR_BUS_NAME)?
-        .interface(COMPOSITOR_IFACE)?
-        .path(COMPOSITOR_PATH)?
-        .build();
+        .sender(COMPOSITOR_BUS_NAME)
+        .interface(COMPOSITOR_IFACE)
+        .path(COMPOSITOR_PATH)
+        .build()?;
     // Before the state is asked for, so that nothing is missed in between.
     let conn = connect(address).await?;
     let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, None).await?;
     let conn = connect(address).await?;
     let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
-        .destination(COMPOSITOR_BUS_NAME)?
-        .path(COMPOSITOR_PATH)?
-        .interface(COMPOSITOR_IFACE)?
+        .destination(COMPOSITOR_BUS_NAME)
+        .path(COMPOSITOR_PATH)
+        .interface(COMPOSITOR_IFACE)
         // It is read once, and news of it would be taken from anyone.
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
@@ -156,7 +156,7 @@ pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::R
 
 /// End the process once this connection is gone, as for the one of the signals: what goes over
 /// it would fail from then on, and nobody would know.
-pub fn end_with(conn: zbus::blocking::Connection, to: &'static str) {
+pub fn end_with(conn: icedtea_bus::Connection, to: &'static str) {
     std::thread::spawn(move || {
         conn.closed();
         tracing::error!("lost the connection to {to}; exiting so the service manager restarts it");
@@ -165,13 +165,11 @@ pub fn end_with(conn: zbus::blocking::Connection, to: &'static str) {
 }
 
 pub(crate) async fn connect(address: Option<&str>) -> zbus::Result<zbus::Connection> {
-    match address {
-        Some(address) => {
-            let builder = zbus::connection::Builder::address(address)?;
-            builder.build().await
-        }
-        None => zbus::Connection::session().await,
-    }
+    icedtea_bus::build(match address {
+        Some(address) => zbus::connection::Builder::address(address),
+        None => zbus::connection::Builder::session(),
+    })
+    .await
 }
 
 /// Send the snapshot. Returns whose it is, and the last signal that is in it. A
@@ -249,18 +247,18 @@ pub trait CompositorCommands {
 /// Issues `org.icedtea.Compositor` commands from the panel's loop thread.
 /// Method calls are no-reply and sub-millisecond, so a blocking connection here is fine.
 pub struct CompositorProxy {
-    conn: zbus::blocking::Connection,
+    conn: icedtea_bus::Connection,
 }
 
 impl CompositorProxy {
     pub fn new() -> zbus::Result<Self> {
         Ok(CompositorProxy {
-            conn: zbus::blocking::Connection::session()?,
+            conn: icedtea_bus::Connection::session()?,
         })
     }
 
     /// The one that all commands go over.
-    pub fn connection(&self) -> zbus::blocking::Connection {
+    pub fn connection(&self) -> icedtea_bus::Connection {
         self.conn.clone()
     }
 }

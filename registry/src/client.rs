@@ -13,8 +13,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use icedtea_bus::{Connection, Proxy, answered};
 use zbus::MatchRule;
-use zbus::blocking::{Connection, Proxy};
 use zbus::message::Type;
 
 use crate::bus;
@@ -33,7 +33,7 @@ type Fault = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 enum Backend {
     Daemon {
         /// Opened again by [`Registry::proxy`] if the bus dropped it.
-        proxy: Arc<Mutex<Proxy<'static>>>,
+        proxy: Arc<Mutex<Proxy>>,
         connect: Connect,
     },
     Direct(Arc<Mutex<Store>>, Option<Fault>),
@@ -55,7 +55,7 @@ impl Registry {
     /// [`bus::PATIENCE`] is an error, though what was to be written may be all the same.
     pub fn connect_in_time() -> Result<Registry, RegistryError> {
         Self::with_connections(|| {
-            let builder = zbus::connection::Builder::session()?;
+            let builder = zbus::connection::Builder::session();
             bus::connect(builder, bus::PATIENCE)
         })
     }
@@ -310,8 +310,9 @@ impl Registry {
         let result: Result<String, zbus::Error> = self.proxy()?.call("Spec", &(path,));
         match result {
             Ok(json) => Ok(Some(json)),
-            Err(zbus::Error::MethodError(name, _, _))
-                if name.as_str() == "org.freedesktop.DBus.Error.Failed" =>
+            Err(err)
+                if answered(&err)
+                    .is_some_and(|(name, _)| name == "org.freedesktop.DBus.Error.Failed") =>
             {
                 Ok(None)
             }
@@ -349,7 +350,7 @@ impl Registry {
         let connect = Arc::downgrade(connect);
         std::thread::spawn(move || {
             loop {
-                while let Some(signal) = zbus::block_on(signals.next()) {
+                while let Some(signal) = icedtea_bus::block_on(signals.next()) {
                     if connect.strong_count() == 0 {
                         return;
                     }
@@ -392,7 +393,7 @@ impl Registry {
         Ok(())
     }
 
-    fn proxy(&self) -> Result<Proxy<'static>, RegistryError> {
+    fn proxy(&self) -> Result<Proxy, RegistryError> {
         match &self.backend {
             Backend::Daemon { proxy, connect } => {
                 let mut proxy = proxy.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,7 +407,7 @@ impl Registry {
     }
 }
 
-fn bind(connect: &dyn Fn() -> zbus::Result<Connection>) -> zbus::Result<Proxy<'static>> {
+fn bind(connect: &dyn Fn() -> zbus::Result<Connection>) -> zbus::Result<Proxy> {
     let (name, path, iface) = (REGISTRY_BUS_NAME, REGISTRY_PATH, REGISTRY_IFACE);
     Proxy::new(&connect()?, name, path, iface)
 }
@@ -415,14 +416,14 @@ fn bind(connect: &dyn Fn() -> zbus::Result<Connection>) -> zbus::Result<Proxy<'s
 fn subscribe(connect: &Connect) -> zbus::Result<Signals> {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
-        .sender(REGISTRY_BUS_NAME)?
-        .path(REGISTRY_PATH)?
-        .interface(REGISTRY_IFACE)?
-        .member("Changed")?
-        .build();
+        .sender(REGISTRY_BUS_NAME)
+        .path(REGISTRY_PATH)
+        .interface(REGISTRY_IFACE)
+        .member("Changed")
+        .build()?;
     let conn = connect()?.into_inner();
     let limit = conn.method_timeout();
-    zbus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule, limit))
+    icedtea_bus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule, limit))
 }
 
 fn encode_changes(changes: &[(String, Value)]) -> Vec<(String, u8, Vec<u8>)> {
@@ -455,23 +456,19 @@ fn decode_wire(path: &str, tag: u8, bytes: &[u8]) -> Result<Value, RegistryError
 }
 
 fn unavailable(err: zbus::Error) -> RegistryError {
-    match err {
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
-        {
+    match answered(&err) {
+        Some((name, _)) if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" => {
             RegistryError::Unavailable(
                 "the running registry daemon is older than this program: \
                  log out and in again to restart it"
                     .to_string(),
             )
         }
-        zbus::Error::MethodError(name, detail, _) => {
-            let msg = detail
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| name.to_string());
+        Some((name, detail)) => {
+            let msg = detail.unwrap_or(&name).to_string();
             RegistryError::from_message(&msg).unwrap_or(RegistryError::Unavailable(msg))
         }
-        other => RegistryError::Unavailable(other.to_string()),
+        None => RegistryError::Unavailable(err.to_string()),
     }
 }
 
@@ -483,7 +480,7 @@ mod tests {
     #[test]
     fn a_daemon_from_before_an_upgrade_is_named_as_such() {
         let call = zbus::message::Message::method_call("/", "Replace")
-            .and_then(|call| call.build(&()))
+            .build(&())
             .expect("a message");
         let name = "org.freedesktop.DBus.Error.UnknownMethod";
         let err = zbus::Error::MethodError(

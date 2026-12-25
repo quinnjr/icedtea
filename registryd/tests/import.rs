@@ -72,14 +72,14 @@ impl Desk {
     /// Start the daemon, and return once it serves.
     fn serve(&self, args: &[&str]) -> Killed {
         let mut daemon = Killed(self.command(args).spawn().expect("spawn the daemon"));
-        let bus = zbus::blocking::connection::Builder::address(self.address.as_str())
-            .and_then(|builder| builder.build())
+        let bus = icedtea_bus::connect(zbus::connection::Builder::address(self.address.as_str()))
             .expect("connect to the bus");
-        let bus = zbus::blocking::fdo::DBusProxy::new(&bus).expect("bus proxy");
+        let bus = icedtea_bus::block_on(zbus::fdo::DBusProxy::new(bus.inner())).expect("bus proxy");
         let deadline = Instant::now() + BOOT_TIMEOUT;
-        while !bus
-            .name_has_owner(icedtea_registry::REGISTRY_BUS_NAME.try_into().unwrap())
-            .expect("ask the bus")
+        while !icedtea_bus::block_on(
+            bus.name_has_owner(icedtea_registry::REGISTRY_BUS_NAME.try_into().unwrap()),
+        )
+        .expect("ask the bus")
         {
             let ended = daemon.0.try_wait().expect("wait");
             assert!(ended.is_none(), "the daemon left: {ended:?}");

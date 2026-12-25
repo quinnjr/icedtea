@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+icedtea-bus = { path = "../bus" }
 async-channel = "2"
 async-lock = "3"
 icedtea-contract = { path = "../contract" }

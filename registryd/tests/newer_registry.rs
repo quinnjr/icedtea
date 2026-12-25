@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use icedtea_registry::{REGISTRY_BUS_NAME, REGISTRY_PATH, Registry, RegistryError, Value};
 use icedtea_registry_schema::{Config, damaged, launcher, schema};
-use zbus::blocking::connection::Builder;
 use zbus::fdo;
 
 type Rows = Arc<Mutex<BTreeMap<String, (u8, Vec<u8>)>>>;
@@ -123,11 +122,12 @@ fn what_only_a_newer_daemon_can_read_is_named_and_kept() {
         rows: Arc::clone(&rows),
         fails: Arc::clone(&fails),
     };
-    let _daemon = Builder::address(bus.address.as_str())
-        .and_then(|builder| builder.serve_at(REGISTRY_PATH, daemon))
-        .and_then(|builder| builder.name(REGISTRY_BUS_NAME))
-        .and_then(|builder| builder.build())
-        .expect("a registry");
+    let _daemon = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at(REGISTRY_PATH, daemon)
+            .name(REGISTRY_BUS_NAME),
+    )
+    .expect("a registry");
     let registry = Registry::connect().expect("a registry");
     let are_kept = || {
         let rows = rows.lock().unwrap();

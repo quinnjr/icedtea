@@ -6,7 +6,7 @@ use std::pin::{Pin, pin};
 use std::task::Poll;
 use std::time::Duration;
 
-use zbus::blocking::Connection;
+use icedtea_bus::Connection;
 use zbus::connection::Builder;
 
 /// How long an answer may take where nothing is held up by waiting for it. Whoever holds
@@ -35,17 +35,17 @@ pub fn backoff(failures: u32) -> Duration {
 /// # Errors
 ///
 /// When there is no such bus, or it does not answer in time (see [`is_timeout`]).
-pub fn connect(builder: Builder<'_>, call: Duration) -> zbus::Result<Connection> {
+pub fn connect(builder: Builder<'static>, call: Duration) -> zbus::Result<Connection> {
     connect_within(builder, call, PATIENCE)
 }
 
 fn connect_within(
-    builder: Builder<'_>,
+    builder: Builder<'static>,
     call: Duration,
     limit: Duration,
 ) -> zbus::Result<Connection> {
     // Dropped if it takes too long, and what there is of a connection with it.
-    let built = within(limit, builder.method_timeout(call).build());
+    let built = within(limit, icedtea_bus::build(builder.method_timeout(call)));
     let built = built.unwrap_or_else(|| Err(std::io::Error::from(ErrorKind::TimedOut).into()));
     built.map(Connection::from)
 }
@@ -54,7 +54,7 @@ fn connect_within(
 pub fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
     let mut work = pin!(work);
     let mut timer = async_io::Timer::after(limit);
-    zbus::block_on(std::future::poll_fn(|cx| {
+    icedtea_bus::block_on(std::future::poll_fn(|cx| {
         if let Poll::Ready(done) = work.as_mut().poll(cx) {
             return Poll::Ready(Some(done));
         }
@@ -82,7 +82,7 @@ mod tests {
         let address = format!("unix:path={}", path.display());
         let (done, is_done) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
-            let builder = Builder::address(address.as_str()).expect("an address");
+            let builder = Builder::address(address.as_str());
             let limit = Duration::from_millis(200);
             let connected = connect_within(builder, PATIENCE, limit);
             let _ = done.send(connected.map(|_| ()));

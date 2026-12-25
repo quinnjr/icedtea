@@ -18,14 +18,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
+use icedtea_bus::{Connection, MessageIterator, block_on};
 use icedtea_registry::{Registry, RegistryError, bus};
 use icedtea_registry_schema::power::{
     INHIBIT_DELAY_MAX, Policy, backoff, is_damage, own_lock_after,
 };
 use icedtea_registry_schema::{Power, connect};
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
-use zbus::zvariant::{OwnedFd, OwnedValue};
-use zbus::{MatchRule, Message, message};
+use zbus::fdo::DBusProxy;
+use zbus::{MatchRule, Message, OwnedFd, OwnedVariant, message};
 
 use crate::dbus::DbCommand;
 
@@ -94,8 +94,7 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>) {
             let mut said = String::new();
             let mut delay_max = INHIBIT_DELAY_MAX;
             loop {
-                let system = zbus::connection::Builder::system()
-                    .and_then(|builder| bus::connect(builder, bus::PATIENCE));
+                let system = bus::connect(zbus::connection::Builder::system(), bus::PATIENCE);
                 let held = system
                     .and_then(|system| hold_sleep(&system, &ask, &socket, &policy, &mut delay_max));
                 if let Err(err) = held {
@@ -136,13 +135,13 @@ impl Asked {
             "Hide the desktop before sleep",
             "delay",
         );
-        let inhibit = Message::method_call(LOGIND_PATH, "Inhibit")?
-            .destination(LOGIND)?
-            .interface(MANAGER)?
+        let inhibit = Message::method_call(LOGIND_PATH, "Inhibit")
+            .destination(LOGIND)
+            .interface(MANAGER)
             .build(&what)?;
-        let get = Message::method_call(LOGIND_PATH, "Get")?
-            .destination(LOGIND)?
-            .interface("org.freedesktop.DBus.Properties")?
+        let get = Message::method_call(LOGIND_PATH, "Get")
+            .destination(LOGIND)
+            .interface("org.freedesktop.DBus.Properties")
             .build(&(MANAGER, "InhibitDelayMaxUSec"))?;
         system.send(&inhibit)?;
         system.send(&get)?;
@@ -170,24 +169,28 @@ fn hold_sleep(
     policy: &Mutex<Option<Power>>,
     delay_max: &mut Duration,
 ) -> zbus::Result<()> {
-    let bus = DBusProxy::new(system)?;
-    bus.add_match_rule(
-        MatchRule::builder()
-            .msg_type(message::Type::Signal)
-            .sender(LOGIND)?
-            .interface(MANAGER)?
-            .member("PrepareForSleep")?
-            .build(),
+    let bus = block_on(DBusProxy::new(system.inner()))?;
+    block_on(
+        bus.add_match_rule(
+            MatchRule::builder()
+                .msg_type(message::Type::Signal)
+                .sender(LOGIND)
+                .interface(MANAGER)
+                .member("PrepareForSleep")
+                .build()?,
+        ),
     )?;
     // Whoever restarts logind has it forget who holds it.
-    bus.add_match_rule(
-        MatchRule::builder()
-            .msg_type(message::Type::Signal)
-            .sender("org.freedesktop.DBus")?
-            .interface("org.freedesktop.DBus")?
-            .member("NameOwnerChanged")?
-            .arg(0, LOGIND)?
-            .build(),
+    block_on(
+        bus.add_match_rule(
+            MatchRule::builder()
+                .msg_type(message::Type::Signal)
+                .sender("org.freedesktop.DBus")
+                .interface("org.freedesktop.DBus")
+                .member("NameOwnerChanged")
+                .arg(0, LOGIND)
+                .build()?,
+        ),
     )?;
     let messages = MessageIterator::from(system);
     let mut asked = Asked::send(system)?;
@@ -196,7 +199,7 @@ fn hold_sleep(
     let mut refusals = 0;
     let mut due = Some(Instant::now() + SILENCE);
     // Anyone may send anything to us, but not in the name of logind.
-    let mut logind = match bus.get_name_owner(LOGIND.try_into()?) {
+    let mut logind = match block_on(bus.get_name_owner(LOGIND.try_into()?)) {
         Ok(owner) => Some(owner.to_string()),
         Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
         Err(err) => return Err(err.into()),
@@ -259,8 +262,8 @@ fn hold_sleep(
             } else if to.is_some() && to == asked.delay_max {
                 asked.delay_max = None;
                 let max = answer(&message)
-                    .and_then(|body| body.deserialize::<OwnedValue>())
-                    .and_then(|max| Ok(u64::try_from(max)?));
+                    .and_then(|body| body.deserialize::<OwnedVariant>())
+                    .and_then(u64::try_from);
                 match max {
                     Ok(max) => *delay_max = Duration::from_micros(max),
                     // What it said before still holds. Without a logind this was said above.
@@ -536,10 +539,7 @@ mod tests {
                 eprintln!("LEXSKIP: no dbus-daemon");
                 return None;
             };
-            let connect = || {
-                zbus::blocking::connection::Builder::address(bus.address.as_str())
-                    .expect("an address")
-            };
+            let connect = || zbus::connection::Builder::address(bus.address.as_str());
             let (given, inhibited) = crossbeam_channel::unbounded();
             let delay_max = Arc::new(Mutex::new(delay_max));
             let fake = FakeLogind {
@@ -547,12 +547,9 @@ mod tests {
                 delay_max: Arc::clone(&delay_max),
                 inhibited: given,
             };
-            let logind = connect()
-                .serve_at(LOGIND_PATH, fake)
-                .and_then(|logind| logind.name(LOGIND))
-                .and_then(|logind| logind.build())
-                .expect("a logind");
-            let system = connect().build().expect("a client");
+            let logind = connect().serve_at(LOGIND_PATH, fake).name(LOGIND);
+            let logind = icedtea_bus::connect(logind).expect("a logind");
+            let system = icedtea_bus::connect(connect()).expect("a client");
             let guard = system.unique_name().expect("a name").to_string();
             let log = Log::default();
             let sink = log.clone();
@@ -737,22 +734,22 @@ mod tests {
         };
         let mut held = guarded.inhibited(does);
         std::thread::sleep(Duration::from_millis(300));
-        let other = zbus::blocking::connection::Builder::address(guarded.bus.address.as_str())
-            .and_then(|other| other.build())
-            .expect("another user");
+        let other = icedtea_bus::connect(zbus::connection::Builder::address(
+            guarded.bus.address.as_str(),
+        ))
+        .expect("another user");
         let mut handed = Vec::new();
         for serial in 1..200 {
             for is_signal in [true, false] {
                 let builder = if is_signal {
-                    Message::signal("/", "org.example.Forged", "Reply").expect("a signal")
+                    Message::signal("/", "org.example.Forged", "Reply")
                 } else {
-                    let call = Message::method_call("/", "Call").and_then(|call| call.build(&()));
+                    let call = Message::method_call("/", "Call").build(&());
                     let call = call.expect("a call");
-                    Message::method_return(&call.header()).expect("a reply")
+                    Message::method_return(&call.header())
                 };
                 let builder = builder
                     .destination(guarded.guard.as_str())
-                    .expect("a destination")
                     .reply_serial(NonZeroU32::new(serial));
                 let (ours, theirs) = UnixStream::pair().expect("a pair");
                 let inhibitor = OwnedFd::from(StdOwnedFd::from(theirs));

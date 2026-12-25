@@ -17,6 +17,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use icedtea_bus::answered;
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Expiry, POWER_REQUEST_LASTS,
     SESSION_CLI_ANSWER, SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
@@ -119,8 +120,8 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
             let _ = word.set_len(0);
         }
     };
-    let is_gone = matches!(&answer, Ok(Err(zbus::Error::MethodError(name, ..)))
-        if name.as_str() == "org.freedesktop.DBus.Error.NoReply");
+    let is_gone = matches!(&answer, Ok(Err(err))
+        if answered(err).is_some_and(|(name, _)| name == "org.freedesktop.DBus.Error.NoReply"));
     if is_logout && is_gone {
         if !goes_on() {
             return ExitCode::SUCCESS;
@@ -141,14 +142,14 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(err)) => {
             tracing::error!(%err, member, "no success");
-            match &err {
-                zbus::Error::MethodError(name, ..) => match name.as_str() {
+            match answered(&err) {
+                Some((name, _)) => match name.as_str() {
                     "org.freedesktop.DBus.Error.TimedOut" => Undone::GivenUp,
                     // The daemon has ended. It may have passed it on before.
                     service::NO_ANSWER | "org.freedesktop.DBus.Error.NoReply" => Undone::Unknown,
                     _ => Undone::Failed(reason(&err)),
                 },
-                _ => Undone::Failed(reason(&err)),
+                None => Undone::Failed(reason(&err)),
             }
         }
         Err(_) => {
@@ -190,12 +191,13 @@ fn crashed() -> Undone {
 }
 
 /// The connection that has `name`, if there is one. No other one ever has the same.
-fn owner_of(bus: &zbus::blocking::Connection, name: &str) -> zbus::Result<Option<String>> {
+fn owner_of(bus: &icedtea_bus::Connection, name: &str) -> zbus::Result<Option<String>> {
     let dbus = Some("org.freedesktop.DBus");
     match bus.call_method(dbus, "/org/freedesktop/DBus", dbus, "GetNameOwner", &name) {
         Ok(owner) => Ok(Some(owner.body().deserialize()?)),
-        Err(zbus::Error::MethodError(name, ..))
-            if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+        Err(err)
+            if answered(&err)
+                .is_some_and(|(name, _)| name == "org.freedesktop.DBus.Error.NameHasNoOwner") =>
         {
             Ok(None)
         }
@@ -218,16 +220,16 @@ fn answer_with(code: u8, why: &str, tell: impl FnOnce()) -> ExitCode {
 
 /// Why a request failed, for the user.
 fn reason(err: &zbus::Error) -> String {
-    match err {
-        zbus::Error::MethodError(name, why, _) => match (name.as_str(), why) {
+    match answered(err) {
+        Some((name, why)) => match (name.as_str(), why) {
             ("org.freedesktop.DBus.Error.ServiceUnknown", _) => {
                 "Nobody is there to do it.".to_string()
             }
             ("org.freedesktop.DBus.Error.AccessDenied", _) => "Not allowed.".to_string(),
-            (_, Some(why)) => why.clone(),
+            (_, Some(why)) => why.to_string(),
             (name, None) => name.to_string(),
         },
-        _ => err.to_string(),
+        None => err.to_string(),
     }
 }
 
@@ -241,15 +243,15 @@ fn goes_on() -> bool {
     const TARGET: &str = "/org/freedesktop/systemd1/unit/icedtea_2dsession_2etarget";
     const COMPOSITOR: &str = "/org/freedesktop/systemd1/unit/icedtea_2dcompositor_2eservice";
     let bus = zbus::connection::Builder::session();
-    let Ok(bus) = bus.and_then(|bus| bus::connect(bus, Duration::from_secs(1))) else {
+    let Ok(bus) = bus::connect(bus, Duration::from_secs(1)) else {
         return false;
     };
     let get = |path: &str, iface: &str, property: &str| -> zbus::Result<String> {
         let what = (format!("{SYSTEMD}.{iface}"), property);
         let properties = Some("org.freedesktop.DBus.Properties");
         let value = bus.call_method(Some(SYSTEMD), path, properties, "Get", &what)?;
-        let value: zbus::zvariant::OwnedValue = value.body().deserialize()?;
-        Ok(String::try_from(value)?)
+        let value: zbus::OwnedVariant = value.body().deserialize()?;
+        String::try_from(value)
     };
     let look = || -> zbus::Result<Option<bool>> {
         if get(TARGET, "Unit", "ActiveState")? != "active" {
@@ -318,7 +320,7 @@ fn tell_of_logout() -> std::io::Result<()> {
         Ok((file, word))
     };
     let tell = |asked: &str| -> zbus::Result<bool> {
-        let bus = zbus::connection::Builder::session()?;
+        let bus = zbus::connection::Builder::session();
         let bus = bus::connect(bus, Duration::from_secs(1))?;
         let now = owner_of(&bus, COMPOSITOR_BUS_NAME)?;
         let is_lost = now.is_some_and(|now| now != asked);
@@ -384,8 +386,8 @@ fn lock(waits: Option<File>) -> ExitCode {
         Err(err) if !screen.is_locked() => {
             tracing::error!(%err, "org.icedtea.Session call failed");
             // Then the daemon has told the user, and more precisely.
-            let is_told = matches!(&err, zbus::Error::MethodError(name, ..)
-                if name.as_str() == "org.freedesktop.DBus.Error.NotSupported");
+            let is_told = answered(&err)
+                .is_some_and(|(name, _)| name == "org.freedesktop.DBus.Error.NotSupported");
             answer_with(FAILED, &reason(&err), || {
                 settle_notice(!is_told, || is_told || screen.is_locked());
             })
@@ -495,8 +497,7 @@ fn ask(
     std::thread::Builder::new()
         .name("icedtea-session-ask".to_string())
         .spawn(move || {
-            let conn = zbus::connection::Builder::session()
-                .and_then(|bus| bus::connect(bus, Duration::MAX));
+            let conn = bus::connect(zbus::connection::Builder::session(), Duration::MAX);
             let iface = Some(iface);
             let result = conn.and_then(|conn| {
                 let mut name = name.to_string();
@@ -791,7 +792,7 @@ fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> s
 /// End once this connection is gone: what goes over it would fail from then on, and nobody
 /// would know. The service manager starts the daemon again, which finds the session as it is.
 /// A lock that is on its way would end with us, and is waited for.
-fn end_with(conn: &zbus::blocking::Connection, flow: &LockFlow, to: &str) -> ! {
+fn end_with(conn: &icedtea_bus::Connection, flow: &LockFlow, to: &str) -> ! {
     conn.closed();
     tracing::error!("lost the connection to {to}; exiting so the service manager restarts it");
     let lost = Instant::now();

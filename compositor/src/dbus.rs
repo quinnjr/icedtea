@@ -68,13 +68,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use icedtea_bus::{Connection, block_on};
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, SeqEvent, Snapshot, WindowId,
 };
 use icedtea_registry::bus;
-use zbus::blocking::Connection;
+use zbus::OwnedVariant;
 use zbus::interface;
-use zbus::zvariant::OwnedValue;
 
 /// Commands sent from the D-Bus interface thread to the compositor's main
 /// loop. Applied to `State` by `State::handle_command`.
@@ -606,9 +606,8 @@ fn current_uid() -> Option<u32> {
 /// ever blocks this handler thread. These calls (`spawn_app`, `quit`) are
 /// rare enough that one extra connection setup each is negligible.
 fn caller_uid(sender: &str) -> Option<u32> {
-    let reply = zbus::connection::Builder::session()
-        .and_then(|builder| bus::connect(builder, bus::PATIENCE))
-        .and_then(|conn| {
+    let reply =
+        bus::connect(zbus::connection::Builder::session(), bus::PATIENCE).and_then(|conn| {
             conn.call_method(
                 Some("org.freedesktop.DBus"),
                 "/org/freedesktop/DBus",
@@ -623,7 +622,7 @@ fn caller_uid(sender: &str) -> Option<u32> {
             tracing::error!(%err, is_timeout, sender, "the bus does not say who calls");
         })
         .ok()?;
-    let creds: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
+    let creds: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
     creds.get("UnixUserID").and_then(|v| u32::try_from(v).ok())
 }
 
@@ -962,7 +961,7 @@ pub fn spawn_service(
         };
         // `serve_at`, not `object_server().at()`: calls that came right after the name
         // was claimed could get lost with that, and their callers wait for ever.
-        let builder = zbus::connection::Builder::session()?.serve_at(COMPOSITOR_PATH, iface)?;
+        let builder = zbus::connection::Builder::session().serve_at(COMPOSITOR_PATH, iface);
         bus::connect(builder, bus::PATIENCE)
     };
     let conn = serve().expect("session bus available");
@@ -1019,10 +1018,9 @@ pub(crate) fn open_locker_socket(conn: &Connection) {
     let conn = conn.clone();
     std::thread::spawn(move || {
         let opened = conn
-            .object_server()
             .interface::<_, CompositorInterface>(COMPOSITOR_PATH)
             .map_err(zbus::fdo::Error::from)
-            .and_then(|iface| iface.get().open_locker_socket());
+            .and_then(|iface| block_on(iface.get()).open_locker_socket());
         if let Err(err) = opened {
             tracing::warn!(%err, "no socket for lockers until one is asked for");
         }
@@ -1390,9 +1388,8 @@ pub(crate) mod tests {
         // `serve_at`, not `object_server().at` afterwards: that one returns
         // before the connection listens for calls, and a call that beats it
         // is never answered.
-        let service_conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .expect("private bus address")
-            .serve_at(
+        let service_conn = icedtea_bus::connect(
+            zbus::connection::Builder::address(bus.address.as_str()).serve_at(
                 COMPOSITOR_PATH,
                 CompositorInterface {
                     cmd_tx,
@@ -1400,14 +1397,12 @@ pub(crate) mod tests {
                     reply_budget: SESSION_LOCK_REPLY_BUDGET,
                     locker_socket: Default::default(),
                 },
-            )
-            .expect("register CompositorInterface at COMPOSITOR_PATH")
-            .build()
-            .expect("service connects to the private bus");
-        let client_conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .expect("private bus address")
-            .build()
-            .expect("client connects to the private bus");
+            ),
+        )
+        .expect("service connects to the private bus");
+        let client_conn =
+            icedtea_bus::connect(zbus::connection::Builder::address(bus.address.as_str()))
+                .expect("client connects to the private bus");
 
         // Answer each `SessionLocked` in the order the test asks; default
         // false if the test under-feeds (never hang the dispatch thread).
@@ -1429,15 +1424,16 @@ pub(crate) mod tests {
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .interface(COMPOSITOR_IFACE)
-            .expect("interface")
             .path(COMPOSITOR_PATH)
-            .expect("path")
             .sender(service_name.clone())
-            .expect("sender")
-            .build();
-        let mut signals =
-            zbus::blocking::MessageIterator::for_match_rule(rule, &client_conn, Some(64))
-                .expect("subscribe to this service's signals");
+            .build()
+            .expect("sender");
+        let mut signals = icedtea_bus::MessageIterator::for_match_rule(
+            rule,
+            &client_conn,
+            std::num::NonZeroUsize::new(64),
+        )
+        .expect("subscribe to this service's signals");
 
         answers_tx.send(false).expect("queue unlocked answer");
         answers_tx.send(true).expect("queue locked answer");

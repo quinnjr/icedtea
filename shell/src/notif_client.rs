@@ -184,11 +184,9 @@ impl From<&zbus::Error> for ReadError {
             "org.freedesktop.DBus.Error.UnknownMethod",
             "org.freedesktop.DBus.Error.UnknownObject",
         ];
-        match err {
+        match icedtea_bus::answered(err) {
             // (Our own daemon is all there before it takes the name.)
-            zbus::Error::MethodError(name, ..) if UNSUPPORTED.contains(&name.as_str()) => {
-                ReadError::Unsupported
-            }
+            Some((name, _)) if UNSUPPORTED.contains(&name.as_str()) => ReadError::Unsupported,
             _ => ReadError::Unreachable,
         }
     }
@@ -305,8 +303,8 @@ impl NotifierProxy {
     /// The one read behind them all, and its log line.
     fn read<A, T>(&self, member: &str, args: &A) -> Result<T, ReadError>
     where
-        A: serde::Serialize + zbus::zvariant::DynamicType,
-        T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+        A: serde::Serialize + zbus::DynamicType,
+        T: for<'d> serde::Deserialize<'d> + zbus::Type,
     {
         self.link.read(ICEDTEA_IFACE, member, args).map_err(|err| {
             let why = ReadError::from(&err);
@@ -320,7 +318,7 @@ impl NotifierProxy {
     /// Call one method of the extension interface, without waiting for it.
     fn fire<B>(&self, member: &'static str, body: B)
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType + Send + 'static,
+        B: serde::Serialize + zbus::DynamicType + Send + 'static,
     {
         self.link.command(member, move |daemon| {
             daemon.call(ICEDTEA_IFACE, member, &body).map(drop)
@@ -1791,10 +1789,10 @@ mod tests {
 
     fn heard<T>(iface: &str, member: &str, body: &T) -> Option<NotifUpdate>
     where
-        T: serde::Serialize + zbus::zvariant::Type,
+        T: serde::Serialize + zbus::Type,
     {
         let signal = zbus::message::Message::signal(NOTIF_PATH, iface, member);
-        let signal = signal.expect("test signal builds").build(body);
+        let signal = signal.build(body);
         classify(&signal.expect("test body serializes"))
     }
 

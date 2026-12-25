@@ -5,14 +5,13 @@ mod private_bus;
 
 use std::time::Duration;
 
+use icedtea_bus::Connection;
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Rectangle, Snapshot, WindowId,
     WindowInfo,
 };
 use icedtea_shell::compositor_client;
 use icedtea_shell::taskbar::CompositorUpdate;
-use zbus::blocking::Connection;
-use zbus::blocking::connection::Builder;
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -66,12 +65,10 @@ impl Fake {
 }
 
 fn connect(address: &str) -> Connection {
-    Builder::address(address)
-        .and_then(Builder::build)
-        .expect("a connection")
+    icedtea_bus::connect(zbus::connection::Builder::address(address)).expect("a connection")
 }
 
-fn emit<B: serde::Serialize + zbus::zvariant::DynamicType>(
+fn emit<B: serde::Serialize + zbus::DynamicType>(
     from: &Connection,
     to: Option<&str>,
     member: &str,
@@ -100,20 +97,23 @@ fn only_the_compositor_says_what_windows_there_are() {
             asked: asked.clone(),
             may_answer: may_answer.clone(),
         };
-        Builder::address(bus.address.as_str())
-            .and_then(|builder| builder.serve_at(COMPOSITOR_PATH, fake))
-            .and_then(|builder| builder.name(COMPOSITOR_BUS_NAME))
-            .and_then(Builder::build)
-            .expect("a compositor")
+        icedtea_bus::connect(
+            zbus::connection::Builder::address(bus.address.as_str())
+                .serve_at(COMPOSITOR_PATH, fake)
+                .name(COMPOSITOR_BUS_NAME),
+        )
+        .expect("a compositor")
     };
     let first = compositor(5, 1);
     let someone_else = connect(&bus.address);
     let forge = || {
         let forged = (100u64, window(66));
         emit(&someone_else, None, "WindowOpened", &forged);
-        let names = zbus::blocking::fdo::DBusProxy::new(&someone_else)
-            .and_then(|bus| bus.list_names().map_err(Into::into))
-            .expect("the names");
+        let names = icedtea_bus::block_on(async {
+            let bus = zbus::fdo::DBusProxy::new(someone_else.inner()).await?;
+            bus.list_names().await
+        })
+        .expect("the names");
         for name in names.iter().filter(|name| name.starts_with(':')) {
             emit(&someone_else, Some(name.as_str()), "WindowOpened", &forged);
         }
@@ -121,7 +121,7 @@ fn only_the_compositor_says_what_windows_there_are() {
 
     let (tx, updates) = async_channel::unbounded();
     let address = bus.address.clone();
-    std::thread::spawn(move || zbus::block_on(compositor_client::run(tx, Some(&address))));
+    std::thread::spawn(move || icedtea_bus::block_on(compositor_client::run(tx, Some(&address))));
     let next = || {
         let start = std::time::Instant::now();
         loop {
@@ -191,17 +191,21 @@ fn a_connection_for_the_signals_that_is_lost_is_an_error() {
         asked,
         may_answer,
     };
-    let _compositor = Builder::address(bus.address.as_str())
-        .and_then(|builder| builder.serve_at(COMPOSITOR_PATH, fake))
-        .and_then(|builder| builder.name(COMPOSITOR_BUS_NAME))
-        .and_then(Builder::build)
-        .expect("a compositor");
+    let _compositor = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at(COMPOSITOR_PATH, fake)
+            .name(COMPOSITOR_BUS_NAME),
+    )
+    .expect("a compositor");
     answer.send(()).expect("answer");
     let (tx, updates) = async_channel::unbounded();
     let address = bus.address.clone();
     let (ended, has_ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = ended.send(zbus::block_on(compositor_client::run(tx, Some(&address))));
+        let _ = ended.send(icedtea_bus::block_on(compositor_client::run(
+            tx,
+            Some(&address),
+        )));
     });
     let first = updates.recv_blocking().expect("the state");
     assert!(matches!(first, CompositorUpdate::Snapshot(_)));
