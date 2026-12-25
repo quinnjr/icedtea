@@ -142,10 +142,13 @@ pub fn scale_value(st: &DisplaysState) -> f64 {
 }
 
 /// `"{x}, {y}"`, or an em dash when nothing is selected, or what is off and so is nowhere: it
-/// is drawn where there is room.
+/// is drawn where there is room. It counts from 0,0 like the compositor does once it is applied.
 #[must_use]
 pub fn position_text(st: &DisplaysState) -> String {
-    match shown(st) {
+    match st
+        .selected
+        .and_then(|i| state::request(st).into_iter().nth(i))
+    {
         Some(edit) if edit.enabled => {
             let (x, y) = edit.position.unwrap_or((0, 0));
             format!("{x}, {y}")
@@ -385,8 +388,8 @@ mod tests {
         );
     }
 
-    /// Mutation check: return `"—"` from `position_text` unconditionally; this
-    /// fails on the selected case. Restore.
+    /// Mutation checks: return `"—"` from `position_text` unconditionally; take the edit
+    /// instead of the request.
     #[test]
     fn the_position_text_is_the_edits_position_or_an_em_dash() {
         let mut st = state_with(multi_mode_head());
@@ -394,9 +397,11 @@ mod tests {
         other.name = "another".to_owned();
         other.x = -5000;
         st.heads.push(other);
+        assert_eq!(position_text(&st), "5000, 0");
+        state::place(&mut st, 0, (-7000, -180));
         assert_eq!(position_text(&st), "0, 0");
-        state::place(&mut st, 0, (1920, -180));
-        assert_eq!(position_text(&st), "1920, -180");
+        state::place(&mut st, 0, (-3080, -180));
+        assert_eq!(position_text(&st), "1920, 0");
         set_enabled(&mut st, false);
         assert_eq!(position_text(&st), "\u{2014}");
         st.selected = None;

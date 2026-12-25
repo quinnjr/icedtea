@@ -5833,6 +5833,7 @@ impl SessionLockClient {
 #[derive(Debug, Clone, Copy)]
 pub enum OutputChange {
     Enable,
+    EnableAt(i32, i32),
     Disable,
     /// To a size and to one frame a second.
     Slow,
@@ -6022,7 +6023,7 @@ impl OutputManagerClient {
             let this = head.info.name == name;
             found |= this;
             let enabled = match change {
-                OutputChange::Enable if this => true,
+                OutputChange::Enable | OutputChange::EnableAt(..) if this => true,
                 OutputChange::Disable if this => false,
                 _ => head.info.enabled,
             };
@@ -6039,7 +6040,7 @@ impl OutputManagerClient {
                 OutputChange::Resize(width, height) => head.set_custom_mode(width, height, 0),
                 OutputChange::Slow => head.set_custom_mode(800, 600, 1000),
                 OutputChange::Scale(scale) => head.set_scale(scale),
-                OutputChange::Move(x, y) => head.set_position(x, y),
+                OutputChange::Move(x, y) | OutputChange::EnableAt(x, y) => head.set_position(x, y),
                 OutputChange::TurnAround => {
                     head.set_transform(wayland_client::protocol::wl_output::Transform::_180);
                 }

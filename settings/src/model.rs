@@ -491,8 +491,7 @@ mod tests {
             width: 2560,
             height: 1440,
             refresh_mhz: 144000,
-            x: 0,
-            y: 0,
+            place: Some((0, 0)),
             scale: 1.0,
             transform: 0,
         }];

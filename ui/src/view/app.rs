@@ -2800,6 +2800,7 @@ fn route_surface<Msg: Clone + 'static>(
                     // It comes back to the one with the focus from where the app told.
                     if is_told && rt.focused.as_ref().is_some_and(|had| had.ptr_eq(next)) {
                         rt.focused = None;
+                        rt.focus.note_moved_within();
                     }
                     rt.focus.set_focus(Some(next), FocusCause::Keyboard);
                 }
@@ -4724,7 +4725,8 @@ mod tests {
 
     /// Tab and Shift+Tab go on from the node that the app tells, and from the focus while it tells
     /// none, or one that is not there.
-    // Mutation check: go on from the focus always, or never; do not tell the one that has it.
+    // Mutation check: go on from the focus always, or never; do not tell the one that has it, or
+    // have its ring go when the key is let go.
     #[test]
     fn tab_goes_on_from_the_node_that_the_app_tells() {
         use crate::view::builders::{box_, button};
@@ -4732,7 +4734,7 @@ mod tests {
         use crate::window::keyboard::{KeyEvent, Mods};
         use xkbcommon::xkb::Keysym;
         type Model = (Option<String>, Vec<&'static str>);
-        let all = |told: Option<&str>, keysym: Keysym| {
+        let run = |told: Option<&str>, keysym: Keysym| {
             let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
             let sink = Rc::clone(&log);
             let key = KeyEvent {
@@ -4747,7 +4749,11 @@ mod tests {
                 serial: 0,
                 time_ms: 0,
             };
-            App::new(
+            let release = KeyEvent {
+                pressed: false,
+                ..key.clone()
+            };
+            let frames = App::new(
                 (told.map(str::to_string), Vec::new()),
                 move |_: &mut Model, msg: &'static str| {
                     sink.borrow_mut().push(msg);
@@ -4760,6 +4766,9 @@ mod tests {
             )
             .with_autofocus_id("b")
             .with_tab_from(|model| model.0.clone())
+            .with_sheet(CompiledSheet::compile(
+                "button { background-color: #000; } button:focus-visible { background-color: #fff; }",
+            ))
             .with_fonts(crate::text::FontDatabase::probe_only())
             .with_icons(crate::icons::IconTheme::with_name_and_roots(
                 "hicolor",
@@ -4774,11 +4783,19 @@ mod tests {
                     ScriptStep::Capture,
                     ScriptStep::Event(crate::window::InputEvent::Key(key)),
                     ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::Key(release)),
+                    ScriptStep::Capture,
                 ],
             )
             .expect("the offscreen loop runs");
-            log.take()
+            let shown = |frame: usize| -> Vec<_> {
+                let all = (0..240).flat_map(|y| (0..200).map(move |x| (x, y)));
+                all.map(|(x, y)| frames.pixel(frame, x, y)).collect()
+            };
+            // From when it had the keyboard to when the key is let go.
+            (log.take(), shown(1) == shown(3))
         };
+        let all = |told: Option<&str>, keysym: Keysym| run(told, keysym).0;
         let next = |told: Option<&str>, keysym: Keysym| {
             all(told, keysym).pop().expect("something has the focus")
         };
@@ -4788,6 +4805,8 @@ mod tests {
         assert_eq!(next(Some("gone"), Keysym::Tab), "c");
         // "b" had it already.
         assert_eq!(all(Some("c"), Keysym::ISO_Left_Tab), ["b", "b"]);
+        assert!(run(Some("c"), Keysym::ISO_Left_Tab).1, "its ring stays");
+        assert!(!run(None, Keysym::a).1, "control: a letter hides it");
     }
 
     /// B1 launcher open-time focus, pinned at the framework level behind

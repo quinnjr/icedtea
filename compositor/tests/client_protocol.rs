@@ -3789,6 +3789,7 @@ fn a_popup_grab_still_dismisses_on_a_click_outside_it() {
 /// cursor rectangle AND told that rectangle. Both sides of the seam: the
 /// popup's own `text_input_rectangle` event (via the IME double) and the
 /// compositor's `InputPopupPosition` oracle.
+// Mutation check: take a press on it for one outside.
 #[test]
 fn ime_popup_is_positioned_and_told_its_rectangle() {
     let comp = Compositor::spawn();
@@ -3832,6 +3833,22 @@ fn ime_popup_is_positioned_and_told_its_rectangle() {
         (100, 244),
         "popup must sit translated below the caret in output coordinates"
     );
+
+    // A press on its words is one for what is typed in, which may be a menu; one beside is not.
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (width, height) = comp.output_size();
+    for (x, expected) in [(150.0, 0), (230.0, 1)] {
+        vp.motion_absolute(x, 280.0, width as u32, height as u32);
+        vp.frame();
+        vp.button(0x110, true);
+        vp.button(0x110, false);
+        vp.frame();
+        vp.pump();
+        comp.settle();
+        let events = comp.events.try_iter();
+        let told = events.filter(|it| it.event == Event::PressedOutside);
+        assert_eq!(told.count(), expected, "at {x}");
+    }
 }
 
 /// Test 9: a keyboard grab intercepts physical keys -- non-vacuous in both
@@ -4248,6 +4265,45 @@ fn a_recording_that_does_not_end_is_told() {
     settings.inhibit();
     wait(1);
     assert!(!comp.snapshot().shortcuts_inhibited, "that is another one");
+}
+
+/// Only the time that it records counts, and each shortcut that it got is the end of that.
+// Mutation checks: count the pauses; count on after a shortcut; take a letter for one.
+#[test]
+fn recording_one_shortcut_after_another_is_not_told() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_A: u32 = 30;
+    let wait = |millis| std::thread::sleep(std::time::Duration::from_millis(millis));
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut settings =
+        ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
+    assert!(settings.wait_until(|c| c.has_input_serial()));
+    let mut record = |millis, pause, has_modifier| {
+        settings.inhibit();
+        wait(millis);
+        if has_modifier {
+            vk.key_down(KEY_LEFTMETA);
+        }
+        vk.key_press(KEY_A);
+        if has_modifier {
+            vk.key_up(KEY_LEFTMETA);
+        }
+        comp.settle();
+        let is_told = comp.snapshot().shortcuts_inhibited;
+        settings.destroy();
+        wait(pause);
+        is_told
+    };
+    for i in 0..6 {
+        assert!(!record(2000, 300, true), "{i}");
+    }
+    // Seven seconds of twelve.
+    for i in 0..5 {
+        assert!(!record(1000, 1200, false), "{i}");
+    }
+    assert!(!record(2000, 300, false));
+    assert!(record(4000, 0, false), "with only letters it goes on");
 }
 
 /// The settings app gets the shortcut that ends the session as well, to record it. Who says it is

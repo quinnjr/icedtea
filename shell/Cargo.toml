@@ -26,6 +26,8 @@ tempfile = "3"
 # A descriptor for a helper to inherit (`tests/icon_helper.rs`).
 rustix = "1.1.7"
 icedtea-harness = { path = "../harness" }
+# Its service on the bus, for the shell to hear the harness's compositor.
+icedtea-compositor = { path = "../compositor" }
 # The table of app icons the taskbar and the Start menu are tested against.
 icedtea-icons = { path = "../icons" }
 icedtea-clipboard = { path = "../clipboard" }

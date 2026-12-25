@@ -105,9 +105,11 @@ fn read_config(bytes: &[u8]) -> Result<OldConfig, RegistryError> {
         entries.push((workspaces::NAMES.to_string(), Value::StrList(names)));
     }
     if let Some(displays) =
-        read_json::<Vec<displays::DisplayConfig>>(&read, T_DISPLAYS, "displays")?
+        read_json::<Vec<icedtea_contract::DisplayConfig>>(&read, T_DISPLAYS, "displays")?
     {
-        entries.extend(displays.iter().flat_map(|d| d.entries()));
+        // As it was stored then: with `x` and `y`, which today's does not know.
+        let displays = displays.into_iter().map(displays::DisplayConfig::from);
+        entries.extend(displays.flat_map(|d| d.entries()));
     }
     if let Some(launcher) = read_json::<launcher::LauncherConfig>(&read, T_LAUNCHER, "launcher")? {
         entries.extend(launcher.entries());
@@ -260,4 +262,45 @@ fn read_section<T: serde::de::DeserializeOwned>(
 
 fn storage_err<E: std::fmt::Display>(err: E) -> RegistryError {
     RegistryError::Storage(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The displays of an old file, as it has them, stay where they were.
+    // Mutation check: read them like those of today, which have no `x` and `y` of their own.
+    #[test]
+    fn old_displays_keep_their_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.redb");
+        let db = Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        let rows = r#"[
+            {"name":"eDP-1","enabled":true,"width":1920,"height":1080,"refresh_mhz":60000,
+             "x":2560,"y":360,"scale":1.0,"transform":0},
+            {"name":"DP-1","enabled":false,"width":2560,"height":1440,"refresh_mhz":144000,
+             "x":0,"y":0,"scale":1.5,"transform":1}]"#;
+        let mut table = write.open_table(T_DISPLAYS).unwrap();
+        table.insert("displays", rows.as_bytes()).unwrap();
+        drop(table);
+        write.commit().unwrap();
+        drop(db);
+
+        let entries = import_config_db(&path).unwrap().entries;
+        let read = |name: &str| {
+            let at = displays::output_root(name);
+            let row = entries.iter().find(|(path, _)| *path == at);
+            let Some((_, Value::Record(row))) = row.cloned() else {
+                panic!("no {name}: {entries:?}");
+            };
+            displays::DisplayConfig::from_record(name, row).unwrap()
+        };
+        let (panel, other) = (read("eDP-1"), read("DP-1"));
+        assert_eq!(panel.place, Some((2560, 360)));
+        assert_eq!((panel.width, panel.scale, panel.enabled), (1920, 1.0, true));
+        assert_eq!(other.place, Some((0, 0)));
+        assert_eq!((other.width, other.scale, other.transform), (2560, 1.5, 1));
+        assert!(!other.enabled);
+    }
 }
