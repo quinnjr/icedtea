@@ -128,6 +128,13 @@ pages' order; what a page changes, and how that is saved, is as it was.
   beside it. No boxes, but on Displays, which has the arrangement and the
   settings of the selected display in cards. Corners are square: 2 px at most,
   on the cards as well.
+- **The list of a drop-down** is over the page, which does not move: right below
+  its button and at least as wide, or above it if there is more room there, no
+  higher than the room (240 px at most; it scrolls), and always in the window.
+  What is set has a stripe in the accent colour. A press or the wheel beside the
+  list closes it, as do Escape, Tab and another window; that press does nothing
+  else. It is a layer of the window, not a surface of its own: one tree has the
+  list, its state and its focus, and there is no other to be kept in step.
 - **One bar** at the bottom, for as long as there is something to say, with one
   Revert and one Apply for all pages, for as long as there is something to
   apply. Each part (the saved settings, the displays) is applied if nothing is
@@ -136,8 +143,8 @@ pages' order; what a page changes, and how that is saved, is as it was.
 - **To close** the window over something that is not applied has the bar ask:
   Cancel (or Escape), Discard, or Apply, which closes it once all is applied.
   A second request closes it, so nothing waits for the window for good, but only
-  if it was the active window since it asked. One that is minimized or on another
-  workspace calls for the user in the taskbar, and asks again. Apply waits until
+  if it was the active window since it asked. One that is not the active window
+  calls for the user in the taskbar, and asks again. Apply waits until
   the compositor is known to have kept the displays, and for five seconds at most.
 - **Wallpaper:** its small picture is decoded and scaled on a thread of its own,
   within the limits for any image that the user chose. One that is gone or

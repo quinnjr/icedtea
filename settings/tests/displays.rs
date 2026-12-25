@@ -148,7 +148,8 @@ fn the_displays_page_comes_up_live_under_the_harness() {
 }
 
 /// Contract §2.8's P7-D54 regression: an embedded `DropDown` list must open
-/// sized to its content rather than at a flat 240px.
+/// sized to its content rather than at a flat 240px, and over the page: beside
+/// its button, with everything else where it was, and gone with a press on the page.
 ///
 /// What the probe report actually exposes for an open drop-down (observed
 /// live under this harness): the list body is retained in the settings
@@ -158,20 +159,19 @@ fn the_displays_page_comes_up_live_under_the_harness() {
 /// `scrolledwindow` that has the list and the cap.
 ///
 /// The harness head advertises a single resolution, so its one-row body is
-/// about 50px: a row of text with 8px of padding, and 8px of margin around
-/// the list, far below the 240px cap. Two facts prove it opened content-sized
+/// 32px, far below the 240px cap. Two facts prove it opened content-sized
 /// rather than flat: it is at least one row tall (not the old collapsed
 /// ~16px), and it is *strictly* below the cap (not the flat 240 the bug
 /// produced). It also fits inside the window.
 ///
 /// The transform list is deliberately not asserted here: its eight variants
-/// clamp to exactly `DROP_DOWN_MAX_PX`, indistinguishable from the flat-240
-/// bug and, anchored low on the page, genuinely taller than the window — the
-/// short resolution list is the one that can tell content-sizing from the cap.
+/// are as high as `DROP_DOWN_MAX_PX`, indistinguishable from the flat-240
+/// bug — the short resolution list is the one that can tell content-sizing from
+/// the cap.
 ///
 /// Mutation check: have `DropDownC::build` set a `MinContentHeight` of the cap
 /// as well; the strict-below-cap assertion fails. That a long list is no higher
-/// than the cap is in `ui/tests/keyboard.rs`.
+/// than the cap is in `ui/tests/keyboard.rs`. And: leave the list in the page.
 #[test]
 fn a_drop_down_list_fits_inside_the_settings_window() {
     use icedtea_ui::widgets::drop_down::DROP_DOWN_MAX_PX;
@@ -190,7 +190,6 @@ fn a_drop_down_list_fits_inside_the_settings_window() {
     // The retained list body reports its own allocation once it is revealed.
     // Poll past the collapsed intrinsic height: an unsized body reports ~16px,
     // so wait until it has actually been floored to at least one row.
-    // A line of text, and the 8px of padding above and below it.
     let one_row = 30;
     let cap = i32::try_from(DROP_DOWN_MAX_PX).unwrap();
     let list = {
@@ -234,6 +233,19 @@ fn a_drop_down_list_fits_inside_the_settings_window() {
          content height (a single {one_row}px resolution row)",
         list.h
     );
+    let above = list.y + list.h == resolution.y;
+    assert!(
+        above || list.y == resolution.y + resolution.h,
+        "{list:?} {resolution:?}"
+    );
+    assert_eq!(list.x, resolution.x);
+    assert!(list.w >= resolution.w);
+    let same = driver.alloc("displays_resolution");
+    assert_eq!((same.x, same.y), (resolution.x, resolution.y));
+
+    let canvas = driver.alloc("displays_canvas");
+    driver.click(canvas.x + 3, canvas.y + 3);
+    driver.wait_shown("displays_resolution_list", false);
 }
 
 /// A scale is typed one key at a time, and the model repeats each value it gets;

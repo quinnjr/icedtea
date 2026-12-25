@@ -140,6 +140,44 @@
     margin-left: 8px;
 }
 
+/* Its list, which is over the page. */
+#content dropdown > popover.menu.background > contents {
+    background-color: @field_bg;
+    border: 1px solid @control_border;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0;
+}
+
+#content dropdown popover listview {
+    margin: 0;
+    background-color: transparent;
+}
+
+#content dropdown popover listview > row.activatable {
+    min-height: 30px;
+    padding: 0 12px;
+    border-left: 3px solid transparent;
+    border-radius: 0;
+    color: @text;
+}
+
+#content dropdown popover listview > row.activatable:hover {
+    background-color: alpha(@text, 0.07);
+}
+
+#content dropdown popover listview > row.activatable:selected,
+#content dropdown popover listview > row.activatable:selected:hover {
+    background-color: alpha(@text, 0.14);
+    border-radius: 0;
+    color: @text;
+}
+
+/* The one that is set. */
+#content dropdown popover listview > row.activatable:checked {
+    border-left-color: @accent;
+}
+
 #content spinbutton {
     min-width: 108px;
     padding: 0 0 0 10px;

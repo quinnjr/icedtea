@@ -830,7 +830,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::CloseApplied => {
             // What went wrong before says nothing of this.
-            m.failures.retain(|(what, _)| *what != Failure::Chooser);
+            m.failures.clear();
             pages::displays::clear_status(m);
             let cmd = update(m, Msg::ApplyAll);
             m.closing = Closing::Applying;
@@ -3768,7 +3768,7 @@ pub(crate) mod tests {
 
     /// What went wrong before, and is no matter of what is applied, keeps no window open. It is said
     /// until then.
-    // Mutation checks: keep either; drop them with the question already.
+    // Mutation checks: keep either, or one that is of no page; drop them with the question already.
     #[test]
     fn an_old_failure_does_not_keep_the_window_open() {
         let (mut m, _workers) = test_model();
@@ -3785,7 +3785,9 @@ pub(crate) mod tests {
         // Only a display is to be applied, so that no answer about a save takes it back.
         let (mut m, _workers) = test_model();
         edit_display(&mut m);
-        m.fail(Failure::Chooser, "no chooser");
+        for what in [Failure::Chooser, Failure::Read, Failure::Worker] {
+            m.fail(what, "it did not work");
+        }
         update(&mut m, Msg::CloseAsked);
         update(&mut m, Msg::CloseApplied);
         assert!(m.failures.is_empty());

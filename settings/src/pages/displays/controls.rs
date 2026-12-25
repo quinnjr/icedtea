@@ -522,6 +522,9 @@ mod tests {
             assert_eq!((it.x - other.x, it.y - other.y), by, "{index}");
             assert_eq!(place_index(&st), index);
         }
+        // "As shown above" is nothing to do: the list goes on to say where it is.
+        pick_place(&mut st, 0);
+        assert_eq!(place_index(&st), 8);
         // The second is right of the first already.
         pick_place(&mut st, 2);
         let rects = state::all_rects(&st).0;
