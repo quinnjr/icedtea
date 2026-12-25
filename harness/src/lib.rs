@@ -25,6 +25,7 @@
 //! name the right compositor. The client connects to an explicit path
 //! instead, via `Connection::from_socket`.
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -1053,6 +1054,9 @@ pub enum GestureStage {
 /// What the client's `Dispatch` impls accumulate.
 #[derive(Default)]
 struct ClientState {
+    /// The configures still to be acked, if the client takes its time: see
+    /// [`TestClient::answer_later`].
+    unanswered: Option<VecDeque<u32>>,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -1676,7 +1680,11 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
         // one while the previous is outstanding), which silently breaks any
         // test that resizes, maximizes or fullscreens after mapping.
         if let xdg_surface::Event::Configure { serial } = event {
-            surface.ack_configure(serial);
+            if let Some(unanswered) = &mut state.unanswered {
+                unanswered.push_back(serial);
+            } else {
+                surface.ack_configure(serial);
+            }
             state.configures = state.configures.saturating_add(1);
         }
     }
@@ -3669,6 +3677,14 @@ impl TestClient {
         self.conn.flush().expect("flush");
     }
 
+    /// Say how small and how large the window may be. 0 is no limit.
+    pub fn set_size_limits(&mut self, min: (i32, i32), max: (i32, i32)) {
+        self.toplevel.set_min_size(min.0, min.1);
+        self.toplevel.set_max_size(max.0, max.1);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+    }
+
     pub fn request_maximize(&mut self, on: bool) {
         if on {
             self.toplevel.set_maximized();
@@ -3739,6 +3755,41 @@ impl TestClient {
         (self.shm_file, self.pool, self.buffer) = create_shm_buffer(&shm, &qh, w, h);
         self.mapped_size = (w, h);
         self.remap();
+    }
+
+    /// Draw the size that the window was last configured to have, as a real client does.
+    pub fn redraw(&mut self) {
+        let _ = self.queue.roundtrip(&mut self.state);
+        let size = self.state.configured.expect("no configure");
+        self.draw(size);
+    }
+
+    /// Ack no configure from here on but by [`TestClient::answer_next`].
+    pub fn answer_later(&mut self) {
+        self.state.unanswered.get_or_insert_default();
+    }
+
+    /// Ack the oldest configure that is not, and draw this size for it. Returns how many more
+    /// there were to answer.
+    pub fn answer_next(&mut self, size: (i32, i32)) -> usize {
+        let unanswered = self.state.unanswered.as_mut().expect("it acks them all");
+        let serial = unanswered.pop_front().expect("nothing to answer");
+        let left = unanswered.len();
+        self.xdg_surface.ack_configure(serial);
+        self.draw(size);
+        left
+    }
+
+    /// Draw this size, whatever the window was configured to have.
+    pub fn draw(&mut self, (w, h): (i32, i32)) {
+        let _ = self.queue.roundtrip(&mut self.state);
+        let shm = self.state.shm.clone().expect("it was bound");
+        (self.shm_file, self.pool, self.buffer) = create_shm_buffer(&shm, &self.qh, w, h);
+        self.mapped_size = (w, h);
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, w, h);
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).expect("redraw");
     }
 
     /// Map again after [`TestClient::unmap`], with the same buffer: the

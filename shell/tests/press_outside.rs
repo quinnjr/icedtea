@@ -20,6 +20,7 @@ const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
 const ESCAPE: u32 = 1;
 const Z: u32 = 44;
+const SUPER: u32 = 125;
 
 /// A clipboard with one text in its history, for the popover to search in.
 struct Clipboard;
@@ -393,6 +394,28 @@ fn a_press_outside_the_menu_closes_it() {
             "{case}: the menu was painted each time"
         );
     }
+    // The Super key does what a click on Start does, whichever of them was first, and for the
+    // window as well as the menu there is a release for each press.
+    let keys = it.window.key_events();
+    keyboard.key_press(SUPER);
+    it.wait_open("the Super key");
+    assert_eq!(it.window.key_events(), keys + 2, "the Super key");
+    keyboard.key_press(SUPER);
+    it.assert_closed("the Super key");
+    keyboard.key_press(SUPER);
+    it.wait_open("the Super key again");
+    it.click(LEFT, start);
+    it.assert_closed("Start after the Super key");
+    it.open(start, "the Super key");
+    keyboard.key_press(SUPER);
+    it.assert_closed("the Super key after Start");
+    it.click(LEFT, clip);
+    it.wait("the popover", has_text);
+    keyboard.key_press(SUPER);
+    it.wait("the popover goes", |it| !is_there(it));
+    it.wait_open("the Super key with the popover open");
+    keyboard.key_press(ESCAPE);
+    it.assert_closed("Escape");
     // This opens no popover.
     it.open(start, "the clipboard's button");
     it.click(RIGHT, clip);

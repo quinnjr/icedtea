@@ -3390,6 +3390,14 @@ const GRAB_BTN_LEFT: u32 = 0x110;
 fn point_inside_only(target: Rectangle, target_app_id: &str, other: Rectangle) -> (i32, i32) {
     let ssd = icedtea_compositor::decoration::has_ssd(target_app_id, None, false);
     let content = icedtea_compositor::decoration::content_rect(target, ssd);
+    // Around it are the edges by which it is resized.
+    let grip = icedtea_compositor::decoration::GRIP_WIDTH;
+    let other = Rectangle {
+        x: other.x - grip,
+        y: other.y - grip,
+        width: other.width + 2 * grip,
+        height: other.height + 2 * grip,
+    };
     let mut y = content.y + 4;
     while y < content.y + content.height {
         let mut x = content.x + 4;
@@ -5464,5 +5472,232 @@ fn a_maximized_window_is_not_reframed_to_what_the_client_draws() {
     let _ = client.wait_until_timeout(std::time::Duration::from_millis(100), |_| false);
     comp.settle();
     assert_eq!(comp.snapshot().windows[0].geometry, maximized);
+    client.detach();
+}
+
+/// The Super key pressed and released, with nothing in between, is for the start menu. Not so if
+/// it is part of a shortcut, or anything else is done while it is down, or something else has it.
+/// The client with the keyboard gets both halves of it each time.
+// Mutation checks: ask for the menu with the press; leave out what each case has in between; take
+// it from an inhibitor, on a locked screen, or during a drag; take one side of the keyboard alone;
+// keep the key from the client, or either half of it.
+#[test]
+fn the_super_key_alone_asks_for_the_start_menu() {
+    const SUPER: u32 = 125;
+    const OTHER_SUPER: u32 = 126;
+    const SHIFT: u32 = 42;
+    const KEY_A: u32 = 30;
+    const KEY_2: u32 = 3;
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "a.app", "a");
+    assert!(client.wait_until(|c| c.has_input_serial()));
+    let asked = || {
+        comp.settle();
+        let events = comp.events.try_iter();
+        events
+            .filter(|it| it.event == Event::StartMenuRequested)
+            .count()
+    };
+    let tap = |vk: &mut VirtualKeyboardClient, key: u32| {
+        vk.key_down(key);
+        vk.key_up(key);
+        vk.pump();
+    };
+    client.pump();
+    let before = client.key_events();
+    for key in [SUPER, OTHER_SUPER, SUPER] {
+        vk.key_down(key);
+        vk.pump();
+        assert_eq!(asked(), 0, "{key} is only down");
+        vk.key_up(key);
+        vk.pump();
+        assert_eq!(asked(), 1, "{key}");
+    }
+    assert!(client.wait_until(|c| c.key_events() >= before + 6));
+    assert_eq!(client.key_events(), before + 6);
+
+    // The shortcut does its work, and nothing more.
+    vk.key_down(SUPER);
+    vk.key_press(KEY_2);
+    vk.key_up(SUPER);
+    vk.pump();
+    assert_eq!(asked(), 0, "a shortcut");
+    assert_eq!(comp.snapshot().active_workspace, 1);
+    comp.send(icedtea_compositor::dbus::DbCommand::SetWorkspace(0));
+    comp.settle();
+
+    let frame = stands(&comp).0;
+    let (width, height) = comp.output_size();
+    let go = |vp: &mut VirtualPointerClient, x: i32, y: i32| {
+        vp.motion_absolute(f64::from(x), f64::from(y), width as u32, height as u32);
+        vp.frame();
+        vp.pump();
+        comp.settle();
+    };
+    go(&mut vp, frame.x + 100, frame.y + 100);
+    type Between = fn(&mut VirtualKeyboardClient, &mut VirtualPointerClient);
+    let cases: [(&str, Between); 7] = [
+        ("a key that is no shortcut", |vk, _| vk.key_press(KEY_A)),
+        ("another modifier", |vk, _| vk.key_press(SHIFT)),
+        ("the other one", |vk, _| vk.key_press(OTHER_SUPER)),
+        ("a click", |_, vp| {
+            vp.button(GRAB_BTN_LEFT, true);
+            vp.button(GRAB_BTN_LEFT, false);
+        }),
+        ("the right button", |_, vp| {
+            vp.button(0x111, true);
+            vp.button(0x111, false);
+        }),
+        ("the wheel", |_, vp| vp.axis_discrete(0, 1)),
+        ("a touchpad", |_, vp| vp.axis(0.0, 4.0)),
+    ];
+    for (case, between) in cases {
+        vk.key_down(SUPER);
+        vk.pump();
+        comp.settle();
+        between(&mut vk, &mut vp);
+        vp.frame();
+        vp.pump();
+        vk.pump();
+        comp.settle();
+        vk.key_up(SUPER);
+        vk.pump();
+        assert_eq!(asked(), 0, "{case}");
+        tap(&mut vk, SUPER);
+        assert_eq!(asked(), 1, "after {case}");
+    }
+    // Moving the pointer is nothing.
+    vk.key_down(SUPER);
+    vk.pump();
+    go(&mut vp, frame.x + 110, frame.y + 100);
+    vk.key_up(SUPER);
+    vk.pump();
+    assert_eq!(asked(), 1, "a motion");
+    // Shift was first.
+    vk.key_down(SHIFT);
+    tap(&mut vk, SUPER);
+    vk.key_up(SHIFT);
+    vk.pump();
+    assert_eq!(asked(), 0, "with Shift down");
+
+    go(&mut vp, frame.x + 100, frame.y + 10);
+    vp.button(GRAB_BTN_LEFT, true);
+    vp.frame();
+    vp.pump();
+    go(&mut vp, frame.x + 140, frame.y + 40);
+    tap(&mut vk, SUPER);
+    assert_eq!(asked(), 0, "during a drag");
+    vp.button(GRAB_BTN_LEFT, false);
+    vp.frame();
+    vp.pump();
+    tap(&mut vk, SUPER);
+    assert_eq!(asked(), 1, "after the drag");
+
+    // The client has hold of the pointer.
+    go(&mut vp, frame.x + 200, frame.y + 200);
+    vp.button(GRAB_BTN_LEFT, true);
+    vp.frame();
+    vp.pump();
+    tap(&mut vk, SUPER);
+    assert_eq!(asked(), 0, "with a button down");
+    vp.button(GRAB_BTN_LEFT, false);
+    vp.frame();
+    vp.pump();
+
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    vk.key_down(SUPER);
+    vk.pump();
+    locker.lock();
+    assert!(locker.wait_locked());
+    vk.key_up(SUPER);
+    tap(&mut vk, SUPER);
+    assert_eq!(asked(), 0, "locked");
+    vk.key_down(SUPER);
+    vk.pump();
+    comp.settle();
+    locker.unlock();
+    comp.wait_event(|e| matches!(e, Event::SessionLockChanged(false)));
+    vk.key_up(SUPER);
+    vk.pump();
+    assert_eq!(asked(), 0, "pressed while it was locked");
+
+    let mut holder = ShortcutsInhibitClient::spawn(&comp.socket);
+    assert!(holder.wait_until(|c| c.has_input_serial()));
+    vk.key_down(SUPER);
+    vk.pump();
+    comp.settle();
+    holder.inhibit();
+    comp.wait_event(|e| *e == Event::ShortcutsInhibited(true));
+    vk.key_up(SUPER);
+    vk.pump();
+    assert_eq!(asked(), 0, "held back since it was pressed");
+    assert!(holder.wait_until(|c| c.key_events() >= 2));
+    let before = holder.key_events();
+    tap(&mut vk, SUPER);
+    assert_eq!(asked(), 0, "held back");
+    assert!(holder.wait_until(|c| c.key_events() == before + 2));
+    holder.destroy();
+    client.detach();
+}
+
+/// The start menu's shortcut can be another one, a chord or another key alone, or none. A key
+/// alone can be for something else.
+// Mutation checks: go by the Super key and not by what is set; have a chord wait for the release.
+#[test]
+fn the_shortcut_for_the_start_menu_can_be_changed() {
+    use icedtea_registry::{Registry, Store};
+    use icedtea_registry_schema::keybindings::{self, KeyCombo, START_MENU};
+    const SUPER: u32 = 125;
+    const ALT: u32 = 56;
+    const CTRL: u32 = 29;
+    const SPACE: u32 = 57;
+    let store = Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+    let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+    let ours = registry.clone();
+    let comp = Compositor::spawn_with(move |state| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        state.set_config_reload_sender(tx);
+        state.set_config_reload_receiver(rx);
+        state.registry = Some(ours);
+    });
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let client = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let bind = |action: &str, modifiers: &[&str], key: &str| {
+        let combo = KeyCombo {
+            modifiers: modifiers.iter().map(ToString::to_string).collect(),
+            key: key.to_string(),
+        };
+        keybindings::set(&registry, action, &combo).unwrap();
+        comp.send(icedtea_compositor::dbus::DbCommand::ReloadConfig);
+        comp.wait_event(|e| matches!(e, Event::ConfigReloaded(_)));
+        comp.settle();
+    };
+    let mut asked = |keys: &[u32]| {
+        for key in keys {
+            vk.key_down(*key);
+        }
+        for key in keys.iter().rev() {
+            vk.key_up(*key);
+        }
+        vk.pump();
+        comp.settle();
+        let events = comp.events.try_iter();
+        events
+            .filter(|it| it.event == Event::StartMenuRequested)
+            .count()
+    };
+    let (alone, alt, chord): (&[u32], &[u32], &[u32]) = (&[SUPER], &[ALT], &[CTRL, SPACE]);
+    assert_eq!([alone, alt, chord].map(&mut asked), [1, 0, 0]);
+    bind(START_MENU, &[], "KEY_Alt_L");
+    assert_eq!([alone, alt, chord].map(&mut asked), [0, 1, 0]);
+    bind(START_MENU, &["CTRL"], "KEY_space");
+    assert_eq!([alone, alt, chord].map(&mut asked), [0, 0, 1]);
+    bind(START_MENU, &[], "");
+    assert_eq!([alone, alt, chord].map(&mut asked), [0, 0, 0]);
+    bind("workspace:3", &[], "KEY_Super_L");
+    assert_eq!(asked(alone), 0);
+    assert_eq!(comp.snapshot().active_workspace, 2);
     client.detach();
 }
