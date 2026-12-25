@@ -1871,6 +1871,12 @@ impl Window {
         self.state.closed
     }
 
+    /// Whether this is the window that the user is at, as the compositor has it.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.surface.states().contains(SurfaceStates::ACTIVATED)
+    }
+
     /// Go on though the user asked for this window to be closed, and hear of it if they ask
     /// again. Returns whether it can: a toplevel is only asked to close, and any other surface
     /// is gone by then.

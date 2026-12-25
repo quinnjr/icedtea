@@ -644,6 +644,8 @@ pub struct App<M, Msg> {
     shortcuts_hook: Option<fn(&M) -> bool>,
     /// What to do instead of closing. See [`App::with_close`].
     close_hook: Option<fn(&M) -> Option<Msg>>,
+    /// See [`App::on_active`].
+    active_hook: Option<fn(bool) -> Msg>,
     /// Where Tab goes on from, if not from the focus. See [`App::with_tab_from`].
     tab_hook: Option<fn(&M) -> Option<String>>,
     /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
@@ -907,6 +909,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             frame_hook: None,
             shortcuts_hook: None,
             close_hook: None,
+            active_hook: None,
             tab_hook: None,
             autofocus_first: false,
             autofocus_id: None,
@@ -1010,6 +1013,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_close(mut self, instead: fn(&M) -> Option<Msg>) -> Self {
         self.close_hook = Some(instead);
+        self
+    }
+
+    /// Hear whether the window is the active one: at first, and whenever that changes, before
+    /// anything else that comes after it.
+    #[must_use]
+    pub fn on_active(mut self, f: fn(bool) -> Msg) -> Self {
+        self.active_hook = Some(f);
         self
     }
 
@@ -3484,6 +3495,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // exactly as it would after any other real wakeup, and paints: the
         // window has shown nothing yet, which is reason enough.
         let mut first_iteration = true;
+        let mut is_active = window.is_active();
+        rt.queue
+            .extend(self.active_hook.map(|told| told(is_active)));
         let mut pump = FramePump::default();
         pump.changed();
         let mut shown_geometry = Vec::new();
@@ -3550,6 +3564,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             backlog.extend(events);
             while let Some(event) = backlog.pop_front() {
                 let event = &event;
+                if let InputEvent::Configure { states, .. } = event
+                    && states.contains(crate::window::SurfaceStates::ACTIVATED) != is_active
+                {
+                    is_active = !is_active;
+                    rt.queue
+                        .extend(self.active_hook.map(|told| told(is_active)));
+                }
                 if matches!(event, InputEvent::Close) {
                     let instead = self.close_hook.and_then(|instead| instead(&self.model));
                     match instead {
