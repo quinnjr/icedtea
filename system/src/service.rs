@@ -1,4 +1,4 @@
-//! The four interfaces of [`SYSTEM_PATH`], and the [`Door`] between each and
+//! The five interfaces of [`SYSTEM_PATH`], and the [`Door`] between each and
 //! its domain: the state goes out, the commands come in.
 //!
 //! The interfaces hold no logic. `GetState` answers from the last state that was
@@ -18,8 +18,9 @@ use async_io::Async;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use icedtea_contract::system::{
-    AUDIO_IFACE, AudioState, BLUETOOTH_IFACE, BluetoothState, Bound, COMMAND_LASTS, NETWORK_IFACE,
-    NetworkState, POWER_IFACE, PowerState, SYSTEM_BUS_NAME, SYSTEM_PATH, SystemError, WifiSecurity,
+    AUDIO_IFACE, AudioState, BLUETOOTH_IFACE, BRIGHTNESS_IFACE, BluetoothState, Bound,
+    BrightnessState, COMMAND_LASTS, NETWORK_IFACE, NetworkState, POWER_IFACE, PowerState,
+    SYSTEM_BUS_NAME, SYSTEM_PATH, SystemError, WifiSecurity,
 };
 use zbus::address::Address;
 use zbus::address::transport::{Transport, UnixSocket};
@@ -29,6 +30,7 @@ use zbus::{Connection, interface};
 
 use crate::audio;
 use crate::bluetooth;
+use crate::brightness;
 use crate::fail::{Fail, fail};
 use crate::network;
 use crate::power;
@@ -246,6 +248,7 @@ pub struct Audio(Outside<AudioState, audio::Command>);
 pub struct Network(Outside<NetworkState, network::Command>);
 pub struct Bluetooth(Outside<BluetoothState, bluetooth::Command>);
 pub struct Power(Outside<PowerState, power::Command>);
+pub struct Brightness(Outside<BrightnessState, brightness::Command>);
 
 #[interface(name = "org.icedtea.System.Audio")]
 impl Audio {
@@ -578,12 +581,30 @@ impl Power {
     }
 }
 
+#[interface(name = "org.icedtea.System.Brightness")]
+impl Brightness {
+    fn get_state(&self) -> BrightnessState {
+        self.0.state()
+    }
+
+    async fn set_brightness(
+        &self,
+        percent: u32,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] session: &Connection,
+    ) -> Result<(), Fail> {
+        let command = brightness::Command(percent);
+        self.0.ask(command, &header, session).await
+    }
+}
+
 /// The doors of all domains.
 pub struct Doors {
     pub audio: Door<AudioState, audio::Command>,
     pub network: Door<NetworkState, network::Command>,
     pub bluetooth: Door<BluetoothState, bluetooth::Command>,
     pub power: Door<PowerState, power::Command>,
+    pub brightness: Door<BrightnessState, brightness::Command>,
 }
 
 /// Why the daemon can't serve.
@@ -632,6 +653,7 @@ pub async fn serve(owner: u32) -> Result<(Connection, Doors), ServeError> {
     let (network, network_side) = Door::new(NETWORK_IFACE, owner);
     let (bluetooth, bluetooth_side) = Door::new(BLUETOOTH_IFACE, owner);
     let (power, power_side) = Door::new(POWER_IFACE, owner);
+    let (brightness, brightness_side) = Door::new(BRIGHTNESS_IFACE, owner);
     // `serve_at`, so that no call is lost that comes right after the name.
     let session = connect(Address::session())
         .await?
@@ -639,6 +661,7 @@ pub async fn serve(owner: u32) -> Result<(Connection, Doors), ServeError> {
         .serve_at(SYSTEM_PATH, Network(network_side))?
         .serve_at(SYSTEM_PATH, Bluetooth(bluetooth_side))?
         .serve_at(SYSTEM_PATH, Power(power_side))?
+        .serve_at(SYSTEM_PATH, Brightness(brightness_side))?
         .build()
         .await?;
     let doors = Doors {
@@ -646,11 +669,13 @@ pub async fn serve(owner: u32) -> Result<(Connection, Doors), ServeError> {
         network,
         bluetooth,
         power,
+        brightness,
     };
     let _ = doors.audio.session.set(session.clone());
     let _ = doors.network.session.set(session.clone());
     let _ = doors.bluetooth.session.set(session.clone());
     let _ = doors.power.session.set(session.clone());
+    let _ = doors.brightness.session.set(session.clone());
     let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
     let claim = session.request_name_with_flags(SYSTEM_BUS_NAME, flags);
     match or(claim, run(&session)).await {

@@ -33,6 +33,16 @@ impl Watch {
         Watch(watch())
     }
 
+    /// What is written to this file. For one in sysfs the kernel says so, too.
+    pub fn written(path: &Path) -> Self {
+        let watch = || {
+            let fd = Self::open()?;
+            inotify::add_watch(&fd, path, WatchFlags::MODIFY).ok()?;
+            Async::new(fd).ok()
+        };
+        Watch(watch())
+    }
+
     pub async fn change(&self) {
         let Some(fd) = &self.0 else {
             return std::future::pending().await;

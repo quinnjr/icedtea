@@ -8,6 +8,7 @@
 
 pub use audio::AudioProxy;
 pub use bluetooth::BluetoothProxy;
+pub use brightness::BrightnessProxy;
 pub use network::NetworkProxy;
 pub use power::PowerProxy;
 
@@ -105,5 +106,22 @@ pub mod power {
         fn set_profile(&self, profile: &str) -> zbus::Result<()>;
         #[zbus(signal, name = "Changed")]
         fn power_changed(&self, state: PowerState) -> zbus::Result<()>;
+    }
+}
+
+pub mod brightness {
+    use icedtea_contract::system::BrightnessState;
+    use zbus::proxy;
+
+    #[proxy(
+        interface = "org.icedtea.System.Brightness",
+        default_service = "org.icedtea.System",
+        default_path = "/org/icedtea/System"
+    )]
+    pub trait Brightness {
+        fn get_state(&self) -> zbus::Result<BrightnessState>;
+        fn set_brightness(&self, percent: u32) -> zbus::Result<()>;
+        #[zbus(signal, name = "Changed")]
+        fn brightness_changed(&self, state: BrightnessState) -> zbus::Result<()>;
     }
 }

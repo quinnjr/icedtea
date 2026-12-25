@@ -5,8 +5,8 @@ mod support;
 
 use icedtea_contract::system::{SystemError, WifiSecurity};
 use icedtea_system::client::{
-    audio::AudioProxyBlocking, bluetooth::BluetoothProxyBlocking, network::NetworkProxyBlocking,
-    power::PowerProxyBlocking,
+    audio::AudioProxyBlocking, bluetooth::BluetoothProxyBlocking,
+    brightness::BrightnessProxyBlocking, network::NetworkProxyBlocking, power::PowerProxyBlocking,
 };
 use icedtea_system::daemon::Options;
 use support::{error, world};
@@ -22,6 +22,7 @@ fn another_user_can_look_and_do_nothing() {
     let network = NetworkProxyBlocking::new(&client).unwrap();
     let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
     let power = PowerProxyBlocking::new(&client).unwrap();
+    let brightness = BrightnessProxyBlocking::new(&client).unwrap();
     let answers = [
         audio.set_output_volume("", 1),
         audio.set_output_mute("", true),
@@ -49,6 +50,7 @@ fn another_user_can_look_and_do_nothing() {
         bluetooth.disconnect("a"),
         bluetooth.remove("a"),
         power.set_profile("a"),
+        brightness.set_brightness(1),
     ];
     for (n, answer) in answers.into_iter().enumerate() {
         assert_eq!(error(answer), SystemError::Refused, "number {n}");
@@ -57,4 +59,5 @@ fn another_user_can_look_and_do_nothing() {
     network.get_state().unwrap();
     bluetooth.get_state().unwrap();
     power.get_state().unwrap();
+    brightness.get_state().unwrap();
 }

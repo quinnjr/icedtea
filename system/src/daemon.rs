@@ -1,15 +1,16 @@
 //! What runs when: the interfaces always, sound by itself, and the
 //! domains of the system bus for as long as there is one.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use futures_util::future::join3;
+use futures_util::future::join4;
 use zbus::Connection;
 
 use crate::bluetooth::Times;
 use crate::service::{Doors, ServeError, connect, run as work, serve};
 use crate::task::{next_pause, or, within};
-use crate::{audio, bluetooth, network, power};
+use crate::{audio, bluetooth, brightness, network, power};
 
 /// The longest pause between two tries to reach the system bus.
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
@@ -25,6 +26,8 @@ pub struct Options {
     pub times: Times,
     /// Whose commands are carried out.
     pub owner: u32,
+    /// Where the screens' lights are.
+    pub backlights: PathBuf,
 }
 
 impl Default for Options {
@@ -32,6 +35,7 @@ impl Default for Options {
         Options {
             times: Times::default(),
             owner: rustix::process::geteuid().as_raw(),
+            backlights: PathBuf::from("/sys/class/backlight"),
         }
     }
 }
@@ -70,10 +74,11 @@ async fn system(doors: &Doors, options: &Options) {
     let mut pause = Duration::ZERO;
     // Whoever asks for something without a system bus is told so.
     let closed_doors = || async {
-        join3(
+        join4(
             doors.network.closed(),
             doors.bluetooth.closed(),
             doors.power.closed(),
+            doors.brightness.closed(),
         )
         .await;
     };
@@ -95,10 +100,15 @@ async fn system(doors: &Doors, options: &Options) {
                     work(&conn),
                     or(closed(&conn), async {
                         // Boxed, as they are large.
-                        join3(
+                        join4(
                             Box::pin(network::run(&conn, &doors.network)),
                             Box::pin(bluetooth::run(&conn, &doors.bluetooth, options.times)),
                             Box::pin(power::run(&conn, &doors.power)),
+                            Box::pin(brightness::run(
+                                &conn,
+                                &doors.brightness,
+                                &options.backlights,
+                            )),
                         )
                         .await;
                     }),

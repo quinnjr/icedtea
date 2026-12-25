@@ -1,14 +1,14 @@
 # icedtea System Backends — Design
 
 **Date:** 2026-08-20, revised 2026-12-24
-**Status:** S0–S4 built (`system/`, `contract/src/system.rs`); S5 (brightness) open
+**Status:** S0–S5 built (`system/`, `contract/src/system.rs`)
 **Roadmap slot:** the **cross-cutting hardware/system backends** section of
 `docs/superpowers/specs/2026-08-20-icedtea-de-roadmap.md` — the block that feeds
 Track-B **B5** indicators and **B7** settings breadth.
 
 ## Goal
 
-A backend for sound, network, Bluetooth and power (and later brightness) that the
+A backend for sound, network, Bluetooth, power and brightness that the
 taskbar's indicators and the settings pages share. One daemon, `icedtea-system`,
 owns the talk with the services of the system and re-exposes each domain on the
 session bus. It has no UI, and the UIs have no upstream.
@@ -66,7 +66,7 @@ objects than are followed (2048) and some have gone.
   another network manager has it off on purpose. After that, `NameOwnerChanged`
   tells when one appears.
 - Not answering: 10 s, then again after a pause that doubles up to 5 min.
-- No system bus, or it ended: the three domains are not available, and it is tried
+- No system bus, or it ended: the domains but sound are not available, and it is tried
   again with the same kind of pause. Without the *session* bus the daemon ends as a
   failure, and its unit starts it again.
 
@@ -168,23 +168,22 @@ codec, and nothing that came later is needed.
   without UPower too.
 - Suspend, lid and idle are the session daemon's (roadmap A3).
 
-## Domain: Brightness (logind + sysfs) — S5, not built
+## Domain: Brightness (logind and sysfs)
 
-- **Read:** enumerate `/sys/class/backlight/*` (and `/sys/class/leds/*::kbd_backlight`
-  for keyboard backlight) — `max_brightness` and `brightness` are world-readable,
-  so reads need no privilege. `udev` tells of an external change; nothing is polled.
-- **Write:** `org.freedesktop.login1.Session.SetBrightness(subsystem: s,
-  name: s, brightness: u)` on the system bus — logind performs the privileged
-  write for the active session's user without a udev rule or root. Falls back to a
-  documented sysfs write path (requires a shipped udev rule granting the
-  `video`/`seat` group write) only where logind's method is unavailable.
-- **Interface `org.icedtea.System.Brightness`** at `/org/icedtea/System`:
-  - `GetState() -> BrightnessState`
-  - `SetBrightness(device: s, value: u)` (raw), `SetBrightnessPercent(device: s,
-    percent: f64)` (daemon converts against `max_brightness`)
-  - signal `Changed(BrightnessState)`
-- **`BrightnessState`** (contract): `Vec<Backlight { name, subsystem, brightness:
-  u32, max: u32, percent: f64 }>`.
+- **One light**, the built-in screen's, in percent. Of several in
+  `/sys/class/backlight` that drive the same screen it is the firmware's, else the
+  platform's, else the graphics driver's, as the kernel's documentation has it.
+- **Read** from sysfs, which all may. The kernel tells of each change, also by the
+  computer's own keys, by a notification on `actual_brightness`, which inotify passes
+  on. Nothing is polled, and the unit needs no netlink socket for `udev`.
+- **Set** by `SetBrightness` of logind, on `session/auto`: the user of the session in
+  front may, without a privilege or a udev rule. Another way to write is not offered.
+  Never below 1 %, and never 0: many screens are black then. Of a dragged slider, the
+  last one counts.
+- Not `available` without such a light, or without logind.
+- Not here: keyboard lights, and external screens (DDC/CI needs `i2c` and so a
+  privilege). A light that appears later is noticed when logind does, or by the next
+  `SetBrightness`: sysfs doesn't tell of new directories.
 
 ## The unit
 

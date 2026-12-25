@@ -13,6 +13,7 @@
 //! | [`NETWORK_IFACE`] | `Scan()`, `ConnectWifi(ayus)`, `ConnectHiddenWifi(ays)`, `Activate(s)`, `Deactivate(s)`, `Forget(s)`, `SetWifiEnabled(b)`, `SetNetworkingEnabled(b)` |
 //! | [`BLUETOOTH_IFACE`] | `SetPowered(b)`, `StartDiscovery()`, `StopDiscovery()`, `Pair(s)`, `AnswerPairing(tbs)`, `CancelPairing()`, `Connect(s)`, `Disconnect(s)`, `Remove(s)`; the signal `PairingRequest` |
 //! | [`POWER_IFACE`] | `SetProfile(s)` |
+//! | [`BRIGHTNESS_IFACE`] | `SetBrightness(u)` |
 //!
 //! A command answers when it is done, or with one of [`SystemError`]. That may
 //! take a while ([`COMMAND_LASTS`]), so a UI must not wait for it on the thread
@@ -38,6 +39,7 @@ pub const AUDIO_IFACE: &str = "org.icedtea.System.Audio";
 pub const NETWORK_IFACE: &str = "org.icedtea.System.Network";
 pub const BLUETOOTH_IFACE: &str = "org.icedtea.System.Bluetooth";
 pub const POWER_IFACE: &str = "org.icedtea.System.Power";
+pub const BRIGHTNESS_IFACE: &str = "org.icedtea.System.Brightness";
 
 /// Within this, every command has been answered. Pairing takes the longest: the
 /// user may have several questions to answer.
@@ -50,6 +52,9 @@ pub const DISCOVERY_LASTS: Duration = Duration::from_secs(60);
 /// The loudest volume that can be set, in percent. Above 100 the sound is
 /// amplified, and may be distorted; the usual tools stop here as well.
 pub const MAX_VOLUME: u32 = 150;
+
+/// The darkest that a screen can be set to, in percent. At 0 many are black.
+pub const MIN_BRIGHTNESS: u32 = 1;
 
 /// The longest name, in bytes.
 pub const MAX_NAME: usize = 256;
@@ -322,6 +327,14 @@ pub struct PowerState {
     pub profile: String,
 }
 
+/// The built-in screen. Not `available` if it has no light that can be set, as
+/// that of a desktop.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct BrightnessState {
+    pub available: bool,
+    pub percent: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum Charge {
     #[default]
@@ -468,6 +481,12 @@ impl Bound for PowerState {
     }
 }
 
+impl Bound for BrightnessState {
+    fn bound(&mut self) {
+        self.percent = self.percent.min(100);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,6 +499,7 @@ mod tests {
         assert_eq!(sig(NetworkState::SIGNATURE), "(bbusbbbba(aysuusu)a(ssuu))");
         assert_eq!(sig(BluetoothState::SIGNATURE), "(bbbba(sssbbbu))");
         assert_eq!(sig(PairingRequest::SIGNATURE), "(tssus)");
+        assert_eq!(sig(BrightnessState::SIGNATURE), "(bu)");
         assert_eq!(sig(PowerState::SIGNATURE), "(bbbuuuua(suub)ass)");
     }
 
