@@ -26,6 +26,17 @@ pub const FOLLOWS_MODE: &str = "auto";
 /// them.
 const OLD_DEFAULTS: [&str; 3] = ["#1e1e2e", "#cdd6f4", "#89b4fa"];
 
+/// The surfaces that `accent` is seen on.
+const MARKED: [&str; 7] = [
+    "bar_bg",
+    "window_bg",
+    "raised_bg",
+    "field_bg",
+    "control_bg",
+    "control_hover_bg",
+    "control_active_bg",
+];
+
 /// The least contrast of a text and of a mark, which is what WCAG asks for.
 pub const TEXT_CONTRAST: f64 = 4.5;
 pub const MARK_CONTRAST: f64 = 3.0;
@@ -113,12 +124,11 @@ impl ColorScheme {
     /// lighter or darker where it could not be seen on the mode's surfaces.
     #[must_use]
     pub fn css_with(self, palette: &Palette) -> String {
-        let own = chosen(&palette.accent, 2).and_then(channels);
+        let own = chosen(&palette.accent, 2);
         let Some(own) = own else {
             return self.css().to_string();
         };
-        let surfaces = ["bar_bg", "window_bg", "raised_bg", "control_bg"]
-            .map(|token| channels(self.token(token)).unwrap_or_default());
+        let surfaces = MARKED.map(|token| channels(self.token(token)).unwrap_or_default());
         let end = match self {
             ColorScheme::Light => [0; 3],
             ColorScheme::Dark => [255; 3],
@@ -163,11 +173,8 @@ impl Palette {
     #[must_use]
     pub fn shown(&self, mode: ColorScheme) -> Palette {
         let (built_in, other) = (mode.palette(), mode.other().palette());
-        let beside = |own: &str, ours: String, theirs: String| {
-            let to = |color: &str| match (channels(own), channels(color)) {
-                (Some(own), Some(color)) => contrast(own, color),
-                _ => TEXT_CONTRAST,
-            };
+        let beside = |own: [u8; 3], ours: String, theirs: String| {
+            let to = |color: &str| channels(color).map_or(0.0, |color| contrast(own, color));
             match to(&ours) < TEXT_CONTRAST && to(&theirs) > to(&ours) {
                 true => theirs,
                 false => ours,
@@ -175,40 +182,41 @@ impl Palette {
         };
         let (background, foreground) =
             match (chosen(&self.background, 0), chosen(&self.foreground, 1)) {
-                (Some(own), None) => (
-                    own.to_string(),
-                    beside(own, built_in.foreground, other.foreground),
-                ),
-                (None, Some(own)) => (
-                    beside(own, built_in.background, other.background),
-                    own.to_string(),
-                ),
-                (Some(background), Some(foreground)) => {
-                    (background.to_string(), foreground.to_string())
-                }
+                (Some(own), None) => (hex(own), beside(own, built_in.foreground, other.foreground)),
+                (None, Some(own)) => (beside(own, built_in.background, other.background), hex(own)),
+                (Some(background), Some(foreground)) => (hex(background), hex(foreground)),
                 (None, None) => (built_in.background, built_in.foreground),
             };
         Palette {
             background,
             foreground,
-            accent: chosen(&self.accent, 2).map_or(built_in.accent, str::to_string),
+            accent: chosen(&self.accent, 2).map_or(built_in.accent, hex),
         }
     }
 }
 
-/// `color`, if the user has chosen it. `slot` is its place in [`OLD_DEFAULTS`].
-fn chosen(color: &str, slot: usize) -> Option<&str> {
-    let is_ours = color == FOLLOWS_MODE || color.eq_ignore_ascii_case(OLD_DEFAULTS[slot]);
-    (!is_ours).then_some(color)
+/// `color`, if the user has chosen it and it is one. `slot` is its place in [`OLD_DEFAULTS`].
+fn chosen(color: &str, slot: usize) -> Option<[u8; 3]> {
+    let is_ours = color.eq_ignore_ascii_case(OLD_DEFAULTS[slot]);
+    channels(color).filter(|_| !is_ours)
 }
 
-/// The channels of a `#rrggbb`.
+/// The channels of a `#rrggbb`, or of the `#rgb` that is short for it.
 #[must_use]
 pub fn channels(color: &str) -> Option<[u8; 3]> {
-    let digits = color.strip_prefix('#').filter(|it| it.len() == 6)?;
+    let digits = color.strip_prefix('#')?;
+    if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
     let value = u32::from_str_radix(digits, 16).ok()?;
-    let [_, r, g, b] = value.to_be_bytes();
-    Some([r, g, b])
+    match digits.len() {
+        6 => {
+            let [_, r, g, b] = value.to_be_bytes();
+            Some([r, g, b])
+        }
+        3 => Some([8, 4, 0].map(|shift| ((value >> shift) & 0xf) as u8 * 0x11)),
+        _ => None,
+    }
 }
 
 fn hex([r, g, b]: [u8; 3]) -> String {
@@ -364,8 +372,39 @@ mod tests {
         }
     }
 
+    /// What is no colour is not taken for one, and the title bars get what everybody can read.
+    // Mutation checks: do not read the short form; have `chosen` take whatever is there.
+    #[test]
+    fn what_cannot_be_read_is_no_choice() {
+        for mode in ColorScheme::ALL {
+            let of = |color: &str| {
+                let own = Palette {
+                    background: color.into(),
+                    foreground: color.into(),
+                    accent: color.into(),
+                };
+                (own.shown(mode), mode.css_with(&own))
+            };
+            for color in [
+                "red",
+                "",
+                "#",
+                "#12",
+                "#+12345",
+                "#12345678",
+                "#ggg",
+                "abcdef",
+            ] {
+                assert_eq!(of(color), (mode.palette(), mode.css().into()), "{color}");
+            }
+            assert_eq!(of("#ABC"), of("#aabbcc"));
+            assert_eq!(of("#ABC").0.accent, "#aabbcc");
+        }
+    }
+
     /// An accent of the user's can be seen on every surface, and read on.
-    // Mutation check: have `css_with` take the accent as it is.
+    // Mutation checks: have `css_with` take the accent as it is; leave a surface out of what it
+    // looks at.
     #[test]
     fn an_own_accent_can_be_seen_in_both_modes() {
         for mode in ColorScheme::ALL {
@@ -383,7 +422,7 @@ mod tests {
                     let found = found.next_back().expect(token).trim_end_matches(';');
                     channels(found).expect(token)
                 };
-                for surface in ["bar_bg", "window_bg", "raised_bg", "control_bg"] {
+                for surface in MARKED {
                     let ratio = contrast(last("accent"), last(surface));
                     assert!(ratio >= MARK_CONTRAST, "{own} on {surface}: {ratio}");
                 }
