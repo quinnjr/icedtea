@@ -221,7 +221,7 @@ impl ZbusWmClient {
     pub fn new() -> zbus::Result<Self> {
         Self::with_connections(|| {
             let bus = zbus::connection::Builder::session();
-            icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)
+            icedtea_registry::bus::connect_shared(bus, COMPOSITOR_CALL_TIMEOUT)
         })
     }
 

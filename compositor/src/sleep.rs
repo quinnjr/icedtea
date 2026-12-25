@@ -94,7 +94,7 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>) {
             let mut said = String::new();
             let mut delay_max = INHIBIT_DELAY_MAX;
             loop {
-                let system = bus::connect(zbus::connection::Builder::system(), bus::PATIENCE);
+                let system = bus::connect_shared(zbus::connection::Builder::system(), bus::PATIENCE);
                 let held = system
                     .and_then(|system| hold_sleep(&system, &ask, &socket, &policy, &mut delay_max));
                 if let Err(err) = held {

@@ -172,7 +172,7 @@ impl BusCallerAuth {
             Some(address) => zbus::connection::Builder::address(address.as_str()),
             None => zbus::connection::Builder::session(),
         };
-        bus::connect(bus, bus::PATIENCE)
+        bus::connect_shared(bus, bus::PATIENCE)
     }
 }
 

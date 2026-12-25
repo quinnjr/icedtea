@@ -343,7 +343,7 @@ impl ZbusLogind {
     pub fn connect(xdg_session_id: Option<&str>, pid: u32) -> zbus::Result<Self> {
         let connect = |limit| {
             let bus = zbus::connection::Builder::system();
-            icedtea_registry::bus::connect(bus, limit)
+            icedtea_registry::bus::connect_shared(bus, limit)
         };
         Self::with_connections(connect, xdg_session_id, pid)
     }
@@ -819,14 +819,14 @@ fn supervise_signal_loop(
 ) -> ! {
     let look: SharedLook = Arc::new(move |limit| {
         let bus = zbus::connection::Builder::system();
-        let conn = icedtea_registry::bus::connect(bus, limit)?;
+        let conn = icedtea_registry::bus::connect_shared(bus, limit)?;
         resolve(&conn).map(|_| ())
     });
     supervise_with(
         SUPERVISE_POLICY,
         || {
             let bus = zbus::connection::Builder::system();
-            let conn = icedtea_registry::bus::connect(bus, PATIENCE)?;
+            let conn = icedtea_registry::bus::connect_shared(bus, PATIENCE)?;
             let signals = icedtea_bus::block_on(subscribe(conn.clone().into_inner()))?;
             look_for_login(&look, &events);
             // Both fail at once when it subscribes again later.

@@ -386,7 +386,7 @@ pub enum Undone {
 /// When it does not, or there is none.
 pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
     let note = Note::of_undone(member, undone, false);
-    let bus = icedtea_registry::bus::connect(Builder::session(), AT_ONCE)?;
+    let bus = icedtea_registry::bus::connect_shared(Builder::session(), AT_ONCE)?;
     show(&bus, Some(note), 0).map(|_| ())
 }
 
@@ -489,7 +489,7 @@ impl Note {
 /// One that hangs is told of nothing. It would get it with each try, and show them all if it
 /// ever went on.
 fn open() -> zbus::Result<Connection> {
-    let bus = icedtea_registry::bus::connect(Builder::session(), ANSWER)?;
+    let bus = icedtea_registry::bus::connect_shared(Builder::session(), ANSWER)?;
     match bus.call_method(Some(NAME), PATH, Some(NAME), "GetServerInformation", &()) {
         // That it does not know the question is an answer.
         Err(err) if answered(&err).is_none() => Err(err),

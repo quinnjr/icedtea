@@ -32,6 +32,15 @@ pub fn connect(builder: Builder<'static>) -> zbus::Result<Connection> {
     block_on(crate::build(builder)).map(Connection)
 }
 
+/// Connect as `builder` says to ask and listen only, and see [`crate::build_shared`].
+///
+/// # Errors
+///
+/// When there is no such bus, or no thread.
+pub fn connect_shared(builder: Builder<'static>) -> zbus::Result<Connection> {
+    block_on(crate::build_shared(builder)).map(Connection)
+}
+
 /// What comes of `work`, or the error that zbus has for no answer if that takes longer than
 /// `limit`.
 fn wait<T, E: From<zbus::Error>>(
@@ -45,13 +54,13 @@ fn wait<T, E: From<zbus::Error>>(
 }
 
 impl Connection {
-    /// The bus of the session.
+    /// The bus of the session, to ask and listen only (see [`crate::build_shared`]).
     ///
     /// # Errors
     ///
     /// When there is none.
     pub fn session() -> zbus::Result<Self> {
-        connect(Builder::session())
+        connect_shared(Builder::session())
     }
 
     /// # Errors
@@ -153,7 +162,8 @@ impl Connection {
     }
 
     /// Serve `iface` too. Calls that came before it was may be lost: what has a name on the bus
-    /// is for [`Builder::serve_at`]. Returns whether there was none like it.
+    /// is for [`Builder::serve_at`]. Not for a connection that [shares](crate::build_shared) its
+    /// thread. Returns whether there was none like it.
     ///
     /// # Errors
     ///

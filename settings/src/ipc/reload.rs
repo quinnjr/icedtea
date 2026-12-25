@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE};
-use icedtea_registry::bus::{PATIENCE, RECONNECT, connect};
+use icedtea_registry::bus::{PATIENCE, RECONNECT, connect_shared};
 use icedtea_registry::signals::Signals;
 use icedtea_ui::view::InboxSender;
 
@@ -223,7 +223,7 @@ fn watch_once(
     address: Option<&str>,
     works: impl FnOnce(),
 ) -> zbus::Result<()> {
-    let conn = connect(bus_at(address), PATIENCE)?.into_inner();
+    let conn = connect_shared(bus_at(address), PATIENCE)?.into_inner();
     icedtea_bus::block_on(async {
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
