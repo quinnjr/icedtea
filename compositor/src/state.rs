@@ -1285,6 +1285,7 @@ pub struct State {
     /// The name of the output that a surface was on before it went to another one because that
     /// was gone. It goes back there.
     layer_homes: HashMap<wlr::LayerSurfaceId, String>,
+    pub(crate) start_menu: crate::start_menu::StartMenu,
     /// The bars that are out of sight under a fullscreen window
     /// ([`State::sync_hidden_bars`]).
     hidden_bars: HashSet<wlr::LayerSurfaceId>,
@@ -1840,6 +1841,7 @@ impl State {
             opening: HashMap::new(),
             layers: HashMap::new(),
             layer_homes: HashMap::new(),
+            start_menu: Default::default(),
             hidden_bars: HashSet::new(),
             inhibitors: HashMap::new(),
             told_inhibited: false,
@@ -6584,6 +6586,7 @@ impl State {
                 self.sync_focus_change(previous);
                 self.bring_forward(id);
             }
+            DbCommand::ShellIs(process) => self.shell_is(process),
             DbCommand::Close(id) => self.request_close(id),
             DbCommand::Minimize(id, value) => {
                 self.set_minimized_and_reconcile(id, value)?;
@@ -7190,7 +7193,10 @@ impl State {
                 let id = self.window_manager.focused_window()?.id;
                 self.toggle_fullscreen(id)?;
             }
-            "start_menu" => self.emit(Event::StartMenuRequested),
+            "start_menu" => {
+                self.start_menu_requested();
+                self.emit(Event::StartMenuRequested);
+            }
             "quit" => self.quitting = true,
             // Task 13 threading requirement (binding, carried over from the
             // task-7 threading-model ruling): the redb I/O + JSON parse must
@@ -7402,7 +7408,7 @@ impl State {
     /// An inhibitor counts while what had the keyboard when it came has it, and not while a
     /// popup of something else does. `wlr` keeps it active wherever the focus goes, and does not
     /// say what it is of.
-    fn shortcuts_inhibited(&self) -> bool {
+    pub(crate) fn shortcuts_inhibited(&self) -> bool {
         let holder = self.keyboard_root();
         holder.is_some()
             && self.inhibitors.values().any(|of| *of == holder)
@@ -9979,6 +9985,7 @@ impl wlr::ToplevelHandler for State {
         {
             runtime.set_layer_surface_output(id, output_id);
         }
+        self.note_start_menu(surface);
         self.configure_layer(id);
     }
 
@@ -10068,6 +10075,7 @@ impl wlr::ToplevelHandler for State {
                 "interactive layer surface mapped but did not take keyboard focus"
             );
         }
+        self.hand_keys_to_start_menu(id);
     }
 
     /// The layer surface should no longer be displayed (not a destroy --
@@ -10117,6 +10125,7 @@ impl wlr::ToplevelHandler for State {
             self.layer_focus = None;
             self.sync_seat_focus();
         }
+        self.start_menu_went(id);
         self.layers.remove(&id);
         self.layer_homes.remove(&id);
         self.hidden_bars.remove(&id);
@@ -11120,9 +11129,13 @@ impl wlr::SeatHandler for State {
         // M7 shell mirror, same as `pointer_motion`'s: a button event
         // observes the cursor too.
         self.note_cursor_at(pointer);
-        if is_first && self.is_outside_layers(x, y) {
-            self.emit(Event::PressedOutside);
-            self.emit_pending();
+        if is_first {
+            let is_outside = self.is_outside_layers(x, y);
+            self.pressed_with_start_menu(is_outside);
+            if is_outside {
+                self.emit(Event::PressedOutside);
+                self.emit_pending();
+            }
         }
 
         if button != BTN_LEFT {
@@ -11315,6 +11328,7 @@ impl wlr::SeatHandler for State {
     /// the seat and scene in one go.
     fn session_lock_changed(&mut self, locked: bool) {
         if locked {
+            self.start_menu_closes();
             self.enter_lock();
             self.boot_lock_arrived();
             self.end_alt_tab();

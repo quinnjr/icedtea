@@ -1138,6 +1138,8 @@ struct ClientState {
     /// an actual key press/release delivered to this client, which is exactly
     /// what M4.4's lock-isolation test needs to observe.
     key_events: u32,
+    /// The keys that were pressed, in order.
+    keys_pressed: Vec<u32>,
     /// The surface that has the keyboard, from `wl_keyboard.enter`/`leave`.
     keyboard_focus: Option<wl_surface::WlSurface>,
     /// What this client's own clipboard data source answers `send` with. The
@@ -2152,9 +2154,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
                 state.keyboard_focus = Some(surface);
             }
             wl_keyboard::Event::Leave { .. } => state.keyboard_focus = None,
-            wl_keyboard::Event::Key { serial, .. } => {
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: key_state,
+                ..
+            } => {
                 state.last_serial = Some(serial);
                 state.key_events = state.key_events.saturating_add(1);
+                if key_state == WEnum::Value(wl_keyboard::KeyState::Pressed) {
+                    state.keys_pressed.push(key);
+                }
             }
             _ => {}
         }
@@ -2926,28 +2936,66 @@ pub struct TestClient {
 /// same registry roundtrip, and a second implementation of it would be one
 /// more place for the "twice: globals, then binds settle" comment below to
 /// drift out of sync with reality.
-fn connect_and_bind(
-    socket: &str,
-) -> (
+type Bound = (
     Connection,
     EventQueue<ClientState>,
     QueueHandle<ClientState>,
     ClientState,
-) {
+);
+
+/// A connection of a client in a sandbox, for one of a client outside.
+fn enter_sandbox(outside: UnixStream) -> UnixStream {
+    use wayland_protocols::wp::security_context::v1::client::{
+        wp_security_context_manager_v1::WpSecurityContextManagerV1,
+        wp_security_context_v1::WpSecurityContextV1,
+    };
+
+    struct Engine;
+    impl Dispatch<wl_registry::WlRegistry, wayland_client::globals::GlobalListContents> for Engine {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &wayland_client::globals::GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    wayland_client::delegate_noop!(Engine: WpSecurityContextManagerV1);
+    wayland_client::delegate_noop!(Engine: WpSecurityContextV1);
+
+    let conn = Connection::from_socket(outside).expect("wayland connection");
+    let (globals, mut queue) =
+        wayland_client::globals::registry_queue_init::<Engine>(&conn).expect("registry");
+    let qh = queue.handle();
+    let manager: WpSecurityContextManagerV1 = globals
+        .bind(&qh, 1..=1, ())
+        .expect("wp_security_context_manager_v1");
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = runtime_dir().join(format!("sandbox-{}-{number}", std::process::id()));
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("listen");
+    let (open, close) = UnixStream::pair().expect("a pair");
+    let context = manager.create_listener(listener.as_fd(), close.as_fd(), &qh, ());
+    context.set_sandbox_engine("org.icedtea.harness".to_string());
+    context.commit();
+    queue.roundtrip(&mut Engine).expect("roundtrip");
+    let inside = UnixStream::connect(&path).expect("connect");
+    let _ = std::fs::remove_file(&path);
+    // Nobody is let in any more once this is closed.
+    std::mem::forget(open);
+    inside
+}
+
+fn connect_and_bind(socket: &str) -> Bound {
     let path = runtime_dir().join(socket);
     let stream = UnixStream::connect(&path)
         .unwrap_or_else(|e| panic!("connecting to {}: {e}", path.display()));
     bind(stream)
 }
 
-fn bind(
-    stream: UnixStream,
-) -> (
-    Connection,
-    EventQueue<ClientState>,
-    QueueHandle<ClientState>,
-    ClientState,
-) {
+fn bind(stream: UnixStream) -> Bound {
     let conn = Connection::from_socket(stream).expect("wayland connection");
 
     let mut queue = conn.new_event_queue::<ClientState>();
@@ -4639,6 +4687,11 @@ impl TestClient {
         self.state.key_events
     }
 
+    /// The keys that were pressed for this client, in order.
+    pub fn keys_pressed(&self) -> &[u32] {
+        &self.state.keys_pressed
+    }
+
     /// Whether this client's toplevel, rather than a popup of it or another
     /// client, has the keyboard.
     pub fn toplevel_has_keyboard(&self) -> bool {
@@ -4764,8 +4817,26 @@ impl LayerPanelClient {
         exclusive: i32,
         size: (u32, u32),
     ) -> LayerPanelClient {
-        let (conn, mut queue, qh, mut state) = connect_and_bind(socket);
+        LayerPanelClient::spawn_on(
+            connect_and_bind(socket),
+            "harness-panel",
+            zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            layer,
+            anchor,
+            exclusive,
+            size,
+        )
+    }
 
+    fn spawn_on(
+        (conn, mut queue, qh, mut state): Bound,
+        namespace: &str,
+        keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
+        layer: zwlr_layer_shell_v1::Layer,
+        anchor: zwlr_layer_surface_v1::Anchor,
+        exclusive: i32,
+        size: (u32, u32),
+    ) -> LayerPanelClient {
         let compositor = state
             .compositor
             .clone()
@@ -4780,17 +4851,12 @@ impl LayerPanelClient {
             .expect("compositor did not advertise zwlr_layer_shell_v1");
 
         let surface = compositor.create_surface(&qh, ());
-        let layer_surface = layer_shell.get_layer_surface(
-            &surface,
-            None,
-            layer,
-            "harness-panel".to_string(),
-            &qh,
-            (),
-        );
+        let layer_surface =
+            layer_shell.get_layer_surface(&surface, None, layer, namespace.to_string(), &qh, ());
         layer_surface.set_anchor(anchor);
         layer_surface.set_exclusive_zone(exclusive);
         layer_surface.set_size(size.0, size.1);
+        layer_surface.set_keyboard_interactivity(keyboard);
         surface.commit();
         conn.flush().expect("flush");
 
@@ -5070,6 +5136,25 @@ impl LayerPanelClient {
         popup.is_some() && self.state.keyboard_focus.as_ref() == popup
     }
 
+    /// Map a surface that says it is for `namespace`, and wants the keyboard. If it
+    /// `is_sandboxed` its client has a security context, as one of Flatpak has.
+    pub fn map_for(socket: &str, namespace: &str, is_sandboxed: bool) -> LayerPanelClient {
+        let path = runtime_dir().join(socket);
+        let mut stream = UnixStream::connect(&path).expect("connect");
+        if is_sandboxed {
+            stream = enter_sandbox(stream);
+        }
+        LayerPanelClient::spawn_on(
+            bind(stream),
+            namespace,
+            zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+            zwlr_layer_shell_v1::Layer::Top,
+            zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Left,
+            0,
+            (200, 200),
+        )
+    }
+
     /// Whether the panel surface itself has the keyboard.
     pub fn panel_has_keyboard(&self) -> bool {
         self.state.keyboard_focus.as_ref() == Some(&self.surface)
@@ -5078,6 +5163,11 @@ impl LayerPanelClient {
     /// How many `wl_keyboard.key` events this client has received, ever.
     pub fn key_events(&self) -> u32 {
         self.state.key_events
+    }
+
+    /// The keys that were pressed for this client, in order.
+    pub fn keys_pressed(&self) -> &[u32] {
+        &self.state.keys_pressed
     }
 
     /// Destroy the panel's popup. No-op if none is open.

@@ -54,9 +54,11 @@ impl Loop {
         Self { commands, wake }
     }
 
-    pub(crate) fn send(&self, command: DbCommand) {
-        let _ = self.commands.send(command);
+    /// Whether it is there still.
+    pub(crate) fn send(&self, command: DbCommand) -> bool {
+        let is_there = self.commands.send(command).is_ok();
         crate::backend::wake(&self.wake);
+        is_there
     }
 
     fn ask<T>(&self, command: impl FnOnce(Sender<T>) -> DbCommand) -> Option<T> {
