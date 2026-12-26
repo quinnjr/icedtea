@@ -4,22 +4,25 @@
 //! `view` lives here too (see below); every page contributes one `pub fn
 //! view(&SettingsModel) -> View<Msg>` from its own module.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use icedtea_registry_schema::Palette;
 use icedtea_registry_schema::appearance::BAR_HEIGHTS;
 use icedtea_registry_schema::theme::FOLLOWS_MODE;
+use icedtea_registry_schema::{ColorScheme, Palette, WallpaperSet};
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::builders::{
     BoxExt, ScrolledWindowExt, StackExt, box_, button, scrolled_window, stack, stack_page,
 };
 use icedtea_ui::view::{Cmd, View};
+use icedtea_ui::widgets::picture::DecodedPicture;
 use icedtea_ui::widgets::types::{Orientation, Policy};
 
 use crate::compositor_reload::ReloadOutcome;
 use crate::pages;
 use crate::pages::PageId;
 use crate::pages::displays::state::DisplaysState;
+use crate::wallpaper::Installed;
 
 /// Everything the settings window shows, and nothing it does not.
 ///
@@ -65,8 +68,12 @@ pub struct SettingsModel {
     /// for, once that is known: the path with its links followed, or none if this is empty.
     wallpaper_typed: Option<(String, Option<Option<String>>)>,
     pub wallpaper_error: Option<String>,
-    /// What the desktop has while there is no wallpaper, if it is a picture.
-    default_wallpaper: Option<String>,
+    /// Where the pictures are of the wallpapers that come with the desktop.
+    installed: Installed,
+    /// The small ones of them that there are by now, or what is wrong with them, by their paths.
+    set_previews: HashMap<String, Result<DecodedPicture, String>>,
+    /// The modes that those were asked for in.
+    sets_asked: Vec<ColorScheme>,
     /// The wallpaper that there is a small picture of, or that it was asked for: the default one
     /// where none is chosen.
     preview_of: Option<String>,
@@ -385,10 +392,12 @@ impl SettingsModel {
         let conflicts = crate::model::duplicate_bindings(&model.working);
         let preview_of = model.working.appearance.wallpaper.clone();
         if let Some(path) = &preview_of {
-            workers.preview_wallpaper(path.clone());
+            workers.preview_wallpapers(vec![path.clone()]);
         }
         SettingsModel {
-            default_wallpaper: None,
+            installed: Installed::new(),
+            set_previews: HashMap::new(),
+            sets_asked: Vec::new(),
             preview_of,
             preview: None,
             themes: ThemesState::default(),
@@ -536,26 +545,51 @@ impl SettingsModel {
         Cmd::None
     }
 
-    /// With the picture that the desktop has while no wallpaper is chosen.
+    /// With the wallpapers that are `installed`.
     #[must_use]
-    pub fn with_default_wallpaper(mut self, path: Option<String>) -> Self {
-        self.default_wallpaper = path;
-        if let Cmd::Task(ask) = self.preview_wallpaper() {
+    pub fn with_wallpapers(mut self, installed: Installed) -> Self {
+        self.installed = installed;
+        if let Cmd::Task(ask) = self.preview_sets() {
             ask();
         }
         self
     }
 
-    /// Whether the desktop has a picture where no wallpaper is chosen, as far as is known.
+    /// The small picture of `set` in the mode that is chosen, once there is one.
     #[must_use]
-    pub fn has_default_wallpaper(&self) -> bool {
-        self.default_wallpaper.is_some() && !matches!(self.preview, Some(Err(_)))
+    pub fn set_preview(&self, set: WallpaperSet) -> Option<&DecodedPicture> {
+        let scheme = self.model.working.appearance.color_scheme;
+        let path = self.installed.get(&(set, scheme))?;
+        self.set_previews.get(path)?.as_ref().ok()
     }
 
-    /// Have the small picture made of the wallpaper that there is by now.
+    /// Whether the desktop has a picture without one of the user's own, as far as is known.
+    #[must_use]
+    pub fn has_set(&self) -> bool {
+        let is = &self.model.working.appearance;
+        let path = self.installed.get(&(is.wallpaper_set, is.color_scheme));
+        path.is_some_and(|path| !matches!(self.set_previews.get(path), Some(Err(_))))
+    }
+
+    /// Have the small pictures made of the sets in the mode that is chosen, once.
+    fn preview_sets(&mut self) -> Cmd<Msg> {
+        let scheme = self.model.working.appearance.color_scheme;
+        if self.sets_asked.contains(&scheme) {
+            return Cmd::None;
+        }
+        let paths = WallpaperSet::ALL.map(|set| self.installed.get(&(set, scheme)).cloned());
+        let paths: Vec<String> = paths.into_iter().flatten().collect();
+        if paths.is_empty() {
+            return Cmd::None;
+        }
+        self.sets_asked.push(scheme);
+        let workers = self.workers.clone();
+        Cmd::Task(Rc::new(move || workers.preview_wallpapers(paths.clone())))
+    }
+
+    /// Have the small picture made of the user's own wallpaper that there is by now.
     fn preview_wallpaper(&mut self) -> Cmd<Msg> {
-        let chosen = self.model.working.appearance.wallpaper.as_ref();
-        let wallpaper = chosen.or(self.default_wallpaper.as_ref()).cloned();
+        let wallpaper = self.model.working.appearance.wallpaper.clone();
         if self.preview_of == wallpaper {
             return Cmd::None;
         }
@@ -564,7 +598,9 @@ impl SettingsModel {
         let (Some(path), workers) = (wallpaper, self.workers.clone()) else {
             return Cmd::None;
         };
-        Cmd::Task(Rc::new(move || workers.preview_wallpaper(path.clone())))
+        Cmd::Task(Rc::new(move || {
+            workers.preview_wallpapers(vec![path.clone()]);
+        }))
     }
 
     /// What was found of the themes last, and whether that is of those that are chosen now.
@@ -737,6 +773,8 @@ pub enum Msg {
     WallpaperPickerEnded,
     /// The field's clear control.
     WallpaperCleared,
+    /// One of [`pages::appearance::SETS`] is to be the wallpaper, by its index.
+    WallpaperSetSelected(usize),
     /// The filesystem worker's verdict on `text`, which is applied only
     /// while `text` is still what the field holds (a later keystroke wins).
     WallpaperValidated {
@@ -1247,7 +1285,17 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.browse_in_flight = false;
             set_wallpaper(m, path.display().to_string())
         }
-        Msg::WallpaperCleared => set_wallpaper(m, String::new()),
+        Msg::WallpaperCleared => {
+            m.model.working.appearance.wallpaper_set = WallpaperSet::default();
+            set_wallpaper(m, String::new())
+        }
+        Msg::WallpaperSetSelected(index) => match pages::appearance::SETS.get(index) {
+            Some((set, _)) => {
+                m.model.working.appearance.wallpaper_set = *set;
+                set_wallpaper(m, String::new())
+            }
+            None => Cmd::None,
+        },
         Msg::WallpaperValidated { text, result } => {
             // A later keystroke has already superseded this answer.
             if let Some((_, stands_for)) = m.wallpaper_typed.as_mut().filter(|it| it.0 == text) {
@@ -1265,6 +1313,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::WallpaperPreviewed { path, result } => {
+            if m.installed.values().any(|is| *is == path) {
+                m.set_previews.insert(path.clone(), result.clone());
+            }
             // There may be another wallpaper by now.
             if m.preview_of.as_ref() == Some(&path) {
                 m.preview = Some(result);
@@ -1452,6 +1503,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
     icedtea_ui::icons::choose_theme(m.model.saved.themes.icons.as_deref());
     let more = [
         m.preview_wallpaper(),
+        m.preview_sets(),
         m.find_themes(),
         m.let_it_rest(),
         m.close(),
@@ -1521,6 +1573,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::Themed(_)
         | Msg::WallpaperEdited(_)
         | Msg::WallpaperCleared
+        | Msg::WallpaperSetSelected(_)
         | Msg::WallpaperChosen(_)
         | Msg::WorkspaceRenamed(..)
         | Msg::WorkspaceAdded
@@ -1855,8 +1908,8 @@ fn bar(m: &SettingsModel) -> Option<View<Msg>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        APPLYING, ColorSlot, Failure, Msg, SettingsModel, UNSAVED, bar_text, footer_text, update,
-        view,
+        APPLYING, ColorSlot, Failure, Msg, SettingsModel, UNSAVED, WallpaperSet, bar_text,
+        footer_text, update, view,
     };
     use crate::compositor_reload::ReloadOutcome;
     use crate::pages::{self, PageId};
@@ -1923,7 +1976,9 @@ pub(crate) mod tests {
                                 .map(|path| path.display().to_string()),
                         }
                     }
-                    crate::ipc::fs::FsRequest::PreviewWallpaper { path } => {
+                    crate::ipc::fs::FsRequest::PreviewWallpapers { mut paths } => {
+                        let path = paths.remove(0);
+                        assert!(paths.is_empty(), "no test here has the sets");
                         let result = crate::wallpaper::preview(std::path::Path::new(&path));
                         Msg::WallpaperPreviewed { path, result }
                     }
@@ -1969,7 +2024,9 @@ pub(crate) mod tests {
             conflicts: Vec::new(),
             wallpaper_typed: None,
             wallpaper_error: None,
-            default_wallpaper: None,
+            installed: super::Installed::new(),
+            set_previews: Default::default(),
+            sets_asked: Vec::new(),
             preview_of: None,
             preview: None,
             themes: super::ThemesState::default(),
@@ -3505,6 +3562,7 @@ pub(crate) mod tests {
             vec![Msg::Themed(Edit::FontSize(20.0))],
             vec![Msg::WallpaperEdited(image.display().to_string())],
             vec![Msg::WallpaperChosen(image.to_path_buf())],
+            vec![Msg::WallpaperSetSelected(1)],
             vec![Msg::WorkspaceRenamed(0, "another".to_string())],
             vec![Msg::WorkspaceAdded],
             vec![Msg::WorkspaceRemoved(0)],
@@ -4278,8 +4336,8 @@ pub(crate) mod tests {
         };
         let (mut m, workers) = test_model();
         let asked = |workers: &TestWorkers| {
-            let asked = workers.fs.try_iter().map(|request| match request {
-                FsRequest::PreviewWallpaper { path } => path,
+            let asked = workers.fs.try_iter().flat_map(|request| match request {
+                FsRequest::PreviewWallpapers { paths } => paths,
                 _ => panic!("not asked for"),
             });
             asked.collect::<Vec<_>>()
@@ -4323,47 +4381,114 @@ pub(crate) mod tests {
         let (handles, _reload, _portal, fs) = crate::ipc::handles_for_test();
         let _m = SettingsModel::with_loaded(direct_registry(), Some(loaded), handles);
         let first = fs.try_recv();
-        assert!(matches!(first, Ok(FsRequest::PreviewWallpaper { path }) if path == "/c.png"));
+        assert!(matches!(first, Ok(FsRequest::PreviewWallpapers { paths }) if paths == ["/c.png"]));
     }
 
-    /// Without a wallpaper the page has what the desktop has then: the default picture, or a plain
-    /// colour where that is not there or is none.
-    // Mutation checks: leave the default out of `preview_wallpaper`; do not ask in
-    // `with_default_wallpaper`; look only for its path in `has_default_wallpaper`.
+    /// The page has a small picture of each set in the mode that is chosen, made once for each mode,
+    /// and says so where the desktop has only a plain colour: if the set is not there, or is none.
+    // Mutation checks: do not ask in `with_wallpapers`, or with another mode; ask each time; take
+    // the other mode's; look only for the path in `has_set`; do not keep the answers.
     #[test]
-    fn without_a_wallpaper_the_page_has_what_the_desktop_has() {
+    fn the_sets_are_shown_as_they_are_in_the_mode() {
         use crate::ipc::fs::FsRequest;
-        let says = |m: &SettingsModel| {
-            let page = pages::appearance::view(m);
-            let all = pages::find::texts(&page).join("\n");
-            let has = |text: &str| all.contains(text);
-            (has("The default picture"), has("one plain colour"))
+        let is_plain = |m: &SettingsModel| {
+            let texts = pages::find::texts(&pages::appearance::view(m)).join("\n");
+            assert!(
+                ["Waves", "Ice cubes", "Ripples"]
+                    .iter()
+                    .all(|it| texts.contains(it))
+            );
+            texts.contains("one plain colour")
+        };
+        let path = |set: WallpaperSet, scheme: ColorScheme| {
+            format!("/{}-{}.png", set.name(), scheme.name())
         };
         let (m, workers) = test_model();
-        assert_eq!(says(&m), (false, true));
-        let mut m = m.with_default_wallpaper(Some("/default.png".to_string()));
-        let asked = || match workers.fs.try_recv() {
-            Ok(FsRequest::PreviewWallpaper { path }) => path,
-            _ => panic!("not asked for"),
+        assert!(is_plain(&m));
+        assert!(workers.fs.is_empty());
+        let all = WallpaperSet::ALL.into_iter();
+        let all = all.flat_map(|set| ColorScheme::ALL.map(|scheme| (set, scheme)));
+        let mut m = m.with_wallpapers(all.map(|it| (it, path(it.0, it.1))).collect());
+        assert!(!is_plain(&m));
+        let asked = || {
+            let all = workers.fs.try_iter().map(|request| match request {
+                FsRequest::PreviewWallpapers { paths } => paths,
+                _ => panic!("not asked for"),
+            });
+            all.collect::<Vec<_>>()
         };
-        assert_eq!(asked(), "/default.png");
-        assert_eq!(says(&m), (true, false));
+        let of = |scheme| WallpaperSet::ALL.map(|set| path(set, scheme)).to_vec();
+        assert_eq!(asked(), [of(ColorScheme::Dark)]);
 
-        m.model.working.appearance.wallpaper = Some("/a.png".to_string());
-        let _ = m.preview_wallpaper();
-        assert_eq!(says(&m), (false, false));
-        m.model.working.appearance.wallpaper = None;
-        match m.preview_wallpaper() {
-            Cmd::Task(ask) => ask(),
-            _ => panic!("not asked for"),
-        }
-        assert_eq!(asked(), "/default.png");
-        let answer = Msg::WallpaperPreviewed {
-            path: "/default.png".to_string(),
-            result: Err(crate::wallpaper::BROKEN.to_string()),
+        let whole = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ui/tests/fixtures/images/red-2x2.png"
+        );
+        let picture = crate::wallpaper::preview(std::path::Path::new(whole)).expect("a picture");
+        let answer = |set, scheme, result| Msg::WallpaperPreviewed {
+            path: path(set, scheme),
+            result,
         };
-        let _ = update(&mut m, answer);
-        assert_eq!(says(&m), (false, true), "nor has the desktop that one");
+        let ripples = WallpaperSet::Ripples;
+        update(&mut m, answer(ripples, ColorScheme::Dark, Ok(picture)));
+        assert!(m.set_preview(ripples).is_some());
+        assert!(m.set_preview(WallpaperSet::Waves).is_none());
+        run_tasks(&update(&mut m, Msg::ColorSchemeSelected(0)));
+        assert_eq!(asked(), [of(ColorScheme::Light)]);
+        assert!(m.set_preview(ripples).is_none());
+        run_tasks(&update(&mut m, Msg::ColorSchemeSelected(1)));
+        assert!(asked().is_empty());
+        assert!(m.set_preview(ripples).is_some());
+
+        let broken = Err(crate::wallpaper::BROKEN.to_string());
+        update(
+            &mut m,
+            answer(WallpaperSet::Waves, ColorScheme::Dark, broken),
+        );
+        assert!(is_plain(&m), "nor has the desktop that one");
+        update(&mut m, Msg::WallpaperSetSelected(2));
+        assert!(!is_plain(&m));
+    }
+
+    /// A set takes the place of the user's own picture, and the other way round, and the one that
+    /// there is is marked. "Remove" is back to the default.
+    // Mutation checks: keep the picture with a set; mark the set beside a picture; have "Remove"
+    // leave the set.
+    #[test]
+    fn there_is_one_wallpaper_that_is_marked() {
+        use icedtea_ui::view::{Prop, PropName};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = a_real_image(dir.path(), "a.png");
+        let marked = |m: &SettingsModel| {
+            let page = pages::appearance::view(m);
+            let sets = pages::appearance::SETS.iter().filter(|(set, _)| {
+                let id = format!("appearance_wallpaper_{}", set.name());
+                let pick = pages::find::by_id(&page, &id).expect("a pick");
+                let classes = pick.props.get(PropName::Classes);
+                matches!(classes, Some(Prop::Classes(all)) if all.iter().any(|c| &**c == "chosen"))
+            });
+            sets.map(|(_, name)| *name).collect::<Vec<_>>()
+        };
+        let (mut m, workers) = test_model();
+        assert_eq!(marked(&m), ["Waves"]);
+        update(&mut m, Msg::WallpaperSetSelected(2));
+        assert_eq!(marked(&m), ["Ripples"]);
+        update(&mut m, Msg::WallpaperSetSelected(3));
+        assert_eq!(marked(&m), ["Ripples"], "there is none");
+        let own = |m: &mut SettingsModel| {
+            run_tasks(&update(m, Msg::WallpaperChosen(image.clone())));
+            workers.settle(m);
+            assert_eq!(m.wallpaper_text(), image.display().to_string());
+            assert!(marked(m).is_empty());
+        };
+        own(&mut m);
+        update(&mut m, Msg::WallpaperSetSelected(1));
+        assert_eq!(marked(&m), ["Ice cubes"]);
+        assert_eq!(m.wallpaper_text(), "");
+        own(&mut m);
+        update(&mut m, Msg::WallpaperCleared);
+        assert_eq!(marked(&m), ["Waves"]);
+        assert!(!m.is_dirty());
     }
 
     /// Only the selected page's body is in the tree the stack shows, and the
@@ -4438,25 +4563,20 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("a directory");
         let path = dir.path().join("wall.webp");
         std::fs::write(&path, IMAGE).expect("write the image");
-        let layout = |wallpaper: Option<String>| {
+        let layout = |is_made: bool| {
             let (mut m, _dir, _workers) = model();
-            let has_one = wallpaper.is_some();
-            m.model.working.appearance.wallpaper = wallpaper;
-            m.wallpaper_typed = Some((path.display().to_string(), None));
-            if has_one {
+            m.model.working.appearance.wallpaper = Some(path.display().to_string());
+            if is_made {
                 m.preview = Some(crate::wallpaper::preview(&path));
             }
             let probe = probe_of(m);
-            let ids: &[&str] = match has_one {
-                true => &["appearance_wallpaper_preview", "appearance_wallpaper_entry"],
-                false => &["appearance_wallpaper_entry"],
-            };
-            ids.iter().map(|id| box_of(&probe, id)).collect::<Vec<_>>()
+            let ids = ["appearance_wallpaper_preview", "appearance_wallpaper_entry"];
+            ids.map(|id| box_of(&probe, id))
         };
-        let field = layout(None)[0];
-        let with = layout(Some(path.to_string_lossy().into_owned()));
-        let (picture, beside) = (with[0], with[1]);
-        assert_eq!((picture.width, picture.height), (150.0, 88.0));
+        // Nothing moves when it comes.
+        let [_, field] = layout(false);
+        let [picture, beside] = layout(true);
+        assert_eq!((picture.width, picture.height), (144.0, 81.0));
         assert_eq!((beside.x, beside.width), (field.x, field.width));
     }
 

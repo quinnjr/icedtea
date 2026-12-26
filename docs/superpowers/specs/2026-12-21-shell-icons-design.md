@@ -50,7 +50,7 @@ and rect types. `ui` re-exports it under `ui::icons` so no call site changes.
 
 The crate's API:
 
-- `IconTheme::from_env()`: the chain of the theme chosen in Settings (8) or
+- `IconTheme::from_env()`: the chain of the theme chosen in Settings (9) or
   else of that in `settings.ini`, then Adwaita, then hicolor.
 - `IconTheme::lookup(name, size, scale) -> Option<IconFile>`.
 - `render(&IconFile, size, scale, fg: Option<Rgba>) -> Option<Pixmap>`.
@@ -246,7 +246,7 @@ file. An icon that is gone is news too, also if its picture was dropped to make
 room.
 
 It compares the desktop entries, the directories of themes, and the
-`settings.ini` that names the theme unless one is chosen in Settings (8), whether that is there or not; the worker
+`settings.ini` that names the theme unless one is chosen in Settings (9), whether that is there or not; the worker
 does that itself, as these are the session's own directories, without which
 there is no menu either. An icon file is only ever looked at by a helper: if a
 theme's directory or the choice of theme changed, every icon is, when it is next
@@ -391,7 +391,7 @@ order reversed. The B3 review loop is not interrupted for it.
 - **Other programs** are told by the shell (`shell/src/apps.rs`): it is the
   Settings backend of the portal (`color-scheme`, `accent-color`), and it sets
   GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita or was chosen
-  in Settings (8). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
+  in Settings (9). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
   told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when the look is another one, and
   whenever the shell gets to the bus, on threads of their own: nothing of ours
   waits for them, and a `gsettings` that does not end is ended. The portal
@@ -399,7 +399,36 @@ order reversed. The B3 review loop is not interrupted for it.
   gives to the user manager for as long as the session is there, and it starts
   only within `graphical-session.target`, which `icedtea-session.target` binds.
 
-### 8. Themes
+### 8. Wallpapers
+
+- **The sets.** Waves (the default), ice cubes and ripples, each with a picture
+  for light and one for dark: 3840x2160, grey, PNG, some 8.5 MB in all. They are
+  our own work; `session/assets/wallpapers/make.py` draws them again.
+- **The settings.** `/org/icedtea/appearance/wallpaper_set` has the name,
+  `waves`, `ice-cubes` or `ripples`. `/org/icedtea/appearance/wallpaper` is the
+  path of a picture of the user's own, as before, and wins while it is there.
+  They are two keys so that a program from before the sets, which takes
+  `wallpaper` for a path, finds none there. A set that only a newer program has
+  counts as the default and stays stored. The path of the one picture that was
+  the default before counts as none.
+- **Where they are.** `icedtea/wallpapers/<name>-<mode>.png` in the folders for
+  data: `XDG_DATA_HOME`, `XDG_DATA_DIRS`, then `/usr/local/share` and
+  `/usr/share`. A package installs them in `/usr/share/icedtea/wallpapers/`, as
+  `vagrant/provision-system.sh` does. Without the picture the desktop has its
+  plain colour.
+- **At once.** The compositor changes to the other picture with the mode, on all
+  outputs. The one before stays until the new one is decoded, so that nothing
+  flashes.
+- **Memory.** A wallpaper is decoded on a thread of its own and kept as large as
+  the largest output needs it, in its own pixels: 8 MB for 1920x1080 and 32 MB
+  for 3840x2160, and the same again for each output. It is decoded again only
+  for an output that needs more, once at a time; if its file is gone by then,
+  the one there is stays.
+- **The page.** Three pictures to click under "Wallpaper", in the mode that is
+  chosen on the page and with that one marked, then the user's own with its path
+  and "Choose a picture…". "Remove" is back to waves.
+
+### 9. Themes
 
 The page Themes in Settings, stored under `/org/icedtea/themes`
 (`registry-schema/src/themes.rs`): `gtk`, `icons`, `cursor`, `cursor_size`,

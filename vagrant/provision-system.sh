@@ -76,12 +76,17 @@ usermod -aG seat,video,input vagrant
 # The DE's own session definition, installed where systemd finds it. The
 # units and helpers come from the repo (session/launch/), so the VM runs the
 # same session artifacts bare metal would.
-mkdir -p /etc/systemd/user /usr/share/icedtea
+mkdir -p /etc/systemd/user
 install -m 0644 /home/vagrant/icedtea-wm/session/launch/units/*.service /etc/systemd/user/
 install -m 0644 /home/vagrant/icedtea-wm/session/launch/units/icedtea-session.target /etc/systemd/user/
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-wait /usr/local/bin/icedtea-wait
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-session-start /usr/local/bin/icedtea-session-start
-install -m 0644 /home/vagrant/icedtea-wm/session/assets/default-wallpaper.png /usr/share/icedtea/default-wallpaper.png
+
+# The wallpapers, where data is looked for (XDG_DATA_DIRS); a package puts them there as well. The
+# one picture of an earlier provisioning goes.
+install -d -m 0755 /usr/share/icedtea/wallpapers
+install -m 0644 /home/vagrant/icedtea-wm/session/assets/wallpapers/*.png /usr/share/icedtea/wallpapers/
+rm -f /usr/share/icedtea/default-wallpaper.png
 
 # Who answers the programs that ask the portal, and the shell as the one that
 # knows light from dark. GTK's backend is only there for its file chooser and

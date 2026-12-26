@@ -6,7 +6,6 @@
 //! connection is registered with `Window::watch_fd` and mapped to messages by
 //! `App::on_fd`.
 
-use icedtea_registry_schema::appearance::default_wallpaper;
 use icedtea_registry_schema::loading::{in_background, until_it_works};
 use icedtea_settings::app::{MIN_SIZE, Msg, SettingsModel, WIDE_PX, update, view};
 use icedtea_settings::ipc;
@@ -118,7 +117,7 @@ fn main() {
     }
 
     let mut model = SettingsModel::with_loaded(registry, loaded, workers.handles())
-        .with_default_wallpaper(default_wallpaper())
+        .with_wallpapers(icedtea_settings::wallpaper::installed())
         .with_outputs(pump.clone());
     model.page = page.unwrap_or(PageId::Appearance);
     icedtea_ui::icons::choose_theme(model.model.saved.themes.icons.as_deref());
