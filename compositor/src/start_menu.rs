@@ -6,15 +6,19 @@
 //!
 //! They may be a password by mistake, or anything else, so it has to be the menu that gets them:
 //! a surface that says it is one, of the process that has [`SHELL_BUS_NAME`], and of nobody in a
-//! sandbox. The bus gives a name to one connection at a time and knows its process from the
-//! kernel, and a sandbox may not take it. While nobody has it, no key is held.
+//! sandbox. The bus gives a name to one connection at a time and tells the process that connected,
+//! and a sandbox may not take it. While nobody has it, no key is held.
+//!
+//! If the menu is late, what was held is lost, and so is the rest of what is being typed: the
+//! window would have the end of a word, and Enter after it. See [`StartMenu::typed`].
 //!
 //! Who asks for the menu while it is there, or on its way, has the shell close it. There is
 //! nothing to hold then, so this keeps track of which it is.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use icedtea_contract::{LAUNCHER_NAMESPACE, SHELL_BUS_NAME};
+use icedtea_contract::{BAR_NAMESPACE, LAUNCHER_NAMESPACE, SHELL_BUS_NAME};
 use icedtea_registry::bus;
 use wlr::LayerSurfaceId;
 
@@ -25,6 +29,10 @@ use crate::state::State;
 /// How long keys are held for the menu. If it is not there by then, they are dropped: who has
 /// typed on for so long looks at the screen by now, and sees that nothing comes of it.
 const HOLDS: Duration = Duration::from_millis(1500);
+/// Who types nothing for this long has seen that no menu came, or begins something else.
+const PAUSE: Duration = Duration::from_millis(500);
+/// How long a window gets nothing at most, from the shortcut on.
+const NOTHING_TYPED: Duration = Duration::from_secs(5);
 /// How long the menu may take to come, or to go, before what was asked for counts no more.
 const COMES: Duration = Duration::from_secs(10);
 
@@ -37,6 +45,16 @@ pub(crate) struct StartMenu {
     surface: Option<LayerSurfaceId>,
     /// What the shell was asked for, until it has done that.
     asked: Option<Asked>,
+    /// There while what is typed is for a menu that has yet to have the keyboard.
+    typing: Option<Typing>,
+    /// The surfaces that say they are the shell's bar, and the process that connected each.
+    bars: HashMap<LayerSurfaceId, u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Typing {
+    since: Instant,
+    last: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +70,8 @@ impl Default for StartMenu {
             shell: None,
             surface: None,
             asked: None,
+            typing: None,
+            bars: HashMap::new(),
         }
     }
 }
@@ -70,11 +90,36 @@ impl StartMenu {
         let asked = self.asked(now);
         let opens = !asked.unwrap_or(self.surface.is_some());
         self.asked = Some(Asked { opens, at: now });
+        self.typing = None;
         opens && asked.is_none() && self.shell.is_some()
+    }
+
+    /// The keys are held from now on.
+    fn holds(&mut self, now: Instant) {
+        self.typing = Some(Typing {
+            since: now,
+            last: now,
+        });
+    }
+
+    /// A key was pressed that is no shortcut. Whether it is lost: it goes on with what was held,
+    /// which is lost too, as the menu did not come in time. What is still held is not.
+    fn typed(&mut self, now: Instant, is_holding: bool) -> bool {
+        let Some(typing) = &mut self.typing else {
+            return false;
+        };
+        let goes_on = now - typing.last < PAUSE && now - typing.since < NOTHING_TYPED;
+        if is_holding || goes_on {
+            typing.last = now;
+        } else {
+            self.typing = None;
+        }
+        !is_holding && goes_on
     }
 
     /// The shell closes the menu, or will once it has come.
     fn close(&mut self, now: Instant) {
+        self.typing = None;
         if self.asked(now).unwrap_or(self.surface.is_some()) {
             self.asked = Some(Asked {
                 opens: false,
@@ -103,13 +148,18 @@ impl StartMenu {
     /// It is another process, or none any more.
     fn shell_is(&mut self, shell: Option<u32>) {
         if self.shell != shell {
-            *self = Self {
-                holds: self.holds,
-                shell,
-                surface: None,
-                asked: None,
-            };
+            self.shell = shell;
+            self.surface = None;
+            self.asked = None;
         }
+    }
+
+    /// Whether a press on `layer`, or outside of all of them, has the shell close a menu that is
+    /// to come. One on a notification does not.
+    fn closes_for(&self, layer: Option<LayerSurfaceId>, is_outside: bool, now: Instant) -> bool {
+        let bar = layer.and_then(|id| self.bars.get(&id).copied());
+        let is_on_bar = bar.is_some() && bar == self.shell;
+        is_outside || (is_on_bar && self.asked(now) == Some(true))
     }
 
     /// Whether a surface of `pid` that says it is for `namespace` is the menu.
@@ -128,12 +178,16 @@ impl State {
     /// Hold what is typed from now on for the menu, if the shell opens it for what the user has
     /// pressed.
     pub(crate) fn start_menu_requested(&mut self) {
-        let holds = self.start_menu.ask(Instant::now());
+        let now = Instant::now();
+        let holds = self.start_menu.ask(now);
+        let may = holds && !self.session_locked && !self.shortcuts_inhibited();
         let Some(runtime) = self.wayland.runtime() else {
             return;
         };
-        if holds && !self.session_locked && !self.shortcuts_inhibited() {
-            runtime.hold_keys(self.start_menu.holds);
+        if may {
+            if runtime.hold_keys(self.start_menu.holds).is_some() {
+                self.start_menu.holds(now);
+            }
         } else {
             runtime.drop_held_keys();
         }
@@ -147,11 +201,24 @@ impl State {
         }
     }
 
+    /// A key was pressed that is no shortcut. Whether to have it go nowhere, as the menu that it
+    /// was meant for is late.
+    pub(crate) fn typed_for_late_start_menu(&mut self) -> bool {
+        let runtime = self.wayland.runtime();
+        let is_holding = runtime.is_some_and(wlr::Runtime::is_holding_keys);
+        self.start_menu.typed(Instant::now(), is_holding)
+    }
+
     /// A button was pressed. The shell closes the menu for a press outside, and for one on the
     /// bar as well.
-    pub(crate) fn pressed_with_start_menu(&mut self, is_outside: bool) {
-        let now = Instant::now();
-        if is_outside || self.start_menu.asked(now) == Some(true) {
+    pub(crate) fn pressed_with_start_menu(&mut self, x: f64, y: f64, is_outside: bool) {
+        let runtime = self.wayland.runtime();
+        let runtime = runtime.filter(|runtime| runtime.popup_at(x, y).is_none());
+        let layer = runtime.and_then(|runtime| runtime.layer_surface_at(x, y));
+        if self
+            .start_menu
+            .closes_for(layer, is_outside, Instant::now())
+        {
             self.start_menu_closes();
         }
     }
@@ -162,23 +229,32 @@ impl State {
         };
         let is_sandboxed = surface.security_context(runtime).is_some();
         let menu = &mut self.start_menu;
-        if menu.is_it(surface.pid(), &surface.namespace(), is_sandboxed) {
+        let (pid, namespace) = (surface.pid(), surface.namespace());
+        if menu.is_it(pid, &namespace, is_sandboxed) {
             menu.came(surface.id(), Instant::now());
+        }
+        // It may be there before the shell has its name.
+        if let Some(pid) = pid.filter(|_| namespace == BAR_NAMESPACE && !is_sandboxed) {
+            menu.bars.insert(surface.id(), pid);
         }
     }
 
-    /// A layer surface is on screen, and has the keyboard if it is to.
-    pub(crate) fn hand_keys_to_start_menu(&mut self, id: LayerSurfaceId) {
+    /// A layer surface is on screen, and has the keyboard if it is to and nothing kept it.
+    pub(crate) fn hand_keys_to_start_menu(&mut self, id: LayerSurfaceId, has_keyboard: bool) {
         if self.start_menu.surface == Some(id)
             && let Some(runtime) = self.wayland.runtime()
         {
             // Dropped if anything else has the keyboard.
             runtime.send_held_keys(id);
+            if has_keyboard {
+                self.start_menu.typing = None;
+            }
         }
     }
 
     pub(crate) fn start_menu_went(&mut self, id: LayerSurfaceId) {
         self.start_menu.went(id, Instant::now());
+        self.start_menu.bars.remove(&id);
     }
 
     pub(crate) fn shell_is(&mut self, shell: Option<u32>) {
@@ -273,5 +349,67 @@ mod tests {
         assert!(!menu.ask(now + COMES * 2), "it is the same shell");
         menu.shell_is(Some(2));
         assert!(menu.ask(now + COMES * 2), "it is another one");
+    }
+
+    /// The end of a word is lost with its beginning, and what is typed after a pause is not. It is
+    /// not lost for ever, nor for a menu that closes.
+    // Mutation checks: lose nothing; lose what is still held; let it go on after a pause, or for
+    // ever; count no pause from what was held.
+    #[test]
+    fn what_goes_on_after_the_hold_is_lost() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut menu = StartMenu::default();
+        assert!(!menu.typed(at(0), false), "nobody asked");
+
+        menu.holds(at(0));
+        assert!(!menu.typed(at(1400), true), "it is held");
+        assert!(menu.typed(at(1600), false));
+        assert!(menu.typed(at(2099), false));
+        assert!(!menu.typed(at(2599), false), "a pause");
+        assert!(!menu.typed(at(2600), false), "it is over then");
+
+        menu.holds(at(0));
+        assert!(!menu.typed(at(1600), false), "nothing was typed before");
+
+        menu.holds(at(0));
+        for ms in (400..5000).step_by(400) {
+            assert!(menu.typed(at(ms), false), "{ms}");
+        }
+        assert!(!menu.typed(at(5000), false), "not for ever");
+
+        type Ends = fn(&mut StartMenu, Instant);
+        let ends: [Ends; 2] = [
+            |menu, now| menu.close(now),
+            |menu, now| {
+                menu.ask(now);
+            },
+        ];
+        for end in ends {
+            let mut menu = StartMenu::default();
+            menu.holds(at(0));
+            end(&mut menu, at(100));
+            assert!(!menu.typed(at(200), false));
+        }
+    }
+
+    /// A press on anything of the shell's but its bar leaves the menu alone, and so does one on
+    /// what another program calls a bar.
+    // Mutation checks: any layer; any process; not the bar.
+    #[test]
+    fn a_press_on_the_bar_closes_a_menu_that_is_to_come() {
+        let bar = LayerSurfaceId::dangling_for_test();
+        let now = Instant::now();
+        let mut menu = StartMenu::default();
+        menu.bars.insert(bar, 1);
+        assert!(!menu.closes_for(Some(bar), false, now), "there is no shell");
+        for (shell, closes) in [(1, true), (2, false)] {
+            menu.shell_is(Some(shell));
+            assert!(!menu.closes_for(Some(bar), false, now), "there is no menu");
+            menu.ask(now);
+            assert_eq!(menu.closes_for(Some(bar), false, now), closes, "{shell}");
+            assert!(!menu.closes_for(None, false, now));
+            assert!(menu.closes_for(None, true, now));
+        }
     }
 }

@@ -27,6 +27,8 @@ pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
 /// The name on the bus that the shell has, for the compositor to know which process it is. There
 /// is nothing to be asked for there.
 pub const SHELL_BUS_NAME: &str = "org.icedtea.Shell";
+/// The namespace of the layer surface that is the shell's bar.
+pub const BAR_NAMESPACE: &str = "icedtea-shell";
 /// The namespace of the layer surface that is the shell's start menu.
 pub const LAUNCHER_NAMESPACE: &str = "icedtea-launcher";
 /// The app id of the settings app, by which its windows are known.

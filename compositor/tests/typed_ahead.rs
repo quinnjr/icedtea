@@ -5,11 +5,12 @@
 #[path = "../../session/tests/support/mod.rs"]
 mod private_bus;
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_compositor::dbus::DbCommand;
-use icedtea_contract::{Event, LAUNCHER_NAMESPACE, SHELL_BUS_NAME};
+use icedtea_contract::{BAR_NAMESPACE, Event, LAUNCHER_NAMESPACE, SHELL_BUS_NAME};
 use icedtea_harness::{
     Compositor, LayerPanelClient, SessionLockClient, ShortcutsInhibitClient, TestClient,
     VirtualKeyboardClient, VirtualPointerClient,
@@ -19,6 +20,7 @@ use icedtea_registry_schema::keybindings::{self, KeyCombo, START_MENU};
 
 const A: u32 = 30;
 const B: u32 = 48;
+const C: u32 = 46;
 const CTRL: u32 = 29;
 const SPACE: u32 = 57;
 const SUPER: u32 = 125;
@@ -26,11 +28,75 @@ const LEFT: u32 = 0x110;
 
 struct Desktop {
     keyboard: VirtualKeyboardClient,
+    pointer: VirtualPointerClient,
     window: TestClient,
+    /// How many of the window's keys were looked at.
+    seen: Cell<usize>,
     compositor: Compositor,
+    _service: icedtea_bus::Connection,
 }
 
 impl Desktop {
+    /// With its service on the bus, as the compositor hears of the shell there.
+    fn new(registry: &Registry, hold: Duration) -> Self {
+        let registry = registry.clone();
+        let compositor = Compositor::spawn_with(move |state| {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            state.set_config_reload_sender(tx);
+            state.set_config_reload_receiver(rx);
+            state.registry = Some(registry);
+            state.set_start_menu_hold(hold);
+        });
+        // The service has none of the events, which are for the test.
+        let (_, no_events) = crossbeam_channel::unbounded();
+        let (service, _) = icedtea_compositor::dbus::spawn_service(
+            no_events,
+            compositor.commands.clone(),
+            crossbeam_channel::never(),
+            compositor.wake_handle(),
+        );
+        let mut it = Self {
+            keyboard: VirtualKeyboardClient::spawn(&compositor.socket),
+            pointer: VirtualPointerClient::spawn(&compositor.socket),
+            window: TestClient::map_decorated_toplevel(&compositor.socket, "a", "A"),
+            seen: Cell::new(0),
+            compositor,
+            _service: service,
+        };
+        assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+        it
+    }
+
+    /// Ask for the menu and type until that is held, and then have the menu come and go.
+    fn wait_for_shell(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            self.heard();
+            self.type_keys(&[SUPER, A]);
+            if self.heard() == [SUPER] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "nothing is held");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let menu = self.map(LAUNCHER_NAMESPACE, false);
+        self.unmap(menu);
+    }
+
+    fn click(&mut self, (x, y): (i32, i32)) {
+        let (width, height) = self.compositor.output_size();
+        let (x, y) = (f64::from(x), f64::from(y));
+        self.pointer
+            .motion_absolute(x, y, width as u32, height as u32);
+        self.pointer.frame();
+        for is_pressed in [true, false] {
+            self.pointer.button(LEFT, is_pressed);
+            self.pointer.frame();
+        }
+        self.pointer.pump();
+        self.compositor.settle();
+    }
+
     fn type_keys(&mut self, keys: &[u32]) {
         for key in keys {
             self.keyboard.key_press(*key);
@@ -42,9 +108,8 @@ impl Desktop {
     /// What the window was told of since the last time.
     fn heard(&mut self) -> Vec<u32> {
         self.window.pump_checked();
-        let all = self.window.keys_pressed().to_vec();
-        std::thread_local!(static SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
-        all[SEEN.replace(all.len())..].to_vec()
+        let all = self.window.keys_pressed();
+        all[self.seen.replace(all.len())..].to_vec()
     }
 
     fn map(&self, namespace: &str, is_sandboxed: bool) -> LayerPanelClient {
@@ -68,7 +133,10 @@ impl Desktop {
 /// a menu that goes. They do not wait for ever.
 // Mutation checks: go by the name alone, or by the process alone; take one in a sandbox; hold
 // without a shell; do not hear that it went; hold for a menu that is there; hold for a chord not at
-// all; hold for ever; hold for one that was closed before it came; keep what was held for a click.
+// all; hold for one that was closed before it came; keep what was held for a click; drop it for a
+// click on any layer, or not for one on the bar. When it is late: lose nothing of the rest; lose it
+// for ever, or after a pause; go on losing it for the next Super; lose the release of what was
+// pressed before.
 #[test]
 fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     let Some(bus) = private_bus::spawn() else {
@@ -78,38 +146,17 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     private_bus::point_session_bus_at(&bus.address);
     let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
     let registry = Registry::direct(Arc::new(Mutex::new(store)));
-    let ours = registry.clone();
-    let hold = Duration::from_secs(3);
-    let compositor = Compositor::spawn_with(move |state| {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        state.set_config_reload_sender(tx);
-        state.set_config_reload_receiver(rx);
-        state.registry = Some(ours);
-        state.set_start_menu_hold(hold);
-    });
-    // The service has none of the events, which are for the test.
-    let (_events, no_events) = crossbeam_channel::unbounded();
-    let (_service, _emitter) = icedtea_compositor::dbus::spawn_service(
-        no_events,
-        compositor.commands.clone(),
-        crossbeam_channel::never(),
-        compositor.wake_handle(),
-    );
-    let mut it = Desktop {
-        keyboard: VirtualKeyboardClient::spawn(&compositor.socket),
-        window: TestClient::map_decorated_toplevel(&compositor.socket, "a", "A"),
-        compositor,
-    };
-    let mut pointer = VirtualPointerClient::spawn(&it.compositor.socket);
-    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+    when_the_menu_is_late(&registry);
+    // For a machine that is slow by itself.
+    let mut it = Desktop::new(&registry, Duration::from_secs(10));
 
     it.type_keys(&[SUPER, A]);
     assert_eq!(it.heard(), [SUPER, A], "there is no shell");
 
     let shell = icedtea_bus::Connection::session().expect("the bus");
     shell.request_name(SHELL_BUS_NAME).expect("the name");
-    let has_heard = || std::thread::sleep(Duration::from_millis(500));
-    has_heard();
+    it.wait_for_shell();
+    it.heard();
 
     it.type_keys(&[SUPER, A, B]);
     assert_eq!(it.heard(), [SUPER], "they are held");
@@ -139,19 +186,6 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     it.unmap(menu);
     assert_eq!(it.heard(), [SUPER]);
 
-    // The menu never comes. When it does, the user no longer thinks of that.
-    let start = Instant::now();
-    it.type_keys(&[SUPER, A]);
-    while it.heard().last() != Some(&B) {
-        assert!(start.elapsed() < hold * 4, "they are held for ever");
-        std::thread::sleep(Duration::from_millis(50));
-        it.type_keys(&[B]);
-    }
-    assert!(start.elapsed() >= hold, "{:?}", start.elapsed());
-    let menu = it.map(LAUNCHER_NAMESPACE, false);
-    assert_eq!(menu.keys_pressed(), [0; 0], "it is late");
-    it.unmap(menu);
-
     // Closed before it came. What is typed for the one after that is not for this one.
     it.heard();
     it.type_keys(&[SUPER, A, SUPER, SUPER, B]);
@@ -160,28 +194,31 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     assert_eq!(menu.keys_pressed(), [0; 0]);
     it.unmap(menu);
 
-    let click = |pointer: &mut VirtualPointerClient| {
-        for is_pressed in [true, false] {
-            pointer.button(LEFT, is_pressed);
-            pointer.frame();
-        }
-        pointer.pump();
-    };
     it.heard();
     let window = it.compositor.snapshot().windows[0].geometry;
-    let (width, height) = it.compositor.output_size();
-    let (x, y) = (f64::from(window.x + 60), f64::from(window.y + 60));
-    pointer.motion_absolute(x, y, width as u32, height as u32);
-    pointer.frame();
-    pointer.pump();
-    it.type_keys(&[SUPER, A]);
-    click(&mut pointer);
-    it.compositor.settle();
-    it.type_keys(&[B]);
-    assert_eq!(it.heard(), [SUPER, B], "a click");
-    let menu = it.map(LAUNCHER_NAMESPACE, false);
-    assert_eq!(menu.keys_pressed(), [0; 0], "a click");
-    it.unmap(menu);
+    let on_window = (window.x + 60, window.y + 60);
+    let on_layer = (100, it.compositor.output_size().1 - 100);
+    for (layer, at, closes) in [
+        (None, on_window, true),
+        (Some(BAR_NAMESPACE), on_layer, true),
+        (Some("icedtea-notifications"), on_layer, false),
+    ] {
+        let layer =
+            layer.map(|name| LayerPanelClient::map_without_keyboard(&it.compositor.socket, name));
+        it.type_keys(&[SUPER, A]);
+        it.click(at);
+        it.type_keys(&[B]);
+        let (heard, kept): (&[u32], &[u32]) = if closes {
+            (&[SUPER, B], &[])
+        } else {
+            (&[SUPER], &[A, B])
+        };
+        assert_eq!(it.heard(), heard, "a click at {at:?}");
+        let menu = it.map(LAUNCHER_NAMESPACE, false);
+        assert_eq!(menu.keys_pressed(), kept, "a click at {at:?}");
+        it.unmap(menu);
+        drop(layer);
+    }
 
     let chord = KeyCombo {
         modifiers: vec!["CTRL".to_string()],
@@ -256,8 +293,102 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     // The shell is gone, and whoever has its name now is another process.
     it.heard();
     drop(shell);
-    has_heard();
-    ask(&mut it);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        ask(&mut it);
+        it.type_keys(&[A]);
+        match it.heard()[..] {
+            // The first is held yet if the shell went right after the last one was asked for.
+            [CTRL, A] | [A] => break,
+            [CTRL] => {}
+            ref other => panic!("{other:?}"),
+        }
+        assert!(Instant::now() < deadline, "there is no shell to hold for");
+        // For this to be the first time again.
+        let menu = it.map(LAUNCHER_NAMESPACE, false);
+        it.unmap(menu);
+    }
+}
+
+/// What was held is lost, and so is what is typed on: the window has not the end of a word. The
+/// user may well see that and begin again.
+fn when_the_menu_is_late(registry: &Registry) {
+    let shell = icedtea_bus::Connection::session().expect("the bus");
+    shell.request_name(SHELL_BUS_NAME).expect("the name");
+    let mut it = Desktop::new(registry, Duration::from_millis(300));
+    let short = Duration::from_millis(50);
+    it.wait_for_shell();
+    it.heard();
+
+    // Returns for how long, and whether without a pause. There is one on a machine that is slow
+    // enough.
+    let type_on = |it: &mut Desktop, until: &dyn Fn(&mut Desktop, Duration) -> bool| {
+        let start = Instant::now();
+        let (mut last, mut longest) = (start, Duration::ZERO);
+        // Without waiting for the compositor, which takes long.
+        for key in [SUPER, A] {
+            it.keyboard.key_press(key);
+        }
+        loop {
+            it.keyboard.key_press(B);
+            it.keyboard.pump();
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+            if until(it, start.elapsed()) {
+                return (start.elapsed(), longest < Duration::from_millis(400));
+            }
+            std::thread::sleep(short);
+        }
+    };
+    let past_the_hold = |_: &mut Desktop, since: Duration| since > Duration::from_millis(900);
+    let pause = || std::thread::sleep(Duration::from_millis(700));
+    let is_heard = |it: &mut Desktop, since: Duration| {
+        assert!(since < Duration::from_secs(60), "it is lost for ever");
+        it.heard().last() == Some(&B)
+    };
+
+    let (after, is_steady) = type_on(&mut it, &is_heard);
+    assert!(!is_steady || after >= Duration::from_secs(5), "{after:?}");
+    let menu = it.map(LAUNCHER_NAMESPACE, false);
+    assert_eq!(menu.keys_pressed(), [0; 0], "it is late");
+    it.unmap(menu);
+
+    // What is there before and lets go of a key then is still told.
+    it.heard();
+    it.keyboard.key_down(C);
+    it.keyboard.pump();
+    it.compositor.settle();
+    assert_eq!(it.heard(), [C]);
+    let (_, is_steady) = type_on(&mut it, &past_the_hold);
+    let heard = it.heard();
+    assert!(!is_steady || heard == [SUPER], "the rest of it: {heard:?}");
+    let before = it.window.key_events();
+    it.keyboard.key_up(C);
+    it.keyboard.pump();
+    it.compositor.settle();
+    it.window.pump_checked();
+    assert_eq!(it.window.key_events(), before + 1, "it was let go");
+    pause();
+    it.heard();
     it.type_keys(&[A]);
-    assert_eq!(it.heard(), [CTRL, A], "the shell is gone");
+    assert_eq!(it.heard(), [A], "after a pause");
+    let menu = it.map(LAUNCHER_NAMESPACE, false);
+    it.unmap(menu);
+
+    // It comes after all, and has what follows.
+    type_on(&mut it, &past_the_hold);
+    it.heard();
+    let mut menu = it.map(LAUNCHER_NAMESPACE, false);
+    it.type_keys(&[C]);
+    menu.pump();
+    assert_eq!(menu.keys_pressed(), [C]);
+    it.unmap(menu);
+
+    // The shortcut does what it does, and closes it.
+    type_on(&mut it, &past_the_hold);
+    it.heard();
+    it.type_keys(&[SUPER, C]);
+    assert_eq!(it.heard(), [SUPER, C]);
+    let menu = it.map(LAUNCHER_NAMESPACE, false);
+    it.unmap(menu);
 }

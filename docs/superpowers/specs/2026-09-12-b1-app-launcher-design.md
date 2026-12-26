@@ -65,26 +65,37 @@ One new surface in the existing shell process (the panel's own pattern:
   - Only the shell's own menu gets them: a layer surface with the namespace
     `icedtea-launcher`, of the process that has the name `org.icedtea.Shell`
     on the session bus, without a security context. A namespace alone is
-    what anyone can say. The bus gives the name to one connection, whose
-    process it knows from the kernel, and a sandbox may not own it. A
+    what anyone can say. The bus gives the name to one connection and tells
+    the process that connected, and a sandbox may not own it. A
     program outside of any sandbox could take the name before the shell
     does; it could also read the keyboard in other ways. While nobody has
     the name, no key is held.
   - Nothing is held for a menu that closes. The compositor knows which it is
     from the menu's surface and from what it last asked the shell for. The
     shortcut again before the menu is there closes it, and drops what was
-    held; so does a press of a button. A third time right after that opens
-    the menu, but holds nothing: the one that was closed may still show for a
-    moment, and would get the keys.
+    held; so does a press of a button outside of the shell's surfaces or on
+    its bar, as that closes the menu too. One on a notification does not. A
+    third time right after that opens the menu, but holds nothing: the one
+    that was closed may still show for a moment, and would get the keys. The
+    same goes for the shortcut while a closed menu's surface is still on its
+    way out.
   - Nothing is held on a locked screen or while a client inhibits shortcuts,
     and a lock drops what is held.
-  - The keys are held for 1.5 seconds at most, and dropped after that. In a
-    build without optimisation, on software rendering, the menu took 0.25
-    seconds to have the keyboard, 0.6 with each core busy already, and 1.3
-    at worst with four programs to each core. After 1.5 seconds without a
-    menu, what is typed is for the window again.
+  - The keys are held for 1.5 seconds at most, and dropped after that. In a build
+    without optimisation, on software rendering, the menu took 0.25 seconds to
+    have the keyboard, 0.6 with each core busy already, and 1.3 at worst with four
+    programs to each core. The rest of what is being typed is lost as well, or a
+    window would have the end of a word and Enter after it. That ends with a pause
+    of half a second, and 5 seconds after the shortcut at the latest: from then on
+    it is for the window again. Shortcuts work meanwhile, and a menu that does
+    come has what is typed from then on.
   - A click on Start holds nothing. The compositor does not know what a click
-    on the bar is for, and a hand on the mouse has yet to get to the keys.
+    on the bar is for, and a hand on the mouse has yet to get to the keys. So
+    the shortcut right after such a click, before the menu is there, closes
+    it but is taken to open it. What is typed then is lost and never sent
+    where it does not belong.
+  - An input method that was active for the window lets go of the keyboard as
+    the menu gets it. What was held goes to the menu itself then.
 - **Pure core** (`shell/src/launcher/`, no Wayland): the `.desktop`
   index, the fuzzy matcher, and the pin/tile/recency stores. The view
   renders what the core returns; every behavior is unit-testable

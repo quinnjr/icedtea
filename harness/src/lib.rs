@@ -5155,6 +5155,20 @@ impl LayerPanelClient {
         )
     }
 
+    /// Map a surface that says it is for `namespace` at the bottom left, 200 by 200, and wants no
+    /// keyboard.
+    pub fn map_without_keyboard(socket: &str, namespace: &str) -> LayerPanelClient {
+        LayerPanelClient::spawn_on(
+            connect_and_bind(socket),
+            namespace,
+            zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            zwlr_layer_shell_v1::Layer::Top,
+            zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Left,
+            0,
+            (200, 200),
+        )
+    }
+
     /// Whether the panel surface itself has the keyboard.
     pub fn panel_has_keyboard(&self) -> bool {
         self.state.keyboard_focus.as_ref() == Some(&self.surface)

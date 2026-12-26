@@ -90,6 +90,31 @@ impl Desktop {
         }
     }
 
+    /// Until the compositor knows the shell, and that hears of the shortcut.
+    fn wait_held(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < deadline, "nothing is held");
+            let before = self.window.keys_pressed().len();
+            self.shell.signal(Signal::STOP);
+            self.type_keys(&[SUPER, A]);
+            let is_held = self.heard(before) == [SUPER];
+            self.shell.signal(Signal::CONT);
+            let until = Instant::now() + Duration::from_secs(11);
+            while self.window.toplevel_has_keyboard() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+                self.window.pump();
+            }
+            if !self.window.toplevel_has_keyboard() {
+                self.type_keys(&[ESCAPE]);
+                self.wait_closed("the first one");
+                if is_held {
+                    return;
+                }
+            }
+        }
+    }
+
     /// The one app that was started since the last time.
     fn wait_started(&mut self, case: &str) -> String {
         let names = |dir: &Path| -> Vec<String> {
@@ -183,8 +208,7 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
         std::fs::read_to_string(&report).is_ok_and(|it| it.contains("alloc bar "))
     });
     it.wait("the keyboard", |it| it.window.toplevel_has_keyboard());
-    // It has its name before it can hear of the shortcut. The compositor hears of that at once.
-    std::thread::sleep(Duration::from_millis(500));
+    it.wait_held();
 
     let pause = Duration::from_millis(400);
     let word = [A, B, C, D];

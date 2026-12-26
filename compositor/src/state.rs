@@ -10075,7 +10075,7 @@ impl wlr::ToplevelHandler for State {
                 "interactive layer surface mapped but did not take keyboard focus"
             );
         }
-        self.hand_keys_to_start_menu(id);
+        self.hand_keys_to_start_menu(id, took);
     }
 
     /// The layer surface should no longer be displayed (not a destroy --
@@ -11024,7 +11024,8 @@ impl wlr::SeatHandler for State {
             return false;
         }
 
-        let consumed = self.handle_key(mods, event.keysym()).is_some();
+        let consumed =
+            self.handle_key(mods, event.keysym()).is_some() || self.typed_for_late_start_menu();
         // `handle_key` -> `apply_action` mutates the model, and every
         // mutation owes exactly one event; flush here rather than at the
         // next unrelated sync.
@@ -11131,7 +11132,7 @@ impl wlr::SeatHandler for State {
         self.note_cursor_at(pointer);
         if is_first {
             let is_outside = self.is_outside_layers(x, y);
-            self.pressed_with_start_menu(is_outside);
+            self.pressed_with_start_menu(x, y, is_outside);
             if is_outside {
                 self.emit(Event::PressedOutside);
                 self.emit_pending();
