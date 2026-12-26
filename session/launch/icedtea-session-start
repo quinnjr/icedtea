@@ -67,9 +67,12 @@ while [ "$status" -ne 0 ]; do
     esac
     sleep 1
 done
-# The next login may be to another desktop, unless there is one to this already.
-systemctl --user --quiet is-active "$target" ||
+# The next login may be to another desktop, unless there is one to this already. The portal's
+# backends lost their display with this one, which is no failure to report.
+systemctl --user --quiet is-active "$target" || {
+    systemctl --user reset-failed '*xdg-desktop-portal*' || true
     systemctl --user unset-environment XDG_CURRENT_DESKTOP || true
+}
 # What --wait said was of the bus then.
 [ -z "$went_on" ] || exit 0
 exit "$status"

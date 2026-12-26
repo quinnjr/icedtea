@@ -444,7 +444,7 @@ fn an_id_of_an_earlier_login_is_not_left_to_the_session() {
 
 /// The user manager is told which desktop it is before any of it starts, and no longer when it
 /// is over: xdg-desktop-portal goes by that. One that is left over is stopped, as it can only
-/// be started within the session, and what has failed of it starts with a clean count.
+/// be started within the session. What has failed of it is forgotten before and after.
 // Mutation checks: leave each of these out of the script; have no name where the login has none;
 // do them all for a second login as well.
 #[test]
@@ -472,7 +472,8 @@ fn the_portal_can_know_the_desktop() {
         assert!(Some(clean) < at("start"), "{argv}");
         let end = &argv[argv.find("--wait").expect("started")..];
         assert!(
-            end.ends_with("unset-environment\nXDG_CURRENT_DESKTOP\n"),
+            end.contains("reset-failed\n*xdg-desktop-portal*\n")
+                && end.ends_with("unset-environment\nXDG_CURRENT_DESKTOP\n"),
             "{argv}"
         );
     }
