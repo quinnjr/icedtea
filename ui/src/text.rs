@@ -4852,7 +4852,7 @@ mod tests {
     #[cfg(feature = "fontconfig")]
     #[test]
     fn every_font_family_is_listed_once() {
-        let families = font_families();
+        let families = super::font_families();
         assert!(!families.is_empty(), "every test needs a font");
         let keys: Vec<_> = families
             .iter()
