@@ -355,7 +355,8 @@ impl Shared {
             match ask(&self.helper, name, scale, end.min(now + NAME_DEADLINE)) {
                 Drawn::Image(picture) => {
                     // The card has it in others if the mode changes.
-                    let colours = Palette::for_color(crate::style::text_colour());
+                    let colours =
+                        Palette::for_color(crate::style::text_colour(&crate::style::look()));
                     drawn = DecodedPicture::from_icon(&picture, &colours);
                     break;
                 }

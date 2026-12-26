@@ -1,7 +1,7 @@
 //! The Appearance page: colours, wallpaper, and where the taskbar is and how high.
 
 use icedtea_registry_schema::appearance::BAR_HEIGHTS;
-use icedtea_registry_schema::{ColorScheme, Palette};
+use icedtea_registry_schema::{ColorScheme, Palette, WallpaperSet};
 use icedtea_ui::css::value::Rgba;
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::paint::fill_paint;
@@ -10,7 +10,7 @@ use icedtea_ui::view::builders::{
     self as w, BoxExt, DrawingAreaExt, DropDownExt, EntryExt, GridExt, SpinButtonExt,
 };
 use icedtea_ui::widgets::color_dialog::ColorDialogC;
-use icedtea_ui::widgets::picture::picture_sized;
+use icedtea_ui::widgets::picture::{DecodedPicture, picture_sized};
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{ColorSlot, Msg, SettingsModel};
@@ -275,22 +275,10 @@ fn modes(m: &SettingsModel) -> View<Msg> {
     let picks = MODES.iter().enumerate().map(|(index, (scheme, name))| {
         let accent = a.palette.shown(*scheme).accent;
         let accent = hex_to_rgba(accent_in(*scheme, &accent));
-        let label = w::label(name).halign(Align::Center).class("pick-name");
-        let content = w::box_(Orientation::Vertical, [preview(*scheme, accent), label]);
-        let is_it = *scheme == a.color_scheme;
-        let pick = w::button_from(content)
-            .class("pick")
+        pick(preview(*scheme, accent), name, *scheme == a.color_scheme)
             .id(&format!("appearance_mode_{}", scheme.name()))
-            .accessible_name(&match is_it {
-                true => format!("{name}, selected"),
-                false => name.to_string(),
-            })
             .key(scheme.name())
-            .on_click(Msg::ColorSchemeSelected(index));
-        match is_it {
-            true => pick.class("chosen"),
-            false => pick,
-        }
+            .on_click(Msg::ColorSchemeSelected(index))
     });
     let picks = w::box_(Orientation::Horizontal, picks).spacing(16);
     group("Mode", [picks.halign(Align::Start).class("setting")])
@@ -505,19 +493,67 @@ fn taskbar(m: &SettingsModel) -> View<Msg> {
     )
 }
 
-/// The wallpaper: a picture of it, which it is, and what there is to do about it.
-fn wallpaper(m: &SettingsModel) -> View<Msg> {
-    let current = m.model.working.appearance.wallpaper.as_deref();
-    let path = current.map(std::path::Path::new);
-    let preview = match &m.preview {
-        Some(Ok(picture)) => picture_sized(picture, PREVIEW_W, PREVIEW_H)
-            .key("picture")
-            .id("appearance_wallpaper_preview"),
-        _ => w::box_(Orientation::Horizontal, [])
+/// The wallpapers that come with the desktop, as the page offers them.
+pub const SETS: [(WallpaperSet, &str); 3] = [
+    (WallpaperSet::Waves, "Waves"),
+    (WallpaperSet::IceCubes, "Ice cubes"),
+    (WallpaperSet::Ripples, "Ripples"),
+];
+
+/// How large the picture of one of them is.
+const SET_PREVIEW: (i32, i32) = (128, 72);
+
+/// `picture` in a box as large as it is to be, which is there without it as well.
+fn thumbnail(picture: Option<&DecodedPicture>, (width, height): (i32, i32)) -> View<Msg> {
+    let shown = match picture {
+        Some(picture) => picture_sized(picture, width, height).key("picture"),
+        None => w::box_(Orientation::Horizontal, [])
             .key("none")
             .class("no-wallpaper"),
     };
-    let preview = preview.width_request(PREVIEW_W).height_request(PREVIEW_H);
+    shown.width_request(width).height_request(height)
+}
+
+/// One of a row to choose from, which has a picture over its name.
+fn pick(picture: View<Msg>, name: &str, is_it: bool) -> View<Msg> {
+    let label = w::label(name).halign(Align::Center).class("pick-name");
+    let content = w::box_(Orientation::Vertical, [picture, label]);
+    let pick = w::button_from(content).class("pick");
+    match is_it {
+        true => pick
+            .class("chosen")
+            .accessible_name(&format!("{name}, selected")),
+        false => pick.accessible_name(name),
+    }
+}
+
+/// The wallpapers of our own, as they are in the mode that is chosen, and the one that there is
+/// marked: none if it is a picture of the user's own.
+fn sets(m: &SettingsModel) -> View<Msg> {
+    let a = &m.model.working.appearance;
+    let picks = SETS.iter().enumerate().map(|(index, (set, name))| {
+        let is_it = a.wallpaper.is_none() && a.wallpaper_set == *set;
+        pick(thumbnail(m.set_preview(*set), SET_PREVIEW), name, is_it)
+            .id(&format!("appearance_wallpaper_{}", set.name()))
+            .key(set.name())
+            .on_click(Msg::WallpaperSetSelected(index))
+    });
+    let picks = w::box_(Orientation::Horizontal, picks).spacing(8);
+    picks.halign(Align::Start).class("setting")
+}
+
+/// The wallpaper: those of our own, and what there is to do for one of the user's, with a picture
+/// of it if there is one.
+fn wallpaper(m: &SettingsModel) -> View<Msg> {
+    let current = m.model.working.appearance.wallpaper.as_deref();
+    let path = current.map(std::path::Path::new);
+    let preview = path.map(|_| {
+        let picture = m.preview.as_ref().and_then(|it| it.as_ref().ok());
+        thumbnail(picture, (PREVIEW_W, PREVIEW_H))
+            .id("appearance_wallpaper_preview")
+            .hexpand(false)
+            .valign(Align::Start)
+    });
     let error = match &m.preview {
         Some(Err(error)) if m.wallpaper_error.is_none() && path.is_some() => Some(error),
         _ => m.wallpaper_error.as_ref(),
@@ -528,9 +564,7 @@ fn wallpaper(m: &SettingsModel) -> View<Msg> {
     let status = match (error, folder) {
         (Some(error), _) => text(error).classes(&["note", "error"]),
         (None, Some(folder)) => text(&format!("In {}", folder.display())).class("note"),
-        (None, None) if m.has_default_wallpaper() => {
-            text("The desktop has it until you choose one").class("note")
-        }
+        (None, None) if m.has_set() => text("In place of these").class("note"),
         (None, None) => text("The desktop has one plain colour").class("note"),
     }
     .id("appearance_wallpaper_status");
@@ -558,22 +592,18 @@ fn wallpaper(m: &SettingsModel) -> View<Msg> {
     .spacing(8)
     .halign(Align::Start);
     let about = column([
-        text(name.as_deref().unwrap_or(match m.has_default_wallpaper() {
-            true => "The default picture",
-            false => "No wallpaper",
-        })),
+        text(name.as_deref().unwrap_or("A picture of your own")),
         status,
         crate::pages::wide_field(field),
         buttons,
     ])
     .spacing(8)
+    .key("about")
     .hexpand(true);
-    let parts = w::box_(
-        Orientation::Horizontal,
-        [preview.hexpand(false).valign(Align::Start), about],
-    );
+    let parts = preview.into_iter().chain([about]);
+    let parts = w::box_(Orientation::Horizontal, parts);
     let parts = parts.spacing(20).halign(Align::Fill).class("setting");
-    group("Wallpaper", [parts])
+    group("Wallpaper", [sets(m), parts])
 }
 
 #[cfg(test)]
@@ -621,6 +651,9 @@ mod tests {
             "appearance_background",
             "appearance_foreground",
             "appearance_accent",
+            "appearance_wallpaper_waves",
+            "appearance_wallpaper_ice-cubes",
+            "appearance_wallpaper_ripples",
             "appearance_wallpaper_entry",
             "appearance_wallpaper_browse",
             "appearance_wallpaper_clear",
