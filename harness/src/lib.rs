@@ -1338,6 +1338,8 @@ struct ClientState {
     idle_idled: bool,
     /// As `idle_idled`, for `resumed`.
     idle_resumed: bool,
+    /// How often it was, ever.
+    idle_resumes: u32,
 
     // --- keyboard shortcuts-inhibit (M8) ---
     /// Bound whenever advertised; used by [`ShortcutsInhibitClient`].
@@ -2371,7 +2373,10 @@ impl Dispatch<ext_idle_notification_v1::ExtIdleNotificationV1, ()> for ClientSta
     ) {
         match event {
             ext_idle_notification_v1::Event::Idled => state.idle_idled = true,
-            ext_idle_notification_v1::Event::Resumed => state.idle_resumed = true,
+            ext_idle_notification_v1::Event::Resumed => {
+                state.idle_resumed = true;
+                state.idle_resumes += 1;
+            }
             _ => {}
         }
     }
@@ -5736,6 +5741,18 @@ pub struct SessionLockClient {
     qh: QueueHandle<ClientState>,
     state: ClientState,
     lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
+    _end: HangsUp,
+}
+
+/// Ends a connection as it is dropped. To close it is not enough: a program that another thread of
+/// the tests is just about to start has a copy of each open socket until then, and the compositor
+/// takes the client for one that is still there.
+struct HangsUp(UnixStream);
+
+impl Drop for HangsUp {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl SessionLockClient {
@@ -5743,6 +5760,7 @@ impl SessionLockClient {
     /// `ext_session_lock_manager_v1` or a `wl_output`.
     pub fn spawn(socket: &str) -> SessionLockClient {
         let stream = UnixStream::connect(runtime_dir().join(socket)).expect("connect");
+        let end = HangsUp(stream.try_clone().expect("another handle"));
         let (conn, queue, qh, state) = bind(stream);
         assert!(
             state.session_lock_manager.is_some(),
@@ -5754,6 +5772,7 @@ impl SessionLockClient {
             qh,
             state,
             lock: None,
+            _end: end,
         }
     }
 
@@ -6368,6 +6387,12 @@ impl IdleNotifyClient {
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    /// How often this client was told that somebody is there again, after one roundtrip.
+    pub fn resumes(&mut self) -> u32 {
+        let _ = self.queue.roundtrip(&mut self.state);
+        self.state.idle_resumes
     }
 
     /// Whether `resumed` arrives within so many milliseconds.

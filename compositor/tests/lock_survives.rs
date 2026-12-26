@@ -15,8 +15,8 @@ use icedtea_bus::Connection;
 use icedtea_compositor::lock::ContextSocket;
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, LockScreenState};
 use icedtea_harness::{
-    CapturedFrame, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
-    SessionLockClient, VirtualKeyboardClient, advertised_globals, runtime_dir,
+    CapturedFrame, IdleNotifyClient, OutputChange, OutputManagerClient, OutputPowerClient,
+    ScreencopyClient, SessionLockClient, VirtualKeyboardClient, advertised_globals, runtime_dir,
 };
 
 const ABSENT: u8 = LockScreenState::Absent as u8;
@@ -1551,5 +1551,67 @@ fn sleep_without_the_session_daemon(has_settings: bool) {
         (is_held() == Some(true)).then_some(())
     });
     let locker = locked_by_a_locker(&session);
+    unlock(&session, locker);
+}
+
+/// Whoever is about to start a program has all sockets of this one for a moment.
+// Mutation check: only close the connection of a locker that is dropped.
+#[test]
+fn a_locker_that_is_dropped_is_gone_at_once() {
+    use std::os::unix::process::CommandExt as _;
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, _) = session.start_with_outputs(1);
+    let locker = locked_by_a_locker(&session);
+    let (tell, is_forked) = std::io::pipe()
+        .map(|(reader, writer)| (writer, reader))
+        .expect("a pipe");
+    let start = std::thread::spawn(move || {
+        let mut command = Command::new("true");
+        // SAFETY: it writes and sleeps, and nothing else.
+        unsafe {
+            command.pre_exec(move || {
+                rustix::io::write(&tell, b"x")?;
+                std::thread::sleep(Duration::from_secs(1));
+                Ok(())
+            });
+        }
+        command.status().expect("true")
+    });
+    rustix::io::read(&is_forked, &mut [0; 1]).expect("the other program");
+    drop(locker);
+    let locker = locked_by_a_locker(&session);
+    unlock(&session, locker);
+    assert!(start.join().expect("the other thread").success());
+}
+
+/// What turns the screen off after a while waits for somebody to be there again to turn it on.
+#[test]
+fn a_dark_screen_wakes_at_the_first_key() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start_with_outputs(2);
+    let mut keyboard = session.keyboard();
+    let locker = locked_by_a_locker(&session);
+    let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-2");
+    let is_on = || {
+        let outputs = OutputManagerClient::outputs(&socket);
+        outputs.iter().all(|output| output.enabled)
+    };
+    // The second time, somebody was there just before.
+    for _ in 0..2 {
+        let mut idle = IdleNotifyClient::spawn(&socket);
+        idle.notification(50);
+        assert!(idle.wait_idled());
+        power.set(false);
+        assert!(!is_on());
+        keyboard.key_press(30);
+        keyboard.pump();
+        assert!(idle.resumed_within(1000), "it stays dark");
+        power.set(true);
+        assert!(is_on());
+    }
     unlock(&session, locker);
 }

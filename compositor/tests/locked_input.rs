@@ -5,6 +5,8 @@
 #[path = "support/binary.rs"]
 mod binary;
 
+use std::time::Duration;
+
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_compositor::lock::{ContextSocket, open_locker_socket};
 use icedtea_harness::{
@@ -156,6 +158,38 @@ fn a_program_is_not_the_user_coming_back() {
     }
 }
 
+/// Any program may ask to be told as soon as nobody has typed for a moment, and would be told of
+/// each key of the password by that.
+#[test]
+fn a_program_does_not_count_the_keys_of_a_password() {
+    let comp = Compositor::spawn();
+    let lockers = lockers(&comp);
+    let mut keyboard = VirtualKeyboardClient::spawn(path_of(&lockers));
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    idle.notification(5);
+    assert!(idle.wait_idled());
+    let mut told_of_8 = || {
+        let before = idle.resumes();
+        for _ in 0..8 {
+            keyboard.key_press(KEY_A);
+            keyboard.pump();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        idle.resumes() - before
+    };
+    let before = told_of_8();
+    // A computer that is busy may run two of them into one.
+    assert!(before > 4, "the control: it does so before: {before}");
+    let mut locker = locked(&comp);
+    let typed = locker.key_events();
+    assert_eq!(told_of_8(), 1);
+    assert_eq!(
+        locker.key_events() - typed,
+        16,
+        "the lock screen hears of all"
+    );
+}
+
 /// A film that goes on behind the lock screen would keep the screen on for good.
 #[test]
 fn a_window_does_not_keep_a_locked_screen_on() {
@@ -280,7 +314,7 @@ fn no_call_takes_the_keys_from_the_lock_screen() {
 /// there for a reason.
 #[test]
 fn nothing_else_is_offered() {
-    const KNOWN: [&str; 37] = [
+    const KNOWN: [&str; 36] = [
         "ext_idle_notifier_v1",
         "ext_session_lock_manager_v1",
         "wl_compositor",
@@ -299,7 +333,6 @@ fn nothing_else_is_offered() {
         "wp_viewporter",
         "xdg_activation_v1",
         "xdg_wm_base",
-        "xwayland_shell_v1",
         "zwlr_data_control_manager_v1",
         "zwlr_gamma_control_manager_v1",
         "zwlr_layer_shell_v1",
@@ -340,6 +373,8 @@ fn nothing_else_is_offered() {
     let mut offered = advertised_globals(&socket);
     offered.sort();
     offered.dedup();
+    // This is Xwayland's, which others may start at the same moment and keep from starting here.
+    offered.retain(|name| name != "xwayland_shell_v1");
     assert_eq!(offered, KNOWN);
     drop(compositor);
 }
