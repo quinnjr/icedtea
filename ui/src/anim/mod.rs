@@ -202,6 +202,11 @@ impl AnimationState {
         self.animations.len()
     }
 
+    /// Be at the end of every transition. Animations go on.
+    pub fn end_transitions(&mut self) {
+        self.transitions.clear();
+    }
+
     /// Take a new computed style.
     ///
     /// `old` is the style this node had before the change; `None` means this
@@ -284,8 +289,11 @@ impl AnimationState {
             }
             let after = new.raw(*prop);
             let Some(index) = self.transitions.iter().position(|t| t.prop == *prop) else {
-                // No transition running: start one if the value changed.
-                if old.raw(*prop) != after {
+                // No transition running: start one if the value changed, and it takes any time
+                // (§3.1 step 1). One of no length would still have the old value in a frame of
+                // a moment before, which is what a frame is: its time is read before the
+                // restyle's. `all 0s` is the initial value, so that is every node.
+                if combined_ms(spec) > 0.0 && old.raw(*prop) != after {
                     self.transitions.push(Transition::start(
                         *prop,
                         old.raw(*prop).clone(),
@@ -302,12 +310,10 @@ impl AnimationState {
                 continue;
             }
             let current = self.transitions[index].value_at(now_ms);
-            if &current == after {
-                // Already there: cancel (§3.1 step 1).
+            if &current == after || combined_ms(spec) <= 0.0 {
+                // Already there, or to be at once: cancel (§3.1 steps 2 and 3).
                 self.transitions.remove(index);
-            } else if &self.transitions[index].reversing_adjusted_start == after
-                && combined_ms(spec) > 0.0
-            {
+            } else if &self.transitions[index].reversing_adjusted_start == after {
                 // Going back where it came from: shorten proportionally
                 // (§3.1 step 3) so an interrupted hover-out returns in the
                 // time it had actually spent leaving.
@@ -684,29 +690,33 @@ button:hover { animation-name: none; }
         assert!(state.sample(Duration::from_millis(200)).is_empty());
     }
 
-    // Mutation check: gate transition construction behind
-    // `combined_ms(spec) > 0.0` and `transition_count` reports 0 here --
-    // the contract asks for the transition to be *constructed* and complete
-    // instantly, not special-cased away.
+    /// `transition: all 0s` is the initial value. A frame reads its time before it restyles, so
+    /// what began then would have the old value in it.
+    // Mutation checks: start one of no length; let one that runs go on to a new end when it is to
+    // take no time any more.
     #[test]
-    fn a_zero_duration_transition_is_constructed_and_completes_at_once() {
+    fn a_change_that_takes_no_time_is_there_at_once() {
         let css = "\
 window { background-color: rgb(255 255 255); }
-button { opacity: 1; transition: opacity 0s linear; }
-button:hover { opacity: 0; }
+button { opacity: 1; }
+button:hover { opacity: 0.5; transition: opacity 200ms linear; }
+button:active { opacity: 0; transition: opacity 0s linear; }
 ";
         let sheet = CompiledSheet::compile(css);
         let normal = style_of(&sheet, PseudoStates::default());
         let hover = style_of(&sheet, PseudoStates::HOVER);
+        let active = style_of(&sheet, PseudoStates::ACTIVE);
+        let at = Duration::from_millis;
         let mut state = AnimationState::new();
-        state.restyle(None, &normal, Duration::ZERO, &sheet);
-        state.restyle(Some(&normal), &hover, Duration::ZERO, &sheet);
-        assert_eq!(state.transition_count(), 1, "it is constructed");
-        assert!(
-            state.sample(Duration::ZERO).is_empty(),
-            "and finished on the frame it was created"
-        );
-        assert!(!state.is_active(Duration::ZERO));
+        state.restyle(None, &hover, at(0), &sheet);
+        state.restyle(Some(&hover), &normal, at(100), &sheet);
+        assert!(state.sample(at(99)).is_empty());
+        assert!(!state.is_active(at(99)));
+
+        state.restyle(Some(&normal), &hover, at(200), &sheet);
+        assert_eq!(number(&state.sample(at(300)), Prop::Opacity), Some(0.75));
+        state.restyle(Some(&hover), &active, at(301), &sheet);
+        assert!(state.sample(at(300)).is_empty());
     }
 
     // Mutation check: start interpolating at the style change instead of at
