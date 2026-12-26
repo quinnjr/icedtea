@@ -263,9 +263,15 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
 
 fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
     let themes = &m.model.working.themes;
-    let (found, is_current) = m.themes_found();
+    let answer = m.themes_found();
+    let found = answer.map(|answer| &*answer.found);
     let is_known = found.is_some();
-    let current = found.filter(|_| is_current);
+    // Each picture stays while it is of what is chosen, or the page would jump at every look.
+    let scheme = m.model.working.appearance.color_scheme;
+    let of_gtk = answer.filter(|it| it.wanted.themes.gtk == themes.gtk);
+    let of_gtk = of_gtk.filter(|it| it.wanted.scheme == scheme);
+    let of_icons = answer.filter(|it| it.wanted.themes.icons == themes.icons);
+    let of_cursor = answer.filter(|it| it.wanted.themes.cursor == themes.cursor);
     let of = |all: fn(&Found) -> Vec<(String, String)>| found.map(all).unwrap_or_default();
 
     let gtk = list(
@@ -277,8 +283,8 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
         Edit::Gtk,
     );
     let colours = match themes.gtk {
-        None => Some(own_colours(m.model.working.appearance.color_scheme)),
-        Some(_) => current.and_then(|found| found.colours),
+        None => Some(own_colours(scheme)),
+        Some(_) => of_gtk.and_then(|it| it.found.colours),
     };
     let gtk = pictured("GTK theme", gtk, colours.map(gtk_picture));
     let font = list(
@@ -302,7 +308,7 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
         .sensitive(themes.font.is_some())
         .on_value_changed(|size| Msg::Themed(Edit::FontSize(size)));
     let mut reaches = vec![REACHES.to_string()];
-    if let Some(gtk) = current.and_then(|it| it.missing_in_flatpak.as_ref()) {
+    if let Some(gtk) = of_gtk.and_then(|it| it.found.missing_in_flatpak.as_ref()) {
         reaches.push(format!(
             "Flatpak programs can't see it. They need it as a Flatpak too: \
              org.gtk.Gtk3theme.{}, if there is one.",
@@ -333,16 +339,14 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
         is_known,
         Edit::Icons,
     );
-    let samples = current
-        .filter(|found| !found.icons.is_empty())
-        .map(|found| {
-            let icons = found.icons.iter().enumerate().map(|(index, file)| {
-                let icon = image_named("image-missing").file(file);
-                icon.pixel_size(ICON_PX as i32).key(index)
-            });
-            let icons = w::box_(Orientation::Horizontal, icons).spacing(10);
-            icons.halign(Align::Start).id("themes_icons_picture")
+    let samples = of_icons.filter(|it| !it.found.icons.is_empty()).map(|it| {
+        let icons = it.found.icons.iter().enumerate().map(|(index, file)| {
+            let icon = image_named("image-missing").file(file);
+            icon.pixel_size(ICON_PX as i32).key(index)
         });
+        let icons = w::box_(Orientation::Horizontal, icons).spacing(10);
+        icons.halign(Align::Start).id("themes_icons_picture")
+    });
     let icons = pictured("Icon theme", icons, samples);
     let icons = row(
         m.is_narrow,
@@ -360,8 +364,8 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
         Edit::Cursor,
     );
     let size = themes.cursor_size.unwrap_or(DEFAULT_CURSOR_SIZE);
-    let picture = current
-        .and_then(|found| found.pointer.as_ref())
+    let picture = of_cursor
+        .and_then(|it| it.found.pointer.as_ref())
         .map(|pointer| {
             // It is no larger than it was drawn, as it would not be on the screen.
             let side = i32::try_from(size.max(DEFAULT_CURSOR_SIZE)).unwrap_or(i32::MAX);
@@ -635,6 +639,32 @@ mod tests {
         assert!(find::by_id(&view(&m), "themes_gtk").is_none());
         go(&mut m, Msg::PageSelected(PageId::Themes.index()));
         assert_eq!(asked(&workers).len(), 1, "something may be installed since");
+    }
+
+    /// Another size of the pointer, or another visit, leaves the page as high as it was: what is
+    /// further down would else be somewhere else by the time that it is clicked.
+    // Mutation checks: show a picture only once all is looked for again; show that of another.
+    #[test]
+    fn a_picture_stays_while_it_is_of_what_is_chosen() {
+        let pixels = icedtea_contract::Pixels::new(1, 1, vec![255; 4]).expect("a pixel");
+        let found = Found {
+            pointer: icedtea_ui::widgets::picture::DecodedPicture::from_pixels(pixels, 1),
+            icons: vec!["folder.png".into()],
+            ..installed()
+        };
+        let (mut m, workers) = page(found);
+        let shows = |m: &SettingsModel| {
+            ["themes_icons_picture", "themes_cursor_picture"]
+                .map(|id| find::by_id(&view(m), id).is_some())
+        };
+        go(&mut m, Msg::Themed(Edit::CursorSize(Some(48))));
+        assert_eq!(asked(&workers).len(), 1);
+        assert_eq!(shows(&m), [true; 2]);
+        go(&mut m, Msg::PageSelected(PageId::Displays.index()));
+        go(&mut m, Msg::PageSelected(PageId::Themes.index()));
+        assert_eq!(shows(&m), [true; 2]);
+        go(&mut m, Msg::Themed(Edit::Cursor(Some("Bibata".into()))));
+        assert_eq!(shows(&m), [true, false]);
     }
 
     #[test]

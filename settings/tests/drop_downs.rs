@@ -51,7 +51,7 @@ fn with_themes(names: &[&str]) -> tempfile::TempDir {
     }
     // SAFETY: each test has a process of its own, and there is no other thread yet.
     unsafe {
-        for key in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS"] {
+        for key in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XCURSOR_PATH"] {
             std::env::set_var(key, dir.path());
         }
     }
