@@ -764,6 +764,33 @@ fn a_logout_that_nobody_knows_of_is_lost() {
     assert_eq!(desktop.shown(), ["Could not log out"]);
 }
 
+/// The daemon looks at what the last one left each time that the screen says how it is. That is no
+/// earlier request, and nothing that keeps the user from leaving.
+// Mutation checks: take it for one; do not wait for it.
+#[test]
+fn a_logout_is_asked_for_while_the_daemon_reads_of_the_last_one() {
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    let name = COMPOSITOR_BUS_NAME;
+    desktop.served.release_name(name).expect("it goes");
+    let (asked, is_asked) = std::sync::mpsc::channel();
+    let _compositor = compositor(&desktop, EndsToo(Ends(Mutex::new(asked))));
+    let word = desktop.runtime_dir.path().join("icedtea-session-Quit.lock");
+    let word = std::fs::File::create(word).expect("its file");
+    word.lock_shared().expect("nobody has it");
+    let mut ask = desktop.ask("logout").spawn().expect("run it");
+    // Long enough for it to have asked, or to have given up.
+    let asks = is_asked.recv_timeout(Duration::from_millis(500));
+    assert!(asks.is_err(), "it takes the word from who reads it");
+    assert!(ask.try_wait().expect("its state").is_none(), "it gave up");
+    word.unlock().expect("it is read");
+    let asks = is_asked.recv_timeout(Duration::from_secs(20));
+    asks.expect("it asks");
+    let _ = ask.kill();
+    let _ = ask.wait();
+}
+
 /// Nothing can be written, as when the disk of the runtime directory is full. That is no reason
 /// to keep the user from leaving.
 // Mutation check: give up when no word can be left.

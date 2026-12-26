@@ -392,4 +392,42 @@ mod tests {
         assert_eq!(corner(1), of(ColorScheme::Dark));
         assert_eq!(corner(2), of(ColorScheme::Light));
     }
+
+    /// It has it at once and whole, on each page: no frame has something of both modes.
+    // Mutation check: leave out `Animations::sheet_changed`.
+    #[test]
+    fn every_page_changes_mode_in_one_frame() {
+        use icedtea_ui::view::Cmd;
+        for page in crate::pages::PageId::ALL {
+            let (mut m, _workers) = crate::app::tests::test_model();
+            m.page = page;
+            let settle = || (0..4).map(|_| ScriptStep::Advance(std::time::Duration::from_secs(1)));
+            let script = settle().chain([
+                ScriptStep::Capture,
+                ScriptStep::CaptureOf(Msg::ColorPickerClosed),
+            ]);
+            let script = script.chain(settle()).chain([ScriptStep::Capture]);
+            let frames = App::new(
+                m,
+                |m: &mut SettingsModel, msg| {
+                    if matches!(msg, Msg::ColorPickerClosed) {
+                        m.model.saved.appearance.color_scheme = ColorScheme::Light;
+                        m.model.working.appearance.color_scheme = ColorScheme::Light;
+                        return Cmd::None;
+                    }
+                    update(m, msg)
+                },
+                view,
+            )
+            .with_sheet_from(following())
+            .run_offscreen(
+                (720, 540),
+                Rc::new(icedtea_ui::anim::ManualClock::ticking()),
+                script.collect(),
+            )
+            .expect("it runs");
+            assert!(frames.differing(0, 2) > 720 * 540 / 2, "{page:?}");
+            assert_eq!(frames.differing(1, 2), 0, "{page:?}");
+        }
+    }
 }

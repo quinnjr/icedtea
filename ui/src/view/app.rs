@@ -437,6 +437,9 @@ pub enum ScriptStep<Msg> {
     Message(Msg),
     /// Render and keep the resulting RGBA frame.
     Capture,
+    /// Inject a message and keep the very frame it leads to. `Message` and then `Capture` has
+    /// the one after that.
+    CaptureOf(Msg),
 }
 
 impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
@@ -446,6 +449,7 @@ impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
             ScriptStep::Advance(d) => f.debug_tuple("Advance").field(d).finish(),
             ScriptStep::Message(m) => f.debug_tuple("Message").field(m).finish(),
             ScriptStep::Capture => f.write_str("Capture"),
+            ScriptStep::CaptureOf(m) => f.debug_tuple("CaptureOf").field(m).finish(),
         }
     }
 }
@@ -500,6 +504,20 @@ impl Frames {
         let offset = ((y as usize) * (w as usize) + (x as usize)) * 4;
         let bytes = buffer.get(offset..offset + 4)?;
         Some((bytes[0], bytes[1], bytes[2], bytes[3]))
+    }
+
+    /// How many pixels are not the same in two of the frames.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such frame.
+    #[must_use]
+    pub fn differing(&self, one: usize, other: usize) -> usize {
+        let pixels = |frame: usize| self.frames[frame].as_chunks::<4>().0.iter();
+        pixels(one)
+            .zip(pixels(other))
+            .filter(|(a, b)| a != b)
+            .count()
     }
 }
 
@@ -1408,6 +1426,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let mut capture = false;
             match step {
                 ScriptStep::Capture => capture = true,
+                ScriptStep::CaptureOf(msg) => {
+                    capture = true;
+                    rt.queue.push_back(msg);
+                }
                 ScriptStep::Message(msg) => rt.queue.push_back(msg),
                 ScriptStep::Event(ev) => {
                     rt.tip.on_input(&ev);
@@ -3247,6 +3269,10 @@ fn drain<M: 'static, Msg: Clone + 'static>(
             if !Rc::ptr_eq(sheet, &next) {
                 *sheet = next;
                 rt.tip.sheet_changed();
+                rt.anims.sheet_changed();
+                for popup in &mut rt.popups {
+                    popup.anims.sheet_changed();
+                }
             }
         }
         rt.tab_from = app.tab_hook.and_then(|from| from(&app.model));
