@@ -442,7 +442,20 @@ then nothing of it is touched, and all is as in 7.
   These dirs are not trusted. A name has no slash, no dot in front and no
   control characters; of names, themes and bytes so many are read and no more;
   what is no file is not opened, so a pipe holds up nothing. Settings looks on a
-  thread of its own, one look at a time, whenever the page is opened.
+  thread of its own, one look at a time, whenever the page is opened. Until the
+  first is done the lists are off and the page says that it is looking: rows
+  that change under the pointer lost the first click.
+- **Adwaita** is in each list as well, as whoever has another one in GNOME's
+  settings could not have it otherwise: "Default" gives back what is set there.
+  For icons and the pointer it has to be installed, and counts though its
+  `index.theme` hides it. GTK has its own without a file. It goes with the mode
+  and is not to be had in light only, which GTK 4 would not follow.
+- **The picture** of a GTK theme is painted from the colours that its sheet and
+  what that imports define, 16 sheets and 2 MiB at most. Many a sheet, as Arc's,
+  is nothing but an import from `gtk.gresource`, which `icons/src/resource.rs`
+  reads: no more than a table of offsets, each of them checked, in safe code,
+  and zlib with an end to what it may give. That needs no helper. Where there
+  are no such colours it says "No preview".
 - **Where the pointers are.** libXcursor, libwayland-cursor and wlroots each
   have a list of their own, without `$XDG_DATA_DIRS`. So the compositor sets
   `XCURSOR_PATH` at its start, for itself and what it starts: the dirs of the

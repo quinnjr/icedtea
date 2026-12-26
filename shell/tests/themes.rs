@@ -184,7 +184,8 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
 
 /// The user's own values outlive the shell: a choice may be taken back while it is not there.
 // Mutation checks: keep them in memory alone; keep what is ours as what they had; leave out the
-// values from between two choices; give a theme of theirs up for the mode's.
+// values from between two choices; give a theme of theirs up for the mode's; take a chosen
+// Adwaita for no choice.
 #[test]
 fn what_the_user_had_is_back_after_a_choice() {
     let Some(bus) = private_bus::spawn() else {
@@ -227,6 +228,11 @@ fn what_the_user_had_is_back_after_a_choice() {
     let _third = tell(Some("Arc"), Some("Pretty"), ColorScheme::Dark);
     is("gtk-theme", "'Arc-Dark'");
     is("icon-theme", "'Pretty'");
+    // GTK's own theme can be chosen over theirs, and goes with the mode.
+    let _fourth = tell(Some("Adwaita"), Some("Pretty"), ColorScheme::Light);
+    is("gtk-theme", "'Adwaita'");
+    let _fifth = tell(Some("Adwaita"), Some("Pretty"), ColorScheme::Dark);
+    is("gtk-theme", "'Adwaita-dark'");
     let _last = tell(None, None, ColorScheme::Dark);
     is("gtk-theme", "'Own'");
     is("icon-theme", "'Newer'");

@@ -58,6 +58,20 @@ fn with_themes(names: &[&str]) -> tempfile::TempDir {
     dir
 }
 
+fn is_found(driver: &SettingsDriver) -> bool {
+    let lines = driver.lines();
+    lines.iter().any(|line| line.starts_with("msg ThemesFound"))
+}
+
+/// Wait until the settings know what is installed. The lists on the page are off before.
+fn wait_found(driver: &SettingsDriver) {
+    let started = Instant::now();
+    while !is_found(driver) {
+        assert!(started.elapsed() < REACT * 4, "nothing is found");
+        std::thread::sleep(POLL);
+    }
+}
+
 /// Scroll until all of the button is in the window, and say where it is then.
 fn scroll_to(driver: &mut SettingsDriver, id: &str) -> Alloc {
     let root = driver.alloc("root");
@@ -171,7 +185,7 @@ fn every_row(size: (i32, i32), scale: f64) -> [bool; 4] {
             "themes",
             "themes_gtk",
             "themes.gtk",
-            &["none", "Arc", "Arc-Dark", "Old"],
+            &["none", "Adwaita", "Arc", "Arc-Dark", "Old"],
         ),
         (
             "themes",
@@ -182,6 +196,9 @@ fn every_row(size: (i32, i32), scale: f64) -> [bool; 4] {
     ]
     .map(|(page, id, state, rows)| {
         let mut driver = open(page, size, scale, 1);
+        if page == "themes" {
+            wait_found(&driver);
+        }
         let (chosen, is_above) = click_all(&mut driver, id, state);
         let what = format!("{id} at {size:?} {scale}, above: {is_above}");
         assert_all(chosen, rows, &what);
@@ -232,4 +249,56 @@ fn every_screen_and_place_can_be_clicked() {
         all.dedup();
         assert!(all.len() >= least, "{id}: {all:?}");
     }
+}
+
+/// Before it is known what is installed the lists are off: they would get other rows under the
+/// pointer, and the first click would be lost. After it the first click counts.
+// Mutation check: have the lists on from the start.
+#[test]
+fn no_list_opens_before_all_is_found() {
+    let home = with_themes(&["Arc", "Old"]);
+    // Links through links, which take a while to follow: the look is not done when the page is there.
+    let links = home.path().join("links");
+    std::fs::create_dir_all(links.join("l0")).expect("a directory");
+    let link = |to: &str, from: std::path::PathBuf| {
+        std::os::unix::fs::symlink(to, from).expect("a link");
+    };
+    for i in 1..37 {
+        link(&format!("l{}", i - 1), links.join(format!("l{i}")));
+    }
+    let mut dirs = vec![home.path().to_owned()];
+    for i in 0..8 {
+        let dir = home.path().join(format!("more{i}"));
+        std::fs::create_dir_all(dir.join("themes")).expect("a directory");
+        for j in 0..4000 {
+            link("../../links/l36", dir.join(format!("themes/{j}")));
+        }
+        dirs.push(dir);
+    }
+    let dirs = std::env::join_paths(dirs).expect("no colon in them");
+    // SAFETY: the test has a process of its own, and there is no other thread yet.
+    unsafe {
+        std::env::set_var("XDG_DATA_DIRS", dirs);
+    }
+
+    let mut driver = open("themes", (1280, 800), 1.0, 1);
+    let click = |driver: &mut SettingsDriver| {
+        let button = driver.at_rest("themes_gtk");
+        driver.click(button.x + button.w / 2, button.y + button.h / 2);
+    };
+    click(&mut driver);
+    std::thread::sleep(HELD);
+    assert!(!is_found(&driver), "too soon to prove anything");
+    assert!(!driver.is_shown("themes_gtk_list"));
+
+    wait_found(&driver);
+    click(&mut driver);
+    driver.wait_shown("themes_gtk_list", true);
+    let list = driver.at_rest("themes_gtk_list");
+    // The third of four.
+    let (x, y) = (list.x + list.w / 3, list.y + list.h * 5 / 8);
+    driver.press(x, y);
+    std::thread::sleep(HELD);
+    driver.release(x, y);
+    assert!(driver.wait_state("themes.gtk", "Arc", REACT));
 }

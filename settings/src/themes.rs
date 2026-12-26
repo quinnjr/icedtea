@@ -7,7 +7,7 @@ use std::sync::Arc;
 use icedtea_contract::Pixels;
 use icedtea_registry_schema::themes::DEFAULT_CURSOR_SIZE;
 use icedtea_registry_schema::{ColorScheme, Themes};
-use icedtea_ui::icons::installed::{Colours, Installed, ThemeDirs, is_theme_name};
+use icedtea_ui::icons::installed::{Colours, Installed, OWN_THEME, ThemeDirs, is_theme_name};
 use icedtea_ui::widgets::picture::DecodedPicture;
 
 /// How large the icons in the picture of an icon theme are, in px.
@@ -93,7 +93,10 @@ fn look_in(dirs: &ThemeDirs, flatpak: &[PathBuf], wanted: &Wanted) -> Found {
         colours: gtk.as_deref().and_then(|gtk| dirs.colours(gtk)),
         icons: icons.unwrap_or_default(),
         pointer,
-        missing_in_flatpak: gtk.filter(|gtk| is_missing_in(flatpak, gtk)),
+        // GTK has its own wherever it is.
+        missing_in_flatpak: gtk
+            .filter(|_| wanted.themes.gtk.as_deref() != Some(OWN_THEME))
+            .filter(|gtk| is_missing_in(flatpak, gtk)),
     }
 }
 

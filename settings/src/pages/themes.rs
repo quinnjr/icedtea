@@ -6,7 +6,7 @@
 use icedtea_registry_schema::ColorScheme;
 use icedtea_registry_schema::themes::{CURSOR_SIZES, DEFAULT_CURSOR_SIZE, FONT_SIZES};
 use icedtea_ui::css::value::Rgba;
-use icedtea_ui::icons::installed::{Colours, GtkTheme, Named};
+use icedtea_ui::icons::installed::{Colours, GtkTheme, Named, OWN_THEME};
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::paint::fill_paint;
 use icedtea_ui::view::View;
@@ -27,6 +27,12 @@ pub const REACHES: &str = "Programs made with GTK 3 or GTK 4 follow the theme. T
 /// What there is to say where no GTK theme is installed.
 const NONE_INSTALLED: &str = "No others are installed. They go in ~/.local/share/themes, or come \
                               as packages of your distribution";
+
+/// The same before it is known what there is.
+const LOOKING: &str = "Looking for what is installed…";
+
+/// What there is to say of GTK's own theme.
+const OWN: &str = "Light or dark as the mode is";
 
 /// The same where none is chosen.
 const NOT_CHOSEN: &str = "Adwaita, light or dark as the mode is, if no other program has set a \
@@ -136,6 +142,7 @@ fn list(
 fn gtk_names(all: &[GtkTheme]) -> Vec<(String, String)> {
     let of = |theme: &GtkTheme| {
         let name = match theme.dark_one(all) {
+            None if theme.name == OWN_THEME => format!("{OWN_THEME}, light and dark"),
             Some(_) => format!("{}, light and dark", short(&theme.name, LONGEST_BEFORE)),
             None => short(&theme.name, LONGEST),
         };
@@ -160,15 +167,19 @@ fn names(all: &[Named]) -> Vec<(String, String)> {
 /// What there is to say of the GTK theme that is chosen.
 fn gtk_note(m: &SettingsModel, found: Option<&Found>) -> String {
     let Some(found) = found else {
-        return String::new();
+        let is_coming = m.workers.fs_available();
+        return if is_coming { LOOKING } else { "" }.to_string();
     };
     let all = &found.installed.gtk;
     let Some(chosen) = &m.model.working.themes.gtk else {
-        return match all.is_empty() {
+        return match all.iter().all(|theme| theme.name == OWN_THEME) {
             true => NONE_INSTALLED.to_string(),
             false => NOT_CHOSEN.to_string(),
         };
     };
+    if chosen == OWN_THEME {
+        return OWN.to_string();
+    }
     let Some(theme) = all.iter().find(|theme| theme.name == *chosen) else {
         return format!("It is gone. {NOT_CHOSEN}");
     };
@@ -265,6 +276,8 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
     let answer = m.themes_found();
     let found = answer.map(|answer| &*answer.found);
     let is_known = found.is_some();
+    // Not before the lists are whole: they would change, and the page move, under the pointer.
+    let is_ready = is_known || !m.workers.fs_available();
     // Each picture stays while it is of what is chosen, or the page would jump at every look.
     let scheme = m.model.working.appearance.color_scheme;
     let of_gtk = answer.filter(|it| it.wanted.themes.gtk == themes.gtk);
@@ -275,17 +288,28 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
 
     let gtk = list(
         "themes_gtk",
-        "Follow the mode",
+        "Default",
         of(|found| gtk_names(&found.installed.gtk)),
         themes.gtk.as_deref(),
         is_known,
         Edit::Gtk,
     );
-    let colours = match themes.gtk {
-        None => Some(own_colours(scheme)),
-        Some(_) => of_gtk.and_then(|it| it.found.colours),
+    let picture = match themes.gtk.as_deref() {
+        None | Some(OWN_THEME) => Some(gtk_picture(own_colours(scheme))),
+        Some(name) => of_gtk.and_then(|it| {
+            let is_there = it
+                .found
+                .installed
+                .gtk
+                .iter()
+                .any(|theme| theme.name == name);
+            // Of one that is gone there is enough said.
+            let none = || text("No preview").class("note").id("themes_gtk_no_picture");
+            let picture = it.found.colours.map(gtk_picture);
+            picture.or_else(|| is_there.then(none))
+        }),
     };
-    let gtk = pictured("GTK theme", gtk, colours.map(gtk_picture));
+    let gtk = pictured("GTK theme", gtk.sensitive(is_ready), picture);
     let font = list(
         "themes_font",
         "Default",
@@ -299,12 +323,13 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
         themes.font.as_deref(),
         is_known,
         Edit::Font,
-    );
+    )
+    .sensitive(is_ready);
     let (least, most) = FONT_SIZES.into_inner();
     let font_size = w::spin_button(f64::from(themes.font_size), least.into(), most.into())
         .step(1.0)
         .id("themes_font_size")
-        .sensitive(themes.font.is_some())
+        .sensitive(is_ready && themes.font.is_some())
         .on_value_changed(|size| Msg::Themed(Edit::FontSize(size)));
     let mut reaches = vec![REACHES.to_string()];
     if let Some(gtk) = of_gtk.and_then(|it| it.found.missing_in_flatpak.as_ref()) {
@@ -346,7 +371,7 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
         let icons = w::box_(Orientation::Horizontal, icons).spacing(10);
         icons.halign(Align::Start).id("themes_icons_picture")
     });
-    let icons = pictured("Icon theme", icons, samples);
+    let icons = pictured("Icon theme", icons.sensitive(is_ready), samples);
     let icons = row(
         m.is_narrow,
         "Icon theme",
@@ -371,7 +396,7 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
             let picture = picture_sized(pointer, side, side);
             picture.halign(Align::Start).id("themes_cursor_picture")
         });
-    let cursor = pictured("Pointer theme", cursor, picture);
+    let cursor = pictured("Pointer theme", cursor.sensitive(is_ready), picture);
     let pointer_note = text(POINTER_REACHES)
         .class("note")
         .id("themes_pointer_reaches");
@@ -383,7 +408,7 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
                 m.is_narrow,
                 "Pointer size",
                 "In pixels",
-                sizes(themes.cursor_size),
+                sizes(themes.cursor_size).sensitive(is_ready),
             ),
             pointer_note.key("reaches"),
         ],
@@ -442,6 +467,7 @@ mod tests {
         Found {
             installed: Installed {
                 gtk: vec![
+                    gtk("Adwaita", true, true),
                     gtk("Arc", true, true),
                     gtk("Arc-Dark", true, true),
                     gtk("Old", true, false),
@@ -515,7 +541,13 @@ mod tests {
         for (id, listed) in [
             (
                 "themes_gtk",
-                &["Follow the mode", "Arc, light and dark", "Arc-Dark", "Old"][..],
+                &[
+                    "Default",
+                    "Adwaita, light and dark",
+                    "Arc, light and dark",
+                    "Arc-Dark",
+                    "Old",
+                ][..],
             ),
             ("themes_icons", &["Default", "Papirus", "a", "b"]),
             ("themes_cursor", &["Default", "Bibata Modern"]),
@@ -567,18 +599,39 @@ mod tests {
     }
 
     /// What was chosen and is gone stays chosen, and is said to be gone; not so before it is
-    /// known what there is.
-    // Mutation checks: say so at once; choose what there is instead.
+    /// known what there is, and until then nothing can be chosen.
+    // Mutation checks: say so at once; have any of the controls on; choose what there is instead.
     #[test]
     fn a_theme_that_is_gone_is_listed_as_such() {
         let (mut m, workers) = test_model();
         m.model.working.themes.gtk = Some("Gone".into());
         m.model.working.themes.cursor_size = Some(40);
         go(&mut m, Msg::PageSelected(PageId::Themes.index()));
-        assert_eq!(rows(&m, "themes_gtk").0, ["Follow the mode", "Gone"]);
+        assert_eq!(rows(&m, "themes_gtk").0, ["Default", "Gone"]);
+        assert!(text_of(&m).contains(LOOKING));
+        let is_off = |m: &SettingsModel, id: &str| {
+            let page = view(m);
+            let control = find::by_id(&page, id).expect("it is there");
+            !control.props.bool(PropName::Sensitive, true)
+        };
+        let controls = [
+            "themes_gtk",
+            "themes_font",
+            "themes_font_size",
+            "themes_icons",
+            "themes_cursor",
+            "themes_cursor_size",
+        ];
+        for id in controls {
+            assert!(is_off(&m, id), "{id} is on before its list is whole");
+        }
         answer(&mut m, &workers, installed());
+        assert!(!text_of(&m).contains(LOOKING));
+        let off = controls.iter().filter(|id| is_off(&m, id));
+        // There is no font to be larger.
+        assert_eq!(off.collect::<Vec<_>>(), [&"themes_font_size"]);
         let (names, at) = rows(&m, "themes_gtk");
-        assert_eq!((&*names[4], at), ("Gone (not installed)", 4));
+        assert_eq!((&*names[5], at), ("Gone (not installed)", 5));
         assert!(text_of(&m).contains("It is gone"));
         let (sizes, at) = rows(&m, "themes_cursor_size");
         assert_eq!((&*sizes[3], at), ("40", 3));
@@ -591,8 +644,11 @@ mod tests {
         let (mut m, _workers) = page(installed());
         assert!(text_of(&m).contains(REACHES) && text_of(&m).contains("Adwaita"));
         choose(&mut m, "themes_gtk", 1);
+        assert!(text_of(&m).contains(OWN));
+        assert_eq!(m.model.working.themes.gtk.as_deref(), Some(OWN_THEME));
+        choose(&mut m, "themes_gtk", 2);
         assert!(text_of(&m).contains("Arc-Dark in the dark mode"));
-        choose(&mut m, "themes_gtk", 3);
+        choose(&mut m, "themes_gtk", 4);
         let text = text_of(&m);
         assert!(
             text.contains("The same in both modes. Only for GTK 3"),
@@ -638,6 +694,20 @@ mod tests {
         assert!(find::by_id(&view(&m), "themes_gtk").is_none());
         go(&mut m, Msg::PageSelected(PageId::Themes.index()));
         assert_eq!(asked(&workers).len(), 1, "something may be installed since");
+    }
+
+    /// Not each sheet says what its colours are.
+    // Mutation checks: show nothing; say it of what is gone, or before it is looked for.
+    #[test]
+    fn it_says_so_where_there_is_no_picture() {
+        let says = |m: &SettingsModel| text_of(m).contains("No preview");
+        for (name, wanted) in [("Old", true), ("Gone", false), (OWN_THEME, false)] {
+            let (mut m, workers) = page(installed());
+            go(&mut m, Msg::Themed(Edit::Gtk(Some(name.into()))));
+            assert!(!says(&m), "{name} is not looked for yet");
+            answer(&mut m, &workers, installed());
+            assert_eq!(says(&m), wanted, "{name}");
+        }
     }
 
     /// Another size of the pointer, or another visit, leaves the page as high as it was: what is

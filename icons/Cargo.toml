@@ -27,6 +27,8 @@ image-webp = "0.2.5"
 # The images embedded in an SVG icon, looked at before the renderer decodes
 # them.
 base64 = "0.23.1"
+# What is compressed in the resources of a GTK theme (`resource.rs`).
+flate2 = "1.1.11"
 tracing.workspace = true
 # The processes that decode untrusted icons (`helper.rs`): their limits, and
 # waiting for them with a deadline.
