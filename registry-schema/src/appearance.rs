@@ -1,14 +1,13 @@
 //! Appearance settings — the registry home of the old `config.appearance`.
 
-use std::ffi::OsStr;
 use std::ops::RangeInclusive;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
 use crate::theme::{ColorScheme, FOLLOWS_MODE};
+use crate::wallpaper::WallpaperSet;
 use crate::{
     as_opt_str, as_opt_u64, as_str, as_u64, fixed, spec, spec_choices, spec_nullable, spec_range,
 };
@@ -28,26 +27,12 @@ pub const PALETTE_FOREGROUND: &str = "/org/icedtea/appearance/palette/foreground
 pub const PALETTE_ACCENT: &str = "/org/icedtea/appearance/palette/accent";
 pub const WALLPAPER: &str = "/org/icedtea/appearance/wallpaper";
 
-/// Where the picture is that the desktop has while no wallpaper is chosen. Provisioning copies
-/// `session/assets/default-wallpaper.png` here; tests and unusual installs override it with
-/// `ICEDTEA_DEFAULT_WALLPAPER`.
-pub const DEFAULT_WALLPAPER_PATH: &str = "/usr/share/icedtea/default-wallpaper.png";
+/// Which of the wallpapers of our own there is while [`WALLPAPER`] is null. It has a key of its own,
+/// as a program from before there were any takes that one for a path.
+pub const WALLPAPER_SET: &str = "/org/icedtea/appearance/wallpaper_set";
 
-/// What the desktop has while no wallpaper is chosen: the picture that the environment names, or
-/// else the installed one if it is there. Without either it has one plain colour.
-#[must_use]
-pub fn default_wallpaper() -> Option<String> {
-    let named = std::env::var_os("ICEDTEA_DEFAULT_WALLPAPER");
-    default_wallpaper_of(named.as_deref(), Path::new(DEFAULT_WALLPAPER_PATH))
-}
-
-/// [`default_wallpaper`], if the environment names `named` and the installed one is `installed`.
-#[must_use]
-pub fn default_wallpaper_of(named: Option<&OsStr>, installed: &Path) -> Option<String> {
-    let installed = || installed.exists().then_some(installed.as_os_str());
-    let path = named.or_else(installed)?;
-    Some(path.to_string_lossy().into_owned())
-}
+/// The one picture that came with the desktop until there were sets. It is not installed any more.
+const OLD_WALLPAPER: &str = "/usr/share/icedtea/default-wallpaper.png";
 
 /// How high the taskbar can be. Its buttons need the least, and it has that until another is
 /// chosen.
@@ -139,7 +124,20 @@ pub fn specs() -> Vec<KeySpec> {
             Value::Str(FOLLOWS_MODE.into()),
             "Colour of what is chosen, focused or active: #rrggbb, or auto for that of the mode.",
         ),
-        spec_nullable(WALLPAPER, Tag::Str, "Wallpaper path, or null for none."),
+        spec_nullable(
+            WALLPAPER,
+            Tag::Str,
+            "Path of a picture to have for a wallpaper, or null for what wallpaper_set says.",
+        ),
+        spec_choices(
+            WALLPAPER_SET,
+            Tag::Str,
+            Value::Str(WallpaperSet::default().name().into()),
+            "The wallpaper that comes with the desktop and follows its mode.",
+            WallpaperSet::ALL
+                .map(|it| Value::Str(it.name().into()))
+                .to_vec(),
+        ),
     ]
 }
 
@@ -162,7 +160,11 @@ pub struct Appearance {
     pub corner_radius: i32,
     pub snap_gap: i32,
     pub palette: Palette,
+    /// The path of a picture of the user's own.
     pub wallpaper: Option<String>,
+    /// What there is without one. A row from before the registry has none.
+    #[serde(default)]
+    pub wallpaper_set: WallpaperSet,
 }
 
 /// The D-Bus wire type (`icedtea_contract::Appearance`), which the compositor emits
@@ -208,7 +210,12 @@ impl Appearance {
                 foreground: fixed(reg, PALETTE_FOREGROUND, as_str)?,
                 accent: fixed(reg, PALETTE_ACCENT, as_str)?,
             },
-            wallpaper: fixed(reg, WALLPAPER, as_opt_str)?,
+            wallpaper: fixed(reg, WALLPAPER, as_opt_str)?.filter(|path| path != OLD_WALLPAPER),
+            wallpaper_set: fixed(reg, WALLPAPER_SET, |value, path| {
+                // A newer program may have more of them.
+                let name = as_str(value, path)?;
+                Ok(WallpaperSet::from_name(&name).unwrap_or_default())
+            })?,
         })
     }
 
@@ -253,7 +260,19 @@ impl Appearance {
                     None => Value::Null,
                 },
             ),
+            (
+                WALLPAPER_SET.to_string(),
+                Value::Str(self.wallpaper_set.name().into()),
+            ),
         ]
+    }
+
+    /// The picture that the desktop has: the user's own, or that of the set for the mode. Without
+    /// either it has one plain colour.
+    #[must_use]
+    pub fn shown_wallpaper(&self) -> Option<String> {
+        let own = self.wallpaper.clone();
+        own.or_else(|| self.wallpaper_set.picture(self.color_scheme))
     }
 
     /// These, with the colours that title bars have in their mode.
@@ -286,6 +305,7 @@ mod tests {
                 accent: "#f00".into(),
             },
             wallpaper: None,
+            wallpaper_set: WallpaperSet::Ripples,
         };
         let paths: Vec<_> = appearance.entries().into_iter().map(|(p, _)| p).collect();
         let mut declared: Vec<_> = specs().into_iter().map(|s| s.path.to_string()).collect();
@@ -317,5 +337,54 @@ mod tests {
         assert_eq!(height(), 42);
         assert!(reg.set(BAR_HEIGHT, &Value::Uint(27)).is_err());
         assert!(reg.set(BAR_HEIGHT, &Value::Uint(97)).is_err());
+    }
+
+    /// Whoever had a picture of their own still has it. The one that came with the desktop is no
+    /// such, even if it was chosen by its path.
+    // Mutation checks: do not leave out the old one; have the set win; have another default.
+    #[test]
+    fn a_picture_of_the_users_own_stays_after_an_upgrade() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).expect("a store");
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let reg = Registry::direct(store);
+        let load = || Appearance::load(&reg).expect("load");
+        assert_eq!(load().wallpaper_set, WallpaperSet::Waves);
+        for (stored, is) in [("/mine.png", Some("/mine.png")), (OLD_WALLPAPER, None)] {
+            reg.set(WALLPAPER, &Value::Str(stored.into())).expect("set");
+            assert_eq!(load().wallpaper.as_deref(), is);
+        }
+        reg.set(WALLPAPER, &Value::Str("/mine.png".into()))
+            .expect("set");
+        reg.set(WALLPAPER_SET, &Value::Str("ripples".into()))
+            .expect("set");
+        assert_eq!(load().wallpaper_set, WallpaperSet::Ripples);
+        assert_eq!(load().shown_wallpaper().as_deref(), Some("/mine.png"));
+        assert!(
+            reg.set(WALLPAPER_SET, &Value::Str("/a.png".into()))
+                .is_err()
+        );
+    }
+
+    /// A set that only a newer program has costs nothing else, and stays stored for that one when
+    /// another setting is saved.
+    // Mutation check: fail for a name that is not known.
+    #[test]
+    fn a_set_of_a_newer_program_is_the_default_here() {
+        let specs = crate::first_party_schema().into_iter();
+        let schema = specs.filter(|spec| spec.path != WALLPAPER_SET).collect();
+        let schema = icedtea_registry::Schema::new(schema).expect("a schema");
+        let store = icedtea_registry::Store::in_memory(schema).expect("a store");
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let reg = Registry::direct(store);
+        let newer = Value::Str("glaciers".into());
+        reg.set(WALLPAPER_SET, &newer).expect("set");
+        reg.set(SNAP_GAP, &Value::Uint(3)).expect("set");
+        let before = crate::Config::load(&reg).expect("load");
+        assert_eq!(before.appearance.wallpaper_set, WallpaperSet::Waves);
+        assert_eq!(before.appearance.snap_gap, 3);
+        let mut now = before.clone();
+        now.appearance.corner_radius = 1;
+        now.save_changes(&[&before], &reg).expect("saved");
+        assert_eq!(reg.get(WALLPAPER_SET).expect("get").0, newer);
     }
 }

@@ -1183,18 +1183,10 @@ pub struct State {
     config_reload_wake: Option<std::os::unix::net::UnixStream>,
     /// The receiving half of `render::spawn_wallpaper_decode`'s channel,
     /// drained once per turn by `drain_wallpaper` (mirrors `config_reload_rx`
-    /// for the wallpaper decode worker). `None` until `set_wallpaper_receiver`
+    /// for the wallpaper decode worker). `None` until `spawn_wallpaper`
     /// wires it -- boot is the only caller, since there is exactly one decode
     /// worker per process lifetime.
-    wallpaper_rx: Option<crossbeam_channel::Receiver<Option<image::RgbaImage>>>,
-    /// Whether `drain_wallpaper` has ever successfully received a result on
-    /// `wallpaper_rx`. Distinguishes the two ways the channel can report
-    /// `Disconnected`: before this is `true`, disconnect-without-a-message
-    /// means the worker really did exit early (panicked) and is worth a
-    /// warn; after it, the worker sent its one message and exited exactly as
-    /// designed, and the sender dropping is the expected, silent end of its
-    /// lifetime (review finding M4).
-    wallpaper_received: bool,
+    wallpaper_rx: Option<crossbeam_channel::Receiver<Option<render::Decoded>>>,
     /// The fd source the wallpaper decode worker nudges after it sends its
     /// result. Compared in `fd_ready` the same way `config_reload_wake_source`
     /// is, so a result produced while the loop is idle in `Until::Stop`'s
@@ -1827,7 +1819,6 @@ impl State {
             config_reload_wake_source: None,
             config_reload_wake: None,
             wallpaper_rx: None,
-            wallpaper_received: false,
             wallpaper_wake_source: None,
             wallpaper_wake: None,
             wallpaper_nodes: HashMap::new(),
@@ -1920,32 +1911,71 @@ impl State {
             return;
         };
         match rx.try_recv() {
-            Ok(image) => {
-                self.wallpaper.set_decoded(image);
-                self.wallpaper_received = true;
-                self.sync_wallpaper_nodes();
-            }
-            // Review finding M4: `Disconnected` means two different things
-            // depending on `wallpaper_received`. Before a result has ever
-            // arrived, the worker exiting without sending one really is
-            // abnormal (a panic) and is worth a warn. After one has arrived,
-            // the sender dropping is just the worker reaching the end of its
-            // one-shot lifetime -- `spawn_wallpaper_decode` sends exactly
-            // once and returns -- and this arm is reached on every
-            // subsequent turn's poll, so warning here would be a false
-            // "likely panicked" on every turn of an otherwise healthy,
-            // long-idle compositor.
-            Err(crossbeam_channel::TryRecvError::Disconnected) if !self.wallpaper_received => {
+            Ok(decoded) => self.wallpaper_arrived(decoded),
+            // It exits once it has sent its one result, which was not taken: it panicked.
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 tracing::warn!(
                     "wallpaper decode worker thread exited without producing a result \
-                     (it likely panicked); wallpaper stays solid-color"
+                     (it likely panicked)"
                 );
-                // Only warn once: this arm's condition would otherwise stay
-                // true and re-fire the same warn on every future turn too.
-                self.wallpaper_received = true;
+                self.wallpaper_arrived(None);
             }
-            Err(crossbeam_channel::TryRecvError::Disconnected) => {}
             Err(crossbeam_channel::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn wallpaper_arrived(&mut self, decoded: Option<render::Decoded>) {
+        self.wallpaper_rx = None;
+        if self.wallpaper.arrive(decoded) {
+            // They still show the one before, and are not refreshed in place.
+            self.remove_wallpaper_nodes();
+        }
+        self.sync_wallpaper_nodes();
+    }
+
+    /// Have the desktop show the picture at `path`. The one before stays until this one is
+    /// decoded, so that there is no flash of the plain colour in between, as with a change of the
+    /// mode. Without one there is that colour at once.
+    pub fn want_wallpaper(&mut self, path: Option<String>) {
+        let is_over = path.is_none() || self.outputs.is_empty();
+        self.wallpaper.want(path);
+        // What is still on its way is of the one before.
+        self.wallpaper_rx = None;
+        if is_over {
+            self.wallpaper.set_decoded(None);
+            self.remove_wallpaper_nodes();
+        }
+        self.fit_wallpaper();
+    }
+
+    /// How large the outputs are in their own pixels, as they are turned.
+    fn output_sizes(&self) -> Vec<(u32, u32)> {
+        let sizes = self.outputs.values().map(|output| {
+            let of = |side: i32| (f64::from(side) * output.scale).round().max(1.0) as u32;
+            (of(output.geometry.width), of(output.geometry.height))
+        });
+        sizes.collect()
+    }
+
+    /// Have the wallpaper decoded if it is not yet, or not large enough for the outputs that there
+    /// are now. One at a time: whatever comes is looked at again.
+    fn fit_wallpaper(&mut self) {
+        if self.wallpaper_rx.is_some() {
+            return;
+        }
+        if let Some(path) = self.wallpaper.to_decode(&self.output_sizes()) {
+            self.spawn_wallpaper(Some(path));
+        }
+    }
+
+    fn remove_wallpaper_nodes(&mut self) {
+        let nodes = self.wallpaper_nodes.drain();
+        let Some(runtime) = self.wayland.runtime() else {
+            return;
+        };
+        // One that is gone already is fine.
+        for (_, node) in nodes {
+            runtime.remove_buffer(node);
         }
     }
 
@@ -1963,18 +1993,8 @@ impl State {
     /// re-lowers it, which are all no-ops on an already-correct scene.
     ///
     /// **Contract (task 7/14): nodes are never pixel-refreshed in place.**
-    /// The existing-node branch below only repositions/resizes; it never
-    /// calls `update_buffer` (or re-creates the node) to show a *different*
-    /// image's pixels under an unchanged output index. That branch was
-    /// unreachable until task 14 gave `apply_reloaded_config` a wallpaper
-    /// swap path -- reachable now, so the contract has to be stated rather
-    /// than left implicit: a wallpaper change must clear first
-    /// (`wallpaper.set_decoded(None)` + a call here to tear every node
-    /// down) before the fresh decode's result calls this again to rebuild
-    /// them. `apply_reloaded_config` enforces exactly that ordering; nothing
-    /// here checks it, so a caller that skips the clear would silently keep
-    /// showing the old image at the old node's size/position rather than
-    /// picking up the new one.
+    /// The existing-node branch below only repositions/resizes. Another picture needs new nodes:
+    /// `drain_wallpaper` removes the old ones first.
     ///
     /// Called whenever either side of the sync could have changed: a fresh
     /// decode landing (`drain_wallpaper`), or the output set changing
@@ -1989,6 +2009,7 @@ impl State {
     /// never populates `wallpaper_nodes` -- there is no `BufferId` a real
     /// call could have returned to put in the map.
     pub fn sync_wallpaper_nodes(&mut self) {
+        self.fit_wallpaper();
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
         };
@@ -1996,13 +2017,7 @@ impl State {
         let Some(img) = self.wallpaper.decoded() else {
             // No decoded image (pre-decode, or a decode that failed): tear
             // every node down and fall back to the solid background rect.
-            // `remove_buffer` tolerates a stale id (already gone via its own
-            // toplevel teardown, though wallpaper nodes are root buffers so
-            // that specific race does not apply here) -- just `None`, never
-            // a panic.
-            for (_, node) in self.wallpaper_nodes.drain() {
-                runtime.remove_buffer(node);
-            }
+            self.remove_wallpaper_nodes();
             return;
         };
 
@@ -5229,10 +5244,8 @@ impl State {
         }
         // Captured before `apply_config` overwrites `self.config` -- this is
         // the only way to tell whether the wallpaper *path* changed rather
-        // than merely being reapplied. Resolved through the same fallback the
-        // boot path uses, so a clear (Some -> None) is compared and spawned as
-        // the installed default, not as `None` (which would go flat).
-        let old_wallpaper = self.resolved_wallpaper();
+        // than merely being reapplied. It goes with the mode as well, if it is one of ours.
+        let old_wallpaper = self.config.appearance.shown_wallpaper();
         let old_gap = self.config.appearance.snap_gap;
 
         let events = self.apply_config(cfg);
@@ -5265,16 +5278,9 @@ impl State {
         if self.config.appearance.snap_gap != old_gap {
             self.arrange_layers();
         }
-        let new_wallpaper = self.resolved_wallpaper();
+        let new_wallpaper = self.config.appearance.shown_wallpaper();
         if new_wallpaper != old_wallpaper {
-            // Carried-forward obligation (task 7 review): clear the decoded
-            // image and tear down every wallpaper node *before* the fresh
-            // decode can land, so `sync_wallpaper_nodes`'s existing-node
-            // branch (which never refreshes pixels in place -- see its own
-            // doc) is never asked to show stale pixels under a new path.
-            self.wallpaper.set_decoded(None);
-            self.sync_wallpaper_nodes();
-            self.spawn_wallpaper(new_wallpaper);
+            self.want_wallpaper(new_wallpaper);
         }
         // `apply_config` now preserves every window row across the reload, so
         // this re-sync repaints the surviving windows against the swapped-in
@@ -6243,7 +6249,7 @@ impl State {
 
     /// Spawn the wallpaper decode worker and wire up the receiving end of
     /// its result channel. The one and only caller in a real boot is
-    /// `run()`; tests that want to exercise the exact wake-pipe path a real
+    /// `fit_wallpaper`; tests that want to exercise the exact wake-pipe path a real
     /// boot takes call this too, rather than `render::spawn_wallpaper_decode`
     /// directly.
     ///
@@ -6265,21 +6271,8 @@ impl State {
             .wallpaper_wake
             .as_ref()
             .and_then(|w| w.try_clone().ok());
-        let rx = crate::render::spawn_wallpaper_decode(path, wake);
+        let rx = crate::render::spawn_wallpaper_decode(path, self.output_sizes(), wake);
         self.wallpaper_rx = Some(rx);
-    }
-
-    /// The wallpaper the current config resolves to, through the boot path's
-    /// fallback chain (configured -> `ICEDTEA_DEFAULT_WALLPAPER` -> installed
-    /// default -> none). Used by the reload path so a changed config is
-    /// compared and spawned on the *resolved* value, not the raw
-    /// `Appearance.wallpaper`.
-    fn resolved_wallpaper(&self) -> Option<String> {
-        crate::resolve_wallpaper(
-            self.config.appearance.wallpaper.as_deref(),
-            std::env::var_os("ICEDTEA_DEFAULT_WALLPAPER").as_deref(),
-            std::path::Path::new(crate::DEFAULT_WALLPAPER_PATH),
-        )
     }
 
     /// Central dispatcher for every [`crate::dbus::DbCommand`] received from
@@ -8558,15 +8551,6 @@ impl State {
     /// rather than being handed to one worker directly.
     pub fn set_config_reload_wake(&mut self, write: std::os::unix::net::UnixStream) {
         self.config_reload_wake = Some(write);
-    }
-
-    /// Keep the receiving half of `render::spawn_wallpaper_decode`'s channel
-    /// so [`Self::drain_wallpaper`] has somewhere to read from.
-    pub fn set_wallpaper_receiver(
-        &mut self,
-        rx: crossbeam_channel::Receiver<Option<image::RgbaImage>>,
-    ) {
-        self.wallpaper_rx = Some(rx);
     }
 
     /// The `SourceId` `fd_ready` compares against to route a wake to
@@ -12339,6 +12323,151 @@ mod tests {
             "a reload with a new foreground must have re-driven sync_window_to_scene, \
              re-rasterizing the title against the new palette-resolved color"
         );
+    }
+
+    /// Wait for the wallpaper that is on its way.
+    fn wait_for_wallpaper(state: &mut State) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state.wallpaper_rx.is_some() {
+            assert!(std::time::Instant::now() < end, "it does not come");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            state.drain_wallpaper();
+        }
+    }
+
+    /// A set of ours goes with the mode on each output, at once and with no plain colour in
+    /// between. A picture of the user's own does not. What cannot be decoded leaves that colour.
+    // Mutation checks: compare only the path in `apply_reloaded_config`; clear the one before in
+    // `want_wallpaper`, or go on waiting for it; keep the nodes in `wallpaper_arrived`, or with no
+    // wallpaper at all.
+    #[test]
+    fn the_wallpaper_goes_with_the_mode_and_without_a_flash() {
+        use icedtea_registry_schema::ColorScheme;
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data.path().join("icedtea/wallpapers");
+        std::fs::create_dir_all(&dir).expect("made");
+        let own = data.path().join("own.png");
+        let of = |shade: u8, path: &std::path::Path| {
+            let picture = image::GrayImage::from_pixel(1600, 900, image::Luma([shade]));
+            picture.save(path).expect("saved");
+        };
+        of(10, &dir.join("ripples-dark.png"));
+        of(200, &dir.join("ripples-light.png"));
+        of(90, &own);
+        // SAFETY: nothing else reads it in this process, and the threads of the loop start later.
+        unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
+        let config = |scheme, wallpaper: Option<&std::path::Path>| {
+            let mut config = default_config();
+            config.appearance.color_scheme = scheme;
+            config.appearance.wallpaper_set = icedtea_registry_schema::WallpaperSet::Ripples;
+            config.appearance.wallpaper = wallpaper.map(|path| path.display().to_string());
+            config
+        };
+        let before = move |state: &mut State| {
+            state.config = config(ColorScheme::Dark, None);
+            state.want_wallpaper(state.config.appearance.shown_wallpaper());
+            assert!(state.wallpaper_rx.is_none(), "there is no output yet");
+        };
+        with_headless_outputs(2, before, move |state, _| {
+            let shade = |state: &State| state.wallpaper.decoded().map(|it| it.get_pixel(0, 0).0[0]);
+            let nodes = |state: &State| {
+                let mut nodes: Vec<_> = state.wallpaper_nodes.values().copied().collect();
+                nodes.sort_by_key(|node| format!("{node:?}"));
+                nodes
+            };
+            wait_for_wallpaper(state);
+            assert_eq!(shade(state), Some(10));
+            let decoded = state.wallpaper.decoded().expect("a picture");
+            assert_eq!(decoded.dimensions(), (1280, 720), "as large as the outputs");
+            let dark = nodes(state);
+            assert_eq!(dark.len(), 2);
+
+            state.apply_reloaded_config(config(ColorScheme::Light, None));
+            assert_eq!(nodes(state), dark, "it stays until there is the other one");
+            assert!(state.wallpaper_rx.is_some());
+            wait_for_wallpaper(state);
+            assert_eq!(shade(state), Some(200));
+            let light = nodes(state);
+            assert_eq!(light.len(), 2);
+            assert!(light.iter().all(|node| !dark.contains(node)));
+
+            // The last one wins, and does not wait for the one before.
+            state.apply_reloaded_config(config(ColorScheme::Dark, None));
+            let dark = state.wallpaper_rx.clone().expect("it is on its way");
+            state.apply_reloaded_config(config(ColorScheme::Light, None));
+            let light = state.wallpaper_rx.as_ref();
+            assert!(light.is_some_and(|light| !light.same_channel(&dark)));
+            wait_for_wallpaper(state);
+            assert_eq!(shade(state), Some(200));
+
+            state.apply_reloaded_config(config(ColorScheme::Light, Some(&own)));
+            wait_for_wallpaper(state);
+            assert_eq!(shade(state), Some(90));
+            state.apply_reloaded_config(config(ColorScheme::Dark, Some(&own)));
+            assert!(state.wallpaper_rx.is_none(), "it is the same in both modes");
+
+            let gone = data.path().join("gone.png");
+            state.apply_reloaded_config(config(ColorScheme::Dark, Some(&gone)));
+            wait_for_wallpaper(state);
+            assert!(state.wallpaper.decoded().is_none() && nodes(state).is_empty());
+
+            state.apply_reloaded_config(config(ColorScheme::Dark, None));
+            wait_for_wallpaper(state);
+            assert_eq!(nodes(state).len(), 2);
+            std::fs::remove_file(dir.join("ripples-light.png")).expect("removed");
+            state.apply_reloaded_config(config(ColorScheme::Light, None));
+            assert!(state.wallpaper.decoded().is_none() && nodes(state).is_empty());
+        });
+    }
+
+    /// While the only output grows there is one decoder at a time, and in the end the picture is
+    /// large enough. If its file is gone by then, or the decoder dies, the one there is stays.
+    // Mutation checks: do not wait for the one that is on its way in `fit_wallpaper`; do not ask
+    // again when it is there; take the nodes away after each failure; drop the image after a panic.
+    #[test]
+    fn a_growing_output_keeps_its_wallpaper() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let path = data.path().join("own.png");
+        let picture = image::GrayImage::from_pixel(3200, 1800, image::Luma([90]));
+        picture.save(&path).expect("saved");
+        let own = path.display().to_string();
+        let before = move |state: &mut State| state.want_wallpaper(Some(own));
+        with_headless_outputs(1, before, move |state, _| {
+            let resize = |state: &mut State, width: i32| {
+                for output in state.outputs.values_mut() {
+                    (output.geometry.width, output.geometry.height) = (width, width / 16 * 9);
+                }
+                state.sync_wallpaper_nodes();
+            };
+            let width = |state: &State| state.wallpaper.decoded().map(|it| it.width());
+            wait_for_wallpaper(state);
+            assert_eq!(width(state), Some(1280));
+
+            resize(state, 1440);
+            let first = state.wallpaper_rx.clone().expect("it is asked for");
+            for step in [1600, 1760, 1920] {
+                resize(state, step);
+                let now = state.wallpaper_rx.as_ref();
+                assert!(now.is_some_and(|now| now.same_channel(&first)), "{step}");
+            }
+            wait_for_wallpaper(state);
+            assert_eq!(width(state), Some(1920));
+
+            std::fs::remove_file(&path).expect("removed");
+            let shown: Vec<_> = state.wallpaper_nodes.values().copied().collect();
+            let is_shown = |state: &State| {
+                let now: Vec<_> = state.wallpaper_nodes.values().copied().collect();
+                width(state) == Some(1920) && now == shown && !now.is_empty()
+            };
+            resize(state, 2560);
+            assert!(state.wallpaper_rx.is_some());
+            wait_for_wallpaper(state);
+            assert!(is_shown(state));
+            // What a decoder leaves that panicked.
+            state.wallpaper_rx = Some(crossbeam_channel::bounded(1).1);
+            state.drain_wallpaper();
+            assert!(state.wallpaper_rx.is_none() && is_shown(state));
+        });
     }
 
     #[test]
