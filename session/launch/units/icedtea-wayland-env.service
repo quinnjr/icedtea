@@ -16,4 +16,10 @@ Type=oneshot
 RemainAfterExit=yes
 Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-wait wayland-env
+# The portal's backends that lost their display in a crash have failed, and so have those that a
+# program asked for before there was another. For these the bus waits up to two minutes, and
+# whoever asks meanwhile with it. So have them started, whatever their start limit says. The
+# portal itself has no display, and goes on with what its programs have asked for.
+ExecStartPost=-/bin/sh -c 'units=$$(systemctl --user list-units --plain --no-legend --state=failed "*xdg-desktop-portal*.service" | cut -d " " -f 1); \
+    [ -z "$$units" ] || { systemctl --user reset-failed $$units; exec systemctl --user --no-block start $$units; }'
 ExecStop=-/usr/bin/env systemctl --user unset-environment WAYLAND_DISPLAY
