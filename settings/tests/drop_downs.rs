@@ -158,8 +158,8 @@ fn every_row(size: (i32, i32), scale: f64) -> [bool; 2] {
 
 /// Each list takes the click that began on it, wherever on the page and on the screen it is, and
 /// whatever of the page is below it.
-// Mutation checks: leave the press to what the drop-down is in; paint the list elsewhere than it is
-// hit; have `leave_layers` take it to be where its button is.
+// Mutation checks: leave the press to what the drop-down is in; have `leave_layers` take the list
+// to be where its button is.
 #[test]
 fn every_row_can_be_clicked() {
     let above = every_row((1280, 800), 1.0);

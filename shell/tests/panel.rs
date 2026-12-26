@@ -944,7 +944,7 @@ fn the_bar_is_as_high_as_was_chosen() {
     let _window = TestClient::map_toplevel(&panel.compositor.socket, "notes", "notes");
     let id = panel.compositor.snapshot().windows[0].id;
     panel.compositor.send(DbCommand::Maximize(id, true));
-    // This one floats, and is not to be behind the bar.
+    // This one floats, nearer to the top than the bar gets high, and is not to be behind it.
     let _other = TestClient::map_toplevel(&panel.compositor.socket, "mail", "mail");
     panel.send(Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(
         snapshot(vec![win(1, "Terminal")], Vec::new()),
@@ -954,7 +954,7 @@ fn the_bar_is_as_high_as_was_chosen() {
     let gap = icedtea_registry_schema::default_config()
         .appearance
         .snap_gap;
-    for height in [panel::BAR_HEIGHT, 60, 40, panel::BAR_HEIGHT] {
+    for height in [panel::BAR_HEIGHT, 96, 40, panel::BAR_HEIGHT] {
         panel.send(Msg::BarHeightChanged(height));
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
