@@ -603,12 +603,10 @@ impl SettingsModel {
         }))
     }
 
-    /// What was found of the themes last, and whether that is of those that are chosen now.
+    /// What was found of the themes last, and for which.
     #[must_use]
-    pub fn themes_found(&self) -> (Option<&crate::themes::Found>, bool) {
-        let answer = self.themes.answer.as_ref();
-        let is_current = answer.is_some_and(|answer| answer.wanted == self.themes_wanted());
-        (answer.map(|answer| &*answer.found), is_current)
+    pub fn themes_found(&self) -> Option<&crate::themes::Answer> {
+        self.themes.answer.as_ref()
     }
 
     fn themes_wanted(&self) -> crate::themes::Wanted {
@@ -633,11 +631,12 @@ impl SettingsModel {
             return Cmd::None;
         }
         self.themes.visits += u64::from(!was_open);
-        let (_, is_current) = self.themes_found();
+        let wanted = self.themes_wanted();
+        let answer = self.themes_found();
+        let is_current = answer.is_some_and(|answer| answer.wanted == wanted);
         if is_current || self.themes.asked.is_some() {
             return Cmd::None;
         }
-        let wanted = self.themes_wanted();
         self.themes.asked = Some(wanted.clone());
         let workers = self.workers.clone();
         Cmd::Task(Rc::new(move || workers.find_themes(wanted.clone())))
