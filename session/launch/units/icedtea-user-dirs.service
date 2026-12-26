@@ -4,6 +4,10 @@ Documentation=https://github.com/quinnjr/icedtea man:xdg-user-dirs-update(1)
 # The menu shows them. It looks each time that it opens, so nothing has to wait for this.
 Before=icedtea-shell.service
 PartOf=icedtea-session.target
+# The unit of the package xdg-user-dirs, by its name and by the one that it had before 0.19. It would
+# switch off for good each folder on a disk that is not mounted yet. Of two that are only wanted
+# systemd starts the one that has the Conflicts=, and drops the other (systemd.unit(5)).
+Conflicts=xdg-user-dirs.service xdg-user-dirs-update.service
 
 [Service]
 # Not oneshot: the shell would be started only once this has ended, and the home folder may be on a

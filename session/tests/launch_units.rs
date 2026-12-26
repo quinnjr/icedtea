@@ -247,6 +247,8 @@ fn nothing_waits_for_the_folders_of_the_user() {
         "RuntimeMaxSec=30",
         "TimeoutStopSec=5",
         "Before=icedtea-shell.service",
+        // The package's own would run the tool without a look at the folders.
+        "Conflicts=xdg-user-dirs.service xdg-user-dirs-update.service",
         "ExecStart=/usr/bin/env icedtea-user-dirs",
     ] {
         assert!(unit.lines().any(|other| other == line), "{line}");

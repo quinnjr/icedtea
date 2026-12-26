@@ -2,8 +2,8 @@
 # icedtea-user-dirs — see to the user's folders (Documents, Music, …) at a login.
 #
 # That is what xdg-user-dirs-update does, which Arch, Debian and Fedora all have in their package
-# xdg-user-dirs. Its own unit is started for graphical-session-pre.target, and its autostart entry
-# by the desktops that look at those. This session has neither, so it runs the tool itself.
+# xdg-user-dirs. The unit of that package, which graphical-session-pre.target pulls in, runs it
+# whatever there is. Here icedtea-user-dirs.service takes its place, as the tool needs a look first:
 #
 # The tool switches off each folder of user-dirs.dirs that is not there, for good, if its
 # user-dirs.defaults has it too, and one may only be on a disk that is not mounted yet. So it is not
