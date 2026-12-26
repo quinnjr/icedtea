@@ -1392,7 +1392,10 @@ mod tests {
     fn switching_pages_cancels_a_capture() {
         let mut m = model_with_workspaces(1);
         let _ = crate::app::update(&mut m, Msg::CaptureArmed("close".to_string()));
-        let _ = crate::app::update(&mut m, Msg::PageSelected(2));
+        let _ = crate::app::update(
+            &mut m,
+            Msg::PageSelected(crate::pages::PageId::Workspaces.index()),
+        );
         assert!(m.capturing.is_none(), "a page switch disarms");
         assert_eq!(m.page, crate::pages::PageId::Workspaces);
     }
@@ -1469,7 +1472,10 @@ mod tests {
         };
         let set = |m: &mut SettingsModel, action: &str, combo: KeyCombo| {
             m.model.working.keybindings.insert(action.into(), combo);
-            let _ = update(m, Msg::PageSelected(3));
+            let _ = update(
+                m,
+                Msg::PageSelected(crate::pages::PageId::Keybindings.index()),
+            );
         };
         let has_mark = |m: &SettingsModel, action: &str| is_marked(&view(m), action);
 

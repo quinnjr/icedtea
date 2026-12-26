@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use icedtea_registry_schema::{Appearance, ColorScheme, Palette};
+use icedtea_registry_schema::{Appearance, ColorScheme, Palette, Themes};
 use icedtea_ui::app::append_tokens;
 use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::css::parse::parse_stylesheet_with_base;
@@ -217,26 +217,31 @@ pub fn follow_settings(on_appearance: impl Fn(&Appearance) + Send + 'static) {
         // this handle is there.
         let registry = until_it_works(|| {
             let registry = icedtea_registry_schema::connect()?;
-            let changed = changed.clone();
-            registry.watch(
-                icedtea_registry_schema::appearance::ROOT.to_string(),
-                move |_, _| {
+            for root in [
+                icedtea_registry_schema::appearance::ROOT,
+                icedtea_registry_schema::themes::ROOT,
+            ] {
+                let changed = changed.clone();
+                registry.watch(root.to_string(), move |_, _| {
                     let _ = changed.send(());
-                },
-            )?;
+                })?;
+            }
             Ok::<_, icedtea_registry::RegistryError>(registry)
         });
         let apps = crate::apps::Apps::start();
         let mut told = None;
         loop {
             let appearance = until_it_works(|| Appearance::load(&registry));
+            let themes = until_it_works(|| Themes::load(&registry));
+            icedtea_ui::icons::choose_theme(themes.icons.as_deref());
             let look = Look::from(&appearance);
             set_look(look.clone());
             on_appearance(&appearance);
             // Most of what is there to be set has nothing to do with it.
-            if told.as_ref() != Some(&look) {
-                apps.tell(&look);
-                told = Some(look);
+            let news = (look, themes);
+            if told.as_ref() != Some(&news) {
+                apps.tell(&news.0, &news.1);
+                told = Some(news);
             }
             if changes.recv().is_err() {
                 return;

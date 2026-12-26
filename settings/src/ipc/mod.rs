@@ -74,6 +74,16 @@ impl WorkerHandles {
         }
     }
 
+    /// Have the themes looked for. Never blocks: the answer arrives as [`Msg::ThemesFound`].
+    ///
+    /// [`Msg::ThemesFound`]: crate::app::Msg::ThemesFound
+    pub fn find_themes(&self, wanted: crate::themes::Wanted) {
+        let request = fs::FsRequest::FindThemes { wanted };
+        if self.fs.send(request).is_err() {
+            tracing::warn!("the filesystem worker is gone; no themes are listed");
+        }
+    }
+
     /// Queue a re-read of the registry. Never blocks: the answer arrives
     /// as `Msg::ConfigLoaded` on the inbox, with this `number`. It fails at once if the registry
     /// does, unless it `insists`.

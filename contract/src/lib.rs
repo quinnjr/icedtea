@@ -71,6 +71,12 @@ pub const SETTINGS_PAGES: &[SettingsPage] = &[
         ],
     },
     SettingsPage {
+        name: "themes",
+        title: "Themes",
+        icon: "applications-graphics-symbolic",
+        keywords: &["gtk", "icons", "cursor", "pointer", "mouse", "fonts"],
+    },
+    SettingsPage {
         name: "behavior",
         title: "Windows",
         icon: "focus-windows-symbolic",

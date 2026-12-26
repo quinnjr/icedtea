@@ -685,7 +685,11 @@ mod tests {
             ("dark", "Appearance"),
             ("light", "Appearance"),
             ("mode", "Appearance"),
-            ("theme", "Appearance"),
+            ("gtk", "Themes"),
+            ("cursor", "Themes"),
+            ("pointer", "Themes"),
+            ("font", "Themes"),
+            ("icon", "Themes"),
             ("monitor", "Displays"),
         ] {
             let found = SettingsProvider.search(query);

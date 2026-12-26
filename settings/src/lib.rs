@@ -13,4 +13,5 @@ pub mod pages;
 pub mod probe;
 pub mod single;
 pub mod style;
+pub mod themes;
 pub mod wallpaper;

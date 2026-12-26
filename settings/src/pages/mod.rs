@@ -155,9 +155,10 @@ pub mod behavior;
 pub mod displays;
 pub mod displays_canvas;
 pub mod keybindings;
+pub mod themes;
 pub mod workspaces;
 
-/// The five settings pages, in switcher order.
+/// The settings pages, in switcher order.
 ///
 /// One identity for three consumers that must not disagree: the model's
 /// `page` field, the `StackSwitcher`'s selection index, and the `Stack`'s
@@ -165,6 +166,7 @@ pub mod workspaces;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageId {
     Appearance,
+    Themes,
     Behavior,
     Workspaces,
     Keybindings,
@@ -173,8 +175,9 @@ pub enum PageId {
 
 impl PageId {
     /// Every page, in the order the switcher shows them.
-    pub const ALL: [PageId; 5] = [
+    pub const ALL: [PageId; 6] = [
         PageId::Appearance,
+        PageId::Themes,
         PageId::Behavior,
         PageId::Workspaces,
         PageId::Keybindings,
@@ -327,6 +330,7 @@ mod page_id_tests {
     #[test]
     fn indices_names_and_titles_line_up() {
         assert_eq!(PageId::ALL.len(), icedtea_contract::SETTINGS_PAGES.len());
+        assert_eq!(PageId::Themes.name(), "themes");
         assert_eq!(PageId::Behavior.name(), "behavior");
         assert_eq!(PageId::Workspaces.name(), "workspaces");
         assert_eq!(PageId::Keybindings.name(), "keybindings");

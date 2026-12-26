@@ -451,6 +451,9 @@ impl Helper {
                 command.env(name, value);
             }
         }
+        if let Some(theme) = crate::chosen::theme() {
+            command.env(crate::chosen::VARIABLE, theme);
+        }
         command.spawn()
     }
 }

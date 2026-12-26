@@ -208,6 +208,9 @@ impl AppIcons {
 
     /// Whether the theme has a file for an icon called `name`.
     fn is_listed(&mut self, name: &str) -> bool {
+        if self.icons.as_ref().is_some_and(IconListing::is_replaced) {
+            self.icons = None;
+        }
         self.icons
             .get_or_insert_with(|| self.theme.listing())
             .names
