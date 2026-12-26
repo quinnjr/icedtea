@@ -433,8 +433,9 @@ then nothing of it is touched, and all is as in 7.
 - **The pointer.** X11 programs read it from `RESOURCE_MANAGER` when they are
   started, and those that the compositor starts have `XCURSOR_THEME` as well.
   The compositor's own pointer, also that of programs that name a shape
-  (`wp_cursor_shape_v1`), is the theme `default` at 24: `wlr` 0.20.42 has no way
-  to change it. The page says so.
+  (`wp_cursor_shape_v1`), changes at once (`Runtime::set_cursor_theme`). wlroots
+  opens every file of a theme on the main thread, so one with a pipe in it is
+  not given to it. Without a choice it is the theme `default` at 24.
 - **Uninstalled.** A chosen theme that is not there is as good as none, and
   stays chosen: it is back when it is installed again. In GNOME's settings only
   a value that is ours is taken back.

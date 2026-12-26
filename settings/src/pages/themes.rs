@@ -29,10 +29,9 @@ const NONE_INSTALLED: &str = "No others are installed. They go in ~/.local/share
                               as packages of your distribution";
 
 /// The same of the pointer.
-pub const POINTER_REACHES: &str = "The pointer changes in programs that draw it themselves. Those \
-                                   that run may need to be started again. Over the desktop, and \
-                                   in programs that leave it to the desktop, it stays the usual \
-                                   one.";
+pub const POINTER_REACHES: &str = "The pointer changes at once over the desktop and in programs \
+                                   that leave it to the desktop. Others that run may need to be \
+                                   started again.";
 
 /// The sizes of the pointer that are listed.
 const SIZES: [u32; 5] = [24, 32, 48, 64, 96];

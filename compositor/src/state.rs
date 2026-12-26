@@ -7678,9 +7678,12 @@ impl State {
         let pointer = |cfg: &Config| (cfg.themes.cursor.clone(), cfg.themes.cursor_size);
         let has_other_pointer = pointer(&cfg) != pointer(&self.config);
         self.config = cfg;
-        if has_other_pointer && let Some(display) = self.xwayland_display.clone() {
-            let scale = self.primary_output_scale();
-            Self::export_x11_dpi(display, scale, &self.config.themes);
+        if has_other_pointer {
+            self.show_chosen_pointer();
+            if let Some(display) = self.xwayland_display.clone() {
+                let scale = self.primary_output_scale();
+                Self::export_x11_dpi(display, scale, &self.config.themes);
+            }
         }
         events
     }
@@ -8663,6 +8666,36 @@ impl State {
     /// handlers from a real locked session and are mutation-verified red.
     pub(crate) fn client_grab_requests_allowed(&self) -> bool {
         !self.session_locked
+    }
+
+    /// Have the compositor library's handle, once boot has one, and make it what is chosen.
+    pub fn use_runtime(&mut self, runtime: wlr::Runtime) {
+        self.wayland.attach(runtime);
+        self.show_chosen_pointer();
+    }
+
+    /// Have our own pointer, which is also that of programs that only name a shape, be the one
+    /// that is chosen, and the usual one if that is not there or is not fit to be used.
+    fn show_chosen_pointer(&self) {
+        use icedtea_registry_schema::themes::DEFAULT_CURSOR_SIZE;
+        let Some(rt) = self.wayland.runtime() else {
+            return;
+        };
+        let themes = &self.config.themes;
+        let size = themes.cursor_size.unwrap_or(DEFAULT_CURSOR_SIZE);
+        let dirs = icedtea_icons::installed::ThemeDirs::from_env();
+        // Of a theme that nothing can be read of, wlroots takes neither that nor the usual one.
+        let is_fit =
+            |name: &&str| dirs.can_load_pointer(name) && dirs.pointer_picture(name, size).is_some();
+        let chosen = chosen_cursor(themes).filter(is_fit);
+        let is_shown = chosen.is_some_and(|name| {
+            let set = rt.set_cursor_theme(Some(name), size);
+            set.inspect_err(|err| tracing::warn!(%err, name, "the chosen pointer is no good"))
+                .is_ok()
+        });
+        if !is_shown && let Err(err) = rt.set_cursor_theme(None, size) {
+            tracing::warn!(%err, "the usual pointer is no good");
+        }
     }
 
     /// Which `cursor-shape-v1` device kinds this compositor honors.

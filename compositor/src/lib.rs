@@ -336,7 +336,7 @@ pub fn run() -> wlr::Result<()> {
     state.displays_loaded = has_config;
     state.registry = registry;
     state.socket = Some(socket.clone());
-    state.wayland.attach(runtime.clone());
+    state.use_runtime(runtime.clone());
 
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<dbus::DbCommand>();
     state.set_command_receiver(cmd_rx);

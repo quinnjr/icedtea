@@ -189,6 +189,38 @@ impl ThemeDirs {
         })
     }
 
+    /// Whether there is a pointer in the theme `name`, and all that would be opened for that can be
+    /// read without a wait, in the themes it goes on to as well. libXcursor and wlroots open
+    /// everything there is, so a link to a pipe would hold up whoever asks them.
+    #[must_use]
+    pub fn can_load_pointer(&self, name: &str) -> bool {
+        const MAX_PARENTS: usize = 16;
+        if self.pointer(name).is_none() {
+            return false;
+        }
+        let mut themes = vec![name.to_owned()];
+        let mut at = 0;
+        while let Some(theme) = themes.get(at).cloned() {
+            at += 1;
+            if at > MAX_PARENTS {
+                return false;
+            }
+            for root in &self.icons {
+                let theme = root.join(&theme);
+                if !is_ready(&theme.join("index.theme")) || !are_ready(&theme.join("cursors")) {
+                    return false;
+                }
+            }
+            let index = self.index(&theme).unwrap_or_default();
+            for parent in ThemeIndex::parse(&theme, &index).inherits {
+                if !themes.iter().any(|theme| **theme == *parent) {
+                    themes.push(parent.to_string());
+                }
+            }
+        }
+        true
+    }
+
     /// The name to tell GTK of for `chosen`: that of its dark one in the dark mode, if there is
     /// one, or `None` if it is not installed.
     #[must_use]
@@ -290,6 +322,23 @@ pub fn is_theme_name(name: &str) -> bool {
         && !name.starts_with('.')
         && !name.contains(['/', '\\'])
         && !name.contains(char::is_control)
+}
+
+/// Whether to open `path` takes no wait. What is not there does not.
+fn is_ready(path: &Path) -> bool {
+    std::fs::metadata(path).map_or(true, |meta| meta.is_file() || meta.is_dir())
+}
+
+/// Whether that is so for all that is in `dir`, which is not too much either.
+fn are_ready(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    let mut count = 0;
+    entries.flatten().all(|entry| {
+        count += 1;
+        count <= MAX_NAMES && is_ready(&entry.path())
+    })
 }
 
 /// The names of what is in any of `dirs`, in the order they are shown in.
@@ -772,5 +821,32 @@ mod tests {
             .join("usr/icons/pretty/16x16/places/folder.png");
         assert_eq!(of("pretty"), [folder]);
         assert!(of("gone").is_empty());
+    }
+
+    /// A pointer is only for whoever opens all of its theme if nothing in that holds them up.
+    // Mutation checks: look at the theme alone, or not at its index; count a pipe as a file; count
+    // a dangling link as no good; go around in circles.
+    #[test]
+    fn a_pointer_with_a_pipe_is_not_loaded() {
+        let home = Home::new();
+        for theme in ["Good", "Child", "Pipe", "Index", "Loop"] {
+            home.write(&format!(".icons/{theme}/cursors/left_ptr"), "");
+        }
+        let icons = home.0.path().join(".icons");
+        std::os::unix::fs::symlink("nowhere", icons.join("Good/cursors/text")).expect("a link");
+        home.write(".icons/Child/index.theme", "[Icon Theme]\nInherits=Pipe\n");
+        home.write(".icons/Loop/index.theme", "[Icon Theme]\nInherits=Loop\n");
+        for pipe in ["Pipe/cursors/text", "Index/index.theme"] {
+            let made = std::process::Command::new("mkfifo")
+                .arg(icons.join(pipe))
+                .status();
+            assert!(made.is_ok_and(|status| status.success()));
+        }
+        let dirs = home.dirs();
+        let can = |name: &str| dirs.can_load_pointer(name);
+        assert!(can("Good") && can("Loop"));
+        for name in ["Pipe", "Child", "Index", "Gone", "../Good"] {
+            assert!(!can(name), "{name}");
+        }
     }
 }
