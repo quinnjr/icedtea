@@ -19,13 +19,17 @@ use icedtea_ui::window::{InputEvent, SurfaceTarget};
 
 const SIZE: (u32, u32) = (420, 320);
 
-/// The theme, with other metrics in the dark one: nothing may be laid out by the old.
+/// The theme, with other metrics in the dark one: nothing may be laid out by the old. Buttons take
+/// their time for all they change, which in Adwaita few widgets do.
 fn sheet_of(theme: Theme) -> Rc<CompiledSheet> {
     let extra = match theme {
         Theme::Dark => "label { font-size: 21px; padding: 3px; }",
         _ => "",
     };
-    let css = format!("{}\n{extra}", theme.sheet());
+    let css = format!(
+        "{}\nbutton {{ transition: all 200ms; }}\n{extra}",
+        theme.sheet()
+    );
     let sheet = parse_stylesheet_with_base(&css, None);
     Rc::new(CompiledSheet::compile_with_env(&sheet, &theme.media_env()))
 }

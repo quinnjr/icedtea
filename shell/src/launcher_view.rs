@@ -3607,7 +3607,8 @@ mod tests {
     }
 
     /// The menu, and one that is open on it.
-    // Mutation checks: leave out `Animations::sheet_changed` for the menu, or for the popups.
+    // Mutation check: start transitions of no length, and leave out `Animations::sheet_changed` for
+    // the window, or for the popups.
     #[test]
     fn the_menu_changes_mode_in_one_frame() {
         use crate::style::{For, following, looks};
