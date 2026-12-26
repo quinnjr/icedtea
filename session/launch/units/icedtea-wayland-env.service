@@ -16,4 +16,21 @@ Type=oneshot
 RemainAfterExit=yes
 Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-wait wayland-env
+# The portal's backends have to follow to the display of a compositor that came after a crash. Most
+# have failed, or fail when a program asks for them before that is there: the bus then waits for
+# them for up to two minutes, and whoever asks with it. One that was asked while the old
+# compositor dumped its core may go on for ever without an answer. So start those that have
+# failed, whatever their start limit says, and again those that are older than this compositor:
+# all they had on the screen is gone. One that has started since is right, and one that is off
+# comes when it is asked for. The portal itself has no display, and goes on. Its helper that
+# rewrites launchers is for the login alone. What cannot be told is left as it is.
+ExecStartPost=-/bin/sh -c '\
+    list() { systemctl --user list-units --plain --no-legend --state="$$1" "$$2" | cut -d " " -f 1 | grep -v rewrite-launchers; }; \
+    began() { systemctl --user show --value -p ExecMainStartTimestampMonotonic "$$1"; }; \
+    units=$$(list failed "*xdg-desktop-portal*.service"); \
+    since=$$(began icedtea-compositor.service); \
+    for unit in $$(list active,activating,deactivating "*xdg-desktop-portal-*.service"); do \
+        [ "$$(began "$$unit")" -lt "$$since" ] && units="$$units $$unit"; \
+    done; \
+    [ -z "$$units" ] || { systemctl --user reset-failed $$units; exec systemctl --user --no-block restart $$units; }'
 ExecStop=-/usr/bin/env systemctl --user unset-environment WAYLAND_DISPLAY

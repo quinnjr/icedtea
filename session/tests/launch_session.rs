@@ -30,10 +30,12 @@ impl Group {
     fn new() -> Option<Self> {
         let own = fs::read_to_string("/proc/self/cgroup").ok()?;
         let own = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
-        let name = format!("icedtea-units-{}", std::process::id());
-        let path = Path::new("/sys/fs/cgroup").join(own).join(name);
-        fs::create_dir(&path).ok()?;
-        Some(Group(path))
+        let own = Path::new("/sys/fs/cgroup").join(own);
+        // Not by the process: another test may have the same number in a namespace of its own.
+        let group = tempfile::Builder::new()
+            .prefix("icedtea-units-")
+            .tempdir_in(own);
+        Some(Group(group.ok()?.keep()))
     }
 
     fn command(&self, program: &str) -> Command {
@@ -115,7 +117,7 @@ impl Manager {
         let part = "PartOf=graphical-session.target\nAfter=graphical-session.target\n";
         for (name, unit) in [
             // As upstream has it since 1.21.0.
-            ("portal", "Requisite=graphical-session.target\n"),
+            ("xdg-desktop-portal", "Requisite=graphical-session.target\n"),
             // What a user has enabled for any desktop with a Wayland display.
             ("enabled", "ConditionEnvironment=WAYLAND_DISPLAY\n"),
         ] {
@@ -123,6 +125,18 @@ impl Manager {
             fs::write(units.join(format!("{name}.service")), unit).expect("a unit");
         }
         fs::write(units.join("agent.service"), sleeps).expect("a unit");
+        // They need a display. The start limit is not over before the test is.
+        for name in [BACKEND, UNUSED, HELPER, OTHER] {
+            let run = "[ ! -e %t/no-display ] || exit 1; exec sleep 1000";
+            let unit = format!(
+                "[Unit]\n{part}StartLimitIntervalSec=1h\nStartLimitBurst=5\n\
+                 [Service]\nExecStart=/bin/sh -c '{run}'\n"
+            );
+            fs::write(units.join(name), unit).expect("a unit");
+        }
+        // It never says that it is there.
+        let starts = format!("[Unit]\n{part}[Service]\nType=notify\nExecStart=sleep 1000\n");
+        fs::write(units.join(STARTING), starts).expect("a unit");
         for (target, unit) in [
             ("graphical-session", "enabled"),
             ("graphical-session-pre", "agent"),
@@ -133,7 +147,8 @@ impl Manager {
             symlink(units.join(&unit), wants.join(&unit)).expect("a link");
         }
         let wait = "[ \"$1\" != wayland-env ] || \
-                    exec systemctl --user set-environment WAYLAND_DISPLAY=wayland-7";
+                    while [ -e \"$XDG_RUNTIME_DIR/no-socket\" ]; do sleep 0.02; done; \
+                    [ \"$1\" != wayland-env ] || exec systemctl --user set-environment WAYLAND_DISPLAY=wayland-7";
         for name in [
             "clipboard",
             "compositor",
@@ -220,6 +235,14 @@ impl Manager {
 
 const SESSION: &str = "icedtea-session.target";
 const COMPOSITOR: &str = "icedtea-compositor.service";
+/// Of the portal, and one that no program has asked for.
+const BACKEND: &str = "xdg-desktop-portal-gtk.service";
+const UNUSED: &str = "xdg-desktop-portal-wlr.service";
+const STARTING: &str = "plasma-xdg-desktop-portal-kde.service";
+/// Of the portal, but no backend.
+const HELPER: &str = "xdg-desktop-portal-rewrite-launchers.service";
+/// Not of the portal.
+const OTHER: &str = "other.service";
 
 // Mutation checks: leave out `BindsTo=graphical-session.target`, its `Before=` or
 // `PropagatesStopTo=`, `Wants=graphical-session-pre.target`, or the compositor's `ExecStop=`.
@@ -230,7 +253,7 @@ fn a_desktop_is_a_graphical_session_from_its_start_to_its_logout() {
         return;
     };
     assert!(
-        !systemd.ctl(&["start", "portal.service"]).0,
+        !systemd.ctl(&["start", "xdg-desktop-portal.service"]).0,
         "no session yet"
     );
 
@@ -246,9 +269,12 @@ fn a_desktop_is_a_graphical_session_from_its_start_to_its_logout() {
         ] {
             systemd.wait_for(unit, || systemd.is_active(unit));
         }
-        assert!(systemd.ctl(&["start", "portal.service"]).0, "{login}");
+        assert!(
+            systemd.ctl(&["start", "xdg-desktop-portal.service"]).0,
+            "{login}"
+        );
         let since = systemd.show(SESSION, "ActiveEnterTimestampMonotonic");
-        let pids = || ["portal", "enabled"].map(|unit| systemd.show(unit, "MainPID"));
+        let pids = || ["xdg-desktop-portal", "enabled"].map(|unit| systemd.show(unit, "MainPID"));
         let had = pids();
 
         // The compositor crashes, and is back.
@@ -269,7 +295,10 @@ fn a_desktop_is_a_graphical_session_from_its_start_to_its_logout() {
         for unit in [SESSION, "graphical-session.target", "enabled.service"] {
             systemd.wait_for(unit, || systemd.is_active(unit));
         }
-        assert!(systemd.ctl(&["start", "portal.service"]).0, "{login}");
+        assert!(
+            systemd.ctl(&["start", "xdg-desktop-portal.service"]).0,
+            "{login}"
+        );
 
         // And it ends by itself.
         assert!(systemd.ctl(&["kill", "-s", "TERM", COMPOSITOR]).0);
@@ -277,13 +306,110 @@ fn a_desktop_is_a_graphical_session_from_its_start_to_its_logout() {
             SESSION,
             "graphical-session.target",
             "graphical-session-pre.target",
-            "portal.service",
+            "xdg-desktop-portal.service",
             "enabled.service",
             "icedtea-shell.service",
             COMPOSITOR,
         ] {
             systemd.wait_for(unit, || systemd.show(unit, "ActiveState") == "inactive");
         }
-        assert!(!systemd.ctl(&["start", "portal.service"]).0, "it is over");
+        assert!(
+            !systemd.ctl(&["start", "xdg-desktop-portal.service"]).0,
+            "it is over"
+        );
     }
+}
+
+/// The portal's backend has failed with its display, and again for each program that asked for it
+/// before there was another, until systemd starts it no more.
+// Mutation checks: leave out the publisher's `ExecStartPost=`, or its `reset-failed` or `start`;
+// have it start all that has failed, or a backend that nobody has used; have it restart the portal.
+#[test]
+fn the_portal_has_its_backends_again_after_a_crash() {
+    let Some(systemd) = Manager::spawn() else {
+        eprintln!("{} no systemd of its own", support::SKIP_MARKER);
+        return;
+    };
+    let started = systemd.ctl(&["start", SESSION]);
+    assert!(started.0, "{}", started.1);
+    let portal = "xdg-desktop-portal.service";
+    for unit in [portal, BACKEND, HELPER, OTHER] {
+        assert!(systemd.ctl(&["start", unit]).0, "{unit}");
+    }
+    let had = systemd.show(portal, "MainPID");
+
+    let [no_display, no_socket] =
+        ["no-display", "no-socket"].map(|name| systemd.runtime.join(name));
+    for file in [&no_display, &no_socket] {
+        fs::write(file, "").expect("a file");
+    }
+    for unit in [COMPOSITOR, BACKEND, HELPER, OTHER] {
+        assert!(systemd.ctl(&["kill", "-s", "KILL", unit]).0, "{unit}");
+    }
+    let has_failed = |unit: &str| systemd.show(unit, "ActiveState") == "failed";
+    for unit in [BACKEND, OTHER] {
+        for _ in 0..5 {
+            systemd.wait_for(unit, || has_failed(unit));
+            // It has ended by the time that this says it could be started, or not.
+            let _ = systemd.ctl(&["start", unit]);
+        }
+        systemd.wait_for(unit, || has_failed(unit));
+    }
+    fs::remove_file(&no_display).expect("it was there");
+    assert!(!systemd.ctl(&["start", BACKEND]).0, "the start limit");
+
+    fs::remove_file(&no_socket).expect("it was there");
+    systemd.wait_for("the backend", || systemd.is_active(BACKEND));
+    systemd.wait_for("the publisher", || {
+        systemd.is_active("icedtea-wayland-env.service")
+    });
+    assert_eq!(systemd.show(UNUSED, "ActiveState"), "inactive");
+    for unit in [HELPER, OTHER] {
+        assert!(has_failed(unit), "{unit} is not to be started");
+    }
+    assert_eq!(systemd.show(portal, "MainPID"), had, "the portal goes on");
+}
+
+/// A backend that is asked for something while the old compositor dumps its core may never notice
+/// that this is gone. Only those that were there before the new one are started again.
+// Mutation checks: leave out what is active, or what is activating; compare with `-gt`, or not at
+// all; have it start a backend that is off, or restart the portal.
+#[test]
+fn a_backend_does_not_keep_the_display_of_a_compositor_that_crashed() {
+    let Some(systemd) = Manager::spawn() else {
+        eprintln!("{} no systemd of its own", support::SKIP_MARKER);
+        return;
+    };
+    let started = systemd.ctl(&["start", SESSION]);
+    assert!(started.0, "{}", started.1);
+    let portal = "xdg-desktop-portal.service";
+    for unit in [portal, BACKEND] {
+        assert!(systemd.ctl(&["start", unit]).0, "{unit}");
+    }
+    assert!(systemd.ctl(&["start", "--no-block", STARTING]).0);
+    systemd.wait_for(STARTING, || {
+        systemd.show(STARTING, "ActiveState") == "activating"
+            && systemd.show(STARTING, "MainPID") != "0"
+    });
+    let pids = || [BACKEND, STARTING].map(|unit| systemd.show(unit, "MainPID"));
+    let (old, had) = (pids(), systemd.show(portal, "MainPID"));
+
+    // The same display once more.
+    assert!(systemd.ctl(&["restart", "icedtea-wayland-env.service"]).0);
+    // Longer than it takes to start them again.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(pids(), old, "their display is the same");
+
+    // It answers no more, and is gone a while later. If the test ends in between, the end of
+    // the group is that of a stopped process as well.
+    for signal in ["STOP", "KILL"] {
+        assert!(systemd.ctl(&["kill", "-s", signal, COMPOSITOR]).0);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    systemd.wait_for("other backends", || {
+        let new = pids();
+        (0..2).all(|at| new[at] != "0" && new[at] != old[at])
+    });
+    assert_eq!(systemd.show(UNUSED, "ActiveState"), "inactive");
+    assert_eq!(systemd.show(portal, "MainPID"), had, "the portal goes on");
 }
