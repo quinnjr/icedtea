@@ -12,9 +12,9 @@ mod binary;
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_compositor::lock::ContextSocket;
 use icedtea_harness::{
-    Compositor, DataControlClient, IdleNotifyClient, InputMethodClient, ScreencopyClient,
-    SessionLockClient, TestClient, VirtualKeyboardClient, VirtualPointerClient, advertised_globals,
-    runtime_dir,
+    Compositor, DataControlClient, IdleInhibitClient, IdleNotifyClient, InputMethodClient,
+    ScreencopyClient, SessionLockClient, TestClient, VirtualKeyboardClient, VirtualPointerClient,
+    advertised_globals, runtime_dir,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -165,6 +165,19 @@ fn a_program_is_not_the_user_coming_back() {
         // It would be idle again after that, if it had been otherwise.
         assert!(!idle.resumed_within(300), "a program woke it up");
     }
+}
+
+/// A film that goes on behind the lock screen would keep the screen on for good.
+#[test]
+#[ignore = "needs wlr to leave out idle inhibitors while locked"]
+fn a_window_does_not_keep_a_locked_screen_on() {
+    let comp = Compositor::spawn();
+    let mut film = IdleInhibitClient::spawn(&comp.socket);
+    film.create_inhibitor();
+    let _locker = locked(&comp);
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    idle.notification(50);
+    assert!(idle.wait_idled(), "it keeps it on");
 }
 
 /// A picture of the lock screen shows the user's name, and how much of the password is

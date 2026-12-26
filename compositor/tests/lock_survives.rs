@@ -16,7 +16,7 @@ use icedtea_compositor::lock::ContextSocket;
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, LockScreenState};
 use icedtea_harness::{
     CapturedFrame, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
-    SessionLockClient, VirtualKeyboardClient, runtime_dir,
+    SessionLockClient, VirtualKeyboardClient, advertised_globals, runtime_dir,
 };
 
 const ABSENT: u8 = LockScreenState::Absent as u8;
@@ -177,6 +177,13 @@ fn press_ctrl_alt_delete(keyboard: &mut VirtualKeyboardClient) {
     press_ctrl_alt(keyboard, KEY_DELETE);
 }
 
+/// The keys stay down: there may be nobody left to tell that they are up.
+fn log_out(keyboard: &mut VirtualKeyboardClient) {
+    keyboard.key_down(KEY_LEFTCTRL);
+    keyboard.key_down(KEY_LEFTALT);
+    keyboard.key_press(KEY_BACKSPACE);
+}
+
 fn press_ctrl_alt(keyboard: &mut VirtualKeyboardClient, key: u32) {
     keyboard.key_down(KEY_LEFTCTRL);
     keyboard.key_down(KEY_LEFTALT);
@@ -259,20 +266,19 @@ fn no_client_is_served_before_the_lock() {
         return;
     };
     std::fs::write(session.unit_dir.path().join("session-lock"), "locked  ").expect("write");
+    // One of its own: other tests start compositors in the common one.
+    let dir = tempfile::tempdir().expect("tempdir");
     for _ in 0..10 {
-        let before = sockets(runtime_dir());
-        let mut compositor = command(runtime_dir(), "headless", &session.address);
+        let mut compositor = command(dir.path(), "headless", &session.address);
         compositor.env("RUNTIME_DIRECTORY", session.unit_dir.path());
         let compositor = Killed(compositor.spawn().expect("spawn the compositor"));
         let deadline = Instant::now() + Duration::from_secs(20);
         let socket = loop {
-            let new = sockets(runtime_dir())
-                .into_iter()
-                .find(|name| !before.contains(name));
-            if let Some(name) = new
-                && UnixStream::connect(runtime_dir().join(&name)).is_ok()
-            {
-                break name;
+            if let Some(name) = sockets(dir.path()).pop() {
+                let path = dir.path().join(name);
+                if UnixStream::connect(&path).is_ok() {
+                    break path.to_string_lossy().into_owned();
+                }
             }
             assert!(Instant::now() < deadline, "no socket");
         };
@@ -286,7 +292,7 @@ fn no_client_is_served_before_the_lock() {
         );
         drop(compositor);
         for suffix in ["", ".lock"] {
-            let _ = std::fs::remove_file(runtime_dir().join(format!("{socket}{suffix}")));
+            let _ = std::fs::remove_file(format!("{socket}{suffix}"));
         }
     }
 }
@@ -357,7 +363,7 @@ fn ctrl_alt_delete_always_leads_out() {
     notice_is_gone(&socket);
 
     press_ctrl_alt_delete(&mut keyboard);
-    press_ctrl_alt(&mut keyboard, KEY_BACKSPACE);
+    log_out(&mut keyboard);
     assert_eq!(exit(&mut compositor).code(), Some(0), "logged out");
     drop(locker);
 }
@@ -386,7 +392,7 @@ fn without_a_lock_screen_the_user_is_told_and_can_log_out() {
     press_ctrl_alt_delete(&mut keyboard);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(session.lock_screen(), (true, ABSENT), "still there");
-    press_ctrl_alt(&mut keyboard, KEY_BACKSPACE);
+    log_out(&mut keyboard);
     assert_eq!(exit(&mut compositor).code(), Some(0), "logged out");
 }
 
@@ -456,12 +462,19 @@ fn a_locker_that_keeps_trying_gets_in_after_a_crash() {
     let Some(session) = Session::new() else {
         return;
     };
-    let (compositor, _socket) = session.start();
+    // One of its own: in the common one, the compositor of another test may take the name.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let start = || {
+        session.start_with(|compositor| {
+            compositor.env("XDG_RUNTIME_DIR", dir.path());
+        })
+    };
+    let (compositor, _socket) = start();
     let path = session.call::<String>("LockerDisplay").expect("a socket");
     drop(locked_by_a_locker(&session));
     session.crash(compositor);
     assert!(UnixStream::connect(&path).is_err(), "control");
-    let (_compositor, _socket) = session.start();
+    let (_compositor, _socket) = start();
     wait_for("the socket", || UnixStream::connect(&path).ok());
     let mut locker = SessionLockClient::spawn(&path);
     locker.lock();
@@ -1393,6 +1406,31 @@ fn nobody_unlocks_a_machine_that_is_about_to_sleep() {
     wait_for("the hold, again", || is_held(&held).filter(|is| *is));
     unlock(&session, locker);
     assert_eq!(desktop_shows(&socket), [true]);
+}
+
+/// The deliberate way to type at the lock screen from another computer: what is started with
+/// the lockers' socket is offered all that any program is, though that has a security context
+/// as a sandbox has, and its keys count.
+#[test]
+fn whoever_has_the_socket_for_lockers_types_at_the_lock_screen() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start();
+    let mut locker = locked_by_a_locker(&session);
+    let theirs: String = session.call("LockerDisplay").expect("a socket");
+    let sorted = |socket: &str| {
+        let mut globals = advertised_globals(socket);
+        globals.sort_unstable();
+        globals
+    };
+    assert_eq!(sorted(&theirs), sorted(&socket));
+    let mut keyboard = VirtualKeyboardClient::spawn(&theirs);
+    // The first keyboard of the seat: the locker asks for it only once it is there.
+    wait_for("a key", || {
+        keyboard.key_press(KEY_A);
+        (locker.key_events() > 0).then_some(())
+    });
 }
 
 /// Without a locker of the session's own, nobody would get in again.
