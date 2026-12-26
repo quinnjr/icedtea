@@ -37,18 +37,34 @@ pub use crate::window::{NodeAddr, StyleMap, node_addr};
 /// exactly one node's `ComputedStyle` — one per window cannot animate two
 /// nodes independently.
 #[derive(Default)]
-pub struct Animations(HashMap<NodeAddr, AnimationState>);
+pub struct Animations {
+    states: HashMap<NodeAddr, AnimationState>,
+    /// The next restyle is by another sheet: see [`Self::sheet_changed`].
+    is_new_sheet: bool,
+}
 
 impl Animations {
     /// An empty map.
     #[must_use]
     pub fn new() -> Self {
-        Animations(HashMap::new())
+        Self::default()
+    }
+
+    /// The next restyle is by another sheet. What that changes is there at once: a node that
+    /// goes from the old colours to the new takes its time, and what it inherits to its children
+    /// does not, so there would be new text on an old background.
+    ///
+    /// `@keyframes` go on.
+    pub fn sheet_changed(&mut self) {
+        self.is_new_sheet = true;
+        for state in self.states.values_mut() {
+            state.end_transitions();
+        }
     }
 
     /// This frame's animated overrides for `node`; empty when nothing runs.
     pub fn sample(&mut self, node: &Node, now: Duration) -> Overrides {
-        self.0
+        self.states
             .get_mut(&node_addr(node))
             .map(|state| state.sample(now))
             .unwrap_or_default()
@@ -57,13 +73,13 @@ impl Animations {
     /// `node`'s animation state, if it has one.
     #[must_use]
     pub fn get(&self, node: &Node) -> Option<&AnimationState> {
-        self.0.get(&node_addr(node))
+        self.states.get(&node_addr(node))
     }
 
     /// Whether any node still needs a frame.
     #[must_use]
     pub fn is_active(&self, now: Duration) -> bool {
-        self.0.values().any(|state| state.is_active(now))
+        self.states.values().any(|state| state.is_active(now))
     }
 
     /// How long until any node's next change; `None` when nothing runs.
@@ -72,7 +88,7 @@ impl Animations {
     /// `AnimationState::next_deadline` is a reading of the clock.
     #[must_use]
     pub fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        self.0
+        self.states
             .values()
             .filter_map(|state| state.next_deadline(now))
             .min()
@@ -82,19 +98,19 @@ impl Animations {
     /// Drop the state of every node that is no longer styled — i.e. no
     /// longer in the tree.
     pub fn retain_live(&mut self, styles: &StyleMap) {
-        self.0.retain(|addr, _| styles.contains_key(addr));
+        self.states.retain(|addr, _| styles.contains_key(addr));
     }
 
     /// How many nodes are animating.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.states.len()
     }
 
     /// Whether nothing is animating.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.states.is_empty()
     }
 }
 
@@ -136,6 +152,7 @@ pub fn restyle_tree(
     let live: std::collections::HashSet<NodeAddr> = live.into_iter().collect();
     styles.retain(|addr, _| live.contains(addr));
     anims.retain_live(styles);
+    anims.is_new_sheet = false;
     changed
 }
 
@@ -177,12 +194,13 @@ fn restyle_one(
         .is_none_or(|old| !styles_equal(old, &computed));
     if differs {
         *changed += 1;
-        let state = anims.0.entry(addr).or_default();
-        state.restyle(previous.as_deref(), &computed, now, sheet);
+        let state = anims.states.entry(addr).or_default();
+        let before = previous.as_deref().filter(|_| !anims.is_new_sheet);
+        state.restyle(before, &computed, now, sheet);
         // A node that started nothing carries no state worth keeping; the
         // entry would otherwise grow once per node and never shrink.
         if !state.is_active(now) && state.transition_count() == 0 && state.animation_count() == 0 {
-            anims.0.remove(&addr);
+            anims.states.remove(&addr);
         }
     }
 
