@@ -128,8 +128,7 @@ fn a_popup_that_is_open_takes_the_sheet_too() {
 
 /// The first frame with the other sheet has all of it, whatever the widget has a transition for,
 /// in the window and in a popup: new text is never on an old background.
-// Mutation checks: start transitions of no length; leave out `Animations::sheet_changed` for the
-// window, or for the popups; have it not end what runs.
+// Mutation checks: leave out `Animations::sheet_changed` for the window, or for the popups.
 #[test]
 fn another_sheet_is_there_in_one_frame() {
     let settle = || (0..4).map(|_| ScriptStep::Advance(Duration::from_secs(1)));

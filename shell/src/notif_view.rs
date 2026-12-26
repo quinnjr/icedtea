@@ -1721,7 +1721,7 @@ mod tests {
         crate::style::looks::assert_legible(crate::style::For::Notifications, None, || view(&m));
     }
 
-    /// Mutation check: start transitions of no length.
+    /// Mutation check: leave out `Animations::sheet_changed`.
     #[test]
     fn the_cards_change_mode_in_one_frame() {
         let _alone = crate::style::tests::alone();

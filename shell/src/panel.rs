@@ -1995,8 +1995,7 @@ mod tests {
     }
 
     /// The bar and what is open from it, with the pointer on a window's button.
-    // Mutation checks: start transitions of no length; leave out `Animations::sheet_changed` for
-    // the bar, or for the popups.
+    // Mutation checks: leave out `Animations::sheet_changed` for the bar, or for the popups.
     #[test]
     fn the_bar_and_the_clipboard_change_mode_in_one_frame() {
         use crate::style::{For, following, looks};

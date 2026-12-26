@@ -394,7 +394,7 @@ mod tests {
     }
 
     /// It has it at once and whole, on each page: no frame has something of both modes.
-    // Mutation checks: start transitions of no length; leave out `Animations::sheet_changed`.
+    // Mutation check: leave out `Animations::sheet_changed`.
     #[test]
     fn every_page_changes_mode_in_one_frame() {
         use icedtea_ui::view::Cmd;
