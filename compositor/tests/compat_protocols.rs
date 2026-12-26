@@ -601,7 +601,7 @@ fn a_client_without_pointer_focus_cannot_name_the_cursor() {
 #[test]
 fn engaging_the_session_lock_drops_a_client_named_cursor() {
     let comp = Compositor::spawn();
-    let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
 
     let mut client = TestClient::map_toplevel(&comp.socket, "locktest.app", "locktest");
     assert!(
@@ -1270,7 +1270,7 @@ fn a_client_move_request_from_the_pointer_owner_takes_focus() {
 #[test]
 fn a_locked_session_refuses_a_client_move_request() {
     let comp = Compositor::spawn();
-    let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let mut fx = grab_fixture(&comp, &mut vp);
 
     let mut locker = SessionLockClient::spawn(&comp.socket);
@@ -1349,7 +1349,7 @@ fn a_client_resize_request_from_the_pointer_owner_starts_a_grab() {
 #[test]
 fn a_locked_session_refuses_a_client_resize_request() {
     let comp = Compositor::spawn();
-    let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let mut fx = grab_fixture(&comp, &mut vp);
     let before = window_info(&comp, fx.b_id).geometry;
 

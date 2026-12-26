@@ -848,7 +848,7 @@ fn a_reactive_popup_is_reconfigured_when_its_parent_moves() {
 #[test]
 fn a_popup_on_a_hidden_window_receives_no_input_while_the_session_is_locked() {
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let mut a = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
     assert!(a.wait_until(|c| c.last_configure().is_some()));
 
@@ -1293,8 +1293,8 @@ fn a_popup_without_a_grab_gets_no_keyboard() {
 #[test]
 fn locking_takes_the_keyboard_from_an_open_menu() {
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
-    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
+    let mut vk = comp.keyboard();
     let mut a = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
     let content = content_rect_of(&comp, "popup.app");
     let inside = (
@@ -1334,8 +1334,8 @@ fn locking_takes_the_keyboard_from_an_open_menu() {
 #[test]
 fn a_launcher_takes_the_keyboard_from_a_menu_and_has_it_back_after_a_lock() {
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
-    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
+    let _vk = comp.keyboard();
     let mut launcher = TestClient::map_layer_panel(&comp.socket, 28);
     let mut a = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
     let content = content_rect_of(&comp, "popup.app");
@@ -1377,7 +1377,7 @@ fn a_launcher_takes_the_keyboard_from_a_menu_and_has_it_back_after_a_lock() {
 #[test]
 fn an_input_method_does_not_see_what_is_typed_at_the_lock_screen() {
     let comp = Compositor::spawn();
-    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut vk = comp.keyboard();
     let mut im = InputMethodClient::spawn(&comp.socket);
     let mut ti = TextInputClient::spawn(&comp.socket);
     assert!(ti.wait_until(|c| c.entered() >= 1));
@@ -1427,7 +1427,7 @@ fn an_input_method_does_not_see_what_is_typed_at_the_lock_screen() {
 #[test]
 fn locking_takes_the_pointer_from_a_window_with_a_button_held() {
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let mut a = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
     let content = content_rect_of(&comp, "popup.app");
     let inside = (
@@ -1828,7 +1828,7 @@ fn a_menu_that_is_shown_again_gets_the_keyboard_again() {
 #[test]
 fn a_window_has_the_pointer_back_after_a_lock_without_a_move() {
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
     let content = content_rect_of(&comp, "a.app");
     let inside = (
@@ -1861,7 +1861,7 @@ fn a_window_has_the_pointer_back_after_a_lock_without_a_move() {
 #[test]
 fn a_key_held_through_an_unlock_is_released_in_the_window() {
     let comp = Compositor::spawn();
-    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut vk = comp.keyboard();
     let mut im = InputMethodClient::spawn(&comp.socket);
     let mut ti = TextInputClient::spawn(&comp.socket);
     assert!(ti.wait_until(|c| c.entered() >= 1));
@@ -1896,8 +1896,8 @@ fn a_key_held_through_an_unlock_is_released_in_the_window() {
 #[test]
 fn a_popup_opened_while_locked_is_closed() {
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
-    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
+    let mut vk = comp.keyboard();
     let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
     let mut locker = SessionLockClient::spawn(&comp.socket);
     locker.lock();
@@ -1924,7 +1924,7 @@ fn a_popup_opened_while_locked_is_closed() {
 #[test]
 fn a_popup_opened_while_locked_does_not_keep_the_keyboard_after() {
     let comp = Compositor::spawn();
-    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let _vk = comp.keyboard();
     let mut thief = TestClient::map_toplevel(&comp.socket, "thief.app", "thief");
     let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
     let mut locker = SessionLockClient::spawn(&comp.socket);
@@ -1947,7 +1947,7 @@ fn a_popup_opened_while_locked_does_not_keep_the_keyboard_after() {
 #[test]
 fn a_locked_pointer_works_again_after_a_session_lock() {
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let mut game = PointerConstraintsClient::spawn(&comp.socket);
     let content = content_rect_of(&comp, "icedtea-harness-pointer-constraints");
     let (x, y) = (
@@ -1987,7 +1987,7 @@ fn a_locked_pointer_works_again_after_a_session_lock() {
 #[test]
 fn locking_cancels_drags_and_touches() {
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let mut source = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
     let content = content_rect_of(&comp, "popup.app");
     let inside = (
@@ -2667,7 +2667,7 @@ fn a_hidden_menu_gives_the_keyboard_back_without_a_key() {
 fn a_press_outside_the_panels_is_told_of() {
     const BTN_RIGHT: u32 = 0x111;
     let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
     let mut window = TestClient::map_toplevel(&comp.socket, "a.app", "a");
     let told = |vp: &mut VirtualPointerClient| {
