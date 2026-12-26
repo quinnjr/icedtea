@@ -28,7 +28,7 @@ use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use icedtea_registry_schema::Power;
@@ -408,7 +408,7 @@ pub struct LockFlow {
     wm: SharedWm,
     /// `None` until it could be read, which is not the same as having no locker.
     /// Or why it is not known.
-    policy: Mutex<Result<Power, Trouble>>,
+    policy: Mutex<Result<Policy, Trouble>>,
     poll_interval: Duration,
     budget: Duration,
     /// What the user is to know of. It changes along with the policy, under its lock.
@@ -420,8 +420,10 @@ pub struct LockFlow {
     children: Mutex<()>,
     /// See [`Self::adopt_lockers`].
     adopts: AtomicBool,
-    /// Held while the locker is asked whether it works, see [`Self::check_locker`].
-    checking: Mutex<()>,
+    /// Whether to look at the locker once more, and what is rung for that, see
+    /// [`Self::watch_locker`].
+    is_check_due: Mutex<bool>,
+    check_bell: Condvar,
     /// Test-only: where the services of PAM are.
     #[cfg(test)]
     services: Option<Vec<std::path::PathBuf>>,
@@ -512,13 +514,14 @@ impl LockFlow {
         Self {
             logind,
             wm,
-            policy: Mutex::new(policy.ok_or(Trouble::NoPolicy)),
+            policy: Mutex::new(policy.map(undamaged).ok_or(Trouble::NoPolicy)),
             poll_interval,
             budget,
             notice,
             children: Mutex::new(()),
             adopts: AtomicBool::new(false),
-            checking: Mutex::new(()),
+            is_check_due: Mutex::new(false),
+            check_bell: Condvar::new(),
             #[cfg(test)]
             services: None,
             #[cfg(test)]
@@ -561,26 +564,27 @@ impl LockFlow {
 
     /// Go by this policy from now on. What was to be locked meanwhile, is.
     pub fn set_policy(&self, power: Power) {
-        self.follow(Policy {
-            power,
-            damaged: Vec::new(),
-        });
+        self.follow(undamaged(power));
     }
 
     /// As [`Self::set_policy`], for one of which some settings may be damaged.
     pub fn follow(&self, policy: Policy) {
-        let Policy { power, damaged } = policy;
-        let trouble = if power.locker_command.is_none() && power.lock_idle_timeout_ms.is_some() {
+        let trouble = self.trouble_with(&policy);
+        self.replace_policy(Ok(policy), trouble);
+        self.bell.retry_now();
+    }
+
+    /// What is wrong with this policy, if anything is.
+    fn trouble_with(&self, Policy { power, damaged }: &Policy) -> Option<Trouble> {
+        if power.locker_command.is_none() && power.lock_idle_timeout_ms.is_some() {
             Some(Trouble::NoLocker)
-        } else if self.wants_lock_but_has_no_service(&power) {
+        } else if power.own_locker().is_some() && locks_by_itself(power) && !self.can_lock(power) {
             Some(Trouble::NoService)
         } else if damaged.contains(&LOCKER_COMMAND) {
             Some(Trouble::LockerRemembered)
         } else {
             (!damaged.is_empty()).then_some(Trouble::PolicyDamaged)
-        };
-        self.replace_policy(Ok(power), trouble);
-        self.bell.retry_now();
+        }
     }
 
     /// The policy is not known any more, for this reason. What is to be locked is, once
@@ -589,8 +593,8 @@ impl LockFlow {
         self.replace_policy(Err(why), Some(why));
     }
 
-    fn replace_policy(&self, policy: Result<Power, Trouble>, trouble: Option<Trouble>) {
-        let locks = policy.as_ref().ok();
+    fn replace_policy(&self, policy: Result<Policy, Trouble>, trouble: Option<Trouble>) {
+        let locks = policy.as_ref().ok().map(|policy| &policy.power);
         let locks = locks.map(|power| Locks::of(power, self.can_lock(power)));
         let mut now = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let before = std::mem::replace(&mut *now, policy);
@@ -610,12 +614,16 @@ impl LockFlow {
     pub fn cannot_lock(&self, was_asked: bool) -> bool {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let (why, is_final) = match &*policy {
-            Ok(policy) if self.can_lock(policy) => return false,
-            Ok(policy) if policy.locker_command.is_some() => (Trouble::NoService, true),
+            Ok(policy) if self.can_lock(&policy.power) => return false,
+            Ok(policy) if policy.power.locker_command.is_some() => (Trouble::NoService, true),
             Ok(_) => (Trouble::NoLocker, true),
             Err(why) => (*why, false),
         };
         self.notice.begin(why, was_asked);
+        drop(policy);
+        if why == Trouble::NoService {
+            self.check_locker();
+        }
         is_final
     }
 
@@ -628,16 +636,26 @@ impl LockFlow {
         policy.can_lock()
     }
 
-    fn wants_lock_but_has_no_service(&self, policy: &Power) -> bool {
-        let is_wanted = policy.lock_before_sleep || policy.lock_idle_timeout_ms.is_some();
-        is_wanted && policy.own_locker().is_some() && !self.can_lock(policy)
+    /// The service of PAM may be there by now, and then its trouble is over.
+    fn look_for_service(&self) {
+        if !self.notice.has(Trouble::NoService) {
+            return;
+        }
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(known) = &*policy
+            && self.can_lock(&known.power)
+        {
+            let locks = Locks::of(&known.power, true);
+            let trouble = self.trouble_with(known);
+            self.notice.follow(Some(locks), trouble, |_| false);
+        }
     }
 
     /// The locker of `tried` does not lock. Returns whether the user was told, which they
     /// are not if there is another by now that was not tried yet.
     fn does_not_lock(&self, tried: Power) -> bool {
         let now = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        let is_told = is_same_locker(&Ok(tried), &now);
+        let is_told = is_same_locker(&Ok(undamaged(tried)), &now);
         if is_told {
             self.notice.begin(Trouble::NotLocking, true);
         }
@@ -656,7 +674,7 @@ impl LockFlow {
 
     fn policy(&self) -> Option<Power> {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        policy.clone().ok()
+        policy.as_ref().ok().map(|policy| policy.power.clone())
     }
 
     /// Have `tell` show the user when locking does not work.
@@ -945,12 +963,9 @@ impl LockFlow {
             state.is_locked = is_locked;
         }
         if is_locked {
-            let can_lock = self.policy().is_some_and(|policy| self.can_lock(&policy));
-            self.notice.end(|trouble| match trouble {
-                Trouble::NotLocking | Trouble::LockerBroken => true,
-                Trouble::NoService => can_lock,
-                _ => false,
-            });
+            self.notice
+                .end(|trouble| matches!(trouble, Trouble::NotLocking | Trouble::LockerBroken));
+            self.look_for_service();
         }
     }
 
@@ -1821,12 +1836,24 @@ impl LogindEvents for LockFlow {
     }
 }
 
+fn undamaged(power: Power) -> Policy {
+    Policy {
+        power,
+        damaged: Vec::new(),
+    }
+}
+
+/// Whether the session is to be locked without anyone asking for it.
+fn locks_by_itself(power: &Power) -> bool {
+    power.lock_before_sleep || power.lock_idle_timeout_ms.is_some()
+}
+
 /// Whether the policy names the same locker as `before`. One that was not read yet did
 /// not name another.
-fn is_same_locker(before: &Result<Power, Trouble>, now: &Result<Power, Trouble>) -> bool {
-    let locker = |policy: &Result<Power, Trouble>| {
-        let power = policy.as_ref().ok();
-        power.map(|power| power.locker_command.clone())
+fn is_same_locker(before: &Result<Policy, Trouble>, now: &Result<Policy, Trouble>) -> bool {
+    let locker = |policy: &Result<Policy, Trouble>| {
+        let policy = policy.as_ref().ok();
+        policy.map(|policy| policy.power.locker_command.clone())
     };
     matches!(before, Err(Trouble::NoPolicy)) || locker(before) == locker(now)
 }

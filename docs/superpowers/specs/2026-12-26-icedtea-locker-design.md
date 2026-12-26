@@ -210,6 +210,10 @@ interface has been fixed for decades, and it lets the answer be written straight
 | Debian | `@include common-auth` | if `libpam-fprintd` is set up, it waits for a finger before it takes the password, as `sudo` does there |
 | Fedora | `include password-auth` | not `system-auth`: with a fingerprint reader set up, that waits for a finger *before* it takes the password. GDM does the same |
 
+*Where nobody has a password* the administrator has to write another one: with authselect's
+`with-smartcard-required`, Fedora's `password-auth` has a `pam_deny` near its top and says no to
+everyone. `--check` does not see that, as it does not know what the modules do. The file says so.
+
 `account` is the same file each time (Debian: `common-account`). It goes to `/etc/pam.d` as
 a configuration file (Arch `backup=`, `conffiles`,
 `%config(noreplace)`).
@@ -398,6 +402,9 @@ switch to. Two people at one computer log out, or use another VT.
   the compositor still locks before sleep, so the notice says what follows and what helps:
   that this computer could not be unlocked after a sleep, and how to reinstall the lock screen or
   turn off locking before sleep. A check that takes more than 10 s has not said no.
+  Who is locked neither before sleep nor when idle is not told at the start, but when they ask for
+  a lock. While one of the two notices stands, the daemon looks again every 30 s, so that it goes
+  once that is repaired. Otherwise it does not wake up for this.
 
 ## What the compositor has to change
 
@@ -407,12 +414,12 @@ needs `wlr`:
 
 1. While locked, a virtual keyboard or pointer is not the seat's, and has no effect: not by
    its creation, keymap, modifiers, group, keys or clicks, and it is not the user being
-   there. Today it is all of that, for swaylock as well.
+   there. It was all of that before, for swaylock as well.
 2. Sandboxed apps are not offered what is for the desktop: pictures of the screen, the
    clipboard without focus, input, layers, outputs, gamma.
 3. An input method is not told of a lock surface's text field.
 
-They are to be there before this locker becomes the default. The key that turns a screen on
+They are there, since `wlr` 0.20.43. The key that turns a screen on
 is passed on, once something turns screens off.
 
 The session daemon sets `ICEDTEA_LOCKED=1` if the session is locked as it starts a locker,

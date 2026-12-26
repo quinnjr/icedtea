@@ -1,5 +1,8 @@
 #%PAM-1.0
 # The lock screen of icedtea. It goes to /etc/pam.d/icedtea-locker.
 # Not system-auth: that waits for a finger before it takes the password.
+# A computer where nobody has a password needs other lines here: with authselect's
+# with-smartcard-required, password-auth says no to everyone, and "icedtea-locker --check" does
+# not see that.
 auth       include      password-auth
 account    include      password-auth

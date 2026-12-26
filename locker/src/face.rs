@@ -517,7 +517,6 @@ mod tests {
         }
     }
 
-    // Mutation checks: leave out the edge of a wrong one, the dots, or the scale.
     /// The fonts keep the runs of text that they have shaped.
     // Mutation check: leave them there.
     #[test]
@@ -540,6 +539,7 @@ mod tests {
         assert_eq!(face.fonts.shape_cache_len(), 0);
     }
 
+    // Mutation checks: leave out the edge of a wrong one, the dots, or the scale.
     #[test]
     fn a_panel_shows_the_field_as_it_is_at_any_scale() {
         let mut face = Face::new();

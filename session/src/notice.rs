@@ -39,8 +39,8 @@ impl Locks {
         }
     }
 
-    #[must_use]
     /// `has_locker` is whether there is one that could unlock again.
+    #[must_use]
     pub fn of(power: &Power, has_locker: bool) -> Self {
         Self::new(
             has_locker && power.lock_idle_timeout_ms.is_some(),
@@ -178,7 +178,12 @@ impl Trouble {
 
     /// Whether there is nothing wrong in that with these settings.
     fn is_moot(self, locks: Option<Locks>) -> bool {
-        self == Self::SleptUnlocked && locks.is_some_and(|locks| !locks.before_sleep)
+        locks.is_some_and(|locks| match self {
+            Self::SleptUnlocked => !locks.before_sleep,
+            // Who only locks by hand hears of it then.
+            Self::LockerBroken => locks == Locks::default(),
+            _ => false,
+        })
     }
 }
 
@@ -249,6 +254,11 @@ impl Notice {
             now.troubles.extend(trouble);
             ((), false)
         });
+    }
+
+    pub(crate) fn has(&self, trouble: Trouble) -> bool {
+        let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.troubles.contains(&trouble)
     }
 
     /// Those that `is_over` is true of are not there any more.
@@ -695,7 +705,11 @@ mod tests {
                     let news = || std::mem::take(&mut *shown.lock().unwrap());
                     let with = trouble.is_with_policy().then_some(trouble);
                     let warning = |locks: Locks| {
-                        let is_there = trouble != Trouble::SleptUnlocked || locks.before_sleep;
+                        let is_there = match trouble {
+                            Trouble::SleptUnlocked => locks.before_sleep,
+                            Trouble::LockerBroken => locks.before_sleep || locks.when_idle,
+                            _ => true,
+                        };
                         is_there.then(|| {
                             let text = trouble.text(locks);
                             let promises = ["when idle", "before sleep"].map(|w| text.contains(w));
