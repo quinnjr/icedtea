@@ -408,9 +408,6 @@ impl Drop for RuntimeDirSwap {
 /// so. The session daemon has a new one up well within that, if there is to be
 /// one.
 const NOTICE_DELAY: Duration = Duration::from_secs(4);
-/// How long the machine is awake at most from when sleep was announced until it is over. A
-/// session that never hears of the end would stay locked for good.
-const SLEEP_TAKES: Duration = Duration::from_secs(60);
 /// How long the notice stays that the user asked for. Nobody may be there any
 /// more, and the next one is not to find it.
 const ASKED_FOR: Duration = Duration::from_secs(30);
@@ -595,9 +592,13 @@ impl State {
 
     /// The machine is about to sleep, or that is over. In between nobody unlocks: it would
     /// lie there with the desktop open.
-    pub(crate) fn expect_sleep(&mut self, is_near: bool) {
-        // This clock stands still while the machine sleeps, or most of that time.
-        self.lock_screen.asleep_until = is_near.then(|| Instant::now() + SLEEP_TAKES);
+    ///
+    /// It `takes` this long at most. A session that never hears of the end would stay locked
+    /// for good.
+    pub(crate) fn expect_sleep(&mut self, takes: Option<Duration>) {
+        // This clock stands still while the machine sleeps. Where it does not, as in some
+        // kinds of suspend-to-idle, that ends too early.
+        self.lock_screen.asleep_until = takes.map(|takes| Instant::now() + takes);
     }
 
     pub(crate) fn sleep_is_near(&self) -> bool {
@@ -1102,11 +1103,12 @@ mod tests {
         let (events, _) = crossbeam_channel::unbounded();
         let mut state = State::new(icedtea_registry_schema::default_config(), events);
         assert!(!state.sleep_is_near());
-        state.expect_sleep(true);
+        let takes = Duration::from_secs(60);
+        state.expect_sleep(Some(takes));
         assert!(state.sleep_is_near());
         let until = state.lock_screen.asleep_until.expect("it is near");
-        assert!(until <= Instant::now() + SLEEP_TAKES);
-        state.lock_screen.asleep_until = until.checked_sub(SLEEP_TAKES);
+        assert!(until <= Instant::now() + takes);
+        state.lock_screen.asleep_until = until.checked_sub(takes);
         assert!(!state.sleep_is_near());
     }
 
@@ -1147,7 +1149,7 @@ mod tests {
                 state.enter_lock();
                 state.lock_screen.broken = true;
                 assert!(state.lock_screen.asked, "control: a locker's");
-                state.expect_sleep(true);
+                state.expect_sleep(Some(Duration::from_secs(60)));
                 wlr::SeatHandler::session_lock_changed(state, false);
                 assert!(state.session_locked);
                 assert_eq!(state.lock_screen_state(), LockScreenState::Absent);

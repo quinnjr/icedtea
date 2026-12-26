@@ -6785,8 +6785,8 @@ impl State {
                 let _ = reply.send(());
                 return Some(());
             }
-            DbCommand::Sleeping(is_sleeping) => {
-                self.expect_sleep(is_sleeping);
+            DbCommand::Sleeping(takes) => {
+                self.expect_sleep(takes);
                 return Some(());
             }
             DbCommand::LockerDamaged(is_damaged) => {

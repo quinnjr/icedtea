@@ -99,7 +99,7 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>) {
                     .and_then(|system| hold_sleep(&system, &ask, &socket, &policy, &mut delay_max));
                 if let Err(err) = held {
                     // Nobody says any more when sleep is over.
-                    ask.send(DbCommand::Sleeping(false));
+                    ask.send(DbCommand::Sleeping(None));
                     // There may be no system bus at all, which is said once.
                     let text = err.to_string();
                     if text != said {
@@ -292,12 +292,13 @@ fn hold_sleep(
                         (asked, due) = (Asked::default(), None);
                         let lock_after = own_lock_after(*delay_max);
                         // Before anyone is told that it is locked, who could unlock then.
-                        ask.send(DbCommand::Sleeping(wanted()));
+                        let takes = wanted().then(|| sleep_takes(*delay_max));
+                        ask.send(DbCommand::Sleeping(takes));
                         hide_desktop(ask, lock_after, wanted, || crate::lock::take(socket));
                         drop(held.take());
                     }
                     Ok(false) => {
-                        ask.send(DbCommand::Sleeping(false));
+                        ask.send(DbCommand::Sleeping(None));
                         (asked, due) = (Asked::send(system)?, Some(Instant::now() + SILENCE));
                         refusals = 0;
                     }
@@ -310,7 +311,7 @@ fn hold_sleep(
                     && name == LOGIND
                 {
                     // It does not say any more that sleep is over.
-                    ask.send(DbCommand::Sleeping(false));
+                    ask.send(DbCommand::Sleeping(None));
                     if !new.is_empty() {
                         (asked, due) = (Asked::send(system)?, Some(Instant::now() + SILENCE));
                         refusals = 0;
@@ -352,6 +353,15 @@ fn is_locker_damaged(policy: &Result<Policy, RegistryError>) -> Option<bool> {
         Ok(_) => Some(false),
         Err(err) => is_damage(err).then_some(true),
     }
+}
+
+/// How long the machine is awake at most from when sleep was announced until it is over, if
+/// logind waits for `delay_max` before it. Others may hold it up for all of that.
+fn sleep_takes(delay_max: Duration) -> Duration {
+    const LEAST: Duration = Duration::from_secs(60);
+    const MOST: Duration = Duration::from_secs(24 * 60 * 60);
+    let after = Duration::from_secs(30);
+    delay_max.saturating_add(after).clamp(LEAST, MOST)
 }
 
 /// Whether to lock before sleep by this policy, `None` if it is not known.
@@ -520,8 +530,8 @@ mod tests {
         inhibited: crossbeam_channel::Receiver<(Does, UnixStream)>,
         /// When it took the lock itself.
         locked: crossbeam_channel::Receiver<Instant>,
-        /// Whether it said that sleep is near.
-        sleeping: crossbeam_channel::Receiver<bool>,
+        /// How long it said that sleep takes, if it is near.
+        sleeping: crossbeam_channel::Receiver<Option<Duration>>,
         /// The name of the one that is guarded, on the bus.
         guard: String,
         log: Log,
@@ -596,8 +606,8 @@ mod tests {
                             is_locked = true;
                             let _ = reply.send(());
                         }
-                        DbCommand::Sleeping(is_near) => {
-                            let _ = said.send(is_near);
+                        DbCommand::Sleeping(takes) => {
+                            let _ = said.send(takes);
                         }
                         other => panic!("{other:?}"),
                     }
@@ -709,27 +719,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sleep_takes_longer_than_logind_waits_and_not_for_ever() {
+        for (delay_max, takes) in [(0, 60), (5, 60), (30, 60), (31, 61), (120, 150)] {
+            let took = sleep_takes(Duration::from_secs(delay_max));
+            assert_eq!(took, Duration::from_secs(takes), "{delay_max}");
+        }
+        assert_eq!(sleep_takes(Duration::MAX), Duration::from_secs(86_400));
+    }
+
     /// Who unlocks in between comes too late. But it ends, or nobody could unlock any more.
     // Mutation checks: do not say so, or not when logind is gone.
     #[test]
     fn sleep_is_near_until_logind_says_otherwise_or_is_gone() {
-        let Some(guarded) = Guarded::new(&[Does::Grants], Some(5_000_000)) else {
+        // `InhibitDelayMaxSec=120`: someone else may hold the sleep up as long.
+        let Some(guarded) = Guarded::new(&[Does::Grants], Some(120_000_000)) else {
             return;
         };
         let said = || guarded.sleeping.recv_timeout(PATIENCE).expect("it says so");
         let _first = guarded.inhibited(Does::Grants);
+        // For the answer to the other question to get there.
+        std::thread::sleep(Duration::from_millis(300));
         guarded.announce(true);
-        assert!(said());
+        assert_eq!(said(), Some(Duration::from_secs(150)));
         guarded.announce(false);
-        assert!(!said());
+        assert_eq!(said(), None);
         let _second = guarded.inhibited(Does::Grants);
         guarded.announce(true);
-        assert!(said());
+        assert!(said().is_some());
         guarded
             .logind
             .wait(guarded.logind.inner().release_name(LOGIND))
             .expect("it goes");
-        assert!(!said());
+        assert_eq!(said(), None);
     }
 
     /// One that is granted only while the machine goes to sleep would hold that up, and a
