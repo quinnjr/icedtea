@@ -1,0 +1,360 @@
+# icedtea lock screen — Design
+
+**Date:** 2026-12-26
+**Status:** proposed; a security review comes before any code.
+**Builds on:** `2026-09-19-de-session-vm-design.md` ("Locking"), which this leaves as it is.
+**Mock-up:** canvas "Files + Lock screen", page "Lock screen".
+
+## Goal
+
+A lock screen of our own, `icedtea-locker`, in place of `swaylock`: it looks like the
+desktop, and works without being set up. Everything around it exists. The compositor
+keeps the session locked whatever happens to a locker, tells of the lock only when each
+display shows it, and hides the desktop, input methods and layers. The session daemon
+starts a locker, replaces one that dies or hangs, and locks before sleep. So the locker
+only has to draw, take a password, ask PAM, and unlock.
+
+## What it protects against
+
+| Who | |
+|---|---|
+| Someone at the keyboard of a locked computer | **Must not get in**, whatever they press, plug in, crash or wait for |
+| Someone who reads the disk, a log or a crash report later | must not find the password: swap, core dumps, journal |
+| A sandboxed app | must neither unlock nor see keys. It can type and take pictures today, see [Compositor](#what-the-compositor-has-to-change) |
+| Another program of the same user, not in a sandbox | **Not kept out**: it can change `locker_command` or put its own locker there. What is below makes it harder to read the password, and is no boundary |
+| root, or someone who opens the computer while it is on | no |
+
+Two rules decide in doubt. *Locked*: only an explicit yes from PAM unlocks. No error,
+end of a process, timeout, signal, option or environment variable does. *Not locked
+out*: what is not needed for the password (picture, theme, font, name) may fail without
+the password field failing.
+
+## Processes
+
+One program, three roles, each a fresh `exec` of itself (through a descriptor of its own
+file, opened at the start, so that an upgrade while locked does no harm):
+
+```text
+icedtea-locker            Wayland, keys, password, drawing. No D-Bus, no image decoder.
+ ├─ --look   (one)        settings, wallpaper, user's name. Never sees a key.
+ └─ --ask    (one a try)  PAM, and nothing else. Ends with its answer.
+```
+
+**Locker.** One thread, one `poll` loop. It is the only client of the lock.
+
+**`--ask`** is started for each try, and not once as in swaylock (which forks one child
+at its start and keeps it). A module that crashes or leaks takes only that try with it,
+a hang ends with a kill, and all copies of the password that libpam and its modules
+made go with the process. It costs a few ms on top of PAM's own.
+
+- Rights: those of the user, and no more *can be taken away*. `pam_unix` runs the
+  setuid (Arch, Fedora) or setgid (Debian) `unix_chkpwd`, which `no_new_privs`,
+  and so also seccomp and Landlock without privileges, would break. For the same
+  reason `icedtea-session.service` has no sandbox. What it does get: an environment of
+  `PATH`, `LANG`, `LC_*`, `HOME`, `USER`, `XDG_RUNTIME_DIR` and `KRB5CCNAME` only; no
+  descriptor but its socket and stderr; no core dump; no Wayland and no terminal.
+- It has the user from `getuid()`, not from an argument.
+- Talk: a `SOCK_SEQPACKET` pair, a tag byte and at most 512 bytes of text a message, as
+  wdm's `pamwire.rs` does it. To the locker: `Prompt{echo}`, `Info`, `Error`, `Yes`,
+  `No(kind)`. To PAM: `Answer`. A message that is not one of these, out of turn or too
+  long ends the try as an error.
+- `Yes` is sent once, after `pam_authenticate` returned `PAM_SUCCESS`. The locker takes
+  it only from the try that is running, and drops the socket of one that it gave up.
+
+**`--look`** reads the registry (session bus), opens and scales the wallpaper, and asks
+for the user's full name (`getpwuid`, which can go to a directory service and hang). It
+hands back text, colours and, per size asked for, pixels in a `memfd` which is used as
+the `wl_shm` pool as it is, once its size is checked and sealed (not its content: wlroots
+maps a pool for writing). It has the limits of the icon helper
+(`icons/src/helper.rs`): time, memory, files, `no_new_privs`. It stays to tell of a
+change between light and dark, and ends with that; the locker starts a new one, at most
+one a second. If it hangs or dies, it is started once more after 10 s,
+and then the background stays plain.
+
+## With our toolkit?
+
+| | swaylock kept | widgets of `icedtea-ui` | own loop, `icedtea-ui` for drawing | everything of its own |
+|---|---|---|---|---|
+| Between key and password | small, C | view tree, reconciler, `Rc<str>` copies in properties, controllers, timers, a11y | **one function of ours** | the same |
+| Text, fonts, icons | few | yes | **yes** | to be written again |
+| Looks like the desktop | no | yes | **yes** | with effort |
+| New code (estimate) | 0 | ~0.8k lines | **~2.5k lines** | ~4k lines |
+
+**Decision: the third.** `PasswordEntry` holds its text as an ordinary string, which is
+cloned with every redraw. That is right for an app and wrong here, and to change it
+would touch the whole toolkit of 100k lines. Used are `text`, `paint` and `shm` alone,
+with `default-features = false, features = ["fontconfig"]`: no a11y, no bus, no GPU.
+
+*Budgets*, to be measured before it is done and noted here: first frame (plain colour,
+clock follows) within 100 ms of its start; 40 MB resident beyond the wallpaper's pixels
+(33 MB for each 4K size); no wake-up while locked but the clock's, once a minute.
+
+## Locking, step by step
+
+1. **Can it unlock at all?** If the session is not locked yet, it looks for
+   `/etc/pam.d/icedtea-locker` or `/usr/lib/pam.d/icedtea-locker`. Without one PAM would
+   use `other`, which says no to everyone. It then exits with an error and does not
+   lock, and the daemon tells the user, as for any locker that does not lock. If the
+   session *is* locked already (`LockScreen()` cannot be asked without a bus, so the
+   daemon says so in `ICEDTEA_LOCKED=1`), it goes on and shows the error.
+2. `ext_session_lock_manager_v1.lock`, a surface for each output, one plain frame each.
+   Nothing before that reads a file that can hang: no font, no picture.
+3. `locked` comes. Before it no key counts: what was typed as the screen locked was
+   meant for a window. If `finished` comes instead, it exits with 1.
+4. Font, clock, `--look`.
+5. On `Yes`: `unlock_and_destroy`, a round trip, up to 2 s for `--ask` to refresh
+   credentials and clear the count of wrong tries ([PAM](#pam)), exit 0. A `Yes` cannot
+   come before `locked`, as no key counts before.
+
+**If it dies**, at any step: the session stays locked, black, and the daemon starts
+another, which takes over through the socket for lockers. That one begins with an empty
+field; a try that was running is killed by `PR_SET_PDEATHSIG`. Panics abort. The one
+new part: a locker that dies because of a *font or theme* would do so again and again.
+So it notes its start in `$XDG_RUNTIME_DIR/icedtea-locker`, and removes that at its
+orderly end. The third start within 60 s is *plain*: no `--look`, no text, only field,
+dots and colours, as swaylock has them.
+
+**How the compositor knows that it is ours:** as today, by the socket for lockers, whose
+address the daemon gives it as `WAYLAND_DISPLAY`. Nothing is added: a name, path or
+hash of the program would prove nothing, as the user's own programs could be started
+the same way.
+
+## PAM
+
+**Library.** Looked up on 2026-12-26:
+
+| Crate | | |
+|---|---|---|
+| `pam-client2` 0.5.6 | 2026-11, MPL-2.0, used by wdm | maintained, by one person; ~4k lines. The answer is a `CString` that nobody clears |
+| `nonstick` 0.1.2 | 2026-03, MIT | young |
+| `pam` 0.8.0, `pam-client` 0.5.0 | 2023, 2022 | not maintained |
+
+**Decision: own declarations of six functions** (`pam_start`, `pam_authenticate`,
+`pam_acct_mgmt`, `pam_setcred`, `pam_end`, `pam_strerror`) and the conversation callback,
+about 150 lines, all `unsafe` of the crate in one file. That interface has been fixed for
+decades, and it lets the answer be written straight into the `calloc`ed reply that libpam
+clears and frees. No bindgen. `libpam` is the one new C library (`libpam0g`, `pam`).
+Otherwise new: `zeroize` 1.9.2. `rustix` 1.1.7, `xkbcommon` 0.9.0 and `wayland-client`
+0.31.15 are there.
+
+**Service `icedtea-locker`**, a file per distribution, only `auth` and `account`:
+
+| | `auth` | Why |
+|---|---|---|
+| Arch | `include system-auth` | not `login`, as swaylock has: with it `pam_nologin` keeps the user out of an open session shortly before a shutdown, and `pam_shells` once their shell is gone |
+| Debian | `@include common-auth` | if `libpam-fprintd` is set up, it waits for a finger before it takes the password, as `sudo` does there |
+| Fedora | `include password-auth` | not `system-auth`: with a fingerprint reader set up, that waits for a finger *before* it takes the password. GDM does the same |
+
+`account` is the same file each time (Debian: `common-account`). It goes to `/etc/pam.d` as
+a configuration file (Arch `backup=`, `conffiles`,
+`%config(noreplace)`).
+
+**The conversation.** A try starts with Enter, not before: some stacks say yes without
+any question.
+
+- First hidden prompt: answered with the password that was typed. Each further prompt
+  (a code, a second factor, a new try of `pam_systemd_home`) is shown with its own text
+  and an empty field. A prompt with echo shows what is typed. An answer is given once,
+  and what was typed ahead is cleared when a further prompt comes: it was meant for another.
+- `Info` and `Error` are shown as they come ("Place your finger…", "The account is
+  locked due to 3 failed logins."), as one line of plain text each, at most four.
+- *Enter in an empty field* starts a try as well. That is how a fingerprint or an
+  account without a password works, and with those PAM asks for nothing. If it asks for a
+  password, the try is killed and the field says "Type your password". `pam_faillock`
+  counts only after an answer, so Enter alone never locks the account. Whether an account
+  without a password opens is up to PAM (`nullok`), as at the login.
+- **Fingerprint and smartcard at the same time as the password** need a second try next to
+  the first, with a service of their own (`icedtea-locker-fingerprint`, as GDM and KDE
+  have). Left out at first; the processes allow for it.
+
+**Delays and `pam_faillock`.** PAM's own delay stays (2 s after a wrong one) and is waited
+for in `--ask`. The locker adds a floor of its own: after a try that was given an answer,
+the next begins 2 s later at the earliest, *however that one ended*. Otherwise Esc, which
+kills `--ask`, would be a way around PAM's delay. `pam_faillock` works without root, as the
+file with the count belongs to the user and is there since a login with a password. (Without
+one, after an automatic login, it does not count here. The delays are what is left then.)
+Arch: three wrong ones lock for 10 minutes, and PAM says so. Fedora says nothing (`silent`),
+so from the third wrong try on the locker adds "After several wrong tries the account may be
+locked for some minutes."
+
+**Expired account or password: no reason to stay locked.** `pam_acct_mgmt` decides who may
+*log in*; this session is open. To refuse would keep the user from unsaved work and not
+end the session, and a new password belongs in a login. swaylock does not ask either. It is
+called all the same, *after* `Yes`, together with `pam_setcred(PAM_REFRESH_CRED)` (Kerberos),
+and its answer goes to the journal only: on Fedora it is the account part that sets the
+count of `pam_faillock` back. Without it, wrong tries of different unlocks would add up, and
+lock the account.
+
+**Answers shown:**
+
+| PAM | Shown |
+|---|---|
+| `AUTH_ERR`, `USER_UNKNOWN`, `PERM_DENIED`, `MAXTRIES` | "That password is not right. Try again." and what PAM said |
+| any other, or `--ask` ended without an answer | "The password could not be checked." It is not called wrong. The journal has PAM's code, never its text |
+| nothing for 10 s | "Still checking. Press Esc to cancel." |
+| nothing for 120 s | killed, as an error |
+
+A try that cannot be killed (stuck in the kernel) is left alone, and the next one starts.
+With three of those no more are started, and the user is told of the way out, which is
+the compositor's: Ctrl+Alt+Delete.
+
+## The password in memory
+
+- *One buffer* of 512 bytes (`PAM_MAX_RESP_SIZE`), made once, on a page of its own:
+  `mlock`, `MADV_DONTDUMP`, `MADV_WIPEONFORK`. It never grows, so nothing is copied to
+  grow it. If `mlock` fails, a warning, and it goes on. When it is full, further
+  characters are refused, and the field says so.
+- A key goes from the Wayland event through xkbcommon into the buffer in the same call:
+  no queue, no message type, no `String`. It is sent from the buffer by `sendmsg`.
+- *Cleared* (`zeroize`) when sent, on Esc and Ctrl+U, 30 s after the last key, before
+  exit, and if the computer slept (`CLOCK_BOOTTIME` ran ahead of `CLOCK_MONOTONIC`).
+- The type has neither `Clone`, `Debug`, `Display` nor `AsRef<str>`. Drawing gets the
+  *number* of characters. No log line has a key, a keysym, or that number.
+- Both processes: `PR_SET_DUMPABLE 0` as the first thing (no core dump, no `ptrace`, no
+  `/proc/…/mem` for others of the user) and `RLIMIT_CORE 0`.
+- *Not used at all:* clipboard and primary selection (no data device is bound), IME
+  (`text-input` is not bound, and the compositor gives an input method no key while
+  locked), AT-SPI.
+
+*What remains:* the kernel's buffers of the socket, the key events in the compositor's
+and libwayland's buffers until they are written over, and libpam's copies until `--ask`
+ends. mlock does not keep a page out of a hibernation image; whoever hibernates with
+half a password typed relies on an encrypted swap. `memfd_secret` would help, but makes
+hibernation impossible while it is open.
+
+## Keys
+
+- *The first key* on the clock shows the field. If it makes a character, that counts, so
+  that one can start typing at once; Enter, Esc, Space and modifiers only wake.
+  The same if the screen was off: the compositor turns it on and passes the key on.
+- While a try runs, keys go into the (empty) buffer for the next: whoever notices a typo
+  types on during the 2 s. An Enter then is kept, and counts if the answer is no.
+- *Repeat*: only Backspace. A letter that is held, by a cat or a release that got lost,
+  comes once.
+- Backspace removes a character, Ctrl+Backspace, Ctrl+U and Esc all; Esc with an empty
+  field goes back to the clock. Other combinations with Ctrl, Alt or Super type nothing.
+- Dead keys and Compose work (xkbcommon's compose table), as passwords have them.
+- *Layout*: with more than one in the keymap its name is shown at the field. The user's
+  own shortcut switches it, as the keymap does that. A click on the name switches too, for
+  this field only: a client cannot change the compositor's layout, but can read the keys
+  by another one of the same keymap. A keymap may come anew at any time.
+- *Caps Lock* on: "Caps Lock is on." below the field.
+- Pointer and touch: the field's buttons and the layout. The cursor shows when it moves,
+  and is hidden after 5 s.
+
+## What is shown
+
+As the mock-up: the wallpaper, large clock and date at the lower left; after a key or
+click dimmed, with a silhouette, the user's full name, field, button and one place for
+messages. Back to the clock 30 s after the last key. The clock and date follow the
+locale and a change of the time zone.
+
+- Wallpaper and colours come from `appearance`, and follow light and dark while locked.
+  The text is white on the dimmed picture in both, and the field has the theme's colours.
+- *Never:* notifications or their number, media, windows, clipboard, host name, account
+  name, how many tries there were. A picture of the user (`~/.face`) is not read.
+- *Not from the mock-up, for now* (see [Open questions](#open-questions)): network and
+  battery, the power menu, the button that shows the password.
+
+**Outputs.** Each has the same: which one the user looks at is not known, and one may be
+off or in another room. The wallpaper is a buffer per size, shared by outputs of that size;
+clock and field are small subsurfaces, so that a key redraws only those. A new output gets
+its surface with a plain frame at once. One that goes takes its surface with it; with
+none the lock is held, and keys still count. Scale by `fractional-scale` and
+`viewporter`, also when it changes.
+
+**Screen off.** The locker does not turn it off, and nothing else of ours does yet. It
+draws on frame callbacks and the clock's minute, so an output that is off costs nothing.
+
+**User switching** is left out: wdm runs one session a seat, and there is nothing to
+switch to. Two people at one computer log out, or use another VT.
+
+## Settings and moving from swaylock
+
+- No new key. `locker_command` gets the default `icedtea-locker` in place of null. Who set
+  one keeps it, and any other locker still works, as the daemon treats ours like any.
+  Null set by hand still means none.
+- For who had none, this means that the session is locked before sleep from then on
+  (`lock_before_sleep` is true by default), and that Lock in the menu works. The idle
+  timeout stays off by default. Release notes and the daemon's texts, which name
+  swaylock, say so.
+- Packages: the program and the PAM file belong to the desktop's package; `swaylock` is no
+  optional dependency any more. Settings offers nothing else.
+- From a build tree without the PAM file, step 1 above keeps the session open and says what
+  is missing.
+
+## What the compositor has to change
+
+1. **Virtual keyboards and pointers are to do nothing while locked.** Today `wlr` treats
+   them like real ones, also those of a sandboxed app (read in the code of 0.20.42; the
+   test comes first). Such an app could try passwords, or lock
+   the account with wrong ones. On-screen keyboards lose nothing, as they are layers and
+   not shown then. For `swaylock` this is so today, too.
+2. **No screencopy for sandboxed apps while locked** (better: none at all without a
+   question, which is the wider gap that the session spec names). They would see the
+   name and how many characters were typed.
+3. The key that turns a screen on is passed on, once something turns screens off.
+
+The session daemon has to set `ICEDTEA_LOCKED=1` if the session is locked as it starts a
+locker. Everything else stays.
+
+## Tests
+
+*Without a switch in the program*: no option or variable of the shipped locker names
+another PAM directory or says yes. Tests link the crate as a library and give
+`pam_start_confdir` a directory of their own, in a program that is built for tests only.
+
+- **PAM** (`--ask` alone; stacks of `pam_permit`, `pam_deny`, `pam_exec` and a small module
+  of ours): yes; no; two prompts; echo; info; empty with and without a prompt; 512 and 513
+  bytes; bytes that are not UTF-8; each return value. Only `PAM_SUCCESS` gives `Yes`. Esc in
+  the middle of a wrong try does not make the next one come sooner.
+- **Faults:** `--ask` hangs (Esc, 120 s), ignores SIGTERM, crashes before and after the
+  answer, closes its socket, sends rubbish, sends `Yes` twice or in a try that was given up,
+  exits with 0 and no word. None may unlock but the first `Yes` of the try that is running.
+  An account part that says no or hangs after `Yes` does not keep it locked. `--look` hangs,
+  crashes, sends pixels of the wrong size; the registry is gone; the picture is damaged;
+  there is no font.
+- **Killed at each state** against a real compositor and daemon (harness): before `lock`,
+  before the first frame, before `locked`, clock, typing, checking, after `Yes` but before
+  the unlock. Each time: locked, no desktop in a screenshot, a new locker, and the right
+  password unlocks. The third death in a row gives the plain one.
+- **Outputs:** gone and come back while clock, typing, checking; all gone; scale changed;
+  one that never shows a frame.
+- **Keys:** a table of keymap, keys and expected bytes, with dead keys, Compose, two
+  layouts, Caps Lock, held keys, a keymap that changes in the middle; keys before `locked`.
+- **Password:** after a try, and after each way of clearing, the test reads the process's
+  own memory and looks for a marker. Its journal at `trace` neither. A core dump by signal
+  leaves no file. Fuzzing of both decoders of the socket.
+- **Compositor:** a virtual keyboard and one of a sandbox while locked.
+- Each test with the mutation that it catches, as elsewhere.
+
+**In the VM**, by `vagrant/verify.sh` where it can, else by hand: Arch, Debian and Fedora
+each with their own PAM file; right and wrong password; three wrong ones and the wait (Arch,
+Fedora `with-faillock`), and that an unlock sets the count back; suspend and resume locked;
+lid; restart of the compositor and `pkill -9 icedtea-locker` while locked; a second display
+plugged in and out; an account without a password; German and US layout; upgrade of the
+package while locked; `/run/nologin` there; a fingerprint reader (Fedora, by hand); swaylock
+as `locker_command`.
+
+## Order of work
+
+1. Compositor: virtual input and screencopy while locked. Useful for swaylock at once.
+2. `--ask` with its protocol and tests.
+3. The locker: lock, keys, field, plain look. From here on it can be used.
+4. Text, clock, `--look`, wallpaper, outputs and scale.
+5. PAM files, default, texts, packages, VM.
+
+A security review of the code after step 3, and of the whole before step 5 is merged.
+
+## Open questions
+
+| | Recommendation |
+|---|---|
+| **The button that shows the password** (in the mock-up) | Leave it out. The text would go through the font's shaping and its caches, and into frames that other programs can take. The layout's name and Caps Lock answer most of what it is for |
+| **Network and battery** (in the mock-up) | Leave them out at first. They need `icedtea-system` over the bus; `--look` could bring them later without the locker changing |
+| **Power menu** (in the mock-up) | Leave it out. Restart and Shut down end the user's unsaved work at a stranger's hand, and the compositor refuses the same by key. The computer's own keys and lid still put it to sleep |
+| **Default `icedtea-locker` for everyone who set none** | Yes. A desktop that does not lock before sleep unless told to is the worse surprise |
+| **Screen reader** | Not in the first version, and to be said in the release notes: AT-SPI is a bus connection in the process with the password. Next step: `--look`'s place in it, with names and messages and never a key |
+| **Computers with touch alone** | They cannot type at the lock screen, as today. An on-screen keyboard of the locker's own is a piece of its own; until then such a user is better off without a lock |
+| **Fingerprint next to the password** | After the first version, by a second try with a service of its own |
+| **Who turns the screen off while locked** | The session daemon, for every locker, as a piece of its own |
