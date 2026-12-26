@@ -251,6 +251,15 @@ ssh_user 'command -v icedtea-settings >/dev/null \
 ssh_user 'registry get-stored /org/icedtea/power/locker_command >/dev/null' \
   || fail "the registry command is not installed, or does not work"
 
+# What other programs hear of light and dark: the real portal answers with what our shell says,
+# which it only finds by XDG_CURRENT_DESKTOP and the files of session/launch/portal.
+mode=$(ssh_user 'registry get /org/icedtea/appearance/color_scheme' | tr -d '\r')
+case "$mode" in *light*) wanted='v u 2' ;; *) wanted='v u 1' ;; esac
+said=$(ssh_user 'busctl --user call org.freedesktop.portal.Desktop \
+  /org/freedesktop/portal/desktop org.freedesktop.portal.Settings \
+  ReadOne ss org.freedesktop.appearance color-scheme' | tr -d '\r')
+[ "$said" = "$wanted" ] || fail "the portal says '$said' for the mode $mode, not '$wanted'"
+
 # 4. Capture and assert the desktop is there.
 screenshot "$OUT/desktop.png"
 mean() { magick "$1" -colorspace Gray -format '%[fx:mean]' info:; }
@@ -302,7 +311,7 @@ if $can_click; then
   # Where the menu goes, off the corner the Start button is in: its size is
   # `shell/src/launcher_view.rs`'s `LAUNCHER_SIZE`, its colours `style.css`'s
   # `#launcher` and `#launcher_rail`.
-  menu_w=640 menu_h=600 menu_colour='#18181d' rail_w=48 rail_colour='#121216'
+  menu_w=640 menu_h=600 menu_colour='#1a1a1a' rail_w=48 rail_colour='#111111'
   if [ "$bar_y" -eq 0 ]; then menu_y=$BAR_HEIGHT; else menu_y=$(( bar_y - menu_h )); fi
   # How much of a part of a screenshot is painted in one colour.
   share_of() { # $1 = file, $2 = geometry, $3 = colour

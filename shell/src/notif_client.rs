@@ -33,6 +33,7 @@ use icedtea_contract::{
     CloseReason, Icon, MAX_NOTIFICATIONS, NOTIF_BUS_NAME, NOTIF_PATH, Notification,
     NotificationAction, NotificationKey, Urgency,
 };
+use icedtea_ui::icons::Palette;
 use icedtea_ui::widgets::picture::DecodedPicture;
 
 use crate::bus_link::{Bus, BusLink, LinkEvent, Service};
@@ -1134,6 +1135,13 @@ impl NotifModel {
     /// The card on the node `id`, whichever notification that shows by now.
     pub(crate) fn card(&self, id: u32) -> Option<&Card> {
         self.cards.iter().find(|card| card.n.key.id == id)
+    }
+
+    /// Have every symbolic icon in the colours of `palette`.
+    pub(crate) fn recolour(&mut self, palette: &Palette) {
+        for image in self.cards.iter_mut().filter_map(|card| card.image.as_mut()) {
+            *image = image.in_colours(palette);
+        }
     }
 
     pub(crate) fn card_mut(&mut self, id: u32) -> Option<&mut Card> {

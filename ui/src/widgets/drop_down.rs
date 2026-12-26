@@ -845,4 +845,43 @@ mod tests {
             "an embedded popover opens no compositor surface"
         );
     }
+
+    /// Each row has the room for its text, whatever the theme has around it.
+    // Mutation check: have `Viewport::fit_width` be a `fr` again.
+    #[test]
+    fn the_list_is_as_wide_as_its_widest_row() {
+        use crate::view::builders::{box_, label};
+        let probe = crate::view::App::new(
+            (),
+            |(), (): ()| Cmd::None,
+            |()| {
+                let list = super::drop_down(&["A", "Something longer"]);
+                let text = label("Something longer").id("text");
+                let list = list.prop(PropName::Expanded, Prop::Bool(true));
+                box_(
+                    crate::widgets::types::Orientation::Vertical,
+                    [list, text].map(|it| it.halign(crate::layout::Align::Start)),
+                )
+            },
+        )
+        .probe(
+            (400, 300),
+            CompiledSheet::compile("listview { margin: 8px; } row { padding: 8px; }"),
+            crate::text::FontDatabase::probe_only(),
+            crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+            Rc::new(ManualClock::new()),
+        )
+        .expect("it lays out");
+        let nodes: Vec<Node> = probe.root().descendants().collect();
+        let width = |node: &Node| {
+            let at = probe.allocation(node).expect("laid out");
+            at.content_box.width
+        };
+        let text = nodes.iter().find(|node| node.id().is_some());
+        let text = width(text.expect("the label"));
+        let rows = nodes.iter().filter(|node| &*node.name() == "row");
+        let rows: Vec<f32> = rows.map(width).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(text > 20.0 && rows[1] >= text, "{rows:?} {text}");
+    }
 }

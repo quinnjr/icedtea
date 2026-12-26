@@ -398,7 +398,8 @@ fn a_daemon_whose_login_session_is_gone_says_so() {
         let mut daemon = login.command(Stdio::null());
         let daemon = daemon.env("XDG_SESSION_ID", id).spawn();
         let _daemon = Daemon(daemon.expect("the daemon"));
-        wait_for("the daemon to go on", || login.inhibits() > 0);
+        // Both, or the next one may be taken for this.
+        wait_for("the daemon to go on", || login.inhibits() == 2);
         assert!(login.inhibited.2.load(Ordering::SeqCst), "control");
         // Nothing locks until then.
         assert!(start.elapsed() < Duration::from_secs(6), "{id}");

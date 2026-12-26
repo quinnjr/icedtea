@@ -130,6 +130,17 @@ impl Desktop {
         assert!(self.window.toplevel_has_keyboard(), "{case}: it is open");
     }
 
+    /// It may have yet to come and go.
+    fn wait_closed(&mut self, case: &str) {
+        let since = std::cell::Cell::new(Instant::now());
+        self.wait(&format!("{case}: it is gone"), |it| {
+            if !it.window.toplevel_has_keyboard() {
+                since.set(Instant::now());
+            }
+            since.get().elapsed() >= Duration::from_millis(1500)
+        });
+    }
+
     /// It has yet to come, and what was there before may just have gone.
     fn wait_open(&mut self, case: &str) {
         let since = std::cell::Cell::new(Instant::now());
@@ -383,10 +394,11 @@ fn a_press_outside_the_menu_closes_it() {
                 it.click(LEFT, clip);
             }
             // There is no menu beneath.
-            it.assert_closed(&case);
             if counts {
+                it.assert_closed(&case);
                 break;
             }
+            it.wait_closed(&case);
         }
         assert!(
             counts || delay > 0,

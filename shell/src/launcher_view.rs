@@ -170,6 +170,8 @@ pub use crate::launcher::PowerAction;
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum LauncherMsg {
+    /// The mode or the accent has changed: the sheet is the news ([`crate::style`]).
+    LookChanged,
     /// The search box changed (per keystroke and debounced alike).
     SearchChanged(String),
     /// Enter inside the search box.
@@ -1381,6 +1383,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
     // focus and the search box's echo are not something the user did.
     let incidental = match &msg {
         LauncherMsg::FocusMoved
+        | LauncherMsg::LookChanged
         | LauncherMsg::RowFocused(..)
         | LauncherMsg::SearchFocused(_)
         | LauncherMsg::IconsResolved(_)
@@ -1395,6 +1398,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         m.logout_armed.set(false);
     }
     match msg {
+        LauncherMsg::LookChanged => Cmd::None,
         // The search box reports an edit twice, at once and debounced. The
         // echo must not undo what was done in between: a selection, or a
         // switch to the A–Z list.
@@ -3430,7 +3434,7 @@ fn run_surface(
     store.look_again();
     let window = match icedtea_ui::window::Window::open(
         spec(bar_position),
-        crate::style::sheet(),
+        crate::style::sheet_in(&crate::style::look(), crate::style::For::Panel),
         icedtea_ui::text::FontDatabase::new(),
     ) {
         Ok(window) => {
@@ -3462,9 +3466,12 @@ fn run_surface(
     let menu_open = Rc::clone(&model.menu_open);
     let menu_pending = Rc::clone(&model.menu_pending);
     let frame_tx = inbox.sender();
+    let look_tx = inbox.sender();
+    let _listening = crate::style::on_change(move || drop(look_tx.send(LauncherMsg::LookChanged)));
     let mut on_frame = menu_frame_hook(menu_open, menu_pending, menu_boxes, frame_tx);
     let mut is_shown = false;
     let mut app = icedtea_ui::view::App::new(model, update, view)
+        .with_sheet_from(crate::style::following(crate::style::For::Panel))
         .with_inbox(inbox)
         .with_autofocus_id(AUTOFOCUS_ID)
         .with_tab_from(tab_from)
@@ -3614,6 +3621,37 @@ mod tests {
         m.pins.pin("firefox");
         m.tiles.ingest("Web", &["firefox".to_string()], 2);
         (m, wm)
+    }
+
+    /// Mutation check: give `#launcher .secondary` the colour `@control_border`.
+    #[test]
+    fn the_menu_can_be_read_in_both_modes() {
+        use crate::style::{For, looks::assert_legible};
+        let shows = |m: &LauncherModel| {
+            assert_legible(For::Panel, Some("launcher-surface"), || view(m));
+        };
+        let (mut m, _) = seeded();
+        shows(&m);
+        let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        shows(&m);
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        m.status = Some("It did not start".into());
+        shows(&m);
+        // One with something after its name.
+        let _ = update(&mut m, LauncherMsg::SearchChanged("displays".into()));
+        shows(&m);
+        let target = MenuTarget::App {
+            id: "firefox".into(),
+        };
+        for target in [target, MenuTarget::Power] {
+            m.menu = Some(ContextMenu {
+                target,
+                anchor: (0.0, 0.0),
+            });
+            m.logout_armed.set(true);
+            assert_legible(For::Panel, None, || context_menu_view(&m));
+        }
     }
 
     /// Run a `Cmd`'s side effects the way the loop does: `Cmd::Task` bodies,

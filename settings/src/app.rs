@@ -6,6 +6,8 @@
 
 use std::rc::Rc;
 
+use icedtea_registry_schema::Palette;
+use icedtea_registry_schema::theme::FOLLOWS_MODE;
 use icedtea_ui::layout::Align;
 use icedtea_ui::text::WrapMode;
 use icedtea_ui::view::builders::{
@@ -420,6 +422,8 @@ pub enum Msg {
     SettingsChanged,
 
     // --- Appearance (P2) --------------------------------------------------
+    /// Light or dark, by its place in the page's list.
+    ColorSchemeSelected(usize),
     /// A `drop_down` selection, by index into `model::BAR_POSITIONS`.
     BarPositionSelected(usize),
     BarHeightChanged(f64),
@@ -579,6 +583,18 @@ fn set_wallpaper(m: &mut SettingsModel, text: String) -> Cmd<Msg> {
     let handles = m.workers.clone();
     m.wallpaper_typed = Some((text.clone(), None));
     Cmd::Task(Rc::new(move || handles.validate_wallpaper(text.clone())))
+}
+
+/// Have what `slot` names be `packed`. The colour that the mode has there itself is no choice: it
+/// changes with the mode.
+fn pick_colour(m: &mut SettingsModel, packed: f64, slot: fn(&mut Palette) -> &mut String) {
+    let appearance = &mut m.model.working.appearance;
+    let hex = crate::pages::appearance::packed_to_hex(packed);
+    let is_built_in = *slot(&mut appearance.color_scheme.palette()) == hex;
+    *slot(&mut appearance.palette) = match is_built_in {
+        true => FOLLOWS_MODE.to_string(),
+        false => hex,
+    };
 }
 
 /// The button that has the focus goes with the palette, and the one that opened it is back.
@@ -772,6 +788,12 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             }
             Cmd::None
         }
+        Msg::ColorSchemeSelected(index) => {
+            if let Some((scheme, _)) = crate::pages::appearance::MODES.get(index) {
+                m.model.working.appearance.color_scheme = *scheme;
+            }
+            Cmd::None
+        }
         Msg::BarHeightChanged(v) => {
             let height = crate::pages::appearance::spin_px(v);
             m.model.working.appearance.bar_height =
@@ -790,18 +812,15 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::ColorPickerClosed => close_color_picker(m),
         Msg::BackgroundPicked(packed) => {
-            m.model.working.appearance.palette.background =
-                crate::pages::appearance::packed_to_hex(packed);
+            pick_colour(m, packed, |palette| &mut palette.background);
             close_color_picker(m)
         }
         Msg::ForegroundPicked(packed) => {
-            m.model.working.appearance.palette.foreground =
-                crate::pages::appearance::packed_to_hex(packed);
+            pick_colour(m, packed, |palette| &mut palette.foreground);
             close_color_picker(m)
         }
         Msg::AccentPicked(packed) => {
-            m.model.working.appearance.palette.accent =
-                crate::pages::appearance::packed_to_hex(packed);
+            pick_colour(m, packed, |palette| &mut palette.accent);
             close_color_picker(m)
         }
         Msg::SnapGapChanged(v) => {
@@ -1044,6 +1063,7 @@ fn is_edit(msg: &Msg) -> bool {
 fn clears_status(msg: &Msg) -> bool {
     match msg {
         Msg::BarPositionSelected(_)
+        | Msg::ColorSchemeSelected(_)
         | Msg::BarHeightChanged(_)
         | Msg::CornerRadiusChanged(_)
         | Msg::BackgroundPicked(_)
@@ -1218,7 +1238,8 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             scrolled_window(nav(m))
                 .vscrollbar_policy(Policy::Never)
                 .overlay_scrolling(false)
-                .halign(Align::Fill),
+                .halign(Align::Fill)
+                .id("nav_bar"),
             stack([
                 page(
                     "appearance",
@@ -1355,6 +1376,8 @@ pub(crate) mod tests {
     use super::{ColorSlot, Failure, Msg, SettingsModel, footer_text, update, view};
     use crate::compositor_reload::ReloadOutcome;
     use crate::pages::PageId;
+    use icedtea_registry_schema::ColorScheme;
+    use icedtea_registry_schema::theme::FOLLOWS_MODE;
     use icedtea_ui::view::Cmd;
 
     /// `Msg` crosses a thread boundary on the inbox (M5-D2), so it must be
@@ -1527,12 +1550,33 @@ pub(crate) mod tests {
         let (mut m, _workers) = test_model();
         update(&mut m, Msg::ColorPickerOpened(ColorSlot::Accent));
         assert_eq!(m.color_picker, Some(ColorSlot::Accent));
-        let packed = crate::pages::appearance::hex_to_packed("#89b4fa");
+        let packed = crate::pages::appearance::hex_to_packed("#26a269");
         let cmd = update(&mut m, Msg::AccentPicked(packed));
         // The keys go on from where the user opened it.
         assert!(matches!(cmd, Cmd::FocusId(id) if id == "appearance_accent"));
-        assert_eq!(m.model.working.appearance.palette.accent, "#89b4fa");
+        assert_eq!(m.model.working.appearance.palette.accent, "#26a269");
         assert_eq!(m.color_picker, None, "picking closes the picker");
+    }
+
+    /// The colour that a mode has itself is there to go back to, and then follows the mode again.
+    // Mutation check: store it written out.
+    #[test]
+    fn the_modes_own_colour_is_no_choice() {
+        let (mut m, _workers) = test_model();
+        for scheme in ColorScheme::ALL {
+            let index = crate::pages::appearance::MODES
+                .iter()
+                .position(|(it, _)| *it == scheme)
+                .expect("offered");
+            update(&mut m, Msg::ColorSchemeSelected(index));
+            assert_eq!(m.model.working.appearance.color_scheme, scheme);
+            let packed =
+                |hex: &str| Msg::AccentPicked(crate::pages::appearance::hex_to_packed(hex));
+            update(&mut m, packed("#26a269"));
+            assert_eq!(m.model.working.appearance.palette.accent, "#26a269");
+            update(&mut m, packed(&scheme.palette().accent));
+            assert_eq!(m.model.working.appearance.palette.accent, FOLLOWS_MODE);
+        }
     }
 
     #[test]
@@ -1540,15 +1584,15 @@ pub(crate) mod tests {
         let (mut m, _workers) = test_model();
         update(
             &mut m,
-            Msg::BackgroundPicked(crate::pages::appearance::hex_to_packed("#1e1e2e")),
+            Msg::BackgroundPicked(crate::pages::appearance::hex_to_packed("#241f31")),
         );
         update(
             &mut m,
-            Msg::ForegroundPicked(crate::pages::appearance::hex_to_packed("#cdd6f4")),
+            Msg::ForegroundPicked(crate::pages::appearance::hex_to_packed("#f6f5f4")),
         );
         let palette = &m.model.working.appearance.palette;
-        assert_eq!(palette.background, "#1e1e2e");
-        assert_eq!(palette.foreground, "#cdd6f4");
+        assert_eq!(palette.background, "#241f31");
+        assert_eq!(palette.foreground, "#f6f5f4");
         assert_eq!(
             palette.accent,
             icedtea_registry_schema::default_config()

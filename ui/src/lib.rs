@@ -16,6 +16,7 @@ pub mod dnd;
 pub mod gallery;
 pub mod icons;
 pub mod layout;
+pub mod legible;
 pub mod paint;
 pub mod shm;
 pub mod text;
@@ -48,6 +49,10 @@ pub const BUNDLED_ADWAITA_DARK: &str = include_str!("../themes/adwaita-dark.css"
 /// `GTK_THEME=Adwaita:hc` / `HighContrast` used to get `Contrast::More` over
 /// the light sheet.
 pub const BUNDLED_ADWAITA_HC: &str = include_str!("../themes/adwaita-hc.css");
+
+/// The flat look of our own programs, over the light or the dark one of these.
+/// Its colours are tokens, which come from whoever knows the user's mode.
+pub const CONTROLS: &str = include_str!("../themes/controls.css");
 
 #[cfg(test)]
 mod tests {

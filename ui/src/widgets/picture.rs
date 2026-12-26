@@ -64,7 +64,11 @@ pub fn picture_from_bytes<Msg: Clone + 'static>(bytes: &'static [u8]) -> View<Ms
 /// is kept. `Send + Sync`: make it on a worker thread and hand it to the UI
 /// thread.
 #[derive(Clone)]
-pub struct DecodedPicture(skia_rs_safe::codec::Image);
+pub struct DecodedPicture {
+    image: skia_rs_safe::codec::Image,
+    /// What a symbolic icon is drawn from, and in which colours.
+    symbolic: Option<Box<(icons::Picture, Palette)>>,
+}
 
 const _: fn() = || {
     fn send_sync<T: Send + Sync>() {}
@@ -85,24 +89,44 @@ impl DecodedPicture {
         let pixels = pixels.fit(px)?;
         let info = rgba_info(pixels.width(), pixels.height())?;
         let row = pixels.width() as usize * 4;
-        skia_rs_safe::codec::Image::from_raster_data(&info, pixels.rgba(), row).map(DecodedPicture)
+        skia_rs_safe::codec::Image::from_raster_data(&info, pixels.rgba(), row).map(|image| {
+            DecodedPicture {
+                image,
+                symbolic: None,
+            }
+        })
     }
 
     /// An icon that a helper process drew ([`icons::helper`]), in the colours of
     /// `palette` if it is symbolic.
     #[must_use]
     pub fn from_icon(picture: &icons::Picture, palette: &Palette) -> Option<Self> {
-        picture.image(palette).map(DecodedPicture)
+        Some(DecodedPicture {
+            image: picture.image(palette)?,
+            symbolic: picture
+                .is_symbolic()
+                .then(|| Box::new((picture.clone(), *palette))),
+        })
+    }
+
+    /// The same, in the colours of `palette` if it is a symbolic icon. Unless it
+    /// has them already, that is arithmetic on as many pixels as it has.
+    #[must_use]
+    pub fn in_colours(&self, palette: &Palette) -> Self {
+        let symbolic = self.symbolic.as_deref().filter(|(_, had)| had != palette);
+        symbolic
+            .and_then(|(picture, _)| Self::from_icon(picture, palette))
+            .unwrap_or_else(|| self.clone())
     }
 
     #[must_use]
     pub fn width(&self) -> i32 {
-        self.0.width()
+        self.image.width()
     }
 
     #[must_use]
     pub fn height(&self) -> i32 {
-        self.0.height()
+        self.image.height()
     }
 }
 
@@ -131,7 +155,7 @@ pub fn picture_sized<Msg: Clone + 'static>(
         move |canvas: &mut Canvas<'_>, rect: Rect, _cx: &mut PaintCx<'_>| {
             let dest = contain(rect, picture.width() as f32, picture.height() as f32);
             if !dest.is_empty() {
-                canvas.draw_image_rect(&picture.0, None, &dest.to_skia(), Some(&Paint::new()));
+                canvas.draw_image_rect(&picture.image, None, &dest.to_skia(), Some(&Paint::new()));
             }
         },
     )

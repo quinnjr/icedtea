@@ -611,6 +611,12 @@ pub struct App<M, Msg> {
     /// borrowed, and must not mutate.
     view: ViewFn<M, Msg>,
     sheet: Option<CompiledSheet>,
+    /// The sheet of the model as it is now, see [`App::with_sheet_from`].
+    #[allow(
+        clippy::type_complexity,
+        reason = "one boxed closure, at most one per app"
+    )]
+    sheet_hook: Option<Box<dyn Fn(&M) -> Rc<CompiledSheet>>>,
     fonts: Option<FontDatabase>,
     icons: Option<IconTheme>,
     /// External messages (M5-D2). At most one per app.
@@ -895,6 +901,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             update: Box::new(update),
             view: Box::new(view),
             sheet: None,
+            sheet_hook: None,
             fonts: None,
             icons: None,
             inbox: None,
@@ -917,6 +924,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_sheet(mut self, sheet: CompiledSheet) -> Self {
         self.sheet = Some(sheet);
+        self
+    }
+
+    /// Style the window, and all that opens from it, with the sheet `of` has for the model, from
+    /// the first frame on: another one takes effect in the frame after the message that brought
+    /// it, in a window that stays as it is. It is asked after each message, so it is to hand out
+    /// what it has: the same `Rc` for as long as nothing changes.
+    #[must_use]
+    pub fn with_sheet_from(mut self, of: impl Fn(&M) -> Rc<CompiledSheet> + 'static) -> Self {
+        self.sheet_hook = Some(Box::new(of));
         self
     }
 
@@ -1273,10 +1290,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         clock: Rc<ManualClock>,
         script: Vec<ScriptStep<Msg>>,
     ) -> Result<Frames, AppError> {
-        let sheet = self
-            .sheet
-            .take()
-            .unwrap_or_else(|| CompiledSheet::compile(crate::BUNDLED_ADWAITA_LIGHT));
+        let given = self.sheet.take();
+        let mut sheet = first_sheet(&self, || {
+            given.unwrap_or_else(|| CompiledSheet::compile(crate::BUNDLED_ADWAITA_LIGHT))
+        });
         let mut fonts = self.fonts.take().unwrap_or_default();
         // No frame comes after the last one: icons are drawn on the spot.
         let mut icons = self
@@ -1422,7 +1439,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             for other in drain(
                 &mut self,
                 &mut rt,
-                &sheet,
+                &mut sheet,
                 &mut fonts,
                 &mut icons,
                 &mut clipboard,
@@ -1524,6 +1541,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
         }
         Ok(frames)
+    }
+}
+
+/// The sheet of the first frame: the model's own, or else the one `given`.
+fn first_sheet<M, Msg>(
+    app: &App<M, Msg>,
+    given: impl FnOnce() -> CompiledSheet,
+) -> Rc<CompiledSheet> {
+    match &app.sheet_hook {
+        Some(of) => of(&app.model),
+        None => Rc::new(given()),
     }
 }
 
@@ -2981,7 +3009,7 @@ fn drain_inbox<M, Msg>(app: &App<M, Msg>, rt: &mut Runtime<Msg>) {
 fn drain<M: 'static, Msg: Clone + 'static>(
     app: &mut App<M, Msg>,
     rt: &mut Runtime<Msg>,
-    sheet: &CompiledSheet,
+    sheet: &mut Rc<CompiledSheet>,
     fonts: &mut FontDatabase,
     icons: &mut IconTheme,
     clipboard: &mut Clipboard,
@@ -3041,6 +3069,13 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         }
     }
     if folded {
+        if let Some(of) = &app.sheet_hook {
+            let next = of(&app.model);
+            if !Rc::ptr_eq(sheet, &next) {
+                *sheet = next;
+                rt.tip.sheet_changed();
+            }
+        }
         rt.tab_from = app.tab_hook.and_then(|from| from(&app.model));
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
@@ -3306,7 +3341,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     /// [`AppError::Surface`] on a protocol or buffer failure,
     /// [`AppError::Layout`] if taffy fails.
     pub fn run(mut self, mut window: crate::window::Window) -> Result<(), AppError> {
-        let sheet = self.sheet.take().unwrap_or_else(|| window.sheet().clone());
+        let given = self.sheet.take();
+        let mut sheet = first_sheet(&self, || given.unwrap_or_else(|| window.sheet().clone()));
         let mut fonts = self
             .fonts
             .take()
@@ -3562,7 +3598,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let window_cmds = {
                 let clipboard = window.clipboard();
                 drain(
-                    &mut self, &mut rt, &sheet, &mut fonts, &mut icons, clipboard, &clock, now,
+                    &mut self, &mut rt, &mut sheet, &mut fonts, &mut icons, clipboard, &clock, now,
                 )
             };
             for cmd in window_cmds {
@@ -4507,7 +4543,7 @@ mod tests {
         }
 
         let mut app = App::new((), update, view);
-        let sheet = CompiledSheet::compile("box { color: #000; }");
+        let mut sheet = Rc::new(CompiledSheet::compile("box { color: #000; }"));
         let mut fonts = crate::text::FontDatabase::probe_only();
         let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
         let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
@@ -4518,7 +4554,7 @@ mod tests {
         let unhandled = drain(
             &mut app,
             &mut rt,
-            &sheet,
+            &mut sheet,
             &mut fonts,
             &mut icons,
             &mut clipboard,

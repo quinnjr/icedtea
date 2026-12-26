@@ -8,15 +8,12 @@ use std::time::Duration;
 use icedtea_settings::pages::displays::canvas::CANVAS_BG;
 use support::{REACT, SettingsDriver, TEST_THEME};
 
-/// [`CANVAS_BG`] as the `u8` triple a screencopy pixel compares against —
-/// `settings/tests/appearance.rs`'s own `Rgba` → `(u8, u8, u8)` conversion,
-/// verbatim.
+/// What a screencopy pixel of the backdrop is compared with. A theme that
+/// `$ICEDTEA_UI_THEME` names has the light tokens.
 fn canvas_bg_rgb() -> (u8, u8, u8) {
-    (
-        (CANVAS_BG.r * 255.0).round() as u8,
-        (CANVAS_BG.g * 255.0).round() as u8,
-        (CANVAS_BG.b * 255.0).round() as u8,
-    )
+    let value = icedtea_registry_schema::ColorScheme::Light.token(CANVAS_BG);
+    let [r, g, b] = icedtea_registry_schema::theme::channels(value).expect("a colour");
+    (r, g, b)
 }
 
 /// Every id the Displays page is contractually required to expose

@@ -340,6 +340,8 @@ pub enum Msg {
     Clip(Arc<ClipUpdate>),
     /// The icons [`sync_icons`] asked for, from the inbox.
     IconsResolved(Resolved),
+    /// The mode or the accent has changed: the sheet is the news ([`crate::style`]).
+    LookChanged,
 
     WorkspaceClicked(u32),
     WindowClicked(u32),
@@ -487,6 +489,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             m.bar_width = w;
             Cmd::None
         }
+        Msg::LookChanged => Cmd::None,
         Msg::Tick => {
             m.clock = Some(format_clock(&jiff::Zoned::now()));
             Cmd::None
@@ -1942,6 +1945,21 @@ mod tests {
             )))),
         );
         (m, wm, clip)
+    }
+
+    /// Mutation check: give `#bar button.attention` the colour `@control_border`, or the bar a
+    /// gradient.
+    #[test]
+    fn the_bar_and_the_clipboard_can_be_read_in_both_modes() {
+        use crate::style::{For, looks::assert_legible};
+        let (mut m, _, _) = seeded();
+        m.taskbar.windows[0].focused = true;
+        m.taskbar.windows[1].attention = true;
+        assert_legible(For::Panel, None, || view(&m));
+        let rows: Vec<_> = (0..3).map(|i| clip_entry(i, "copied", i == 0)).collect();
+        m.clipboard.entries = rows.clone();
+        *m.history.borrow_mut() = rows;
+        assert_legible(For::Panel, None, || popover_body(&m));
     }
 
     /// The bar's buttons are spaced by `#bar button { margin: 0 2px }` alone:

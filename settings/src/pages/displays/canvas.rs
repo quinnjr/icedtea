@@ -135,27 +135,30 @@ pub fn scene(snap: &DisplaysSnapshot, width: f64, height: f64) -> CanvasScene {
     CanvasScene { view, tiles }
 }
 
-/// One opaque colour from three channels in 0..=1.
-const fn rgb(r: f32, g: f32, b: f32) -> Rgba {
-    Rgba { r, g, b, a: 1.0 }
-}
-
-/// The canvas backdrop.
-pub const CANVAS_BG: Rgba = rgb(0.12, 0.12, 0.16);
+/// The canvas is darker than the page, and the page's tokens are what it is
+/// painted in: these are their names (`registry-schema/theme`).
+pub const CANVAS_BG: &str = "sidebar_bg";
 /// An enabled monitor's body.
-pub const TILE_ON: Rgba = rgb(0.26, 0.28, 0.36);
+const TILE_ON: &str = "control_bg";
 /// A disabled monitor's body, dimmed.
-pub const TILE_OFF: Rgba = rgb(0.17, 0.18, 0.22);
+const TILE_OFF: &str = "window_bg";
 /// The selected monitor's accent border.
-pub const BORDER_SELECTED: Rgba = rgb(0.54, 0.71, 0.98);
+const BORDER_SELECTED: &str = "accent";
 /// An enabled monitor's border.
-pub const BORDER_ON: Rgba = rgb(0.45, 0.47, 0.55);
+const BORDER_ON: &str = "control_border";
 /// A disabled monitor's border.
-pub const BORDER_OFF: Rgba = rgb(0.34, 0.35, 0.42);
+const BORDER_OFF: &str = "line";
 /// An enabled monitor's label.
-pub const TEXT_ON: Rgba = rgb(0.90, 0.91, 0.95);
+const TEXT_ON: &str = "text";
 /// A disabled monitor's label.
-pub const TEXT_OFF: Rgba = rgb(0.60, 0.61, 0.66);
+const TEXT_OFF: &str = "text_dim";
+
+/// What the sheet has for `token`: nothing, if it does not know it.
+pub(crate) fn colour(cx: &PaintCx<'_>, token: &str) -> Rgba {
+    let value = cx.colors.get(token);
+    let value = value.and_then(|value| value.resolve(&cx.color_ctx(Rgba::TRANSPARENT)));
+    value.unwrap_or(Rgba::TRANSPARENT)
+}
 
 /// The selected monitor's border width, in canvas pixels.
 const BORDER_SELECTED_PX: f32 = 2.5;
@@ -229,7 +232,7 @@ pub fn draw(
         let save = canvas.save();
         canvas.clip_rect(&rect.to_skia(), ClipOp::Intersect, true);
         // Neutral background across the whole content box.
-        canvas.draw_rect(&rect.to_skia().clone(), &fill_paint(CANVAS_BG));
+        canvas.draw_rect(&rect.to_skia().clone(), &fill_paint(colour(cx, CANVAS_BG)));
 
         let sc = scene(&snap, f64::from(rect.width), f64::from(rect.height));
         for i in displays_canvas::stacked(&snap.enabled, snap.selected) {
@@ -242,7 +245,7 @@ pub fn draw(
             );
             // Body.
             let body = if tile.enabled { TILE_ON } else { TILE_OFF };
-            canvas.draw_rect(&r.to_skia(), &fill_paint(body));
+            canvas.draw_rect(&r.to_skia(), &fill_paint(colour(cx, body)));
             // Border.
             let (edge, width) = if tile.selected {
                 (BORDER_SELECTED, BORDER_SELECTED_PX)
@@ -251,12 +254,12 @@ pub fn draw(
             } else {
                 (BORDER_OFF, BORDER_PLAIN_PX)
             };
-            let mut stroke = fill_paint(edge);
+            let mut stroke = fill_paint(colour(cx, edge));
             stroke.set_style(Style::Stroke);
             stroke.set_stroke_width(width);
             canvas.draw_rect(&r.to_skia(), &stroke);
             // Labels.
-            let ink = if tile.enabled { TEXT_ON } else { TEXT_OFF };
+            let ink = colour(cx, if tile.enabled { TEXT_ON } else { TEXT_OFF });
             let x = f64::from(rect.x) + tile.rect.x + LABEL_X;
             draw_label(
                 canvas,
@@ -509,36 +512,23 @@ mod tests {
         assert!(!style.families.is_empty(), "a face must be named");
     }
 
-    /// The eight literal colours of the GTK draw func, unchanged.
-    ///
-    /// Mutation check: change any one channel; this fails. Restore.
+    /// Every monitor's name can be read on it, and its edge seen, in both modes.
+    // Mutation check: have `TEXT_OFF` be "line".
     #[test]
-    fn the_canvas_palette_is_the_gtk_palette() {
-        assert_eq!((CANVAS_BG.r, CANVAS_BG.g, CANVAS_BG.b), (0.12, 0.12, 0.16));
-        assert_eq!((TILE_ON.r, TILE_ON.g, TILE_ON.b), (0.26, 0.28, 0.36));
-        assert_eq!((TILE_OFF.r, TILE_OFF.g, TILE_OFF.b), (0.17, 0.18, 0.22));
-        assert_eq!(
-            (BORDER_SELECTED.r, BORDER_SELECTED.g, BORDER_SELECTED.b),
-            (0.54, 0.71, 0.98)
-        );
-        assert_eq!((BORDER_ON.r, BORDER_ON.g, BORDER_ON.b), (0.45, 0.47, 0.55));
-        assert_eq!(
-            (BORDER_OFF.r, BORDER_OFF.g, BORDER_OFF.b),
-            (0.34, 0.35, 0.42)
-        );
-        assert_eq!((TEXT_ON.r, TEXT_ON.g, TEXT_ON.b), (0.90, 0.91, 0.95));
-        assert_eq!((TEXT_OFF.r, TEXT_OFF.g, TEXT_OFF.b), (0.60, 0.61, 0.66));
-        for c in [
-            CANVAS_BG,
-            TILE_ON,
-            TILE_OFF,
-            BORDER_SELECTED,
-            BORDER_ON,
-            BORDER_OFF,
-            TEXT_ON,
-            TEXT_OFF,
-        ] {
-            assert_eq!(c.a, 1.0, "every canvas colour is opaque");
+    fn monitors_can_be_read_in_both_modes() {
+        use icedtea_registry_schema::ColorScheme;
+        use icedtea_registry_schema::theme::{MARK_CONTRAST, TEXT_CONTRAST, channels, contrast};
+        for scheme in ColorScheme::ALL {
+            for (one, on, least) in [
+                (TEXT_ON, TILE_ON, TEXT_CONTRAST),
+                (TEXT_OFF, TILE_OFF, TEXT_CONTRAST),
+                (BORDER_ON, CANVAS_BG, MARK_CONTRAST),
+                (BORDER_SELECTED, CANVAS_BG, MARK_CONTRAST),
+            ] {
+                let [a, b] = [one, on].map(|name| channels(scheme.token(name)).expect(name));
+                let ratio = contrast(a, b);
+                assert!(ratio >= least, "{scheme:?}: {one} on {on}: {ratio}");
+            }
         }
     }
 
@@ -576,7 +566,8 @@ mod tests {
     /// What `st` paints on a canvas of `CANVAS_W` x `CANVAS_H` at (20, 20), with 20 px around it.
     fn painted(st: &DisplaysState) -> skia_rs_safe::canvas::Surface {
         use icedtea_ui::css::computed::ResolveEnv;
-        let sheet = icedtea_ui::css::cascade::CompiledSheet::compile("");
+        let tokens = icedtea_registry_schema::ColorScheme::Dark.css();
+        let sheet = icedtea_ui::css::cascade::CompiledSheet::compile(tokens);
         let env = ResolveEnv::default();
         let mut fonts = icedtea_ui::text::FontDatabase::probe_only();
         let mut images = icedtea_ui::paint::ImageCache::new();

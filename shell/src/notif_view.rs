@@ -125,6 +125,7 @@ use std::time::{Duration, Instant};
 use icedtea_contract::{
     DEFAULT_ACTION, MAX_NOTIFICATIONS, Notification, NotificationAction, NotificationKey, Urgency,
 };
+use icedtea_ui::icons::Palette;
 use icedtea_ui::icons::helper::Helper;
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::{
@@ -237,6 +238,9 @@ pub enum NotifMsg {
     /// The daemon's whole state: a cold start, a reconnect, a surface
     /// reopening, or anything else that may have left the stack behind.
     Seed(Arc<Snapshot>),
+    /// The mode has changed: the sheet is the news, and the colour of the
+    /// symbolic icons ([`crate::style`]).
+    LookChanged,
     /// One card, new or replaced in place.
     Arrived(Arc<Notification>),
     /// The daemon closed a card.
@@ -549,6 +553,10 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
                 m.cmds.dismiss(key);
             }
             m.sync_holds(Some(&seed.held))
+        }
+        NotifMsg::LookChanged => {
+            m.stack.recolour(&text_palette());
+            Cmd::None
         }
         NotifMsg::Arrived(card) => {
             m.stack.apply_added(Arc::unwrap_or_clone(card));
@@ -886,12 +894,18 @@ fn card(up: &Card, answered: bool) -> View<NotifMsg> {
     card
 }
 
+/// What a symbolic icon beside the text of a card is drawn in.
+fn text_palette() -> Palette {
+    Palette::for_color(crate::style::text_colour())
+}
+
 /// The card's icon: its decoded image, or its app name's first letter.
 fn card_icon(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg> {
     let id = n.key.id;
     if let Some(image) = image {
         let side = ICON_SIZE as i32;
-        return picture_sized(image, side, side)
+        // One that was drawn while the mode changed still has the old colour.
+        return picture_sized(&image.in_colours(&text_palette()), side, side)
             .id(&format!("notif_icon_{id}"))
             .class("icon");
     }
@@ -1546,12 +1560,13 @@ fn run_surface(bridge: &Bridge) {
     };
     // The forwarder reads the seed while this thread opens the window.
     let to_self = sender.clone();
+    let look_tx = sender.clone();
     let Some(surface) = bridge.attach(sender) else {
         return;
     };
     let window = match icedtea_ui::window::Window::open(
         spec(),
-        crate::style::notif_sheet(),
+        crate::style::sheet_in(&crate::style::look(), crate::style::For::Notifications),
         icedtea_ui::text::FontDatabase::new(),
     ) {
         Ok(window) => window,
@@ -1564,9 +1579,11 @@ fn run_surface(bridge: &Bridge) {
     let view = NotifView::new(cmds)
         .with_kept(bridge.kept())
         .with_icons(bridge.icons());
+    let _listening = crate::style::on_change(move || drop(look_tx.send(NotifMsg::LookChanged)));
     let mut app = build_app(view, inbox, move |laid| {
         let _ = to_self.send(NotifMsg::Laid(laid));
-    });
+    })
+    .with_sheet_from(crate::style::following(crate::style::For::Notifications));
     // The stack's probe lines, beside `$ICEDTEA_PROBE_REPORT` (the panel's
     // own pattern in `main.rs`). Only a harness sets the env var.
     if let Some(value) = std::env::var_os("ICEDTEA_PROBE_REPORT") {
@@ -1661,6 +1678,104 @@ mod tests {
         let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
         m.daemon = Daemon::Here;
         m
+    }
+
+    /// Mutation check: leave the colours of `button` out of `controls.css`.
+    #[test]
+    fn the_cards_can_be_read_in_both_modes() {
+        let cards = [Urgency::Normal, Urgency::Critical].into_iter().zip(1..);
+        let cards: Vec<_> = cards
+            .map(|(urgency, id)| {
+                let mut n = mk("app", id);
+                (n.urgency, n.body) = (urgency, "and <b>more</b>".into());
+                n.actions = vec![action("reply")];
+                n
+            })
+            .collect();
+        let (mut m, mock) = view_with(cards.clone());
+        for n in cards {
+            let _ = feed(&mut m, &mock, NotifUpdate::Added(n.key));
+        }
+        assert_eq!(m.shown().len(), 2);
+        crate::style::looks::assert_legible(crate::style::For::Notifications, None, || view(&m));
+    }
+
+    /// A symbolic icon on a card is in the colour of its text, also when that changes while the
+    /// card is up.
+    // Mutation check: have neither `recolour` nor `card_icon` change its colour.
+    #[test]
+    fn a_symbolic_icon_has_the_colour_of_the_cards_text() {
+        use icedtea_registry_schema::ColorScheme;
+        use icedtea_ui::view::app::ScriptStep;
+        let _alone = crate::style::tests::alone();
+        // A square that is all there, in the first of the palette's colours.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path fill="#222" d="M0 0h16v16H0z"/></svg>"##;
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("square-symbolic.svg");
+        std::fs::write(&path, svg).expect("the icon");
+        let mut drawn = None;
+        let job = icedtea_ui::icons::helper::Job {
+            icon: path.into(),
+            symbolic: true,
+            sizes: vec![(40, 1)],
+            known: Vec::new(),
+        };
+        icedtea_ui::icons::helper::draw(&job, &mut |piece| {
+            if let icedtea_ui::icons::helper::Piece::Picture { picture, .. } = piece {
+                drawn = Some(picture);
+            }
+        });
+        let picture = drawn.expect("it is drawn");
+        let black = Palette::for_color(icedtea_ui::css::value::Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        });
+        let image = DecodedPicture::from_icon(&picture, &black);
+
+        let n = mk("app", 1);
+        let key = n.key;
+        let (mut m, mock) = view_with(vec![n]);
+        let _ = feed(&mut m, &mock, NotifUpdate::Added(key));
+        m.stack.card_mut(1).expect("up").draw(1, image);
+        let frames = App::new(
+            m,
+            |m: &mut NotifView, msg| {
+                crate::style::set_look(crate::style::Look {
+                    scheme: ColorScheme::Light,
+                    ..Default::default()
+                });
+                update(m, msg)
+            },
+            |m| {
+                card_icon(
+                    m.shown()[0],
+                    m.stack.card(1).and_then(|card| card.image.as_ref()),
+                )
+            },
+        )
+        .with_sheet_from(crate::style::following(crate::style::For::Notifications))
+        .run_offscreen(
+            (60, 60),
+            Rc::new(icedtea_ui::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Message(NotifMsg::LookChanged),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("it runs");
+        for (frame, scheme) in [ColorScheme::Dark, ColorScheme::Light]
+            .into_iter()
+            .enumerate()
+        {
+            let [r, g, b] =
+                icedtea_registry_schema::theme::channels(scheme.token("text")).expect("a colour");
+            let all = (0..3600).filter_map(|i| frames.pixel(frame, i % 60, i / 60));
+            let inked = all.filter(|px| *px == (r, g, b, 255)).count();
+            assert!(inked > 200, "{scheme:?}: {inked}");
+        }
     }
 
     /// A forwarder that nothing has told of a daemon, for what it reads.

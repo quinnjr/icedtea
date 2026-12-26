@@ -1712,6 +1712,12 @@ fn save_displays(
     }
 }
 
+/// `config`, with the colours that are to be seen in its mode for the ones that are stored.
+fn as_shown(mut config: Config) -> Config {
+    config.appearance = config.appearance.with_palette_shown();
+    config
+}
+
 impl State {
     pub fn new(config: Config, dbus_tx: crossbeam_channel::Sender<SeqEvent>) -> Self {
         let workspace_names = config.workspace_names.clone();
@@ -1721,7 +1727,7 @@ impl State {
 
         Self {
             window_manager: WindowManager::new(workspace_names),
-            config,
+            config: as_shown(config),
             dbus_tx,
             wayland: crate::wayland::Wayland::new(),
             start_time: Instant::now(),
@@ -4006,7 +4012,7 @@ impl State {
     ///
     /// Close is the palette's accent -- it is the destructive one and the
     /// one a user aims at without looking. The other two are the foreground
-    /// color at 40% alpha, which reads as a subdued chip against the band
+    /// color at 20% alpha, which reads as a subdued chip against the band
     /// whatever the palette is, without inventing two more color names the
     /// config has no field for.
     ///
@@ -4017,7 +4023,7 @@ impl State {
     fn button_colors(&self) -> [[f32; 4]; 3] {
         let fg = crate::render::hex_to_rgba(&self.config.appearance.palette.foreground);
         let accent = crate::render::hex_to_rgba(&self.config.appearance.palette.accent);
-        let chip = premultiply(fg, 0.4);
+        let chip = premultiply(fg, 0.2);
         [chip, chip, accent]
     }
 
@@ -7527,6 +7533,7 @@ impl State {
     /// workspace 0. One `WorkspaceList` is emitted if they changed, and one
     /// `ConfigReloaded` always: whoever asked for the reload waits for it.
     pub fn apply_config(&mut self, cfg: Config) -> Vec<Event> {
+        let cfg = as_shown(cfg);
         let mut events: Vec<Event> = Vec::new();
 
         let snapping = |cfg: &Config| (cfg.behavior.snap_enabled, cfg.appearance.snap_gap);
@@ -15461,6 +15468,39 @@ mod tests {
                 .values()
                 .all(|entry| entry.pixels.is_some())
         );
+    }
+
+    /// The other mode is on the title bars at once, but for the colours the user has chosen, and
+    /// is told as it is shown.
+    // Mutation check: leave `as_shown` out of `apply_config`, or of `new`.
+    #[test]
+    fn title_bars_follow_the_mode() {
+        use icedtea_registry_schema::ColorScheme;
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let id = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
+        state.window_manager.focus(id).unwrap();
+        let text = |state: &State| state.title_fg(true);
+        let of = |mode: ColorScheme, token| {
+            let [r, g, b] = icedtea_registry_schema::theme::channels(mode.token(token)).unwrap();
+            [r, g, b, 255]
+        };
+        assert_eq!(text(&state), of(ColorScheme::Dark, "title_fg"));
+
+        let mut cfg = default_config();
+        cfg.appearance.color_scheme = ColorScheme::Light;
+        let events = state.apply_config(cfg.clone());
+        assert_eq!(text(&state), of(ColorScheme::Light, "title_fg"));
+        let shown = ColorScheme::Light.palette();
+        assert_eq!(state.config.appearance.palette, shown);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::ConfigReloaded(told) if told.palette.background == shown.background
+        )));
+
+        cfg.appearance.palette.foreground = "#102030".into();
+        state.apply_config(cfg);
+        assert_eq!(text(&state), [0x10, 0x20, 0x30, 255]);
     }
 
     /// A palette reload reads the icon theme again; any other reload keeps

@@ -20,7 +20,8 @@ use icedtea_ui::view::Inbox;
 /// The bar looks up again which apps its pins are when a menu opens and when it has closed, as
 /// some may be installed or gone. One that is to open while another closes does as soon as that is
 /// gone.
-// Mutation checks: leave out either; do not wait for the end of a menu; forget the next one.
+// Mutation checks: leave out either; never drop the menu's `Listening`; do not wait for the end of a
+// menu; forget the next one.
 #[test]
 fn the_bar_looks_its_pins_up_as_a_menu_opens_and_closes() {
     let Some(bus) = private_bus::spawn() else {
@@ -72,6 +73,25 @@ fn the_bar_looks_its_pins_up_as_a_menu_opens_and_closes() {
     ctl.send(LauncherCtl::Close).expect("it goes on");
     assert_eq!(looks(), (1, true), "it closes");
 
+    // What a menu has open goes with it. There may be a little more for a moment.
+    let open = || std::fs::read_dir("/proc/self/fd").expect("proc").count();
+    let had = open();
+    for number in 2..10 {
+        ctl.send(LauncherCtl::Open(number)).expect("it goes on");
+        looks();
+        ctl.send(LauncherCtl::Close).expect("it goes on");
+        looks();
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while open() > had && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        open() <= had,
+        "{} descriptors, and {had} after one menu",
+        open()
+    );
+
     // Nothing else wakes who waits to open the next one, once the one before is gone.
     let shown = |number| {
         let end = Instant::now() + Duration::from_secs(20);
@@ -84,9 +104,9 @@ fn the_bar_looks_its_pins_up_as_a_menu_opens_and_closes() {
         }
         false
     };
-    ctl.send(LauncherCtl::Open(2)).expect("it goes on");
-    assert!(shown(2), "it opens again");
+    ctl.send(LauncherCtl::Open(10)).expect("it goes on");
+    assert!(shown(10), "it opens again");
     ctl.send(LauncherCtl::Close).expect("it goes on");
-    ctl.send(LauncherCtl::Open(3)).expect("it goes on");
-    assert!(shown(3), "it opens while the one before closes");
+    ctl.send(LauncherCtl::Open(11)).expect("it goes on");
+    assert!(shown(11), "it opens while the one before closes");
 }

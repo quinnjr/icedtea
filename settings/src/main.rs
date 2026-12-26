@@ -6,16 +6,13 @@
 //! connection is registered with `Window::watch_fd` and mapped to messages by
 //! `App::on_fd`.
 
-use std::path::Path;
-
 use icedtea_registry_schema::loading::{in_background, until_it_works};
 use icedtea_settings::app::{Msg, SettingsModel, update, view};
 use icedtea_settings::ipc;
 use icedtea_settings::model::load;
 use icedtea_settings::outputs::pump::OutputsPump;
-use icedtea_ui::app::{ThemeEnv, load_layered_stylesheet};
+use icedtea_settings::style;
 use icedtea_ui::css::cascade::CompiledSheet;
-use icedtea_ui::css::parse::{Stylesheet, parse_stylesheet_with_base};
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::{App, Inbox};
 use icedtea_ui::window::{Role, SurfaceSpec, Window};
@@ -26,44 +23,6 @@ const TITLE: &str = "icedtea Settings";
 const SIZE: (u32, u32) = (720, 540);
 /// How long the window has nothing in it for the settings to come.
 const WINDOW_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
-const STYLE: &str = include_str!("../style.css");
-
-/// Parse `path` as a complete base theme, falling back to the bundled light
-/// Adwaita sheet (with a warning) when it cannot be read — the exact
-/// convention `ui/src/bin/window-probe.rs:41` uses for the same variable.
-fn read_theme_file(path: &Path) -> Stylesheet {
-    match std::fs::read_to_string(path) {
-        Ok(css) => parse_stylesheet_with_base(&css, path.parent()),
-        Err(err) => {
-            tracing::warn!(path = %path.display(), %err, "cannot read $ICEDTEA_UI_THEME; using bundled Adwaita");
-            parse_stylesheet_with_base(icedtea_ui::BUNDLED_ADWAITA_LIGHT, None)
-        }
-    }
-}
-
-/// The theme stack this run composes, with this app's own sheet layered on
-/// top.
-///
-/// `$ICEDTEA_UI_THEME` (P2-D7, spelled per the M5 contract's E3 ruling —
-/// binding on both P2-D7 and P3-D6) names a path to a *complete* base theme
-/// file, used whole and compiled under the default (light, no contrast
-/// preference) media environment — again `window-probe.rs`'s convention, not
-/// `gallery --theme`'s media-aware one, since the three bundled sheets a gate
-/// writes to that path already bake in their own colours unconditionally.
-/// Unset, this falls back to the real desktop theme resolution
-/// (`$GTK_THEME` plus the user's own `gtk-4.0/gtk.css` override) production
-/// runs use.
-fn sheet() -> CompiledSheet {
-    if let Ok(path) = std::env::var("ICEDTEA_UI_THEME") {
-        let mut stylesheet = read_theme_file(Path::new(&path));
-        stylesheet.append_layer(parse_stylesheet_with_base(STYLE, None));
-        return CompiledSheet::from_stylesheet(stylesheet);
-    }
-    let env = ThemeEnv::from_env();
-    let mut stylesheet = load_layered_stylesheet(&env);
-    stylesheet.append_layer(parse_stylesheet_with_base(STYLE, None));
-    CompiledSheet::compile_with_env(&stylesheet, &env.media_env())
-}
 
 fn main() {
     icedtea_ui::icons::helper::enter();
@@ -80,7 +39,9 @@ fn main() {
         title: TITLE.to_string(),
         app_id: APP_ID.to_string(),
     };
-    let mut window = match Window::open(spec, sheet(), FontDatabase::new()) {
+    // Nothing is drawn before there is a model, which brings the sheet.
+    let unstyled = CompiledSheet::compile("");
+    let mut window = match Window::open(spec, unstyled, FontDatabase::new()) {
         Ok(window) => window,
         Err(err) => {
             tracing::error!(?err, "cannot open the settings window");
@@ -154,6 +115,7 @@ fn main() {
         .unwrap_or(icedtea_settings::pages::PageId::Appearance);
     let mut app = App::new(model, update, view)
         .with_inbox(inbox)
+        .with_sheet_from(style::following())
         // A shortcut that is being set is not to be carried out.
         .with_shortcuts_while(|m| m.capturing.is_some());
     if let (Some(id), Some(pump)) = (watch, pump) {

@@ -30,7 +30,12 @@ Verbatim extract of GTK 4's default high-contrast theme:
 Extracted 2026-08-26 from GTK 4.22.4 as packaged on Arch Linux (1,944 lines,
 37 `@define-color` declarations).
 
-## Why these are vendored
+## `controls.css`
+
+Not from GTK: the flat look of our own programs, a layer over the dark or the
+light sheet. Its colours are the tokens of `registry-schema/theme`.
+
+## Why the others are vendored
 
 All three are built into `icedtea-ui`, and so into every program that draws with
 it. They are what it draws with when `$GTK_THEME` names no theme that is
@@ -45,7 +50,9 @@ fixed, known theme, not with whichever GTK is installed.
 
 ## License
 
+`controls.css` is licensed like the rest of icedtea.
+
 GTK is licensed under the GNU Lesser General Public License, version 2.1 or
-later. All three files are part of GTK and are redistributed here under the
+later. The three `adwaita-*.css` files are part of GTK and are redistributed here under the
 LGPL-2.1-or-later, unmodified. The licence text is in [COPYING](COPYING); see also
 <https://gitlab.gnome.org/GNOME/gtk/-/blob/main/COPYING>.

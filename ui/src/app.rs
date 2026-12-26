@@ -64,6 +64,12 @@ pub struct ThemeEnv {
     pub xdg_data_home: Option<String>,
     /// `$HOME`.
     pub home: Option<String>,
+    /// Whether the user wants it light or dark, for where `$GTK_THEME` does
+    /// not say: it goes first, as in GTK. `None` is light.
+    pub color_scheme: Option<ColorScheme>,
+    /// The `@define-color` tokens of a program of ours, which has the flat look
+    /// then ([`append_tokens`]).
+    pub tokens: Option<String>,
 }
 
 /// Read `name`, treating an empty value as unset — which is what
@@ -82,6 +88,7 @@ impl ThemeEnv {
             xdg_config_home: env_var("XDG_CONFIG_HOME"),
             xdg_data_home: env_var("XDG_DATA_HOME"),
             home: env_var("HOME"),
+            ..Self::default()
         }
     }
 
@@ -154,7 +161,10 @@ impl ThemeEnv {
     #[must_use]
     pub fn media_env(&self) -> MediaEnv {
         let Some((name, variants)) = self.theme_spec() else {
-            return MediaEnv::default();
+            return MediaEnv {
+                color_scheme: self.color_scheme.unwrap_or(ColorScheme::Light),
+                ..MediaEnv::default()
+            };
         };
         let variants: Vec<&str> = variants.collect();
         let has_variant = |wanted: &[&str]| {
@@ -244,7 +254,19 @@ fn parse_file(path: &Path) -> Option<Stylesheet> {
     Some(parse_stylesheet_with_base(&css, path.parent()))
 }
 
-/// GTK's theme stack for `env`: the base theme, then the user's override.
+/// Lay `tokens` over the base theme that is in `sheet`, and over a bundled one
+/// that is not for high contrast the flat look that goes by them ([`crate::CONTROLS`]).
+pub fn append_tokens(sheet: &mut Stylesheet, tokens: &str, is_bundled: bool, contrast: Contrast) {
+    let controls = match is_bundled && contrast != Contrast::More {
+        true => crate::CONTROLS,
+        false => "",
+    };
+    let css = format!("{tokens}\n{controls}");
+    sheet.append_layer(parse_stylesheet_with_base(&css, None));
+}
+
+/// GTK's theme stack for `env`: the base theme, then the tokens of ours, then
+/// the user's override.
 ///
 /// The base is the first readable [`ThemeEnv::base_theme_candidates`] entry,
 /// or the vendored Adwaita. The override is
@@ -261,6 +283,7 @@ pub fn load_layered_stylesheet(env: &ThemeEnv) -> Stylesheet {
         }
     }
     let media = env.media_env();
+    let is_bundled = sheet.is_none();
     let mut sheet = sheet.unwrap_or_else(|| {
         // The bundled fallback has to match the media environment the sheet
         // will be *compiled* under, or `GTK_THEME=Adwaita:dark` renders the
@@ -275,6 +298,10 @@ pub fn load_layered_stylesheet(env: &ThemeEnv) -> Stylesheet {
         );
         parse_stylesheet_with_base(bundled, None)
     });
+
+    if let Some(tokens) = &env.tokens {
+        append_tokens(&mut sheet, tokens, is_bundled, media.contrast);
+    }
 
     if let Some(path) = env.user_override_path()
         && let Some(overrides) = parse_file(&path)
@@ -865,6 +892,7 @@ mod tests {
             xdg_config_home: Some(home.path().join("config").display().to_string()),
             xdg_data_home: Some(home.path().join("data").display().to_string()),
             home: Some(home.path().display().to_string()),
+            ..ThemeEnv::default()
         };
         let sheet = compile_for_theme_env(&env);
         let color = button_style(&sheet).color();

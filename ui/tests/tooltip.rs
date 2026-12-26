@@ -310,3 +310,96 @@ fn a_tooltip_on_a_bottom_bar_is_shown_above_it() {
         wait("the tooltip goes");
     }
 }
+
+/// Live: a tooltip that is up when the window takes another sheet has the colour and the size it
+/// has in that.
+// Mutation checks: leave out `sheet_changed`; paint it again, but do not open it again.
+#[test]
+fn an_open_tooltip_takes_another_sheet() {
+    let compositor = Compositor::spawn();
+    let socket_path = compositor.socket_path().to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (inbox, sender) = icedtea_ui::view::Inbox::<bool>::new().expect("an inbox");
+        tx.send(sender).expect("the test");
+        let spec = SurfaceSpec {
+            role: Role::Layer(LayerSpec {
+                layer: zwlr_layer_shell_v1::Layer::Top,
+                anchor: zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left,
+                margin: [0; 4],
+                exclusive_zone: 40,
+                keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            }),
+            size: (300, 40),
+            title: "tooltip-sheet".to_string(),
+            app_id: "org.icedtea.TooltipSheet".to_string(),
+        };
+        let window = Window::open_at_path(&socket_path, spec, sheet(), FontDatabase::new())
+            .expect("a window");
+        let sheets = [
+            Rc::new(sheet()),
+            Rc::new(CompiledSheet::compile(
+                "window, box { background-color: #ffffff; } \
+                 button { min-width: 100px; min-height: 30px; background-color: #808080; } \
+                 tooltip.background { background-color: #0000ff; color: #0000ff; \
+                 padding: 20px 40px; }",
+            )),
+        ];
+        let _ = App::new(
+            false,
+            |model: &mut bool, msg: bool| {
+                *model = msg;
+                Cmd::None
+            },
+            |_| {
+                box_(
+                    Orientation::Horizontal,
+                    [button::<bool>("a").tooltip("First").valign(Align::Center)],
+                )
+            },
+        )
+        .with_inbox(inbox)
+        .with_sheet_from(move |other| Rc::clone(&sheets[usize::from(*other)]))
+        .run(window);
+    });
+    let sender = rx.recv().expect("the window's thread");
+    let (width, height) = compositor.output_size();
+    let (width, height) = (width as u32, height as u32);
+    let mut pointer = VirtualPointerClient::spawn(&compositor.socket);
+    let mut screen = ScreencopyClient::spawn(&compositor.socket);
+    let mut shown = |wanted: (u8, u8, u8)| {
+        let frame = screen.capture();
+        bounds((width, height), |x, y| {
+            let rgb = icedtea_ui::shm::pixel_rgb(frame.format, &frame.bytes, frame.stride, x, y);
+            rgb == Some(wanted)
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let wait = |what: &str| {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    while shown((128, 128, 128)).is_none() {
+        wait("the bar");
+    }
+    let old = loop {
+        pointer.motion_absolute(150.0, 20.0, width, height);
+        pointer.frame();
+        pointer.pump();
+        if let Some(tip) = shown((0, 255, 0)) {
+            break tip;
+        }
+        wait("a tooltip");
+    };
+    sender.send(true).expect("the window");
+    let new = loop {
+        if let Some(tip) = shown((0, 0, 255)) {
+            break tip;
+        }
+        wait("the tooltip in the other sheet");
+    };
+    assert_eq!(shown((0, 255, 0)), None, "the old one is gone");
+    let size = |(left, top, right, bottom): (u32, u32, u32, u32)| (right - left, bottom - top);
+    let (old, new) = (size(old), size(new));
+    assert_eq!((new.0 - old.0, new.1 - old.1), (60, 28), "{old:?} {new:?}");
+}
