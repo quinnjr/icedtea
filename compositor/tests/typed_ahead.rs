@@ -320,22 +320,25 @@ fn when_the_menu_is_late(registry: &Registry) {
     it.wait_for_shell();
     it.heard();
 
-    // Returns for how long, and whether without a pause. There is one on a machine that is slow
-    // enough.
+    // What the compositor sees as a pause.
+    const PAUSE: Duration = Duration::from_millis(500);
+    // Returns for how long, whether without a pause, and when the last key was sent. There is a
+    // pause on a machine that is slow enough. A key is seen after it is sent, and before it is
+    // answered for, so there was none if no answer came that long after the key before was sent.
     let type_on = |it: &mut Desktop, until: &dyn Fn(&mut Desktop, Duration) -> bool| {
         let start = Instant::now();
         let (mut last, mut longest) = (start, Duration::ZERO);
-        // Without waiting for the compositor, which takes long.
         for key in [SUPER, A] {
             it.keyboard.key_press(key);
         }
         loop {
+            let sent = Instant::now();
             it.keyboard.key_press(B);
             it.keyboard.pump();
             longest = longest.max(last.elapsed());
-            last = Instant::now();
+            last = sent;
             if until(it, start.elapsed()) {
-                return (start.elapsed(), longest < Duration::from_millis(400));
+                return (start.elapsed(), longest < PAUSE, last);
             }
             std::thread::sleep(short);
         }
@@ -347,7 +350,7 @@ fn when_the_menu_is_late(registry: &Registry) {
         it.heard().last() == Some(&B)
     };
 
-    let (after, is_steady) = type_on(&mut it, &is_heard);
+    let (after, is_steady, _) = type_on(&mut it, &is_heard);
     assert!(!is_steady || after >= Duration::from_secs(5), "{after:?}");
     let menu = it.map(LAUNCHER_NAMESPACE, false);
     assert_eq!(menu.keys_pressed(), [0; 0], "it is late");
@@ -359,7 +362,7 @@ fn when_the_menu_is_late(registry: &Registry) {
     it.keyboard.pump();
     it.compositor.settle();
     assert_eq!(it.heard(), [C]);
-    let (_, is_steady) = type_on(&mut it, &past_the_hold);
+    let (_, is_steady, _) = type_on(&mut it, &past_the_hold);
     let heard = it.heard();
     assert!(!is_steady || heard == [SUPER], "the rest of it: {heard:?}");
     let before = it.window.key_events();
@@ -384,11 +387,17 @@ fn when_the_menu_is_late(registry: &Registry) {
     assert_eq!(menu.keys_pressed(), [C]);
     it.unmap(menu);
 
-    // The shortcut does what it does, and closes it.
-    type_on(&mut it, &past_the_hold);
+    // The shortcut does what it does, and closes it. After a pause it would ask for the menu.
+    let (_, is_steady, last) = type_on(&mut it, &past_the_hold);
     it.heard();
-    it.type_keys(&[SUPER, C]);
-    assert_eq!(it.heard(), [SUPER, C]);
+    for key in [SUPER, C] {
+        it.keyboard.key_press(key);
+    }
+    it.keyboard.pump();
+    let is_steady = is_steady && last.elapsed() < PAUSE;
+    it.compositor.settle();
+    let heard = it.heard();
+    assert!(!is_steady || heard == [SUPER, C], "{heard:?}");
     let menu = it.map(LAUNCHER_NAMESPACE, false);
     it.unmap(menu);
 }
