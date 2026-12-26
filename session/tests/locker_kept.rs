@@ -487,6 +487,57 @@ fn a_locker_gets_the_socket_that_the_compositor_has_for_it() {
     }
 }
 
+/// Ours locks an open session only if it could unlock it.
+#[test]
+fn a_locker_is_told_whether_the_session_is_locked_already() {
+    for (screen, expected) in [(LockScreen::Unlocked, "-"), (LOCKED, "1")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("lockers");
+        let command = format!(
+            "echo ${{ICEDTEA_LOCKED:--}} $$ >> {}; exec sleep 60",
+            log.display()
+        );
+        let session = Session::with_command(screen, Some(command), dir);
+        *session.wm.count.lock().unwrap() = Some(3);
+        if screen == LockScreen::Unlocked {
+            session.flow.on_lock();
+        }
+        assert_eq!(session.wait_for_lockers(1)[0].0, expected);
+    }
+}
+
+/// PAM is asked about the account after the unlock, so that this keeps nobody out. The locker
+/// is gone by then, or is ended.
+#[test]
+fn what_a_locker_has_left_to_do_after_the_unlock_gets_done() {
+    for ending in ["exit 0", "exec sleep 60"] {
+        let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
+        session.flow.adopt_lockers();
+        *session.wm.count.lock().unwrap() = Some(3);
+        let log = session.dir.path().join("lockers");
+        let done = session.dir.path().join("done");
+        let mut policy = session.policy("");
+        policy.locker_command = Some(format!(
+            "echo wayland-1 $$ >> {log}; until [ -e {log}.unlock ]; do sleep 0.01; done; setsid sh -c 'sleep 2; touch {done}' & {ending}",
+            log = log.display(),
+            done = done.display()
+        ));
+        session.flow.set_policy(policy);
+        session.flow.on_lock();
+        session.wait_for_lockers(1);
+        session.wm.set(SHOWN);
+        *session.wm.count.lock().unwrap() = Some(4);
+        session.flow.on_session_lock_changed(true);
+        std::fs::write(log.with_extension("unlock"), "").expect("write");
+        std::thread::sleep(Duration::from_millis(100));
+        session.wm.set(LockScreen::Unlocked);
+        session.flow.on_session_lock_changed(false);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(done.exists(), "{ending}: it was ended");
+        session.no_more_lockers_than(1);
+    }
+}
+
 /// It is a connection that comes before any socket, and not one for lockers.
 #[test]
 fn a_locker_does_not_get_the_connection_of_the_daemon() {

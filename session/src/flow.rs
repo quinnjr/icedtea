@@ -81,6 +81,8 @@ fn first_look(delay_max: Duration) -> Duration {
 const BACKGROUND_POLL: Duration = Duration::from_millis(500);
 /// How long after the end of a locker its unlock may still reach the compositor.
 const UNLOCK_SETTLE: Duration = Duration::from_millis(500);
+/// The variable that tells a locker that the session is locked already.
+const IS_LOCKED: &str = "ICEDTEA_LOCKED";
 /// How long [`LockFlow::terminate_locker`] gives a `SIGKILL`ed locker to be
 /// reaped before it abandons the wait. `SIGKILL` cannot be blocked, but a
 /// process wedged in uninterruptible sleep (`D` state, e.g. blocked on a hung
@@ -1584,6 +1586,11 @@ impl LockFlow {
         let was_locked = matches!(screen, Some(LockScreen::Locked(_)));
         if is_locked && !was_locked {
             return LockAttempt::Over;
+        }
+        // Then ours has nothing to lose, and locks even if nobody could unlock it yet.
+        shell.env_remove(IS_LOCKED);
+        if was_locked {
+            shell.env(IS_LOCKED, "1");
         }
         let count_before = count_before.filter(|_| screen == Some(LockScreen::Unlocked));
         let _children = self.children.lock().unwrap_or_else(|e| e.into_inner());
