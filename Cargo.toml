@@ -30,4 +30,7 @@ jiff = "0.2"
 [profile.dev.package."*"]
 opt-level = 2
 
-
+# Only until wlr 0.20.43 is published: then this goes, and `wlr = "0.20.43"` comes.
+[patch.crates-io]
+wlr = { path = "/home/joseph/Projects/wlroots-sys/.worktrees/feature/hold-keys/crates/wlr" }
+wlr-sys = { path = "/home/joseph/Projects/wlroots-sys/.worktrees/feature/hold-keys/crates/wlr-sys" }
