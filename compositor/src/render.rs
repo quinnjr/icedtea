@@ -100,9 +100,45 @@ pub fn hex_to_rgba(hex: &str) -> [f32; 4] {
 /// because backpressure is expected in practice.
 const WALLPAPER_CHANNEL_BOUND: usize = 1;
 
+/// A wallpaper as it came from the worker.
+#[derive(Debug)]
+pub struct Decoded {
+    pub image: image::RgbaImage,
+    /// It is as large as the file has it, and no larger one is to be had.
+    pub is_whole: bool,
+}
+
+/// Decode the picture at `path`, as large as it is needed to fill each of `sizes`, or as it is if
+/// it is not that large or there is no size. What is over would only take up memory: it is there
+/// once for the compositor and once more for each output.
+fn decode_wallpaper(path: &str, sizes: &[(u32, u32)]) -> image::ImageResult<Decoded> {
+    let picture = image::open(path)?;
+    let (width, height) = (picture.width(), picture.height());
+    let scales = sizes.iter().map(|&(w, h)| {
+        let [w, h] = [(w, width), (h, height)].map(|(to, from)| f64::from(to) / f64::from(from));
+        w.max(h)
+    });
+    let scale = scales.reduce(f64::max).filter(|scale| *scale < 1.0);
+    let Some(scale) = scale else {
+        let image = picture.into_rgba8();
+        return Ok(Decoded {
+            image,
+            is_whole: true,
+        });
+    };
+    // One of the sides is a whole number already, give or take the last digit.
+    let to = |side: u32| ((f64::from(side) * scale - 1e-6).ceil() as u32).max(1);
+    let filter = image::imageops::FilterType::Triangle;
+    let picture = picture.resize_exact(to(width), to(height), filter);
+    Ok(Decoded {
+        image: picture.into_rgba8(),
+        is_whole: false,
+    })
+}
+
 /// Spawns a worker thread that decodes `path` (if any) via the `image`
-/// crate into an RGBA buffer and ships the result back over a
-/// `crossbeam_channel`. A `None` path, or a decode failure, both resolve to
+/// crate into an RGBA buffer for outputs of these `sizes`, in their own pixels, and ships the
+/// result back over a `crossbeam_channel`. A `None` path, or a decode failure, both resolve to
 /// `None` -- the solid wallpaper color remains correct in either case, and
 /// the receiver always gets exactly one message either way.
 ///
@@ -120,12 +156,18 @@ const WALLPAPER_CHANNEL_BOUND: usize = 1;
 /// something else wakes the loop.
 pub fn spawn_wallpaper_decode(
     path: Option<String>,
+    sizes: Vec<(u32, u32)>,
     wake: Option<UnixStream>,
-) -> crossbeam_channel::Receiver<Option<image::RgbaImage>> {
+) -> crossbeam_channel::Receiver<Option<Decoded>> {
     let (tx, rx) = crossbeam_channel::bounded(WALLPAPER_CHANNEL_BOUND);
     std::thread::spawn(move || {
-        let decoded = path.as_deref().and_then(|p| match image::open(p) {
-            Ok(img) => Some(img.to_rgba8()),
+        let start = std::time::Instant::now();
+        let decoded = path.as_deref().and_then(|p| match decode_wallpaper(p, &sizes) {
+            Ok(decoded) => {
+                let (width, height) = decoded.image.dimensions();
+                tracing::debug!(path = %p, width, height, took = ?start.elapsed(), "wallpaper decoded");
+                Some(decoded)
+            }
             Err(err) => {
                 tracing::warn!(path = %p, "failed to decode wallpaper image: {err}");
                 None
@@ -139,12 +181,17 @@ pub fn spawn_wallpaper_decode(
     rx
 }
 
-/// Holds the wallpaper image pipeline's state: the most recently decoded
-/// buffer, if any. There is no GPU upload here -- that belongs to whatever
-/// renderer the compositor library drives, which lands with task 5.
+/// Holds the wallpaper image pipeline's state: which picture there is to be, for what sizes it was
+/// asked for, and the most recently decoded buffer, if any. There is no GPU upload here -- that
+/// belongs to whatever renderer the compositor library drives, which lands with task 5.
 #[derive(Default)]
 pub struct WallpaperState {
     decoded: Option<image::RgbaImage>,
+    wanted: Option<String>,
+    /// The sizes that `wanted` was last asked for in. `None` if it was not yet.
+    asked: Option<Vec<(u32, u32)>>,
+    /// Whether `decoded` is as large as the file has it.
+    is_whole: bool,
 }
 
 impl WallpaperState {
@@ -152,8 +199,35 @@ impl WallpaperState {
         Self::default()
     }
 
-    /// Record a freshly decoded image (or a failed/absent decode). Called
-    /// once `spawn_wallpaper_decode`'s channel has a result.
+    /// There is to be the picture at `path` from now on.
+    pub fn want(&mut self, path: Option<String>) {
+        self.wanted = path;
+        self.asked = None;
+        self.is_whole = false;
+    }
+
+    /// What is to be decoded for outputs of these `sizes`, if what was asked for is not enough. It
+    /// counts as asked for then.
+    pub fn to_decode(&mut self, sizes: &[(u32, u32)]) -> Option<String> {
+        let path = self.wanted.as_ref().filter(|_| !sizes.is_empty())?;
+        let is_covered = |asked: &Vec<(u32, u32)>, (w, h): (u32, u32)| {
+            asked.iter().any(|asked| asked.0 >= w && asked.1 >= h)
+        };
+        let is_enough = |asked| sizes.iter().all(|size| is_covered(asked, *size));
+        if self.is_whole || self.asked.as_ref().is_some_and(is_enough) {
+            return None;
+        }
+        self.asked = Some(sizes.to_vec());
+        Some(path.clone())
+    }
+
+    /// What was asked for has come, or could not be had.
+    pub fn arrive(&mut self, decoded: Option<Decoded>) {
+        self.is_whole = decoded.as_ref().is_some_and(|it| it.is_whole);
+        self.decoded = decoded.map(|it| it.image);
+    }
+
+    /// Record a freshly decoded image (or a failed/absent decode).
     pub fn set_decoded(&mut self, image: Option<image::RgbaImage>) {
         self.decoded = image;
     }
@@ -167,6 +241,69 @@ impl WallpaperState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture is made as large as the outputs need it to be filled, in its own shape, and never
+    /// larger than it is.
+    // Mutation checks: take the smaller scale of the two sides, or the smallest of the outputs;
+    // enlarge it; have it whole in any case, or say that it is.
+    #[test]
+    fn a_picture_is_decoded_as_large_as_it_is_needed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.png");
+        let grey = image::GrayImage::from_pixel(400, 200, image::Luma([77]));
+        grey.save(&path).expect("saved");
+        let path = path.to_str().expect("a path");
+        let is = |sizes: &[(u32, u32)]| {
+            let is = decode_wallpaper(path, sizes).expect("decoded");
+            assert!(is.image.pixels().all(|it| it.0 == [77, 77, 77, 255]));
+            (is.image.dimensions(), is.is_whole)
+        };
+        assert_eq!(is(&[(200, 100)]), ((200, 100), false));
+        assert_eq!(
+            is(&[(150, 100)]),
+            ((200, 100), false),
+            "cropped at the sides"
+        );
+        assert_eq!(
+            is(&[(300, 100)]),
+            ((300, 150), false),
+            "cropped above and below"
+        );
+        assert_eq!(is(&[(100, 50), (200, 100), (20, 10)]), ((200, 100), false));
+        assert_eq!(is(&[(400, 100)]), ((400, 200), true));
+        assert_eq!(is(&[(4000, 100)]), ((400, 200), true));
+        assert_eq!(is(&[]), ((400, 200), true));
+        // The page of the settings has one of 1366 pixels, which has no whole number of rows here.
+        assert_eq!(is(&[(133, 66)]), ((133, 67), false));
+    }
+
+    /// It is asked for once, and again only for an output that needs more of it than there is.
+    // Mutation checks: ask without an output; ask each time; do not ask for a larger one; ask for
+    // more than all of it; keep what was asked for with another path.
+    #[test]
+    fn a_picture_is_decoded_again_only_for_a_larger_output() {
+        let mut state = WallpaperState::new();
+        let decoded = |is_whole| {
+            let image = image::RgbaImage::new(1, 1);
+            Some(Decoded { image, is_whole })
+        };
+        assert_eq!(state.to_decode(&[(100, 100)]), None);
+        state.want(Some("/a".to_string()));
+        assert_eq!(state.to_decode(&[]), None);
+        let a = Some("/a".to_string());
+        assert_eq!(state.to_decode(&[(100, 100)]), a);
+        assert_eq!(state.to_decode(&[(100, 100)]), None, "it is on its way");
+        state.arrive(decoded(false));
+        assert_eq!(state.to_decode(&[(100, 100), (50, 100)]), None);
+        assert_eq!(state.to_decode(&[(50, 101)]), a);
+        state.arrive(decoded(true));
+        assert_eq!(state.to_decode(&[(9000, 9000)]), None, "there is no more");
+        state.want(Some("/b".to_string()));
+        assert_eq!(state.to_decode(&[(50, 50)]), Some("/b".to_string()));
+        // One that cannot be decoded is not tried over and over.
+        state.arrive(None);
+        assert_eq!(state.to_decode(&[(50, 50)]), None);
+    }
 
     /// The picture keeps its shape, fills the output, and has its middle in the middle.
     // Mutation checks: take all of it; take the larger scale; start at its corner.
