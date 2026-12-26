@@ -167,29 +167,51 @@ impl Manager {
             fs::write(&tool, format!("#!/bin/sh\n{body}\n")).expect("a tool");
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("it can be run");
         }
-        let child = group
-            .command("/usr/lib/systemd/systemd")
-            .arg("--user")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &empty)
-            .env("XDG_RUNTIME_DIR", &runtime)
-            .env("SYSTEMD_UNIT_PATH", &units)
-            .env("SYSTEMD_GENERATOR_PATH", &empty)
-            .env("SYSTEMD_ENVIRONMENT_GENERATOR_PATH", &empty)
-            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
-            .env("SYSTEMD_LOG_TARGET", "console")
-            .spawn()
-            .expect("systemd");
+        let start = || {
+            group
+                .command("/usr/lib/systemd/systemd")
+                .arg("--user")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &empty)
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("SYSTEMD_UNIT_PATH", &units)
+                .env("SYSTEMD_GENERATOR_PATH", &empty)
+                .env("SYSTEMD_ENVIRONMENT_GENERATOR_PATH", &empty)
+                .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+                .env("SYSTEMD_LOG_TARGET", "console")
+                .spawn()
+                .expect("systemd")
+        };
+        // It ends at once, without a word, when all that the user runs has taken every inotify
+        // instance there may be (`fs.inotify.max_user_instances`), as many tests at a time can.
+        let begun = Instant::now();
+        let mut child = start();
+        let is_up = || {
+            let mut show = Command::new("timeout");
+            show.args(["15", "systemctl", "--user", "is-active", "--quiet"]);
+            show.arg("basic.target");
+            show.env("XDG_RUNTIME_DIR", &runtime);
+            show.env_remove("DBUS_SESSION_BUS_ADDRESS");
+            show.stderr(Stdio::null())
+                .status()
+                .expect("systemctl")
+                .success()
+        };
+        while !is_up() {
+            let ended = child.try_wait().expect("it can be waited for");
+            assert!(begun.elapsed() < WAIT, "the manager: {ended:?}");
+            std::thread::sleep(Duration::from_millis(20));
+            if ended.is_some() {
+                child = start();
+            }
+        }
         let manager = Manager {
             child,
             runtime,
             _group: group,
             _dir: dir,
         };
-        manager.wait_for("the manager", || {
-            manager.show("basic.target", "ActiveState") == "active"
-        });
         // It has a `PATH` of its own.
         let path = format!("PATH={}:/usr/bin:/bin", tools.display());
         assert!(manager.ctl(&["set-environment", &path]).0);
