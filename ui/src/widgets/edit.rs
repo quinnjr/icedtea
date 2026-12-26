@@ -262,7 +262,9 @@ impl TextEditState {
     /// Replace the buffer from a prop, without recording an undo step — the
     /// model, not the user, made this change. A model write supersedes any
     /// in-flight composition, so a pending preedit is dropped with it. A caret
-    /// at the end stays at the end, to go on typing after the new text.
+    /// at the end stays at the end, to go on typing after the new text. There is
+    /// nothing to undo then, as in GTK: it would bring back what this replaced,
+    /// which may have been the text of something else.
     pub fn set_text(&mut self, text: &str, cx: &mut BuildCx<'_>) {
         if self.buffer == text {
             return;
@@ -276,6 +278,7 @@ impl TextEditState {
         };
         self.anchor = None;
         self.preedit = None;
+        self.undo = UndoStack::new(self.undo.enabled);
         self.reshape(cx);
         self.sync_selection_node();
     }
@@ -1289,6 +1292,26 @@ mod tests {
             Some(("hello world".to_owned(), 10)),
             "one step back to the pre-commit buffer"
         );
+    }
+
+    /// The text that the model had before is not brought back by an undo, in what
+    /// may be the field of something else by now. The user's own is.
+    // Mutation checks: keep the steps; drop them for the same text as well; turn
+    // it on again.
+    #[test]
+    fn a_text_from_the_model_is_not_undone() {
+        let (mut hx, mut edit) = edit_with("one");
+        assert!(edit.apply_ime_commit("s", Duration::ZERO));
+        let typed = edit.buffer.clone();
+        edit.set_text(&typed, &mut hx.cx());
+        assert!(edit.undo.can_undo());
+        edit.set_text("two", &mut hx.cx());
+        assert_eq!(edit.undo.undo(), None);
+        assert_eq!(edit.undo.redo(), None);
+        edit.undo.set_enabled(false);
+        edit.set_text("three", &mut hx.cx());
+        edit.undo.record("three", "four", 0, Duration::ZERO);
+        assert!(!edit.undo.can_undo());
     }
 
     #[test]
