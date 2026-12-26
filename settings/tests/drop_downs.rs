@@ -35,8 +35,13 @@ fn open(page: &str, size: (i32, i32), scale: f64, outputs: u32) -> SettingsDrive
     }
     let mut driver = SettingsDriver::open_in(compositor, "light", page, None);
     driver.wait_shown(page, true);
-    // In an output smaller than it wants to be, the window is made to fit after its first frame.
-    let _ = driver.at_rest("root");
+    // In an output smaller than it wants to be, the window is made to fit after its first frame,
+    // however long after.
+    let most = (f64::from(size.0) / scale) as i32;
+    let started = Instant::now();
+    while driver.at_rest("root").w > most {
+        assert!(started.elapsed() < REACT, "wider than {most}");
+    }
     driver.find_window();
     driver
 }
@@ -62,6 +67,12 @@ fn with_themes(names: &[&str]) -> tempfile::TempDir {
 fn scroll_to(driver: &mut SettingsDriver, id: &str) -> Alloc {
     let root = driver.alloc("root");
     let mut at = driver.at_rest(id);
+    // A window that got narrow has yet to lay its page out for that.
+    let started = Instant::now();
+    while at.x + at.w > root.x + root.w {
+        assert!(started.elapsed() < REACT, "{at:?} is not in {root:?}");
+        at = driver.at_rest(id);
+    }
     // The pages end where the bar begins that is there with something to save.
     let end = |driver: &SettingsDriver| {
         let pages = driver.alloc("pages");
