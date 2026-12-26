@@ -271,8 +271,9 @@ Layout and behaviour follow the Win10 spec; the look changes:
   border, and a box-shadow of `0 4px 20px`, which fades out within the inset (the
   mockup's `0 16px 48px` would be cut off there).
 - **Rail** (48 px, `sidebar_bg`), bottom-aligned, icon-only with tooltips and
-  accessible names: user avatar (initial disc, `accent_bg`), Files
-  (`folder-symbolic`), Settings (`preferences-system-symbolic`), Power
+  accessible names: user avatar (initial disc, `accent_bg`), the user's
+  folders (`folder-documents-`, `folder-download-`, `folder-music-`,
+  `folder-pictures-`, `folder-videos-symbolic`), Files (`folder-symbolic`), Settings (`preferences-system-symbolic`), Power
   (`system-shutdown-symbolic`).
 - **Power flyout.** Power opens a popup (the context menu's `Cmd::OpenPopup`
   path) listing Lock, Log out, Suspend, Restart and Shut down, each with its
@@ -444,8 +445,8 @@ order reversed. The B3 review loop is not interrupted for it.
 - Helpers that are slow, hang, are killed or cannot be started at first, while
   the panel, the Start menu and the title bars paint: no frame waits, and the
   right icon is there afterwards without anyone asking again.
-- Launcher: view tests assert the rail has four icon buttons with accessible
-  names, the power flyout lists five actions and dispatches each, tiles carry
+- Launcher: view tests assert the rail has four icon buttons, and one for each
+  of the user's folders, with accessible names, the power flyout lists five actions and dispatches each, tiles carry
   icons, and the shadow inset is excluded from the input region. The gallery
   and visual gate gain a Start-menu capture compared against a reference.
 - Panel: the start logo and clipboard icon render; a window button carries

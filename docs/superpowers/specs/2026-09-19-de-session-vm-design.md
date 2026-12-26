@@ -108,15 +108,17 @@ systemd user unit files, and a small wait helper.
 | `icedtea-compositor.service` | seat + DRM | keeps the lock record in its `RuntimeDirectory=`; `Requires=` by the target, which it ends when it exits for good (see lifecycle); owns `wayland-0` and `org.icedtea.Compositor` |
 | `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, so that it starts before and stops after them, and `Type=simple`, so that none waits until it is ready: one that hangs would keep the screen black. Each client asks until it is there. It gives up after 30 s without `org.icedtea.Registry` |
 | `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor, which restarts it when it recovers from a crash; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness), then restarts the portal backends that have failed or are older than the compositor |
+| `icedtea-user-dirs.service` | home folder | `Wants`; runs `xdg-user-dirs-update`, unless a folder of `user-dirs.dirs` is missing that is in its `user-dirs.defaults` too, which the tool would switch off for good though it may only not be mounted; or without that package makes the user's folders and `user-dirs.dirs` if there is no such file. `Conflicts` with the package's own unit, which `graphical-session-pre.target` pulls in and which would run the tool in any case. `Type=exec` and `Before` the shell, which waits for its start and not for its end; stopped after 30 s |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
 | `icedtea-clipboard.service` | compositor socket, bus | `After`/`Wants` `icedtea-wayland-env`; `ExecStartPre` waits for a bus name where needed |
 | `icedtea-session.service` | bus, `XDG_SESSION_ID`, `org.icedtea.Compositor` | `After`/`Wants` `icedtea-wayland-env` |
 | `icedtea-shell.service` | compositor socket, `org.icedtea.Clipboard` | `After`/`Wants` `icedtea-wayland-env` + clipboard |
-| `icedtea-session.target` | — | `Wants=` the six; the single entry point |
+| `icedtea-session.target` | — | `Wants=` the seven; the single entry point |
 | `icedtea-session-end.service` | — | oneshot, stops the session target; what the compositor starts when it is given up on |
 
-Every service is `Type=simple` (the two oneshots excepted), `Restart=on-failure`
-(the session daemon `Restart=always`), and logs to the journal. Only the compositor
+Every service is `Type=simple` (the two oneshots and the user's folders
+excepted, which run once), `Restart=on-failure` (the session daemon
+`Restart=always`), and logs to the journal. Only the compositor
 has a `StartLimitBurst`. All others are started again after 2 s, for as long as the
 session is there: a bus that is away for a minute would otherwise end them for good. A desktop without a
 compositor is not a degraded session, it is no session, so the target
@@ -651,7 +653,8 @@ and provides wdm's own config (`session/launch/wdm.toml`,
 alongside the entry only because the VM installs from the repo.
 `icedtea-session-start` imports the
 graphical/session variables the user manager needs (`systemctl --user
-import-environment XDG_SESSION_TYPE XDG_SESSION_ID`) and runs
+import-environment XDG_SESSION_TYPE XDG_SESSION_ID`, and `LANG`, `LANGUAGE` and
+`LC_*` as this login has them: those of an earlier one are unset first) and runs
 `systemctl --user start --wait icedtea-session.target`. `--wait` is
 load-bearing: wdm hands the display to the session command and returns to the
 greeter when it exits, so the command must block for the session's lifetime,

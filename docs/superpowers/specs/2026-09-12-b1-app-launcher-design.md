@@ -206,8 +206,8 @@ deterministic ranked list. A non-empty search query renders that list in the
 All pane; the pinned rail and tiles stay app-only.
 
 - **Files** (`FilesProvider`): a bounded, read-only index of
-  `$XDG_DESKTOP_DIR` / `$XDG_DOCUMENTS_DIR` / `$XDG_DOWNLOAD_DIR` (falling
-  back to `$HOME/Desktop|Documents|Downloads`) plus
+  the user's Desktop, Documents and Downloads folders (from `user-dirs.dirs`,
+  see the start-menu spec) plus
   `$XDG_DATA_HOME/recently-used.xbel`, parsed by `parse_recent`
   (`href="file://…"` → `%XX`-decoded path, capped). Entries cap at
   `MAX_FILE_RESULTS`, newest-mtime first, which is also the ranking weight.
