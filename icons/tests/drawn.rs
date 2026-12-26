@@ -122,7 +122,7 @@ fn paint_until(theme: &mut IconTheme, news: &Receiver<()>, path: &Path, side: i3
 /// Once another theme is chosen, whoever shows an icon hears of it, and has it from helpers that
 /// know.
 // Mutation checks: tell nobody; tell of the same one again; do not tell the helper; draw nothing
-// anew.
+// anew; have a listing of the old one be good for the new one.
 #[test]
 fn another_theme_is_drawn_at_once() {
     let _alone = alone();
@@ -143,8 +143,11 @@ fn another_theme_is_drawn_at_once() {
     };
     assert_eq!(themes(), [""]);
     while news.try_recv().is_ok() {}
+    let listing = theme.listing();
+    assert!(!listing.is_stale());
     icedtea_icons::choose_theme(Some("Pretty"));
     news.recv_timeout(Duration::ZERO).expect("it is told");
+    assert!(listing.is_stale() && !theme.listing().is_stale());
     // What there was stays until then.
     assert_eq!(paint(&mut theme, &path, 24, 1), Some(24));
     let end = Instant::now() + AGES;
