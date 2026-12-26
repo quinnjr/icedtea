@@ -571,6 +571,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
                 return out;
             }
         }
+        // The list is over the page: a press on it is not for what the widget is in, which may take
+        // the focus with it, and so close the list before the release.
+        cx.handled |=
+            self.open && matches!(ev, Event::PointerDown { .. } | Event::PointerUp { .. });
         let outside = event_local(ev).is_some_and(|(x, y)| {
             !viewport.is_some_and(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
         });

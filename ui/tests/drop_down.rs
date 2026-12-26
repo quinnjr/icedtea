@@ -133,9 +133,11 @@ fn view(m: &Page) -> View<Msg> {
     let rest = w::label("").height_request(m.after);
     all.push(rest.on_pointer_up(|_, _| Msg::LetGo));
     let page = w::box_(Orientation::Vertical, all).spacing(0);
-    w::scrolled_window(page)
+    let page = w::scrolled_window(page)
         .width_request(m.size.0 as i32)
-        .height_request(m.size.1 as i32)
+        .height_request(m.size.1 as i32);
+    // It takes the focus with a press on what is in it and has no use for one.
+    w::stack([w::stack_page("page", "Page", page)])
 }
 
 fn run(page: Page, all: &[Do]) -> Seen {
@@ -161,14 +163,16 @@ fn run(page: Page, all: &[Do]) -> Seen {
         match act {
             Press(x, y, button) => {
                 steps.push(point(x, y));
-                steps.extend([true, false].map(|pressed| {
-                    ScriptStep::Event(InputEvent::PointerButton {
+                // What the press does by itself is done before the release.
+                for pressed in [true, false] {
+                    steps.push(ScriptStep::Event(InputEvent::PointerButton {
                         button,
                         pressed,
                         serial: 3,
                         time_ms: 0,
-                    })
-                }));
+                    }));
+                    settle(&mut steps);
+                }
             }
             Wheel(x, y) => {
                 steps.push(point(x, y));

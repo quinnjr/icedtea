@@ -1485,8 +1485,8 @@ fn clears_status(msg: &Msg) -> bool {
 /// The `state <key> <value…>` lines the probe report carries (plan P4-D10).
 ///
 /// M5-D9's `probe`/`alloc` lines carry geometry only, and the Displays drag
-/// gate has to assert the *model's* rectangle. These four lines are what it
-/// reads; they are written by the same once-per-changed-frame writer as the
+/// gate has to assert the *model's* rectangle. These lines are what it, and that
+/// of the drop-down lists, read; they are written by the same once-per-changed-frame writer as the
 /// other two kinds.
 #[must_use]
 pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
@@ -1513,6 +1513,14 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
         ),
         format!("state displays.scale {scale}"),
         format!("state displays.in_flight {}", m.displays_in_flight),
+        format!(
+            "state displays.transform {}",
+            crate::pages::displays::controls::transform_index(&m.displays)
+        ),
+        format!(
+            "state appearance.bar_position {}",
+            m.model.working.appearance.bar_position
+        ),
     ]
 }
 

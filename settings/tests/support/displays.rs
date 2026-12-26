@@ -219,7 +219,17 @@ impl SettingsDriver {
     /// developer's desktop.
     #[must_use]
     pub fn open_on_bus(theme: &str, page: &str, bus_address: Option<&str>) -> SettingsDriver {
-        let compositor = Compositor::spawn();
+        Self::open_in(Compositor::spawn(), theme, page, bus_address)
+    }
+
+    /// [`SettingsDriver::open_on_bus`], in a compositor that is there already.
+    #[must_use]
+    pub fn open_in(
+        compositor: Compositor,
+        theme: &str,
+        page: &str,
+        bus_address: Option<&str>,
+    ) -> SettingsDriver {
         let socket = compositor
             .socket_path()
             .file_name()
@@ -656,6 +666,30 @@ impl SettingsDriver {
     pub fn click(&mut self, x: i32, y: i32) {
         self.press(x, y);
         self.release(x, y);
+    }
+
+    /// Turn the wheel by `dy` with the pointer at `(x, y)`.
+    pub fn wheel(&mut self, x: i32, y: i32, dy: f64) {
+        self.move_to(x, y);
+        self.pointer.axis(0.0, dy);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
+    /// Where `id` is, once it has been there for a while.
+    #[must_use]
+    pub fn at_rest(&self, id: &str) -> Alloc {
+        let started = Instant::now();
+        let mut at = self.alloc(id);
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let now = self.alloc(id);
+            if now == at {
+                return at;
+            }
+            assert!(started.elapsed() < REACT, "#{id} does not come to rest");
+            at = now;
+        }
     }
 
     /// Press at `from`, move through the midpoint, release at `to`.
