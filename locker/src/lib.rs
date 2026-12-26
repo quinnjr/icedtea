@@ -129,6 +129,7 @@ pub fn run(setup: &Setup) -> u8 {
         say!("not locked, as nobody could unlock it");
         return 1;
     }
+    sys::alarm(screen::TURN);
     let starts = starts::Starts::count(is_locked);
     match screen::lock(setup, &starts) {
         Ok(()) => 0,

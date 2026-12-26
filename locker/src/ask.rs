@@ -1,5 +1,6 @@
 //! `--ask`: one try with PAM, in a process of its own that ends with its answer.
 
+use std::cell::Cell;
 use std::ffi::{CStr, OsString};
 use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 
@@ -15,16 +16,20 @@ pub const SERVICE: &CStr = c"icedtea-locker";
 pub const ASK: &str = "--ask";
 pub const CHECK: &str = "--check";
 
-/// How long the rest may take, once the answer is a yes.
+/// How long the rest may take, once the answer is a yes. This process ends then. A program that a
+/// module has started, and that does not end with it, goes on, as it would after a login.
 const AFTERWARDS: u32 = 2;
 
 /// Whoever is asked, at the other end of the socket.
 struct Locker {
     socket: OwnedFd,
+    /// Whether PAM has asked for anything.
+    was_asked: Cell<bool>,
 }
 
 impl Talk for &Locker {
     fn ask(&mut self, echo: bool, text: String, give: &mut dyn FnMut(&[u8])) -> Option<()> {
+        self.was_asked.set(true);
         self.say(&Said::Prompt { echo, text })?;
         let mut packet = Packet::new();
         give(packet.answer(&self.socket).ok()?);
@@ -72,7 +77,10 @@ pub fn run(setup: &Setup, arguments: &[OsString]) -> u8 {
         say!("--ask without a socket");
         return 2;
     };
-    let locker = Locker { socket };
+    let locker = Locker {
+        socket,
+        was_asked: Cell::new(false),
+    };
     if locker.say(&Said::Ready).is_none() {
         return 1;
     }
@@ -96,12 +104,27 @@ fn take_socket(socket: RawFd) -> Option<OwnedFd> {
     })
 }
 
+/// Say it in the journal, if there is one. The programs that a module starts are to end by SIGPIPE,
+/// but this process has to give its answer: this is for when PAM is done. The locker kills it once
+/// it has that, so that nothing could be said afterwards.
+fn note(what: std::fmt::Arguments<'_>) {
+    sys::ignore_broken_pipes();
+    say!("{what}");
+}
+
 fn ask(setup: &Setup, locker: &Locker) -> Result<(), No> {
     let mut pam = start(setup, locker).map_err(|()| No::Failed)?;
     match pam.authenticate() {
         pam::SUCCESS => {}
         status => {
-            say!("PAM did not say yes ({status})");
+            note(format_args!("PAM did not say yes ({status})"));
+            // As without its file: PAM goes by `other` then, which says no to everyone.
+            if !locker.was_asked.get()
+                && let Err(err) =
+                    service::check(&setup.pam_directories(), &SERVICE.to_string_lossy())
+            {
+                note(format_args!("{err}"));
+            }
             return Err(match pam::is_refusal(status) {
                 true => No::Wrong,
                 false => No::Failed,
@@ -121,7 +144,9 @@ fn ask(setup: &Setup, locker: &Locker) -> Result<(), No> {
     let account = pam.account();
     let refreshed = pam.refresh();
     if (account, refreshed) != (pam::SUCCESS, pam::SUCCESS) {
-        say!("unlocked; PAM says {account} of the account and {refreshed} of its tickets");
+        note(format_args!(
+            "unlocked; PAM says {account} of the account and {refreshed} of its tickets"
+        ));
     }
     Ok(())
 }
@@ -147,9 +172,9 @@ fn check(setup: &Setup) -> u8 {
 
 fn start<T: Talk>(setup: &Setup, talk: T) -> Result<Pam<T>, ()> {
     let Some(user) = sys::user_name() else {
-        say!("the user with this number has no name");
+        note(format_args!("the user with this number has no name"));
         return Err(());
     };
     Pam::start(SERVICE, &user, setup.pam_directory.as_deref(), talk)
-        .map_err(|status| say!("PAM cannot be started ({status})"))
+        .map_err(|status| note(format_args!("PAM cannot be started ({status})")))
 }

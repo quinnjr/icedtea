@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::FdFlags;
+use rustix::io::{Errno, FdFlags};
 use rustix::net::{AddressFamily, SocketFlags, SocketType};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 
@@ -58,6 +58,16 @@ fn is_gone_within(child: &Child, patience: Duration) -> io::Result<bool> {
     let patience = Timespec::try_from(patience).map_err(io::Error::other)?;
     let mut gone = [PollFd::new(&gone, PollFlags::IN)];
     Ok(poll(&mut gone, Some(&patience))? > 0)
+}
+
+/// Whether another start may do better.
+fn why_not(err: &io::Error) -> CannotAsk {
+    let passes = [Errno::AGAIN, Errno::MFILE, Errno::NFILE, Errno::NOMEM];
+    let is_one = |it: Errno| err.raw_os_error() == Some(it.raw_os_error());
+    match passes.into_iter().any(is_one) {
+        true => CannotAsk::Now,
+        false => CannotAsk::Failed,
+    }
 }
 
 /// Starts the tries, of which there is one at a time.
@@ -119,7 +129,7 @@ impl Asker for Attempts {
             }
             Err(err) => {
                 say!("cannot start --ask: {err}");
-                Err(CannotAsk::Failed)
+                Err(why_not(&err))
             }
         }
     }
@@ -142,5 +152,25 @@ impl Asker for Attempts {
     /// It still has something to do, and ends by itself.
     fn let_go(&mut self) {
         self.running = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_passes_is_no_fault_of_the_program() {
+        for (code, why) in [
+            (libc::EAGAIN, CannotAsk::Now),
+            (libc::EMFILE, CannotAsk::Now),
+            (libc::ENFILE, CannotAsk::Now),
+            (libc::ENOMEM, CannotAsk::Now),
+            (libc::ENOENT, CannotAsk::Failed),
+            (libc::EACCES, CannotAsk::Failed),
+        ] {
+            assert_eq!(why_not(&io::Error::from_raw_os_error(code)), why, "{code}");
+        }
+        assert_eq!(why_not(&io::Error::other("else")), CannotAsk::Failed);
     }
 }

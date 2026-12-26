@@ -30,14 +30,26 @@ impl Secret {
                 MapFlags::PRIVATE,
             )
         }?;
+        // One that fails, as the first does at a limit of the user's, is no reason to leave out the
+        // others.
         // SAFETY: the page that was just mapped. A child of ours finds zeros there.
         let kept = unsafe {
-            rustix::mm::mlock(page, mapped)
-                .and_then(|()| rustix::mm::madvise(page, mapped, Advice::LinuxDontDump))
-                .and_then(|()| rustix::mm::madvise(page, mapped, Advice::LinuxWipeOnFork))
+            [
+                ("the swap", rustix::mm::mlock(page, mapped)),
+                (
+                    "a dump",
+                    rustix::mm::madvise(page, mapped, Advice::LinuxDontDump),
+                ),
+                (
+                    "a child",
+                    rustix::mm::madvise(page, mapped, Advice::LinuxWipeOnFork),
+                ),
+            ]
         };
-        if let Err(err) = kept {
-            say!("cannot keep the password out of the swap: {err}");
+        for (place, kept) in kept {
+            if let Err(err) = kept {
+                say!("cannot keep the password out of {place}: {err}");
+            }
         }
         let page = NonNull::new(page.cast()).ok_or(std::io::ErrorKind::OutOfMemory)?;
         Ok(Self {

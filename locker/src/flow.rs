@@ -35,6 +35,8 @@ pub enum Key {
     Escape,
     Backspace,
     EraseAll,
+    /// A dead key or Compose, and no table that says what comes of it.
+    Unknown,
     /// Any other, which does nothing but show the field.
     Other,
 }
@@ -42,6 +44,8 @@ pub enum Key {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CannotAsk {
     Failed,
+    /// For want of something that others may give back: files, memory, processes.
+    Now,
     /// Several could not even be ended.
     Stuck,
 }
@@ -90,6 +94,8 @@ pub struct Prompt {
 
 struct Attempt {
     began: Duration,
+    /// Something was typed for it before it began.
+    has_password: bool,
     is_ready: bool,
     /// When the last answer was given.
     answered: Option<Duration>,
@@ -100,6 +106,8 @@ struct Attempt {
 
 pub struct Flow {
     is_locked: bool,
+    /// Something was typed that is not known, so that the rest is no password.
+    is_lost: bool,
     is_awake: bool,
     typed: Secret,
     /// What was typed for the running try, until PAM asks for it.
@@ -122,6 +130,7 @@ impl Flow {
     pub fn new(now: Now) -> std::io::Result<Self> {
         Ok(Self {
             is_locked: false,
+            is_lost: false,
             is_awake: false,
             typed: Secret::new()?,
             given: Secret::new()?,
@@ -138,9 +147,20 @@ impl Flow {
         })
     }
 
-    /// The session is locked. What was typed before was meant for something else.
+    /// The session is locked, and a try may begin. What was typed since the lock screen has the
+    /// keyboard is kept: whoever locks and types on is not to begin anew. Enter is not, as nobody
+    /// has seen then that it is locked.
     pub fn locked(&mut self) {
         self.is_locked = true;
+        self.is_lost = false;
+    }
+
+    /// Whether another locker has to be started, as this one cannot ask any more.
+    pub fn standing(&self) -> Outcome {
+        match self.false_starts >= MOST_FALSE_STARTS {
+            true => Outcome::GiveUp,
+            false => Outcome::Locked,
+        }
     }
 
     /// How many characters there are to show.
@@ -241,15 +261,20 @@ impl Flow {
 
     fn begin(&mut self, now: Now, asker: &mut dyn Asker) {
         self.is_next_wanted = false;
+        if !self.is_locked {
+            return;
+        }
         self.notice = None;
         self.lines.clear();
         std::mem::swap(&mut self.typed, &mut self.given);
         self.clear();
         self.slept = now.slept();
+        let has_password = !self.given.is_empty();
         match asker.start() {
             Ok(()) => {
                 self.attempt = Some(Attempt {
                     began: now.boot,
+                    has_password,
                     is_ready: false,
                     answered: None,
                     is_first_over: false,
@@ -259,7 +284,11 @@ impl Flow {
             Err(why) => {
                 self.given.clear();
                 self.notice = Some(match why {
-                    CannotAsk::Failed => Notice::Failed,
+                    CannotAsk::Failed => {
+                        self.false_starts += 1;
+                        Notice::Failed
+                    }
+                    CannotAsk::Now => Notice::Failed,
                     CannotAsk::Stuck => Notice::Stuck,
                 });
             }
@@ -268,14 +297,16 @@ impl Flow {
 
     pub fn key(&mut self, key: Key, now: Now, asker: &mut dyn Asker) {
         self.tick(now, asker);
-        if !self.is_locked {
-            return;
-        }
         let was_awake = std::mem::replace(&mut self.is_awake, true);
         self.forget_at = Some(now.boot + FORGET);
         let mut character = [0; 4];
         match key {
             Key::Character(' ') | Key::Enter | Key::Escape if !was_awake => {}
+            _ if self.is_lost => {}
+            Key::Unknown if !self.is_locked => {
+                self.clear();
+                self.is_lost = true;
+            }
             Key::Character(typed) => self.add(typed.encode_utf8(&mut character)),
             Key::Text(typed) => self.add(&typed),
             Key::Backspace => {
@@ -285,7 +316,7 @@ impl Flow {
             Key::EraseAll => self.clear(),
             Key::Enter => self.enter(now, asker),
             Key::Escape => self.escape(now, asker),
-            Key::Other => {}
+            Key::Unknown | Key::Other => {}
         }
         zeroize::Zeroize::zeroize(&mut character);
     }
@@ -302,6 +333,9 @@ impl Flow {
     }
 
     fn enter(&mut self, now: Now, asker: &mut dyn Asker) {
+        if !self.is_locked {
+            return;
+        }
         match &mut self.attempt {
             Some(attempt) if attempt.prompt.is_some() => {
                 attempt.prompt = None;
@@ -314,6 +348,10 @@ impl Flow {
                     self.notice = Some(Notice::Failed);
                 }
             }
+            // Enter was pressed twice. A try without a password would hide what comes of this one.
+            Some(attempt)
+                if self.typed.is_empty()
+                    && (attempt.has_password || attempt.answered.is_some()) => {}
             Some(_) => self.is_next_wanted = true,
             None => {
                 self.is_next_wanted = true;
@@ -365,9 +403,14 @@ impl Flow {
             }
             Some(Said::No(no)) if attempt.is_ready && !is_asked => {
                 let was_answered = attempt.answered.is_some();
+                // Before it is cleared.
+                let was_ignored = !was_answered && !self.given.is_empty();
                 self.end(asker);
                 self.notice = Some(match no {
                     No::Failed => Notice::Failed,
+                    // Whoever says no without a look at the password says so to any: PAM without
+                    // the file of its service, for one.
+                    No::Wrong if was_ignored => Notice::Failed,
                     // Nobody has typed anything that could be wrong.
                     No::Wrong if !was_answered => Notice::TypeIt,
                     No::Wrong => {
@@ -393,13 +436,12 @@ impl Flow {
                 }
                 self.end(asker);
                 self.notice = Some(Notice::Failed);
-                if self.false_starts >= MOST_FALSE_STARTS {
-                    return Outcome::GiveUp;
+                if self.standing() == Outcome::Locked {
+                    self.tick(now, asker);
                 }
-                self.tick(now, asker);
             }
         }
-        Outcome::Locked
+        self.standing()
     }
 
     fn asked(&mut self, prompt: Prompt, now: Now, asker: &mut dyn Asker) {
@@ -617,13 +659,58 @@ mod tests {
         }
     }
 
+    // Mutation checks: let Enter count, remember it, or begin without a look at the lock.
     #[test]
-    fn nothing_counts_before_the_session_is_locked() {
+    fn what_is_typed_before_the_session_is_locked_is_kept_and_no_try_begins() {
         let mut test = Test::new();
         test.flow.is_locked = false;
-        test.keys("ab\n");
-        assert_eq!((test.flow.dots(), test.fake.started), (0, 0));
-        assert!(!test.flow.is_awake());
+        test.keys("abx");
+        test.key(Key::Backspace);
+        test.keys("\n");
+        test.wait(5.0);
+        test.flow.is_next_wanted = true;
+        test.wait(5.0);
+        assert_eq!((test.flow.dots(), test.fake.started), (2, 0));
+        test.flow.locked();
+        test.wait(5.0);
+        assert_eq!((test.flow.dots(), test.fake.started), (2, 0), "no Enter");
+        test.keys("c\n");
+        assert_eq!(test.fake.started, 1);
+        test.say(Said::Ready);
+        test.asks(false);
+        assert_eq!(test.fake.answers, ["abc"]);
+
+        for key in [Key::EraseAll, Key::Escape] {
+            let mut test = Test::new();
+            test.flow.is_locked = false;
+            test.keys("ab");
+            test.key(key);
+            assert_eq!(test.flow.dots(), 0);
+        }
+        // Nor is it kept for longer than anything else.
+        let mut test = Test::new();
+        test.flow.is_locked = false;
+        test.keys("ab");
+        test.wait(30.0);
+        assert_eq!(test.flow.dots(), 0);
+    }
+
+    // Mutation checks: keep what was typed, or go on typing, or never again.
+    #[test]
+    fn a_key_that_is_not_known_yet_spoils_what_is_typed_before_the_lock() {
+        let mut test = Test::new();
+        test.flow.is_locked = false;
+        test.keys("ab");
+        test.key(Key::Unknown);
+        assert_eq!(test.flow.dots(), 0);
+        test.keys("cd");
+        assert_eq!(test.flow.dots(), 0);
+        test.flow.locked();
+        test.keys("ab");
+        assert_eq!(test.flow.dots(), 2);
+        test.key(Key::Unknown);
+        test.keys("c");
+        assert_eq!(test.flow.dots(), 3, "there is no table at all");
     }
 
     #[test]
@@ -703,6 +790,49 @@ mod tests {
         let mut test = Test::answered("x");
         assert_eq!(test.ends(), Outcome::Locked);
         assert_eq!(test.flow.notice(), Some(Notice::Failed));
+    }
+
+    /// PAM without the file of its service asks nothing and says no to everyone.
+    // Mutation check: look at what was given once it is cleared.
+    #[test]
+    fn a_no_without_a_question_is_not_about_the_password() {
+        for (typed, notice) in [("x", Notice::Failed), (" ", Notice::TypeIt)] {
+            let mut test = Test::new();
+            test.keys(typed);
+            test.keys("\n");
+            test.say(Said::Ready);
+            test.say(Said::No(No::Wrong));
+            assert_eq!(test.flow.notice(), Some(notice), "{typed:?}");
+            assert_eq!(test.flow.wrong(), 0);
+        }
+    }
+
+    // Mutation check: keep the second Enter.
+    #[test]
+    fn enter_twice_is_enter_once() {
+        let mut test = Test::new();
+        test.keys("x\n\n");
+        test.say(Said::Ready);
+        test.keys("\n");
+        test.asks(false);
+        test.keys("\n");
+        test.wait(2.0);
+        test.say(Said::No(No::Wrong));
+        test.wait(5.0);
+        assert_eq!(test.fake.started, 1);
+        assert_eq!(test.flow.notice(), Some(Notice::Wrong));
+        // The same once a try that began without one has it.
+        let mut test = Test::new();
+        test.keys(" \n");
+        test.say(Said::Ready);
+        test.keys("x\n");
+        test.asks(false);
+        assert_eq!(test.fake.answers, ["x"]);
+        test.keys("\n");
+        test.wait(2.0);
+        test.say(Said::No(No::Wrong));
+        assert_eq!(test.fake.started, 1);
+        assert_eq!(test.flow.notice(), Some(Notice::Wrong));
     }
 
     #[test]
@@ -923,11 +1053,16 @@ mod tests {
     fn a_try_that_cannot_start_or_hear_is_told() {
         for (why, notice) in [
             (CannotAsk::Failed, Notice::Failed),
+            (CannotAsk::Now, Notice::Failed),
             (CannotAsk::Stuck, Notice::Stuck),
         ] {
             let mut test = Test::new();
             test.fake.refuses = Some(why);
             test.keys("x\n");
+            assert_eq!(test.flow.standing(), Outcome::Locked);
+            test.keys("x\n");
+            let is_over = test.flow.standing() == Outcome::GiveUp;
+            assert_eq!(is_over, why == CannotAsk::Failed, "{why:?}");
             assert_eq!(test.flow.notice(), Some(notice));
             assert!(!test.flow.is_busy() && test.flow.given.is_empty());
         }

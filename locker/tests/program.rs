@@ -19,8 +19,9 @@ use icedtea_harness::{
 };
 use icedtea_locker::{LOCKED, Setup};
 use libtest_mimic::{Arguments, Trial};
+use rustix::process::{Resource, Rlimit, setrlimit};
 use rustix::thread::{
-    CapabilitiesSecureBits, CapabilitySet, CapabilitySets, set_capabilities,
+    CapabilitiesSecureBits, CapabilitySet, CapabilitySets, capabilities, set_capabilities,
     set_capabilities_secure_bits,
 };
 
@@ -146,6 +147,18 @@ fn main() -> ExitCode {
         test(
             "the_account_is_asked_after_the_unlock",
             the_account_is_asked_after_the_unlock,
+        ),
+        test(
+            "a_password_that_may_be_swapped_is_still_not_dumped",
+            a_password_that_may_be_swapped_is_still_not_dumped,
+        ),
+        test(
+            "an_answer_comes_without_a_journal",
+            an_answer_comes_without_a_journal,
+        ),
+        test(
+            "a_program_that_is_replaced_still_unlocks",
+            a_program_that_is_replaced_still_unlocks,
         ),
         test("each_output_has_the_field", each_output_has_the_field),
         test(
@@ -342,7 +355,11 @@ impl Session {
     }
 
     fn command(&self, role: &str) -> Command {
-        let mut command = Command::new(std::env::current_exe().expect("this program"));
+        self.command_of(&std::env::current_exe().expect("this program"), role)
+    }
+
+    fn command_of(&self, program: &Path, role: &str) -> Command {
+        let mut command = Command::new(program);
         command
             .env(ROLE, role)
             .env(DIRECTORY, self.directory.path())
@@ -387,13 +404,21 @@ impl Session {
     }
 
     fn locker_with(&self, role: &str, is_locked: bool, set: impl FnOnce(&mut Command)) -> Locker {
-        let socket: String = self.call("LockerDisplay").expect("a socket for lockers");
         let mut command = self.command(role);
-        command.env("WAYLAND_DISPLAY", self.path(&socket));
+        command.env("WAYLAND_DISPLAY", self.locker_display());
         if is_locked {
             command.env(LOCKED, "1");
         }
         set(&mut command);
+        self.start(command)
+    }
+
+    fn locker_display(&self) -> PathBuf {
+        let socket: String = self.call("LockerDisplay").expect("a socket for lockers");
+        self.path(&socket)
+    }
+
+    fn start(&self, mut command: Command) -> Locker {
         let mut locker = Killed(
             command
                 .stderr(Stdio::piped())
@@ -648,17 +673,64 @@ fn a_locked_session_stays_so_without_pams_file() {
     let locker = session.locker("locker", true);
     session.wait_until_shown();
     let mut user = User::new(&socket);
-    user.types("ab1\n");
-    // Without its file, PAM goes by one that says no to everyone, or by none.
-    wait_for("an answer", || {
-        let tone = tone_of(&user.camera.capture());
-        [WRONG, NOT_CHECKED, READY]
-            .into_iter()
-            .find(|it| Some(*it) == tone)
-    });
-    assert!(session.is_locked() && session.given().is_empty());
+    // Without its file, PAM cannot start, or goes by one that says no to everyone.
+    let other = session.path(SERVICES).join("other");
+    for text in [None, Some("auth required pam_deny.so\n")] {
+        if let Some(text) = text {
+            std::fs::write(&other, text).expect("write");
+        }
+        user.types("ab1\n");
+        user.sees("that it was not checked", NOT_CHECKED);
+        assert!(session.is_locked() && session.given().is_empty());
+        user.types("\u{1b}");
+        user.sees("the clock", IDLE);
+    }
     session.set_service(&service);
-    user.gets_in(&session, locker);
+    let said = user.gets_in(&session, locker);
+    let file = session.service();
+    assert!(said.contains(&*file.to_string_lossy()), "{said}");
+}
+
+/// The journal may be gone, and whoever writes to it is ended by that.
+// Mutation check: say it without a look at the signal.
+fn an_answer_comes_without_a_journal() {
+    let session = Session::new();
+    let (_compositor, socket) = session.compositor(1);
+    let mut user = User::new(&socket);
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let mut command = session.command("locker");
+    command.env("WAYLAND_DISPLAY", session.locker_display());
+    let mut locker = Killed(command.stderr(writer).spawn().expect("spawn the locker"));
+    session.wait_until_shown();
+    user.types("ab2\n");
+    user.sees("that it was wrong", WRONG);
+    user.types("ab1\n");
+    session.wait_until_unlocked();
+    let status = wait_for("its end", || locker.0.try_wait().expect("wait"));
+    assert!(status.success());
+}
+
+/// An upgrade takes the program away, or puts another in its place, while it is locked.
+// Mutation check: start `--ask` by the path of the program.
+fn a_program_that_is_replaced_still_unlocks() {
+    for is_replaced in [false, true] {
+        let session = Session::new();
+        let (_compositor, socket) = session.compositor(1);
+        let mut user = User::new(&socket);
+        let program = session.path("locker");
+        let this = std::env::current_exe().expect("this program");
+        std::fs::copy(this, &program).expect("copy");
+        let mut command = session.command_of(&program, "locker");
+        command.env("WAYLAND_DISPLAY", session.locker_display());
+        let locker = session.start(command);
+        session.wait_until_shown();
+        std::fs::remove_file(&program).expect("remove");
+        if is_replaced {
+            std::fs::copy("/bin/false", &program).expect("copy");
+        }
+        user.gets_in(&session, locker);
+    }
 }
 
 fn no_fault_of_a_try_unlocks() {
@@ -863,7 +935,7 @@ fn nothing_of_a_password_is_left_or_said() {
     session.wait_until_shown();
     let marker = "Xylophon7Quagga";
     let Some(before) = memory_has(locker.id(), "icedtea-locker") else {
-        eprintln!("LEXSKIP: this user may not read the locker's memory");
+        skip_without_rights();
         return;
     };
     assert!(before, "control: its memory can be searched");
@@ -886,6 +958,9 @@ fn nothing_of_a_password_is_left_or_said() {
     user.types("\n");
     user.sees("that it was wrong", WRONG);
     is_gone("a wrong try");
+    wait_for("the end of what asked PAM", || {
+        tries_of(&locker).is_empty().then_some(())
+    });
     session.set_fault("hangs");
     std::thread::sleep(Duration::from_secs(2));
     typed(&mut user);
@@ -900,26 +975,108 @@ fn nothing_of_a_password_is_left_or_said() {
     user.sees("that it was given up", READY);
     is_gone("a try that was given up");
     std::fs::remove_file(session.path(FAULT)).expect("remove");
-    let limits = std::fs::read_to_string(format!("/proc/{}/limits", locker.id()));
-    let limits = limits.expect("its limits");
-    let core = limits
-        .lines()
-        .find(|line| line.starts_with("Max core file size"));
-    let core: Vec<_> = core.expect("a limit").split_whitespace().collect();
-    assert_eq!(core[4..6], ["0", "0"]);
+    assert_eq!(core_limits(locker.id()), ["0", "0"]);
     let said = user.gets_in(&session, locker);
     for word in [marker, "wl_keyboard", "Xylo"] {
         assert!(!said.contains(word), "{said}");
     }
 }
 
+/// Only who may read everything may read the memory of a locker.
+fn skip_without_rights() {
+    let own = capabilities(None).expect("its own rights");
+    let may_read = own.effective.contains(CapabilitySet::SYS_PTRACE);
+    assert!(!may_read, "it should have been read");
+    eprintln!("LEXSKIP: this user may not read the locker's memory");
+}
+
+/// The limit of what a user may lock may be used up.
+// Mutation check: go no further once that fails.
+fn a_password_that_may_be_swapped_is_still_not_dumped() {
+    let session = Session::new();
+    let (_compositor, socket) = session.compositor(1);
+    let mut user = User::new(&socket);
+    let locker = session.locker_with("locker", false, |command| {
+        let set = || {
+            let none = Rlimit {
+                current: Some(0),
+                maximum: Some(0),
+            };
+            setrlimit(Resource::Memlock, none)?;
+            drop_privileges()
+        };
+        // SAFETY: these are three system calls, which allocate nothing.
+        unsafe { command.pre_exec(set) };
+    });
+    session.wait_until_shown();
+    let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/smaps", locker.id())) else {
+        skip_without_rights();
+        return;
+    };
+    // Two that are next to each other are one to the kernel.
+    let (mut kept, mut size) = (0, 0);
+    for line in maps.lines() {
+        if let Some(line) = line.strip_prefix("Size:") {
+            let number = line.split_whitespace().next().expect("a size");
+            size = number.parse::<usize>().expect("a number") * 1024;
+        } else if let Some(flags) = line.strip_prefix("VmFlags:") {
+            let has = |flag| flags.split_whitespace().any(|it| it == flag);
+            assert!(!has("lo"), "control: nothing can be locked");
+            if has("wf") {
+                assert!(has("dd"), "{flags}");
+                kept += size;
+            }
+        }
+    }
+    // What is typed, and what is given to PAM.
+    assert_eq!(kept, 2 * rustix::param::page_size());
+    let said = user.gets_in(&session, locker);
+    assert_eq!(said.matches("out of the swap").count(), 2, "{said}");
+}
+
+/// The softer and the harder limit of what a dump of it may take.
+fn core_limits(process: u32) -> [String; 2] {
+    let limits = std::fs::read_to_string(format!("/proc/{process}/limits"));
+    let limits = limits.expect("its limits");
+    let core = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max core file size"));
+    let mut core = core
+        .expect("a limit")
+        .split_whitespace()
+        .map(str::to_string);
+    std::array::from_fn(|_| core.next().expect("a number"))
+}
+
+/// Each `--ask` that this locker has started and that is there still.
+fn tries_of(locker: &Locker) -> Vec<u32> {
+    let parent = locker.id().to_string();
+    let processes = std::fs::read_dir("/proc").expect("/proc").flatten();
+    let number = |process: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(process.path().join("stat")).ok()?;
+        // What is before that is the name, which may have anything in it.
+        let (_, rest) = stat.rsplit_once(')')?;
+        let mut rest = rest.split_whitespace();
+        // What has ended, and waits to be asked how, has no memory any more.
+        let is_one = rest.next()? != "Z" && rest.next()? == parent;
+        is_one.then(|| process.file_name().to_str()?.parse().ok())?
+    };
+    processes.filter_map(number).collect()
+}
+
 /// Tests may run as the root of a namespace of their own, who may read everything. Here nobody has
 /// any privilege, as in a session.
 fn other_programs_do_not_read_its_memory() {
     let session = Session::new();
-    let (_compositor, _socket) = session.compositor(1);
+    let (_compositor, socket) = session.compositor(1);
+    let mut user = User::new(&socket);
+    // It has the password, and says nothing for a while.
+    session.set_service("auth required pam_exec.so quiet expose_authtok /bin/sleep 30\n");
     let locker = session.locker_with("locker", false, drop_privileges_in);
     session.wait_until_shown();
+    user.types("ab1\n");
+    user.sees("that it checks", BUSY);
+    let ask = wait_for("--ask", || tries_of(&locker).first().copied());
     let mut open = Command::new("sleep");
     open.arg("60");
     drop_privileges_in(&mut open);
@@ -933,6 +1090,9 @@ fn other_programs_do_not_read_its_memory() {
     };
     wait_for("the control", || is_read(open.0.id()).then_some(()));
     assert!(!is_read(locker.id()));
+    // It is as open as any other until its first line has run.
+    wait_for("--ask to be private", || (!is_read(ask)).then_some(()));
+    assert_eq!(core_limits(ask), ["0", "0"]);
 }
 
 fn drop_privileges_in(command: &mut Command) {

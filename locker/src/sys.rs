@@ -103,7 +103,11 @@ pub fn close_inherited(kept: Option<i32>) {
         if from <= to {
             // SAFETY: this is the start of the process, which has opened nothing yet that is still
             // open, but for `kept`.
-            unsafe { libc::syscall(libc::SYS_close_range, from, to, 0) };
+            let closed = unsafe { libc::syscall(libc::SYS_close_range, from, to, 0) };
+            if closed != 0 {
+                let err = std::io::Error::last_os_error();
+                say!("cannot close what was left open: {err}");
+            }
         }
     };
     match kept.and_then(|kept| u32::try_from(kept).ok()) {

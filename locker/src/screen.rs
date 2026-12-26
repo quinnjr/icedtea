@@ -15,7 +15,7 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
     wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
 };
@@ -31,13 +31,14 @@ use crate::sys::{self, Now};
 
 /// How many seconds a turn of the loop may take. One that hangs, as on a file of a mount that does
 /// not answer, ends the program, and the daemon starts another.
-const TURN: u32 = 10;
+pub const TURN: u32 = 10;
 /// The longest keymap that is read.
 const LONGEST_KEYMAP: u32 = 4 << 20;
+/// The most pixels of a buffer, which is 16384 by 8192.
+const MOST_PIXELS: i32 = 1 << 27;
 
 /// Lock the session, and return once the user has unlocked it. An error leaves it locked.
 pub fn lock(setup: &Setup, starts: &Starts) -> io::Result<()> {
-    sys::alarm(TURN);
     let connection = Connection::connect_to_env().map_err(io::Error::other)?;
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
@@ -171,14 +172,15 @@ struct Screen {
     shm: Option<wl_shm::WlShm>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
-    seat: Option<wl_seat::WlSeat>,
+    seat: Option<(u32, wl_seat::WlSeat)>,
+    /// Each that there is, with its version, whichever is used.
+    seats: Vec<(u32, u32)>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     outputs: Vec<Output>,
 
     lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     is_plain: bool,
-    is_locked: bool,
     is_finished: bool,
 }
 
@@ -196,12 +198,12 @@ impl Screen {
             viewporter: None,
             manager: None,
             seat: None,
+            seats: Vec::new(),
             keyboard: None,
             pointer: None,
             outputs: Vec::new(),
             lock: None,
             is_plain,
-            is_locked: false,
             is_finished: false,
         })
     }
@@ -221,9 +223,8 @@ impl Screen {
         Ok(())
     }
 
-    /// Now a key counts, the next one that was read along with this as well.
+    /// Now Enter counts, the next one that was read along with this as well.
     fn locked(&mut self) {
-        self.is_locked = true;
         if self.is_plain {
             // It may be the user's own table that the last ones have died of.
             // SAFETY: there is one thread.
@@ -282,11 +283,11 @@ impl Screen {
             }
             None => (width, height),
         };
-        let count = usize::try_from(across * down).unwrap_or(0);
-        let pixels = (0xff00_0000 | paint::BACKGROUND)
-            .to_le_bytes()
-            .repeat(count);
-        match buffer(&shm, &self.handle, &pixels, across, down) {
+        let painted = pixels_of(across, down).and_then(|count| {
+            let one = (0xff00_0000 | paint::BACKGROUND).to_le_bytes();
+            buffer(&shm, &self.handle, &one.repeat(count), across, down)
+        });
+        match painted {
             Ok(buffer) => shown.surface.attach(Some(&buffer), 0, 0),
             Err(err) => {
                 say!("cannot paint: {err}");
@@ -320,7 +321,47 @@ impl Screen {
         }
         self.forget_dead_keys();
         self.paint();
-        Outcome::Locked
+        self.flow.standing()
+    }
+
+    /// Of several seats, the first that there is has the keyboard that counts.
+    fn take_seat(&mut self, registry: &wl_registry::WlRegistry) {
+        if self.seat.is_none()
+            && let Some((name, version)) = self.seats.first()
+        {
+            let seat = registry.bind(*name, (*version).min(7), &self.handle, ());
+            self.seat = Some((*name, seat));
+        }
+    }
+
+    fn remove_seat(&mut self, name: u32, registry: &wl_registry::WlRegistry) {
+        self.seats.retain(|(seat, _)| *seat != name);
+        if let Some((_, seat)) = self.seat.take_if(|(seat, _)| *seat == name) {
+            self.drop_keyboard();
+            self.drop_pointer();
+            // Before that it cannot be given back.
+            if seat.version() >= 5 {
+                seat.release();
+            }
+            self.take_seat(registry);
+        }
+    }
+
+    fn drop_keyboard(&mut self) {
+        self.keys.release_all();
+        if let Some(keyboard) = self.keyboard.take()
+            && keyboard.version() >= 3
+        {
+            keyboard.release();
+        }
+    }
+
+    fn drop_pointer(&mut self) {
+        if let Some(pointer) = self.pointer.take()
+            && pointer.version() >= 3
+        {
+            pointer.release();
+        }
     }
 
     fn key(&mut self, key: Key, now: Now) {
@@ -383,6 +424,13 @@ impl Screen {
     }
 }
 
+/// How many there are, if that is a size of an output.
+fn pixels_of(width: i32, height: i32) -> io::Result<usize> {
+    let count = width.checked_mul(height).filter(|it| *it <= MOST_PIXELS);
+    let count = count.and_then(|count| usize::try_from(count).ok());
+    count.ok_or_else(|| io::Error::other(format!("{width} by {height} pixels")))
+}
+
 /// A buffer of these pixels, which goes once the compositor has read it.
 fn buffer(
     shm: &wl_shm::WlShm,
@@ -419,6 +467,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Screen {
             } => (name, interface, version),
             wl_registry::Event::GlobalRemove { name } => {
                 screen.remove_output(name);
+                screen.remove_seat(name, registry);
                 return;
             }
             _ => return,
@@ -435,8 +484,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Screen {
             "ext_session_lock_manager_v1" => {
                 screen.manager = Some(registry.bind(name, 1, handle, ()));
             }
-            "wl_seat" if screen.seat.is_none() => {
-                screen.seat = Some(registry.bind(name, version.min(7), handle, ()));
+            "wl_seat" => {
+                screen.seats.push((name, version));
+                screen.take_seat(registry);
             }
             // Before that it cannot be given back.
             "wl_output" if version >= 3 => {
@@ -544,23 +594,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for Screen {
                 screen.keyboard = Some(seat.get_keyboard(handle, ()));
             }
             true => {}
-            false => {
-                screen.keys.release_all();
-                if let Some(keyboard) = screen.keyboard.take() {
-                    keyboard.release();
-                }
-            }
+            false => screen.drop_keyboard(),
         }
         match has.contains(wl_seat::Capability::Pointer) {
             true if screen.pointer.is_none() => {
                 screen.pointer = Some(seat.get_pointer(handle, ()));
             }
             true => {}
-            false => {
-                if let Some(pointer) = screen.pointer.take() {
-                    pointer.release();
-                }
-            }
+            false => screen.drop_pointer(),
         }
     }
 }
@@ -596,8 +637,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Screen {
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => screen.keys.set_repeat(rate, delay),
             wl_keyboard::Event::Key { key, state, .. } => match state {
-                // Before that, it was meant for a window.
-                WEnum::Value(wl_keyboard::KeyState::Pressed) if screen.is_locked => {
+                // What is held as the keyboard comes here was pressed for a window, and is not told
+                // like this.
+                WEnum::Value(wl_keyboard::KeyState::Pressed) => {
                     let now = Now::read();
                     if let Some(key) = screen.keys.press(key, now.boot) {
                         screen.key(key, now);
@@ -648,3 +690,177 @@ delegate_noop!(Screen: ext_session_lock_manager_v1::ExtSessionLockManagerV1);
 delegate_noop!(Screen: ignore wl_surface::WlSurface);
 delegate_noop!(Screen: ignore wl_output::WlOutput);
 delegate_noop!(Screen: ignore wl_shm::WlShm);
+
+/// With a connection whose other end is there and says nothing: a test does, by what it calls.
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+    use crate::keys::tests::{BACKSPACE, ENTER, Q, keys};
+
+    struct Test {
+        screen: Screen,
+        connection: Connection,
+        queue: EventQueue<Screen>,
+        registry: wl_registry::WlRegistry,
+        _compositor: UnixStream,
+    }
+
+    impl Test {
+        fn new(globals: &[&str]) -> Self {
+            let (here, there) = UnixStream::pair().expect("a pair of sockets");
+            let connection = Connection::from_socket(here).expect("a connection");
+            let queue = connection.new_event_queue();
+            let registry = connection.display().get_registry(&queue.handle(), ());
+            let screen = Screen::new(&Setup::default(), false, queue.handle());
+            let mut test = Self {
+                screen: screen.expect("a screen"),
+                connection,
+                queue,
+                registry,
+                _compositor: there,
+            };
+            for (name, interface) in (100..).zip(globals) {
+                test.add(name, interface);
+            }
+            test
+        }
+
+        /// The compositor says this of that object.
+        fn hears<I, U>(&mut self, object: &I, event: I::Event, data: &U)
+        where
+            I: Proxy,
+            Screen: Dispatch<I, U>,
+        {
+            let handle = self.queue.handle();
+            Screen::event(
+                &mut self.screen,
+                object,
+                event,
+                data,
+                &self.connection,
+                &handle,
+            );
+        }
+
+        fn add(&mut self, name: u32, interface: &str) {
+            let event = wl_registry::Event::Global {
+                name,
+                interface: interface.to_string(),
+                version: 7,
+            };
+            self.hears(&self.registry.clone(), event, &());
+        }
+
+        fn remove(&mut self, name: u32) {
+            let event = wl_registry::Event::GlobalRemove { name };
+            self.hears(&self.registry.clone(), event, &());
+        }
+
+        /// The seat that is used has a keyboard, of the American layout.
+        fn give_keyboard(&mut self) {
+            let (_, seat) = self.screen.seat.clone().expect("a seat");
+            let capabilities = WEnum::Value(wl_seat::Capability::Keyboard);
+            self.hears(&seat, wl_seat::Event::Capabilities { capabilities }, &());
+            self.screen.keys = keys("us", "");
+        }
+
+        fn keyboard(&mut self, event: wl_keyboard::Event) {
+            let keyboard = self.screen.keyboard.clone().expect("a keyboard");
+            self.hears(&keyboard, event, &());
+        }
+
+        fn press(&mut self, key: u32) {
+            self.keyboard(wl_keyboard::Event::Key {
+                serial: 0,
+                time: 0,
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            });
+        }
+    }
+
+    // Mutation checks: hear of the lock only once all is read, or take what is held.
+    #[test]
+    fn enter_counts_from_the_very_event_that_says_locked() {
+        let mut test = Test::new(&["ext_session_lock_manager_v1", "wl_seat"]);
+        let manager = test.screen.manager.clone().expect("a manager");
+        let lock = manager.lock(&test.queue.handle(), ());
+        test.give_keyboard();
+        let surface = wl_surface::WlSurface::inert(test.connection.backend().downgrade());
+        // It was pressed for a window.
+        test.keyboard(wl_keyboard::Event::Enter {
+            serial: 0,
+            surface,
+            keys: Q.to_ne_bytes().to_vec(),
+        });
+        assert_eq!(test.screen.flow.dots(), 0);
+        test.press(Q);
+        test.press(ENTER);
+        assert_eq!(test.screen.flow.dots(), 1);
+        assert!(test.screen.asker.socket().is_none() && !test.screen.flow.is_busy());
+        // Both are there at once, and nothing else is done in between.
+        test.hears(&lock, ext_session_lock_v1::Event::Locked, &());
+        test.press(ENTER);
+        assert!(test.screen.asker.socket().is_some(), "a try has begun");
+        assert_eq!(test.screen.flow.dots(), 0);
+    }
+
+    // Mutation checks: keep the seat, its keyboard or what is held, or bind none.
+    #[test]
+    fn a_seat_that_goes_leaves_its_place_to_the_next() {
+        let mut test = Test::new(&[]);
+        for name in [1, 2, 3] {
+            test.add(name, "wl_seat");
+        }
+        let used = |test: &Test| test.screen.seat.as_ref().map(|(name, _)| *name);
+        test.give_keyboard();
+        test.press(BACKSPACE);
+        assert!(test.screen.keys.due().is_some());
+        test.remove(2);
+        assert_eq!(used(&test), Some(1));
+        assert!(test.screen.keyboard.is_some() && test.screen.keys.due().is_some());
+        test.remove(1);
+        assert_eq!(used(&test), Some(3));
+        assert!(test.screen.keyboard.is_none() && test.screen.keys.due().is_none());
+        test.give_keyboard();
+        test.press(Q);
+        assert_eq!(test.screen.flow.dots(), 1);
+        test.remove(3);
+        assert_eq!(used(&test), None);
+        test.add(4, "wl_seat");
+        assert_eq!(used(&test), Some(4));
+    }
+
+    #[test]
+    fn no_size_is_too_much() {
+        let surfaces = ["wl_compositor", "wl_subcompositor", "wl_shm"];
+        let all = [&surfaces[..], &["wp_viewporter"]].concat();
+        for (globals, is_stretched) in [(&surfaces[..], false), (&all, true)] {
+            for (width, height, is_small) in [
+                (640, 480, true),
+                (0, 0, true),
+                (16385, 8192, false),
+                (65536, 65536, false),
+                (i32::MAX as u32, i32::MAX as u32, false),
+                (1 << 30, 4, false),
+            ] {
+                let mut test = Test::new(&[globals, &["ext_session_lock_manager_v1"]].concat());
+                test.add(1, "wl_output");
+                test.screen.take_lock().expect("a lock");
+                let shown = test.screen.outputs[0].shown.as_ref().expect("a surface");
+                let surface = shown.lock_surface.clone();
+                let event = ext_session_lock_surface_v1::Event::Configure {
+                    serial: 0,
+                    width,
+                    height,
+                };
+                test.hears(&surface, event, &1);
+                let shown = test.screen.outputs[0].shown.as_ref().expect("a surface");
+                let is_painted = is_small || is_stretched;
+                assert_eq!(shown.is_configured, is_painted, "{width} by {height}");
+            }
+        }
+    }
+}

@@ -10,6 +10,9 @@ use zeroize::Zeroizing;
 
 use crate::secret::MOST;
 
+/// The most characters of a line of PAM's that are shown.
+const LONGEST_LINE: usize = 200;
+
 const READY: u8 = 1;
 const HIDDEN: u8 = 2;
 const ECHO: u8 = 3;
@@ -44,6 +47,19 @@ pub enum Said {
     No(No),
 }
 
+/// One line that shows as what it is: nothing in it has what follows run the other way.
+fn plain(text: &str) -> String {
+    let turns = |c: &char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let plain = |c: char| if c.is_control() { ' ' } else { c };
+    let mut all = text.chars().filter(|c| !turns(c)).map(plain);
+    let mut line: String = all.by_ref().take(LONGEST_LINE).collect();
+    if all.next().is_some() {
+        line.pop();
+        line.push('…');
+    }
+    line
+}
+
 impl Said {
     pub fn send(&self, socket: impl AsFd) -> io::Result<()> {
         let (tag, text) = match self {
@@ -69,11 +85,7 @@ impl Said {
         if text.len() > MOST {
             return None;
         }
-        let line = || {
-            let text = str::from_utf8(text).ok()?;
-            let plain = |c: char| if c.is_control() { ' ' } else { c };
-            Some(text.chars().map(plain).collect::<String>())
-        };
+        let line = || str::from_utf8(text).ok().map(plain);
         match *tag {
             HIDDEN | ECHO => Some(Self::Prompt {
                 echo: *tag == ECHO,
@@ -209,6 +221,20 @@ mod tests {
         Said::Info("€".repeat(MOST)).send(&here).expect("send");
         let line = Said::Info("€".repeat(MOST / 3));
         assert_eq!(Said::receive(&there).expect("receive"), line);
+    }
+
+    // Mutation checks: leave out either range, or the length.
+    #[test]
+    fn a_line_neither_turns_around_nor_goes_on_for_ever() {
+        let decode = |text: &str| Said::decode(&[&[INFO], text.as_bytes()].concat());
+        for turn in ['\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}'] {
+            let line = Said::Info("ab עב".to_string());
+            assert_eq!(decode(&format!("a{turn}b עב")), Some(line));
+        }
+        let long = "x".repeat(200);
+        assert_eq!(decode(&long), Some(Said::Info(long.clone())));
+        let cut = format!("{}…", "x".repeat(199));
+        assert_eq!(decode(&format!("{long}x")), Some(Said::Info(cut)));
     }
 
     /// Every packet of up to two bytes, and long ones: none is a yes but the one.

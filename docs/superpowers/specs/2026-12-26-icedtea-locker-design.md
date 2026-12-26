@@ -31,8 +31,9 @@ the password field failing.
 
 ## Processes
 
-One program, three roles, each a fresh `exec` of itself (through a descriptor of its own
-file, opened at the start, so that an upgrade while locked does no harm):
+One program, three roles, each a fresh `exec` of itself (as `/proc/self/exe`, which is the
+file that it was started from even if that is gone or replaced, so that an upgrade while
+locked does no harm):
 
 ```text
 icedtea-locker            Wayland, keys, password, drawing. No D-Bus, no image decoder.
@@ -70,7 +71,9 @@ made go with the process. It costs a few ms on top of PAM's own.
   the announcement of sleep to its end no unlock opens the session (session spec, *Sleep*).
 - `Ready` is the first message, before anything of PAM. If two in a row end without it, the
   program cannot start (a library that an upgrade took away): the locker exits with 1, and
-  the daemon starts the one that is installed. A crash after `Ready` is a module's.
+  the daemon starts the one that is installed. An `exec` that fails counts as such an end,
+  but not for want of files, processes or memory, which may be there again. A crash after
+  `Ready` is a module's.
 
 **`--look`** reads the registry (session bus), opens and scales the wallpaper, and asks
 for the user's full name. It sends what it has as it has it, what cannot hang first:
@@ -128,11 +131,17 @@ clock follows) within 100 ms of its start; 40 MB resident beyond the wallpaper's
    `ICEDTEA_LOCKED=1`, it checks nothing, locks, and shows what is wrong at the first try.
 2. `ext_session_lock_manager_v1.lock`, a surface for each output, one plain frame each.
    Nothing before that reads a file that can hang: no font, no picture.
-3. `locked` comes. Before it no key counts: what was typed as the screen locked was
-   meant for a window. If `finished` comes instead, it exits with 1.
+3. `locked` comes, once every output has shown a frame. What is typed between the first
+   surface and that is **kept**: the lock screen has the keyboard then, and whoever locks
+   and types on would else find the first letters missing. But no try begins before `locked`,
+   on no path, and Enter before it is dropped and not remembered. Backspace, Esc and Ctrl+U
+   work. The compose table is a file that can hang, and is read only now: a dead key or
+   Compose before that clears the field, and nothing is typed until `locked`. Keys that are
+   held as the lock screen gets the keyboard were pressed for a window and do not count. If
+   `finished` comes instead, it exits with 1.
 4. Font, clock, `--look`.
 5. On `Yes`: `unlock_and_destroy`, a round trip, exit 0, and nothing else. A `Yes` cannot
-   come before `locked`, as no key counts before. What `--ask` has left to do
+   come before `locked`, as no try begins before. What `--ask` has left to do
    ([PAM](#pam)) it does alone: the daemon ends the group of a locker that is still there
    about 60 ms after the unlock.
 6. `finished` after `locked`, or a connection that is lost (a compositor that crashed, or a
@@ -203,7 +212,9 @@ any question.
   and an empty field. A prompt with echo shows what is typed. An answer is given once,
   and what was typed ahead is cleared when a further prompt comes: it was meant for another.
 - `Info` and `Error` are shown as they come ("Place your finger…", "The account is
-  locked due to 3 failed logins."), as one line of plain text each, at most four.
+  locked due to 3 failed logins."), as one line of plain text each, at most four. A line has
+  200 characters at most, and none that turns the direction of what follows (U+202A–202E,
+  U+2066–2069).
 - *Enter in an empty field* starts a try as well. That is how a fingerprint or an
   account without a password works, and with those PAM asks for nothing. If it asks for a
   password, the try is killed and the field says "Type your password". `pam_faillock`
@@ -234,7 +245,9 @@ account.
 It comes *after* the `Yes`, so that a directory service that does not answer keeps nobody
 out. The locker is gone by then. So before it sends `Yes`, `--ask` takes itself out of the
 locker's process group (`setpgid`) and its `PR_SET_PDEATHSIG` back, and sets `alarm(2)`: it
-has 2 s for both calls. The daemon becomes its parent then, as it is a subreaper, and lets it
+has 2 s for both calls. The alarm ends `--ask` alone: a program that a module has started,
+and that does not end with it, goes on, as it would after a login. The daemon becomes its
+parent then, as it is a subreaper, and lets it
 finish: after an unlock it ends the group of the locker alone.
 
 **Answers shown:**
@@ -242,7 +255,7 @@ finish: after an unlock it ends the group of the locker alone.
 | PAM | Shown |
 |---|---|
 | `AUTH_ERR`, `USER_UNKNOWN`, `PERM_DENIED`, `MAXTRIES` | "That password is not right. Try again." and what PAM said |
-| any other, or `--ask` ended without an answer | "The password could not be checked." It is not called wrong. The journal has PAM's code, never its text |
+| any other, a no before PAM has asked for the password that was typed, or `--ask` ended without an answer | "The password could not be checked." It is not called wrong. The journal has PAM's code, never its text, and after a no without a question what is wrong with the service's file: without it PAM goes by `other`, which says no to everyone |
 | nothing for 10 s after an answer | "Still checking. Press Esc to cancel." Esc cancels from then on, and before that clears what is typed for the next |
 | a prompt is open, or no answer was given yet (a finger is waited for) | Esc cancels at once |
 | no end 120 s after the try began, whatever it waits for, the user too | killed, as an error |
@@ -287,7 +300,9 @@ hibernation impossible while it is open.
   that one can start typing at once; Enter, Esc, Space and modifiers only wake.
   The same if the screen was off: the compositor turns it on and passes the key on.
 - While a try runs, keys go into the (empty) buffer for the next: whoever notices a typo
-  types on during the 2 s. An Enter then is kept, and counts if the answer is no.
+  types on during the 2 s. An Enter then is kept, and counts if the answer is no. Enter in
+  an empty field while a password is checked is one that was pressed twice, and does
+  nothing: a try without a password would hide what comes of the first.
 - *Repeat*: only Backspace. A letter that is held, by a cat or a release that got lost,
   comes once.
 - Backspace removes a character, Ctrl+Backspace, Ctrl+U and Esc all; Esc with an empty

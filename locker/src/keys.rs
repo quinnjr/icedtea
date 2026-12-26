@@ -160,9 +160,16 @@ impl Keys {
             Keysym::Return | Keysym::KP_Enter | Keysym::ISO_Enter => Key::Enter,
             Keysym::Escape => Key::Escape,
             Keysym::BackSpace => Key::Backspace,
+            sym if self.compose.is_none() && begins_a_sequence(sym) => Key::Unknown,
             sym => character(sym).map_or(Key::Other, Key::Character),
         })
     }
+}
+
+/// Whether what this one types depends on the next, by the compose table.
+fn begins_a_sequence(sym: Keysym) -> bool {
+    let dead = Keysym::dead_grave.raw()..=Keysym::dead_longsolidusoverlay.raw();
+    sym == Keysym::Multi_key || dead.contains(&sym.raw())
 }
 
 /// What this one types, if that can be in a password.
@@ -171,7 +178,7 @@ fn character(sym: Keysym) -> Option<char> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const SHIFT: u32 = 1;
@@ -185,13 +192,13 @@ mod tests {
     const ESC: u32 = 1;
     const ONE: u32 = 2;
     const EQUAL: u32 = 13;
-    const BACKSPACE: u32 = 14;
+    pub const BACKSPACE: u32 = 14;
     const TAB: u32 = 15;
-    const Q: u32 = 16;
+    pub const Q: u32 = 16;
     const E: u32 = 18;
     const Y: u32 = 21;
     const U: u32 = 22;
-    const ENTER: u32 = 28;
+    pub const ENTER: u32 = 28;
     const SEMICOLON: u32 = 39;
     const APOSTROPHE: u32 = 40;
     const SPACE: u32 = 57;
@@ -200,7 +207,7 @@ mod tests {
     const KP_ENTER: u32 = 96;
     const NUM: u32 = 16;
 
-    fn keys(layout: &str, options: &str) -> Keys {
+    pub fn keys(layout: &str, options: &str) -> Keys {
         let mut keys = Keys::new();
         let keymap = xkb::Keymap::new_from_names(
             &keys.context,
@@ -231,6 +238,7 @@ mod tests {
                 Some(Key::Backspace) => "<back>".to_string(),
                 Some(Key::EraseAll) => "<all>".to_string(),
                 Some(Key::Other) => "<>".to_string(),
+                Some(Key::Unknown) => "<?>".to_string(),
                 None => "<none>".to_string(),
             });
         }
@@ -320,6 +328,22 @@ mod tests {
         assert_eq!(typed(&mut keys, &[(0, EQUAL)], 0), "<>");
         keys.reset();
         assert_eq!(typed(&mut keys, &[(0, E)], 0), "e");
+    }
+
+    /// The table is read once the session is locked, and may not be there at all.
+    #[test]
+    fn a_dead_key_without_a_table_is_known_as_one() {
+        for (layout, options, code) in [("de", "", EQUAL), ("us", "compose:caps", CAPS_KEY)] {
+            let mut keys = keys(layout, options);
+            keys.compose = None;
+            assert_eq!(typed(&mut keys, &[(0, code), (0, E)], 0), "<?>e");
+        }
+        let mut keys = keys("us", "");
+        keys.compose = None;
+        assert_eq!(
+            typed(&mut keys, &[(0, E), (0, TAB), (0, ESC)], 0),
+            "e<><escape>"
+        );
     }
 
     #[test]
