@@ -217,7 +217,16 @@ struct Running {
     socket: OwnedFd,
     since: Duration,
     is_done: bool,
+    /// It is asked for pictures.
+    has_pictures: bool,
+    /// How much more it has to say, at most.
+    left: usize,
 }
+
+/// What it says once, and a little more.
+const SAID_ONCE: usize = 6;
+/// What it says for each size: the picture, and that it is done.
+const SAID_FOR_EACH: usize = 2;
 
 impl Look {
     pub fn new(setup: &Setup, now: Duration) -> Self {
@@ -238,11 +247,13 @@ impl Look {
 
     /// There is an output of so many pixels.
     pub fn want(&mut self, width: u32, height: u32, now: Duration) {
-        if self.sizes.contains(&(width, height)) {
+        let is_one = size_of_bytes(&size_bytes(width, height)).is_some();
+        if !is_one || self.sizes.contains(&(width, height)) {
             return;
         }
         self.sizes.push((width, height));
-        if let Some(running) = &mut self.running {
+        if let Some(running) = self.running.as_mut().filter(|it| it.has_pictures) {
+            running.left += SAID_FOR_EACH;
             running.is_done = false;
             running.since = now;
             let size = size_bytes(width, height);
@@ -279,7 +290,10 @@ impl Look {
     fn start(&mut self, now: Duration) {
         match child::start(LOOK, &self.variables) {
             Ok((child, socket)) => {
-                for (width, height) in &self.sizes {
+                // It may be the picture that the last one has failed of.
+                let has_pictures = !self.has_failed;
+                let sizes = self.sizes.iter().filter(|_| has_pictures);
+                for (width, height) in sizes {
                     let _ = send(&socket, SIZE, &size_bytes(*width, *height), None);
                 }
                 self.running = Some(Running {
@@ -287,6 +301,8 @@ impl Look {
                     socket,
                     since: now,
                     is_done: false,
+                    has_pictures,
+                    left: SAID_ONCE + self.sizes.len() * SAID_FOR_EACH,
                 });
             }
             Err(err) => {
@@ -299,8 +315,21 @@ impl Look {
     /// What it has found, if there is something new.
     pub fn hear(&mut self, now: Duration) -> Option<Found> {
         let running = self.running.as_mut()?;
-        match Found::receive(&running.socket) {
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
+        let found = Found::receive(&running.socket);
+        let is_nothing = |err: &io::Error| err.kind() == io::ErrorKind::WouldBlock;
+        if found.as_ref().is_err_and(is_nothing) {
+            return None;
+        }
+        if running.left == 0 {
+            // No picture that is only damaged makes it do that, so there is no other.
+            say!("--look says too much");
+            running.is_done = false;
+            self.has_failed = true;
+            self.ends(now);
+            return None;
+        }
+        running.left -= 1;
+        match found {
             Ok(Found::Done) => {
                 running.is_done = true;
                 self.has_failed = false;
@@ -328,7 +357,7 @@ impl Look {
         }
     }
 
-    /// It is tried once more, and then what is missing stays away.
+    /// It is tried once more, without the picture, and then what is missing stays away.
     fn fails(&mut self, now: Duration) {
         if !std::mem::replace(&mut self.has_failed, true) {
             self.next_at = Some(now + PATIENCE);
@@ -598,7 +627,7 @@ fn brightness([r, g, b]: [u8; 3]) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use image::Rgb;
 
     use super::*;
@@ -732,6 +761,93 @@ mod tests {
         }
     }
 
+    /// One that runs, as far as the locker can tell, and the other end of its socket.
+    pub fn running() -> (Look, OwnedFd) {
+        let (socket, other) = socket_pair().expect("sockets");
+        let child = std::process::Command::new("sleep").arg("60").spawn();
+        let running = Running {
+            child: child.expect("sleep"),
+            socket,
+            since: Duration::ZERO,
+            is_done: false,
+            has_pictures: true,
+            left: SAID_ONCE,
+        };
+        let look = Look {
+            running: Some(running),
+            ..look()
+        };
+        (look, other)
+    }
+
+    /// Say that there is a picture of this size, of nothing.
+    pub fn send_picture(socket: &OwnedFd, width: u32, height: u32) {
+        let size = u64::from(width) * u64::from(height) * 4;
+        let picture = Picture {
+            width,
+            height,
+            memory: memory(size, SealFlags::SHRINK | SealFlags::GROW),
+        };
+        Found::Picture(picture).send(socket).expect("send");
+    }
+
+    fn sizes_asked(socket: &OwnedFd) -> Vec<(u32, u32)> {
+        let packets = std::iter::from_fn(|| receive(socket).ok());
+        let sizes = packets.map(|(packet, _)| size_of_bytes(&packet[1..]).expect("a size"));
+        sizes.collect()
+    }
+
+    fn end(mut look: Look) {
+        look.ends(Duration::ZERO);
+        for mut child in look.ended {
+            child.wait().expect("killed");
+        }
+    }
+
+    /// It may say two things for each size that it is asked for, and few others. One that says more
+    /// is ended, and there is no other.
+    // Mutation checks: never end it; have another one; count nothing for a size.
+    #[test]
+    fn a_look_that_says_too_much_is_ended() {
+        let now = Duration::from_secs(5);
+        for is_done in [false, true] {
+            let (mut look, socket) = running();
+            for side in 1..=3 {
+                look.want(side, 1, now);
+            }
+            if is_done {
+                Found::Done.send(&socket).expect("send");
+                assert!(look.hear(now).is_none());
+            }
+            let most = SAID_ONCE + 3 * SAID_FOR_EACH - usize::from(is_done);
+            for number in 0..=most {
+                assert!(look.running.is_some(), "{number}");
+                Found::Name("x".into()).send(&socket).expect("send");
+                assert_eq!(look.hear(now).is_some(), number < most, "{number}");
+            }
+            assert!(look.running.is_none());
+            assert_eq!(look.due(), None);
+            end(look);
+        }
+    }
+
+    /// What no picture can be made for would end it, each time anew.
+    // Mutation checks: ask for any size; ask the one that is to do without.
+    #[test]
+    fn it_is_asked_for_what_it_can_do() {
+        let (mut look, socket) = running();
+        for (width, height) in [(1, 1), (16385, 8192), (0, 5), (1, 1), (16384, 8192)] {
+            look.want(width, height, Duration::ZERO);
+        }
+        assert_eq!(sizes_asked(&socket), [(1, 1), (16384, 8192)]);
+        assert_eq!(look.sizes, [(1, 1), (16384, 8192)]);
+        look.running.as_mut().expect("one").has_pictures = false;
+        look.want(2, 2, Duration::ZERO);
+        assert_eq!(sizes_asked(&socket), []);
+        assert_eq!(look.sizes.len(), 3, "the next one is");
+        end(look);
+    }
+
     fn look() -> Look {
         Look {
             variables: Vec::new(),
@@ -756,17 +872,23 @@ mod tests {
                 socket,
                 since,
                 is_done,
+                has_pictures: true,
+                left: SAID_ONCE,
             });
             other
+        };
+        // A program that another test starts just now has it as well until it runs.
+        let hang_up = |socket: OwnedFd| {
+            rustix::net::shutdown(&socket, rustix::net::Shutdown::Both).expect("hang up");
         };
         let mut look = look();
         // What was done and ends has seen a change.
         for _ in 0..3 {
-            drop(run(&mut look, second(5), true));
+            hang_up(run(&mut look, second(5), true));
             assert!(look.hear(second(5)).is_none());
             assert_eq!(look.due(), Some(second(6)));
         }
-        drop(run(&mut look, second(5), true));
+        hang_up(run(&mut look, second(5), true));
         assert!(look.hear(second(50)).is_none());
         assert_eq!(look.due(), Some(second(50)));
         look.next_at = None;
@@ -778,7 +900,7 @@ mod tests {
         assert!(look.running.is_none());
         assert_eq!(look.due(), Some(second(120)));
         look.next_at = None;
-        drop(run(&mut look, second(120), false));
+        hang_up(run(&mut look, second(120), false));
         assert!(look.hear(second(121)).is_none());
         assert_eq!(look.due(), None, "it does without");
         for mut child in look.ended {

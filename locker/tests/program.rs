@@ -181,6 +181,10 @@ fn main() -> ExitCode {
             a_look_that_fails_does_not_keep_anyone_out,
         ),
         test(
+            "a_picture_that_never_comes_keeps_nothing_else_away",
+            a_picture_that_never_comes_keeps_nothing_else_away,
+        ),
+        test(
             "a_try_has_little_of_what_the_locker_has",
             a_try_has_little_of_what_the_locker_has,
         ),
@@ -937,9 +941,16 @@ fn the_third_start_does_without_what_may_hang() {
     let (compositor, _) = session.compositor(1);
     let table = session.path("compose");
     assert!(status_of(Command::new("mkfifo").arg(&table)).success());
+    // It is looked for in each of these, one after the other.
+    for name in [".XCompose", "XCompose"] {
+        assert!(status_of(Command::new("mkfifo").arg(session.path(name))).success());
+    }
     let start = |is_locked| {
         session.locker_with("deaf locker", is_locked, |command| {
-            command.env("XCOMPOSEFILE", &table);
+            command
+                .env("XCOMPOSEFILE", &table)
+                .env("XDG_CONFIG_HOME", session.directory.path())
+                .env("HOME", session.directory.path());
         })
     };
     let hung = start(false);
@@ -985,11 +996,20 @@ fn a_start_that_is_refused_counts() {
     user.gets_in(&session, first);
 }
 
+/// With the fonts, the clock and `--look`, and without.
 fn nothing_of_a_password_is_left_or_said() {
+    for role in ["locker", FULL] {
+        leaves_nothing_of_a_password(role);
+    }
+}
+
+fn leaves_nothing_of_a_password(role: &str) {
+    let is_full = role == FULL;
     let session = Session::new();
+    let _registry = is_full.then(|| session.registry());
     let (_compositor, socket) = session.compositor(1);
     let mut user = User::new(&socket);
-    let locker = session.locker_with("locker", false, |command| {
+    let locker = session.locker_with(role, false, |command| {
         command
             .env("WAYLAND_DEBUG", "1")
             .env("RUST_LOG", "trace")
@@ -1003,12 +1023,36 @@ fn nothing_of_a_password_is_left_or_said() {
     };
     assert!(before, "control: its memory can be searched");
     assert_eq!(memory_has(locker.id(), marker), Some(false));
+    let sees = |user: &mut User, what: &str, tone| {
+        if !is_full {
+            user.sees(what, tone);
+        }
+    };
+    if is_full {
+        user.finds("the picture", &[(CORNER, |color| color != BEHIND)]);
+    }
+    let tries = || {
+        let looks = looks_of(&locker);
+        let mut tries = tries_of(&locker);
+        tries.retain(|it| !looks.contains(it));
+        tries
+    };
+    // It has no part in it, at any time.
+    let look_knows_nothing = || {
+        let looks = looks_of(&locker);
+        assert_eq!(looks.len(), usize::from(is_full), "--look");
+        for look in looks {
+            assert_eq!(memory_has(look, "--look"), Some(true), "control");
+            assert_eq!(memory_has(look, marker), Some(false), "--look");
+        }
+    };
     let typed = |user: &mut User| {
         user.types(marker);
-        user.sees("the field", READY);
+        sees(user, "the field", READY);
         wait_for("the control: it is there", || {
             memory_has(locker.id(), marker).filter(|has| *has)
         });
+        look_knows_nothing();
     };
     let is_gone = |how: &str| {
         wait_for(how, || memory_has(locker.id(), marker).filter(|has| !has));
@@ -1019,24 +1063,26 @@ fn nothing_of_a_password_is_left_or_said() {
     is_gone("Esc");
     typed(&mut user);
     user.types("\n");
-    user.sees("that it was wrong", WRONG);
+    sees(&mut user, "that it was wrong", WRONG);
     is_gone("a wrong try");
     wait_for("the end of what asked PAM", || {
-        tries_of(&locker).is_empty().then_some(())
+        tries().is_empty().then_some(())
     });
     session.set_fault("hangs");
     std::thread::sleep(Duration::from_secs(2));
     typed(&mut user);
     user.types("\n");
-    user.sees("that it checks", BUSY);
+    sees(&mut user, "that it checks", BUSY);
+    wait_for("a try", || tries().pop());
     assert_eq!(
         memory_has(locker.id(), marker),
         Some(true),
         "it waits for PAM"
     );
     user.types("\u{1b}");
-    user.sees("that it was given up", READY);
+    sees(&mut user, "that it was given up", READY);
     is_gone("a try that was given up");
+    look_knows_nothing();
     std::fs::remove_file(session.path(FAULT)).expect("remove");
     assert_eq!(core_limits(locker.id()), ["0", "0"]);
     let said = user.gets_in(&session, locker);
@@ -1498,5 +1544,39 @@ fn a_look_that_fails_does_not_keep_anyone_out() {
     let last = wait_for("--look", || looks_of(&locker).last().copied());
     let _ = second;
     signal(last, rustix::process::Signal::STOP);
+    user.gets_in(&session, locker);
+}
+
+/// As on a mount that does not answer. The first `--look` hangs, and the second goes without it and
+/// stays.
+// Mutation check: ask the second one for the picture.
+fn a_picture_that_never_comes_keeps_nothing_else_away() {
+    let session = Session::new();
+    let _registry = session.registry();
+    let set = |key, value: &str| session.set(key, &Value::Str(value.into())).expect("set");
+    let picture = session.path("picture.png");
+    assert!(status_of(Command::new("mkfifo").arg(&picture)).success());
+    set("wallpaper", picture.to_str().expect("a path"));
+    let (_compositor, socket) = session.compositor(1);
+    let mut user = User::new(&socket);
+    let locker = session.locker(FULL, false);
+    session.wait_until_shown();
+    let first = wait_for("--look", || looks_of(&locker).pop());
+    user.types("x");
+    user.finds("the dark field", &[(EMPTY, is_dark)]);
+    set("color_scheme", "light");
+    // It is given up after 10 s, and the next is started 10 s later.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let second = loop {
+        match looks_of(&locker).pop().filter(|look| *look != first) {
+            Some(second) => break second,
+            None => assert!(Instant::now() < deadline, "there is no other"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    user.finds("the light field", &[(EMPTY, is_white)]);
+    std::thread::sleep(Duration::from_secs(12));
+    assert_eq!(looks_of(&locker), [second]);
+    user.types("\u{8}");
     user.gets_in(&session, locker);
 }

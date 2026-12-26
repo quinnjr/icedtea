@@ -82,7 +82,10 @@ Pixels come per size asked for, in a `memfd` which is used as the `wl_shm` pool 
 once its size is checked and sealed (not its content: wlroots maps a pool for writing). It
 stays to tell of a change between light and dark, and ends with that; the locker starts a
 new one, at most one a second. If it hangs or dies, it is started once more after 10 s, and
-then what is missing stays away.
+then what is missing stays away. That second one is asked for no picture, as the first may
+have failed of it, so that light and dark and the name are there all the same. The locker
+keeps a picture only for a size that an output has now, hears eight packets at a time at most,
+and ends one that sends more than it was asked for, for good.
 
 Its limits are its own and not those of the icon helper, whose `RLIMIT_FSIZE 0` would not
 let it fill a `memfd`: 20 s of processor time, 1 GiB of memory, files up to what the pixels
@@ -169,7 +172,8 @@ file away. A lost connection does not: a protocol error at each start would neve
 plain version. A start without `ICEDTEA_LOCKED` locks
 an open session, so it begins at one, whatever the file says. `--check` does not count. How
 long ago the last start was does not matter. The third
-start is *plain*: no `--look`, no font, no icon, only field, dots and colours, as swaylock
+start is *plain*: no `--look`, no font, no icon, no Compose table of the user's own (it keeps
+`LANG` and `LC_*` alone of its environment), only field, dots and colours, as swaylock
 has them. A count that cannot be read or written counts as none, and is no reason not to
 lock. The plain version has no text, so it cannot show the prompt of a second factor or what
 PAM says: such a prompt is an empty field in another colour. It is enough where a password
@@ -289,6 +293,10 @@ the compositor's: Ctrl+Alt+Delete.
 - *Not used at all:* clipboard and primary selection (no data device is bound), IME
   (`text-input` is not bound, and the compositor gives an input method no key while
   locked), AT-SPI.
+
+*An answer that PAM lets be seen* (a user name, a code with echo) is on the screen, so it is
+not protected as the password is: it is text for the fonts and lies in ordinary memory. What
+they keep of it is dropped once its question is over, and not cleared.
 
 *What remains:* `mlock` is for our buffer alone. What libpam and its modules copy lies in
 ordinary memory of `--ask`, and can get into the swap within the seconds that it lives.

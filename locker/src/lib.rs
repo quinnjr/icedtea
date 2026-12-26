@@ -98,6 +98,12 @@ impl Setup {
         self.is_for_pam(name) || FOR_LOOK.contains(&name) || FOR_US.contains(&name)
     }
 
+    /// What the plain version keeps once the session is locked. No file is found by any of these but
+    /// one of the system: those of the user may hang, and be what the last ones have died of.
+    fn is_for_plain(&self, name: &str) -> bool {
+        name == "LANG" || name.starts_with("LC_") || self.kept.contains(&name)
+    }
+
     fn is_for_pam(&self, name: &str) -> bool {
         FOR_PAM.contains(&name) || name.starts_with("LC_") || self.kept.contains(&name)
     }

@@ -160,8 +160,14 @@ mod tests {
     fn its_page_is_locked_and_not_dumped_or_inherited() {
         let typed = Secret::new().expect("a page");
         let maps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
-        let start = format!("{:x}-", typed.page.as_ptr().addr());
-        let mut lines = maps.lines().skip_while(|line| !line.starts_with(&start));
+        let page = typed.page.as_ptr().addr();
+        // Two that are next to each other, as that of another test, are one to the kernel.
+        let has_page = |line: &str| {
+            let range = line.split_whitespace().next()?.split_once('-')?;
+            let [start, end] = [range.0, range.1].map(|it| usize::from_str_radix(it, 16));
+            Some((start.ok()?..end.ok()?).contains(&page))
+        };
+        let mut lines = maps.lines().skip_while(|line| has_page(line) != Some(true));
         let flags = lines.find_map(|line| line.strip_prefix("VmFlags:"));
         let flags: Vec<_> = flags.expect("its flags").split_whitespace().collect();
         for flag in ["lo", "dd", "wf"] {

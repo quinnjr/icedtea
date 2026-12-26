@@ -47,6 +47,8 @@ const LONGEST_KEYMAP: u32 = 4 << 20;
 const POINTER: Duration = Duration::from_secs(5);
 /// Between the panel and the edges of the output, at least.
 const MARGIN: i32 = 12;
+/// The most that is heard of `--look` at a time, so that it keeps nobody from typing.
+const AT_ONCE: usize = 8;
 /// A scale of 1, as the compositor says it.
 const ONE: u32 = 120;
 
@@ -365,10 +367,9 @@ impl Screen {
     /// Now Enter counts, the next one that was read along with this as well.
     fn locked(&mut self) {
         if self.is_plain {
-            // It may be the user's own table that the last ones have died of.
             // SAFETY: there is one thread.
             unsafe {
-                sys::keep_variables(|name| !["HOME", "XCOMPOSEFILE"].contains(&name));
+                sys::keep_variables(|name| self.look_for.is_for_plain(name));
             }
         }
         self.keys.load_compose();
@@ -460,6 +461,7 @@ impl Screen {
 
     /// Have the picture on all of an output, or one colour as long as there is none for it.
     fn fill(&mut self, name: u32) {
+        self.forget_pictures();
         let Some(output) = self.outputs.iter_mut().find(|output| output.name == name) else {
             return;
         };
@@ -527,12 +529,20 @@ impl Screen {
         };
         full.look.tick(now);
         let mut filled = Vec::new();
-        while let Some(found) = full.look.hear(now) {
+        for _ in 0..AT_ONCE {
+            let Some(found) = full.look.hear(now) else {
+                break;
+            };
             match found {
                 Found::Colors(colors) => full.face.colors = colors,
                 Found::Name(name) => full.face.name = name,
                 Found::Picture(picture) => {
                     let size = (picture.width, picture.height);
+                    // One for a size that no output has any more is only in the way.
+                    let mut sizes = self.outputs.iter().map(Output::pixels);
+                    if !sizes.any(|it| it == Some(size)) {
+                        continue;
+                    }
                     full.pictures.retain(|it| (it.width, it.height) != size);
                     full.pictures.push(picture);
                     filled.push(size);
@@ -628,6 +638,11 @@ impl Screen {
             && let Err(err) = full.clock.tick()
         {
             say!("the clock stands still: {err}");
+        }
+        if self.flow.shown().is_none()
+            && let Some(full) = &mut self.full
+        {
+            full.face.forget();
         }
         self.paint();
         self.flow.standing()
@@ -825,6 +840,11 @@ impl Screen {
             shown.surface.destroy();
         }
         output.output.release();
+        self.forget_pictures();
+    }
+
+    /// Those that are for a size that no output has any more go.
+    fn forget_pictures(&mut self) {
         let outputs = &self.outputs;
         if let Some(full) = &mut self.full {
             let is_there = |size| outputs.iter().any(|output| output.pixels() == Some(size));
@@ -1345,6 +1365,58 @@ mod tests {
                 state: WEnum::Value(wl_keyboard::KeyState::Pressed),
             });
         }
+    }
+
+    /// Each picture has a descriptor and much memory, so there is one for each size that an output
+    /// has now, whatever `--look` sends and however often that changes.
+    // Mutation checks: keep any picture; drop none at another size; hear all that there is.
+    #[test]
+    fn there_are_no_more_pictures_than_outputs() {
+        let globals = [
+            "ext_session_lock_manager_v1",
+            "wl_compositor",
+            "wl_subcompositor",
+            "wl_shm",
+            "wp_viewporter",
+            "wl_output",
+            "wl_output",
+        ];
+        let mut test = Test::new(&globals);
+        test.screen.take_lock().expect("the lock");
+        let (look, socket) = crate::look::tests::running();
+        test.screen.full = Some(Full {
+            face: Face::new(),
+            clock: Clock::new().expect("a clock"),
+            look,
+            pictures: Vec::new(),
+        });
+        let sizes = |test: &Test| {
+            let full = test.screen.full.as_ref().expect("the look");
+            let sizes = full.pictures.iter().map(|it| (it.width, it.height));
+            sizes.collect::<Vec<_>>()
+        };
+        let now = Duration::ZERO;
+        test.screen.configure(105, 0, 10, 10);
+        test.screen.configure(106, 0, 20, 10);
+        for (width, height) in [(10, 10), (30, 10), (20, 10), (10, 10)] {
+            crate::look::tests::send_picture(&socket, width, height);
+        }
+        test.screen.look(now);
+        assert_eq!(sizes(&test), [(20, 10), (10, 10)]);
+        test.screen.configure(105, 0, 11, 10);
+        assert_eq!(sizes(&test), [(20, 10)]);
+        test.screen.rescale(106, |output| output.scale = 2);
+        assert_eq!(sizes(&test), []);
+        for _ in 0..AT_ONCE {
+            crate::look::tests::send_picture(&socket, 30, 10);
+        }
+        crate::look::tests::send_picture(&socket, 11, 10);
+        test.screen.look(now);
+        assert_eq!(sizes(&test), [], "the keys have their turn");
+        test.screen.look(now);
+        assert_eq!(sizes(&test), [(11, 10)]);
+        test.remove(105);
+        assert_eq!(sizes(&test), []);
     }
 
     // Mutation checks: hear of the lock only once all is read, or take what is held.

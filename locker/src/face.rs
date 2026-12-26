@@ -210,6 +210,8 @@ pub struct Face {
     pub colors: Colors,
     /// Who has locked it.
     pub name: String,
+    /// There was an answer that may be seen, and the fonts still know its text.
+    has_shown: bool,
 }
 
 impl Face {
@@ -225,6 +227,14 @@ impl Face {
             families: families.into(),
             colors: Colors::default(),
             name: String::new(),
+            has_shown: false,
+        }
+    }
+
+    /// Forget an answer that was shown, as its question is over.
+    pub fn forget(&mut self) {
+        if std::mem::take(&mut self.has_shown) {
+            self.fonts.clear_caches();
         }
     }
 
@@ -266,6 +276,7 @@ impl Face {
     }
 
     pub fn panel(&mut self, panel: &Panel, scale: f32) -> Option<Image> {
+        self.has_shown |= matches!(panel.typed, Typed::Text(_));
         let colors = self.colors;
         let width = PANEL as f32;
         let room = Some(width * scale);
@@ -507,6 +518,28 @@ mod tests {
     }
 
     // Mutation checks: leave out the edge of a wrong one, the dots, or the scale.
+    /// The fonts keep the runs of text that they have shaped.
+    // Mutation check: leave them there.
+    #[test]
+    fn an_answer_that_was_shown_is_forgotten() {
+        let mut face = Face::new();
+        let mut panel = Panel {
+            typed: Typed::Dots(3),
+            hint: String::new(),
+            is_wrong: false,
+            lines: vec![("a line".into(), false)],
+        };
+        assert!(face.panel(&panel, 1.0).is_some());
+        let usual = face.fonts.shape_cache_len();
+        face.forget();
+        assert!(usual > 0 && face.fonts.shape_cache_len() == usual);
+        panel.typed = Typed::Text("shown".into());
+        assert!(face.panel(&panel, 1.0).is_some());
+        assert!(face.fonts.shape_cache_len() > usual);
+        face.forget();
+        assert_eq!(face.fonts.shape_cache_len(), 0);
+    }
+
     #[test]
     fn a_panel_shows_the_field_as_it_is_at_any_scale() {
         let mut face = Face::new();
