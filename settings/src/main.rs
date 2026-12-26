@@ -28,12 +28,17 @@ const WINDOW_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn main() {
     icedtea_ui::icons::helper::enter();
+    // The wallpapers are decoded for their small pictures.
+    let gives_back = icedtea_ui::icons::heap::give_large_back();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    if !gives_back {
+        tracing::warn!("the C library keeps the large pieces of memory that are freed");
+    }
 
     let (inbox, tx) = match Inbox::new() {
         Ok(pair) => pair,
