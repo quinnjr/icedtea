@@ -152,6 +152,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// * `12` -- the `StartMenuRequested` signal, for the shortcut that opens and closes the menu.
 /// * `13` -- `OpenSettings(s)->(b)`: like `SpawnApp` of the settings app, on the page with this
 ///   [`SettingsPage::name`], or on none in particular for an empty one.
+/// * `14` -- `ScreenLayout()->(a(iiii)au)` (a [`ScreenLayout`]), and the `ScreensChanged` signal.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -159,7 +160,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 13;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 14;
 
 /// What the lock screen of a locked session is doing, as `LockScreen` tells it.
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides
