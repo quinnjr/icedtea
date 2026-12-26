@@ -24,6 +24,7 @@ wrapper over wlroots 0.20.
 | `icedtea-registry-schema` | The first-party schema union, typed domain structs, and the one-shot `config.redb` importer. |
 | `icedtea-registryd` | The registry broker daemon — sole opener of `registry.redb`. |
 | `icedtea-registry-cli` | The generic `registry` CLI (`get/set/list/watch/dump/load/spec`). Belongs on `PATH`: notices tell the user which `registry` command to run. |
+| `icedtea-locker` | The lock screen, `icedtea-locker`: a Wayland client that asks PAM. Not finished: it has no text or picture yet, and nothing starts it by itself. |
 | `icedtea-harness` | Test harness that boots a headless compositor and drives it as a real Wayland/D-Bus client. |
 
 ## Status
@@ -41,7 +42,8 @@ cargo test -p icedtea-compositor
 ```
 
 The compositor requires system wlroots 0.20 (with XWayland headers for X11
-support). GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
+support), and the lock screen libpam's headers (`libpam0g-dev`, `pam-devel`; Arch has
+them in `pam`). GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
 
 ### Running in a window
 

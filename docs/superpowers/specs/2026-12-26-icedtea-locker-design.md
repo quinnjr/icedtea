@@ -117,12 +117,12 @@ clock follows) within 100 ms of its start; 40 MB resident beyond the wallpaper's
    `HOME`, `USER`, `PATH`, `LANG`, `LC_*`, `TZ`, `XCOMPOSEFILE`, `KRB5CCNAME` and
    `ICEDTEA_LOCKED`. With `WAYLAND_DEBUG=1`, which a developer has in a session easily,
    each key would be in the journal. The process has one thread then, and no connection.
-1. **Can it unlock at all?** If the session is not locked yet, it looks for
-   `/etc/pam.d/icedtea-locker` or `/usr/lib/pam.d/icedtea-locker`, and starts
-   `--ask --check`, which only calls `pam_start` and `pam_end`: that fails for a file with
-   an error or an `include` that is not there. (A *module* that is missing does not show
-   before the first try.) Without the file PAM would use `other`, which says no to everyone.
-   If either fails, it exits with an error and does not lock, and the daemon tells the
+1. **Can it unlock at all?** If the session is not locked yet, it starts `--ask --check`,
+   which reads the service and all that it includes, and calls `pam_start` and `pam_end`.
+   libpam itself does not say what is wrong: it starts with a line that has an error or an
+   `include` that is not there, and then says no to everyone, as it does without the file
+   (by `other`). A *module* that is missing does not show before the first try.
+   If any of it fails, it exits with an error and does not lock, and the daemon tells the
    user. It waits for the check for 1 s at most, and then locks: a disk that is slow is no
    reason to stay open. If the session *is* locked already, which the daemon says in
    `ICEDTEA_LOCKED=1`, it checks nothing, locks, and shows what is wrong at the first try.
@@ -150,9 +150,9 @@ lock screen that is drawn and hangs from one that works.
 
 **The plain version.** A locker that dies of a font, a theme or a picture would do so each
 time, perhaps only at the first key, a minute after it started. So each start adds one to a
-count in `$XDG_RUNTIME_DIR/icedtea-locker`, before the lock, and only an unlock, or
-`finished` after `locked`, takes the file away. A lost connection does not: a protocol error
-at each start would never get to the plain version. A start without `ICEDTEA_LOCKED` locks
+count in `$XDG_RUNTIME_DIR/icedtea-locker`, before the lock, and only an unlock takes the
+file away. A lost connection does not: a protocol error at each start would never get to the
+plain version. A start without `ICEDTEA_LOCKED` locks
 an open session, so it begins at one, whatever the file says. `--check` does not count. How
 long ago the last start was does not matter. The third
 start is *plain*: no `--look`, no font, no icon, only field, dots and colours, as swaylock
@@ -176,13 +176,12 @@ the same way.
 | `nonstick` 0.1.2 | 2026-03, MIT | young |
 | `pam` 0.8.0, `pam-client` 0.5.0 | 2023, 2022 | not maintained |
 
-**Decision: own declarations of six functions** (`pam_start`, `pam_authenticate`,
-`pam_acct_mgmt`, `pam_setcred`, `pam_end`, `pam_strerror`) and the conversation callback,
-about 150 lines, all `unsafe` of the crate in one file. That interface has been fixed for
-decades, and it lets the answer be written straight into the `calloc`ed reply that libpam
-clears and frees. No bindgen. `libpam` is the one new C library (`libpam0g`, `pam`).
-Otherwise new: `zeroize` 1.9.2. `rustix` 1.1.7, `xkbcommon` 0.9.0 and `wayland-client`
-0.31.15 are there.
+**Decision: own declarations of five functions** (`pam_start`, `pam_authenticate`,
+`pam_acct_mgmt`, `pam_setcred`, `pam_end`) and the conversation callback, in one file. That
+interface has been fixed for decades, and it lets the answer be written straight into the
+`calloc`ed reply that libpam clears and frees. No bindgen. `libpam` is the one new C library
+(`libpam0g`, `pam`). Otherwise new: `zeroize` 1.9.2. `rustix` 1.1.7, `xkbcommon` 0.9.0 and
+`wayland-client` 0.31.15 are there.
 
 **Service `icedtea-locker`**, a file per distribution, only `auth` and `account`:
 
@@ -235,9 +234,8 @@ account.
 It comes *after* the `Yes`, so that a directory service that does not answer keeps nobody
 out. The locker is gone by then. So before it sends `Yes`, `--ask` takes itself out of the
 locker's process group (`setpgid`) and its `PR_SET_PDEATHSIG` back, and sets `alarm(2)`: it
-has 2 s for both calls. *The daemon has to change for this*: whatever a locker leaves behind
-becomes its child, as it is a subreaper, and it ends those as well (`flow.rs`,
-`end_adopted`). After an unlock they get 3 s first, or until the next lock.
+has 2 s for both calls. The daemon becomes its parent then, as it is a subreaper, and lets it
+finish: after an unlock it ends the group of the locker alone.
 
 **Answers shown:**
 
@@ -255,12 +253,14 @@ the compositor's: Ctrl+Alt+Delete.
 
 ## The password in memory
 
-- *One buffer* of 512 bytes (`PAM_MAX_RESP_SIZE`), made once, on a page of its own:
-  `mlock`, `MADV_DONTDUMP`, `MADV_WIPEONFORK`. It never grows, so nothing is copied to
-  grow it. If `mlock` fails, a warning, and it goes on. When it is full, further
-  characters are refused, and the field says so.
+- *Two buffers* of 512 bytes (`PAM_MAX_RESP_SIZE`), made once, each on a page of its own:
+  what is being typed, and what waits for PAM to ask for it. `mlock`, `MADV_DONTDUMP`,
+  `MADV_WIPEONFORK`. They never grow, so nothing is copied to grow them. If
+  `mlock` fails, a warning, and it goes on. When one is full, further characters are
+  refused, and the field says so.
 - A key goes from the Wayland event through xkbcommon into the buffer in the same call:
-  no queue, no message type, no `String`. It is sent from the buffer by `sendmsg`.
+  no queue, no message type, no `String` (but for the few Compose sequences that make several
+  characters, whose text is cleared as well). It is sent from the buffer by `sendmsg`.
 - *Cleared* (`zeroize`) when sent, on Esc and Ctrl+U, 30 s after the last key, before
   exit, and if the computer slept (`CLOCK_BOOTTIME` ran ahead of `CLOCK_MONOTONIC`). The
   state of a dead key or Compose sequence, which has a part of it, is reset with it.
@@ -376,7 +376,7 @@ They are to be there before this locker becomes the default. The key that turns 
 is passed on, once something turns screens off.
 
 The session daemon sets `ICEDTEA_LOCKED=1` if the session is locked as it starts a locker,
-gives what a locker leaves behind its 3 s after an unlock, and makes the check above.
+and makes the check above.
 
 ## Tests
 
@@ -440,9 +440,11 @@ as `locker_command`.
 
 1. Compositor and `wlr`: input, pictures and sleep while locked. Useful for swaylock at once.
 2. `--ask` with its protocol and tests.
-3. The locker: lock, keys, field, plain look. From here on it can be used.
+3. The locker: lock, keys, field, plain look, and `ICEDTEA_LOCKED` from the daemon. From here
+   on it can be used, by whoever writes the PAM file and sets `locker_command`.
 4. Text, clock, `--look`, wallpaper, outputs and scale.
-5. PAM files, default, texts, packages, VM.
+5. PAM files, whether there is a locker, the check at the start and its notice, default,
+   texts, packages, VM.
 
 A security review of the code after step 3, and of the whole before step 5 is merged.
 
