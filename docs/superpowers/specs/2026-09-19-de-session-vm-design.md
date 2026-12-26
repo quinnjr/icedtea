@@ -553,9 +553,36 @@ runtime directory itself, and not only a socket of its own in it. A sandbox that
 security context counts as no sandbox at all.
 
 A sandboxed app is refused the lock and nothing else. It finds the same protocols as
-any other client, also those to take pictures of the screen, to read the clipboard, to
-type and point, to draw over everything, and to arrange the outputs: `wlr` offers no
-filter for them yet.
+any other client, see the table.
+
+*What programs can do while it is locked.* "Any" is each program of the user's outside of
+a sandbox. A gap is what is so today and is to change with `wlr`, as the compositor learns
+neither whose a key is nor who asks. `compositor/tests/locked_input.rs` has a test for each
+row, and those of the gaps are ignored until then.
+
+| | Any program | Sandboxed app | Today |
+|---|---|---|---|
+| Virtual keyboard and pointer | nothing: not the seat's keyboard, and no key, button, keymap or modifier counts. The locker's own socket is exempt, for an on-screen keyboard of a locker's | not offered | **gap**: they type at the lock screen, change its keymap, bring up the way out, and count as the user being there |
+| Input method | gets no key, and is not told of a field of the lock screen, nor writes in it | not offered | gets no key. **Gap**: it writes in a text field of the locker's |
+| `zwlr_screencopy` | the lock screen as it is seen, for remote desktops and screen recorders, and never the desktop | not offered | as it should be, and **gap** for sandboxed ones |
+| `ext_image_copy_capture`, `zwlr_export_dmabuf`, `zwlr`/`ext_foreign_toplevel`, `ext_transient_seat` | not offered at all, locked or not. A test names every global, so that whoever adds one decides on it here | | so |
+| `zwlr_data_control` (clipboard) | goes on: a clipboard manager had it before | not offered | **gap** for sandboxed ones |
+| `zwlr_output_power`, `zwlr_output_manager`, `zwlr_gamma_control`, `zwlr_layer_shell` | go on, for whoever turns off the screen or colours it by the time of the day. A layer is not shown and gets no key | not offered | **gap** for sandboxed ones |
+| Touch | there is no protocol to inject it | | so |
+| Bus: windows, workspaces, `SpawnApp`, `OpenSettings`, `GetState` | go on: they are for the user's own programs, which could end each other just as well. Nothing shows, takes the keys or unlocks. Titles are told to who could read them before | a sandbox that filters the bus does not offer it | so |
+| Focus by `xdg_activation` or X11, pointer constraints, drags | ignored | ignored | so |
+
+To type at the lock screen from another computer is therefore over with that change, and
+`loginctl unlock-session` over SSH is not a way around it. Who needs it takes a locker that
+brings its own.
+
+*Sleep.* From when logind announces sleep until it says that it is over, nobody unlocks: the
+session was reported locked, the machine may be off at any moment, and would wake up open.
+`wlr` leaves no say in an unlock, so the compositor goes on as after a locker that died,
+paints nothing, and takes the lock itself. A locker started after that, or after waking up,
+takes over as ever. This is so only if the compositor would lock before sleep itself: who
+has no `locker_command`, and has locked by hand, could not get in again. It ends when logind
+or the system bus is gone, and after a minute awake.
 
 *A display that does not show the lock.* As long as one that is on has not shown a
 frame without the desktop, the session does not count as locked for anyone who asks,

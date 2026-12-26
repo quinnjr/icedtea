@@ -1138,6 +1138,10 @@ struct ClientState {
     /// an actual key press/release delivered to this client, which is exactly
     /// what M4.4's lock-isolation test needs to observe.
     key_events: u32,
+    /// How many `wl_keyboard.keymap` events have arrived.
+    keymaps: u32,
+    /// How many `wl_keyboard.modifiers` events have arrived.
+    modifiers: u32,
     /// The surface that has the keyboard, from `wl_keyboard.enter`/`leave`.
     keyboard_focus: Option<wl_surface::WlSurface>,
     /// What this client's own clipboard data source answers `send` with. The
@@ -2145,6 +2149,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
         // `enter` (on focus) is the one this harness relies on. The `keymap`
         // event's fd is dropped with the event.
         match event {
+            wl_keyboard::Event::Keymap { .. } => state.keymaps += 1,
+            wl_keyboard::Event::Modifiers { .. } => state.modifiers += 1,
             wl_keyboard::Event::Enter {
                 serial, surface, ..
             } => {
@@ -5833,6 +5839,32 @@ impl SessionLockClient {
         self.state.key_events
     }
 
+    /// Have a text field on the lock screen, as one made with a toolkit has.
+    pub fn take_text(&mut self) {
+        let manager = self.state.text_input_manager.as_ref();
+        let manager = manager.expect("no zwp_text_input_manager_v3");
+        let seat = self.state.seat.as_ref().expect("no wl_seat");
+        let field = manager.get_text_input(seat, &self.qh, ());
+        self.state.text_input = Some(field.clone());
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+        field.enable();
+        field.commit();
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// What an input method has put into that field, after one roundtrip.
+    pub fn texts(&mut self) -> &[String] {
+        let _ = self.queue.roundtrip(&mut self.state);
+        &self.state.text_input_commit_strings
+    }
+
+    /// How often this client was told of a keymap to read its keys by, and of
+    /// modifiers, ever, after one roundtrip.
+    pub fn keymaps_and_modifiers(&mut self) -> (u32, u32) {
+        let _ = self.queue.roundtrip(&mut self.state);
+        (self.state.keymaps, self.state.modifiers)
+    }
+
     /// How many `wl_pointer.button` events this client has received, ever,
     /// after one roundtrip.
     pub fn pointer_buttons(&mut self) -> usize {
@@ -6315,6 +6347,16 @@ impl IdleNotifyClient {
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    /// Whether `resumed` arrives within so many milliseconds.
+    pub fn resumed_within(&mut self, ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while !self.state.idle_resumed && Instant::now() < deadline {
+            let _ = self.queue.roundtrip(&mut self.state);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.state.idle_resumed
     }
 
     /// Pump for up to `ms` and report whether `idled` fired during that
