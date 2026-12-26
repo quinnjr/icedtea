@@ -28,8 +28,6 @@ use icedtea_contract::SeqEvent;
 
 use state::State;
 
-pub use icedtea_registry_schema::appearance::DEFAULT_WALLPAPER_PATH;
-
 const CANNOT_LOCK: &str = "locking the session again after a crash";
 
 /// How long the screen stays black for the settings.
@@ -97,27 +95,6 @@ fn concerns_us(changes: &[(String, bool)]) -> bool {
 fn cannot_lock(err: std::io::Error) -> wlr::Error {
     tracing::error!(%err, "{CANNOT_LOCK}");
     wlr::Error::Operation(CANNOT_LOCK)
-}
-
-/// Resolve which wallpaper to show: the configured path if set, else the
-/// `ICEDTEA_DEFAULT_WALLPAPER` override, else the installed default when it
-/// exists, else none (today's flat background).
-///
-/// A fresh install has `Appearance.wallpaper == None`; without this the
-/// desktop is a bare colour until someone opens settings and picks an image.
-///
-/// `pub(crate)` so the live-reload path resolves the same fallback the boot
-/// path does: clearing the configured wallpaper back to `None` must land on
-/// the installed default, not a flat background.
-pub(crate) fn resolve_wallpaper(
-    configured: Option<&str>,
-    env_override: Option<&std::ffi::OsStr>,
-    installed: &std::path::Path,
-) -> Option<String> {
-    if let Some(path) = configured {
-        return Some(path.to_string());
-    }
-    icedtea_registry_schema::appearance::default_wallpaper_of(env_override, installed)
 }
 
 /// Boot and run the compositor.
@@ -420,12 +397,8 @@ pub fn run() -> wlr::Result<()> {
         dbus::spawn_service(dbus_events_rx, cmd_tx, dbus_quit, cmd_wake_write);
     dbus::open_locker_socket(&dbus_conn);
 
-    let wallpaper_path = resolve_wallpaper(
-        state.config.appearance.wallpaper.as_deref(),
-        std::env::var_os("ICEDTEA_DEFAULT_WALLPAPER").as_deref(),
-        std::path::Path::new(DEFAULT_WALLPAPER_PATH),
-    );
-    state.spawn_wallpaper(wallpaper_path);
+    // It is decoded once there is an output to be as large as.
+    state.want_wallpaper(state.config.appearance.shown_wallpaper());
 
     let ended = backend
         .run_all(&display, &mut state, &runtime, wlr::Until::Stop)
@@ -614,47 +587,5 @@ mod tests {
         assert!(changed(&[&display]), "the next hotplug goes by it");
         assert!(changed(&[&launch, appearance::WALLPAPER]));
         assert!(changed(&[]), "some may have been missed");
-    }
-
-    #[test]
-    fn wallpaper_resolution_prefers_config_then_env_then_installed() {
-        let dir = std::env::temp_dir().join(format!(
-            "icedtea-wall-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        let installed = dir.join("default.png");
-        std::fs::write(&installed, b"x").expect("asset");
-
-        assert_eq!(
-            super::resolve_wallpaper(
-                Some("/custom.png"),
-                Some(std::ffi::OsStr::new("/env.png")),
-                &installed
-            ),
-            Some("/custom.png".to_string()),
-            "a configured wallpaper always wins"
-        );
-        assert_eq!(
-            super::resolve_wallpaper(None, Some(std::ffi::OsStr::new("/env.png")), &installed),
-            Some("/env.png".to_string()),
-            "the env override beats the installed default"
-        );
-        assert_eq!(
-            super::resolve_wallpaper(None, None, &installed),
-            Some(installed.to_string_lossy().into_owned()),
-            "an existing installed default is used when config and env are unset"
-        );
-        assert_eq!(
-            super::resolve_wallpaper(None, None, &dir.join("missing.png")),
-            None,
-            "no installed default means no wallpaper (the flat background)"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
