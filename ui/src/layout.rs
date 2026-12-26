@@ -467,6 +467,9 @@ struct NodeCtx {
     /// minimums this floors the *content* box (see this module's own header),
     /// so a widget with padding ends up at least this big inside its chrome.
     size_floor: (f32, f32),
+    /// The widget's own margins (top, right, bottom, left; px), from `GtkWidget:margin-*`.
+    /// GTK has them besides the CSS margin, outside the border.
+    margin: [f32; 4],
     /// A ceiling on the node's own `(width, height)` in px (the content box,
     /// like [`NodeCtx::size_floor`] and the root's CSS floor), or
     /// `None` on an axis with none. Only the window root carries one: a
@@ -631,6 +634,7 @@ impl LayoutTree {
                     env: ResolveEnv::default(),
                     gap_floor: (0.0, 0.0),
                     size_floor: (0.0, 0.0),
+                    margin: [0.0; 4],
                     size_cap: (None, None),
                     folded: [0.0; 4],
                     displayed: true,
@@ -1206,6 +1210,19 @@ impl LayoutTree {
         self.write_taffy_style(id);
     }
 
+    /// Have `node` keep `margin` px (top, right, bottom, left) free around itself, besides its
+    /// CSS margin. What is not finite or below zero is none.
+    pub fn set_margin(&mut self, node: &Node, margin: [f32; 4]) {
+        let Some(&id) = self.ids.get(&node.opaque()) else {
+            tracing::debug!(node = %node.name(), "set_margin on an unsynced node");
+            return;
+        };
+        if let Some(ctx) = self.tree.get_node_context_mut(id) {
+            ctx.margin = margin.map(|px| finite(px).max(0.0));
+        }
+        self.write_taffy_style(id);
+    }
+
     /// Opt this tree's root into a width capped at the available width: the
     /// root is then exactly the surface's width, so content wider than it
     /// wraps or ellipsizes inside instead of widening the layout. For a
@@ -1526,7 +1543,18 @@ impl LayoutTree {
         let Some(ctx) = self.tree.get_node_context(id) else {
             return;
         };
-        let (node, style, container, child, env, gap_floor, size_floor, size_cap, displayed) = (
+        let (
+            node,
+            style,
+            container,
+            child,
+            env,
+            gap_floor,
+            size_floor,
+            margin,
+            size_cap,
+            displayed,
+        ) = (
             ctx.node.clone(),
             Rc::clone(&ctx.style),
             ctx.container,
@@ -1534,10 +1562,17 @@ impl LayoutTree {
             ctx.env,
             ctx.gap_floor,
             ctx.size_floor,
+            ctx.margin,
             ctx.size_cap,
             ctx.displayed,
         );
         let mut taffy_style = Self::box_model_style(&style, &env, gap_floor, size_floor);
+        taffy_style.margin = taffy::geometry::Rect {
+            top: plus_margin(taffy_style.margin.top, margin[0]),
+            right: plus_margin(taffy_style.margin.right, margin[1]),
+            bottom: plus_margin(taffy_style.margin.bottom, margin[2]),
+            left: plus_margin(taffy_style.margin.left, margin[3]),
+        };
         let mut folded = [0.0; 4];
         if let Some(w) = size_cap.0 {
             taffy_style.max_size.width = length(w);
