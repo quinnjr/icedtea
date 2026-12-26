@@ -4846,4 +4846,18 @@ mod tests {
         assert!(lines.len() > 1 && lines[0] != plain[0]);
         assert_eq!(lines[1], plain[1]);
     }
+
+    /// Each family is there once, and in the order it is shown in.
+    // Mutation checks: do not sort; do not drop what is there already.
+    #[cfg(feature = "fontconfig")]
+    #[test]
+    fn every_font_family_is_listed_once() {
+        let families = font_families();
+        assert!(!families.is_empty(), "every test needs a font");
+        let keys: Vec<_> = families
+            .iter()
+            .map(|name| (name.to_lowercase(), name))
+            .collect();
+        assert!(keys.is_sorted_by(|a, b| a < b), "{families:?}");
+    }
 }
