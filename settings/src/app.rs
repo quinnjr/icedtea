@@ -242,6 +242,16 @@ impl SettingsModel {
         format!("{own}{displays}")
     }
 
+    /// Say that no more. One of the two may have something else to say, which stays.
+    fn forget_fleeting(&mut self) {
+        if self.failures.is_empty() && self.status != APPLYING {
+            self.status.clear();
+        }
+        if pages::displays::is_success(&self.displays_status) {
+            self.displays_status.clear();
+        }
+    }
+
     /// Have what is only said for a while go away in time.
     fn let_it_rest(&mut self) -> Cmd<Msg> {
         let text = self.fleeting_text();
@@ -290,6 +300,10 @@ impl SettingsModel {
             if *what == Failure::Worker {
                 said.clone_from(&text);
             }
+        }
+        // That something went well says nothing of what is changed, whichever was first.
+        if self.is_pending() {
+            self.forget_fleeting();
         }
     }
 
@@ -849,13 +863,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::SaidLongEnough(number) => {
             if m.fleeting.1 == number && !m.fleeting.0.is_empty() {
-                // One of them may have something else to say, which stays.
-                if m.failures.is_empty() && m.status != APPLYING {
-                    m.status.clear();
-                }
-                if pages::displays::is_success(&m.displays_status) {
-                    m.displays_status.clear();
-                }
+                m.forget_fleeting();
             }
             Cmd::None
         }
@@ -1038,8 +1046,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                         // The next one leaves out the same.
                         m.say(APPLYING);
                     } else if left.is_empty() {
-                        // What was edited since is not.
-                        m.say(if m.is_pending() { "" } else { done });
+                        m.say(done);
                     } else {
                         m.say("");
                         m.fail(Failure::Left, format!("{done}, but for what is damaged"));
@@ -1077,11 +1084,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // An Apply causes it as well: that is not done yet, and what is wrong after
             // it still is.
             if m.applying.is_empty() {
-                // It may come late, and what was changed since is not applied.
-                m.mention(match m.is_pending() {
-                    true => "",
-                    false => "Compositor reloaded its configuration",
-                });
+                m.mention("Compositor reloaded its configuration");
             }
             Cmd::None
         }
@@ -1420,9 +1423,9 @@ fn is_edit(msg: &Msg) -> bool {
 /// state. Letting dirty win outright (what the GTK `update_footer` closure
 /// did, and what this used to copy) meant "Failed to save: …" — which
 /// deliberately leaves the model dirty — could never be displayed at all,
-/// nor "Applying…", nor the picker's cancelled/unavailable lines. So the
+/// nor "Applying…", nor that the picker is unavailable. So the
 /// status wins while it is fresh, and the user's next edit is what makes it
-/// stale. Exhaustive on purpose: a new `Msg` has to decide.
+/// stale. What is only said for a while never wins: `SettingsModel::settle` drops it. Exhaustive on purpose: a new `Msg` has to decide.
 fn clears_status(msg: &Msg) -> bool {
     match msg {
         Msg::BarPositionSelected(_)
@@ -1540,8 +1543,8 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 ///    this process that nothing clears;
 /// 3. why the controls are off: that a Revert reads, or that the saved settings are yet to come;
 /// 4. which shortcuts are why nothing can be applied;
-/// 5. what the app last said;
-/// 6. that there are unsaved changes;
+/// 5. what the app last said, which is nothing that went well while there are changes to apply;
+/// 6. that there are changes to apply, if nothing else is said of the displays that have some;
 /// 7. that any other worker is missing: without the file chooser all can be saved.
 ///
 /// So nothing that is only slow, or fine, hides what is wrong. That goes away once it works,
@@ -1582,7 +1585,7 @@ fn footer_texts(m: &SettingsModel) -> (String, String) {
         &conflict
     } else if !said.is_empty() {
         &said
-    } else if m.is_dirty() {
+    } else if m.is_dirty() || m.displays_status.is_empty() && pages::displays::can_revert(m) {
         UNSAVED
     } else {
         &m.worker_warning
@@ -1593,15 +1596,11 @@ fn footer_texts(m: &SettingsModel) -> (String, String) {
 /// What the bar says: [`footer_text`], after what there is to say of the displays.
 #[must_use]
 pub fn bar_text(m: &SettingsModel) -> String {
-    let (mut own, damage) = footer_texts(m);
+    let (own, damage) = footer_texts(m);
     if m.is_asked_to_close() {
         return sentences([CLOSING.to_string(), conflict_text(m)]);
     }
-    let displays = m.displays_status.clone();
-    if own.is_empty() && displays.is_empty() && pages::displays::can_revert(m) {
-        own = UNSAVED.to_string();
-    }
-    sentences([displays, own, damage])
+    sentences([m.displays_status.clone(), own, damage])
 }
 
 /// Whether the bar's Apply does anything.
@@ -3365,34 +3364,183 @@ pub(crate) mod tests {
         assert_eq!(m.status, "Compositor reloaded its configuration");
     }
 
-    /// What comes of an Apply may come after the next change, of which the bar tells then.
-    // Mutation checks: say either whatever there is; leave out the displays.
-    #[test]
-    fn a_late_answer_does_not_cover_what_is_changed_since() {
-        type Change = fn(&mut SettingsModel);
-        let edit: Change = |m| drop(update(m, Msg::BarHeightChanged(50.0)));
-        for change in [edit, edit_display] {
-            // The change is after both answers, between them, and before both.
-            for at in 0..3 {
-                let (mut m, _workers) = test_model();
-                update(&mut m, Msg::SnapGapChanged(3.0));
-                update(&mut m, Msg::Apply);
-                let applied = Msg::Applied {
-                    shipped: std::sync::Arc::new(m.model.working.clone()),
-                    result: Ok((ReloadOutcome::Reloaded, Vec::new())),
-                };
-                let mut answers = vec![applied, Msg::ConfigReloaded];
-                let late = answers.split_off(at);
-                for answer in answers {
-                    update(&mut m, answer);
-                }
-                change(&mut m);
-                for answer in late {
-                    update(&mut m, answer);
-                    assert_eq!(bar_text(&m), UNSAVED, "{at}");
-                }
-            }
+    /// Run what there is to run of `cmd`, if anything.
+    fn run_tasks(cmd: &Cmd<Msg>) {
+        match cmd {
+            Cmd::Task(task) => task(),
+            Cmd::Batch(cmds) => cmds.iter().for_each(run_tasks),
+            _ => {}
         }
+    }
+
+    /// Every way to change something: what is typed, dragged, or chosen in a list or by the keys.
+    fn changes(m: &SettingsModel, image: &std::path::Path) -> Vec<Vec<Msg>> {
+        use crate::model::CaptureMods;
+        use pages::displays::canvas::{CANVAS_H, CANVAS_W};
+        use xkbcommon::xkb::keysyms;
+        let accent = f64::from(0x0012_3456);
+        let none = CaptureMods::default();
+        let armed = || Msg::CaptureArmed("close".to_string());
+        let (left, right, y) = (CANVAS_W / 4.0, CANVAS_W - 8.0, CANVAS_H / 2.0);
+        let behavior = &m.model.working.behavior;
+        vec![
+            vec![Msg::ColorSchemeSelected(0)],
+            vec![Msg::BarPositionSelected(0)],
+            vec![Msg::BarHeightChanged(50.0)],
+            vec![Msg::BackgroundPicked(accent)],
+            vec![Msg::BackgroundPicked(accent), Msg::ForegroundPicked(accent)],
+            vec![Msg::AccentPicked(accent)],
+            vec![Msg::SnapGapChanged(77.0)],
+            vec![Msg::RaiseOnFocusToggled(!behavior.raise_on_focus)],
+            vec![Msg::HideBarOnFullscreenToggled(
+                !behavior.hide_bar_on_fullscreen,
+            )],
+            vec![Msg::SnapEnabledToggled(!behavior.snap_enabled)],
+            vec![Msg::TerminalEdited("another".to_string())],
+            vec![Msg::WallpaperEdited(image.display().to_string())],
+            vec![Msg::WallpaperChosen(image.to_path_buf())],
+            vec![Msg::WorkspaceRenamed(0, "another".to_string())],
+            vec![Msg::WorkspaceAdded],
+            vec![Msg::WorkspaceRemoved(0)],
+            vec![
+                armed(),
+                Msg::KeyCaptured {
+                    keysym: keysyms::KEY_F9,
+                    mods: none,
+                },
+            ],
+            vec![
+                armed(),
+                Msg::KeyCaptured {
+                    keysym: keysyms::KEY_Control_R,
+                    mods: none,
+                },
+                Msg::KeyReleased {
+                    keysym: keysyms::KEY_Control_R,
+                },
+            ],
+            vec![Msg::HeadDragBegan(left, y), Msg::HeadDragged(right, y)],
+            vec![Msg::HeadDragBegan(left, y), Msg::HeadDragEnded(right, y)],
+            vec![Msg::HeadPlaced(2)],
+            vec![Msg::HeadEnabledToggled(false)],
+            vec![Msg::ResolutionSelected(1)],
+            vec![Msg::RefreshSelected(1)],
+            vec![Msg::HeadScaleChanged(2.0)],
+            vec![Msg::TransformSelected(1)],
+        ]
+    }
+
+    /// The two displays that there are for [`changes`].
+    fn two_heads() -> Vec<Head> {
+        use pages::displays::fixtures::{head_with_modes, mode};
+        [("A", 0), ("B", 1920)]
+            .map(|(name, x)| {
+                let modes = vec![
+                    mode(1920, 1080, 60_000, true),
+                    mode(1920, 1080, 50_000, false),
+                    mode(800, 600, 60_000, false),
+                ];
+                head_with_modes(name, modes, x, 0, true)
+            })
+            .to_vec()
+    }
+
+    /// That something went well never covers that there are changes to apply, whichever is first,
+    /// whatever was changed and however. It is not back either once they are taken back. What is
+    /// wrong is said all the same.
+    // Mutation checks: do not have `settle` forget it; forget only the one of the settings, or of
+    // the displays; go by the settings only, or by the displays only; forget what is wrong.
+    #[test]
+    fn what_is_to_be_applied_is_said_after_any_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = a_real_image(dir.path(), "a.png");
+        let set_up = || {
+            let (mut m, workers) = test_model();
+            let heads = OutputsMsg::HeadsChanged(two_heads());
+            update(&mut m, Msg::Outputs(Arc::new(heads)));
+            (m, workers)
+        };
+        let applied = |m: &SettingsModel, outcome| Msg::Applied {
+            shipped: Arc::new(m.model.saved.clone()),
+            result: Ok((outcome, Vec::new())),
+        };
+        type Well<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
+        let successes: [Well; 6] = [
+            &|m| applied(m, ReloadOutcome::Reloaded),
+            &|m| applied(m, ReloadOutcome::CompositorAbsent),
+            &|_| Msg::ConfigReloaded,
+            &|_| Msg::WallpaperPickerCancelled,
+            &|_| Msg::WallpaperPickerEnded,
+            &|_| Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded)),
+        ];
+        let count = changes(&set_up().0, &image).len();
+        for at in 0..count {
+            let change = |m: &mut SettingsModel, workers: &TestWorkers| {
+                let all = changes(m, &image).swap_remove(at);
+                let what = format!("{all:?}");
+                for msg in all {
+                    run_tasks(&update(m, msg));
+                }
+                workers.settle(m);
+                assert!(m.is_pending(), "{what} changes nothing");
+                what
+            };
+            for (number, success) in successes.iter().enumerate() {
+                let (mut m, workers) = set_up();
+                let msg = success(&m);
+                let what = format!("success {number}");
+                update(&mut m, msg);
+                assert!(!["", UNSAVED].contains(&&*bar_text(&m)), "{what}");
+                let changed = change(&mut m, &workers);
+                assert_eq!(bar_text(&m), UNSAVED, "{what}, {changed}");
+                let msg = success(&m);
+                update(&mut m, msg);
+                assert_eq!(bar_text(&m), UNSAVED, "{changed}, {what}");
+
+                // As the displays are told anew by another program.
+                let mut heads = two_heads();
+                heads[1].y = 300;
+                let heads = OutputsMsg::HeadsChanged(heads);
+                update(&mut m, Msg::Outputs(Arc::new(heads)));
+                assert_eq!(bar_text(&m), UNSAVED, "{changed}, {what}");
+
+                run_tasks(&update(&mut m, Msg::RevertAll));
+                workers.settle(&mut m);
+                assert!(!m.is_pending(), "{changed}");
+                assert_eq!(bar_text(&m), "", "{what}, {changed}");
+            }
+
+            // What is wrong with the one stays with a change of the other.
+            let (mut m, workers) = set_up();
+            m.fail(Failure::Worker, "");
+            m.displays_status = pages::displays::STATUS_REJECTED.to_string();
+            let failure = super::worker_text(&m);
+            let changed = change(&mut m, &workers);
+            let wrong = match m.is_dirty() {
+                true => pages::displays::STATUS_REJECTED,
+                false => failure.as_str(),
+            };
+            assert!(bar_text(&m).contains(wrong), "{changed}: {}", bar_text(&m));
+            // So does that an Apply is under way.
+            let (mut m, workers) = set_up();
+            m.status = APPLYING.to_string();
+            m.displays_status = APPLYING.to_string();
+            m.displays_in_flight = true;
+            let changed = change(&mut m, &workers);
+            assert!(bar_text(&m).contains(APPLYING), "{changed}");
+        }
+    }
+
+    /// A worker that is missed only for the file chooser is said after what is to be applied, also
+    /// if that is a display.
+    // Mutation check: leave out the displays in `footer_texts`.
+    #[test]
+    fn a_display_to_apply_is_said_before_a_missing_chooser() {
+        let (mut m, _workers) = test_model();
+        m.worker_warning = "a worker is missing".to_string();
+        assert_eq!(bar_text(&m), "a worker is missing");
+        edit_display(&mut m);
+        assert_eq!(bar_text(&m), UNSAVED);
     }
 
     /// What was said before is over with a reload, but for what is wrong and for an Apply
