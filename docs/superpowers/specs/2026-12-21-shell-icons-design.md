@@ -392,8 +392,8 @@ order reversed. The B3 review loop is not interrupted for it.
   Settings backend of the portal (`color-scheme`, `accent-color`), and it sets
   GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita or was chosen
   in Settings (9). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
-  told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when the look is another one, and
-  whenever the shell gets to the bus, on threads of their own: nothing of ours
+  told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when
+  the look is another one, and whenever the shell gets to the bus, on threads of their own: nothing of ours
   waits for them, and a `gsettings` that does not end is ended. The portal
   finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
   gives to the user manager for as long as the session is there, and it starts
@@ -443,6 +443,13 @@ then nothing of it is touched, and all is as in 7.
   control characters; of names, themes and bytes so many are read and no more;
   what is no file is not opened, so a pipe holds up nothing. Settings looks on a
   thread of its own, one look at a time, whenever the page is opened.
+- **Where the pointers are.** libXcursor, libwayland-cursor and wlroots each
+  have a list of their own, without `$XDG_DATA_DIRS`. So the compositor sets
+  `XCURSOR_PATH` at its start, for itself and what it starts: the dirs of the
+  icons, then those of all three (`IconEnv::pointer_path`). `icedtea-wait
+  wayland-env` says the same to the user manager, for the services and what the
+  bus starts through it, until the session ends. One that the session has set
+  stays. Settings lists what is in that path.
 - **Light and dark.** `Arc-Dark` belongs to `Arc`, and to `Arc-Light`: the name
   with `dark` in it, wherever between the hyphens, that is otherwise the same.
   Who chooses the light one has the other in the dark mode, if it is for the
@@ -451,22 +458,33 @@ then nothing of it is touched, and all is as in 7.
   `cursor-size` and `font-name` of `org.gnome.desktop.interface`, which GTK 3
   and 4 follow at once under Wayland. libadwaita ignores `gtk-theme`. Only
   `~/.config/gtk-4.0/gtk.css` changes it, which is the user's and is left
-  alone. X11 programs would need an XSETTINGS manager, which there is none of.
+  alone. What the user had set there by themselves is kept in
+  `$XDG_STATE_HOME/icedtea/gsettings` before the first change, with what we set,
+  and is put back when the choice is taken back, also if the shell was not there
+  then. Where there was nothing, the key is reset. X11 programs would need an XSETTINGS manager, which there is none of.
   Flatpak programs hear of the names from the portal, by GTK's backend, but see
   only themes that are Flatpaks as well (`org.gtk.Gtk3theme.*`); the page says
-  so if there are such programs and the theme is not among those.
+  so if there are such programs and the theme is not among those, and names the
+  one that is wanted, which in the dark mode is the dark one.
 - **Icons.** The shell, Settings and the title bars take the chosen theme
   (`choose_theme`), before that of `settings.ini`, and tell their helpers by a
   variable. What a chosen theme lacks comes from Adwaita, as many have no
   symbolic icons.
 - **The pointer.** X11 programs read it from `RESOURCE_MANAGER` when they are
   started, and those that the compositor starts have `XCURSOR_THEME` as well.
+  With a size chosen they have `XCURSOR_SIZE` too, which is all that GLFW, SDL 2
+  and Qt 5 know under Wayland, if the scale is 1. At a larger one they do not,
+  as X11 programs need it times the scale and would take it before the resource:
+  those three then have 24, and the page says that some do.
   The compositor's own pointer, also that of programs that name a shape
   (`wp_cursor_shape_v1`), is the theme `default` at 24: `wlr` 0.20.42 has no way
   to change it. The page says so.
 - **Uninstalled.** A chosen theme that is not there is as good as none, and
-  stays chosen: it is back when it is installed again. In GNOME's settings only
-  a value that is ours is taken back.
+  stays chosen. GTK programs have it again soon after it is installed: the shell
+  watches the dirs (`shell/src/watch.rs`, inotify, so nothing wakes it
+  otherwise) and looks a few times more within the minute after, as the files of
+  a theme come after its dir. For the pointer of X11 programs it is the next
+  change or login. In GNOME's settings only a value that is ours is taken back.
 
 ## Testing
 

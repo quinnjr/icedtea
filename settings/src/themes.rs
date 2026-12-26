@@ -35,8 +35,9 @@ pub struct Found {
     /// Files with some icons of the icon theme.
     pub icons: Vec<PathBuf>,
     pub pointer: Option<DecodedPicture>,
-    /// Whether there are Flatpak programs, for which the GTK theme is not there.
-    pub is_missing_in_flatpak: bool,
+    /// The GTK theme that programs are told of, if there are Flatpak programs, for which it is not
+    /// there. In the dark mode it may be another than the chosen one.
+    pub missing_in_flatpak: Option<String>,
 }
 
 /// The answer to a [`Wanted`].
@@ -92,7 +93,7 @@ fn look_in(dirs: &ThemeDirs, flatpak: &[PathBuf], wanted: &Wanted) -> Found {
         colours: gtk.as_deref().and_then(|gtk| dirs.colours(gtk)),
         icons: icons.unwrap_or_default(),
         pointer,
-        is_missing_in_flatpak: gtk.is_some_and(|gtk| is_missing_in(flatpak, &gtk)),
+        missing_in_flatpak: gtk.filter(|gtk| is_missing_in(flatpak, gtk)),
     }
 }
 
@@ -126,7 +127,7 @@ mod tests {
     }
 
     /// The picture is of what programs get, and so of the dark theme in the dark mode.
-    // Mutation check: show that of the chosen one in both.
+    // Mutation checks: show that of the chosen one in both; say that Flatpak lacks that one.
     #[test]
     fn the_colours_are_those_of_the_mode() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -138,13 +139,19 @@ mod tests {
         }
         let dirs = ThemeDirs {
             gtk: vec![dir.path().to_owned()],
-            icons: Vec::new(),
+            ..ThemeDirs::default()
         };
         let of = |gtk, scheme| look_in(&dirs, &[], &wanted(gtk, scheme)).colours;
         let light = of(Some("Arc"), ColorScheme::Light).expect("colours");
         let dark = of(Some("Arc"), ColorScheme::Dark).expect("colours");
         assert_eq!((light.background, dark.background), ([255; 3], [0; 3]));
         assert_eq!(of(None, ColorScheme::Dark), None);
+        let flatpak = [dir.path().join("flatpak")];
+        write(flatpak[0].join("app/org.example.App/current"), "");
+        for (scheme, name) in [(ColorScheme::Light, "Arc"), (ColorScheme::Dark, "Arc-Dark")] {
+            let found = look_in(&dirs, &flatpak, &wanted(Some("Arc"), scheme));
+            assert_eq!(found.missing_in_flatpak.as_deref(), Some(name));
+        }
         assert_eq!(of(Some("Gone"), ColorScheme::Dark), None);
     }
 
