@@ -121,6 +121,7 @@ fn main() {
         .with_default_wallpaper(default_wallpaper())
         .with_outputs(pump.clone());
     model.page = page.unwrap_or(PageId::Appearance);
+    icedtea_ui::icons::choose_theme(model.model.saved.themes.icons.as_deref());
     let mut is_narrow = model.is_narrow;
     let mut app = App::new(model, update, view)
         .with_inbox(inbox)

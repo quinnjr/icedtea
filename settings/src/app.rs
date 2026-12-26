@@ -72,6 +72,7 @@ pub struct SettingsModel {
     preview_of: Option<String>,
     /// That picture once it is there, or why there is none.
     pub preview: Option<Result<icedtea_ui::widgets::picture::DecodedPicture, String>>,
+    themes: ThemesState,
     pub portal_available: bool,
     /// A file chooser is open. A second Browse click while one is up served
     /// a second, unprompted dialog once the first closed — the same latch
@@ -118,6 +119,17 @@ pub struct SettingsModel {
     pub outputs: Option<crate::outputs::pump::OutputsPump>,
     /// Worker senders, so `update` can `Cmd::Task` onto them.
     pub workers: crate::ipc::WorkerHandles,
+}
+
+/// What is known of the themes that are installed.
+#[derive(Default)]
+struct ThemesState {
+    /// How often their page was opened, and whether it is.
+    visits: u64,
+    is_open: bool,
+    /// What is being looked for. One at a time: it may never come back.
+    asked: Option<crate::themes::Wanted>,
+    answer: Option<crate::themes::Answer>,
 }
 
 /// What is to be of a window that the user wants closed though something is not applied.
@@ -379,6 +391,7 @@ impl SettingsModel {
             default_wallpaper: None,
             preview_of,
             preview: None,
+            themes: ThemesState::default(),
             closing: Closing::No,
             closings: 0,
             is_active: false,
@@ -554,6 +567,46 @@ impl SettingsModel {
         Cmd::Task(Rc::new(move || workers.preview_wallpaper(path.clone())))
     }
 
+    /// What was found of the themes last, and whether that is of those that are chosen now.
+    #[must_use]
+    pub fn themes_found(&self) -> (Option<&crate::themes::Found>, bool) {
+        let answer = self.themes.answer.as_ref();
+        let is_current = answer.is_some_and(|answer| answer.wanted == self.themes_wanted());
+        (answer.map(|answer| &*answer.found), is_current)
+    }
+
+    fn themes_wanted(&self) -> crate::themes::Wanted {
+        let working = &self.model.working;
+        crate::themes::Wanted {
+            // The size of the font shows in no picture.
+            themes: icedtea_registry_schema::Themes {
+                font: None,
+                font_size: 0,
+                ..working.themes.clone()
+            },
+            scheme: working.appearance.color_scheme,
+            visit: self.themes.visits,
+        }
+    }
+
+    /// Have the themes looked for while their page is open: each time that it is, and for a
+    /// picture of what is chosen there.
+    fn find_themes(&mut self) -> Cmd<Msg> {
+        let was_open = std::mem::replace(&mut self.themes.is_open, self.page == PageId::Themes);
+        if !self.themes.is_open {
+            return Cmd::None;
+        }
+        self.themes.visits += u64::from(!was_open);
+        let (_, is_current) = self.themes_found();
+        if is_current || self.themes.asked.is_some() {
+            return Cmd::None;
+        }
+        let wanted = self.themes_wanted();
+        self.themes.asked = Some(wanted.clone());
+        let workers = self.workers.clone();
+        Cmd::Task(Rc::new(move || workers.find_themes(wanted.clone())))
+    }
+
     /// Attach the outputs connection, if the window got one.
     #[must_use]
     pub fn with_outputs(mut self, pump: Option<crate::outputs::pump::OutputsPump>) -> Self {
@@ -695,6 +748,11 @@ pub enum Msg {
         path: String,
         result: Result<icedtea_ui::widgets::picture::DecodedPicture, String>,
     },
+
+    // --- Themes -----------------------------------------------------------
+    Themed(pages::themes::Edit),
+    /// What is installed, and what the chosen ones look like.
+    ThemesFound(crate::themes::Answer),
 
     // --- Workspaces (P3) --------------------------------------------------
     /// A workspace `Entry` changed, by row index.
@@ -1213,6 +1271,15 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             }
             Cmd::None
         }
+        Msg::Themed(edit) => {
+            pages::themes::edit(m, edit);
+            Cmd::None
+        }
+        Msg::ThemesFound(answer) => {
+            m.themes.asked = None;
+            m.themes.answer = Some(answer);
+            Cmd::None
+        }
         Msg::WallpaperBrowse => {
             if !m.portal_available {
                 m.fail(
@@ -1381,7 +1448,14 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         read => Cmd::Batch(vec![cmd, read]),
     };
     m.settle();
-    let more = [m.preview_wallpaper(), m.let_it_rest(), m.close()];
+    // As the rest of the desktop, which has it once it is applied.
+    icedtea_ui::icons::choose_theme(m.model.saved.themes.icons.as_deref());
+    let more = [
+        m.preview_wallpaper(),
+        m.find_themes(),
+        m.let_it_rest(),
+        m.close(),
+    ];
     let cmd = more.into_iter().fold(cmd, |cmd, more| match more {
         Cmd::None => cmd,
         more => Cmd::Batch(vec![cmd, more]),
@@ -1444,6 +1518,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::HideBarOnFullscreenToggled(_)
         | Msg::SnapEnabledToggled(_)
         | Msg::TerminalEdited(_)
+        | Msg::Themed(_)
         | Msg::WallpaperEdited(_)
         | Msg::WallpaperCleared
         | Msg::WallpaperChosen(_)
@@ -1465,6 +1540,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::CloseWaited(_)
         | Msg::Activated(_)
         | Msg::WallpaperPreviewed { .. }
+        | Msg::ThemesFound(_)
         | Msg::Apply
         | Msg::Revert
         | Msg::Applied { .. }
@@ -1536,6 +1612,18 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
         format!(
             "state appearance.bar_position {}",
             m.model.working.appearance.bar_position
+        ),
+        format!(
+            "state themes.gtk {}",
+            m.model.working.themes.gtk.as_deref().unwrap_or("none")
+        ),
+        format!(
+            "state themes.icons {}",
+            m.model.working.themes.icons.as_deref().unwrap_or("none")
+        ),
+        format!(
+            "state themes.cursor_size {}",
+            m.model.working.themes.cursor_size.unwrap_or(0)
         ),
     ]
 }
@@ -1644,6 +1732,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     let editable = |body: View<Msg>| body.sensitive(m.can_edit());
     let pages = stack([
         page(PageId::Appearance, editable(pages::appearance::view(m))),
+        page(PageId::Themes, editable(pages::themes::view(m))),
         page(PageId::Behavior, editable(pages::behavior::view(m))),
         page(PageId::Workspaces, editable(pages::workspaces::view(m))),
         page(PageId::Keybindings, editable(pages::keybindings::view(m))),
@@ -1838,6 +1927,10 @@ pub(crate) mod tests {
                         let result = crate::wallpaper::preview(std::path::Path::new(&path));
                         Msg::WallpaperPreviewed { path, result }
                     }
+                    crate::ipc::fs::FsRequest::FindThemes { wanted } => {
+                        let found = crate::themes::look(&wanted).into();
+                        Msg::ThemesFound(crate::themes::Answer { wanted, found })
+                    }
                     crate::ipc::fs::FsRequest::LoadConfig {
                         registry, number, ..
                     } => {
@@ -1879,6 +1972,7 @@ pub(crate) mod tests {
             default_wallpaper: None,
             preview_of: None,
             preview: None,
+            themes: super::ThemesState::default(),
             closing: super::Closing::No,
             closings: 0,
             is_active: true,
@@ -2021,7 +2115,7 @@ pub(crate) mod tests {
     fn selecting_a_page_moves_the_model_and_cancels_a_capture() {
         let (mut m, _dir, _workers) = model();
         m.capturing = Some("close".to_string());
-        update(&mut m, Msg::PageSelected(2));
+        update(&mut m, Msg::PageSelected(PageId::Workspaces.index()));
         assert_eq!(m.page, PageId::Workspaces);
         assert_eq!(m.capturing, None, "a page switch cancels an armed capture");
     }
@@ -3369,7 +3463,7 @@ pub(crate) mod tests {
     }
 
     /// Run what there is to run of `cmd`, if anything.
-    fn run_tasks(cmd: &Cmd<Msg>) {
+    pub(crate) fn run_tasks(cmd: &Cmd<Msg>) {
         match cmd {
             Cmd::Task(task) => task(),
             Cmd::Batch(cmds) => cmds.iter().for_each(run_tasks),
@@ -3381,10 +3475,12 @@ pub(crate) mod tests {
     fn changes(m: &SettingsModel, image: &std::path::Path) -> Vec<Vec<Msg>> {
         use crate::model::CaptureMods;
         use pages::displays::canvas::{CANVAS_H, CANVAS_W};
+        use pages::themes::Edit;
         use xkbcommon::xkb::keysyms;
         let accent = f64::from(0x0012_3456);
         let none = CaptureMods::default();
         let armed = || Msg::CaptureArmed("close".to_string());
+        let another = || Some("another".to_string());
         let (left, right, y) = (CANVAS_W / 4.0, CANVAS_W - 8.0, CANVAS_H / 2.0);
         let behavior = &m.model.working.behavior;
         vec![
@@ -3401,6 +3497,12 @@ pub(crate) mod tests {
             )],
             vec![Msg::SnapEnabledToggled(!behavior.snap_enabled)],
             vec![Msg::TerminalEdited("another".to_string())],
+            vec![Msg::Themed(Edit::Gtk(another()))],
+            vec![Msg::Themed(Edit::Icons(another()))],
+            vec![Msg::Themed(Edit::Cursor(another()))],
+            vec![Msg::Themed(Edit::CursorSize(Some(32)))],
+            vec![Msg::Themed(Edit::Font(another()))],
+            vec![Msg::Themed(Edit::FontSize(20.0))],
             vec![Msg::WallpaperEdited(image.display().to_string())],
             vec![Msg::WallpaperChosen(image.to_path_buf())],
             vec![Msg::WorkspaceRenamed(0, "another".to_string())],
@@ -3900,7 +4002,7 @@ pub(crate) mod tests {
         ] {
             let (mut m, _workers) = test_model();
             m.displays_status = status.to_string();
-            update(&mut m, Msg::PageSelected(2));
+            update(&mut m, Msg::PageSelected(PageId::Workspaces.index()));
             assert_eq!(bar_text(&m), if stays { status } else { "" });
         }
     }

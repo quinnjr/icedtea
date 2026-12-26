@@ -23,6 +23,8 @@ pub enum FsRequest {
     ValidateWallpaper { text: String },
     /// Make the small picture of the wallpaper. Answered with [`Msg::WallpaperPreviewed`].
     PreviewWallpaper { path: String },
+    /// Look for the themes that are installed. Answered with [`Msg::ThemesFound`].
+    FindThemes { wanted: crate::themes::Wanted },
     /// Read the registry back. Answered with [`Msg::ConfigLoaded`], which has the same number,
     /// and only once it works if this `insists`.
     LoadConfig {
@@ -59,6 +61,10 @@ pub fn spawn(
                         preview(path, tx.clone());
                         continue;
                     }
+                    FsRequest::FindThemes { wanted } => {
+                        find_themes(wanted, tx.clone());
+                        continue;
+                    }
                     FsRequest::LoadConfig {
                         registry,
                         number,
@@ -91,6 +97,19 @@ fn preview(path: String, tx: InboxSender<Msg>) {
         let (path, tx) = failed;
         let result = Err(err.to_string());
         let _ = tx.send(Msg::WallpaperPreviewed { path, result });
+    }
+}
+
+/// On a thread of its own too, as they may be on such a disk.
+fn find_themes(wanted: crate::themes::Wanted, tx: InboxSender<Msg>) {
+    let work = move || {
+        let found = crate::themes::look(&wanted).into();
+        let answer = crate::themes::Answer { wanted, found };
+        let _ = tx.send(Msg::ThemesFound(answer));
+    };
+    let thread = std::thread::Builder::new().name("settings-themes".to_string());
+    if let Err(err) = thread.spawn(work) {
+        tracing::warn!(%err, "nobody looks for the themes that are installed");
     }
 }
 

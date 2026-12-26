@@ -1,0 +1,674 @@
+//! The page called Themes: what programs that are not ours look like, and the icons and the
+//! pointer of all. Each list has what is installed, after what there is without a choice.
+//!
+//! It says what a choice reaches, as that is not everything: see [`REACHES`].
+
+use icedtea_registry_schema::ColorScheme;
+use icedtea_registry_schema::themes::{CURSOR_SIZES, DEFAULT_CURSOR_SIZE, FONT_SIZES};
+use icedtea_ui::css::value::Rgba;
+use icedtea_ui::icons::installed::{Colours, GtkTheme, Named};
+use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::paint::fill_paint;
+use icedtea_ui::view::View;
+use icedtea_ui::view::builders::{self as w, BoxExt, DrawingAreaExt, DropDownExt, SpinButtonExt};
+use icedtea_ui::widgets::image::{ImageExt, image_named};
+use icedtea_ui::widgets::picture::picture_sized;
+use icedtea_ui::widgets::types::Orientation;
+
+use crate::app::{Msg, SettingsModel};
+use crate::pages::{body, column, group, row, text};
+use crate::themes::{Found, ICON_PX};
+
+/// What a choice of the theme and the font reaches.
+pub const REACHES: &str = "Programs made with GTK 3 or GTK 4 follow the theme. Those made with \
+                           libadwaita, as most of GNOME's, have a look of their own and take only \
+                           the font and the icons. Programs that run under X11 take none of this.";
+
+/// What there is to say where no GTK theme is installed.
+const NONE_INSTALLED: &str = "No others are installed. They go in ~/.local/share/themes, or come \
+                              as packages of your distribution";
+
+/// The same of the pointer.
+pub const POINTER_REACHES: &str = "The pointer changes in programs that draw it themselves. Those \
+                                   that run may need to be started again. Over the desktop, and \
+                                   in programs that leave it to the desktop, it stays the usual \
+                                   one.";
+
+/// The sizes of the pointer that are listed.
+const SIZES: [u32; 5] = [24, 32, 48, 64, 96];
+
+/// The longest name in a list, and one with more after it, in digits: the smallest window has room
+/// for no more, and a list is as wide as its longest line.
+const LONGEST: f32 = 28.0;
+const LONGEST_BEFORE: f32 = 16.0;
+
+/// How large the picture of a GTK theme is, in px.
+const PICTURE: (i32, i32) = (150, 56);
+
+/// A change on this page. It has what was chosen, and not its place in a list, which may be
+/// another by now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    Gtk(Option<String>),
+    Icons(Option<String>),
+    Cursor(Option<String>),
+    CursorSize(Option<u32>),
+    Font(Option<String>),
+    FontSize(f64),
+}
+
+/// Fold `edit` into the settings.
+pub fn edit(m: &mut SettingsModel, edit: Edit) {
+    let themes = &mut m.model.working.themes;
+    match edit {
+        Edit::Gtk(name) => themes.gtk = name,
+        Edit::Icons(name) => themes.icons = name,
+        Edit::Cursor(name) => themes.cursor = name,
+        Edit::CursorSize(size) => {
+            let (least, most) = CURSOR_SIZES.into_inner();
+            themes.cursor_size = size.map(|size| size.clamp(least, most));
+        }
+        Edit::Font(name) => themes.font = name,
+        Edit::FontSize(size) => {
+            let (least, most) = FONT_SIZES.into_inner();
+            // Not a number is the least, as a cast makes it 0.
+            themes.font_size = (size.round() as u32).clamp(least, most);
+        }
+    }
+}
+
+/// `text`, cut to the room that `longest` digits take. How wide it is, is only guessed.
+fn short(text: &str, longest: f32) -> String {
+    let mut width = 0.0;
+    let is_in = |c: &char| {
+        width += match c {
+            '@' | '%' | 'm' | 'w' | 'A'..='Z' => 1.7,
+            ' '..='~' => 1.0,
+            _ => 2.0,
+        };
+        width <= longest
+    };
+    let kept: String = text.chars().take_while(is_in).collect();
+    match kept.len() == text.len() {
+        true => kept,
+        false => format!("{}…", kept.trim_end()),
+    }
+}
+
+/// A list with `usual`, which is no choice, and then `all`, each a value and what it is called.
+/// What is chosen is listed though it is not there, after which it says so once that `is_known`.
+fn list(
+    id: &str,
+    usual: &str,
+    mut all: Vec<(String, String)>,
+    chosen: Option<&str>,
+    is_known: bool,
+    edit: fn(Option<String>) -> Edit,
+) -> View<Msg> {
+    if let Some(chosen) = chosen.filter(|chosen| all.iter().all(|(value, _)| value != chosen)) {
+        let name = match is_known {
+            true => format!("{} (not installed)", short(chosen, LONGEST_BEFORE)),
+            false => short(chosen, LONGEST),
+        };
+        all.push((chosen.to_string(), name));
+    }
+    let at = all.iter().position(|(value, _)| Some(&**value) == chosen);
+    let (values, names): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    let names: Vec<&str> = [usual]
+        .into_iter()
+        .chain(names.iter().map(|it| &**it))
+        .collect();
+    w::drop_down(&names)
+        .selected(at.map_or(0, |at| at + 1))
+        .id(id)
+        .halign(Align::Start)
+        .on_selected(move |index| {
+            let value = index.checked_sub(1).and_then(|at| values.get(at));
+            Msg::Themed(edit(value.cloned()))
+        })
+}
+
+/// What the GTK themes are called. One with a dark one for the dark mode is both.
+fn gtk_names(all: &[GtkTheme]) -> Vec<(String, String)> {
+    let of = |theme: &GtkTheme| {
+        let name = match theme.dark_one(all) {
+            Some(_) => format!("{}, light and dark", short(&theme.name, LONGEST_BEFORE)),
+            None => short(&theme.name, LONGEST),
+        };
+        (theme.name.clone(), name)
+    };
+    all.iter().map(of).collect()
+}
+
+/// What the others are called: by what they say, and by their dirs where two say the same.
+fn names(all: &[Named]) -> Vec<(String, String)> {
+    let of = |theme: &Named| {
+        let is_same = |other: &&Named| other.title == theme.title;
+        let title = match all.iter().filter(is_same).count() {
+            0 | 1 => &theme.title,
+            _ => &theme.name,
+        };
+        (theme.name.clone(), short(title, LONGEST))
+    };
+    all.iter().map(of).collect()
+}
+
+/// What there is to say of the GTK theme that is chosen.
+fn gtk_note(m: &SettingsModel, found: Option<&Found>) -> String {
+    let Some(found) = found else {
+        return String::new();
+    };
+    let all = &found.installed.gtk;
+    let Some(chosen) = &m.model.working.themes.gtk else {
+        return match all.is_empty() {
+            true => NONE_INSTALLED.to_string(),
+            false => "Adwaita, light or dark as the mode is".to_string(),
+        };
+    };
+    let Some(theme) = all.iter().find(|theme| theme.name == *chosen) else {
+        return "It is gone, so programs have Adwaita".to_string();
+    };
+    let mode = match theme.dark_one(all) {
+        Some(dark) => format!("{} in the dark mode", dark.name),
+        None => "The same in both modes".to_string(),
+    };
+    let only = match (theme.gtk3, theme.gtk4) {
+        (true, true) => "",
+        (true, false) => ". Only for GTK 3: GTK 4 programs have their usual look",
+        (false, _) => ". Only for GTK 4: GTK 3 programs have their usual look",
+    };
+    format!("{mode}{only}")
+}
+
+/// The colours of GTK's own theme.
+fn own_colours(scheme: ColorScheme) -> Colours {
+    match scheme {
+        ColorScheme::Light => Colours {
+            background: [0xf6, 0xf5, 0xf4],
+            text: [0x2e, 0x34, 0x36],
+            view: [0xff; 3],
+            accent: [0x35, 0x84, 0xe4],
+        },
+        ColorScheme::Dark => Colours {
+            background: [0x35, 0x35, 0x35],
+            text: [0xee, 0xee, 0xec],
+            view: [0x2d, 0x2d, 0x2d],
+            accent: [0x15, 0x53, 0x9e],
+        },
+    }
+}
+
+/// A small window in `colours`: a title bar, a list with one row chosen, and a button.
+fn gtk_picture(colours: Colours) -> View<Msg> {
+    let Colours {
+        background,
+        text,
+        view,
+        accent,
+    } = colours;
+    let paint = |colour: [u8; 3]| {
+        let [r, g, b] = colour.map(|channel| f32::from(channel) / 255.0);
+        fill_paint(Rgba { r, g, b, a: 1.0 })
+    };
+    let (width, height) = PICTURE;
+    // In px from the top left corner, and the last three in the list.
+    let parts = [
+        ((0.0, 0.0, width as f32, height as f32), text),
+        (
+            (1.0, 1.0, width as f32 - 2.0, height as f32 - 2.0),
+            background,
+        ),
+        ((54.0, 6.0, 42.0, 4.0), text),
+        ((8.0, 16.0, 84.0, 33.0), view),
+        ((8.0, 16.0, 84.0, 11.0), accent),
+        ((14.0, 32.0, 50.0, 3.0), text),
+        ((14.0, 41.0, 36.0, 3.0), text),
+        ((102.0, 36.0, 40.0, 13.0), accent),
+    ];
+    w::drawing_area(move |canvas, rect, _cx| {
+        for ((x, y, width, height), colour) in parts {
+            let part = Rect::new(rect.x + x, rect.y + y, width, height);
+            canvas.draw_rect(&part.to_skia(), &paint(colour));
+        }
+    })
+    .content_width(width)
+    .content_height(height)
+    .halign(Align::Start)
+    .id("themes_gtk_picture")
+}
+
+/// `control` over the picture of what is chosen in it, if there is one.
+fn pictured(name: &str, control: View<Msg>, picture: Option<View<Msg>>) -> View<Msg> {
+    let control = control.accessible_name(name);
+    column([control].into_iter().chain(picture)).spacing(8)
+}
+
+/// The page called Themes. While another is shown there is nothing in it: the lists may be long.
+#[must_use]
+pub fn view(m: &SettingsModel) -> View<Msg> {
+    let page = body(
+        "Themes",
+        match m.page {
+            crate::pages::PageId::Themes => groups(m),
+            _ => Vec::new(),
+        },
+    );
+    page.id("themes")
+}
+
+fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
+    let themes = &m.model.working.themes;
+    let (found, is_current) = m.themes_found();
+    let is_known = found.is_some();
+    let current = found.filter(|_| is_current);
+    let of = |all: fn(&Found) -> Vec<(String, String)>| found.map(all).unwrap_or_default();
+
+    let gtk = list(
+        "themes_gtk",
+        "Follow the mode",
+        of(|found| gtk_names(&found.installed.gtk)),
+        themes.gtk.as_deref(),
+        is_known,
+        Edit::Gtk,
+    );
+    let colours = match themes.gtk {
+        None => Some(own_colours(m.model.working.appearance.color_scheme)),
+        Some(_) => current.and_then(|found| found.colours),
+    };
+    let gtk = pictured("GTK theme", gtk, colours.map(gtk_picture));
+    let font = list(
+        "themes_font",
+        "Default",
+        of(|found| {
+            found
+                .fonts
+                .iter()
+                .map(|font| (font.clone(), short(font, LONGEST)))
+                .collect()
+        }),
+        themes.font.as_deref(),
+        is_known,
+        Edit::Font,
+    );
+    let (least, most) = FONT_SIZES.into_inner();
+    let font_size = w::spin_button(f64::from(themes.font_size), least.into(), most.into())
+        .step(1.0)
+        .id("themes_font_size")
+        .sensitive(themes.font.is_some())
+        .on_value_changed(|size| Msg::Themed(Edit::FontSize(size)));
+    let mut reaches = vec![REACHES.to_string()];
+    if let (Some(gtk), true) = (
+        &themes.gtk,
+        current.is_some_and(|it| it.is_missing_in_flatpak),
+    ) {
+        reaches.push(format!(
+            "Flatpak programs can't see it. They need it as a Flatpak too: \
+             org.gtk.Gtk3theme.{}, if there is one.",
+            short(gtk, LONGEST)
+        ));
+    }
+    let reaches = text(&reaches.join(" ")).class("note").id("themes_reaches");
+    let programs = group(
+        "GTK programs",
+        [
+            row(m.is_narrow, "GTK theme", &gtk_note(m, found), gtk),
+            row(m.is_narrow, "Font", "", font),
+            row(
+                m.is_narrow,
+                "Font size",
+                "In points, of a font chosen here",
+                font_size,
+            ),
+            reaches.key("reaches"),
+        ],
+    );
+
+    let icons = list(
+        "themes_icons",
+        "Default",
+        of(|found| names(&found.installed.icons)),
+        themes.icons.as_deref(),
+        is_known,
+        Edit::Icons,
+    );
+    let samples = current
+        .filter(|found| !found.icons.is_empty())
+        .map(|found| {
+            let icons = found.icons.iter().enumerate().map(|(index, file)| {
+                let icon = image_named("image-missing").file(file);
+                icon.pixel_size(ICON_PX as i32).key(index)
+            });
+            let icons = w::box_(Orientation::Horizontal, icons).spacing(10);
+            icons.halign(Align::Start).id("themes_icons_picture")
+        });
+    let icons = pictured("Icon theme", icons, samples);
+    let icons = row(
+        m.is_narrow,
+        "Icon theme",
+        "Of the desktop and of programs",
+        icons,
+    );
+
+    let cursor = list(
+        "themes_cursor",
+        "Default",
+        of(|found| names(&found.installed.cursors)),
+        themes.cursor.as_deref(),
+        is_known,
+        Edit::Cursor,
+    );
+    let size = themes.cursor_size.unwrap_or(DEFAULT_CURSOR_SIZE);
+    let picture = current
+        .and_then(|found| found.pointer.as_ref())
+        .map(|pointer| {
+            // It is no larger than it was drawn, as it would not be on the screen.
+            let side = i32::try_from(size.max(DEFAULT_CURSOR_SIZE)).unwrap_or(i32::MAX);
+            let picture = picture_sized(pointer, side, side);
+            picture.halign(Align::Start).id("themes_cursor_picture")
+        });
+    let cursor = pictured("Pointer theme", cursor, picture);
+    let pointer_note = text(POINTER_REACHES)
+        .class("note")
+        .id("themes_pointer_reaches");
+    let pointer = group(
+        "Pointer",
+        [
+            row(m.is_narrow, "Pointer theme", "", cursor),
+            row(
+                m.is_narrow,
+                "Pointer size",
+                "In pixels",
+                sizes(themes.cursor_size),
+            ),
+            pointer_note.key("reaches"),
+        ],
+    );
+    vec![programs, group("Icons", [icons]), pointer]
+}
+
+/// The list of the pointer's sizes, with the one that is set though it be another.
+fn sizes(chosen: Option<u32>) -> View<Msg> {
+    let mut sizes: Vec<u32> = SIZES.into_iter().chain(chosen).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    let names: Vec<String> = sizes.iter().map(u32::to_string).collect();
+    let names: Vec<&str> = ["Default"]
+        .into_iter()
+        .chain(names.iter().map(|it| &**it))
+        .collect();
+    let at = sizes.iter().position(|size| Some(*size) == chosen);
+    w::drop_down(&names)
+        .selected(at.map_or(0, |at| at + 1))
+        .id("themes_cursor_size")
+        .on_selected(move |index| {
+            let size = index.checked_sub(1).and_then(|at| sizes.get(at));
+            Msg::Themed(Edit::CursorSize(size.copied()))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use icedtea_registry_schema::Themes;
+    use icedtea_ui::icons::installed::Installed;
+    use icedtea_ui::view::{EventKind, Prop, PropName};
+
+    use super::*;
+    use crate::app::tests::{TestWorkers, test_model};
+    use crate::app::update;
+    use crate::ipc::fs::FsRequest;
+    use crate::pages::{PageId, find};
+    use crate::themes::{Answer, Wanted};
+
+    fn named(name: &str, title: &str) -> Named {
+        Named {
+            name: name.into(),
+            title: title.into(),
+        }
+    }
+
+    fn installed() -> Found {
+        let gtk = |name: &str, gtk3, gtk4| GtkTheme {
+            name: name.into(),
+            gtk3,
+            gtk4,
+        };
+        Found {
+            installed: Installed {
+                gtk: vec![
+                    gtk("Arc", true, true),
+                    gtk("Arc-Dark", true, true),
+                    gtk("Old", true, false),
+                ],
+                icons: vec![
+                    named("Papirus", "Papirus"),
+                    named("a", "Same"),
+                    named("b", "Same"),
+                ],
+                cursors: vec![named("Bibata", "Bibata Modern")],
+            },
+            fonts: vec!["Inter".into()],
+            ..Found::default()
+        }
+    }
+
+    /// The page once what is asked for is answered with `found`.
+    fn page(found: Found) -> (SettingsModel, TestWorkers) {
+        let (mut m, workers) = test_model();
+        go(&mut m, Msg::PageSelected(PageId::Themes.index()));
+        answer(&mut m, &workers, found);
+        (m, workers)
+    }
+
+    fn go(m: &mut SettingsModel, msg: Msg) {
+        crate::app::tests::run_tasks(&update(m, msg));
+    }
+
+    /// Everything that is asked for now.
+    fn asked(workers: &TestWorkers) -> Vec<Wanted> {
+        let all = workers.fs.try_iter().filter_map(|request| match request {
+            FsRequest::FindThemes { wanted } => Some(wanted),
+            _ => None,
+        });
+        all.collect()
+    }
+
+    fn answer(m: &mut SettingsModel, workers: &TestWorkers, found: Found) {
+        let wanted = asked(workers).pop().expect("it is looked for");
+        let found = Arc::new(found);
+        go(m, Msg::ThemesFound(Answer { wanted, found }));
+    }
+
+    fn choose(m: &mut SettingsModel, id: &str, index: usize) {
+        let page = view(m);
+        let list = find::by_id(&page, id).expect("the list");
+        let msg = list.handlers.fire_index(EventKind::Selected, index);
+        go(m, msg.expect("a message"));
+    }
+
+    fn rows(m: &SettingsModel, id: &str) -> (Vec<String>, i64) {
+        let page = view(m);
+        let list = find::by_id(&page, id).expect("the list");
+        let Some(Prop::Items(rows)) = list.props.get(PropName::Model) else {
+            panic!("{id} has no rows");
+        };
+        let rows = rows.iter().map(|row| row.text.to_string()).collect();
+        (rows, list.props.int(PropName::Selected, -1))
+    }
+
+    fn text_of(m: &SettingsModel) -> String {
+        find::texts(&view(m)).join("\n")
+    }
+
+    // Mutation checks: be one off in either direction; have one list set what another is for;
+    // leave out the title that two have; leave out what is chosen and gone.
+    #[test]
+    fn each_list_has_what_is_installed_and_sets_it() {
+        let (mut m, _workers) = page(installed());
+        assert_eq!(m.model.working.themes, Themes::default());
+        for (id, listed) in [
+            (
+                "themes_gtk",
+                &["Follow the mode", "Arc, light and dark", "Arc-Dark", "Old"][..],
+            ),
+            ("themes_icons", &["Default", "Papirus", "a", "b"]),
+            ("themes_cursor", &["Default", "Bibata Modern"]),
+            (
+                "themes_cursor_size",
+                &["Default", "24", "32", "48", "64", "96"],
+            ),
+            ("themes_font", &["Default", "Inter"]),
+        ] {
+            let (rows, at) = rows(&m, id);
+            assert_eq!((&rows[..], at), (&listed.map_to_strings()[..], 0), "{id}");
+            choose(&mut m, id, listed.len() - 1);
+            assert!(m.is_dirty(), "{id}");
+        }
+        let chosen = Themes {
+            gtk: Some("Old".into()),
+            icons: Some("b".into()),
+            cursor: Some("Bibata".into()),
+            cursor_size: Some(96),
+            font: Some("Inter".into()),
+            ..Themes::default()
+        };
+        assert_eq!(m.model.working.themes, chosen);
+        for id in [
+            "themes_gtk",
+            "themes_icons",
+            "themes_cursor",
+            "themes_cursor_size",
+            "themes_font",
+        ] {
+            let (rows, at) = rows(&m, id);
+            assert_eq!(at as usize, rows.len() - 1, "{id}");
+            choose(&mut m, id, 0);
+        }
+        assert_eq!(m.model.working.themes, Themes::default());
+        // What a list has no row for is no choice.
+        choose(&mut m, "themes_gtk", 99);
+        assert_eq!(m.model.working.themes, Themes::default());
+    }
+
+    trait Strings {
+        fn map_to_strings(&self) -> Vec<String>;
+    }
+
+    impl Strings for [&str] {
+        fn map_to_strings(&self) -> Vec<String> {
+            self.iter().map(ToString::to_string).collect()
+        }
+    }
+
+    /// What was chosen and is gone stays chosen, and is said to be gone; not so before it is
+    /// known what there is.
+    // Mutation checks: say so at once; choose what there is instead.
+    #[test]
+    fn a_theme_that_is_gone_is_listed_as_such() {
+        let (mut m, workers) = test_model();
+        m.model.working.themes.gtk = Some("Gone".into());
+        m.model.working.themes.cursor_size = Some(40);
+        go(&mut m, Msg::PageSelected(PageId::Themes.index()));
+        assert_eq!(rows(&m, "themes_gtk").0, ["Follow the mode", "Gone"]);
+        answer(&mut m, &workers, installed());
+        let (names, at) = rows(&m, "themes_gtk");
+        assert_eq!((&*names[4], at), ("Gone (not installed)", 4));
+        assert!(text_of(&m).contains("It is gone"));
+        let (sizes, at) = rows(&m, "themes_cursor_size");
+        assert_eq!((&*sizes[3], at), ("40", 3));
+        assert_eq!(m.model.working.themes.gtk.as_deref(), Some("Gone"));
+    }
+
+    // Mutation checks: leave out for which GTK it is, or what the other mode has.
+    #[test]
+    fn the_page_says_what_a_theme_is_for() {
+        let (mut m, _workers) = page(installed());
+        assert!(text_of(&m).contains(REACHES) && text_of(&m).contains("Adwaita"));
+        choose(&mut m, "themes_gtk", 1);
+        assert!(text_of(&m).contains("Arc-Dark in the dark mode"));
+        choose(&mut m, "themes_gtk", 3);
+        let text = text_of(&m);
+        assert!(
+            text.contains("The same in both modes. Only for GTK 3"),
+            "{text}"
+        );
+        let (m, _workers) = page(Found::default());
+        assert!(text_of(&m).contains(NONE_INSTALLED));
+    }
+
+    /// One look at a time, each time that the page is opened and for each other choice, and no
+    /// picture of what is not chosen any more.
+    // Mutation checks: ask with one under way, or not after it; look with another page open; not
+    // again when it is opened again; show the picture of the last theme with the next.
+    #[test]
+    fn it_is_looked_for_again_when_there_is_reason_to() {
+        let colours = own_colours(ColorScheme::Light);
+        let found = || Found {
+            colours: Some(colours),
+            ..installed()
+        };
+        let (mut m, workers) = test_model();
+        go(&mut m, Msg::Narrowed(false));
+        assert!(asked(&workers).is_empty(), "on another page");
+        go(&mut m, Msg::PageSelected(PageId::Themes.index()));
+        go(&mut m, Msg::Themed(Edit::Gtk(Some("Arc".into()))));
+        go(&mut m, Msg::Themed(Edit::Gtk(Some("Old".into()))));
+        let first = asked(&workers);
+        assert_eq!((first.len(), &first[0].themes.gtk), (1, &None));
+        let answer = |m: &mut SettingsModel, wanted: Wanted| {
+            let found = Arc::new(found());
+            go(m, Msg::ThemesFound(Answer { wanted, found }));
+        };
+        let has_picture = |m: &SettingsModel| find::by_id(&view(m), "themes_gtk_picture").is_some();
+        answer(&mut m, first[0].clone());
+        assert!(!has_picture(&m), "that was of another");
+        let next = asked(&workers);
+        assert_eq!(next[0].themes.gtk.as_deref(), Some("Old"));
+        answer(&mut m, next[0].clone());
+        assert!(has_picture(&m) && asked(&workers).is_empty());
+        go(&mut m, Msg::Themed(Edit::FontSize(20.0)));
+        assert!(asked(&workers).is_empty(), "it shows in no picture");
+        go(&mut m, Msg::PageSelected(PageId::Displays.index()));
+        assert!(find::by_id(&view(&m), "themes_gtk").is_none());
+        go(&mut m, Msg::PageSelected(PageId::Themes.index()));
+        assert_eq!(asked(&workers).len(), 1, "something may be installed since");
+    }
+
+    #[test]
+    fn a_font_size_is_one_that_can_be_saved() {
+        let (mut m, _workers) = page(installed());
+        for (asked, is) in [(0.0, 6), (12.6, 13), (1e9, 32), (f64::NAN, 6)] {
+            edit(&mut m, Edit::FontSize(asked));
+            assert_eq!(m.model.working.themes.font_size, is);
+        }
+    }
+
+    /// No name of a theme makes the page wider than the smallest window has room for.
+    // Mutation check: do not cut the names.
+    #[test]
+    fn a_long_name_fits_in_the_smallest_window() {
+        let long = "W".repeat(255);
+        let mut found = installed();
+        found.installed.gtk[0].name = long.clone();
+        found.installed.icons[0].title = long.clone();
+        found.fonts.push(long.clone());
+        let (mut m, _workers) = page(found);
+        m.is_narrow = true;
+        m.model.working.themes.gtk = Some(long.clone());
+        m.model.working.themes.icons = Some("x".repeat(255));
+        m.model.working.themes.font = Some(long);
+        let probe = crate::app::tests::probe_in(m, crate::app::MIN_SIZE);
+        let mut seen = 0;
+        for node in probe.root().descendants() {
+            let Some(id) = node.id() else { continue };
+            if id.as_str().starts_with("themes_") {
+                let at = probe.allocation(&node).expect("it is laid out").border_box;
+                seen += 1;
+                let end = crate::app::MIN_SIZE.0 as f32;
+                assert!(at.right() <= end, "{}: {at:?}", id.as_str());
+            }
+        }
+        assert!(seen > 6, "{seen}");
+    }
+}

@@ -226,6 +226,36 @@ const SHAPE_CACHE_CAPACITY: usize = 256;
 /// and styles; 64 is far above that and each entry is small.
 const FACE_CACHE_CAPACITY: usize = 64;
 
+/// The families of all fonts that are installed, each once and by its first name, in order. It
+/// may take a while: every font is asked for its name.
+#[must_use]
+pub fn font_families() -> Vec<String> {
+    #[cfg(feature = "fontconfig")]
+    {
+        let families = || {
+            let fc = fontconfig::Fontconfig::new()?;
+            let all = fontconfig::Pattern::new(&fc).ok()?;
+            let mut names = fontconfig::ObjectSet::new(&fc).ok()?;
+            names.add(fontconfig::FC_FAMILY).ok()?;
+            let fonts = fontconfig::list_fonts(&all, Some(&names)).ok()?;
+            let mut families: Vec<String> = Vec::new();
+            for font in fonts.iter() {
+                if let Ok(name) = font.get_string(fontconfig::FC_FAMILY) {
+                    families.push(name.to_string());
+                }
+            }
+            families.sort_by_key(|name| (name.to_lowercase(), name.clone()));
+            families.dedup();
+            Some(families)
+        };
+        families().unwrap_or_default()
+    }
+    #[cfg(not(feature = "fontconfig"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Font discovery, loading and shaping, with caches.
 ///
 /// Single-threaded by construction: fontconfig's own objects are `!Send`

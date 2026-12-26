@@ -248,7 +248,7 @@ file. An icon that is gone is news too, also if its picture was dropped to make
 room.
 
 It compares the desktop entries, the directories of themes, and the
-`settings.ini` that names the theme, whether that is there or not; the worker
+`settings.ini` that names the theme unless one is chosen in Settings (8), whether that is there or not; the worker
 does that itself, as these are the session's own directories, without which
 there is no menu either. An icon file is only ever looked at by a helper: if a
 theme's directory or the choice of theme changed, every icon is, when it is next
@@ -392,14 +392,54 @@ order reversed. The B3 review loop is not interrupted for it.
   reads no CSS.
 - **Other programs** are told by the shell (`shell/src/apps.rs`): it is the
   Settings backend of the portal (`color-scheme`, `accent-color`), and it sets
-  GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita. GTK 3 has a
-  dark Adwaita only with `gnome-themes-extra`. Not told: Qt 5, and GTK 3 with a
-  theme of the user's choice. They are told when the look is another one, and
+  GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita or was chosen
+  in Settings (8). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
+  told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when the look is another one, and
   whenever the shell gets to the bus, on threads of their own: nothing of ours
   waits for them, and a `gsettings` that does not end is ended. The portal
   finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
   gives to the user manager for as long as the session is there, and it starts
   only within `graphical-session.target`, which `icedtea-session.target` binds.
+
+### 8. Themes
+
+The page Themes in Settings, stored under `/org/icedtea/themes`
+(`registry-schema/src/themes.rs`): `gtk`, `icons`, `cursor`, `cursor_size`,
+`font` and `font_size`. Null, the default of all but the last, is no choice:
+then nothing of it is touched, and all is as in 7.
+
+- **What is a theme** (`icons/src/installed.rs`) in `$XDG_DATA_HOME`,
+  `~/.themes` or `~/.icons`, and `$XDG_DATA_DIRS`: for GTK 3 or 4 a
+  `gtk-3.N/gtk.css` or `gtk-4.N/gtk.css`, for icons an `index.theme` with dirs
+  that is not hidden, for the pointer `cursors/left_ptr` or `cursors/default`.
+  These dirs are not trusted. A name has no slash, no dot in front and no
+  control characters; of names, themes and bytes so many are read and no more;
+  what is no file is not opened, so a pipe holds up nothing. Settings looks on a
+  thread of its own, one look at a time, whenever the page is opened.
+- **Light and dark.** `Arc-Dark` belongs to `Arc`, and to `Arc-Light`: the name
+  with `dark` in it, wherever between the hyphens, that is otherwise the same.
+  Who chooses the light one has the other in the dark mode, if it is for the
+  same versions of GTK. Who chooses the dark one has it in both.
+- **Reach.** The shell sets `gtk-theme`, `icon-theme`, `cursor-theme`,
+  `cursor-size` and `font-name` of `org.gnome.desktop.interface`, which GTK 3
+  and 4 follow at once under Wayland. libadwaita ignores `gtk-theme`. Only
+  `~/.config/gtk-4.0/gtk.css` changes it, which is the user's and is left
+  alone. X11 programs would need an XSETTINGS manager, which there is none of.
+  Flatpak programs hear of the names from the portal, by GTK's backend, but see
+  only themes that are Flatpaks as well (`org.gtk.Gtk3theme.*`); the page says
+  so if there are such programs and the theme is not among those.
+- **Icons.** The shell, Settings and the title bars take the chosen theme
+  (`choose_theme`), before that of `settings.ini`, and tell their helpers by a
+  variable. What a chosen theme lacks comes from Adwaita, as many have no
+  symbolic icons.
+- **The pointer.** X11 programs read it from `RESOURCE_MANAGER` when they are
+  started, and those that the compositor starts have `XCURSOR_THEME` as well.
+  The compositor's own pointer, also that of programs that name a shape
+  (`wp_cursor_shape_v1`), is the theme `default` at 24: `wlr` 0.20.42 has no way
+  to change it. The page says so.
+- **Uninstalled.** A chosen theme that is not there is as good as none, and
+  stays chosen: it is back when it is installed again. In GNOME's settings only
+  a value that is ours is taken back.
 
 ## Testing
 

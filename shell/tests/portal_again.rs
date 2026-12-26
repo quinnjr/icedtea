@@ -26,10 +26,11 @@ fn the_backend_is_on_the_bus_whenever_there_is_one() {
     let address = format!("unix:path={}", socket.display());
     private_bus::point_session_bus_at(&address);
     let apps = Apps::start();
-    apps.tell(&Look {
+    let look = Look {
         scheme: ColorScheme::Light,
         ..Look::default()
-    });
+    };
+    apps.tell(&look, &Default::default());
     // It has tried by now.
     std::thread::sleep(Duration::from_millis(300));
     for time in ["late", "again"] {

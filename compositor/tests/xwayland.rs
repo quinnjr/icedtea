@@ -2392,6 +2392,59 @@ fn xwayland_publishes_display_and_cursor_env_on_ready() {
     restore_cursor_env(saved_theme, saved_size);
 }
 
+/// The pointer that is chosen reaches the X server while it runs.
+// Mutation checks: leave out the new resources in `apply_config`; go by the theme alone.
+#[test]
+fn a_pointer_that_is_chosen_is_told_to_the_x_server_at_once() {
+    use icedtea_registry::{Registry, Store, Value};
+    use icedtea_registry_schema::themes;
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed; no X server to tell");
+        return;
+    }
+    let store = Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+    let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+    let ours = registry.clone();
+    let comp = Compositor::spawn_with(move |state| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        state.set_config_reload_sender(tx);
+        state.set_config_reload_receiver(rx);
+        state.registry = Some(ours);
+    });
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let (conn, screen_num) = wait_for_xwayland_ready(&comp, &display);
+    let root = conn.setup().roots[screen_num].root;
+    let resource_manager = intern(&conn, b"RESOURCE_MANAGER");
+    let wait_for = |wanted: &str| {
+        let is_it = |is: &str| is == wanted;
+        let wait = Duration::from_secs(10);
+        let was = poll_x_resource_manager(&conn, root, resource_manager, wait, is_it);
+        let is = read_x_resource_manager(&conn, root, resource_manager);
+        assert!(was, "{is:?} is not {wanted:?}");
+    };
+    wait_for("Xft.dpi:\t96\nXcursor.size:\t24\n");
+    for (path, value, wanted) in [
+        (
+            themes::CURSOR_SIZE,
+            Value::Uint(48),
+            "Xft.dpi:\t96\nXcursor.size:\t48\n",
+        ),
+        (
+            themes::CURSOR,
+            Value::Str("Bibata".into()),
+            "Xft.dpi:\t96\nXcursor.size:\t48\nXcursor.theme:\tBibata\n",
+        ),
+    ] {
+        registry.set(path, &value).unwrap();
+        comp.send(icedtea_compositor::dbus::DbCommand::ReloadConfig);
+        wait_for(wanted);
+    }
+}
+
 /// Restore (or clear) the `XCURSOR_*` env to the values saved before the cursor
 /// test mutated them, so the shared test process is left as it was found.
 fn restore_cursor_env(theme: Option<std::ffi::OsString>, size: Option<std::ffi::OsString>) {

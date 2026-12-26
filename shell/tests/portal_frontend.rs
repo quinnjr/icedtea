@@ -113,10 +113,11 @@ fn the_real_portal_hears_of_the_mode_in_our_desktop_only() {
     };
     let apps = Apps::start();
     for (scheme, says) in [(ColorScheme::Dark, 1_u32), (ColorScheme::Light, 2)] {
-        apps.tell(&Look {
+        let look = Look {
             scheme,
             ..Look::default()
-        });
+        };
+        apps.tell(&look, &Default::default());
         assert_eq!(*next(), Variant::from(says), "{scheme:?}");
         assert_eq!(
             *read().expect("an answer"),

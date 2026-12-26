@@ -38,6 +38,23 @@ fn open(page: &str, size: (i32, i32), scale: f64, outputs: u32) -> SettingsDrive
     driver
 }
 
+/// Have the settings find these GTK themes, and no other themes. What it returns has them.
+fn with_themes(names: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory");
+    for name in names {
+        let theme = dir.path().join("themes").join(name).join("gtk-3.0");
+        std::fs::create_dir_all(&theme).expect("a theme");
+        std::fs::write(theme.join("gtk.css"), "").expect("its sheet");
+    }
+    // SAFETY: each test has a process of its own, and there is no other thread yet.
+    unsafe {
+        for key in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS"] {
+            std::env::set_var(key, dir.path());
+        }
+    }
+    dir
+}
+
 /// Scroll until all of the button is in the window, and say where it is then.
 fn scroll_to(driver: &mut SettingsDriver, id: &str) -> Alloc {
     let root = driver.alloc("root");
@@ -131,7 +148,8 @@ fn assert_all([mut start, mut end]: [Vec<String>; 2], rows: &[&str], what: &str)
 }
 
 /// In an output of `size`. Says which lists were above their buttons.
-fn every_row(size: (i32, i32), scale: f64) -> [bool; 2] {
+fn every_row(size: (i32, i32), scale: f64) -> [bool; 4] {
+    let _themes = with_themes(&["Arc", "Arc-Dark", "Old"]);
     let turns = ["0", "1", "2", "3", "4", "5", "6", "7"];
     [
         (
@@ -145,6 +163,18 @@ fn every_row(size: (i32, i32), scale: f64) -> [bool; 2] {
             "displays_transform",
             "displays.transform",
             &turns,
+        ),
+        (
+            "themes",
+            "themes_gtk",
+            "themes.gtk",
+            &["none", "Arc", "Arc-Dark", "Old"],
+        ),
+        (
+            "themes",
+            "themes_cursor_size",
+            "themes.cursor_size",
+            &["0", "24", "32", "48", "64", "96"],
         ),
     ]
     .map(|(page, id, state, rows)| {
