@@ -128,8 +128,15 @@ fn decode_wallpaper(path: &str, sizes: &[(u32, u32)]) -> image::ImageResult<Deco
     };
     // One of the sides is a whole number already, give or take the last digit.
     let to = |side: u32| ((f64::from(side) * scale - 1e-6).ceil() as u32).max(1);
-    let filter = image::imageops::FilterType::Triangle;
-    let picture = picture.resize_exact(to(width), to(height), filter);
+    // The plain mean of whole pixels takes a fifth of the time and no memory to speak of, but is
+    // uneven where it is of one here and of two there.
+    let picture = match scale <= 0.5 {
+        true => picture.thumbnail_exact(to(width), to(height)),
+        false => {
+            let filter = image::imageops::FilterType::Triangle;
+            picture.resize_exact(to(width), to(height), filter)
+        }
+    };
     Ok(Decoded {
         image: picture.into_rgba8(),
         is_whole: false,
