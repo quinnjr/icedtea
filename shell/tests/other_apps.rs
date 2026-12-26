@@ -24,12 +24,15 @@ const GSETTINGS: &str = r#"#!/bin/sh
 echo "$@" >> "$0.asked"
 if [ -e "$0.hangs" ]; then exec sleep 1000; fi
 if [ -e "$0.fails" ]; then exit 1; fi
-if [ "$1" = get ]; then cat "$0.theme"; fi
+case "$1 $3" in
+"get button-layout") echo "'appmenu:close'" ;;
+get*) cat "$0.theme" ;;
+esac
 "#;
 
 // Mutation checks: say 1 for light; leave out `tell` in `follow_settings`, or the signal; set the
 // theme whatever it is; tell of the look each time anything changes; wait for `gsettings` for
-// ever; have the thread that follows the registry wait for it.
+// ever; have the thread that follows the registry wait for it; set the buttons each time.
 #[test]
 fn other_programs_are_told_of_the_mode() {
     let Some(bus) = private_bus::spawn() else {
@@ -103,7 +106,13 @@ fn other_programs_are_told_of_the_mode() {
     };
     let asked_for = || std::fs::read_to_string(&asked);
     // Or it may go by the last of the two only.
-    let dark = wanted("prefer-dark", "Adwaita-dark");
+    // The buttons of their title bars are ours once and for all.
+    let buttons = "org.gnome.desktop.wm.preferences button-layout";
+    let buttons = [
+        format!("get {buttons}"),
+        format!("set {buttons} ':maximize,close'"),
+    ];
+    let dark = [&wanted("prefer-dark", "Adwaita-dark")[..], &buttons].concat();
     assert!(is_as_wanted(&dark), "{:?}", asked_for());
 
     let registry = Registry::connect().expect("the registry");
@@ -130,7 +139,7 @@ fn other_programs_are_told_of_the_mode() {
     let last = looks.try_iter().last().expect("a look");
     assert_eq!(last.scheme, ColorScheme::Light);
 
-    let mut wanted = [dark, wanted("prefer-light", "Adwaita")].concat();
+    let mut wanted = [&dark[..], &wanted("prefer-light", "Adwaita")].concat();
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
 
     // A theme that the user has chosen stays.

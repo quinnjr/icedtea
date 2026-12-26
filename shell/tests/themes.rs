@@ -56,6 +56,7 @@ impl Home {
             ("cursor-theme", "'Usual'"),
             ("cursor-size", "24"),
             ("font-name", "'Theirs 10'"),
+            ("button-layout", "'close:'"),
         ] {
             write(&home.value_of(key), &format!("{value}\n"));
         }
@@ -110,7 +111,8 @@ impl Home {
 
 // Mutation checks: do not watch the themes; tell of the chosen theme in both modes; set what is
 // not installed; leave what is not chosen any more, or reset what was never ours; reset what
-// somebody else has set since; reset what the user had; do not look at what is installed later.
+// somebody else has set since; reset what the user had; do not look at what is installed later;
+// set the buttons whatever they are.
 #[test]
 fn gtk_programs_have_the_themes_that_are_chosen() {
     let Some(bus) = private_bus::spawn() else {
@@ -158,6 +160,11 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     wait_for("cursor-theme", "'Arrows'");
     set(themes::CURSOR_SIZE, Value::Uint(48));
     wait_for("cursor-size", "48");
+    settle(ColorScheme::Dark);
+    scheme(ColorScheme::Light);
+    wait_for("gtk-theme", "'Arc'");
+    let chosen = std::fs::read_to_string(value_of("button-layout")).expect("a value");
+    assert_eq!(chosen.trim(), "'close:'", "the user has chosen those");
     settle(ColorScheme::Dark);
 
     // One that is not there is as good as none, and is back once it is.

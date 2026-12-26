@@ -86,18 +86,10 @@ pub fn hit_test(geometry: Rectangle, local: (i32, i32)) -> DecorationAction {
     DecorationAction::Move
 }
 
-pub fn is_csd(app_id: &str, requested: Option<bool>) -> bool {
-    // Explicit request wins; otherwise assume GTK-style apps use CSD.
-    requested.unwrap_or(app_id.starts_with("org.gtk") || app_id.contains("gtk4"))
-}
-
-/// Whether *we* draw a title bar over this window's frame. The single
-/// definition of the predicate `render::draw_frame` and
-/// `State::sync_window_to_space` both have to agree on (re-review finding
-/// New-4): a CSD client draws its own decorations, and a fullscreen window
-/// has none at all, so only the remaining case reserves a strip.
-pub fn has_ssd(app_id: &str, requested: Option<bool>, fullscreen: bool) -> bool {
-    !fullscreen && !is_csd(app_id, requested)
+/// Whether *we* draw a title bar over a window's frame, of which its client says that it draws
+/// its own or not. A fullscreen one has none at all.
+pub fn has_ssd(has_own_bar: bool, fullscreen: bool) -> bool {
+    !fullscreen && !has_own_bar
 }
 
 /// The client content rect inside a window's frame geometry.
@@ -309,23 +301,13 @@ mod tests {
         assert_eq!(hit_test(GEO, (100, 200)), DecorationAction::None);
     }
 
-    #[test]
-    fn csd_negotiation() {
-        assert!(is_csd("org.gtk.MyApp", None));
-        assert!(!is_csd("org.example.C", Some(false)));
-        assert!(is_csd("anything", Some(true)));
-    }
-
     // --- New-4: the SSD content inset ---
 
     #[test]
     fn has_ssd_only_for_decorated_non_fullscreen_windows() {
-        assert!(has_ssd("org.example.C", Some(false), false));
-        assert!(
-            !has_ssd("org.example.C", Some(false), true),
-            "fullscreen has no strip"
-        );
-        assert!(!has_ssd("org.gtk.MyApp", None, false), "CSD draws its own");
+        assert!(has_ssd(false, false));
+        assert!(!has_ssd(false, true), "fullscreen has no strip");
+        assert!(!has_ssd(true, false), "one title bar is enough");
     }
 
     #[test]

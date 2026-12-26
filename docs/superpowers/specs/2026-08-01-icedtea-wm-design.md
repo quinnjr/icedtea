@@ -199,11 +199,67 @@ HiDPI handled via output scale; per-output scene graphs.
 
 ### Decorations (hybrid)
 
-Apps that request CSD via `xdg-decoration` skip SSD. Everything else gets a
-compositor title bar with minimize/maximize/close buttons,
-double-click-to-maximize, and drag-to-move on the bar. Button hit-testing
-lives in `decoration.rs`; theme colors come from config appearance so title
-bars match the shell.
+Every window has exactly one title bar. A program that asks for ours, or leaves
+the choice to us, gets the compositor's, with minimize/maximize/close buttons
+and drag-to-move. One that draws its own keeps its own and gets none of ours.
+Button hit-testing lives in `decoration.rs`; theme colors come from config
+appearance so title bars match the shell.
+
+A Wayland client that says nothing about its title bar sees to it itself. That is
+what xdg-shell has as its default and what sway, labwc and KWin do, and it is the
+only way to tell a GTK window with a header bar. How each kind of program decides:
+
+| Program | How it says so | Title bar |
+| --- | --- | --- |
+| Qt, foot, SDL, GLFW, winit | asks for ours by `xdg-decoration` | ours |
+| the same, frameless or borderless | no decoration object, or client side | none |
+| our own toolkit | asks for ours by `xdg-decoration` | ours |
+| Chromium, Electron | `xdg-decoration`: client side, or server side for a native frame | its own, or ours |
+| GTK 3 and 4, with a header bar | nothing | its own |
+| GTK 3 and 4, plain window | nothing, see below | its own, for now |
+| libadwaita | nothing | its own |
+| Firefox | as GTK 3: a header bar with the tabs in it, or a plain window | its own |
+| X11 | Motif hints, which we cannot read yet | ours |
+
+A client may change its mind while it runs, and the frame stays as it is then.
+Destroying the decoration object is saying nothing again: Qt does it for a window
+that becomes frameless.
+
+A header bar gets no bar of ours above it. Users of Windows 10 know one row at the
+top of a window from the programs that put their tabs or tools there, and two
+close buttons on top of each other are what this section is against. The price is
+that these windows look like their toolkit and not like ours.
+
+For a window without our title bar:
+
+- Its edges are ours as for any other window, below all that the client draws. GTK
+  draws a shadow outside its frame with its own edges in it, and those win; a
+  client that has none is resized by ours.
+- Who is pressed or hovered goes by what is seen there, not by the frame: a press on
+  a shadow is for the window that casts it, and nothing below it reacts.
+- Snapped, it is told by the `tiled` states which edges lie against the screen's, and
+  leaves out its shadow and round corners there. The frame is the window geometry,
+  without the shadow, for snapping and maximizing alike.
+- It is told that we can maximize and fill the screen, and nothing else
+  (`wm_capabilities`), so that it has no button or menu that does nothing.
+- GTK shows no more than a button to close by itself. The shell sets
+  `org.gnome.desktop.wm.preferences button-layout` to maximize and close, on the
+  right as in ours, unless the user has chosen something else.
+- A client that says nothing and draws nothing has no title bar. It is still
+  resized by its edges, snapped by the keyboard and listed in the taskbar.
+
+What this waits for in `wlr` (0.20.43):
+
+- `org_kde_kwin_server_decoration`, the only protocol by which GTK can be asked to
+  leave a title bar to us. wlroots has it as `wlr_server_decoration_manager`; needed
+  are its creation with server side as the default mode, and an event for each new
+  object, its mode and its end, with the surface it is for: GTK 4 may create it
+  before there is an `xdg_surface`. Plain GTK windows get our title bar with it.
+- An event for `xdg_toplevel.set_minimized`. Without it a program's own button to
+  minimize does nothing, so none is offered.
+- An event for the end of an `xdg-decoration` object, for which each commit is looked
+  at now.
+- The Motif hints of X11 windows, for those that draw their own title bar there.
 
 ### Input and focus
 
@@ -213,13 +269,13 @@ any case. Pointer drag on an SSD title bar moves a window. Alt+Tab held cycles
 focus compositor-side; the shell renders the switcher; on release focus
 commits, and the chosen window is raised in any case.
 
-A window with our title bar is resized by its edges and corners. The grips are
+A window is resized by its edges and corners, whoever draws its title bar. The grips are
 6 px wide and lie outside of the frame, so that they take nothing from the
 client; a corner reaches 16 px along either side. The cursor shows which way an
 edge goes, before it is pressed and until it is let go of. A press on one
 focuses and raises the window, no client hears of it, and Escape has the window
-as it was. What is above an edge wins over it: another window, the bar, a menu.
-A window that draws its own decorations has its own edges.
+as it was. What is above an edge wins over it: another window, the bar, a menu,
+and what the window's client draws there itself.
 
 - A maximized or fullscreen window has no edges to take, and a snapped one only
   those that are not at the side of the screen. It floats once it is resized.

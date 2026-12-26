@@ -1087,6 +1087,10 @@ struct ClientState {
     /// The configures still to be acked, if the client takes its time: see
     /// [`TestClient::answer_later`].
     unanswered: Option<VecDeque<u32>>,
+    /// See [`TestClient::map_toplevel_with_own_bar`].
+    shadow: i32,
+    /// What the compositor says it can do for a window, if it does.
+    wm_capabilities: Option<Vec<u32>>,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -1808,18 +1812,22 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
                 states,
             } => {
                 state.configured = Some((width, height));
-                state.states = states
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
+                state.states = numbers(&states);
                 state.sizes.push((width, height));
             }
             xdg_toplevel::Event::Close => state.closed = true,
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                state.wm_capabilities = Some(numbers(&capabilities));
+            }
             _ => {}
         }
     }
+}
+
+/// The numbers in an array of the protocol.
+fn numbers(array: &[u8]) -> Vec<u32> {
+    let all = array.as_chunks::<4>().0.iter();
+    all.map(|c| u32::from_ne_bytes(*c)).collect()
 }
 
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for ClientState {
@@ -2911,6 +2919,17 @@ pub enum Ask {
     TitleBar(Option<bool>),
 }
 
+/// What a client says of its title bar before its initial commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bar {
+    /// Nothing, as one that draws its own and knows no other.
+    Silent,
+    /// That there is one to talk about.
+    Open,
+    /// That the compositor is to draw it, as most toolkits do.
+    Ours,
+}
+
 impl Ask {
     fn send(
         self,
@@ -3048,7 +3067,7 @@ fn map_empty_toplevel(
     state: &mut ClientState,
     app_id: &str,
     title: &str,
-    decorated: bool,
+    bar: Bar,
 ) -> (
     wl_surface::WlSurface,
     xdg_surface::XdgSurface,
@@ -3069,14 +3088,16 @@ fn map_empty_toplevel(
     let toplevel = xdg_surface.get_toplevel(qh, ());
     toplevel.set_app_id(app_id.to_string());
     toplevel.set_title(title.to_string());
-    let decoration = decorated.then(|| {
+    let decoration = (bar != Bar::Silent).then(|| {
         let manager = state
             .decoration_manager
             .clone()
             .expect("compositor did not advertise zxdg_decoration_manager_v1");
-        // No `set_mode` call at all: the client states no preference and
-        // leaves the decision entirely to the compositor.
-        manager.get_toplevel_decoration(&toplevel, qh, ())
+        let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
+        if bar == Bar::Ours {
+            decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        }
+        decoration
     });
     for &ask in &state.asks {
         ask.send(&toplevel, decoration.as_ref());
@@ -3494,9 +3515,27 @@ impl ScreencopyClient {
 
 impl TestClient {
     /// Connect to `socket`, bind the globals, and map one shm-backed toplevel
-    /// for real: commit, await configure, ack, attach, commit.
+    /// for real: commit, await configure, ack, attach, commit. It asks for a
+    /// title bar, as most toolkits do.
     pub fn map_toplevel(socket: &str, app_id: &str, title: &str) -> TestClient {
-        Self::map(socket, app_id, title, false)
+        Self::map_with(socket, app_id, title, Bar::Ours, (0, 0), |_, _| {})
+    }
+
+    /// As [`TestClient::map_toplevel`], but the client says nothing of a title
+    /// bar, as one with a header bar of its own does. Around the size that it is
+    /// given it draws a shadow, this wide.
+    pub fn map_toplevel_with_own_bar(
+        socket: &str,
+        app_id: &str,
+        title: &str,
+        shadow: i32,
+    ) -> TestClient {
+        let delta = (2 * shadow, 2 * shadow);
+        let mut client = Self::map_with(socket, app_id, title, Bar::Silent, delta, |state, _| {
+            state.shadow = shadow;
+        });
+        client.pump();
+        client
     }
 
     /// As [`TestClient::map_toplevel`], but the toplevel also gets a
@@ -3513,7 +3552,7 @@ impl TestClient {
     /// has one. The decoration therefore has to exist before the very first
     /// buffer attach, which is inside this constructor.
     pub fn map_decorated_toplevel(socket: &str, app_id: &str, title: &str) -> TestClient {
-        Self::map(socket, app_id, title, true)
+        Self::map_with(socket, app_id, title, Bar::Open, (0, 0), |_, _| {})
     }
 
     /// As [`TestClient::map_toplevel`], but also creates a `zwp_text_input_v3`
@@ -3525,7 +3564,7 @@ impl TestClient {
         app_id: &str,
         title: &str,
     ) -> TestClient {
-        Self::map_with(socket, app_id, title, false, (0, 0), |state, qh| {
+        Self::map_with(socket, app_id, title, Bar::Ours, (0, 0), |state, qh| {
             if let (Some(mgr), Some(seat)) =
                 (state.text_input_manager.as_ref(), state.seat.as_ref())
             {
@@ -3544,18 +3583,16 @@ impl TestClient {
         asks: &[Ask],
         second_thoughts: &[Ask],
     ) -> TestClient {
-        let decorated = asks
-            .iter()
-            .chain(second_thoughts)
-            .any(|ask| matches!(ask, Ask::TitleBar(_)));
-        Self::map_with(socket, app_id, app_id, decorated, (0, 0), |state, _| {
+        let mut all = asks.iter().chain(second_thoughts);
+        let bar = if all.any(|ask| matches!(ask, Ask::TitleBar(_))) {
+            Bar::Open
+        } else {
+            Bar::Ours
+        };
+        Self::map_with(socket, app_id, app_id, bar, (0, 0), |state, _| {
             state.asks = asks.to_vec();
             state.second_thoughts = second_thoughts.to_vec();
         })
-    }
-
-    fn map(socket: &str, app_id: &str, title: &str, decorated: bool) -> TestClient {
-        Self::map_with(socket, app_id, title, decorated, (0, 0), |_, _| {})
     }
 
     /// As [`TestClient::map_toplevel`], but the client maps with a buffer
@@ -3569,14 +3606,14 @@ impl TestClient {
         title: &str,
         delta: (i32, i32),
     ) -> TestClient {
-        Self::map_with(socket, app_id, title, false, delta, |_, _| {})
+        Self::map_with(socket, app_id, title, Bar::Ours, delta, |_, _| {})
     }
 
     fn map_with(
         socket: &str,
         app_id: &str,
         title: &str,
-        decorated: bool,
+        bar: Bar,
         delta: (i32, i32),
         pre_map: impl FnOnce(&mut ClientState, &QueueHandle<ClientState>),
     ) -> TestClient {
@@ -3589,7 +3626,7 @@ impl TestClient {
             .expect("compositor did not advertise wl_shm");
 
         let (surface, xdg_surface, toplevel, decoration) =
-            map_empty_toplevel(&conn, &mut queue, &qh, &mut state, app_id, title, decorated);
+            map_empty_toplevel(&conn, &mut queue, &qh, &mut state, app_id, title, bar);
 
         // A configure of 0x0 means "you choose"; the compositor's
         // `initial_commit` normally sizes us, so this is the safety net.
@@ -3598,6 +3635,11 @@ impl TestClient {
             _ => FALLBACK_SIZE,
         };
         let (w, h) = (w + delta.0, h + delta.1);
+        let shadow = state.shadow;
+        if shadow > 0 {
+            let (w, h) = (w - 2 * shadow, h - 2 * shadow);
+            xdg_surface.set_window_geometry(shadow, shadow, w, h);
+        }
         let (shm_file, pool, buffer) = create_shm_buffer(&shm, &qh, w, h);
 
         surface.attach(Some(&buffer), 0, 0);
@@ -3711,6 +3753,26 @@ impl TestClient {
     /// `2` server-side, `None` if none has arrived.
     pub fn decoration_mode(&self) -> Option<u32> {
         self.state.decoration_modes.last().copied()
+    }
+
+    /// Say no more of the title bar, as Qt does for a window that becomes
+    /// frameless.
+    pub fn drop_decoration(&mut self) {
+        let decoration = self.decoration.take();
+        decoration.expect("a decorated client").destroy();
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// Change who is to draw the title bar, while the window is there.
+    pub fn ask_title_bar(&mut self, ours: Option<bool>) {
+        Ask::TitleBar(ours).send(&self.toplevel, self.decoration.as_ref());
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// The numbers of `xdg_toplevel.wm_capabilities`, if they were told.
+    pub fn wm_capabilities(&self) -> Option<&[u32]> {
+        self.state.wm_capabilities.as_deref()
     }
 
     /// Every decoration mode this client has been sent, in order.
@@ -3831,6 +3893,11 @@ impl TestClient {
     pub fn draw(&mut self, (w, h): (i32, i32)) {
         let _ = self.queue.roundtrip(&mut self.state);
         let shm = self.state.shm.clone().expect("it was bound");
+        let shadow = self.state.shadow;
+        if shadow > 0 {
+            self.xdg_surface.set_window_geometry(shadow, shadow, w, h);
+        }
+        let (w, h) = (w + 2 * shadow, h + 2 * shadow);
         (self.shm_file, self.pool, self.buffer) = create_shm_buffer(&shm, &self.qh, w, h);
         self.mapped_size = (w, h);
         self.surface.attach(Some(&self.buffer), 0, 0);
@@ -8308,7 +8375,7 @@ impl DmabufClient {
             &mut state,
             "dmabuf.smoke",
             "dmabuf smoke",
-            false,
+            Bar::Ours,
         );
 
         DmabufClient {

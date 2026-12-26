@@ -1097,11 +1097,9 @@ struct GrabFixture {
 ///   earns the client no `wl_pointer.enter`, and so no serial to cite.
 fn point_inside_only(
     target: icedtea_contract::Rectangle,
-    target_app_id: &str,
     other: icedtea_contract::Rectangle,
 ) -> (i32, i32) {
-    let ssd = icedtea_compositor::decoration::has_ssd(target_app_id, None, false);
-    let content = icedtea_compositor::decoration::content_rect(target, ssd);
+    let content = icedtea_compositor::decoration::content_rect(target, true);
     // Around it are the edges by which it is resized.
     let grip = icedtea_compositor::decoration::GRIP_WIDTH;
     let other = icedtea_contract::Rectangle {
@@ -1162,7 +1160,7 @@ fn grab_fixture(comp: &Compositor, vp: &mut icedtea_harness::VirtualPointerClien
         (w.id, w.geometry)
     };
 
-    let pointer = point_inside_only(b_geo, "grab-b.app", a_geo);
+    let pointer = point_inside_only(b_geo, a_geo);
     let (ow, oh) = comp.output_size();
     vp.motion_absolute(pointer.0 as f64, pointer.1 as f64, ow as u32, oh as u32);
     vp.frame();

@@ -274,6 +274,12 @@ fn keep_gsettings(told: &Receiver<Told>) {
 
 const SCHEMA: &str = "org.gnome.desktop.interface";
 const THEME: &str = "gtk-theme";
+/// Which buttons a program has that draws its own title bar: by itself no more than one to close.
+/// As in our own they are on the right. One to minimize would do nothing: the compositor does not
+/// hear of it.
+const BUTTONS: [&str; 2] = ["org.gnome.desktop.wm.preferences", "button-layout"];
+const USUAL_BUTTONS: &str = "'appmenu:close'";
+const OUR_BUTTONS: &str = "':maximize,close'";
 
 /// What [`SCHEMA`] is to have.
 #[derive(PartialEq)]
@@ -344,7 +350,7 @@ impl Wanted {
                 None => kept.give_back(key),
             });
         }
-        done
+        done.and(kept.set_buttons())
     }
 }
 
@@ -459,6 +465,21 @@ impl Kept {
         }
         self.told.insert(key, value.to_owned());
         self.write()
+    }
+
+    /// Have programs show our buttons in their own title bars, unless the user has chosen others.
+    /// Once is enough.
+    fn set_buttons(&mut self) -> Result<(), String> {
+        let [schema, key] = BUTTONS;
+        if self.told.contains_key(key) {
+            return Ok(());
+        }
+        let now = gsettings(&["get", schema, key])?;
+        if now == USUAL_BUTTONS {
+            gsettings(&["set", schema, key, OUR_BUTTONS])?;
+        }
+        self.told.insert(key, now);
+        Ok(())
     }
 
     /// What `key` would be without us.

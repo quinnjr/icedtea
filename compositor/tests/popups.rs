@@ -39,8 +39,7 @@ fn content_rect_of(comp: &Compositor, app_id: &str) -> Rectangle {
         .find(|w| w.app_id == app_id)
         .unwrap_or_else(|| panic!("{app_id} is not in the model"))
         .geometry;
-    let ssd = icedtea_compositor::decoration::has_ssd(app_id, None, false);
-    icedtea_compositor::decoration::content_rect(geometry, ssd)
+    icedtea_compositor::decoration::content_rect(geometry, true)
 }
 
 /// The `wlr` crate really does expose the xdg-popup API this part is written
