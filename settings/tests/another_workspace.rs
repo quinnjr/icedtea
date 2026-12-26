@@ -6,7 +6,6 @@ mod private_bus;
 mod support;
 
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use icedtea_harness::DbCommand;
@@ -26,7 +25,7 @@ fn settings_that_are_on_another_workspace_come_to_the_front() {
     let (_service, _emitter) = icedtea_harness::spawn_service(
         compositor.events.clone(),
         compositor.commands.clone(),
-        Arc::default(),
+        crossbeam_channel::never(),
         compositor.wake_handle(),
     );
     compositor.send(DbCommand::SetWorkspace(1));
