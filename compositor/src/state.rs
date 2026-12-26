@@ -9029,7 +9029,7 @@ impl wlr::OutputHandler for State {
             }
         }
         // It would show what is not to be seen. It is asked for again once locked.
-        if self.lock_screen.is_to_come() {
+        if self.lock_screen.boot_lock_is_missing() {
             return;
         }
         let Some(runtime) = self.wayland.runtime() else {
@@ -11300,6 +11300,19 @@ impl wlr::SeatHandler for State {
         may
     }
 
+    /// The session daemon starts another locker then, as after one that died.
+    fn session_unlock_requested(&mut self) -> bool {
+        let may = !self.sleep_is_near();
+        if !may {
+            tracing::warn!("not unlocking: the machine is about to sleep");
+        }
+        may
+    }
+
+    fn virtual_input_while_locked(&mut self, input: &wlr::VirtualInput) -> bool {
+        crate::lock::may_type(input)
+    }
+
     fn session_lock_presented(&mut self, presented: bool) {
         if presented {
             self.lock_presented();
@@ -11318,10 +11331,6 @@ impl wlr::SeatHandler for State {
     /// changed it while locked, since the crate refused it) back out to
     /// the seat and scene in one go.
     fn session_lock_changed(&mut self, locked: bool) {
-        if !locked && self.sleep_is_near() {
-            self.lock_again();
-            return;
-        }
         if locked {
             self.enter_lock();
             self.boot_lock_arrived();

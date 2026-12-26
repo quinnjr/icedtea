@@ -120,6 +120,12 @@ impl Session {
         SessionLockClient::spawn(&socket)
     }
 
+    /// One that counts at the lock screen as the user's own does: no other program's would.
+    fn keyboard(&self) -> VirtualKeyboardClient {
+        let socket: String = self.call("LockerDisplay").expect("a socket");
+        VirtualKeyboardClient::spawn(&socket)
+    }
+
     /// A locked session is not given to a client that just asks for it.
     fn refuses_a_stranger(&self, socket: &str) {
         let before = self.lock_screen();
@@ -329,7 +335,7 @@ fn ctrl_alt_delete_always_leads_out() {
         return;
     };
     let (mut compositor, socket) = session.start();
-    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let mut keyboard = session.keyboard();
     let mut locker = locked_by_a_locker(&session);
     keyboard.key_press(KEY_A);
     wait_for("the key", || (locker.key_events() > 0).then_some(()));
@@ -375,7 +381,7 @@ fn without_a_lock_screen_the_user_is_told_and_can_log_out() {
         return;
     };
     let (mut compositor, socket) = session.start();
-    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let mut keyboard = session.keyboard();
     drop(locked_by_a_locker(&session));
     session.wait_for_lock_screen(ABSENT);
     assert!(is_black(&socket), "too early to complain");
@@ -401,8 +407,8 @@ fn another_lock_surface_gets_the_keys_when_the_first_goes() {
     let Some(session) = Session::new() else {
         return;
     };
-    let (_compositor, socket) = session.start_with_outputs(2);
-    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let (_compositor, _socket) = session.start_with_outputs(2);
+    let mut keyboard = session.keyboard();
     let mut locker = locked_by_a_locker(&session);
     locker.uncover_first();
     assert_eq!(session.lock_screen(), (true, SHOWN));
@@ -519,8 +525,8 @@ fn a_sandboxed_app_never_locks() {
     ];
     let is_refused = |sandbox: &ContextSocket| {
         let path = sandbox.path().to_str().expect("text");
-        let client = SessionLockClient::spawn(path).lock_without_covering();
-        client.is_finished()
+        let offered = advertised_globals(path);
+        !offered.iter().any(|it| it == "ext_session_lock_manager_v1")
     };
     for sandbox in &sandboxes {
         assert!(is_refused(sandbox));
@@ -554,7 +560,7 @@ fn the_keyboard_moves_on_when_an_output_is_powered_off() {
         return;
     };
     let (_compositor, socket) = session.start_with_outputs(2);
-    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let mut keyboard = session.keyboard();
     let mut locker = locked_by_a_locker(&session);
     for name in ["HEADLESS-1", "HEADLESS-2"] {
         let mut power = OutputPowerClient::spawn(&socket, name);
@@ -603,12 +609,12 @@ fn only_safe_key_bindings_work_while_locked() {
         tools.display(),
         std::env::var("PATH").expect("PATH")
     );
-    let (compositor, socket) = session.start_with(|compositor| {
+    let (compositor, _socket) = session.start_with(|compositor| {
         compositor
             .env("ICEDTEA_REGISTRY_DB", &registry)
             .env("PATH", &path);
     });
-    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let mut keyboard = session.keyboard();
     let mut press = |key| {
         keyboard.key_down(KEY_LEFTMETA);
         keyboard.key_press(key);

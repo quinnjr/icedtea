@@ -798,7 +798,7 @@ fn an_x11_client_starts_no_grab_behind_the_lock() {
                 f64::from(before.x + before.width / 2),
                 f64::from(before.y + before.height / 2),
             );
-            let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+            let mut pointer = comp.pointer();
             pointer.motion_absolute(x, y, width, height);
             pointer.frame();
             pointer.button(BTN_LEFT, true);

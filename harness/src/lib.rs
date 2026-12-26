@@ -975,6 +975,27 @@ impl Compositor {
         }
     }
 
+    /// A keyboard that counts at the lock screen as well, as the user's own does. One
+    /// that any other program brings along does nothing there.
+    #[must_use]
+    pub fn keyboard(&self) -> VirtualKeyboardClient {
+        self.by_way_of_the_lockers(VirtualKeyboardClient::spawn)
+    }
+
+    /// A pointer that does, see [`Self::keyboard`].
+    #[must_use]
+    pub fn pointer(&self) -> VirtualPointerClient {
+        self.by_way_of_the_lockers(VirtualPointerClient::spawn)
+    }
+
+    fn by_way_of_the_lockers<T>(&self, spawn: impl FnOnce(&str) -> T) -> T {
+        let common = runtime_dir().join(&self.socket);
+        // Whoever is connected stays so once it is closed.
+        let socket = icedtea_compositor::lock::open_locker_socket(&common);
+        let socket = socket.expect("the socket for lockers");
+        spawn(socket.path().to_str().expect("text"))
+    }
+
     /// Block until an event matching `pred` arrives; panics on timeout.
     ///
     /// The predicate sees the inner [`Event`]; the `seq` wrapper is dropped

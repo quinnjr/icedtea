@@ -315,10 +315,52 @@ fn secret() -> io::Result<&'static str> {
 /// Open the socket for the lockers of the session daemon, next to the one at
 /// `socket`. See "Who may lock" in
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`.
-pub(crate) fn open_locker_socket(socket: &Path) -> io::Result<ContextSocket> {
+///
+/// # Errors
+///
+/// As for [`ContextSocket::open`].
+pub fn open_locker_socket(socket: &Path) -> io::Result<ContextSocket> {
     let name = socket.file_name().unwrap_or_default().to_string_lossy();
     let path = socket.with_file_name(format!("icedtea-locker-{name}"));
     ContextSocket::open(socket, path, ENGINE, secret()?)
+}
+
+/// Whether a security context of this engine and instance is the one of that socket.
+fn is_for_lockers(engine: Option<&str>, instance: Option<&str>) -> bool {
+    let secret = secret().ok();
+    engine == Some(ENGINE) && secret.is_some() && instance == secret
+}
+
+/// Whether what a program brings along may type and click at the lock screen.
+pub(crate) fn may_type(input: &wlr::VirtualInput) -> bool {
+    let context = input.security_context();
+    context.is_some_and(|it| is_for_lockers(it.sandbox_engine(), it.instance_id()))
+}
+
+/// What an app in a sandbox is not told of. With these it could type, see and lay itself
+/// over what is none of its business, locked or not.
+const FOR_THE_DESKTOP: [&str; 10] = [
+    "ext_session_lock_manager_v1",
+    "zwlr_data_control_manager_v1",
+    "zwlr_gamma_control_manager_v1",
+    "zwlr_layer_shell_v1",
+    "zwlr_output_manager_v1",
+    "zwlr_output_power_manager_v1",
+    "zwlr_screencopy_manager_v1",
+    "zwlr_virtual_pointer_manager_v1",
+    "zwp_input_method_manager_v2",
+    "zwp_virtual_keyboard_manager_v1",
+];
+
+/// Whether a client is offered a global.
+pub(crate) fn may_see(request: &wlr::GlobalRequest<'_>) -> bool {
+    if !FOR_THE_DESKTOP.contains(&request.interface()) {
+        return true;
+    }
+    request.security_context().is_none_or(|context| {
+        let (engine, instance) = (context.sandbox_engine(), context.instance_id());
+        is_for_lockers(engine.as_deref(), instance.as_deref())
+    })
 }
 
 /// What the compositor knows of a client that wants to lock.
@@ -345,14 +387,8 @@ impl Asker {
     /// security context.
     fn new(pid: Option<u32>, context: Option<(Option<&str>, Option<&str>)>) -> Self {
         match context {
-            Some((engine, instance)) => {
-                let secret = secret().ok();
-                if engine == Some(ENGINE) && secret.is_some() && instance == secret {
-                    Self::Ours
-                } else {
-                    Self::Sandboxed
-                }
-            }
+            Some((engine, instance)) if is_for_lockers(engine, instance) => Self::Ours,
+            Some(_) => Self::Sandboxed,
             None if pid == Some(std::process::id()) => Self::Ours,
             None => Self::Other,
         }
@@ -481,8 +517,6 @@ pub(crate) struct LockScreen {
     own: bool,
     /// Until when an unlock comes too late, as the machine is about to sleep.
     asleep_until: Option<Instant>,
-    /// Whether it was unlocked then, and the compositor's own lock is not there yet.
-    again: bool,
     /// Whether a locker asked for this lock.
     asked: bool,
     /// The mapped lock surfaces.
@@ -524,11 +558,6 @@ impl LockScreen {
     /// Whether the lock that was asked for at the start is still not there.
     pub(crate) fn boot_lock_is_missing(&self) -> bool {
         self.boot.is_some()
-    }
-
-    /// Whether what `wlr` would paint now is the desktop, though the session is locked.
-    pub(crate) fn is_to_come(&self) -> bool {
-        self.boot_lock_is_missing() || self.again
     }
 
     /// Have the timer fire at whatever is due next, if anything is.
@@ -606,38 +635,9 @@ impl State {
         until.is_some_and(|until| Instant::now() < until)
     }
 
-    /// The locker has unlocked while the machine is about to sleep. `wlr` leaves no say in
-    /// that. So the session goes on as a locked one whose locker is gone, and nothing is
-    /// painted, until the compositor has the lock itself.
-    pub(crate) fn lock_again(&mut self) {
-        tracing::warn!("unlocked while the machine is about to sleep; locking again");
-        self.lock_screen.again = true;
-        self.lock_screen.own = true;
-        self.lock_screen.asked = false;
-        self.lock_screen.broken = false;
-        self.expect_lock_screen();
-        let Some(socket) = &self.socket else {
-            return;
-        };
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default();
-        let socket = Path::new(&runtime_dir).join(socket);
-        // It waits for the loop, which this is. Whoever comes first will do: the session
-        // daemon starts a locker, as there is none.
-        let locking = std::thread::Builder::new().spawn(move || {
-            while let Err(err) = take(&socket) {
-                tracing::error!(%err, "cannot lock the session again; trying again");
-                std::thread::sleep(NOTICE_DELAY);
-            }
-        });
-        if let Err(err) = locking {
-            tracing::error!(%err, "cannot lock the session again; a locker has to");
-        }
-    }
-
     pub(crate) fn enter_lock(&mut self) {
         // First of all: a crash from here on must not unlock.
         self.lock_screen.record.set(true);
-        self.lock_screen.again = false;
         self.lock_screen.count = self.lock_screen.count.wrapping_add(1);
         self.lock_screen.unreported = true;
         self.lock_screen.painted.clear();
@@ -1137,34 +1137,6 @@ mod tests {
         );
     }
 
-    /// The same goes for the time from an unlock that comes too late to the lock that follows.
-    // Mutation checks: paint meanwhile, or leave what the locker before was like.
-    #[test]
-    fn nothing_is_painted_before_it_is_locked_again() {
-        crate::state::with_headless_outputs(
-            1,
-            |_| {},
-            |state, runtime| {
-                state.session_locked = true;
-                state.enter_lock();
-                state.lock_screen.broken = true;
-                assert!(state.lock_screen.asked, "control: a locker's");
-                state.expect_sleep(Some(Duration::from_secs(60)));
-                wlr::SeatHandler::session_lock_changed(state, false);
-                assert!(state.session_locked);
-                assert_eq!(state.lock_screen_state(), LockScreenState::Absent);
-                let id = *state.output_ids.keys().next().expect("an output");
-                let output = runtime.output(id).expect("it is there");
-                wlr::OutputHandler::frame(state, &output);
-                assert!(state.lock_screen.painted.is_empty());
-                wlr::SeatHandler::session_lock_changed(state, true);
-                assert!(!state.lock_screen.asked, "it is the compositor's own");
-                wlr::OutputHandler::frame(state, &output);
-                assert!(state.lock_screen.painted.contains(&id), "control");
-            },
-        );
-    }
-
     #[test]
     fn the_display_that_does_not_show_the_lock_is_named() {
         crate::state::with_headless_outputs(
@@ -1173,8 +1145,11 @@ mod tests {
             |state, _| {
                 state.session_locked = true;
                 state.enter_lock();
-                let all = "Not working: HEADLESS-1, HEADLESS-2";
-                assert_eq!(state.displays_not_locked(), all);
+                // They are numbered by the process.
+                let mut names: Vec<_> = state.outputs.values().map(|it| &*it.name).collect();
+                names.sort_unstable();
+                let names = names.join(", ");
+                assert_eq!(state.displays_not_locked(), format!("Not working: {names}"));
                 let first = state.output_ids.iter().map(|(id, index)| (*index, *id));
                 let (index, first) = first.min_by_key(|(index, _)| *index).expect("one");
                 let first_name = state.outputs[&index].name.clone();
@@ -1185,7 +1160,7 @@ mod tests {
                 for id in state.output_ids.clone().into_keys() {
                     state.output_painted(id);
                 }
-                let any = "At least one of these is not working: HEADLESS-1, HEADLESS-2";
+                let any = format!("At least one of these is not working: {names}");
                 assert_eq!(state.displays_not_locked(), any);
                 state.enter_lock();
                 state.output_painted(first);
