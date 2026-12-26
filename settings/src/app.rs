@@ -1261,8 +1261,12 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.browse_in_flight = false;
             Cmd::None
         }
+        // It may not have opened at all, which has to be said whatever else is pending.
         Msg::WallpaperPickerEnded => {
-            m.mention("No wallpaper chosen: the file dialog was closed, or could not open");
+            m.fail(
+                Failure::Chooser,
+                "No wallpaper chosen: the file dialog was closed, or could not open",
+            );
             m.browse_in_flight = false;
             Cmd::None
         }
@@ -3465,12 +3469,11 @@ pub(crate) mod tests {
             result: Ok((outcome, Vec::new())),
         };
         type Well<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
-        let successes: [Well; 6] = [
+        let successes: [Well; 5] = [
             &|m| applied(m, ReloadOutcome::Reloaded),
             &|m| applied(m, ReloadOutcome::CompositorAbsent),
             &|_| Msg::ConfigReloaded,
             &|_| Msg::WallpaperPickerCancelled,
-            &|_| Msg::WallpaperPickerEnded,
             &|_| Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded)),
         ];
         let is_changed = |m: &SettingsModel| m.is_dirty() || pages::displays::can_revert(m);
@@ -3569,7 +3572,7 @@ pub(crate) mod tests {
             (&|m| applied(m, reloaded, &[]), false),
             (&|m| applied(m, absent, &[]), false),
             (&|_| Msg::WallpaperPickerCancelled, false),
-            (&|_| Msg::WallpaperPickerEnded, false),
+            (&|_| Msg::WallpaperPickerEnded, true),
             (&|_| Msg::ConfigReloaded, false),
             (&|m| applied(m, reloaded, &[terminal]), true),
             (&|m| applied(m, absent, &[terminal]), true),
