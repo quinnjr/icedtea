@@ -3709,6 +3709,8 @@ mod tests {
             assert_legible(For::Panel, Some("launcher-surface"), || view(m));
         };
         let (mut m, _) = seeded();
+        let all = UserDir::ALL.map(|dir| folder(dir, std::path::Path::new("/home/me/Music")));
+        m.folders = all.into();
         shows(&m);
         let _ = update(&mut m, LauncherMsg::AllAppsToggled);
         shows(&m);
