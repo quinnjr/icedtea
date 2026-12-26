@@ -398,7 +398,10 @@ that but the person in front of it. So what the user can do does not depend on i
   locks. A user with neither a locker nor readable settings has to log out then, by
   the notice, and may lose unsaved work. The other choice is to leave the desktop of
   everyone whose registry is down open to whoever opens the lid. Known to have no
-  locker, the session is not locked, as nothing could unlock it.
+  locker, the session is not locked, as nothing could unlock it. The default is the
+  desktop's own, `icedtea-locker`. Without its service of PAM, a file, that one counts as none
+  as long as the session is not locked
+  ([its spec](2026-12-26-icedtea-locker-design.md#settings-and-moving-from-swaylock)).
 - *A damaged lock setting* (one that does not decode, or is of another type) says
   nothing, least of all not to lock. So whoever locks does not read the policy as
   Settings does, where such a key counts as its default. A damaged `locker_command`
@@ -409,7 +412,8 @@ that but the person in front of it. So what the user can do does not depend on i
   know, as it is older, has its default. An old power section that cannot be read is
   imported as a damaged locker and a damaged idle timeout.
 - *If locking is not available*, the user gets a notification that stays: when a
-  lock was asked for and there is no locker, when the policy cannot be read or a
+  lock was asked for and there is no locker, when the desktop's own one could not unlock (which
+  is found out as the session starts), when the policy cannot be read or a
   part of it is damaged, when a locker does not lock, when another program has the daemon's name, and when the
   machine may have slept unlocked. Of several it is the most serious, and the next once that is
   over. One that no notification daemon took is tried again until one does. A text says

@@ -740,6 +740,7 @@ fn go_by(
             }
             set_timeout(policy.power.lock_idle_timeout_ms);
             flow.follow(policy);
+            flow.check_locker();
         }
         // There may be a locker, so it does not count as there being none. Trying again
         // does not help, so the user hears of it at once.

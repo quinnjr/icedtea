@@ -90,6 +90,31 @@ fn failed(file: &Path, err: &io::Error) -> io::Error {
 mod tests {
     use super::*;
 
+    /// The files that are for the packages, with what each distribution has.
+    #[test]
+    fn those_that_are_shipped_are_whole() {
+        for (text, included) in [
+            (include_str!("../pam/arch"), &["system-auth"][..]),
+            (
+                include_str!("../pam/debian"),
+                &["common-auth", "common-account"],
+            ),
+            (include_str!("../pam/fedora"), &["password-auth"]),
+        ] {
+            let directory = tempfile::tempdir().expect("a directory");
+            let directories = [directory.path().to_owned()];
+            std::fs::write(directory.path().join("us"), text).expect("write");
+            for name in included {
+                assert!(check(&directories, "us").is_err(), "{name} is missing");
+                let kind = name.strip_prefix("common-").unwrap_or("auth");
+                let line = format!("{kind} required pam_unix.so\n");
+                std::fs::write(directory.path().join(name), line).expect("write");
+            }
+            check(&directories, "us").expect("whole");
+            assert!(text.contains("account"));
+        }
+    }
+
     #[test]
     fn a_service_that_would_let_nobody_in_is_found() {
         let first = tempfile::tempdir().expect("a directory");
@@ -133,7 +158,7 @@ mod tests {
     /// The files that there are for each distribution, and that any system has.
     #[test]
     fn those_of_this_system_are_whole() {
-        let directories = crate::PAM_DIRECTORIES.map(PathBuf::from);
+        let directories = icedtea_registry_schema::power::PAM_DIRECTORIES.map(PathBuf::from);
         for name in ["login", "sudo", "su"] {
             if directories[0].join(name).exists() {
                 let checked = check(&directories, name);

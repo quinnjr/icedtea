@@ -1,0 +1,5 @@
+#%PAM-1.0
+# The lock screen of icedtea. It goes to /etc/pam.d/icedtea-locker.
+# Not system-auth: that waits for a finger before it takes the password.
+auth       include      password-auth
+account    include      password-auth

@@ -201,7 +201,8 @@ interface has been fixed for decades, and it lets the answer be written straight
 (`libpam0g`, `pam`). Otherwise new: `zeroize` 1.9.2. `rustix` 1.1.7, `xkbcommon` 0.9.0 and
 `wayland-client` 0.31.15 are there.
 
-**Service `icedtea-locker`**, a file per distribution, only `auth` and `account`:
+**Service `icedtea-locker`**, a file per distribution (in `locker/pam`), only `auth` and
+`account`:
 
 | | `auth` | Why |
 |---|---|---|
@@ -395,8 +396,8 @@ switch to. Two people at one computer log out, or use another VT.
   `icedtea-locker --check` (step 1), and tells the user *then* that this session cannot be
   locked and why, and not when they close the lid. If the file is there and has an error,
   the compositor still locks before sleep, so the notice says what follows and what helps:
-  "If this computer sleeps, you will not be able to unlock it. Repair the file, or turn off
-  locking before sleep."
+  that this computer could not be unlocked after a sleep, and how to reinstall the lock screen or
+  turn off locking before sleep. A check that takes more than 10 s has not said no.
 
 ## What the compositor has to change
 

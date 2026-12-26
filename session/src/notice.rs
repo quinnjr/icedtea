@@ -40,8 +40,8 @@ impl Locks {
     }
 
     #[must_use]
-    pub fn of(power: &Power) -> Self {
-        let has_locker = power.locker_command.is_some();
+    /// `has_locker` is whether there is one that could unlock again.
+    pub fn of(power: &Power, has_locker: bool) -> Self {
         Self::new(
             has_locker && power.lock_idle_timeout_ms.is_some(),
             has_locker && power.lock_before_sleep,
@@ -74,24 +74,30 @@ pub enum Trouble {
     SleptUnlocked,
     /// The locker does not lock.
     NotLocking,
+    /// The desktop's own locker says that it could not unlock.
+    LockerBroken,
     /// The settings that would name the locker cannot be read.
     NoPolicy,
     /// The setting that would name it is damaged.
     LockerDamaged,
+    /// It names the desktop's own, which has no service of PAM.
+    NoService,
     /// There is no `locker_command`.
     NoLocker,
 }
 
 impl Trouble {
     /// All there are, in their order.
-    pub const ALL: [Trouble; 8] = [
+    pub const ALL: [Trouble; 10] = [
         Self::PolicyDamaged,
         Self::LockerRemembered,
         Self::NameTaken,
         Self::SleptUnlocked,
         Self::NotLocking,
+        Self::LockerBroken,
         Self::NoPolicy,
         Self::LockerDamaged,
+        Self::NoService,
         Self::NoLocker,
     ];
 
@@ -100,11 +106,12 @@ impl Trouble {
     pub(crate) fn is_with_policy(self) -> bool {
         match self {
             Self::NoLocker
+            | Self::NoService
             | Self::NoPolicy
             | Self::LockerDamaged
             | Self::LockerRemembered
             | Self::PolicyDamaged => true,
-            Self::NotLocking | Self::SleptUnlocked | Self::NameTaken => false,
+            Self::NotLocking | Self::LockerBroken | Self::SleptUnlocked | Self::NameTaken => false,
         }
     }
 
@@ -113,6 +120,7 @@ impl Trouble {
         match self {
             Self::NameTaken => "Locking may not work",
             Self::SleptUnlocked => "This computer may not have been locked",
+            Self::LockerBroken => "The lock screen does not work",
             Self::LockerRemembered | Self::PolicyDamaged => "A lock setting is damaged",
             _ => NOT_LOCKED,
         }
@@ -124,13 +132,16 @@ impl Trouble {
     pub fn text(self, locks: Locks) -> String {
         let text = match self {
             Self::NoLocker => {
-                "Run “registry set /org/icedtea/power/locker_command swaylock”, or name another lock program. None is set yet."
+                "Run “registry unset /org/icedtea/power/locker_command” for the desktop's own lock screen, or set another. None is set."
+            }
+            Self::NoService => {
+                "Install /etc/pam.d/icedtea-locker, which is a part of the desktop. Without that file the lock screen could not check your password."
             }
             Self::NoPolicy => {
                 "The settings cannot be read, so it is not known how to lock it. A lock that was asked for is tried once they can be."
             }
             Self::LockerDamaged => {
-                "Run “registry unset /org/icedtea/power/locker_command”, then set the lock command again. It is damaged."
+                "Run “registry unset /org/icedtea/power/locker_command” for the desktop's own lock screen, or set another. It is damaged."
             }
             Self::LockerRemembered => {
                 "Run “registry unset /org/icedtea/power/locker_command”, then set it again. The old one works until you log out."
@@ -143,6 +154,13 @@ impl Trouble {
             }
             Self::NotLocking => {
                 "Look at “registry get /org/icedtea/power/locker_command”. This lock command was tried and did not lock."
+            }
+            // The compositor locks before sleep all the same.
+            Self::LockerBroken if locks.before_sleep => {
+                "Reinstall icedtea-locker, or run “registry set /org/icedtea/power/lock_before_sleep false”: you could not unlock after a sleep."
+            }
+            Self::LockerBroken => {
+                "Reinstall icedtea-locker and its file in /etc/pam.d. It could not check your password, so it does not lock."
             }
             Self::SleptUnlocked => {
                 "This computer may have gone to sleep before its screen was locked."
@@ -574,7 +592,7 @@ mod tests {
             notice.begin(trouble, true);
             let why = notice.why_no_locker().map(|(_, is_final)| is_final);
             let expected = match trouble {
-                Trouble::NoLocker | Trouble::LockerDamaged => Some(true),
+                Trouble::NoLocker | Trouble::NoService | Trouble::LockerDamaged => Some(true),
                 Trouble::NoPolicy => Some(false),
                 _ => None,
             };
@@ -637,22 +655,28 @@ mod tests {
     // Mutation checks: name a page of Settings instead; get a path wrong.
     #[test]
     fn what_to_set_is_said_with_a_command() {
-        use icedtea_registry_schema::power::LOCKER_COMMAND;
+        use icedtea_registry_schema::power::{LOCK_BEFORE_SLEEP, LOCKER_COMMAND};
         for trouble in Trouble::ALL {
             let text = trouble.text(Locks::ALL[0]);
             let command = text.split_once('“').and_then(|(_, it)| it.split_once('”'));
             let command: Vec<&str> = command.map_or(vec![], |(it, _)| it.split(' ').collect());
             let expected: &[&str] = match trouble {
-                Trouble::NoLocker => &["registry", "set", LOCKER_COMMAND, "swaylock"],
-                Trouble::LockerDamaged | Trouble::LockerRemembered => {
+                Trouble::NoLocker | Trouble::LockerDamaged | Trouble::LockerRemembered => {
                     &["registry", "unset", LOCKER_COMMAND]
                 }
                 Trouble::PolicyDamaged => &["registry", "reset", "/org/icedtea/power"],
                 Trouble::NotLocking => &["registry", "get", LOCKER_COMMAND],
-                Trouble::NoPolicy | Trouble::SleptUnlocked | Trouble::NameTaken => &[],
+                Trouble::NoPolicy
+                | Trouble::NoService
+                | Trouble::LockerBroken
+                | Trouble::SleptUnlocked
+                | Trouble::NameTaken => &[],
             };
             assert_eq!(command, expected, "{text}");
         }
+        let text = Trouble::LockerBroken.text(Locks::ALL[2]);
+        let command = format!("“registry set {LOCK_BEFORE_SLEEP} false”");
+        assert!(text.contains(&command), "{text}");
     }
 
     /// The text is of the settings there are, and told anew when they lock otherwise, if

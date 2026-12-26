@@ -41,9 +41,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Where PAM has the services of programs: those that the administrator has written, and those of
-/// the packages.
-pub const PAM_DIRECTORIES: [&str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"];
+use icedtea_registry_schema::power::PAM_DIRECTORIES;
 
 /// Says that the session is locked already, so that there is nothing to lose.
 pub const LOCKED: &str = "ICEDTEA_LOCKED";

@@ -366,7 +366,7 @@ fn sleep_takes(delay_max: Duration) -> Duration {
 
 /// Whether to lock before sleep by this policy, `None` if it is not known.
 fn is_wanted(policy: Option<&Power>) -> bool {
-    policy.is_none_or(|power| power.lock_before_sleep && power.locker_command.is_some())
+    policy.is_none_or(|power| power.lock_before_sleep && power.can_lock())
 }
 
 /// Return once the desktop is off every screen, or there is no point in waiting

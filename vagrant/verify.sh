@@ -251,6 +251,10 @@ ssh_user 'command -v icedtea-settings >/dev/null \
 ssh_user 'registry get-stored /org/icedtea/power/locker_command >/dev/null' \
   || fail "the registry command is not installed, or does not work"
 
+# The lock screen could unlock: it is there, and so is its service of PAM.
+ssh_user 'icedtea-locker --check' \
+  || fail "the lock screen could not check a password: this session cannot be unlocked"
+
 # What other programs hear of light and dark: the real portal answers with what our shell says,
 # which it only finds by XDG_CURRENT_DESKTOP and the files of session/launch/portal.
 mode=$(ssh_user 'registry get /org/icedtea/appearance/color_scheme' | tr -d '\r')

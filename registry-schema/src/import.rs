@@ -96,7 +96,12 @@ fn read_config(bytes: &[u8]) -> Result<OldConfig, RegistryError> {
         entries.extend(b.entries());
     }
     match read_section::<power::Power>(&read, T_POWER, "power")? {
-        Some(Ok(p)) => entries.extend(p.entries()),
+        // That there is no locker was written for everyone who had set none.
+        Some(Ok(p)) => entries.extend(
+            p.entries()
+                .into_iter()
+                .filter(|(path, value)| path != power::LOCKER_COMMAND || *value != Value::Null),
+        ),
         // To lock before sleep is the default.
         Some(Err(())) => entries.extend(
             [power::LOCKER_COMMAND, power::LOCK_IDLE_TIMEOUT_MS]
