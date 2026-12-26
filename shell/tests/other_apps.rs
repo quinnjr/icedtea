@@ -58,37 +58,58 @@ fn other_programs_are_told_of_the_mode() {
 
     let (tx, looks) = mpsc::channel();
     let _listening = style::on_change(move || drop(tx.send(style::look())));
+    let client = Connection::session().expect("the bus");
+    let interface = "org.freedesktop.impl.portal.Settings";
+    let portal = Proxy::new(&client, apps::NAME, apps::PATH, interface).expect("a proxy");
+    // Before there is anybody to tell: what the shell says first is not to be taken for news.
+    let signals = portal::Told::by(&client, apps::NAME, interface);
     let (height_tx, heights) = mpsc::channel();
     style::follow_settings(move |all| {
         let _ = height_tx.send(all.bar_height);
     });
 
-    let client = Connection::session().expect("the bus");
-    let interface = "org.freedesktop.impl.portal.Settings";
-    let portal = Proxy::new(&client, apps::NAME, apps::PATH, interface).expect("a proxy");
+    let two = || {
+        let two = [signals.next(), signals.next()];
+        HashMap::from(two.map(|(namespace, key, value)| {
+            assert_eq!(namespace, "org.freedesktop.appearance");
+            (key, value)
+        }))
+    };
+    assert_eq!(*two()["color-scheme"], Variant::from(1_u32), "dark");
     let read =
         |key: &str| portal.call::<_, _, OwnedVariant>("Read", &("org.freedesktop.appearance", key));
-    let begun = Instant::now();
-    let scheme = loop {
-        match read("color-scheme") {
-            Ok(value) => break value,
-            Err(err) => assert!(begun.elapsed() < WAIT, "{err}"),
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let scheme = read("color-scheme").expect("an answer");
     assert_eq!(*scheme, Variant::from(1_u32), "dark");
     assert!(read("font").is_err());
 
-    let signals = portal::Told::by(&client, apps::NAME, interface);
+    let schema = "org.gnome.desktop.interface";
+    let wanted = |scheme: &str, theme: &str| {
+        [
+            format!("set {schema} color-scheme {scheme}"),
+            format!("get {schema} gtk-theme"),
+            format!("set {schema} gtk-theme {theme}"),
+        ]
+    };
+    let is_as_wanted = |wanted: &[String]| {
+        let begun = Instant::now();
+        while begun.elapsed() < WAIT {
+            let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+            if asked.lines().eq(wanted) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+    let asked_for = || std::fs::read_to_string(&asked);
+    // Or it may go by the last of the two only.
+    let dark = wanted("prefer-dark", "Adwaita-dark");
+    assert!(is_as_wanted(&dark), "{:?}", asked_for());
+
     let registry = Registry::connect().expect("the registry");
     let light = Stored::Str("light".to_string());
     registry.set(appearance::COLOR_SCHEME, &light).expect("set");
-    let mut told = HashMap::new();
-    for _ in 0..2 {
-        let (namespace, key, value) = signals.next();
-        assert_eq!(namespace, "org.freedesktop.appearance");
-        told.insert(key, value);
-    }
+    let told = two();
     assert_eq!(*told["color-scheme"], Variant::from(2_u32), "light");
     let accent = &told["accent-color"];
     assert_eq!(accent.value_signature().to_string(), "(ddd)");
@@ -109,31 +130,7 @@ fn other_programs_are_told_of_the_mode() {
     let last = looks.try_iter().last().expect("a look");
     assert_eq!(last.scheme, ColorScheme::Light);
 
-    let schema = "org.gnome.desktop.interface";
-    let wanted = |scheme: &str, theme: &str| {
-        [
-            format!("set {schema} color-scheme {scheme}"),
-            format!("get {schema} gtk-theme"),
-            format!("set {schema} gtk-theme {theme}"),
-        ]
-    };
-    let mut wanted = [
-        wanted("prefer-dark", "Adwaita-dark"),
-        wanted("prefer-light", "Adwaita"),
-    ]
-    .concat();
-    let is_as_wanted = |wanted: &[String]| {
-        let begun = Instant::now();
-        while begun.elapsed() < WAIT {
-            let asked = std::fs::read_to_string(&asked).unwrap_or_default();
-            if asked.lines().eq(wanted) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
-    };
-    let asked_for = || std::fs::read_to_string(&asked);
+    let mut wanted = [dark, wanted("prefer-light", "Adwaita")].concat();
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
 
     // A theme that the user has chosen stays.
