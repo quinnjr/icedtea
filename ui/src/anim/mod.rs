@@ -159,6 +159,20 @@ impl Default for AnimationState {
     }
 }
 
+const OUTLINE: [Prop; 4] = [
+    Prop::OutlineStyle,
+    Prop::OutlineWidth,
+    Prop::OutlineColor,
+    Prop::OutlineOffset,
+];
+
+/// Whether nothing is painted for the outline of a node with this style.
+fn has_no_outline(style: &ComputedStyle) -> bool {
+    let width: f32 = style.get(Prop::OutlineWidth);
+    let kind: Keyword = style.get(Prop::OutlineStyle);
+    width <= 0.0 || kind == Keyword::None
+}
+
 impl AnimationState {
     /// Nothing running.
     #[must_use]
@@ -257,7 +271,17 @@ impl AnimationState {
                 .is_ok()
         });
 
+        // An outline that is not there still has a colour, which goes along with the text's. Adwaita
+        // has it take 300 ms on every row and label, in each of which the window would be painted
+        // again and again with nothing in it that moves.
+        let is_unseen = has_no_outline(old)
+            && has_no_outline(new)
+            && !self.transitions.iter().any(|it| OUTLINE.contains(&it.prop));
+
         for (prop, spec) in &governed {
+            if is_unseen && OUTLINE.contains(prop) {
+                continue;
+            }
             let after = new.raw(*prop);
             let Some(index) = self.transitions.iter().position(|t| t.prop == *prop) else {
                 // No transition running: start one if the value changed.
@@ -502,6 +526,49 @@ button:hover { opacity: 0; color: rgb(255 0 0); }
         );
         assert!(!state.is_active(Duration::from_millis(200)));
         assert_eq!(state.transition_count(), 0);
+    }
+
+    /// The colour of an outline takes its time where there is one, or was, and none where there is
+    /// nothing to be seen of it: no frame is painted for that.
+    // Mutation checks: start it whatever is to be seen; go by only one of the two styles; go by
+    // only the width; leave one that is fading be without its colour.
+    #[test]
+    fn an_outline_that_is_not_there_does_not_move() {
+        let run = |outline: &str, hovered: &str| {
+            let sheet = CompiledSheet::compile(&format!(
+                "button {{ color: rgb(0 0 0); outline: {outline}; outline-color: currentcolor;
+                    transition: outline 300ms linear; }}
+                button:hover {{ color: rgb(255 0 0); {hovered} }}
+                button:hover:active {{ color: rgb(0 255 0); }}"
+            ));
+            let [normal, hover, active] = [
+                PseudoStates::default(),
+                PseudoStates::HOVER,
+                PseudoStates::HOVER | PseudoStates::ACTIVE,
+            ]
+            .map(|states| style_of(&sheet, states));
+            let mut state = AnimationState::new();
+            state.restyle(None, &normal, Duration::ZERO, &sheet);
+            state.restyle(Some(&normal), &hover, Duration::ZERO, &sheet);
+            let half = Duration::from_millis(150);
+            let first = (state.is_active(half), state.sample(half));
+            state.restyle(Some(&hover), &active, half, &sheet);
+            let end = Duration::from_millis(400);
+            (first, state.is_active(end))
+        };
+        for none in ["0 solid", "2px none"] {
+            let ((moves, sampled), later) = run(none, "");
+            assert!(!moves && sampled.is_empty() && !later, "{none}");
+        }
+        for (outline, hovered) in [
+            ("2px solid", ""),
+            ("2px solid", "outline-width: 0;"),
+            ("0 solid", "outline-width: 2px;"),
+        ] {
+            let ((moves, sampled), later) = run(outline, hovered);
+            assert!(moves && later, "{outline} {hovered}");
+            assert!(sampled.get(Prop::OutlineColor).is_some(), "{outline}");
+        }
     }
 
     // Mutation check: expand every spec as `all` and `color` -- which changes
