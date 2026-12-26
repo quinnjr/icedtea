@@ -125,6 +125,10 @@ impl Manager {
             fs::write(units.join(format!("{name}.service")), unit).expect("a unit");
         }
         fs::write(units.join("agent.service"), sleeps).expect("a unit");
+        // That of the package, which has it enabled.
+        let runs = "[Unit]\nBefore=graphical-session-pre.target\n\
+                    [Service]\nType=oneshot\nExecStart=/bin/sh -c ': > %t/theirs'\n";
+        fs::write(units.join(USER_DIRS), runs).expect("a unit");
         // They need a display. The start limit is not over before the test is.
         for name in [BACKEND, UNUSED, HELPER, OTHER] {
             let run = "[ ! -e %t/no-display ] || exit 1; exec sleep 1000";
@@ -138,13 +142,13 @@ impl Manager {
         let starts = format!("[Unit]\n{part}[Service]\nType=notify\nExecStart=sleep 1000\n");
         fs::write(units.join(STARTING), starts).expect("a unit");
         for (target, unit) in [
-            ("graphical-session", "enabled"),
-            ("graphical-session-pre", "agent"),
+            ("graphical-session", "enabled.service"),
+            ("graphical-session-pre", "agent.service"),
+            ("graphical-session-pre", USER_DIRS),
         ] {
             let wants = units.join(format!("{target}.target.wants"));
-            fs::create_dir(&wants).expect("a directory");
-            let unit = format!("{unit}.service");
-            symlink(units.join(&unit), wants.join(&unit)).expect("a link");
+            fs::create_dir_all(&wants).expect("a directory");
+            symlink(units.join(unit), wants.join(unit)).expect("a link");
         }
         let wait = "[ \"$1\" != wayland-env ] || \
                     while [ -e \"$XDG_RUNTIME_DIR/no-socket\" ]; do sleep 0.02; done; \
@@ -156,12 +160,13 @@ impl Manager {
             "registryd",
             "session",
             "shell",
+            "user-dirs",
             "wait",
         ] {
-            let body = if name == "wait" {
-                wait
-            } else {
-                "exec sleep 1000"
+            let body = match name {
+                "wait" => wait,
+                "user-dirs" => ": > \"$XDG_RUNTIME_DIR/ours\"",
+                _ => "exec sleep 1000",
             };
             let tool = tools.join(format!("icedtea-{name}"));
             fs::write(&tool, format!("#!/bin/sh\n{body}\n")).expect("a tool");
@@ -265,6 +270,7 @@ const STARTING: &str = "plasma-xdg-desktop-portal-kde.service";
 const HELPER: &str = "xdg-desktop-portal-rewrite-launchers.service";
 /// Not of the portal.
 const OTHER: &str = "other.service";
+const USER_DIRS: &str = "xdg-user-dirs.service";
 
 // Mutation checks: leave out `BindsTo=graphical-session.target`, its `Before=` or
 // `PropagatesStopTo=`, `Wants=graphical-session-pre.target`, or the compositor's `ExecStop=`.
@@ -313,7 +319,8 @@ fn a_desktop_is_a_graphical_session_from_its_start_to_its_logout() {
         assert_eq!(pids(), had, "they went on");
 
         // Somebody has it started again, and the session with it.
-        assert!(systemd.ctl(&["restart", COMPOSITOR]).0);
+        let again = systemd.ctl(&["restart", COMPOSITOR]);
+        assert!(again.0, "{login}: {}", again.1);
         for unit in [SESSION, "graphical-session.target", "enabled.service"] {
             systemd.wait_for(unit, || systemd.is_active(unit));
         }
@@ -340,6 +347,27 @@ fn a_desktop_is_a_graphical_session_from_its_start_to_its_logout() {
             "it is over"
         );
     }
+}
+
+/// The tool of the package would switch off a folder that is not mounted yet, and its own unit has
+/// it run without a look. That is not started in this session, and ours is.
+// Mutation check: leave out the `Conflicts=` of icedtea-user-dirs.service.
+#[test]
+fn the_folders_of_the_user_are_seen_to_by_our_unit_alone() {
+    let Some(systemd) = Manager::spawn() else {
+        eprintln!("{} no systemd of its own", support::SKIP_MARKER);
+        return;
+    };
+    let started = systemd.ctl(&["start", SESSION]);
+    assert!(started.0, "{}", started.1);
+    let has_run = |whose: &str| systemd.runtime.join(whose).exists();
+    systemd.wait_for("ours", || has_run("ours"));
+    // Theirs comes before this, and there is one that would run.
+    let before = "graphical-session-pre.target";
+    systemd.wait_for(before, || systemd.is_active(before));
+    assert!(!has_run("theirs"));
+    assert!(systemd.ctl(&["start", USER_DIRS]).0);
+    assert!(has_run("theirs"));
 }
 
 /// The portal's backend has failed with its display, and again for each program that asked for it
