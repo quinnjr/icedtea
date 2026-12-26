@@ -1578,6 +1578,7 @@ dependencies = [
  "icedtea-compositor",
  "icedtea-contract",
  "icedtea-harness",
+ "icedtea-icons",
  "icedtea-registry",
  "icedtea-registry-schema",
  "rustix 1.1.7",

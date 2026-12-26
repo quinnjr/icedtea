@@ -1642,20 +1642,29 @@ fn x_resources(scale: i32, themes: &icedtea_registry_schema::Themes) -> String {
 /// which a long-lived app would stall.
 ///
 /// It has the pointer that is chosen in `themes`: the variables go before all else that a program
-/// may go by.
+/// may go by. `scale` is that of [`State::primary_output_scale`].
 fn spawn_reaped(
     program: &str,
     args: &[String],
     themes: &icedtea_registry_schema::Themes,
+    scale: i32,
 ) -> std::io::Result<()> {
     let mut command = std::process::Command::new(program);
     command.args(args);
     if let Some(cursor) = chosen_cursor(themes) {
         command.env("XCURSOR_THEME", cursor);
     }
-    if themes.cursor_size.is_some() {
-        // Under X11 it goes by the scale too, which the X resource has.
-        command.env_remove("XCURSOR_SIZE");
+    match themes.cursor_size {
+        // Some programs for Wayland know only this one.
+        Some(size) if scale == 1 => {
+            command.env("XCURSOR_SIZE", size.to_string());
+        }
+        // Under X11 it goes by the scale too, which the X resource has, and under Wayland it
+        // does not: one variable cannot say both.
+        Some(_) => {
+            command.env_remove("XCURSOR_SIZE");
+        }
+        None => {}
     }
     let mut child = command.spawn()?;
     let reaper = std::thread::Builder::new()
@@ -6404,6 +6413,15 @@ impl State {
         }
     }
 
+    /// Have every program that we start, and wlroots, look for pointers where Settings does, unless
+    /// the session has said where. The services have it from `icedtea-wait`. It is called where
+    /// [`State::publish_xwayland_env`] is, which has the reason why.
+    pub fn publish_pointer_path() {
+        let path = icedtea_icons::theme::IconEnv::from_env().pointer_path();
+        // SAFETY (icedtea unsafe exception (c)): as there.
+        unsafe { std::env::set_var("XCURSOR_PATH", path) };
+    }
+
     fn export_x11_dpi(display_name: String, scale: i32, themes: &icedtea_registry_schema::Themes) {
         // `scale` arrives already clamped from `primary_output_scale`, but keep
         // the multiply saturating as defense in depth so no future caller can
@@ -6579,7 +6597,8 @@ impl State {
             return false;
         };
         words.extend(args.iter().map(|&arg| arg.to_owned()));
-        match spawn_reaped(&program, &words, &self.config.themes) {
+        let scale = self.primary_output_scale();
+        match spawn_reaped(&program, &words, &self.config.themes, scale) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
@@ -7293,7 +7312,9 @@ impl State {
                 let cmd = arg?;
                 match self.spawn_argv(&cmd) {
                     Some((program, args)) => {
-                        if let Err(err) = spawn_reaped(&program, &args, &self.config.themes) {
+                        let scale = self.primary_output_scale();
+                        let themes = &self.config.themes;
+                        if let Err(err) = spawn_reaped(&program, &args, themes, scale) {
                             tracing::warn!(%err, program, "could not run what a key is bound to");
                         }
                     }
@@ -15482,7 +15503,8 @@ mod tests {
     }
 
     /// A program that is started has the chosen pointer whatever the compositor's own is.
-    // Mutation checks: leave out either variable; set the theme though none is chosen.
+    // Mutation checks: leave out either variable; set the theme though none is chosen; tell of the
+    // size at every scale, or leave what the session has at another than 1.
     #[test]
     fn a_program_is_started_with_the_chosen_pointer() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -15491,18 +15513,19 @@ mod tests {
             std::env::set_var("XCURSOR_THEME", "session");
             std::env::set_var("XCURSOR_SIZE", "99");
         }
-        for (cursor, cursor_size, said) in [
-            (None, None, "session 99"),
-            (Some("Bibata"), Some(32), "Bibata none"),
+        for (cursor, cursor_size, scale, said) in [
+            (None, None, 1, "session 99"),
+            (Some("Bibata"), Some(32), 1, "Bibata 32"),
+            (Some("Bibata"), Some(32), 2, "Bibata none"),
         ] {
             let (tx, _rx) = crossbeam_channel::unbounded();
             let mut state = State::new(default_config(), tx);
             state.config.themes.cursor = cursor.map(str::to_owned);
             state.config.themes.cursor_size = cursor_size;
-            let file = dir.path().join(format!("{}", cursor.is_some()));
+            let file = dir.path().join(format!("{}-{scale}", cursor.is_some()));
             let script = "echo \"$XCURSOR_THEME ${XCURSOR_SIZE:-none}\" > \"$0\"";
             let args = ["-c", script, &file.display().to_string()].map(str::to_owned);
-            spawn_reaped("sh", &args, &state.config.themes).expect("it starts");
+            spawn_reaped("sh", &args, &state.config.themes, scale).expect("it starts");
             let start = std::time::Instant::now();
             loop {
                 let is = std::fs::read_to_string(&file).unwrap_or_default();

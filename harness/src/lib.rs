@@ -536,6 +536,7 @@ impl Compositor {
             icedtea_compositor::state::State::publish_xwayland_env(
                 runtime.xwayland_display_name().as_deref(),
             );
+            icedtea_compositor::state::State::publish_pointer_path();
             boot_tx
                 .send((socket, cmd_wake_write))
                 .expect("boot handshake");

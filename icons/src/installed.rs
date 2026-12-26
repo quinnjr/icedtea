@@ -65,8 +65,9 @@ pub struct Installed {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThemeDirs {
     pub gtk: Vec<PathBuf>,
-    /// Of the icons and the pointer.
     pub icons: Vec<PathBuf>,
+    /// Where programs look for the pointer, which are more.
+    pub pointers: Vec<PathBuf>,
 }
 
 impl ThemeDirs {
@@ -84,6 +85,7 @@ impl ThemeDirs {
         ThemeDirs {
             gtk: gtk.collect(),
             icons,
+            pointers: env.pointer_dirs(),
         }
     }
 
@@ -102,9 +104,10 @@ impl ThemeDirs {
             if found.icons.len() < MAX_THEMES
                 && let Some(title) = self.icon_theme(&name)
             {
-                let name = name.clone();
                 found.icons.push(Named { name, title });
             }
+        }
+        for name in names(&self.pointers) {
             if found.cursors.len() < MAX_THEMES
                 && let Some(title) = self.cursor_theme(&name)
             {
@@ -148,7 +151,7 @@ impl ThemeDirs {
             return None;
         }
         // Whoever draws icons goes by the first there is, be it a theme or not.
-        let index = self.index(name)?;
+        let index = index_in(&self.icons, name)?;
         let index = ThemeIndex::parse(name, &index);
         (!index.dirs.is_empty() && !index.hidden).then(|| title(&index.name, name))
     }
@@ -160,16 +163,9 @@ impl ThemeDirs {
         if name == "default" || self.pointer(name).is_none() {
             return None;
         }
-        let index = self.index(name).unwrap_or_default();
+        let index = index_in(&self.pointers, name).unwrap_or_default();
         // One of the author's own may call the whole set something else.
         Some(title(&ThemeIndex::parse(name, &index).name, name))
-    }
-
-    /// The first `index.theme` there is for `name`.
-    fn index(&self, name: &str) -> Option<String> {
-        let files = self.icons.iter();
-        let mut files = files.map(|root| root.join(name).join("index.theme"));
-        read_text(&files.find(|file| file.is_file())?)
     }
 
     /// The file with the plain pointer of the theme `name`.
@@ -177,10 +173,8 @@ impl ThemeDirs {
         if !is_theme_name(name) {
             return None;
         }
-        let dirs = self
-            .icons
-            .iter()
-            .map(|root| root.join(name).join("cursors"));
+        let dirs = self.pointers.iter();
+        let dirs = dirs.map(|root| root.join(name).join("cursors"));
         dirs.filter(|dir| dir.is_dir()).find_map(|dir| {
             let mut files = ["left_ptr", "default"]
                 .map(|file| dir.join(file))
@@ -235,6 +229,12 @@ impl ThemeDirs {
     pub fn pointer_picture(&self, name: &str, size: u32) -> Option<PointerPicture> {
         PointerPicture::read(&mut open(&self.pointer(name)?)?, size)
     }
+}
+
+/// The first `index.theme` there is for `name` in `roots`.
+fn index_in(roots: &[PathBuf], name: &str) -> Option<String> {
+    let mut files = roots.iter().map(|root| root.join(name).join("index.theme"));
+    read_text(&files.find(|file| file.is_file())?)
 }
 
 impl GtkTheme {
@@ -503,17 +503,53 @@ mod tests {
 
         fn dirs(&self) -> ThemeDirs {
             let at = |dir: &str| self.0.path().join(dir).display().to_string();
-            ThemeDirs::of(&IconEnv {
+            let mut dirs = ThemeDirs::of(&IconEnv {
                 home: Some(at("")),
                 xdg_data_dirs: Some(format!("{}:{}", at("usr"), at("gone"))),
                 ..IconEnv::default()
-            })
+            });
+            // Not those of whoever runs the tests.
+            dirs.pointers.retain(|dir| dir.starts_with(self.0.path()));
+            dirs
         }
     }
 
     fn gtk(name: &str, three: bool, four: bool) -> GtkTheme {
         let name = name.to_owned();
         GtkTheme { name, three, four }
+    }
+
+    /// The pointers that are listed are those that programs find, which go by the same path.
+    // Mutation checks: list those of the icons' roots alone; leave out what the session set; keep
+    // a dir with a colon in it; take `~` as it is.
+    #[test]
+    fn a_pointer_is_one_where_programs_look_for_it() {
+        let home = Home::new();
+        home.write("usr/icons/Shared/cursors/left_ptr", "");
+        home.write(".cursors/Old/cursors/left_ptr", "");
+        home.write("a:b/icons/Colon/cursors/left_ptr", "");
+        home.write("own/Mine/cursors/left_ptr", "");
+        let at = |dir: &str| home.0.path().join(dir).display().to_string();
+        let of = |xcursor_path: Option<&str>| {
+            let env = IconEnv {
+                home: Some(at("")),
+                xdg_data_home: Some(at("a:b")),
+                xdg_data_dirs: Some(at("usr")),
+                xcursor_path: xcursor_path.map(str::to_owned),
+                ..IconEnv::default()
+            };
+            let dirs = ThemeDirs::of(&env);
+            assert!(dirs.gtk_theme("Colon").is_none());
+            let there = ["Shared", "Old", "Colon", "Mine"];
+            let there = there.map(|name| dirs.cursor_theme(name).is_some());
+            (env.pointer_path(), there)
+        };
+        let (path, there) = of(None);
+        assert_eq!(there, [true, true, false, false]);
+        assert_eq!(path.matches("/usr/share/icons").count(), 1);
+        assert!(path.starts_with(&at(".icons")), "{path}");
+        let (path, there) = of(Some("~/own"));
+        assert_eq!((&*path, there), ("~/own", [false, false, false, true]));
     }
 
     // Mutation checks: count a dir with no sheet, or one for its keys alone; take GTK 3 for 4;

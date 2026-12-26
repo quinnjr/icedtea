@@ -296,6 +296,7 @@ pub fn run() -> wlr::Result<()> {
     // from `xwayland_ready` inside `run_all` — keeps every process-env mutation
     // before the first thread, where it cannot race a concurrent getenv.
     State::publish_xwayland_env(runtime.xwayland_display_name().as_deref());
+    State::publish_pointer_path();
     tracing::info!(%socket, "listening on wayland socket");
 
     // Never the store itself: whoever opens that first locks out the daemon that

@@ -232,6 +232,65 @@ fn wayland_env_mode_publishes_the_socket_name() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The services look for pointers where the compositor and Settings do, for as long as the session
+/// is there, and where the user said if they have.
+// Mutation checks: leave out a dir, or their order; set it over another; take back another.
+#[test]
+fn the_services_find_the_pointers_that_there_are_to_choose_from() {
+    let dir = tmpdir("cursor-path");
+    let runtime = dir.join("runtime");
+    fs::create_dir_all(&runtime).expect("runtime dir");
+    let _listener = UnixListener::bind(runtime.join("wayland-3")).expect("bind socket");
+    let tools = dir.join("bin");
+    fs::create_dir_all(&tools).expect("tools dir");
+    let recorded = dir.join("systemctl.argv");
+    fake_tool(&tools, "systemctl", &recorded, 0);
+    let path = std::env::var("PATH").unwrap_or_default();
+    let path = format!("{}:{path}", tools.display());
+    let asked = |mode: &str, vars: &[(&str, &str)]| {
+        let _ = fs::remove_file(&recorded);
+        let mut wait = Command::new(wait_script());
+        for name in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XCURSOR_PATH"] {
+            wait.env_remove(name);
+        }
+        wait.arg(mode).envs(vars.iter().copied());
+        wait.env("XDG_RUNTIME_DIR", &runtime).env("PATH", &path);
+        let out = wait.env("ICEDTEA_WAIT_TIMEOUT", "2").output().expect("run");
+        assert!(out.status.success(), "{out:?}");
+        fs::read_to_string(&recorded).unwrap_or_default()
+    };
+    let home = ("HOME", "/home/a b");
+    for vars in [
+        vec![],
+        vec![home],
+        vec![home, ("XDG_DATA_HOME", "/data/")],
+        vec![home, ("XDG_DATA_DIRS", "/one/:/usr/share/::/t*o")],
+        vec![("HOME", "/co:lon"), ("XDG_DATA_DIRS", "/one")],
+    ] {
+        let of = |name: &str| {
+            let mut all = vars.iter();
+            all.find_map(|(key, value)| (*key == name).then(|| (*value).to_string()))
+        };
+        let ours = icedtea_icons::theme::IconEnv {
+            home: of("HOME"),
+            xdg_data_home: of("XDG_DATA_HOME"),
+            xdg_data_dirs: of("XDG_DATA_DIRS"),
+            ..Default::default()
+        };
+        let ours = ours.pointer_path();
+        let said = asked("wayland-env", &vars);
+        let wanted = format!("XCURSOR_PATH={ours}");
+        assert!(said.lines().any(|line| line == wanted), "{said}\n{wanted}");
+        let with = [vars, vec![("XCURSOR_PATH", &*ours)]].concat();
+        let said = asked("cursor-path-end", &with);
+        assert!(said.contains("unset-environment\nXCURSOR_PATH"), "{said}");
+    }
+    let theirs = [home, ("XCURSOR_PATH", "/theirs")];
+    assert!(!asked("wayland-env", &theirs).contains("XCURSOR_PATH"));
+    assert_eq!(asked("cursor-path-end", &theirs), "");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn name_mode_ignores_activatable_names() {
     let dir = tmpdir("name-activatable");
