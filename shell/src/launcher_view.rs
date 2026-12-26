@@ -3606,6 +3606,40 @@ mod tests {
         (m, wm)
     }
 
+    /// The menu, and one that is open on it.
+    // Mutation check: start transitions of no length, and leave out `Animations::sheet_changed` for
+    // the window, or for the popups.
+    #[test]
+    fn the_menu_changes_mode_in_one_frame() {
+        use crate::style::{For, following, looks};
+        use icedtea_ui::view::app::ScriptStep;
+        let _alone = crate::style::tests::alone();
+        let (mut m, _) = seeded();
+        let node = "launcher_power".to_string();
+        let boxes = [(node.clone(), Rect::new(0.0, 200.0, 40.0, 40.0))];
+        m.menu_boxes.borrow_mut().extend(boxes);
+        // Its caret would blink.
+        let _ = update(&mut m, LauncherMsg::SearchFocused(false));
+        let app = icedtea_ui::view::App::new(
+            m,
+            |m: &mut LauncherModel, msg| {
+                if matches!(msg, LauncherMsg::LookChanged) {
+                    looks::to_light();
+                }
+                update(m, msg)
+            },
+            view,
+        )
+        .with_sheet_from(following(For::Panel));
+        let menu = LauncherMsg::ContextMenuOpened {
+            target: MenuTarget::Power,
+            at: (20.0, 0.0),
+            node,
+        };
+        let begin = [menu, LauncherMsg::MenuAnchorReady].map(ScriptStep::Message);
+        looks::assert_one_frame(app, (380, 640), begin.into(), LauncherMsg::LookChanged);
+    }
+
     /// Mutation check: give `#launcher .secondary` the colour `@control_border`.
     #[test]
     fn the_menu_can_be_read_in_both_modes() {

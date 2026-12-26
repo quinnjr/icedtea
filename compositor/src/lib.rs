@@ -473,6 +473,9 @@ pub fn create_compat_globals(
     if let Err(err) = runtime.create_security_context_manager(display) {
         tracing::error!(%err, "security contexts are unavailable; a locker that dies is not replaced");
     }
+    if let Err(err) = runtime.set_global_filter(display, lock::may_see) {
+        tracing::error!(%err, "apps in a sandbox are offered what is for the desktop");
+    }
     // A2 batch-1 passive protocols: none of these change client-visible
     // behavior on their own, they just let clients discover/opt into finer
     // scaling, buffer, and geometry hints. Non-fatal, same tone as every

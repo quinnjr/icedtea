@@ -10,15 +10,16 @@ pacman -Sy --noconfirm archlinux-keyring
 pacman -Su --noconfirm
 
 # wlroots0.20 matches the `wlr = "0.20"` crate's pkg-config requirement
-# (wlroots-0.20.pc). clang is for wlr-sys's bindgen; foot is a Wayland
-# terminal to open test windows inside the compositor.
+# (wlroots-0.20.pc), and compositor/build.rs wants 0.20.3. clang is for
+# wlr-sys's bindgen; foot is a Wayland terminal to open test windows inside the
+# compositor.
 #
 # wdm (the box's display manager) is not in this list: it is not in
 # `core`/`extra`, so a `pacman -S wdm-wayland` would abort this whole phase.
 # It comes from AUR below.
 pacman -S --noconfirm --needed \
   base-devel git rustup clang pkgconf \
-  wlroots0.20 wayland wayland-protocols \
+  "wlroots0.20>=0.20.3" wayland wayland-protocols \
   libinput libxkbcommon pixman libdrm mesa \
   seatd xorg-xwayland polkit \
   gtk4 gtk4-layer-shell dbus \

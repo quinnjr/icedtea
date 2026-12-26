@@ -975,6 +975,27 @@ impl Compositor {
         }
     }
 
+    /// A keyboard that counts at the lock screen as well, as the user's own does. One
+    /// that any other program brings along does nothing there.
+    #[must_use]
+    pub fn keyboard(&self) -> VirtualKeyboardClient {
+        self.by_way_of_the_lockers(VirtualKeyboardClient::spawn)
+    }
+
+    /// A pointer that does, see [`Self::keyboard`].
+    #[must_use]
+    pub fn pointer(&self) -> VirtualPointerClient {
+        self.by_way_of_the_lockers(VirtualPointerClient::spawn)
+    }
+
+    fn by_way_of_the_lockers<T>(&self, spawn: impl FnOnce(&str) -> T) -> T {
+        let common = runtime_dir().join(&self.socket);
+        // Whoever is connected stays so once it is closed.
+        let socket = icedtea_compositor::lock::open_locker_socket(&common);
+        let socket = socket.expect("the socket for lockers");
+        spawn(socket.path().to_str().expect("text"))
+    }
+
     /// Block until an event matching `pred` arrives; panics on timeout.
     ///
     /// The predicate sees the inner [`Event`]; the `seq` wrapper is dropped
@@ -1140,6 +1161,10 @@ struct ClientState {
     key_events: u32,
     /// The keys that were pressed, in order.
     keys_pressed: Vec<u32>,
+    /// How many `wl_keyboard.keymap` events have arrived.
+    keymaps: u32,
+    /// How many `wl_keyboard.modifiers` events have arrived.
+    modifiers: u32,
     /// The surface that has the keyboard, from `wl_keyboard.enter`/`leave`.
     keyboard_focus: Option<wl_surface::WlSurface>,
     /// What this client's own clipboard data source answers `send` with. The
@@ -1315,6 +1340,8 @@ struct ClientState {
     idle_idled: bool,
     /// As `idle_idled`, for `resumed`.
     idle_resumed: bool,
+    /// How often it was, ever.
+    idle_resumes: u32,
 
     // --- keyboard shortcuts-inhibit (M8) ---
     /// Bound whenever advertised; used by [`ShortcutsInhibitClient`].
@@ -2147,6 +2174,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
         // `enter` (on focus) is the one this harness relies on. The `keymap`
         // event's fd is dropped with the event.
         match event {
+            wl_keyboard::Event::Keymap { .. } => state.keymaps += 1,
+            wl_keyboard::Event::Modifiers { .. } => state.modifiers += 1,
             wl_keyboard::Event::Enter {
                 serial, surface, ..
             } => {
@@ -2354,7 +2383,10 @@ impl Dispatch<ext_idle_notification_v1::ExtIdleNotificationV1, ()> for ClientSta
     ) {
         match event {
             ext_idle_notification_v1::Event::Idled => state.idle_idled = true,
-            ext_idle_notification_v1::Event::Resumed => state.idle_resumed = true,
+            ext_idle_notification_v1::Event::Resumed => {
+                state.idle_resumed = true;
+                state.idle_resumes += 1;
+            }
             _ => {}
         }
     }
@@ -5813,6 +5845,18 @@ pub struct SessionLockClient {
     qh: QueueHandle<ClientState>,
     state: ClientState,
     lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
+    _end: HangsUp,
+}
+
+/// Ends a connection as it is dropped. To close it is not enough: a program that another thread of
+/// the tests is just about to start has a copy of each open socket until then, and the compositor
+/// takes the client for one that is still there.
+struct HangsUp(UnixStream);
+
+impl Drop for HangsUp {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl SessionLockClient {
@@ -5820,6 +5864,7 @@ impl SessionLockClient {
     /// `ext_session_lock_manager_v1` or a `wl_output`.
     pub fn spawn(socket: &str) -> SessionLockClient {
         let stream = UnixStream::connect(runtime_dir().join(socket)).expect("connect");
+        let end = HangsUp(stream.try_clone().expect("another handle"));
         let (conn, queue, qh, state) = bind(stream);
         assert!(
             state.session_lock_manager.is_some(),
@@ -5831,6 +5876,7 @@ impl SessionLockClient {
             qh,
             state,
             lock: None,
+            _end: end,
         }
     }
 
@@ -5935,6 +5981,32 @@ impl SessionLockClient {
     pub fn key_events(&mut self) -> u32 {
         let _ = self.queue.roundtrip(&mut self.state);
         self.state.key_events
+    }
+
+    /// Have a text field on the lock screen, as one made with a toolkit has.
+    pub fn take_text(&mut self) {
+        let manager = self.state.text_input_manager.as_ref();
+        let manager = manager.expect("no zwp_text_input_manager_v3");
+        let seat = self.state.seat.as_ref().expect("no wl_seat");
+        let field = manager.get_text_input(seat, &self.qh, ());
+        self.state.text_input = Some(field.clone());
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+        field.enable();
+        field.commit();
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// What an input method has put into that field, after one roundtrip.
+    pub fn texts(&mut self) -> &[String] {
+        let _ = self.queue.roundtrip(&mut self.state);
+        &self.state.text_input_commit_strings
+    }
+
+    /// How often this client was told of a keymap to read its keys by, and of
+    /// modifiers, ever, after one roundtrip.
+    pub fn keymaps_and_modifiers(&mut self) -> (u32, u32) {
+        let _ = self.queue.roundtrip(&mut self.state);
+        (self.state.keymaps, self.state.modifiers)
     }
 
     /// How many `wl_pointer.button` events this client has received, ever,
@@ -6129,6 +6201,11 @@ impl OutputManagerClient {
             queue.roundtrip(&mut state).expect("roundtrip");
         }
         (queue, state)
+    }
+
+    /// Be a client that knows the outputs, until what this returns is dropped.
+    pub fn stay(socket: &str) -> impl Sized + use<> {
+        Self::connect(socket)
     }
 
     /// The outputs there are, the ones that are off included.
@@ -6419,6 +6496,22 @@ impl IdleNotifyClient {
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    /// How often this client was told that somebody is there again, after one roundtrip.
+    pub fn resumes(&mut self) -> u32 {
+        let _ = self.queue.roundtrip(&mut self.state);
+        self.state.idle_resumes
+    }
+
+    /// Whether `resumed` arrives within so many milliseconds.
+    pub fn resumed_within(&mut self, ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while !self.state.idle_resumed && Instant::now() < deadline {
+            let _ = self.queue.roundtrip(&mut self.state);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.state.idle_resumed
     }
 
     /// Pump for up to `ms` and report whether `idled` fired during that
