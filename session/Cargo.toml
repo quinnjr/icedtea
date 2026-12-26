@@ -20,6 +20,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+crossbeam-channel.workspace = true
 icedtea-harness = { path = "../harness" }
 icedtea-compositor = { path = "../compositor" }
 tempfile = "3"

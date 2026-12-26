@@ -1573,6 +1573,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "async-lock",
+ "crossbeam-channel",
  "icedtea-bus",
  "icedtea-compositor",
  "icedtea-contract",
