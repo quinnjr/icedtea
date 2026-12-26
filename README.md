@@ -41,9 +41,11 @@ cargo build --workspace
 cargo test -p icedtea-compositor
 ```
 
-The compositor requires system wlroots 0.20 (with XWayland headers for X11
-support), and the lock screen libpam's headers (`libpam0g-dev`, `pam-devel`; Arch has
-them in `pam`). GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
+The compositor requires system wlroots 0.20, at least 0.20.3 (with XWayland
+headers for X11 support). Older ones can crash when an output is switched on.
+The lock screen requires libpam's headers (`libpam0g-dev`, `pam-devel`; Arch
+has them in `pam`). GTK is not needed: the settings and shell apps draw with
+`icedtea-ui`.
 
 ### Running in a window
 

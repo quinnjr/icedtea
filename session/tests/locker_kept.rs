@@ -383,6 +383,39 @@ fn what_a_locker_left_in_the_background_gets_to_lock() {
     assert_eq!(session.troubles(), []);
 }
 
+/// It unlocked just before the machine sleeps, which the compositor did not let happen: it has
+/// the lock itself now. The locker has ended as after any unlock.
+#[test]
+fn a_locker_whose_unlock_came_too_late_before_sleep_is_replaced() {
+    let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
+    let done = session.dir.path().join("done");
+    let power = icedtea_registry_schema::Power {
+        locker_command: Some(format!(
+            "echo $WAYLAND_DISPLAY $$ >> {}; until [ -e {done} ]; do sleep 0.01; done; rm {done}",
+            session.dir.path().join("lockers").display(),
+            done = done.display()
+        )),
+        ..Default::default()
+    };
+    session.flow.set_policy(power);
+    *session.wm.count.lock().unwrap() = Some(3);
+    session.flow.on_lock();
+    session.wait_for_lockers(1);
+    session.wm.set(SHOWN);
+    *session.wm.count.lock().unwrap() = Some(4);
+    session.flow.on_session_lock_changed(true);
+    session.flow.on_prepare_for_sleep(true);
+
+    session.wm.set(LOCKED);
+    *session.wm.count.lock().unwrap() = Some(5);
+    std::fs::write(&done, "").expect("write");
+    session.wait_for_lockers(2);
+    session.wm.set(SHOWN);
+    session.flow.on_prepare_for_sleep(false);
+    session.no_more_lockers_than(2);
+    assert_eq!(session.unlocks(), 0, "logind is not told of an unlock");
+}
+
 /// It locked and unlocked before anyone looked.
 #[test]
 fn a_locker_that_was_quick_to_unlock_is_not_started_again() {
