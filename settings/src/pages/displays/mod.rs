@@ -243,7 +243,11 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
                 m.displays.drag = None;
                 state::accept(&mut m.displays, &applied);
             }
-            m.displays_status = STATUS_APPLIED.to_string();
+            // What was changed since is not.
+            m.displays_status = match can_revert(m) {
+                true => String::new(),
+                false => STATUS_APPLIED.to_string(),
+            };
             m.displays_unsettled = true;
         }
         OutputsMsg::ApplyFailed => {
@@ -338,6 +342,22 @@ mod tests {
         assert!(!m.displays_in_flight, "a terminal reply clears the latch");
         assert_eq!(m.displays_status, STATUS_APPLIED);
         assert!(!state::is_edited(&m.displays), "it leaves nothing to apply");
+    }
+
+    /// What is changed while an Apply is under way is still to be applied, and the bar says so
+    /// after the answer.
+    // Mutation check: say "Applied" whatever there is.
+    #[test]
+    fn a_late_applied_does_not_cover_what_is_changed_since() {
+        let mut m = dirty_model();
+        begin_request(&mut m);
+        state::place(&mut m.displays, 0, (100, 0));
+        let heads = m.displays.heads.clone();
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded);
+        assert!(can_revert(&m));
+        assert_eq!(crate::app::bar_text(&m), crate::app::UNSAVED);
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads));
+        assert_eq!(crate::app::bar_text(&m), crate::app::UNSAVED);
     }
 
     /// The only display that is on cannot be switched off, and the page says why. What the

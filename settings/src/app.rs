@@ -470,6 +470,11 @@ impl SettingsModel {
         self.model.is_dirty() || !self.maybe_applied.is_empty()
     }
 
+    /// Whether there are changes that are not applied yet, here or of a display.
+    fn is_pending(&self) -> bool {
+        self.is_dirty() || pages::displays::can_revert(self)
+    }
+
     /// Whether something would be lost if the window closed now: what is sent to be written, or
     /// set, is not.
     #[must_use]
@@ -1034,7 +1039,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                         m.say(APPLYING);
                     } else if left.is_empty() {
                         // What was edited since is not.
-                        m.say(if m.is_dirty() { "" } else { done });
+                        m.say(if m.is_pending() { "" } else { done });
                     } else {
                         m.say("");
                         m.fail(Failure::Left, format!("{done}, but for what is damaged"));
@@ -1072,7 +1077,11 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // An Apply causes it as well: that is not done yet, and what is wrong after
             // it still is.
             if m.applying.is_empty() {
-                m.mention("Compositor reloaded its configuration");
+                // It may come late, and what was changed since is not applied.
+                m.mention(match m.is_pending() {
+                    true => "",
+                    false => "Compositor reloaded its configuration",
+                });
             }
             Cmd::None
         }
@@ -3351,7 +3360,39 @@ pub(crate) mod tests {
             m.is_dirty(),
             "an external reload must not touch the working copy"
         );
+        m.model.saved = m.model.working.clone();
+        update(&mut m, Msg::ConfigReloaded);
         assert_eq!(m.status, "Compositor reloaded its configuration");
+    }
+
+    /// What comes of an Apply may come after the next change, of which the bar tells then.
+    // Mutation checks: say either whatever there is; leave out the displays.
+    #[test]
+    fn a_late_answer_does_not_cover_what_is_changed_since() {
+        type Change = fn(&mut SettingsModel);
+        let edit: Change = |m| drop(update(m, Msg::BarHeightChanged(50.0)));
+        for change in [edit, edit_display] {
+            // The change is after both answers, between them, and before both.
+            for at in 0..3 {
+                let (mut m, _workers) = test_model();
+                update(&mut m, Msg::SnapGapChanged(3.0));
+                update(&mut m, Msg::Apply);
+                let applied = Msg::Applied {
+                    shipped: std::sync::Arc::new(m.model.working.clone()),
+                    result: Ok((ReloadOutcome::Reloaded, Vec::new())),
+                };
+                let mut answers = vec![applied, Msg::ConfigReloaded];
+                let late = answers.split_off(at);
+                for answer in answers {
+                    update(&mut m, answer);
+                }
+                change(&mut m);
+                for answer in late {
+                    update(&mut m, answer);
+                    assert_eq!(bar_text(&m), UNSAVED, "{at}");
+                }
+            }
+        }
     }
 
     /// What was said before is over with a reload, but for what is wrong and for an Apply
