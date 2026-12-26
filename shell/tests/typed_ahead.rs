@@ -314,7 +314,7 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
     it.type_keys(&[SUPER]);
     it.type_keys(&word[..2]);
     let name = icedtea_contract::LAUNCHER_NAMESPACE;
-    let mut other = LayerPanelClient::map_for(&it.compositor.socket, name, false);
+    let mut other = LayerPanelClient::map_for(&it.compositor.socket, name);
     assert!(other.wait_until(LayerPanelClient::panel_has_keyboard));
     it.type_keys(&word[2..]);
     it.type_keys(&[ENTER]);

@@ -988,6 +988,13 @@ impl Compositor {
         self.by_way_of_the_lockers(VirtualPointerClient::spawn)
     }
 
+    /// [`LayerPanelClient::map_for`] of a client with a security context, as an app in a
+    /// sandbox has. Those are not told of the layer shell, but the lockers are.
+    #[must_use]
+    pub fn panel_in_a_context(&self, namespace: &str) -> LayerPanelClient {
+        self.by_way_of_the_lockers(|socket| LayerPanelClient::map_for(socket, namespace))
+    }
+
     fn by_way_of_the_lockers<T>(&self, spawn: impl FnOnce(&str) -> T) -> T {
         let common = runtime_dir().join(&self.socket);
         // Whoever is connected stays so once it is closed.
@@ -2974,51 +2981,6 @@ type Bound = (
     QueueHandle<ClientState>,
     ClientState,
 );
-
-/// A connection of a client in a sandbox, for one of a client outside.
-fn enter_sandbox(outside: UnixStream) -> UnixStream {
-    use wayland_protocols::wp::security_context::v1::client::{
-        wp_security_context_manager_v1::WpSecurityContextManagerV1,
-        wp_security_context_v1::WpSecurityContextV1,
-    };
-
-    struct Engine;
-    impl Dispatch<wl_registry::WlRegistry, wayland_client::globals::GlobalListContents> for Engine {
-        fn event(
-            _: &mut Self,
-            _: &wl_registry::WlRegistry,
-            _: wl_registry::Event,
-            _: &wayland_client::globals::GlobalListContents,
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    wayland_client::delegate_noop!(Engine: WpSecurityContextManagerV1);
-    wayland_client::delegate_noop!(Engine: WpSecurityContextV1);
-
-    let conn = Connection::from_socket(outside).expect("wayland connection");
-    let (globals, mut queue) =
-        wayland_client::globals::registry_queue_init::<Engine>(&conn).expect("registry");
-    let qh = queue.handle();
-    let manager: WpSecurityContextManagerV1 = globals
-        .bind(&qh, 1..=1, ())
-        .expect("wp_security_context_manager_v1");
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = runtime_dir().join(format!("sandbox-{}-{number}", std::process::id()));
-    let listener = std::os::unix::net::UnixListener::bind(&path).expect("listen");
-    let (open, close) = UnixStream::pair().expect("a pair");
-    let context = manager.create_listener(listener.as_fd(), close.as_fd(), &qh, ());
-    context.set_sandbox_engine("org.icedtea.harness".to_string());
-    context.commit();
-    queue.roundtrip(&mut Engine).expect("roundtrip");
-    let inside = UnixStream::connect(&path).expect("connect");
-    let _ = std::fs::remove_file(&path);
-    // Nobody is let in any more once this is closed.
-    std::mem::forget(open);
-    inside
-}
 
 fn connect_and_bind(socket: &str) -> Bound {
     let path = runtime_dir().join(socket);
@@ -5168,16 +5130,10 @@ impl LayerPanelClient {
         popup.is_some() && self.state.keyboard_focus.as_ref() == popup
     }
 
-    /// Map a surface that says it is for `namespace`, and wants the keyboard. If it
-    /// `is_sandboxed` its client has a security context, as one of Flatpak has.
-    pub fn map_for(socket: &str, namespace: &str, is_sandboxed: bool) -> LayerPanelClient {
-        let path = runtime_dir().join(socket);
-        let mut stream = UnixStream::connect(&path).expect("connect");
-        if is_sandboxed {
-            stream = enter_sandbox(stream);
-        }
+    /// Map a surface that says it is for `namespace`, and wants the keyboard.
+    pub fn map_for(socket: &str, namespace: &str) -> LayerPanelClient {
         LayerPanelClient::spawn_on(
-            bind(stream),
+            connect_and_bind(socket),
             namespace,
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
             zwlr_layer_shell_v1::Layer::Top,

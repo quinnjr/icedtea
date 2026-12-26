@@ -56,8 +56,8 @@ impl Desktop {
             compositor.wake_handle(),
         );
         let mut it = Self {
-            keyboard: VirtualKeyboardClient::spawn(&compositor.socket),
-            pointer: VirtualPointerClient::spawn(&compositor.socket),
+            keyboard: compositor.keyboard(),
+            pointer: compositor.pointer(),
             window: TestClient::map_decorated_toplevel(&compositor.socket, "a", "A"),
             seen: Cell::new(0),
             compositor,
@@ -112,9 +112,12 @@ impl Desktop {
         all[self.seen.replace(all.len())..].to_vec()
     }
 
-    fn map(&self, namespace: &str, is_sandboxed: bool) -> LayerPanelClient {
-        let socket = &self.compositor.socket;
-        let mut menu = LayerPanelClient::map_for(socket, namespace, is_sandboxed);
+    fn map(&self, namespace: &str, has_context: bool) -> LayerPanelClient {
+        let mut menu = if has_context {
+            self.compositor.panel_in_a_context(namespace)
+        } else {
+            LayerPanelClient::map_for(&self.compositor.socket, namespace)
+        };
         assert!(menu.wait_until(LayerPanelClient::panel_has_keyboard));
         self.compositor.settle();
         menu.pump();
@@ -174,11 +177,11 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
 
     // None of these is the menu, though they have the keyboard.
     it.type_keys(&[SUPER, A]);
-    for (namespace, is_sandboxed) in [(LAUNCHER_NAMESPACE, true), ("icedtea-shell", false)] {
-        let mut other = it.map(namespace, is_sandboxed);
+    for (namespace, has_context) in [(LAUNCHER_NAMESPACE, true), ("icedtea-shell", false)] {
+        let mut other = it.map(namespace, has_context);
         it.type_keys(&[B]);
         other.pump();
-        assert_eq!(other.keys_pressed(), [0; 0], "{namespace} {is_sandboxed}");
+        assert_eq!(other.keys_pressed(), [0; 0], "{namespace} {has_context}");
         it.unmap(other);
     }
     let menu = it.map(LAUNCHER_NAMESPACE, false);
