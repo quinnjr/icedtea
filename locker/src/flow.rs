@@ -76,6 +76,15 @@ pub enum Notice {
     Stuck,
 }
 
+/// Whether the user has to wait for what comes of their password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    None,
+    Short,
+    /// So long that they may want to cancel it.
+    Long,
+}
+
 /// What becomes of the lock screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -99,6 +108,8 @@ struct Attempt {
     is_ready: bool,
     /// When the last answer was given.
     answered: Option<Duration>,
+    /// That was so long ago that Esc is a way out.
+    is_long: bool,
     /// Whether what was typed before it began was asked for.
     is_first_over: bool,
     prompt: Option<Prompt>,
@@ -183,12 +194,28 @@ impl Flow {
         self.notice
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the look that has text"))]
+    pub fn wait(&self) -> Wait {
+        match &self.attempt {
+            Some(attempt) if attempt.prompt.is_none() && attempt.answered.is_some() => {
+                match attempt.is_long {
+                    true => Wait::Long,
+                    false => Wait::Short,
+                }
+            }
+            _ => Wait::None,
+        }
+    }
+
+    /// What is typed, if it is the answer to a question that says that it may be seen.
+    pub fn shown(&self) -> Option<&str> {
+        let prompt = self.prompt().filter(|prompt| prompt.echo);
+        prompt.and_then(|_| str::from_utf8(self.typed.expose()).ok())
+    }
+
     pub fn lines(&self) -> &[String] {
         &self.lines
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the look that has text"))]
     pub fn wrong(&self) -> u32 {
         self.wrong
     }
@@ -212,7 +239,12 @@ impl Flow {
     pub fn due(&self) -> Option<Duration> {
         let longest = self.attempt.as_ref().map(|it| it.began + LONGEST);
         let next = (self.is_next_wanted && self.attempt.is_none()).then_some(self.not_before);
-        [longest, next, self.forget_at].into_iter().flatten().min()
+        let long = self.attempt.as_ref().filter(|it| !it.is_long);
+        let long = long.and_then(|it| Some(it.answered? + PATIENCE));
+        [longest, next, long, self.forget_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Do what is due. This comes before anything else is done, so that nothing is taken from a
@@ -232,6 +264,10 @@ impl Flow {
         if self.attempt.as_ref().is_some_and(is_too_long) {
             self.end(asker);
             self.notice = Some(Notice::Failed);
+        }
+        if let Some(attempt) = &mut self.attempt {
+            let is_long = |answered| now.boot >= answered + PATIENCE;
+            attempt.is_long = attempt.answered.is_some_and(is_long);
         }
         if self.forget_at.is_some_and(|at| now.boot >= at) {
             self.forget_at = None;
@@ -277,6 +313,7 @@ impl Flow {
                     has_password,
                     is_ready: false,
                     answered: None,
+                    is_long: false,
                     is_first_over: false,
                     prompt: None,
                 });
@@ -315,7 +352,7 @@ impl Flow {
             }
             Key::EraseAll => self.clear(),
             Key::Enter => self.enter(now, asker),
-            Key::Escape => self.escape(now, asker),
+            Key::Escape => self.escape(asker),
             Key::Unknown | Key::Other => {}
         }
         zeroize::Zeroize::zeroize(&mut character);
@@ -340,6 +377,7 @@ impl Flow {
             Some(attempt) if attempt.prompt.is_some() => {
                 attempt.prompt = None;
                 attempt.answered = Some(now.boot);
+                attempt.is_long = false;
                 self.not_before = now.boot + FLOOR;
                 let is_sent = asker.answer(&self.typed);
                 self.clear();
@@ -360,14 +398,10 @@ impl Flow {
         }
     }
 
-    fn escape(&mut self, now: Now, asker: &mut dyn Asker) {
-        let is_checking = |it: &Attempt| {
-            let is_new = |answered| now.boot < answered + PATIENCE;
-            it.prompt.is_none() && it.answered.is_some_and(is_new)
-        };
+    fn escape(&mut self, asker: &mut dyn Asker) {
         match &self.attempt {
             // It is about to say whether that was right.
-            Some(attempt) if is_checking(attempt) => self.clear(),
+            Some(_) if self.wait() == Wait::Short => self.clear(),
             Some(_) => {
                 self.end(asker);
                 self.clear();
@@ -462,6 +496,7 @@ impl Flow {
         let is_typed_since = !is_given && self.is_next_wanted && !self.typed.is_empty();
         if is_given || is_typed_since {
             attempt.answered = Some(now.boot);
+            attempt.is_long = false;
         } else {
             // PAM counts an empty answer as a wrong one.
             self.end(asker);
@@ -605,6 +640,80 @@ mod tests {
         assert_eq!(test.say(Said::Yes), Outcome::Unlock);
         assert!(test.fake.is_let_go, "it has something left to do");
         assert_eq!(test.fake.stopped, 0);
+    }
+
+    /// The user is told that they can give up as soon as they can, which nothing else wakes for.
+    // Mutation checks: do not wake for it; say it while PAM asks.
+    #[test]
+    fn a_long_wait_is_said_when_it_is_one() {
+        let mut test = Test::answered("x");
+        assert_eq!(test.flow.wait(), Wait::Short);
+        let left = |test: &Test| test.flow.due().map(|due| due - test.now.boot);
+        assert_eq!(left(&test), Some(PATIENCE));
+        test.wait(9.0);
+        assert_eq!(test.flow.wait(), Wait::Short);
+        test.wait(1.0);
+        assert_eq!(test.flow.wait(), Wait::Long);
+        assert!(
+            left(&test).is_some_and(|left| left > Duration::ZERO),
+            "it spins"
+        );
+        test.asks(false);
+        assert_eq!(test.flow.wait(), Wait::None);
+        test.keys("y\n");
+        assert_eq!(test.flow.wait(), Wait::Short);
+        test.say(Said::No(No::Wrong));
+        assert_eq!(test.flow.wait(), Wait::None);
+    }
+
+    // Mutation check: do not look whether PAM lets it be seen.
+    #[test]
+    fn only_an_answer_that_may_be_seen_is_shown() {
+        let mut test = Test::new();
+        test.keys("abc");
+        assert_eq!(test.flow.shown(), None);
+        let mut test = Test::answered("x");
+        test.keys("abc");
+        assert_eq!(test.flow.shown(), None);
+        for (echo, shown) in [(false, None), (true, Some("4ü"))] {
+            test.asks(echo);
+            test.keys("4ü");
+            assert_eq!(test.flow.shown(), shown);
+            test.keys("\n");
+            assert_eq!(test.flow.shown(), None);
+        }
+    }
+
+    #[test]
+    fn the_panel_says_what_there_is_to_know() {
+        use crate::face::Panel;
+        let lines = |test: &Test, caps, layout| -> Vec<String> {
+            let panel = Panel::of(&test.flow, caps, layout);
+            panel.lines.into_iter().map(|(line, _)| line).collect()
+        };
+        let mut test = Test::new();
+        test.keys("x");
+        assert!(lines(&test, false, None).is_empty());
+        let all = ["Caps Lock is on.", "Keyboard: German"];
+        assert_eq!(lines(&test, true, Some("German")), all);
+        let mut test = Test::answered("x");
+        assert_eq!(lines(&test, false, None), ["Checking…"]);
+        test.wait(10.0);
+        let all = ["Still checking. Press Esc to cancel."];
+        assert_eq!(lines(&test, false, None), all);
+        let text = "One-time code: ".to_string();
+        test.say(Said::Prompt { echo: false, text });
+        assert!(
+            lines(&test, false, None).is_empty(),
+            "the empty field says it"
+        );
+        assert_eq!(Panel::of(&test.flow, false, None).hint, "One-time code");
+        test.keys("1");
+        assert_eq!(lines(&test, false, None), ["One-time code"]);
+        test.keys("\n");
+        test.say(Said::No(No::Wrong));
+        let all = ["That password is not right. Try again."];
+        assert_eq!(lines(&test, false, None), all);
     }
 
     // Mutation checks: take a yes before it is ready, while it asks, or without a try.

@@ -16,8 +16,10 @@ use icedtea_bus::Connection;
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, LockScreenState};
 use icedtea_harness::{
     CapturedFrame, OutputChange, OutputManagerClient, ScreencopyClient, VirtualKeyboardClient,
+    VirtualPointerClient,
 };
 use icedtea_locker::{LOCKED, Setup};
+use icedtea_registry::Value;
 use libtest_mimic::{Arguments, Trial};
 use rustix::process::{Resource, Rlimit, setrlimit};
 use rustix::thread::{
@@ -26,6 +28,8 @@ use rustix::thread::{
 };
 
 const ROLE: &str = "LOCKER_TEST_ROLE";
+/// The locker with the look of the desktop.
+const FULL: &str = "full locker";
 /// The directory of the test, with what is below.
 const DIRECTORY: &str = "LOCKER_TEST_DIRECTORY";
 /// PAM's services, of which there is one.
@@ -44,12 +48,12 @@ const SHIFT: u32 = 42;
 
 /// The colours of the field's border, as `paint.rs` has them.
 const READY: [u8; 3] = [0x4c, 0x9b, 0xe8];
-const BUSY: [u8; 3] = [0x7d, 0x86, 0x9a];
+const BUSY: [u8; 3] = [0x80; 3];
 const ASKED: [u8; 3] = [0xa9, 0x7b, 0xe8];
 const WRONG: [u8; 3] = [0xe5, 0x53, 0x53];
 const NOT_CHECKED: [u8; 3] = [0xe8, 0x9b, 0x3c];
-const IDLE: [u8; 3] = [0x3a, 0x41, 0x52];
-const BEHIND: [u8; 3] = [0x1b, 0x1f, 0x2a];
+const IDLE: [u8; 3] = [0x44; 3];
+const BEHIND: [u8; 3] = [0x1a; 3];
 /// The field, on an output of 1280 by 720.
 const FIELD: (usize, usize) = (320, 48);
 
@@ -64,6 +68,8 @@ fn main() -> ExitCode {
         let setup = Setup {
             pam_directory: Some(directory.join(SERVICES)),
             kept: KEPT,
+            // The colours of its field are what most of these tests look at.
+            is_plain: !matches!(std::env::var(ROLE).as_deref(), Ok(FULL | "deaf locker")),
         };
         let arguments: Vec<String> = std::env::args().skip(1).collect();
         if arguments.first().is_some_and(|first| first == "--ask") {
@@ -81,6 +87,7 @@ fn main() -> ExitCode {
         }
         return match std::env::var(ROLE).as_deref() {
             Ok("compositor") => ExitCode::from(u8::from(icedtea_compositor::run().is_err())),
+            Ok("registry") => be_the_registry(),
             Ok("deaf locker") => {
                 // As whoever starts it may have left it.
                 // SAFETY: there is one thread.
@@ -161,6 +168,18 @@ fn main() -> ExitCode {
             a_program_that_is_replaced_still_unlocks,
         ),
         test("each_output_has_the_field", each_output_has_the_field),
+        test(
+            "it_looks_like_the_desktop_and_follows_it",
+            it_looks_like_the_desktop_and_follows_it,
+        ),
+        test(
+            "a_click_wakes_it_and_one_on_the_button_unlocks",
+            a_click_wakes_it_and_one_on_the_button_unlocks,
+        ),
+        test(
+            "a_look_that_fails_does_not_keep_anyone_out",
+            a_look_that_fails_does_not_keep_anyone_out,
+        ),
         test(
             "a_try_has_little_of_what_the_locker_has",
             a_try_has_little_of_what_the_locker_has,
@@ -258,6 +277,17 @@ fn be_faulty(fault: &str, socket: i32, directory: &Path) {
     }
 }
 
+/// Keep the settings, until whoever has started this ends it.
+fn be_the_registry() -> ExitCode {
+    let (changes, changed) = crossbeam_channel::unbounded();
+    let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+    let store = std::sync::Arc::new(std::sync::Mutex::new(store.expect("a store")));
+    let _service = icedtea_registry::service::spawn(store, changed, changes).expect("the registry");
+    loop {
+        std::thread::park();
+    }
+}
+
 struct Killed(Child);
 
 impl Drop for Killed {
@@ -335,6 +365,10 @@ impl Session {
         std::fs::create_dir(session.path(SERVICES)).expect("a directory");
         std::fs::create_dir(session.path("unit")).expect("a directory");
         session.set_service(&password_is(session.directory.path(), "ab1"));
+        std::fs::create_dir_all(session.path("data/icedtea")).expect("a directory");
+        let pictures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../session/assets/wallpapers");
+        let installed = session.path("data/icedtea/wallpapers");
+        std::os::unix::fs::symlink(pictures, installed).expect("a link");
         session
     }
 
@@ -366,6 +400,7 @@ impl Session {
             .env("XDG_RUNTIME_DIR", self.directory.path())
             .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
             .env("DBUS_SYSTEM_BUS_ADDRESS", &self.address)
+            .env("XDG_DATA_HOME", self.path("data"))
             .env("LANG", "en_US.UTF-8")
             .env_remove("LC_ALL")
             .env_remove("DISPLAY")
@@ -387,6 +422,33 @@ impl Session {
         let socket = wait_for("the compositor", || self.call::<String>("WaylandDisplay"));
         let socket = self.path(&socket).to_string_lossy().into_owned();
         (compositor, socket)
+    }
+
+    fn registry(&self) -> Killed {
+        let registry = Killed(
+            self.command("registry")
+                .spawn()
+                .expect("spawn the registry"),
+        );
+        wait_for("the registry", || {
+            self.set("corner_radius", &Value::Uint(3))
+        });
+        registry
+    }
+
+    /// Set something of the desktop's appearance.
+    fn set(&self, key: &str, value: &Value) -> Option<()> {
+        let mut bytes = Vec::new();
+        value.encode(&mut bytes);
+        let path = format!("/org/icedtea/appearance/{key}");
+        let name = Some(icedtea_registry::REGISTRY_BUS_NAME);
+        let at = icedtea_registry::REGISTRY_PATH;
+        let interface = Some(icedtea_registry::REGISTRY_IFACE);
+        let what = (path, value.tag().as_u8(), bytes);
+        let reply = self
+            .connection
+            .call_method(name, at, interface, "Set", &what);
+        reply.ok().map(|_| ())
     }
 
     fn call<T: serde::de::DeserializeOwned + zbus::Type>(&self, member: &str) -> Option<T> {
@@ -899,6 +961,7 @@ fn the_third_start_does_without_what_may_hang() {
     let mut user = User::new(&socket);
     let third = start(true);
     session.wait_until_shown();
+    user.sees("the plain version", IDLE);
     let said = user.gets_in(&session, third);
     assert!(said.contains("plain"), "{said}");
     let next = session.locker("locker", false);
@@ -1254,4 +1317,186 @@ fn a_try_has_little_of_what_the_locker_has() {
         let mask = line.split_whitespace().nth(1).expect("a mask");
         assert_eq!(u64::from_str_radix(mask, 16), Ok(0), "{signals}");
     }
+}
+
+/// On an output of 1280 by 720: a place in the empty field, one on its button, and the first dot.
+const EMPTY: (usize, usize) = (700, 388);
+const BUTTON: (usize, usize) = (782, 386);
+const DOT: (usize, usize) = (476, 400);
+
+type Place = ((usize, usize), fn([u8; 3]) -> bool);
+
+impl User {
+    /// Wait until each of these places has a colour that fits.
+    fn finds(&mut self, what: &str, places: &[Place]) {
+        let mut last = Vec::new();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let frame = self.camera.capture();
+            let has = places.iter().map(|((x, y), _)| frame.rgb(*x, *y));
+            last.clear();
+            last.extend(has);
+            if last
+                .iter()
+                .zip(places)
+                .all(|(color, (_, fits))| fits(*color))
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out: {what}: {last:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn is_white(color: [u8; 3]) -> bool {
+    color == [255; 3]
+}
+
+fn is_bright(color: [u8; 3]) -> bool {
+    color.iter().all(|part| *part > 180)
+}
+
+fn is_dim(color: [u8; 3]) -> bool {
+    color.iter().all(|part| (60..120).contains(part))
+}
+
+fn is_dark(color: [u8; 3]) -> bool {
+    color.iter().all(|part| *part < 50)
+}
+
+fn is_red([r, g, b]: [u8; 3]) -> bool {
+    r > 80 && g < 40 && b < 40
+}
+
+const CORNER: (usize, usize) = (1, 1);
+
+fn it_looks_like_the_desktop_and_follows_it() {
+    let session = Session::new();
+    let _registry = session.registry();
+    let set = |key, value: &str| session.set(key, &Value::Str(value.into())).expect("set");
+    set("color_scheme", "light");
+    let (_compositor, socket) = session.compositor(1);
+    let mut user = User::new(&socket);
+    let locker = session.locker(FULL, false);
+    session.wait_until_shown();
+    user.finds("the light picture", &[(CORNER, is_bright)]);
+    user.types("a");
+    user.finds(
+        "a field with a dot on the dimmed picture",
+        &[(CORNER, is_dim), (EMPTY, is_white), (DOT, is_dark)],
+    );
+    set("color_scheme", "dark");
+    user.finds(
+        "the dark one",
+        &[(CORNER, is_dark), (EMPTY, is_dark), (DOT, is_bright)],
+    );
+    // One of the user's own, and one that is none.
+    let own = session.path("own.png");
+    let red = image::RgbImage::from_pixel(300, 200, image::Rgb([255, 0, 0]));
+    red.save(&own).expect("save");
+    set("wallpaper", own.to_str().expect("a path"));
+    user.finds("the user's own", &[(CORNER, is_red)]);
+    let damaged = session.path("damaged.png");
+    std::fs::write(&damaged, b"\x89PNG\r\n\x1a\nno picture").expect("write");
+    set("wallpaper", damaged.to_str().expect("a path"));
+    set("color_scheme", "light");
+    user.finds(
+        "the last one, and the new colours",
+        &[(CORNER, is_red), (EMPTY, is_white)],
+    );
+    // An output of another size has the picture as well, and the old one has not lost it.
+    set("wallpaper", own.to_str().expect("a path"));
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Scale(2.0));
+    // It is made smaller, to fit on what has 640 by 360 now, and is at its top.
+    let field = (733, 335);
+    user.finds(
+        "it at another scale",
+        &[(CORNER, is_red), (field, is_white)],
+    );
+    user.types("\u{8}");
+    user.gets_in(&session, locker);
+}
+
+// Mutation checks: take any click for one on the button; take none for one.
+fn a_click_wakes_it_and_one_on_the_button_unlocks() {
+    let session = Session::new();
+    let (_compositor, socket) = session.compositor(1);
+    let mut user = User::new(&socket);
+    let mut pointer = VirtualPointerClient::spawn(session.locker_display().to_str().expect("text"));
+    let mut click = |(x, y): (usize, usize)| {
+        pointer.motion_absolute(x as f64, y as f64, 1280, 720);
+        pointer.frame();
+        for is_down in [true, false] {
+            pointer.button(0x110, is_down);
+            pointer.frame();
+        }
+    };
+    let locker = session.locker(FULL, false);
+    session.wait_until_shown();
+    click((200, 200));
+    let field = |color| color == [0x1a; 3];
+    user.finds("the field", &[(EMPTY, field)]);
+    user.types("ab1");
+    user.finds("the dots", &[(DOT, is_bright)]);
+    click(EMPTY);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(session.given().is_empty() && session.is_locked());
+    click(BUTTON);
+    session.wait_until_unlocked();
+    assert!(locker.end().0.success());
+    assert_eq!(session.given(), ["ab1"]);
+}
+
+/// The children of a locker that look for what it looks like.
+fn looks_of(locker: &Locker) -> Vec<u32> {
+    let children = format!("/proc/{0}/task/{0}/children", locker.id());
+    let children = std::fs::read_to_string(children).expect("its children");
+    let is_one = |child: &u32| {
+        let line = std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
+        line.split(|byte| *byte == 0).any(|part| part == b"--look")
+    };
+    let children = children.split_whitespace();
+    children
+        .filter_map(|it| it.parse().ok())
+        .filter(is_one)
+        .collect()
+}
+
+fn signal(process: u32, signal: rustix::process::Signal) {
+    let process = i32::try_from(process)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    rustix::process::kill_process(process.expect("a process"), signal).expect("a signal");
+}
+
+fn a_look_that_fails_does_not_keep_anyone_out() {
+    let session = Session::new();
+    let _registry = session.registry();
+    let (_compositor, socket) = session.compositor(1);
+    let mut user = User::new(&socket);
+    let locker = session.locker(FULL, false);
+    session.wait_until_shown();
+    user.finds("the picture", &[(CORNER, |color| color != BEHIND)]);
+    let one = |but: Option<u32>| {
+        wait_for("--look", || {
+            let looks = looks_of(&locker);
+            looks.into_iter().find(|look| Some(*look) != but)
+        })
+    };
+    // One that ends is followed by the next, which sees what has changed.
+    let first = one(None);
+    signal(first, rustix::process::Signal::KILL);
+    let second = one(Some(first));
+    session
+        .set("color_scheme", &Value::Str("light".into()))
+        .expect("set");
+    user.types("x");
+    user.finds("the light field", &[(EMPTY, is_white)]);
+    user.types("\u{8}");
+    // And one that hangs is ended with the locker.
+    let last = wait_for("--look", || looks_of(&locker).last().copied());
+    let _ = second;
+    signal(last, rustix::process::Signal::STOP);
+    user.gets_in(&session, locker);
 }

@@ -134,6 +134,28 @@ pub unsafe fn keep_variables(is_kept: impl Fn(&str) -> bool) {
     }
 }
 
+/// The full name of whom this process belongs to, if they have given one.
+pub fn full_name() -> Option<String> {
+    let uid = rustix::process::getuid().as_raw();
+    // SAFETY: as in [`user_name`].
+    let all = unsafe {
+        let entry = libc::getpwuid(uid).as_ref()?;
+        if entry.pw_gecos.is_null() {
+            return None;
+        }
+        CStr::from_ptr(entry.pw_gecos)
+            .to_string_lossy()
+            .into_owned()
+    };
+    name_of(&all)
+}
+
+/// What follows the first comma is where they are to be found.
+fn name_of(all: &str) -> Option<String> {
+    let name = all.split(',').next().unwrap_or_default().trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// The name of whom this process belongs to.
 pub fn user_name() -> Option<CString> {
     let uid = rustix::process::getuid().as_raw();

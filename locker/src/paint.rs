@@ -7,9 +7,9 @@ pub const WIDTH: i32 = 320;
 pub const HEIGHT: i32 = 48;
 
 /// What is behind it, as 0xRRGGBB.
-pub const BACKGROUND: u32 = 0x1b_1f_2a;
-const INSIDE: u32 = 0x10_13_1a;
-const DOT: u32 = 0xf2_f4_f8;
+pub const BACKGROUND: u32 = 0x1a_1a_1a;
+const INSIDE: u32 = 0x11_11_11;
+const DOT: u32 = 0xf2_f2_f2;
 const CAPS_LOCK: u32 = 0xf5_c2_4a;
 
 const RADIUS: f32 = 8.0;
@@ -37,9 +37,9 @@ enum Tone {
 impl Tone {
     fn color(self) -> u32 {
         match self {
-            Self::Idle => 0x3a_41_52,
+            Self::Idle => 0x44_44_44,
             Self::Ready => 0x4c_9b_e8,
-            Self::Busy => 0x7d_86_9a,
+            Self::Busy => 0x80_80_80,
             Self::Asked => 0xa9_7b_e8,
             Self::Wrong => 0xe5_53_53,
             Self::Failed => 0xe8_9b_3c,

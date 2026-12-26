@@ -107,9 +107,13 @@ cloned with every redraw. That is right for an app and wrong here, and to change
 would touch the whole toolkit of 100k lines. Used are `text`, `paint` and `shm` alone,
 with `default-features = false, features = ["fontconfig"]`: no a11y, no bus, no GPU.
 
-*Budgets*, to be measured before it is done and noted here: first frame (plain colour,
-clock follows) within 100 ms of its start; 40 MB resident beyond the wallpaper's pixels
-(33 MB for each 4K size); no wake-up while locked but the clock's, once a minute.
+*Budgets*, and what was measured on one 4K output (2026-12-26, a build for tests):
+
+| | Budget | Measured |
+|---|---|---|
+| Lock screen on the output (plain colour, clock follows) after its start | 100 ms | 78 ms; the picture after 520 ms |
+| Resident beyond the wallpaper's pixels (33 MB for each 4K size) | 40 MB | 20 MB, and `--look` 18 MB; 6 and 3 MB are theirs alone |
+| Wake-ups while locked | the clock's, once a minute | that and the frame for it; `--look` none |
 
 ## Locking, step by step
 
@@ -136,7 +140,8 @@ clock follows) within 100 ms of its start; 40 MB resident beyond the wallpaper's
    and types on would else find the first letters missing. But no try begins before `locked`,
    on no path, and Enter before it is dropped and not remembered. Backspace, Esc and Ctrl+U
    work. The compose table is a file that can hang, and is read only now: a dead key or
-   Compose before that clears the field, and nothing is typed until `locked`. Keys that are
+   Compose before that clears the field, and nothing is typed until `locked`: of a password
+   with a dead key in its middle only what is typed afterwards is left. Keys that are
    held as the lock screen gets the keyboard were pressed for a window and do not count. If
    `finished` comes instead, it exits with 1.
 4. Font, clock, `--look`.
@@ -325,9 +330,19 @@ locale and a change of the time zone.
 
 - Wallpaper and colours come from `appearance`, and follow light and dark while locked.
   The text is white on the dimmed picture in both, and the field has the theme's colours.
+  What lies on the picture (the field's edge, the disc behind the silhouette) has those of the
+  dark mode in both. All is black and grey but the accent, the plain version's marks included.
+- **The clock on a bright picture:** `--look` darkens the lower part of the picture as much as
+  white, large text needs (a contrast of 3 to 1), and fades that out upwards. A picture that is
+  dark enough stays as it is.
+- The time is written as the taskbar does, with 24 hours. The date is that of the locale.
+- Below the field: what came of the last try, "Checking…", Caps Lock, what PAM says (four lines
+  each at most), and the keyboard's layout if there are several.
+- A click wakes it, and one on the button is Enter. The pointer shows for 5 s after it moved.
+- On an output that is too small (a scale of 2 on 1280 by 720) all of it is made smaller.
 - *Never:* notifications or their number, media, windows, clipboard, host name, account
   name, how many tries there were. A picture of the user (`~/.face`) is not read.
-- *Not from the mock-up, for now* (see [Open questions](#open-questions)): network and
+- *Not from the mock-up* (see [Decided](#decided)): network and
   battery, the power menu, the button that shows the password.
 
 **Outputs.** Each has the same: which one the user looks at is not known, and one may be
@@ -347,11 +362,12 @@ switch to. Two people at one computer log out, or use another VT.
 
 - No new key. `locker_command` gets the default `icedtea-locker` in place of null. Who set
   one keeps it, and any other locker still works, as the daemon treats ours like any.
-  Null set by hand still means none.
+  Null still means none.
 - For who had none, this means that the session is locked before sleep from then on
   (`lock_before_sleep` is true by default), and that Lock in the menu works. The idle
-  timeout stays off by default. Whether that is what everyone gets is not decided
-  ([Open questions](#open-questions)); it is one line, the default of `lock_before_sleep`.
+  timeout stays off by default. That is so for everyone ([Decided](#decided)): older versions
+  wrote a null for each user who had chosen nothing, which `icedtea-registryd` takes away,
+  once. A null that is set after that is a choice, and stays.
   Release notes and the daemon's texts, which name
   swaylock, say so.
 - Packages: the program and the PAM file belong to the desktop's package; `swaylock` is no
@@ -463,14 +479,20 @@ as `locker_command`.
 
 A security review of the code after step 3, and of the whole before step 5 is merged.
 
+## Decided
+
+By the user, on 2026-12-26:
+
+| | |
+|---|---|
+| **No button that shows the password** | The text would go through the font's shaping and its caches, and into frames that other programs can take. The layout's name and Caps Lock answer most of what it is for |
+| **No network, battery or power menu in the first version** | The first two need `icedtea-system` over the bus; `--look` could bring them later without the locker changing. Restart and Shut down end the user's unsaved work at a stranger's hand, and the compositor refuses the same by key. The computer's own keys and lid still put it to sleep |
+| **`icedtea-locker`, before sleep, for everyone who chose nothing** | A desktop that does not lock before sleep unless told to is the worse surprise |
+
 ## Open questions
 
 | | Recommendation |
 |---|---|
-| **The button that shows the password** (in the mock-up) | Leave it out. The text would go through the font's shaping and its caches, and into frames that other programs can take. The layout's name and Caps Lock answer most of what it is for |
-| **Network and battery** (in the mock-up) | Leave them out at first. They need `icedtea-system` over the bus; `--look` could bring them later without the locker changing |
-| **Power menu** (in the mock-up) | Leave it out. Restart and Shut down end the user's unsaved work at a stranger's hand, and the compositor refuses the same by key. The computer's own keys and lid still put it to sleep |
-| **Default `icedtea-locker` for everyone who set none** | Yes. A desktop that does not lock before sleep unless told to is the worse surprise |
 | **Screen reader** | Not in the first version, and to be said in the release notes: AT-SPI is a bus connection in the process with the password. Next step: `--look`'s place in it, with names and messages and never a key |
 | **Computers with touch alone** | They cannot type at the lock screen, as today. An on-screen keyboard of the locker's own is a piece of its own; until then such a user is better off without a lock |
 | **Fingerprint next to the password** | After the first version, by a second try with a service of its own |

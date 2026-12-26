@@ -48,9 +48,10 @@ pub enum Said {
 }
 
 /// One line that shows as what it is: nothing in it has what follows run the other way.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     let turns = |c: &char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    let plain = |c: char| if c.is_control() { ' ' } else { c };
+    let ends_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let plain = |c: char| if ends_line(c) { ' ' } else { c };
     let mut all = text.chars().filter(|c| !turns(c)).map(plain);
     let mut line: String = all.by_ref().take(LONGEST_LINE).collect();
     if all.next().is_some() {
@@ -161,7 +162,7 @@ mod tests {
     use super::*;
 
     fn pair() -> (rustix::fd::OwnedFd, rustix::fd::OwnedFd) {
-        crate::attempt::socket_pair().expect("a pair of sockets")
+        crate::child::socket_pair().expect("a pair of sockets")
     }
 
     #[test]
@@ -230,6 +231,10 @@ mod tests {
         for turn in ['\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}'] {
             let line = Said::Info("ab עב".to_string());
             assert_eq!(decode(&format!("a{turn}b עב")), Some(line));
+        }
+        for end in ['\u{2028}', '\u{2029}', '\n', '\u{85}'] {
+            let line = Said::Info("a b".to_string());
+            assert_eq!(decode(&format!("a{end}b")), Some(line));
         }
         let long = "x".repeat(200);
         assert_eq!(decode(&long), Some(Said::Info(long.clone())));

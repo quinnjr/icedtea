@@ -2,13 +2,11 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, OsString};
-use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
-
-use rustix::process::{Pid, Signal};
+use std::os::fd::OwnedFd;
 
 use crate::pam::{self, Pam, Talk};
 use crate::wire::{No, Packet, Said};
-use crate::{Setup, service, sys};
+use crate::{Setup, child, service, sys};
 
 pub const SERVICE: &CStr = c"icedtea-locker";
 /// The argument that makes the program this one. The socket and the process that started it follow,
@@ -52,28 +50,15 @@ impl Locker {
 
 /// Be `--ask` with these arguments after it, and return the status to exit with.
 pub fn run(setup: &Setup, arguments: &[OsString]) -> u8 {
-    let mut numbers = arguments
-        .iter()
-        .map(|text| text.to_str()?.parse::<i32>().ok());
     let is_check = arguments.first().is_some_and(|first| first == CHECK);
-    let socket = numbers.next().flatten().filter(|socket| *socket > 2);
-    let parent = numbers.next_back().flatten().and_then(Pid::from_raw);
-    // Nothing of what follows is shown to anyone, or left without whoever waits for it.
-    sys::reset_signals();
-    sys::close_inherited(socket);
-    let is_ready = sys::keep_private().is_ok()
-        && rustix::process::set_parent_process_death_signal(Some(Signal::KILL)).is_ok()
-        && parent.is_some()
-        && rustix::process::getppid() == parent;
-    if !is_ready {
+    let Some(given) = child::be(arguments) else {
         say!("--ask is for the lock screen alone");
         return 2;
-    }
-    let _ = rustix::thread::set_name(c"icedtea-locker");
+    };
     if is_check {
         return check(setup);
     }
-    let Some(socket) = socket.and_then(take_socket) else {
+    let Some(socket) = given.socket() else {
         say!("--ask without a socket");
         return 2;
     };
@@ -91,17 +76,6 @@ pub fn run(setup: &Setup, arguments: &[OsString]) -> u8 {
             1
         }
     }
-}
-
-/// The socket that the locker has left open for us. The programs that a module starts do not get
-/// it.
-fn take_socket(socket: RawFd) -> Option<OwnedFd> {
-    // SAFETY: it is not closed while it is borrowed. A number that is none makes the call fail.
-    let given = unsafe { BorrowedFd::borrow_raw(socket) };
-    rustix::io::fcntl_dupfd_cloexec(given, 3).ok().inspect(|_| {
-        // SAFETY: nobody has it but this function, and `given` is not used any more.
-        unsafe { rustix::io::close(socket) };
-    })
 }
 
 /// Say it in the journal, if there is one. The programs that a module starts are to end by SIGPIPE,

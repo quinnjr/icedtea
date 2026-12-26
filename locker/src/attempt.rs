@@ -1,16 +1,13 @@
 //! A try as the locker sees it: the `--ask` that it has started, and what it hears from it.
 
-use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
-use std::process::{Child, Command, Stdio};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::process::Child;
 use std::time::Duration;
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::{Errno, FdFlags};
-use rustix::net::{AddressFamily, SocketFlags, SocketType};
-use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::io::Errno;
 
+use crate::child::{self, Variables, is_gone_within};
 use crate::flow::{Asker, CannotAsk};
 use crate::secret::Secret;
 use crate::sys::Now;
@@ -23,41 +20,15 @@ const KILL_GRACE: Duration = Duration::from_millis(500);
 /// The most of those before no more are started.
 const MOST_STUCK: usize = 3;
 
-pub fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let flags = SocketFlags::CLOEXEC;
-    let pair = rustix::net::socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None);
-    Ok(pair?)
-}
-
-/// This very program, whatever became of its file since it was started, as `--ask`.
-fn command(variables: &[(OsString, OsString)], socket: &str) -> Command {
-    let mut command = Command::new("/proc/self/exe");
-    command
-        .args([ask::ASK, socket, &std::process::id().to_string()])
-        .env_clear()
-        .envs(variables.iter().map(|(name, value)| (name, value)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    command
-}
-
 /// Whether PAM can be started, or `None` if that is not known after `patience`.
 pub fn check(setup: &Setup, patience: Duration) -> io::Result<Option<bool>> {
-    let mut child = command(&setup.variables(), ask::CHECK).spawn()?;
+    let mut child = child::command(ask::ASK, ask::CHECK, &setup.variables()).spawn()?;
     let is_done = is_gone_within(&child, patience);
     if !is_done.unwrap_or(false) {
         let _ = child.kill();
         return Ok(None);
     }
     Ok(Some(child.wait()?.success()))
-}
-
-fn is_gone_within(child: &Child, patience: Duration) -> io::Result<bool> {
-    let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
-    let gone = pidfd_open(pid.ok_or(io::ErrorKind::NotFound)?, PidfdFlags::empty())?;
-    let patience = Timespec::try_from(patience).map_err(io::Error::other)?;
-    let mut gone = [PollFd::new(&gone, PollFlags::IN)];
-    Ok(poll(&mut gone, Some(&patience))? > 0)
 }
 
 /// Whether another start may do better.
@@ -72,7 +43,7 @@ fn why_not(err: &io::Error) -> CannotAsk {
 
 /// Starts the tries, of which there is one at a time.
 pub struct Attempts {
-    variables: Vec<(OsString, OsString)>,
+    variables: Variables,
     running: Option<(Child, OwnedFd)>,
     /// Those that were killed, and since when, by the clock that goes on.
     ending: Vec<(Child, Duration)>,
@@ -115,14 +86,7 @@ impl Asker for Attempts {
         if self.ending.iter().filter(is_stuck).count() >= MOST_STUCK {
             return Err(CannotAsk::Stuck);
         }
-        let start = || {
-            let (here, there) = socket_pair()?;
-            // For the child, which no other is started next to.
-            rustix::io::fcntl_setfd(&there, FdFlags::empty())?;
-            let child = command(&self.variables, &there.as_raw_fd().to_string()).spawn()?;
-            io::Result::Ok((child, here))
-        };
-        match start() {
+        match child::start(ask::ASK, &self.variables) {
             Ok(running) => {
                 self.running = Some(running);
                 Ok(())

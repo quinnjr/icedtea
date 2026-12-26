@@ -80,6 +80,17 @@ impl Keys {
         self.state.as_ref().is_some_and(is_on)
     }
 
+    /// The name of the layout that is used, if there are several.
+    pub fn layout(&self) -> Option<String> {
+        let state = self.state.as_ref()?;
+        let keymap = state.get_keymap();
+        let count = keymap.num_layouts();
+        let is_used =
+            |layout: &u32| state.layout_index_is_active(*layout, xkb::STATE_LAYOUT_EFFECTIVE);
+        let used = (0..count).find(is_used).filter(|_| count > 1)?;
+        Some(keymap.layout_get_name(used).to_string())
+    }
+
     /// What a dead key has begun is over.
     pub fn reset(&mut self) {
         if let Some(compose) = &mut self.compose {
@@ -358,6 +369,15 @@ pub mod tests {
             Keys::new().press(Y, Duration::ZERO).is_none(),
             "without any"
         );
+    }
+
+    #[test]
+    fn the_layout_is_named_if_there_are_several() {
+        assert_eq!(keys("de", "").layout(), None);
+        let mut keys = keys("us,de", "");
+        assert_eq!(keys.layout().as_deref(), Some("English (US)"));
+        keys.set_modifiers(0, 0, 0, 1);
+        assert_eq!(keys.layout().as_deref(), Some("German"));
     }
 
     #[test]

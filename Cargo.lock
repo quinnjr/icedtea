@@ -1607,14 +1607,20 @@ dependencies = [
 name = "icedtea-locker"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "icedtea-bus",
  "icedtea-compositor",
  "icedtea-contract",
  "icedtea-harness",
+ "icedtea-registry",
+ "icedtea-registry-schema",
+ "icedtea-ui",
+ "image",
  "libc",
  "libtest-mimic",
  "rustix 1.1.7",
  "serde",
+ "skia-rs-safe",
  "tempfile",
  "wayland-client",
  "wayland-protocols",

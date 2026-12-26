@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! icedtea-locker       Wayland, keys, the password, drawing (`screen`, `flow`)
+//!  ├─ --look           colours, picture and name (`look`)
 //!  └─ --ask            one for each try: PAM, and nothing else (`ask`)
 //! ```
 //!
@@ -21,8 +22,12 @@ macro_rules! say {
 
 mod ask;
 mod attempt;
+mod calendar;
+mod child;
+mod face;
 mod flow;
 mod keys;
+mod look;
 mod paint;
 mod pam;
 mod screen;
@@ -55,31 +60,42 @@ const FOR_PAM: [&str; 6] = [
     "XDG_RUNTIME_DIR",
     "KRB5CCNAME",
 ];
-/// And what the locker keeps beyond that.
-const FOR_US: [&str; 5] = [
+/// And what `--look` gets beyond that, for the registry and for where the pictures are.
+const FOR_LOOK: [&str; 3] = ["DBUS_SESSION_BUS_ADDRESS", "XDG_DATA_HOME", "XDG_DATA_DIRS"];
+/// And what the locker keeps beyond that. The folders are where fontconfig looks.
+const FOR_US: [&str; 6] = [
     "WAYLAND_DISPLAY",
-    "DBUS_SESSION_BUS_ADDRESS",
     "TZ",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
     "XCOMPOSEFILE",
     LOCKED,
 ];
 
 /// How the locker differs in a test. The program that is shipped has no way to be told any of it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Setup {
     /// Where the services of PAM are, instead of [`PAM_DIRECTORIES`].
     pub pam_directory: Option<PathBuf>,
     /// Variables that all of its processes keep.
     pub kept: &'static [&'static str],
+    /// Look as the plain version does, but work as the other.
+    pub is_plain: bool,
 }
 
 impl Setup {
-    /// The environment of a child.
-    fn variables(&self) -> Vec<(OsString, OsString)> {
-        let is_kept = |name: &str| self.is_for_pam(name);
-        std::env::vars_os()
-            .filter(|(name, _)| name.to_str().is_some_and(is_kept))
-            .collect()
+    /// The environment of `--ask`.
+    fn variables(&self) -> child::Variables {
+        variables(|name| self.is_for_pam(name))
+    }
+
+    /// The environment of `--look`.
+    fn variables_for_look(&self) -> child::Variables {
+        variables(|name| self.is_for_pam(name) || FOR_LOOK.contains(&name))
+    }
+
+    fn is_for_us(&self, name: &str) -> bool {
+        self.is_for_pam(name) || FOR_LOOK.contains(&name) || FOR_US.contains(&name)
     }
 
     fn is_for_pam(&self, name: &str) -> bool {
@@ -94,6 +110,12 @@ impl Setup {
     }
 }
 
+fn variables(is_kept: impl Fn(&str) -> bool) -> child::Variables {
+    std::env::vars_os()
+        .filter(|(name, _)| name.to_str().is_some_and(&is_kept))
+        .collect()
+}
+
 /// Be the program. This is all of its `main`, and returns the status to exit with.
 ///
 /// Without an argument it locks. With `--check` it says whether it could unlock, by its status.
@@ -102,6 +124,7 @@ pub fn run(setup: &Setup) -> u8 {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|first| first.to_str()) {
         Some(ask::ASK) => return ask::run(setup, &arguments[1..]),
+        Some(look::LOOK) => return look::run(&arguments[1..]),
         Some(ask::CHECK) if arguments.len() == 1 => {}
         None if arguments.is_empty() => {}
         _ => {
@@ -119,7 +142,7 @@ pub fn run(setup: &Setup) -> u8 {
     // With `WAYLAND_DEBUG`, each key would be in the journal.
     // SAFETY: there is one thread, as this is where `main` begins.
     unsafe {
-        sys::keep_variables(|name| setup.is_for_pam(name) || FOR_US.contains(&name));
+        sys::keep_variables(|name| setup.is_for_us(name));
     }
     if !arguments.is_empty() {
         return u8::from(!can_unlock(setup));
