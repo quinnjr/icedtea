@@ -48,23 +48,40 @@ impl Clock for MonotonicClock {
 /// `Cell` rather than a `&mut` API so a `ManualClock` can be shared through
 /// an `Rc<dyn Clock>` with the widget under test and still be advanced from
 /// the test body.
-pub struct ManualClock(Cell<Duration>);
+pub struct ManualClock {
+    now: Cell<Duration>,
+    /// How much later each reading is than the one before.
+    tick: Duration,
+}
 
 impl ManualClock {
     /// A clock reading zero.
     #[must_use]
     pub fn new() -> Self {
-        Self(Cell::new(Duration::ZERO))
+        Self {
+            now: Cell::new(Duration::ZERO),
+            tick: Duration::ZERO,
+        }
+    }
+
+    /// One that goes on a little with each reading, as a real one does: what was read first in a
+    /// frame is before what was read later.
+    #[must_use]
+    pub fn ticking() -> Self {
+        Self {
+            tick: Duration::from_micros(1),
+            ..Self::new()
+        }
     }
 
     /// Move the clock forward by `ms` milliseconds.
     pub fn advance_ms(&self, ms: u64) {
-        self.0.set(self.0.get() + Duration::from_millis(ms));
+        self.now.set(self.now.get() + Duration::from_millis(ms));
     }
 
     /// Move the clock to exactly `ms` milliseconds past its epoch.
     pub fn set_ms(&self, ms: u64) {
-        self.0.set(Duration::from_millis(ms));
+        self.now.set(Duration::from_millis(ms));
     }
 }
 
@@ -76,7 +93,9 @@ impl Default for ManualClock {
 
 impl Clock for ManualClock {
     fn now(&self) -> Duration {
-        self.0.get()
+        let now = self.now.get();
+        self.now.set(now + self.tick);
+        now
     }
 }
 
@@ -86,7 +105,7 @@ mod tests {
     use std::time::Duration;
 
     // Mutation check: make `advance_ms` assign instead of add
-    // (`self.0.set(Duration::from_millis(ms))`) and the third assertion fails.
+    // (`self.now.set(Duration::from_millis(ms))`) and the third assertion fails.
     #[test]
     fn a_manual_clock_starts_at_zero_and_only_moves_when_told_to() {
         let clock = ManualClock::new();
