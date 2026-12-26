@@ -197,10 +197,12 @@ mod tests {
         let flow = &flow;
         std::thread::scope(|scope| {
             scope.spawn(move || flow.check_now(Duration::from_secs(2)));
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
             let check = loop {
                 if let Some(check) = flow.state().check {
                     break check;
                 }
+                assert!(std::time::Instant::now() < deadline, "nobody knows of it");
                 std::thread::yield_now();
             };
             let pid = |child: &Pid| u32::try_from(child.as_raw_nonzero().get()).ok();

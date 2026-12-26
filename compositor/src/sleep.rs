@@ -879,6 +879,9 @@ mod tests {
         };
         assert!(is_wanted(Some(&locker(Some("swaylock"), true))));
         assert!(!is_wanted(Some(&locker(None, true))));
+        // It depends on where this runs whether that has its service of PAM.
+        let own = Power::default();
+        assert_eq!(is_wanted(Some(&own)), own.can_lock());
         assert!(!is_wanted(Some(&locker(Some("swaylock"), false))));
         let away = Err(RegistryError::Unavailable("away".to_string()));
         assert_eq!(is_locker_damaged(&away), None, "what was known holds");

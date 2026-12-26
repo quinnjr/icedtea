@@ -490,6 +490,7 @@ impl Keeper {
     pub(crate) fn asked() -> Self {
         Self {
             attempts: LOCK_ATTEMPTS,
+            request: 1,
             ..Self::default()
         }
     }
