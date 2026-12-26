@@ -751,7 +751,7 @@ struct Logout {
 // Mutation checks: leave no word of it, or take it back with the answer; do not look when there is
 // a compositor, or only when that says how the screen is; do not try again to show it; leave the
 // word when it is told; do not wait for whoever asked; go by neither the age nor the compositor;
-// have each look wait for the one before.
+// have each look wait for the one before, or keep others from reading the word.
 #[test]
 fn a_logout_that_a_crash_took_is_told_of_once() {
     use Asker::{Answered, Killed, Waits};
@@ -929,6 +929,12 @@ fn lose(row: Logout) {
     }
     let word = login.dir.path().join("icedtea-session-Quit.lock");
     let read = || std::fs::read_to_string(&word).expect("read");
+    // The daemon takes it for no more than reading, which others can do as well: see
+    // `a_logout_is_asked_for_while_the_daemon_reads_of_the_last_one`.
+    let reads = std::fs::File::open(&word).expect("its file");
+    if row.asker != Asker::Waits {
+        reads.lock_shared().expect("nobody waits any more");
+    }
     if row.age > 0 {
         let was = read();
         let (asked_at, compositor) = was.split_once(' ').expect("a word");
