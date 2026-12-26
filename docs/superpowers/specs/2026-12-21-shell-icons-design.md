@@ -424,7 +424,8 @@ order reversed. The B3 review loop is not interrupted for it.
 - **Memory.** A wallpaper is decoded on a thread of its own and kept as large as
   the largest output needs it, in its own pixels: 8 MB for 1920x1080 and 32 MB
   for 3840x2160, and the same again for each output. It is decoded again only
-  for an output that needs more.
+  for an output that needs more, once at a time; if its file is gone by then,
+  the one there is stays.
 - **The page.** Three pictures to click under "Wallpaper", in the mode that is
   chosen on the page and with that one marked, then the user's own with its path
   and "Choose a picture…". "Remove" is back to waves.

@@ -1911,25 +1911,26 @@ impl State {
             return;
         };
         match rx.try_recv() {
-            Ok(decoded) => {
-                self.wallpaper_rx = None;
-                self.wallpaper.arrive(decoded);
-                // They still show the one before, and are not refreshed in place.
-                self.remove_wallpaper_nodes();
-                self.sync_wallpaper_nodes();
-            }
+            Ok(decoded) => self.wallpaper_arrived(decoded),
             // It exits once it has sent its one result, which was not taken: it panicked.
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 tracing::warn!(
                     "wallpaper decode worker thread exited without producing a result \
-                     (it likely panicked); wallpaper stays solid-color"
+                     (it likely panicked)"
                 );
-                self.wallpaper_rx = None;
-                self.wallpaper.arrive(None);
-                self.remove_wallpaper_nodes();
+                self.wallpaper_arrived(None);
             }
             Err(crossbeam_channel::TryRecvError::Empty) => {}
         }
+    }
+
+    fn wallpaper_arrived(&mut self, decoded: Option<render::Decoded>) {
+        self.wallpaper_rx = None;
+        if self.wallpaper.arrive(decoded) {
+            // They still show the one before, and are not refreshed in place.
+            self.remove_wallpaper_nodes();
+        }
+        self.sync_wallpaper_nodes();
     }
 
     /// Have the desktop show the picture at `path`. The one before stays until this one is
@@ -1957,8 +1958,11 @@ impl State {
     }
 
     /// Have the wallpaper decoded if it is not yet, or not large enough for the outputs that there
-    /// are now.
+    /// are now. One at a time: whatever comes is looked at again.
     fn fit_wallpaper(&mut self) {
+        if self.wallpaper_rx.is_some() {
+            return;
+        }
         if let Some(path) = self.wallpaper.to_decode(&self.output_sizes()) {
             self.spawn_wallpaper(Some(path));
         }
@@ -12334,7 +12338,8 @@ mod tests {
     /// A set of ours goes with the mode on each output, at once and with no plain colour in
     /// between. A picture of the user's own does not. What cannot be decoded leaves that colour.
     // Mutation checks: compare only the path in `apply_reloaded_config`; clear the one before in
-    // `want_wallpaper`; keep the nodes in `drain_wallpaper`, or with no wallpaper at all.
+    // `want_wallpaper`, or go on waiting for it; keep the nodes in `wallpaper_arrived`, or with no
+    // wallpaper at all.
     #[test]
     fn the_wallpaper_goes_with_the_mode_and_without_a_flash() {
         use icedtea_registry_schema::ColorScheme;
@@ -12386,6 +12391,15 @@ mod tests {
             assert_eq!(light.len(), 2);
             assert!(light.iter().all(|node| !dark.contains(node)));
 
+            // The last one wins, and does not wait for the one before.
+            state.apply_reloaded_config(config(ColorScheme::Dark, None));
+            let dark = state.wallpaper_rx.clone().expect("it is on its way");
+            state.apply_reloaded_config(config(ColorScheme::Light, None));
+            let light = state.wallpaper_rx.as_ref();
+            assert!(light.is_some_and(|light| !light.same_channel(&dark)));
+            wait_for_wallpaper(state);
+            assert_eq!(shade(state), Some(200));
+
             state.apply_reloaded_config(config(ColorScheme::Light, Some(&own)));
             wait_for_wallpaper(state);
             assert_eq!(shade(state), Some(90));
@@ -12403,6 +12417,56 @@ mod tests {
             std::fs::remove_file(dir.join("ripples-light.png")).expect("removed");
             state.apply_reloaded_config(config(ColorScheme::Light, None));
             assert!(state.wallpaper.decoded().is_none() && nodes(state).is_empty());
+        });
+    }
+
+    /// While the only output grows there is one decoder at a time, and in the end the picture is
+    /// large enough. If its file is gone by then, or the decoder dies, the one there is stays.
+    // Mutation checks: do not wait for the one that is on its way in `fit_wallpaper`; do not ask
+    // again when it is there; take the nodes away after each failure; drop the image after a panic.
+    #[test]
+    fn a_growing_output_keeps_its_wallpaper() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let path = data.path().join("own.png");
+        let picture = image::GrayImage::from_pixel(3200, 1800, image::Luma([90]));
+        picture.save(&path).expect("saved");
+        let own = path.display().to_string();
+        let before = move |state: &mut State| state.want_wallpaper(Some(own));
+        with_headless_outputs(1, before, move |state, _| {
+            let resize = |state: &mut State, width: i32| {
+                for output in state.outputs.values_mut() {
+                    (output.geometry.width, output.geometry.height) = (width, width / 16 * 9);
+                }
+                state.sync_wallpaper_nodes();
+            };
+            let width = |state: &State| state.wallpaper.decoded().map(|it| it.width());
+            wait_for_wallpaper(state);
+            assert_eq!(width(state), Some(1280));
+
+            resize(state, 1440);
+            let first = state.wallpaper_rx.clone().expect("it is asked for");
+            for step in [1600, 1760, 1920] {
+                resize(state, step);
+                let now = state.wallpaper_rx.as_ref();
+                assert!(now.is_some_and(|now| now.same_channel(&first)), "{step}");
+            }
+            wait_for_wallpaper(state);
+            assert_eq!(width(state), Some(1920));
+
+            std::fs::remove_file(&path).expect("removed");
+            let shown: Vec<_> = state.wallpaper_nodes.values().copied().collect();
+            let is_shown = |state: &State| {
+                let now: Vec<_> = state.wallpaper_nodes.values().copied().collect();
+                width(state) == Some(1920) && now == shown && !now.is_empty()
+            };
+            resize(state, 2560);
+            assert!(state.wallpaper_rx.is_some());
+            wait_for_wallpaper(state);
+            assert!(is_shown(state));
+            // What a decoder leaves that panicked.
+            state.wallpaper_rx = Some(crossbeam_channel::bounded(1).1);
+            state.drain_wallpaper();
+            assert!(state.wallpaper_rx.is_none() && is_shown(state));
         });
     }
 

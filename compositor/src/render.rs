@@ -194,6 +194,8 @@ pub fn spawn_wallpaper_decode(
 #[derive(Default)]
 pub struct WallpaperState {
     decoded: Option<image::RgbaImage>,
+    /// Where `decoded` is from.
+    decoded_from: Option<String>,
     wanted: Option<String>,
     /// The sizes that `wanted` was last asked for in. `None` if it was not yet.
     asked: Option<Vec<(u32, u32)>>,
@@ -228,10 +230,17 @@ impl WallpaperState {
         Some(path.clone())
     }
 
-    /// What was asked for has come, or could not be had.
-    pub fn arrive(&mut self, decoded: Option<Decoded>) {
+    /// What was asked for has come, or could not be had. Whether there is another image now, or
+    /// none: the one there is stays if only a larger one of the same picture could not be had, as
+    /// its file may be gone by now.
+    pub fn arrive(&mut self, decoded: Option<Decoded>) -> bool {
+        if decoded.is_none() && self.decoded.is_some() && self.decoded_from == self.wanted {
+            return false;
+        }
         self.is_whole = decoded.as_ref().is_some_and(|it| it.is_whole);
         self.decoded = decoded.map(|it| it.image);
+        self.decoded_from.clone_from(&self.wanted);
+        true
     }
 
     /// Record a freshly decoded image (or a failed/absent decode).
@@ -310,6 +319,20 @@ mod tests {
         // One that cannot be decoded is not tried over and over.
         state.arrive(None);
         assert_eq!(state.to_decode(&[(50, 50)]), None);
+    }
+
+    /// The image that there is outlives its file, but not another picture that cannot be decoded.
+    // Mutation checks: drop it with any failure; keep it with any; forget where it is from.
+    #[test]
+    fn a_picture_that_is_gone_is_still_shown() {
+        let mut state = WallpaperState::new();
+        let image = image::RgbaImage::new(1, 1);
+        let is_whole = false;
+        state.want(Some("/a".to_string()));
+        assert!(state.arrive(Some(Decoded { image, is_whole })));
+        assert!(!state.arrive(None) && state.decoded().is_some());
+        state.want(Some("/b".to_string()));
+        assert!(state.arrive(None) && state.decoded().is_none());
     }
 
     /// The picture keeps its shape, fills the output, and has its middle in the middle.
