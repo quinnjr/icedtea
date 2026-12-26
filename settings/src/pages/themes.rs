@@ -28,10 +28,15 @@ pub const REACHES: &str = "Programs made with GTK 3 or GTK 4 follow the theme. T
 const NONE_INSTALLED: &str = "No others are installed. They go in ~/.local/share/themes, or come \
                               as packages of your distribution";
 
+/// The same where none is chosen.
+const NOT_CHOSEN: &str = "Adwaita, light or dark as the mode is, if no other program has set a \
+                          theme for GNOME";
+
 /// The same of the pointer.
 pub const POINTER_REACHES: &str = "The pointer changes at once over the desktop and in programs \
                                    that leave it to the desktop. Others that run may need to be \
-                                   started again.";
+                                   started again. On a display that is scaled, some programs \
+                                   keep the usual size.";
 
 /// The sizes of the pointer that are listed.
 const SIZES: [u32; 5] = [24, 32, 48, 64, 96];
@@ -161,11 +166,11 @@ fn gtk_note(m: &SettingsModel, found: Option<&Found>) -> String {
     let Some(chosen) = &m.model.working.themes.gtk else {
         return match all.is_empty() {
             true => NONE_INSTALLED.to_string(),
-            false => "Adwaita, light or dark as the mode is".to_string(),
+            false => NOT_CHOSEN.to_string(),
         };
     };
     let Some(theme) = all.iter().find(|theme| theme.name == *chosen) else {
-        return "It is gone, so programs have Adwaita".to_string();
+        return format!("It is gone. {NOT_CHOSEN}");
     };
     let mode = match theme.dark_one(all) {
         Some(dark) => format!("{} in the dark mode", dark.name),
@@ -296,10 +301,7 @@ fn groups(m: &SettingsModel) -> Vec<View<Msg>> {
         .sensitive(themes.font.is_some())
         .on_value_changed(|size| Msg::Themed(Edit::FontSize(size)));
     let mut reaches = vec![REACHES.to_string()];
-    if let (Some(gtk), true) = (
-        &themes.gtk,
-        current.is_some_and(|it| it.is_missing_in_flatpak),
-    ) {
+    if let Some(gtk) = current.and_then(|it| it.missing_in_flatpak.as_ref()) {
         reaches.push(format!(
             "Flatpak programs can't see it. They need it as a Flatpak too: \
              org.gtk.Gtk3theme.{}, if there is one.",

@@ -5,18 +5,28 @@
 mod private_bus;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_registry::{Registry, Store, Value, service};
-use icedtea_registry_schema::{ColorScheme, appearance, themes};
+use icedtea_registry_schema::{ColorScheme, Themes, appearance, themes};
+use icedtea_shell::style::Look;
 use icedtea_shell::{apps, style};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-/// Keeps a value for each key in a file beside it, and notes what it is asked for.
+/// Keeps a value for each key in a file beside it, and notes what it is asked for. With the
+/// backend that has nothing in it, all is as in the schema.
 const GSETTINGS: &str = r#"#!/bin/sh
+if [ "$GSETTINGS_BACKEND" = memory ]; then
+    case $3 in
+        gtk-theme) echo "'Adwaita'";;
+        cursor-size) echo 24;;
+        *) echo "'Usual'";;
+    esac
+    exit
+fi
 echo "$@" >> "$0.asked"
 case $1 in
     get) cat "$0.$3";;
@@ -30,9 +40,77 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).expect("a file");
 }
 
+/// A home with some themes, and a `gsettings` of its own with what the user has set by themselves.
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new() -> Home {
+        let home = Home(tempfile::tempdir().expect("a directory"));
+        let program = home.at("bin/gsettings");
+        write(&program, GSETTINGS);
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&program, mode).expect("it can be run");
+        for (key, value) in [
+            ("gtk-theme", "'Adwaita'"),
+            ("icon-theme", "'Theirs'"),
+            ("cursor-theme", "'Usual'"),
+            ("cursor-size", "24"),
+            ("font-name", "'Theirs 10'"),
+        ] {
+            write(&home.value_of(key), &format!("{value}\n"));
+        }
+        for theme in ["Arc", "Arc-Dark"] {
+            write(
+                &home.at(&format!("data/themes/{theme}/gtk-3.0/gtk.css")),
+                "",
+            );
+        }
+        home.install_icons();
+        write(&home.at("data/icons/Arrows/cursors/left_ptr"), "");
+        let path = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: each test has a process of its own, and this one no other thread yet.
+        unsafe {
+            std::env::set_var("PATH", format!("{}:{path}", home.at("bin").display()));
+            std::env::set_var("HOME", home.0.path());
+            std::env::set_var("XDG_DATA_HOME", home.at("data"));
+            std::env::set_var("XDG_DATA_DIRS", home.at("none"));
+            std::env::remove_var("XDG_STATE_HOME");
+            std::env::remove_var("XCURSOR_PATH");
+            std::env::remove_var("GSETTINGS_BACKEND");
+            std::env::set_var(apps::SETS_GSETTINGS, "1");
+        }
+        home
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.0.path().join(path)
+    }
+
+    fn value_of(&self, key: &str) -> PathBuf {
+        self.at(&format!("bin/gsettings.{key}"))
+    }
+
+    fn install_icons(&self) {
+        let index = "[Icon Theme]\nDirectories=a\n[a]\nSize=16\n";
+        write(&self.at("data/icons/Pretty/index.theme"), index);
+    }
+
+    fn wait_for(&self, key: &str, wanted: &str) {
+        let begun = Instant::now();
+        loop {
+            let is = std::fs::read_to_string(self.value_of(key)).unwrap_or_default();
+            if is.trim() == wanted {
+                return;
+            }
+            assert!(begun.elapsed() < WAIT, "{key} is {is}, not {wanted}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 // Mutation checks: do not watch the themes; tell of the chosen theme in both modes; set what is
 // not installed; leave what is not chosen any more, or reset what was never ours; reset what
-// somebody else has set since.
+// somebody else has set since; reset what the user had; do not look at what is installed later.
 #[test]
 fn gtk_programs_have_the_themes_that_are_chosen() {
     let Some(bus) = private_bus::spawn() else {
@@ -40,37 +118,10 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
         return;
     };
     private_bus::point_session_bus_at(&bus.address);
-    let dir = tempfile::tempdir().expect("a directory");
-    let at = |path: &str| dir.path().join(path);
-    let program = at("bin/gsettings");
-    write(&program, GSETTINGS);
-    let mode = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(&program, mode).expect("it can be run");
-    let value_of = |key: &str| at(&format!("bin/gsettings.{key}"));
-    for (key, value) in [
-        ("gtk-theme", "'Adwaita'"),
-        ("icon-theme", "'Theirs'"),
-        ("cursor-theme", "'Theirs'"),
-        ("cursor-size", "24"),
-        ("font-name", "'Theirs 10'"),
-    ] {
-        write(&value_of(key), &format!("{value}\n"));
-    }
-    for theme in ["Arc", "Arc-Dark"] {
-        write(&at(&format!("data/themes/{theme}/gtk-3.0/gtk.css")), "");
-    }
-    let index = "[Icon Theme]\nDirectories=a\n[a]\nSize=16\n";
-    write(&at("data/icons/Pretty/index.theme"), index);
-    write(&at("data/icons/Arrows/cursors/left_ptr"), "");
-    let path = std::env::var("PATH").unwrap_or_default();
-    // SAFETY: this is the only test of the program, and has no other thread yet.
-    unsafe {
-        std::env::set_var("PATH", format!("{}:{path}", at("bin").display()));
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_DATA_HOME", at("data"));
-        std::env::set_var("XDG_DATA_DIRS", at("none"));
-        std::env::set_var(apps::SETS_GSETTINGS, "1");
-    }
+    let home = Home::new();
+    let at = |path: &str| home.at(path);
+    let value_of = |key: &str| home.value_of(key);
+    let wait_for = |key: &str, wanted: &str| home.wait_for(key, wanted);
     let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
     let (changes, changed) = crossbeam_channel::unbounded();
     let store = Arc::new(Mutex::new(store));
@@ -80,17 +131,6 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     let set = |key: &str, value: Value| registry.set(key, &value).expect("set");
     let name = |name: &str| Value::Str(name.to_string());
     let scheme = |scheme: ColorScheme| set(appearance::COLOR_SCHEME, name(scheme.name()));
-    let wait_for = |key: &str, wanted: &str| {
-        let begun = Instant::now();
-        loop {
-            let is = std::fs::read_to_string(value_of(key)).unwrap_or_default();
-            if is.trim() == wanted {
-                return;
-            }
-            assert!(begun.elapsed() < WAIT, "{key} is {is}, not {wanted}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
     // It is through with all before this once this is told, as it takes one after the other.
     let settle = |to: ColorScheme| {
         scheme(to);
@@ -120,22 +160,74 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     wait_for("cursor-size", "48");
     settle(ColorScheme::Dark);
 
-    // One that is not there is as good as none.
+    // One that is not there is as good as none, and is back once it is.
     std::fs::remove_dir_all(at("data/icons/Pretty")).expect("uninstalled");
-    settle(ColorScheme::Light);
-    wait_for("icon-theme", "reset");
+    wait_for("icon-theme", "'Theirs'");
+    home.install_icons();
+    wait_for("icon-theme", "'Pretty'");
     set(themes::GTK, name("../Arc"));
-    wait_for("gtk-theme", "Adwaita");
+    wait_for("gtk-theme", "Adwaita-dark");
     set(themes::ICONS, Value::Null);
+    wait_for("icon-theme", "'Theirs'");
 
     // What was ours is taken back, and what somebody has set since is not.
-    write(&value_of("cursor-theme"), "'Theirs'\n");
+    write(&value_of("cursor-theme"), "'Another'\n");
     set(themes::CURSOR, Value::Null);
     set(themes::CURSOR_SIZE, Value::Null);
     wait_for("cursor-size", "reset");
-    settle(ColorScheme::Dark);
-    wait_for("cursor-theme", "'Theirs'");
-    wait_for("gtk-theme", "Adwaita-dark");
+    settle(ColorScheme::Light);
+    wait_for("cursor-theme", "'Another'");
+    wait_for("gtk-theme", "Adwaita");
     set(themes::FONT, Value::Null);
-    wait_for("font-name", "reset");
+    wait_for("font-name", "'Theirs 10'");
+}
+
+/// The user's own values outlive the shell: a choice may be taken back while it is not there.
+// Mutation checks: keep them in memory alone; keep what is ours as what they had; leave out the
+// values from between two choices; give a theme of theirs up for the mode's.
+#[test]
+fn what_the_user_had_is_back_after_a_choice() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    private_bus::point_session_bus_at(&bus.address);
+    let home = Home::new();
+    write(&home.value_of("gtk-theme"), "'Own'\n");
+    let tell = |gtk: Option<&str>, icons: Option<&str>, scheme: ColorScheme| {
+        let look = Look {
+            scheme,
+            ..Look::default()
+        };
+        let themes = Themes {
+            gtk: gtk.map(str::to_owned),
+            icons: icons.map(str::to_owned),
+            ..Themes::default()
+        };
+        // Each is another shell.
+        let apps = apps::Apps::start();
+        apps.tell(&look, &themes);
+        // It is the last to be set.
+        let seen = Themes {
+            cursor_size: Some(if gtk.is_some() { 40 } else { 41 }),
+            ..themes
+        };
+        apps.tell(&look, &seen);
+        home.wait_for("cursor-size", &seen.cursor_size.unwrap_or(0).to_string());
+        apps
+    };
+    let is = |key: &str, wanted: &str| home.wait_for(key, wanted);
+    let _first = tell(None, None, ColorScheme::Light);
+    is("gtk-theme", "'Own'");
+    let _second = tell(Some("Arc"), Some("Pretty"), ColorScheme::Light);
+    is("gtk-theme", "'Arc'");
+    is("icon-theme", "'Pretty'");
+    // Another program sets this one, and then there is a choice again.
+    write(&home.value_of("icon-theme"), "'Newer'\n");
+    let _third = tell(Some("Arc"), Some("Pretty"), ColorScheme::Dark);
+    is("gtk-theme", "'Arc-Dark'");
+    is("icon-theme", "'Pretty'");
+    let _last = tell(None, None, ColorScheme::Dark);
+    is("gtk-theme", "'Own'");
+    is("icon-theme", "'Newer'");
 }

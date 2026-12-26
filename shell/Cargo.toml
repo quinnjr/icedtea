@@ -22,11 +22,11 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 jiff.workspace = true
 unicode-width = "0.2.3"
+# News of the dirs that themes are in (`src/watch.rs`).
+rustix = { version = "1.1.7", features = ["event", "fs"] }
 
 [dev-dependencies]
 tempfile = "3"
-# A descriptor for a helper to inherit (`tests/icon_helper.rs`).
-rustix = "1.1.7"
 icedtea-harness = { path = "../harness" }
 # Its service on the bus, for the shell to hear the harness's compositor.
 icedtea-compositor = { path = "../compositor" }

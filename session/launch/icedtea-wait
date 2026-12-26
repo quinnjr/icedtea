@@ -3,7 +3,9 @@
 #
 # Usage:
 #   icedtea-wait wayland          # exit 0 once a Wayland socket exists (print its name)
-#   icedtea-wait wayland-env      # ...and publish WAYLAND_DISPLAY to the user manager
+#   icedtea-wait wayland-env      # ...and publish WAYLAND_DISPLAY to the user manager,
+#                                 # and XCURSOR_PATH unless it has one
+#   icedtea-wait cursor-path-end  # take that XCURSOR_PATH back
 #   icedtea-wait name <bus-name>  # exit 0 once the session bus owns <bus-name>
 #
 # systemd runs this as an ExecStart/ExecStartPre, so a timeout must FAIL the
@@ -63,6 +65,36 @@ wait_name() {
   return 1
 }
 
+# Where programs are to look for pointers, as the compositor tells those that it
+# starts: `IconEnv::pointer_path` in icons/src/theme.rs, which has the reasons.
+cursor_path() {
+  home="${HOME:-}"
+  path=
+  add() {
+    case "$1" in *:*) return 0 ;; esac
+    case ":$path:" in *":$1:"*) ;; *) path="${path:+$path:}$1" ;; esac
+  }
+  if [ -n "${XDG_DATA_HOME:-}" ]; then
+    add "${XDG_DATA_HOME%/}/icons"
+  elif [ -n "$home" ]; then
+    add "${home%/}/.local/share/icons"
+  fi
+  [ -z "$home" ] || add "${home%/}/.icons"
+  dirs="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:"
+  while [ -n "$dirs" ]; do
+    dir="${dirs%%:*}"
+    dirs="${dirs#*:}"
+    [ -z "$dir" ] || add "${dir%/}/icons"
+  done
+  add /usr/share/icons
+  add /usr/share/pixmaps
+  [ -z "$home" ] || add "${home%/}/.cursors"
+  add /usr/share/cursors/xorg-x11
+  add /usr/X11R6/lib/X11/icons
+  [ -z "$home" ] || add "${home%/}/.local/share/icons"
+  printf '%s\n' "$path"
+}
+
 case "${1:-}" in
   wayland)
     wait_wayland
@@ -73,13 +105,18 @@ case "${1:-}" in
     # units learn it through the user manager instead.
     name=$(wait_wayland)
     systemctl --user set-environment "WAYLAND_DISPLAY=$name"
+    [ -n "${XCURSOR_PATH:-}" ] || systemctl --user set-environment "XCURSOR_PATH=$(cursor_path)"
+    ;;
+  cursor-path-end)
+    # One that somebody else set stays.
+    [ "${XCURSOR_PATH:-}" != "$(cursor_path)" ] || systemctl --user unset-environment XCURSOR_PATH
     ;;
   name)
     [ $# -ge 2 ] || { echo "icedtea-wait: 'name' needs a bus name" >&2; exit 2; }
     wait_name "$2"
     ;;
   *)
-    echo "usage: icedtea-wait wayland|wayland-env|name <bus-name>" >&2
+    echo "usage: icedtea-wait wayland|wayland-env|cursor-path-end|name <bus-name>" >&2
     exit 2
     ;;
 esac

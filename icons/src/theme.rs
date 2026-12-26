@@ -1138,7 +1138,21 @@ pub struct IconEnv {
     /// The theme that was [chosen](crate::choose_theme), which goes before
     /// that of GTK's file if it is installed.
     pub chosen: Option<String>,
+    /// `$XCURSOR_PATH`, `:`-separated.
+    pub xcursor_path: Option<String>,
 }
+
+/// Where a program looks for pointers besides the themed roots, if nobody tells it: those of
+/// libXcursor, libwayland-cursor and wlroots together. `~` is what they take for the home.
+const POINTER_DIRS: [&str; 7] = [
+    "~/.icons",
+    "/usr/share/icons",
+    "/usr/share/pixmaps",
+    "~/.cursors",
+    "/usr/share/cursors/xorg-x11",
+    "/usr/X11R6/lib/X11/icons",
+    "~/.local/share/icons",
+];
 
 /// Read `name`, treating an empty value as unset — which is what
 /// `XDG_DATA_DIRS=""` means.
@@ -1156,6 +1170,44 @@ impl IconEnv {
             home: env_var("HOME"),
             xdg_config_home: env_var("XDG_CONFIG_HOME"),
             chosen: chosen::theme().or_else(|| env_var(chosen::VARIABLE)),
+            xcursor_path: env_var("XCURSOR_PATH"),
+        }
+    }
+
+    /// What `XCURSOR_PATH` has to be for every program to find the pointers that are in the
+    /// [`roots`](Self::roots) as well: the one there is, or else those and [`POINTER_DIRS`].
+    /// `icedtea-wait` says the same to the services.
+    #[must_use]
+    pub fn pointer_path(&self) -> String {
+        if let Some(path) = &self.xcursor_path {
+            return path.clone();
+        }
+        let roots = self.roots().into_iter();
+        let roots = roots.filter_map(|root| root.into_os_string().into_string().ok());
+        let usual = POINTER_DIRS.iter().filter_map(|dir| self.at_home(dir));
+        let usual = usual.filter_map(|dir| dir.into_os_string().into_string().ok());
+        let mut dirs: Vec<String> = Vec::new();
+        for dir in roots.chain(usual) {
+            // One with a colon in it cannot be told of.
+            if !dir.contains(':') && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs.join(":")
+    }
+
+    /// The dirs of the [`pointer_path`](Self::pointer_path).
+    pub(crate) fn pointer_dirs(&self) -> Vec<PathBuf> {
+        let path = self.pointer_path();
+        let dirs = path.split(':').filter(|dir| !dir.is_empty());
+        dirs.filter_map(|dir| self.at_home(dir)).collect()
+    }
+
+    /// `dir` with what a `~` in front stands for.
+    fn at_home(&self, dir: &str) -> Option<PathBuf> {
+        match dir.strip_prefix("~/") {
+            Some(rest) => Some(Path::new(self.home.as_ref()?).join(rest)),
+            None => Some(dir.into()),
         }
     }
 
@@ -1845,6 +1897,7 @@ Size=16
             home: Some("/home/u".to_string()),
             xdg_config_home: None,
             chosen: None,
+            xcursor_path: None,
         };
         assert_eq!(
             env.roots(),
@@ -1871,6 +1924,7 @@ Size=16
             home: Some("/home/u".to_string()),
             xdg_config_home: None,
             chosen: None,
+            xcursor_path: None,
         };
         assert_eq!(
             env.roots(),

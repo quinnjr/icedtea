@@ -26,6 +26,7 @@ pub mod power;
 pub mod scan;
 pub mod theme;
 pub mod themes;
+pub mod wallpaper;
 pub mod workspaces;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -42,6 +43,7 @@ pub use launcher::{LauncherConfig, TileGroup, default_tile_size};
 pub use power::Power;
 pub use theme::ColorScheme;
 pub use themes::Themes;
+pub use wallpaper::WallpaperSet;
 
 /// The whole settings surface in one value, with the same field names the old
 /// `icedtea-config::Config` had. Consumers hold this in memory exactly as
@@ -71,6 +73,7 @@ impl Default for Config {
                 snap_gap: 8,
                 palette: Palette::default(),
                 wallpaper: None,
+                wallpaper_set: WallpaperSet::default(),
             },
             launcher: LauncherConfig::default(),
             behavior: Behavior {
@@ -724,6 +727,7 @@ mod tests {
                 accent: "#030303".into(),
             },
             wallpaper: Some("/w.png".into()),
+            wallpaper_set: WallpaperSet::Ripples,
         };
         config.behavior = Behavior {
             raise_on_focus: !config.behavior.raise_on_focus,

@@ -21,8 +21,9 @@ pub enum FsRequest {
     /// Does this typed-or-portal-supplied path name an image this app can
     /// use? Answered with [`Msg::WallpaperValidated`].
     ValidateWallpaper { text: String },
-    /// Make the small picture of the wallpaper. Answered with [`Msg::WallpaperPreviewed`].
-    PreviewWallpaper { path: String },
+    /// Make the small pictures of these wallpapers, one after the other. Each is answered with
+    /// [`Msg::WallpaperPreviewed`].
+    PreviewWallpapers { paths: Vec<String> },
     /// Look for the themes that are installed. Answered with [`Msg::ThemesFound`].
     FindThemes { wanted: crate::themes::Wanted },
     /// Read the registry back. Answered with [`Msg::ConfigLoaded`], which has the same number,
@@ -57,8 +58,8 @@ pub fn spawn(
                         result: crate::model::validate_wallpaper(&text)
                             .map(|path| path.display().to_string()),
                     },
-                    FsRequest::PreviewWallpaper { path } => {
-                        preview(path, tx.clone());
+                    FsRequest::PreviewWallpapers { paths } => {
+                        preview(paths, tx.clone());
                         continue;
                     }
                     FsRequest::FindThemes { wanted } => {
@@ -86,17 +87,21 @@ pub fn spawn(
 
 /// On a thread of its own as well: a large picture takes a while, and one on a disk that does not
 /// answer for good.
-fn preview(path: String, tx: InboxSender<Msg>) {
-    let failed = (path.clone(), tx.clone());
+fn preview(paths: Vec<String>, tx: InboxSender<Msg>) {
+    let failed = (paths.clone(), tx.clone());
     let work = move || {
-        let result = crate::wallpaper::preview(std::path::Path::new(&path));
-        let _ = tx.send(Msg::WallpaperPreviewed { path, result });
+        for path in paths {
+            let result = crate::wallpaper::preview(std::path::Path::new(&path));
+            let _ = tx.send(Msg::WallpaperPreviewed { path, result });
+        }
     };
     let thread = std::thread::Builder::new().name("settings-preview".to_string());
     if let Err(err) = thread.spawn(work) {
-        let (path, tx) = failed;
-        let result = Err(err.to_string());
-        let _ = tx.send(Msg::WallpaperPreviewed { path, result });
+        let (paths, tx) = failed;
+        for path in paths {
+            let result = Err(err.to_string());
+            let _ = tx.send(Msg::WallpaperPreviewed { path, result });
+        }
     }
 }
 

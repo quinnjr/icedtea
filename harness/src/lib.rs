@@ -485,6 +485,8 @@ impl Compositor {
             // would never actually advertise touch.
             runtime.enable_test_touch();
 
+            // Before the theme of the pointer is read, and before the handshake as below.
+            icedtea_compositor::state::State::publish_pointer_path();
             // `state` is declared after `display`/`runtime`/`backend` so that
             // ordinary end-of-scope drop order drops it first: `attach` hands
             // it a `Runtime` clone, which must not outlive the `Display`.

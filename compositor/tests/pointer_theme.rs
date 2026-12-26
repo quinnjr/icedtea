@@ -61,9 +61,9 @@ fn point(comp: &Compositor) -> VirtualPointerClient {
     pointer
 }
 
-/// It is there from the start, and changes where it is, without a motion. A theme that is gone, broken or would hold up the
-/// compositor has the usual one instead.
-// Mutation checks: leave it out in `apply_config`; go by the theme alone; take any theme; keep the
+/// It is there from the start, and changes where it is, without a motion. A theme that is gone,
+/// broken or would hold up the compositor has the usual one instead.
+// Mutation checks: do not say where the pointers are; leave it out in `apply_config`; go by the theme alone; take any theme; keep the
 // old one if the new one is no good; leave it out in `use_runtime`.
 #[test]
 fn the_pointer_is_the_chosen_one_at_once() {
@@ -78,8 +78,11 @@ fn the_pointer_is_the_chosen_one_at_once() {
     assert!(made.is_ok_and(|status| status.success()));
     // SAFETY: this is the only test of the program, and has no other thread yet.
     unsafe {
-        std::env::set_var("XDG_DATA_HOME", home.path());
-        std::env::set_var("XCURSOR_PATH", &icons);
+        // wlroots looks there only as it is told to.
+        std::env::set_var("XDG_DATA_DIRS", home.path());
+        std::env::set_var("XDG_DATA_HOME", home.path().join("none"));
+        std::env::set_var("HOME", home.path().join("none"));
+        std::env::remove_var("XCURSOR_PATH");
     }
 
     let store = Store::in_memory(icedtea_registry_schema::schema()).unwrap();

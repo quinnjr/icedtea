@@ -50,7 +50,7 @@ and rect types. `ui` re-exports it under `ui::icons` so no call site changes.
 
 The crate's API:
 
-- `IconTheme::from_env()`: the chain of the theme chosen in Settings (8) or
+- `IconTheme::from_env()`: the chain of the theme chosen in Settings (9) or
   else of that in `settings.ini`, then Adwaita, then hicolor.
 - `IconTheme::lookup(name, size, scale) -> Option<IconFile>`.
 - `render(&IconFile, size, scale, fg: Option<Rgba>) -> Option<Pixmap>`.
@@ -246,7 +246,7 @@ file. An icon that is gone is news too, also if its picture was dropped to make
 room.
 
 It compares the desktop entries, the directories of themes, and the
-`settings.ini` that names the theme unless one is chosen in Settings (8), whether that is there or not; the worker
+`settings.ini` that names the theme unless one is chosen in Settings (9), whether that is there or not; the worker
 does that itself, as these are the session's own directories, without which
 there is no menu either. An icon file is only ever looked at by a helper: if a
 theme's directory or the choice of theme changed, every icon is, when it is next
@@ -391,15 +391,44 @@ order reversed. The B3 review loop is not interrupted for it.
 - **Other programs** are told by the shell (`shell/src/apps.rs`): it is the
   Settings backend of the portal (`color-scheme`, `accent-color`), and it sets
   GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita or was chosen
-  in Settings (8). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
-  told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when the look is another one, and
-  whenever the shell gets to the bus, on threads of their own: nothing of ours
+  in Settings (9). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
+  told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when
+  the look is another one, and whenever the shell gets to the bus, on threads of their own: nothing of ours
   waits for them, and a `gsettings` that does not end is ended. The portal
   finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
   gives to the user manager for as long as the session is there, and it starts
   only within `graphical-session.target`, which `icedtea-session.target` binds.
 
-### 8. Themes
+### 8. Wallpapers
+
+- **The sets.** Waves (the default), ice cubes and ripples, each with a picture
+  for light and one for dark: 3840x2160, grey, PNG, some 8.5 MB in all. They are
+  our own work; `session/assets/wallpapers/make.py` draws them again.
+- **The settings.** `/org/icedtea/appearance/wallpaper_set` has the name,
+  `waves`, `ice-cubes` or `ripples`. `/org/icedtea/appearance/wallpaper` is the
+  path of a picture of the user's own, as before, and wins while it is there.
+  They are two keys so that a program from before the sets, which takes
+  `wallpaper` for a path, finds none there. A set that only a newer program has
+  counts as the default and stays stored. The path of the one picture that was
+  the default before counts as none.
+- **Where they are.** `icedtea/wallpapers/<name>-<mode>.png` in the folders for
+  data: `XDG_DATA_HOME`, `XDG_DATA_DIRS`, then `/usr/local/share` and
+  `/usr/share`. A package installs them in `/usr/share/icedtea/wallpapers/`, as
+  `vagrant/provision-system.sh` does. Without the picture the desktop has its
+  plain colour.
+- **At once.** The compositor changes to the other picture with the mode, on all
+  outputs. The one before stays until the new one is decoded, so that nothing
+  flashes.
+- **Memory.** A wallpaper is decoded on a thread of its own and kept as large as
+  the largest output needs it, in its own pixels: 8 MB for 1920x1080 and 32 MB
+  for 3840x2160, and the same again for each output. It is decoded again only
+  for an output that needs more, once at a time; if its file is gone by then,
+  the one there is stays.
+- **The page.** Three pictures to click under "Wallpaper", in the mode that is
+  chosen on the page and with that one marked, then the user's own with its path
+  and "Choose a picture…". "Remove" is back to waves.
+
+### 9. Themes
 
 The page Themes in Settings, stored under `/org/icedtea/themes`
 (`registry-schema/src/themes.rs`): `gtk`, `icons`, `cursor`, `cursor_size`,
@@ -414,6 +443,13 @@ then nothing of it is touched, and all is as in 7.
   control characters; of names, themes and bytes so many are read and no more;
   what is no file is not opened, so a pipe holds up nothing. Settings looks on a
   thread of its own, one look at a time, whenever the page is opened.
+- **Where the pointers are.** libXcursor, libwayland-cursor and wlroots each
+  have a list of their own, without `$XDG_DATA_DIRS`. So the compositor sets
+  `XCURSOR_PATH` at its start, for itself and what it starts: the dirs of the
+  icons, then those of all three (`IconEnv::pointer_path`). `icedtea-wait
+  wayland-env` says the same to the user manager, for the services and what the
+  bus starts through it, until the session ends. One that the session has set
+  stays. Settings lists what is in that path.
 - **Light and dark.** `Arc-Dark` belongs to `Arc`, and to `Arc-Light`: the name
   with `dark` in it, wherever between the hyphens, that is otherwise the same.
   Who chooses the light one has the other in the dark mode, if it is for the
@@ -422,23 +458,34 @@ then nothing of it is touched, and all is as in 7.
   `cursor-size` and `font-name` of `org.gnome.desktop.interface`, which GTK 3
   and 4 follow at once under Wayland. libadwaita ignores `gtk-theme`. Only
   `~/.config/gtk-4.0/gtk.css` changes it, which is the user's and is left
-  alone. X11 programs would need an XSETTINGS manager, which there is none of.
+  alone. What the user had set there by themselves is kept in
+  `$XDG_STATE_HOME/icedtea/gsettings` before the first change, with what we set,
+  and is put back when the choice is taken back, also if the shell was not there
+  then. Where there was nothing, the key is reset. X11 programs would need an XSETTINGS manager, which there is none of.
   Flatpak programs hear of the names from the portal, by GTK's backend, but see
   only themes that are Flatpaks as well (`org.gtk.Gtk3theme.*`); the page says
-  so if there are such programs and the theme is not among those.
+  so if there are such programs and the theme is not among those, and names the
+  one that is wanted, which in the dark mode is the dark one.
 - **Icons.** The shell, Settings and the title bars take the chosen theme
   (`choose_theme`), before that of `settings.ini`, and tell their helpers by a
   variable. What a chosen theme lacks comes from Adwaita, as many have no
   symbolic icons.
 - **The pointer.** X11 programs read it from `RESOURCE_MANAGER` when they are
   started, and those that the compositor starts have `XCURSOR_THEME` as well.
+  With a size chosen they have `XCURSOR_SIZE` too, which is all that GLFW, SDL 2
+  and Qt 5 know under Wayland, if the scale is 1. At a larger one they do not,
+  as X11 programs need it times the scale and would take it before the resource:
+  those three then have 24, and the page says that some do.
   The compositor's own pointer, also that of programs that name a shape
   (`wp_cursor_shape_v1`), changes at once (`Runtime::set_cursor_theme`). wlroots
   opens every file of a theme on the main thread, so one with a pipe in it is
   not given to it. Without a choice it is the theme `default` at 24.
 - **Uninstalled.** A chosen theme that is not there is as good as none, and
-  stays chosen: it is back when it is installed again. In GNOME's settings only
-  a value that is ours is taken back.
+  stays chosen. GTK programs have it again soon after it is installed: the shell
+  watches the dirs (`shell/src/watch.rs`, inotify, so nothing wakes it
+  otherwise) and looks a few times more within the minute after, as the files of
+  a theme come after its dir. For our own pointer and that of X11 programs it is
+  the next change or login. In GNOME's settings only a value that is ours is taken back.
 
 ## Testing
 
