@@ -406,9 +406,10 @@ impl Settings {
 
     /// Turn the wheel over the page until what is below its end is in the window. Each notch has
     /// had its effect before there is another, and before this returns: one that is still to come
-    /// would have the widget elsewhere by the time that it is clicked.
+    /// would have the widget elsewhere by the time that it is clicked. The page is at rest before
+    /// the first notch and at the end, so that a layout that settles is not taken for that effect.
     fn scroll_to(&mut self, id: &str) {
-        let mut at = self.wait_for_alloc(id);
+        let mut at = self.wait_for_rest(id);
         let (w, h) = self.content_size;
         let (x, y) = self.to_screen(w - 60, h / 2);
         let (out_w, out_h) = self.output;
@@ -423,9 +424,8 @@ impl Settings {
             self.pointer.pump();
             let started = Instant::now();
             at = loop {
-                let now = self.wait_for_alloc(id);
-                if now != at {
-                    break now;
+                if self.wait_for_alloc(id) != at {
+                    break self.wait_for_rest(id);
                 }
                 assert!(
                     started.elapsed() < REPORT_TIMEOUT,
@@ -433,6 +433,24 @@ impl Settings {
                 );
                 std::thread::sleep(POLL);
             };
+        }
+    }
+
+    /// Where the widget is, once it has been there for a while.
+    fn wait_for_rest(&mut self, id: &str) -> (i32, i32, i32, i32) {
+        let started = Instant::now();
+        let mut at = self.wait_for_alloc(id);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = self.wait_for_alloc(id);
+            if now == at {
+                return at;
+            }
+            assert!(
+                started.elapsed() < REPORT_TIMEOUT,
+                "#{id} does not come to rest, it is at {now:?}"
+            );
+            at = now;
         }
     }
 
