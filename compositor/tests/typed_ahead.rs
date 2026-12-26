@@ -180,7 +180,8 @@ impl Desktop {
 // came; hand over without an answer, or for an older one; send to whatever window has the keyboard;
 // hold for a chord not at all; keep what was held for a click; drop it for a
 // click on any layer, or not for one on the bar. When it is late: lose nothing of the rest; lose it
-// for ever, or after a pause; go on losing it for the next Super; lose the release of what was
+// for ever, or after a pause; go on losing it for the next Super, or once the window had what was
+// held; give a window the rest because the menu closed; lose the release of what was
 // pressed before.
 #[test]
 fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
@@ -425,7 +426,7 @@ fn when_the_menu_is_late(registry: &Registry) {
 
     // What the compositor sees as a pause.
     const PAUSE: Duration = Duration::from_millis(500);
-    // Returns for how long, whether without a pause, and when the last key was sent. There is a
+    // Returns for how long, and whether without a pause. There is a
     // pause on a machine that is slow enough. A key is seen after it is sent, and before it is
     // answered for, so there was none if no answer came that long after the key before was sent.
     let type_on = |it: &mut Desktop, until: &dyn Fn(&mut Desktop, Duration) -> bool| {
@@ -441,7 +442,7 @@ fn when_the_menu_is_late(registry: &Registry) {
             longest = longest.max(last.elapsed());
             last = sent;
             if until(it, start.elapsed()) {
-                return (start.elapsed(), longest < PAUSE, last);
+                return (start.elapsed(), longest < PAUSE);
             }
             std::thread::sleep(short);
         }
@@ -453,7 +454,7 @@ fn when_the_menu_is_late(registry: &Registry) {
         it.heard().last() == Some(&B)
     };
 
-    let (after, is_steady, _) = type_on(&mut it, &is_heard);
+    let (after, is_steady) = type_on(&mut it, &is_heard);
     assert!(!is_steady || after >= Duration::from_secs(5), "{after:?}");
     let mut menu = it.map(LAUNCHER_NAMESPACE, false);
     it.answer(&shell, true);
@@ -467,7 +468,7 @@ fn when_the_menu_is_late(registry: &Registry) {
     it.keyboard.pump();
     it.compositor.settle();
     assert_eq!(it.heard(), [C]);
-    let (_, is_steady, _) = type_on(&mut it, &past_the_hold);
+    let (_, is_steady) = type_on(&mut it, &past_the_hold);
     let heard = it.heard();
     assert!(!is_steady || heard == [SUPER], "the rest of it: {heard:?}");
     let before = it.window.key_events();
@@ -490,6 +491,48 @@ fn when_the_menu_is_late(registry: &Registry) {
     menu.pump();
     assert_eq!(menu.keys_pressed(), [C]);
     it.unmap(menu);
+
+    // The shell closes the menu, but says so late: the beginning of the line is lost, and no
+    // window has the rest of it and Enter, whichever has the keyboard then.
+    for has_other in [false, true] {
+        it.type_keys(&[SUPER]);
+        let menu = it.map(LAUNCHER_NAMESPACE, false);
+        it.answer(&shell, true);
+        it.heard();
+        let (menu, other) = (Cell::new(Some(menu)), Cell::new(None));
+        let (after, is_steady) = type_on(&mut it, &|it, since| {
+            if since > Duration::from_millis(900)
+                && let Some(menu) = menu.take()
+            {
+                let mut new = has_other
+                    .then(|| TestClient::map_decorated_toplevel(&it.compositor.socket, "b", "B"));
+                it.answer(&shell, false);
+                drop(menu);
+                let window = new.as_mut().unwrap_or(&mut it.window);
+                assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+                other.set(new);
+            }
+            since > Duration::from_millis(1800)
+        });
+        let mut other = other.take();
+        let mut heard = |it: &mut Desktop| match &mut other {
+            Some(other) => {
+                other.pump_checked();
+                [it.heard(), other.keys_pressed().to_vec()].concat()
+            }
+            None => it.heard(),
+        };
+        it.compositor.settle();
+        let rest = heard(&mut it);
+        let is_known = is_steady && after < Duration::from_secs(5);
+        assert!(!is_known || rest.is_empty(), "{has_other}: {rest:?}");
+        pause();
+        it.type_keys(&[C]);
+        assert_eq!(heard(&mut it).last(), Some(&C), "{has_other}: a pause");
+        drop(other);
+        assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+        it.heard();
+    }
 
     // The shortcut does what it does, and closes it. What follows is not the rest of the word.
     type_on(&mut it, &past_the_hold);

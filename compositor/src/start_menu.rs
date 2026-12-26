@@ -133,13 +133,10 @@ impl StartMenu {
             return None;
         };
         self.asked = None;
-        if !matches!(
-            goes_to,
-            For::Menu {
-                has_keyboard: false,
-                ..
-            }
-        ) {
+        if let For::Menu {
+            has_keyboard: true, ..
+        } = goes_to
+        {
             self.typing = None;
         }
         Some(goes_to)
@@ -313,10 +310,17 @@ impl State {
             return;
         };
         // Dropped if anything else has the keyboard.
-        match target {
+        let sent = match target {
             Some(target) => runtime.send_held_keys(target),
-            None => runtime.drop_held_keys(),
+            None => {
+                runtime.drop_held_keys();
+                None
+            }
         };
+        // If the beginning is lost, a window does not get the rest either.
+        if sent.is_some() {
+            self.start_menu.typing = None;
+        }
     }
 
     pub(crate) fn start_menu_went(&mut self, id: LayerSurfaceId) {

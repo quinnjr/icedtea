@@ -605,16 +605,16 @@ fn current_uid() -> Option<u32> {
         .and_then(|uid| uid.parse().ok())
 }
 
-/// Resolve one D-Bus sender's UID via
-/// `org.freedesktop.DBus.GetConnectionCredentials`. `None` on any failure
-/// (no bus, unknown name, missing `UnixUserID`) -- callers treat
-/// unresolvable as denied (fail-closed).
+/// One of the numbers that the bus knows of a sender, by its name in the answer
+/// of `org.freedesktop.DBus.GetConnectionCredentials`: `UnixUserID` or
+/// `ProcessID`. `None` on any failure (no bus, unknown sender, no such number)
+/// -- callers treat unresolvable as denied (fail-closed).
 ///
-/// A fresh `Connection` per call, deliberately: issuing the lookup on the
-/// dispatch connection from inside its own method handler risks stalling
-/// that connection's executor, while a short-lived second connection only
-/// ever blocks this handler thread. These calls (`spawn_app`, `quit`) are
-/// rare enough that one extra connection setup each is negligible.
+/// Not over the connection that the call came in on: to ask there, from inside
+/// its own method handler, risks stalling that connection's executor. The one
+/// that is used is shared ([`bus::connect_shared`]), and only ever blocks this
+/// handler thread. These calls (`spawn_app`, `quit`, `start_menu_is`) are rare
+/// enough that a round trip each is negligible.
 fn caller_credential(sender: &str, name: &str) -> Option<u32> {
     let reply =
         bus::connect_shared(zbus::connection::Builder::session(), bus::PATIENCE).and_then(|conn| {

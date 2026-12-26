@@ -91,7 +91,8 @@ One new surface in the existing shell process (the panel's own pattern:
     window would have the end of a word and Enter after it. That ends with a pause
     of half a second, and 5 seconds after the shortcut at the latest: from then on
     it is for the window again. Shortcuts work meanwhile, and a menu that does
-    come has what is typed from then on.
+    come has what is typed from then on. That the menu has closed after all
+    does not end it, unless the window got what was held.
   - A click on Start holds nothing. The compositor does not know what a click
     on the bar is for, and a hand on the mouse has yet to get to the keys. The
     shortcut right after such a click, before the menu is there, closes it.
