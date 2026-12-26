@@ -569,8 +569,8 @@ lockers has one as well, and is offered all that any program is.
 | `zwlr_data_control` (clipboard) | goes on: a clipboard manager had it before | not offered |
 | `zwlr_output_power`, `zwlr_output_manager`, `zwlr_gamma_control`, `zwlr_layer_shell` | go on, for whoever turns off the screen or colours it by the time of the day. A layer is not shown and gets no key | not offered |
 | Touch | there is no protocol to inject it |  |
-| `ext_idle_notifier` | goes on: it is how the session daemon and others learn that nobody is there. It tells when someone types, and not what | goes on |
-| `zwp_idle_inhibit` | ignored: a film behind the lock screen would keep the screen on. It counts again after the unlock | ignored |
+| `ext_idle_notifier` | goes on: it is how the session daemon and others learn that nobody is there. It tells when someone types, and not what. **One with a timeout of a few ms hears of each key**, and so of about how long the password is and its rhythm. A chat program needs it for "away", so it is not taken from a sandboxed app. To tell of activity once in 5 s at most while locked needs `wlr`, which feeds it | goes on, with the same gap |
+| `zwp_idle_inhibit` | ignored, but for one on a surface of the lock screen itself: a film behind it would keep the screen on. It counts again after the unlock | ignored |
 | Bus, `org.icedtea.Compositor`: windows, workspaces, `SpawnApp`, `OpenSettings`, `GetState` | go on: they are for the user's own programs, which could end each other just as well. Nothing shows or takes the keys. Titles are told to who could read them before | as the sandbox filters the bus |
 | Bus, `org.icedtea.Compositor`: `Quit`, `LockerDisplay` | go on. `Quit` ends the session, and what was not saved with it, and opens nothing. `LockerDisplay` is the way in described above | as the sandbox filters the bus |
 | Bus, `org.icedtea.Session`: `Suspend`, `Hibernate`, `PowerOff`, `Reboot` | go on: a program can ask logind itself. The lock screen has no button for them | as the sandbox filters the bus |

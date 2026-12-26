@@ -507,9 +507,10 @@ fn the_compositor_stops_listening_when_a_context_is_closed() {
 }
 
 /// An app in a sandbox could show a password prompt of its own, or unlock once the
-/// user has gone. Whatever it claims to be, and whether it is locked already.
+/// user has gone. So it is not offered the lock, whatever engine it names, before, while and
+/// after it is locked. That nobody can bind what they are not offered is libwayland's part.
 #[test]
-fn a_sandboxed_app_never_locks() {
+fn a_sandboxed_app_is_not_offered_the_lock() {
     let Some(session) = Session::new() else {
         return;
     };

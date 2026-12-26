@@ -481,6 +481,8 @@ mod tests {
         delay_max: Arc<Mutex<Option<u64>>>,
         /// The other end of what it handed out.
         inhibited: Sender<(Does, UnixStream)>,
+        /// Each time that it is asked how long it waits.
+        asked: Sender<()>,
     }
 
     #[zbus::interface(name = "org.freedesktop.login1.Manager")]
@@ -514,6 +516,7 @@ mod tests {
         #[zbus(property, name = "InhibitDelayMaxUSec")]
         async fn inhibit_delay_max_usec(&self) -> u64 {
             let max = *self.delay_max.lock().expect("the delay");
+            let _ = self.asked.send(());
             match max {
                 Some(max) => max,
                 None => std::future::pending().await,
@@ -528,6 +531,7 @@ mod tests {
         logind: Connection,
         delay_max: Arc<Mutex<Option<u64>>>,
         inhibited: crossbeam_channel::Receiver<(Does, UnixStream)>,
+        asked: crossbeam_channel::Receiver<()>,
         /// When it took the lock itself.
         locked: crossbeam_channel::Receiver<Instant>,
         /// How long it said that sleep takes, if it is near.
@@ -560,11 +564,13 @@ mod tests {
             };
             let connect = || zbus::connection::Builder::address(bus.address.as_str());
             let (given, inhibited) = crossbeam_channel::unbounded();
+            let (asks, asked) = crossbeam_channel::unbounded();
             let delay_max = Arc::new(Mutex::new(delay_max));
             let fake = FakeLogind {
                 does: Mutex::new(does.to_vec()),
                 delay_max: Arc::clone(&delay_max),
                 inhibited: given,
+                asked: asks,
             };
             let logind = connect().serve_at(LOGIND_PATH, fake).name(LOGIND);
             let logind = icedtea_bus::connect(logind).expect("a logind");
@@ -617,6 +623,7 @@ mod tests {
                 logind,
                 delay_max,
                 inhibited,
+                asked,
                 locked,
                 sleeping,
                 guard,
@@ -630,6 +637,25 @@ mod tests {
             let (did, ours) = self.inhibited.recv_timeout(PATIENCE).expect("a request");
             assert_eq!(did, does);
             ours
+        }
+
+        /// Wait until logind was asked how long it waits, and has said so, unless it stalls. What
+        /// it announces after that arrives after that.
+        fn has_heard_of_the_delay(&self) {
+            let asked = || self.asked.recv_timeout(PATIENCE).expect("the question");
+            asked();
+            if self.delay_max.lock().expect("the delay").is_none() {
+                return;
+            }
+            // Who asks next is answered next.
+            let address = zbus::connection::Builder::address(self.bus.address.as_str());
+            let other = icedtea_bus::connect(address).expect("a client");
+            let properties = Some("org.freedesktop.DBus.Properties");
+            let what = (MANAGER, "InhibitDelayMaxUSec");
+            other
+                .call_method(Some(LOGIND), LOGIND_PATH, properties, "Get", &what)
+                .expect("the delay");
+            asked();
         }
 
         fn announce(&self, is_going_to_sleep: bool) -> Instant {
@@ -663,8 +689,7 @@ mod tests {
                 return;
             };
             let _held = guarded.inhibited(Does::Grants);
-            // For the answer to the other question to get there.
-            std::thread::sleep(Duration::from_millis(300));
+            guarded.has_heard_of_the_delay();
             let took = guarded.locked_after(guarded.announce(true));
             assert!(
                 took < Duration::from_millis(within),
@@ -680,12 +705,12 @@ mod tests {
             return;
         };
         let _first = guarded.inhibited(Does::Grants);
-        std::thread::sleep(Duration::from_millis(300));
+        guarded.has_heard_of_the_delay();
         guarded.locked_after(guarded.announce(true));
         *guarded.delay_max.lock().expect("the delay") = None;
         guarded.announce(false);
         let _second = guarded.inhibited(Does::Grants);
-        std::thread::sleep(Duration::from_millis(300));
+        guarded.has_heard_of_the_delay();
         let took = guarded.locked_after(guarded.announce(true));
         assert!(took < Duration::from_secs(1), "{took:?}");
     }
@@ -738,8 +763,7 @@ mod tests {
         };
         let said = || guarded.sleeping.recv_timeout(PATIENCE).expect("it says so");
         let _first = guarded.inhibited(Does::Grants);
-        // For the answer to the other question to get there.
-        std::thread::sleep(Duration::from_millis(300));
+        guarded.has_heard_of_the_delay();
         guarded.announce(true);
         assert_eq!(said(), Some(Duration::from_secs(150)));
         guarded.announce(false);

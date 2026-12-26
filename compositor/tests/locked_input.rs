@@ -162,8 +162,10 @@ fn a_window_does_not_keep_a_locked_screen_on() {
     let comp = Compositor::spawn();
     let mut film = IdleInhibitClient::spawn(&comp.socket);
     film.create_inhibitor();
-    let _locker = locked(&comp);
     let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    idle.notification(50);
+    assert!(!idle.idled_within(300), "the control: it does so before");
+    let _locker = locked(&comp);
     idle.notification(50);
     assert!(idle.wait_idled(), "it keeps it on");
 }
