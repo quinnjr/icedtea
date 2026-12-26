@@ -401,6 +401,34 @@ order reversed. The B3 review loop is not interrupted for it.
   gives to the user manager for as long as the session is there, and it starts
   only within `graphical-session.target`, which `icedtea-session.target` binds.
 
+### 8. Wallpapers
+
+- **The sets.** Waves (the default), ice cubes and ripples, each with a picture
+  for light and one for dark: 3840x2160, grey, PNG, some 8.5 MB in all. They are
+  our own work; `session/assets/wallpapers/make.py` draws them again.
+- **The settings.** `/org/icedtea/appearance/wallpaper_set` has the name,
+  `waves`, `ice-cubes` or `ripples`. `/org/icedtea/appearance/wallpaper` is the
+  path of a picture of the user's own, as before, and wins while it is there.
+  They are two keys so that a program from before the sets, which takes
+  `wallpaper` for a path, finds none there. A set that only a newer program has
+  counts as the default and stays stored. The path of the one picture that was
+  the default before counts as none.
+- **Where they are.** `icedtea/wallpapers/<name>-<mode>.png` in the folders for
+  data: `XDG_DATA_HOME`, `XDG_DATA_DIRS`, then `/usr/local/share` and
+  `/usr/share`. A package installs them in `/usr/share/icedtea/wallpapers/`, as
+  `vagrant/provision-system.sh` does. Without the picture the desktop has its
+  plain colour.
+- **At once.** The compositor changes to the other picture with the mode, on all
+  outputs. The one before stays until the new one is decoded, so that nothing
+  flashes.
+- **Memory.** A wallpaper is decoded on a thread of its own and kept as large as
+  the largest output needs it, in its own pixels: 8 MB for 1920x1080 and 32 MB
+  for 3840x2160, and the same again for each output. It is decoded again only
+  for an output that needs more.
+- **The page.** Three pictures to click under "Wallpaper", in the mode that is
+  chosen on the page and with that one marked, then the user's own with its path
+  and "Choose a picture…". "Remove" is back to waves.
+
 ## Testing
 
 - `icedtea-icons`: the existing icon tests move with the code. New tests
