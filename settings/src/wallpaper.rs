@@ -1,14 +1,29 @@
-//! The small picture of the wallpaper on the Appearance page. It is made on a thread of its own:
-//! a photo takes a while to decode, and hundreds of megabytes for as long.
+//! The small pictures of the wallpapers on the Appearance page. They are made on a thread of their
+//! own: a photo takes a while to decode, and hundreds of megabytes for as long.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::Path;
 
+use icedtea_registry_schema::{ColorScheme, WallpaperSet};
 use icedtea_ui::widgets::picture::DecodedPicture;
 
-/// How large it is on the page.
-pub const PREVIEW_W: i32 = 150;
-pub const PREVIEW_H: i32 = 88;
+/// How large that of the user's own picture is on the page. Those of the sets are smaller, in the
+/// same shape.
+pub const PREVIEW_W: i32 = 144;
+pub const PREVIEW_H: i32 = 81;
+
+/// The paths of the wallpapers that come with the desktop, those that are there.
+pub type Installed = HashMap<(WallpaperSet, ColorScheme), String>;
+
+/// All of them, where they are looked for.
+#[must_use]
+pub fn installed() -> Installed {
+    let all = WallpaperSet::ALL.into_iter();
+    let all = all.flat_map(|set| ColorScheme::ALL.map(|scheme| (set, scheme)));
+    all.filter_map(|(set, scheme)| Some(((set, scheme), set.picture(scheme)?)))
+        .collect()
+}
 
 /// The longest file that is read for it.
 const FILE_MAX: u64 = 256 * 1024 * 1024;

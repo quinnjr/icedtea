@@ -65,12 +65,12 @@ impl WorkerHandles {
         }
     }
 
-    /// Queue the small picture of the wallpaper at `path`. Never blocks: the answer arrives as
-    /// `Msg::WallpaperPreviewed`.
-    pub fn preview_wallpaper(&self, path: String) {
-        let request = fs::FsRequest::PreviewWallpaper { path };
+    /// Queue the small pictures of the wallpapers at `paths`. Never blocks: the answers arrive as
+    /// a `Msg::WallpaperPreviewed` each.
+    pub fn preview_wallpapers(&self, paths: Vec<String>) {
+        let request = fs::FsRequest::PreviewWallpapers { paths };
         if self.fs.send(request).is_err() {
-            tracing::warn!("the filesystem worker is gone; there is no picture of the wallpaper");
+            tracing::warn!("the filesystem worker is gone; there is no picture of a wallpaper");
         }
     }
 

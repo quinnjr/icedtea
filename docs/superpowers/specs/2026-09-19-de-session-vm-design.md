@@ -629,6 +629,9 @@ rendering by a unit written for VirtualBox.
 
 ### 2. Wallpaper default
 
+Replaced by the sets of `2026-12-21-shell-icons-design.md`, section 8: there is
+no such override and no such path any more. What follows is as it was.
+
 The compositor gains a **default-wallpaper fallback**: when
 `Appearance.wallpaper` is `None`, it resolves, in order, an env override
 (`ICEDTEA_DEFAULT_WALLPAPER`) and then an installed path
