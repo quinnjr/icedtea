@@ -41,7 +41,8 @@ cargo test -p icedtea-compositor
 ```
 
 The compositor requires system wlroots 0.20, at least 0.20.3 (with XWayland
-headers for X11 support). Older ones can crash when an output is switched on. GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
+headers for X11 support). Older ones can crash when an output is switched on.
+GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
 
 ### Running in a window
 
