@@ -34,7 +34,9 @@ fn the_backend_is_on_the_bus_whenever_there_is_one() {
     // It has tried by now.
     std::thread::sleep(Duration::from_millis(300));
     for time in ["late", "again"] {
-        let Some(bus) = private_bus::spawn_at(&socket) else {
+        // Not where the backend looks for it, which may be on it before anybody here listens.
+        let begun = dir.path().join("begun");
+        let Some(bus) = private_bus::spawn_at(&begun) else {
             eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
             return;
         };
@@ -42,6 +44,7 @@ fn the_backend_is_on_the_bus_whenever_there_is_one() {
         let interface = "org.freedesktop.impl.portal.Settings";
         let portal = Proxy::new(&client, NAME, PATH, interface).expect("a proxy");
         let told = portal::Told::by(&client, NAME, interface);
+        std::fs::rename(&begun, &socket).expect("the bus is there");
         let mut all = HashMap::new();
         while all.len() < 2 {
             let (_, key, value) = told.next();

@@ -231,3 +231,69 @@ fn what_the_user_had_is_back_after_a_choice() {
     is("gtk-theme", "'Own'");
     is("icon-theme", "'Newer'");
 }
+
+/// What was kept is good though some of it is not text. Where it cannot be read at all, programs
+/// still go by the mode, and nothing is set of which the user's own value may be in there.
+// Mutation checks: take a file that is no text for none, or for an error; take one that cannot be
+// read for none; do nothing more after what cannot be done; leave the theme of GTK as it is.
+#[test]
+fn what_was_kept_is_not_lost_for_a_file_that_is_damaged() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    private_bus::point_session_bus_at(&bus.address);
+    let home = Home::new();
+    let kept = home.at(".local/state/icedtea/gsettings");
+    write(&kept, "");
+    let tell = |apps: &apps::Apps, icons: Option<&str>, scheme: ColorScheme| {
+        let look = Look {
+            scheme,
+            ..Look::default()
+        };
+        let themes = Themes {
+            icons: icons.map(str::to_owned),
+            gtk: icons.map(|_| "Arc".to_owned()),
+            ..Themes::default()
+        };
+        apps.tell(&look, &themes);
+        home.wait_for("color-scheme", &format!("prefer-{}", scheme.name()));
+    };
+    let is = |key: &str, wanted: &str| home.wait_for(key, wanted);
+
+    write(&home.value_of("icon-theme"), "'Pretty'\n");
+    let text = b"font-name\t'\xff'\t'Inter 11'\nicon-theme\t'Theirs'\t'Pretty'\n";
+    std::fs::write(&kept, text).expect("a file");
+    let first = apps::Apps::start();
+    tell(&first, None, ColorScheme::Light);
+    is("icon-theme", "'Theirs'");
+    // Nothing is ours any more, which it writes last.
+    let begun = Instant::now();
+    while std::fs::read(&kept).expect("a file") != b"" {
+        assert!(begun.elapsed() < WAIT, "it is still kept");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    std::fs::remove_file(&kept).expect("it is there");
+    // It cannot be read, but it could be written over.
+    std::os::unix::fs::symlink("gsettings", &kept).expect("a link");
+    let second = apps::Apps::start();
+    tell(&second, Some("Pretty"), ColorScheme::Dark);
+    is("gtk-theme", "Adwaita-dark");
+    // By then it is through with that.
+    tell(&second, Some("Pretty"), ColorScheme::Light);
+    is("gtk-theme", "Adwaita");
+    is("icon-theme", "'Theirs'");
+    let asked = std::fs::read_to_string(home.at("bin/gsettings.asked")).expect("it was asked");
+    assert!(!asked.contains("icon-theme 'Pretty'"), "{asked}");
+
+    let link = std::fs::read_link(&kept).expect("it is left alone");
+    assert_eq!(link, Path::new("gsettings"));
+    std::fs::remove_file(&kept).expect("it is there");
+    tell(&second, Some("Pretty"), ColorScheme::Dark);
+    is("gtk-theme", "'Arc-Dark'");
+    is("icon-theme", "'Pretty'");
+    tell(&second, None, ColorScheme::Light);
+    is("icon-theme", "'Theirs'");
+    is("gtk-theme", "Adwaita");
+}

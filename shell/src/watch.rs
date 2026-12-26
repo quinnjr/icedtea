@@ -33,18 +33,23 @@ const PAUSES: [Duration; 6] = {
 /// Call `news` whenever a theme may have come or gone, until it says that nobody hears it.
 pub fn roots(news: impl Fn() -> bool) {
     let dirs = ThemeDirs::from_env();
-    let all = [dirs.gtk, dirs.icons, dirs.pointers].concat();
-    if let Err(err) = watch(&all.into_iter().collect(), &PAUSES, news) {
+    let all: BTreeSet<_> = [dirs.gtk, dirs.icons, dirs.pointers]
+        .into_iter()
+        .flatten()
+        .collect();
+    if let Err(err) = watch(|| Watched::new(&all), &PAUSES, news) {
         tracing::warn!(%err, "a theme that is installed is only seen at the next change");
     }
 }
 
+/// `start` begins to watch. It is called again for every look, as dirs may have come that were not
+/// there to be watched.
 fn watch(
-    dirs: &BTreeSet<PathBuf>,
+    start: impl Fn() -> Result<Watched, Errno>,
     pauses: &[Duration],
     news: impl Fn() -> bool,
 ) -> Result<(), Errno> {
-    let mut watched = Watched::new(dirs)?;
+    let mut watched = start()?;
     let mut left_over = [].iter();
     let mut next: Option<Instant> = None;
     loop {
@@ -55,9 +60,12 @@ fn watch(
             Err(Errno::INTR) => continue,
             Err(err) => return Err(err),
             Ok(0) => {
-                // Dirs may have come that were not there to be watched. What is new until
-                // now is seen by whoever looks after this.
-                watched = Watched::new(dirs)?;
+                // What is new until now is seen by whoever looks after this.
+                match start() {
+                    Ok(new) => watched = new,
+                    // There may be too many that watch. The old one still sees what it saw.
+                    Err(err) => tracing::warn!(%err, "a new dir for themes is not watched yet"),
+                }
                 if !news() {
                     return Ok(());
                 }
@@ -90,7 +98,11 @@ impl Watched {
         for dir in dirs {
             let mut awaited = None;
             for dir in dir.ancestors() {
-                if let Ok(watch) = inotify::add_watch(&inotify, dir, kinds) {
+                let watch = inotify::add_watch(&inotify, dir, kinds);
+                if let Err(err @ (Errno::NOSPC | Errno::NOMEM)) = watch {
+                    return Err(err);
+                }
+                if let Ok(watch) = watch {
                     let names = names.entry(watch).or_insert_with(|| Some(BTreeSet::new()));
                     match (awaited, &mut *names) {
                         (Some(name), Some(names)) => {
@@ -155,7 +167,9 @@ mod tests {
         let dirs = BTreeSet::from([at("there"), at("share/themes")]);
         let (heard, news) = channel();
         let pauses = [100, 1000].map(Duration::from_millis);
-        std::thread::spawn(move || watch(&dirs, &pauses, || heard.send(()).is_ok()));
+        std::thread::spawn(move || {
+            watch(|| Watched::new(&dirs), &pauses, || heard.send(()).is_ok())
+        });
         let hears = |within: u64| news.recv_timeout(Duration::from_millis(within));
         let (quiet, soon) = (1500, 10_000);
         let rests = || assert_eq!(hears(quiet), Err(RecvTimeoutError::Timeout));
@@ -169,6 +183,31 @@ mod tests {
                 assert_eq!(hears(soon), Ok(()), "{news}");
             }
             rests();
+        }
+    }
+
+    // Mutation checks: end where it cannot be watched anew; keep quiet of the news then.
+    #[test]
+    fn news_is_told_though_nothing_more_can_be_watched() {
+        let home = tempfile::tempdir().expect("a dir");
+        let dirs = BTreeSet::from([home.path().to_owned()]);
+        let (heard, news) = channel();
+        let (begun, begins) = channel();
+        std::thread::spawn(move || {
+            let is_first = std::cell::Cell::new(true);
+            let start = || match is_first.replace(false) {
+                true => Watched::new(&dirs).inspect(|_| begun.send(()).expect("it is waited for")),
+                false => Err(Errno::MFILE),
+            };
+            watch(start, &[Duration::from_millis(50)], || {
+                heard.send(()).is_ok()
+            })
+        });
+        let soon = Duration::from_secs(10);
+        begins.recv_timeout(soon).expect("it is watched");
+        for name in ["Arc", "Old"] {
+            std::fs::create_dir(home.path().join(name)).expect("a dir");
+            assert_eq!(news.recv_timeout(soon), Ok(()), "{name}");
         }
     }
 }
