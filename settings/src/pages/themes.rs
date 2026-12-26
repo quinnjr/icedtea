@@ -172,7 +172,7 @@ fn gtk_note(m: &SettingsModel, found: Option<&Found>) -> String {
         Some(dark) => format!("{} in the dark mode", dark.name),
         None => "The same in both modes".to_string(),
     };
-    let only = match (theme.gtk3, theme.gtk4) {
+    let only = match (theme.three, theme.four) {
         (true, true) => "",
         (true, false) => ". Only for GTK 3: GTK 4 programs have their usual look",
         (false, _) => ". Only for GTK 4: GTK 3 programs have their usual look",
@@ -429,10 +429,10 @@ mod tests {
     }
 
     fn installed() -> Found {
-        let gtk = |name: &str, gtk3, gtk4| GtkTheme {
+        let gtk = |name: &str, three, four| GtkTheme {
             name: name.into(),
-            gtk3,
-            gtk4,
+            three,
+            four,
         };
         Found {
             installed: Installed {

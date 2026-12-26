@@ -31,8 +31,6 @@ Success is:
 
 - No bundled icedtea icon set beyond the logo (Adwaita symbolic was chosen
   over a custom set and over Papirus).
-- No icon-theme picker in Settings (the toolkit already honours
-  `gtk-icon-theme-name` from `settings.ini`).
 - No live tiles, tile resizing or drag-to-reorder (unchanged from the Win10
   spec).
 - No compositor-side window shadows (only the launcher's own surface draws
@@ -52,8 +50,8 @@ and rect types. `ui` re-exports it under `ui::icons` so no call site changes.
 
 The crate's API:
 
-- `IconTheme::from_env()`: the theme chain from `settings.ini`, then
-  Adwaita, then hicolor.
+- `IconTheme::from_env()`: the chain of the theme chosen in Settings (8) or
+  else of that in `settings.ini`, then Adwaita, then hicolor.
 - `IconTheme::lookup(name, size, scale) -> Option<IconFile>`.
 - `render(&IconFile, size, scale, fg: Option<Rgba>) -> Option<Pixmap>`.
   `fg` recolours symbolic icons and is ignored for full-colour ones.

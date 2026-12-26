@@ -1853,6 +1853,8 @@ fn tab_goes_on_from_the_selected_result_of_a_search() {
         ScriptStep::Capture,
         key(KEY_Down, None),
         ScriptStep::Capture,
+        key(KEY_Down, None),
+        ScriptStep::Capture,
         key(KEY_Tab, None),
         ScriptStep::Capture,
         key(KEY_Down, None),
@@ -1861,7 +1863,8 @@ fn tab_goes_on_from_the_selected_result_of_a_search() {
     let (_, log) = run_logged(pinned_model(), steps);
     let mut rows = log.iter().filter(|msg| msg.starts_with("RowFocused"));
     let mut row = || rows.next().map(String::as_str);
-    // "P app 0" and "P app 1" are the best, and of the others "A app 0" is the first.
+    // "P app 0" and "P app 1" are the best, then comes the page of the settings with the pointer,
+    // and of the others "A app 0" is the first.
     assert_eq!(row(), Some("RowFocused(All, App, \"a1\")"), "{log:?}");
     assert_eq!(row(), Some("RowFocused(All, App, \"b0\")"), "{log:?}");
 }

@@ -33,8 +33,11 @@ fn open(page: &str, size: (i32, i32), scale: f64, outputs: u32) -> SettingsDrive
             OutputManagerClient::apply(&socket, &output.name, OutputChange::Scale(scale));
         }
     }
-    let driver = SettingsDriver::open_in(compositor, "light", page, None);
+    let mut driver = SettingsDriver::open_in(compositor, "light", page, None);
     driver.wait_shown(page, true);
+    // In an output smaller than it wants to be, the window is made to fit after its first frame.
+    let _ = driver.at_rest("root");
+    driver.find_window();
     driver
 }
 

@@ -39,8 +39,9 @@ const SAMPLES: [&str; 5] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GtkTheme {
     pub name: String,
-    pub gtk3: bool,
-    pub gtk4: bool,
+    /// Whether it is for GTK 3, and for GTK 4.
+    pub three: bool,
+    pub four: bool,
 }
 
 /// A theme for icons or the pointer.
@@ -121,10 +122,10 @@ impl ThemeDirs {
         }
         let theme = GtkTheme {
             name: name.to_owned(),
-            gtk3: self.sheet(name, 3).is_some(),
-            gtk4: self.sheet(name, 4).is_some(),
+            three: self.sheet(name, 3).is_some(),
+            four: self.sheet(name, 4).is_some(),
         };
-        (theme.gtk3 || theme.gtk4).then_some(theme)
+        (theme.three || theme.four).then_some(theme)
     }
 
     /// The sheet that GTK `major` takes for the theme `name`: of the newest version there is one
@@ -239,7 +240,7 @@ impl ThemeDirs {
 impl GtkTheme {
     /// Whether it is for all the programs that `other` is for.
     fn stands_in_for(&self, other: &GtkTheme) -> bool {
-        (self.gtk3 || !other.gtk3) && (self.gtk4 || !other.gtk4)
+        (self.three || !other.three) && (self.four || !other.four)
     }
 
     /// The dark one of `themes` that goes with this one, which is not dark itself.
@@ -510,9 +511,9 @@ mod tests {
         }
     }
 
-    fn gtk(name: &str, gtk3: bool, gtk4: bool) -> GtkTheme {
+    fn gtk(name: &str, three: bool, four: bool) -> GtkTheme {
         let name = name.to_owned();
-        GtkTheme { name, gtk3, gtk4 }
+        GtkTheme { name, three, four }
     }
 
     // Mutation checks: count a dir with no sheet, or one for its keys alone; take GTK 3 for 4;
