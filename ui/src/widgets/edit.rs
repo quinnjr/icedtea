@@ -107,6 +107,11 @@ impl UndoStack {
         }
     }
 
+    /// Drop all steps.
+    pub(crate) fn clear(&mut self) {
+        *self = UndoStack::new(self.enabled);
+    }
+
     /// Record the transition from `before` to `after`.
     pub fn record(&mut self, before: &str, after: &str, cursor: usize, now: Duration) {
         if !self.enabled || before == after {
@@ -278,7 +283,7 @@ impl TextEditState {
         };
         self.anchor = None;
         self.preedit = None;
-        self.undo = UndoStack::new(self.undo.enabled);
+        self.undo.clear();
         self.reshape(cx);
         self.sync_selection_node();
     }
