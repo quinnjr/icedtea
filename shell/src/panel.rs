@@ -218,6 +218,10 @@ pub struct PanelModel {
     pub launcher_opened: u64,
     /// Whether that menu had its first frame, and with it the keyboard.
     pub launcher_shown: bool,
+    /// The event of the shortcut that menu was opened for, until the compositor knows that it is
+    /// there. That holds what is typed since. It hears nothing of one that closes before for
+    /// another reason, and drops the keys: they were for no window.
+    pub launcher_asked: Option<u64>,
     /// What the press that is under way was on, see [`Msg::OpenerPressed`].
     pub pressed_opener: Option<Opener>,
     /// App ids pinned to the taskbar (the launcher's write-back target),
@@ -263,6 +267,7 @@ impl PanelModel {
             launcher_ctl: None,
             launcher_opened: 0,
             launcher_shown: false,
+            launcher_asked: None,
             pressed_opener: None,
             taskbar_pinned: Vec::new(),
             icons: BarIcons::default(),
@@ -304,8 +309,15 @@ pub fn sync_icons(m: &mut PanelModel) {
         .sync(windows.map(|w| (w.id.0, w.app_id.as_str())), pins);
 }
 
+/// Tell the compositor what came of the shortcut: see [`PanelModel::launcher_asked`].
+fn answer_shortcut(m: &PanelModel, event: u64, is_open: bool) -> Cmd<Msg> {
+    let wm = m.wm.clone();
+    Cmd::Task(Rc::new(move || wm.start_menu_is(event, is_open)))
+}
+
 /// Open the menu, or close the one that is open.
 fn toggle_launcher(m: &mut PanelModel) {
+    m.launcher_asked = None;
     m.launcher_open = !m.launcher_open;
     let ctl = if m.launcher_open {
         m.launcher_opened += 1;
@@ -475,11 +487,17 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 toggle_launcher(m);
             }
             // As a click on Start, which is on the bar.
-            if matches!(*u, CompositorUpdate::StartMenuRequested) {
+            if let CompositorUpdate::StartMenuRequested(event) = *u {
                 toggle_launcher(m);
+                let answer = if m.launcher_open {
+                    m.launcher_asked = Some(event);
+                    Cmd::None
+                } else {
+                    answer_shortcut(m, event, false)
+                };
                 return match m.open_popover {
-                    Some(key) => close_popover(m, key),
-                    None => Cmd::None,
+                    Some(key) => Cmd::Batch(vec![close_popover(m, key), answer]),
+                    None => answer,
                 };
             }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
@@ -553,10 +571,14 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             }
         }
         Msg::LauncherShown(number) => {
-            if number == m.launcher_opened {
-                m.launcher_shown = true;
+            if number != m.launcher_opened {
+                return Cmd::None;
             }
-            Cmd::None
+            m.launcher_shown = true;
+            match m.launcher_asked.take() {
+                Some(event) => answer_shortcut(m, event, true),
+                None => Cmd::None,
+            }
         }
         Msg::LauncherClosed(number) => {
             // One that was open before takes its time to go, and says so when there is
@@ -1347,11 +1369,13 @@ mod tests {
     /// `shell/tests/launcher.rs`, `shell/src/launcher_view.rs`'s unit
     /// tests — threading genuinely differs, so no structural unification).
     /// Each must implement every [`CompositorCommands`] method:
-    /// `focus_window`, `close_window`, `set_workspace`, `spawn_app`, `open_settings`.
+    /// `focus_window`, `close_window`, `set_workspace`, `spawn_app`, `open_settings`. Only
+    /// this one hears `start_menu_is`, which does nothing by default.
     #[derive(Default)]
     pub(crate) struct MockWm {
         pub(crate) calls: RefCell<Vec<(String, u32)>>,
         pub(crate) spawns: RefCell<Vec<String>>,
+        pub(crate) menus: RefCell<Vec<(u64, bool)>>,
     }
 
     impl CompositorCommands for MockWm {
@@ -1370,6 +1394,9 @@ mod tests {
         }
         fn open_settings(&self, page: &str) -> bool {
             self.spawn_app(&format!("settings:{page}"))
+        }
+        fn start_menu_is(&self, event: u64, is_open: bool) {
+            self.menus.borrow_mut().push((event, is_open));
         }
     }
 
@@ -2971,13 +2998,16 @@ mod tests {
     // Mutation checks: have it only open the menu; leave the popover.
     #[test]
     fn the_shortcut_toggles_the_menu() {
-        let shortcut = || Msg::Compositor(Arc::new(CompositorUpdate::StartMenuRequested));
+        let shortcut = || Msg::Compositor(Arc::new(CompositorUpdate::StartMenuRequested(1)));
         let (mut m, _, _) = panel();
         let (tx, rx) = crossbeam_channel::unbounded();
         m.launcher_ctl = Some(tx);
         let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
         let cmd = update(&mut m, shortcut());
-        assert!(matches!(cmd, Cmd::ClosePopup(key) if key == PopupKey::from_raw(3)));
+        let Cmd::Batch(cmds) = cmd else {
+            panic!("the popover stays");
+        };
+        assert!(matches!(cmds[0], Cmd::ClosePopup(key) if key == PopupKey::from_raw(3)));
         assert!(m.launcher_open && m.open_popover.is_none());
         assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
         let _ = update(&mut m, shortcut());
@@ -2986,6 +3016,43 @@ mod tests {
         let _ = update(&mut m, Msg::StartClicked);
         let _ = update(&mut m, shortcut());
         assert!(!m.launcher_open, "one that a click opened");
+    }
+
+    /// The compositor holds what is typed after the shortcut until it hears what came of it: the
+    /// menu that was asked for is on screen, not one from before, or it is closed. A menu that
+    /// closes for another reason, or was opened by a click, is no answer.
+    // Mutation checks: say that it opens before it is there; say nothing of the close; answer for
+    // a menu of any number, for one that is closed again, or twice; answer the last one only.
+    #[test]
+    fn the_compositor_hears_what_came_of_the_shortcut() {
+        let (mut m, wm, _) = panel();
+        let mut heard = |msg: Msg| {
+            run_tasks(update(&mut m, msg));
+            std::mem::take(&mut *wm.menus.borrow_mut())
+        };
+        let asked = |event| Msg::Compositor(Arc::new(CompositorUpdate::StartMenuRequested(event)));
+        let key = PopupKey::from_raw(3);
+
+        assert_eq!(heard(asked(5)), []);
+        assert_eq!(heard(Msg::LauncherShown(1)), [(5, true)]);
+        assert_eq!(heard(Msg::LauncherShown(1)), []);
+        assert_eq!(heard(asked(6)), [(6, false)]);
+
+        // A popover has it closed, and the shortcut opens the next one.
+        assert_eq!(heard(asked(7)), []);
+        assert_eq!(heard(Msg::PopoverOpened(key)), []);
+        assert_eq!(heard(Msg::LauncherShown(2)), []);
+        assert_eq!(heard(asked(8)), []);
+        assert_eq!(heard(Msg::LauncherShown(2)), []);
+        assert_eq!(heard(Msg::LauncherClosed(2)), []);
+        assert_eq!(heard(Msg::LauncherShown(3)), [(8, true)]);
+        assert_eq!(heard(Msg::PopoverOpened(key)), []);
+
+        assert_eq!(heard(Msg::StartClicked), []);
+        assert_eq!(heard(Msg::PopoverOpened(key)), []);
+        assert_eq!(heard(Msg::StartClicked), []);
+        assert_eq!(heard(Msg::LauncherShown(5)), []);
+        assert_eq!(heard(asked(9)), [(9, false)], "and the popover as well");
     }
 
     /// Whatever is pressed closes what is open, but for its own opener, whose click does that. It
