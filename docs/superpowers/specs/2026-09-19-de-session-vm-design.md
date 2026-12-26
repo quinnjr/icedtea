@@ -558,7 +558,9 @@ any other client, see the table.
 *What programs can do while it is locked.* "Any" is each program of the user's outside of
 a sandbox. A gap is what is so today and is to change with `wlr`, as the compositor learns
 neither whose a key is nor who asks. `compositor/tests/locked_input.rs` has a test for each
-row, and those of the gaps are ignored until then.
+row of a protocol, and those of the gaps are ignored until then. "Not offered" is by the
+security context of whoever connects. The socket for lockers has one as well, and is offered
+all that any program is.
 
 | | Any program | Sandboxed app | Today |
 |---|---|---|---|
@@ -569,12 +571,31 @@ row, and those of the gaps are ignored until then.
 | `zwlr_data_control` (clipboard) | goes on: a clipboard manager had it before | not offered | **gap** for sandboxed ones |
 | `zwlr_output_power`, `zwlr_output_manager`, `zwlr_gamma_control`, `zwlr_layer_shell` | go on, for whoever turns off the screen or colours it by the time of the day. A layer is not shown and gets no key | not offered | **gap** for sandboxed ones |
 | Touch | there is no protocol to inject it | | so |
-| Bus: windows, workspaces, `SpawnApp`, `OpenSettings`, `GetState` | go on: they are for the user's own programs, which could end each other just as well. Nothing shows, takes the keys or unlocks. Titles are told to who could read them before | a sandbox that filters the bus does not offer it | so |
+| `ext_idle_notifier` | goes on: it is how the session daemon and others learn that nobody is there. It tells when someone types, and not what | goes on | so. **Gap**: injected input counts as someone |
+| `zwp_idle_inhibit` | ignored: a film behind the lock screen would keep the screen on. It counts again after the unlock | ignored | **gap**: any inhibitor counts |
+| Bus, `org.icedtea.Compositor`: windows, workspaces, `SpawnApp`, `OpenSettings`, `GetState` | go on: they are for the user's own programs, which could end each other just as well. Nothing shows or takes the keys. Titles are told to who could read them before | as the sandbox filters the bus | so |
+| Bus, `org.icedtea.Compositor`: `Quit`, `LockerDisplay` | go on. `Quit` ends the session, and what was not saved with it, and opens nothing. `LockerDisplay` is the way in described above | as the sandbox filters the bus | so |
+| Bus, `org.icedtea.Session`: `Suspend`, `Hibernate`, `PowerOff`, `Reboot` | go on: a program can ask logind itself. The lock screen has no button for them | as the sandbox filters the bus | so |
+| Bus, `org.icedtea.Clipboard`: `GetHistory`, `Activate` and the rest | go on, as `zwlr_data_control` does. **The history may have passwords in it**, for whoever could read it before | as the sandbox filters the bus | so |
+| Bus, `org.icedtea.Notifications`: `GetActive`, `GetHistory` and the rest | go on: what comes meanwhile is kept, and nothing of it shows | as the sandbox filters the bus | so |
+| Bus, `org.icedtea.Registry` | goes on, writing as well, and so `locker_command`, which is what is started next for a session that is locked | as the sandbox filters the bus | so |
 | Focus by `xdg_activation` or X11, pointer constraints, drags | ignored | ignored | so |
 
-To type at the lock screen from another computer is therefore over with that change, and
-`loginctl unlock-session` over SSH is not a way around it. Who needs it takes a locker that
-brings its own.
+No call on the bus unlocks by itself. But whoever may change `locker_command`, or connect to
+the socket for lockers, can put a locker of their own in the place of one that has died, and
+that one can unlock: this is no boundary for programs outside of a sandbox, as said above.
+
+*Typing at the lock screen from another computer* is off with that change, and `loginctl
+unlock-session` over SSH is no way around it. Who wants it says so, by starting the program
+for it with the socket for lockers:
+
+```sh
+WAYLAND_DISPLAY=$(busctl --user --json=short call org.icedtea.Compositor \
+  /org/icedtea/Compositor org.icedtea.Compositor LockerDisplay | jq -r '.data[0]') wayvnc
+```
+
+What has that connection types at the lock screen, and can take over a lock as a locker can.
+So whoever gets into the remote access is as good as at the keyboard.
 
 *Sleep.* From when logind announces sleep until it says that it is over, nobody unlocks: the
 session was reported locked, the machine may be off at any moment, and would wake up open.
@@ -582,7 +603,15 @@ session was reported locked, the machine may be off at any moment, and would wak
 paints nothing, and takes the lock itself. A locker started after that, or after waking up,
 takes over as ever. This is so only if the compositor would lock before sleep itself: who
 has no `locker_command`, and has locked by hand, could not get in again. It ends when logind
-or the system bus is gone, and after a minute awake.
+or the system bus is gone, and after a minute awake, or half a minute more than logind waits
+for whoever delays the sleep (`InhibitDelayMaxSec`), if that is longer.
+
+Two limits. Between the unlock that comes too late and the compositor's own lock, a few
+milliseconds, `wlr` has the session unlocked: nothing is painted, but a click or a key gets to
+a window. That goes away once `wlr` asks before it unlocks. And that time is taken by a clock
+that stands still in a sleep, which on some machines it does not in suspend-to-idle: an unlock
+may then count that was asked for before the sleep. `icedtea-locker` has a limit of its own
+for that, as it does not use an answer of PAM's that is older than two minutes.
 
 *A display that does not show the lock.* As long as one that is on has not shown a
 frame without the desktop, the session does not count as locked for anyone who asks,
