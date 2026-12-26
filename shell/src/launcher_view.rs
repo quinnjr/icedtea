@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use crossbeam_channel::select;
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
     BoxExt, ImageExt, LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from,
@@ -3144,27 +3145,23 @@ fn stable_key(id: &str) -> u64 {
 struct LiveMenu {
     stop: icedtea_ui::view::InboxSender<LauncherMsg>,
     handle: std::thread::JoinHandle<()>,
-    done: std::sync::mpsc::Receiver<()>,
+    done: crossbeam_channel::Receiver<()>,
 }
 
-/// Reap a menu that dismissed itself (or died): a finished handle joins
-/// immediately; a received completion joins after thread teardown only
-/// (microseconds — the child sent it past `App::run`). A disconnected
-/// channel means the child died without completing — free the slot all
-/// the same, or Start would brick forever on one dead menu. A panicked
-/// child logs its payload as an error; the slot frees either way.
-fn reap(running: &mut Option<LiveMenu>) {
-    use std::sync::mpsc::TryRecvError;
+impl LiveMenu {
+    /// Whether it dismissed itself, or died: what it would complete with is gone then.
+    fn has_ended(&self) -> bool {
+        use crossbeam_channel::TryRecvError;
 
-    let finished = running.as_ref().is_some_and(|menu| {
-        menu.handle.is_finished() || !matches!(menu.done.try_recv(), Err(TryRecvError::Empty))
-    });
-    if !finished {
-        return;
+        self.handle.is_finished() || !matches!(self.done.try_recv(), Err(TryRecvError::Empty))
     }
-    let Some(menu) = running.take() else {
-        return;
-    };
+}
+
+/// Reap a menu that has ended: it joins after thread teardown only
+/// (microseconds — the child completes past `App::run`). One that died
+/// without completing frees the slot all the same, or Start would brick
+/// forever on one dead menu; a panicked child logs its payload as an error.
+fn reap(menu: LiveMenu) {
     let ended = menu.handle.join();
     icedtea_ui::icons::heap::closed();
     if let Err(payload) = ended {
@@ -3198,14 +3195,11 @@ fn reap(running: &mut Option<LiveMenu>) {
 /// and never the panel: this runs on a foreign thread, so no
 /// `unwrap`/`expect` anywhere below — errors log and notify the panel shut.
 pub fn supervise(
-    rx: std::sync::mpsc::Receiver<LauncherCtl>,
+    rx: crossbeam_channel::Receiver<LauncherCtl>,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: String,
     icons: IconWorker,
 ) {
-    use std::sync::mpsc::RecvTimeoutError;
-    use std::time::Duration;
-
     // The bar's pinned prefix tracks the launcher live, not just at login.
     let pins_tx = panel_tx.clone();
     let tell_bar = move |pins: &[String]| {
@@ -3218,27 +3212,32 @@ pub fn supervise(
         store: MenuStore::new(icedtea_registry_schema::connect_in_time, tell_bar),
         power: PowerLine::default(),
     };
-    // The reap tick: a reopen that arrives while the old menu is still
-    // tearing down (an `Open` during shutdown) cannot spawn yet — the slot
-    // is held — so the intent waits in `pending_open` until a tick's reap
-    // frees the slot, then spawns. A `Close` clears it: an explicit close
-    // cancels the reopen. Without the tick the intent could only fire on
-    // the next message, and a reopen sent during shutdown would drop.
-    const REAP_TICK: Duration = Duration::from_millis(50);
+    // A reopen that arrives while the old menu is still tearing down (an
+    // `Open` during shutdown) cannot spawn yet — the slot is held — so the
+    // intent waits in `pending_open` until the end of that menu frees the
+    // slot, then spawns. A `Close` clears it: an explicit close cancels the
+    // reopen.
     let mut running: Option<LiveMenu> = None;
     let mut pending_open = None;
+    let no_menu = crossbeam_channel::never();
 
     loop {
-        match rx.recv_timeout(REAP_TICK) {
-            Ok(ctl) => {
-                reap(&mut running);
+        let ended = running.as_ref().map_or(&no_menu, |menu| &menu.done);
+        select! {
+            recv(rx) -> ctl => {
+                let Ok(ctl) = ctl else {
+                    break;
+                };
+                if let Some(menu) = running.take_if(|menu| menu.has_ended()) {
+                    reap(menu);
+                }
                 let LauncherCtl::Open(number) = ctl else {
                     pending_open = None;
                     if let Some(menu) = &running {
                         // Ask the live menu to dismiss itself through its
                         // own close path: it notifies the panel and quits
                         // its loop. A failed send means it already left;
-                        // the next reap collects it.
+                        // its end is next.
                         let _ = menu.stop.send(LauncherMsg::Close);
                     }
                     continue;
@@ -3251,15 +3250,15 @@ pub fn supervise(
                 pending_open = None;
                 spawn_menu(number, &panel_tx, &bar_position, &shared, &mut running);
             }
-            Err(RecvTimeoutError::Timeout) => {
-                reap(&mut running);
-                if running.is_none()
-                    && let Some(number) = pending_open.take()
-                {
+            // Its completion, or the end of its thread without one.
+            recv(ended) -> _ => {
+                if let Some(menu) = running.take() {
+                    reap(menu);
+                }
+                if let Some(number) = pending_open.take() {
                     spawn_menu(number, &panel_tx, &bar_position, &shared, &mut running);
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     // The panel dropped its end (process teardown): ask a live menu to
@@ -3302,7 +3301,7 @@ fn spawn_menu(
     let position = bar_position.to_string();
     let shared = shared.clone();
     let closed = panel_tx.clone();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     match std::thread::Builder::new()
         .name("launcher-surface".into())
         .spawn(move || run_surface(number, &position, &shared, closed, inbox, done_tx))
@@ -3386,7 +3385,7 @@ fn run_surface(
     shared: &Shared,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     inbox: icedtea_ui::view::Inbox<LauncherMsg>,
-    done: std::sync::mpsc::Sender<()>,
+    done: crossbeam_channel::Sender<()>,
 ) {
     use crate::compositor_client::CompositorProxy;
     use crate::panel::Offline;
@@ -6586,7 +6585,7 @@ mod tests {
 
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let handle =
             std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
         drop(tx);
@@ -6598,6 +6597,37 @@ mod tests {
         handle.join().expect("supervisor thread");
     }
 
+    // Mutation check: look for something every so often.
+    #[test]
+    fn the_supervisor_sleeps_until_there_is_something_to_do() {
+        use std::time::Duration;
+
+        const NAME: &str = "idle-supervisor";
+        let sleeps = || {
+            let tasks = std::fs::read_dir("/proc/self/task").expect("our threads");
+            let mut found = tasks.filter_map(|task| {
+                let status = std::fs::read_to_string(task.ok()?.path().join("status")).ok()?;
+                let of = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+                let sleeps = of("voluntary_ctxt_switches:")?.trim().parse::<u32>().ok()?;
+                (of("Name:")?.trim() == NAME).then_some(sleeps)
+            });
+            found.next().expect("the supervisor")
+        };
+        let (_inbox, panel_tx) =
+            icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let supervisor = std::thread::Builder::new()
+            .name(NAME.to_string())
+            .spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()))
+            .expect("a thread");
+        std::thread::sleep(Duration::from_millis(300));
+        let before = sleeps();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(sleeps() - before <= 1, "{} times", sleeps() - before);
+        drop(tx);
+        supervisor.join().expect("supervisor thread");
+    }
+
     /// A `Close` with no live menu is a no-op: the supervisor stays up for
     /// the next `Open` instead of exiting or panicking.
     #[test]
@@ -6606,7 +6636,7 @@ mod tests {
 
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let handle =
             std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
         tx.send(LauncherCtl::Close).expect("control channel");

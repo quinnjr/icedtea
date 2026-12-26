@@ -46,28 +46,19 @@
 //!   single variable -- that doesn't type-check (a `match` expression must
 //!   produce one concrete type). `emit_signal` is called directly inside
 //!   each arm below instead, each against its own concretely-typed body.
-//! - **`quit_signal`'s use, and the return type that carries it.** Present
-//!   in the brief's "Produces" signature but absent from its Step-3 sample
-//!   body. Used here to turn the emitter thread's blocking `recv()` into a
-//!   polling `recv_timeout`, so the thread can notice the compositor
-//!   shutting down and exit its loop between messages instead of being
-//!   severed mid-`emit_signal` when the process exits. Setting the flag
-//!   alone doesn't achieve that, though: `main.rs` sets it as its last
-//!   statement, and if nothing then waits for the thread to actually act on
-//!   it, `main` (and the process with it) can return before the next
-//!   `recv_timeout` tick ever wakes up -- the flag would be set on a thread
-//!   that's already gone. So `spawn_service` returns
-//!   `(Connection, JoinHandle<()>)`, not just the brief's bare
-//!   `Connection`, and `lib.rs` waits for that handle immediately after
-//!   setting the flag, but no longer than [`wait_for_emitter`] does.
+//! - **The emitter thread, and the return type that carries it.** It sleeps until there is an
+//!   event to send, the bus drops the connection, or the compositor quits: nothing here is
+//!   looked for every so often. Quitting is told by the end of `quit`, and `lib.rs` then waits
+//!   for the thread, so that it is not severed mid-`emit_signal`, but no longer than
+//!   [`wait_for_emitter`] does. That is why `spawn_service` returns
+//!   `(Connection, JoinHandle<()>)`, not just the brief's bare `Connection`.
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, Sender, select_biased};
 use icedtea_bus::{Connection, block_on};
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, SeqEvent, Snapshot, WindowId,
@@ -923,8 +914,8 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
     result
 }
 
-/// Give the emitter thread the time to see that we quit, for which it looks every 200 ms. It may
-/// be opening the bus again, or wait for one that hangs: then it ends with the process.
+/// Give the emitter thread the time to end what it is sending as we quit. It may be opening the
+/// bus again, or wait for one that hangs: then it ends with the process.
 pub(crate) fn wait_for_emitter(emitter: &std::thread::JoinHandle<()>) {
     let quitting = Instant::now();
     while !emitter.is_finished() && quitting.elapsed() < Duration::from_secs(1) {
@@ -940,9 +931,9 @@ pub(crate) fn wait_for_emitter(emitter: &std::thread::JoinHandle<()>) {
 /// Returns the first connection (kept
 /// alive by the caller for as long as the service should stay registered)
 /// and the emitter thread's `JoinHandle`, so the caller can wait for it to
-/// actually observe `quit_signal` on shutdown (see this module's doc for
-/// why a bare `Connection` return, as the brief's "Produces" line has it,
-/// isn't enough for that).
+/// end once the sender of `quit` is dropped (see this module's doc for why a
+/// bare `Connection` return, as the brief's "Produces" line has it, isn't
+/// enough for that).
 ///
 /// `cmd_wake` is the write half of a `backend::wake_source` registered by
 /// the caller against the same `Runtime` the loop runs on -- see
@@ -950,7 +941,7 @@ pub(crate) fn wait_for_emitter(emitter: &std::thread::JoinHandle<()>) {
 pub fn spawn_service(
     events_rx: Receiver<SeqEvent>,
     cmd_tx: crossbeam_channel::Sender<DbCommand>,
-    quit_signal: Arc<AtomicBool>,
+    quit: Receiver<()>,
     cmd_wake: UnixStream,
 ) -> (Connection, std::thread::JoinHandle<()>) {
     let locker_socket = Arc::default();
@@ -975,43 +966,64 @@ pub fn spawn_service(
     });
 
     let mut emitter_conn = conn.clone();
-    let handle = std::thread::spawn(move || {
+    let emitter = std::thread::Builder::new().name("icedtea-emitter".to_string());
+    let handle = emitter.spawn(move || {
+        let mut lost = end_of(&emitter_conn);
+        let mut retry = crossbeam_channel::never();
         let mut is_lost = false;
-        let mut retry_at = Instant::now();
         loop {
-            if quit_signal.load(Ordering::Relaxed) {
-                break;
-            }
-            // Whoever follows us takes this for another compositor, and asks for the state.
-            if emitter_conn.is_closed() && Instant::now() >= retry_at {
-                let served = serve().and_then(|conn| {
-                    conn.request_name(COMPOSITOR_BUS_NAME)?;
-                    Ok(conn)
-                });
-                match served {
-                    Ok(conn) => {
-                        tracing::warn!("the bus had dropped us; serving again");
-                        emitter_conn = conn;
-                        is_lost = false;
-                    }
-                    Err(err) => {
-                        if !std::mem::replace(&mut is_lost, true) {
-                            tracing::warn!(%err, "lost the bus, and cannot serve on it again yet");
+            // In this order: whoever follows us takes a new connection for another compositor,
+            // and asks for the state. What is sent before that nobody hears.
+            select_biased! {
+                recv(quit) -> _ => break,
+                recv(lost) -> _ => {
+                    lost = crossbeam_channel::never();
+                    retry = crossbeam_channel::after(Duration::ZERO);
+                }
+                recv(retry) -> _ => {
+                    let served = serve().and_then(|conn| {
+                        conn.request_name(COMPOSITOR_BUS_NAME)?;
+                        Ok(conn)
+                    });
+                    match served {
+                        Ok(conn) => {
+                            tracing::warn!("the bus had dropped us; serving again");
+                            lost = end_of(&conn);
+                            retry = crossbeam_channel::never();
+                            emitter_conn = conn;
+                            is_lost = false;
                         }
-                        retry_at = Instant::now() + bus::RECONNECT;
+                        Err(err) => {
+                            if !std::mem::replace(&mut is_lost, true) {
+                                tracing::warn!(%err, "lost the bus, and cannot serve on it again yet");
+                            }
+                            retry = crossbeam_channel::after(bus::RECONNECT);
+                        }
                     }
                 }
+                recv(events_rx) -> event => {
+                    let Ok(SeqEvent { seq, event }) = event else {
+                        break;
+                    };
+                    let _ = emit_event(&emitter_conn, seq, &event);
+                }
             }
-            let SeqEvent { seq, event } = match events_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
-            let _ = emit_event(&emitter_conn, seq, &event);
         }
     });
+    let handle = handle.expect("failed to spawn a thread");
 
     (conn, handle)
+}
+
+/// What ends when `conn` does. The thread that waits for that keeps `conn` until then.
+fn end_of(conn: &Connection) -> Receiver<()> {
+    let conn = conn.clone();
+    let (open, ended) = crossbeam_channel::bounded(0);
+    std::thread::spawn(move || {
+        conn.closed();
+        drop(open);
+    });
+    ended
 }
 
 /// Open the socket for lockers without being asked, as soon as the loop runs: a

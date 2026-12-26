@@ -214,7 +214,7 @@ pub struct PanelModel {
     /// is how the toggle reaches it. `None` wherever no supervisor runs
     /// (unit tests, the panel-only integration harness) — the bit still
     /// folds, only the surface boot is skipped.
-    pub launcher_ctl: Option<std::sync::mpsc::Sender<LauncherCtl>>,
+    pub launcher_ctl: Option<crossbeam_channel::Sender<LauncherCtl>>,
     /// The number of the last [`LauncherCtl::Open`].
     pub launcher_opened: u64,
     /// Whether that menu had its first frame, and with it the keyboard.
@@ -2889,7 +2889,7 @@ mod tests {
     #[test]
     fn start_click_reports_the_new_state_to_the_launcher_supervisor() {
         let (mut m, _, _) = panel();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         m.launcher_ctl = Some(tx);
         let _ = update(&mut m, Msg::StartClicked);
         assert!(m.launcher_open);
@@ -2905,7 +2905,7 @@ mod tests {
     fn the_shortcut_toggles_the_menu() {
         let shortcut = || Msg::Compositor(Arc::new(CompositorUpdate::StartMenuRequested));
         let (mut m, _, _) = panel();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         m.launcher_ctl = Some(tx);
         let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
         let cmd = update(&mut m, shortcut());
@@ -2942,7 +2942,7 @@ mod tests {
             ),
         ] {
             let (mut m, _, _) = panel();
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = crossbeam_channel::unbounded();
             m.launcher_ctl = Some(tx);
             let case = format!("{presses:?}");
             let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
@@ -2972,7 +2972,7 @@ mod tests {
     #[test]
     fn the_menu_closes_once_the_popover_is_there() {
         let (mut m, _, _) = panel();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         m.launcher_ctl = Some(tx);
         let _ = update(&mut m, Msg::StartClicked);
         let _ = update(&mut m, Msg::LauncherShown(1));
@@ -2984,7 +2984,7 @@ mod tests {
         assert!(m.launcher_open && rx.try_recv().is_err());
         for (key, closes) in [
             (1, Ok(LauncherCtl::Close)),
-            (2, Err(std::sync::mpsc::TryRecvError::Empty)),
+            (2, Err(crossbeam_channel::TryRecvError::Empty)),
         ] {
             let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(key)));
             assert!(!m.launcher_open);
@@ -2999,7 +2999,7 @@ mod tests {
     #[test]
     fn a_menu_that_is_not_shown_yet_closes_with_the_press() {
         let (mut m, _, _) = panel();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         m.launcher_ctl = Some(tx);
         for shown in [1, 1, 3] {
             let _ = update(&mut m, Msg::StartClicked);
@@ -3026,13 +3026,13 @@ mod tests {
     #[test]
     fn the_menu_closes_once_the_screen_locks() {
         let (mut m, _, _) = panel();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         m.launcher_ctl = Some(tx);
         let _ = update(&mut m, Msg::StartClicked);
         assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
         for closes in [
             Ok(LauncherCtl::Close),
-            Err(std::sync::mpsc::TryRecvError::Empty),
+            Err(crossbeam_channel::TryRecvError::Empty),
         ] {
             let _ = update(&mut m, Msg::Compositor(CompositorUpdate::Locked.into()));
             assert!(!m.launcher_open);

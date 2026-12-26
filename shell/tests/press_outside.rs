@@ -6,7 +6,6 @@ mod private_bus;
 
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry, ClipKind, Rectangle};
@@ -195,7 +194,7 @@ fn a_press_outside_the_menu_closes_it() {
     let (_service, _emitter) = icedtea_compositor::dbus::spawn_service(
         compositor.events.clone(),
         compositor.commands.clone(),
-        Arc::default(),
+        crossbeam_channel::never(),
         compositor.wake_handle(),
     );
     assert_eq!(compositor.output_size(), (1280, 720));

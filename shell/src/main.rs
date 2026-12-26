@@ -217,7 +217,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // under `launcher_view::supervise`. The panel's Start toggle reports
     // down `launcher_tx`; the supervisor reports self-closes back through
     // the panel inbox as `Msg::LauncherClosed`.
-    let (launcher_tx, launcher_rx) = std::sync::mpsc::channel();
+    let (launcher_tx, launcher_rx) = crossbeam_channel::unbounded();
     let launcher_panel_tx = tx.clone();
     let launcher_bar = bar_position.clone();
     let icons = IconWorker::new(icedtea_ui::icons::desktop::AppIcons::from_env);
