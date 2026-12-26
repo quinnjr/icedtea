@@ -5,8 +5,8 @@
 
 use async_channel::Sender;
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH, Snapshot,
-    WindowInfo, WindowUpdate, WorkspaceInfo,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
+    ScreenLayout, Snapshot, WindowInfo, WindowUpdate, WorkspaceInfo,
 };
 
 use icedtea_registry::signals::Signals;
@@ -234,8 +234,53 @@ fn update_of(signal: &zbus::Message) -> Option<(u64, CompositorUpdate)> {
             let (seq, are_they) = body.deserialize::<(u64, bool)>().ok()?;
             (seq, CompositorUpdate::ShortcutsInhibited(are_they))
         }
+        "ScreensChanged" => (body.deserialize().ok()?, CompositorUpdate::ScreensChanged),
         _ => return None,
     })
+}
+
+/// Ask the compositor where the screens and windows are, on a thread of its own: it may hang.
+/// `reply` gets nothing from one that does not know, or when there is no thread, and is not
+/// called before there is an answer.
+pub fn ask_layout(
+    conn: icedtea_bus::Connection,
+    reply: impl FnOnce(Option<ScreenLayout>) + Clone + Send + 'static,
+) {
+    let ask = move || {
+        let answer = conn.call_method(
+            Some(COMPOSITOR_BUS_NAME),
+            COMPOSITOR_PATH,
+            Some(COMPOSITOR_IFACE),
+            "ScreenLayout",
+            &(),
+        );
+        let layout = answer.and_then(|answer| answer.body().deserialize::<ScreenLayout>());
+        layout.map_err(|err| without_layout(&err)).ok()
+    };
+    let thread = std::thread::Builder::new().name("screen-layout".into());
+    answer_from(thread, ask, reply);
+}
+
+/// Have `reply` get what `ask` finds out on `thread`, or nothing if that does not start.
+fn answer_from<T>(
+    thread: std::thread::Builder,
+    ask: impl FnOnce() -> Option<T> + Send + 'static,
+    reply: impl FnOnce(Option<T>) + Clone + Send + 'static,
+) {
+    let failed = reply.clone();
+    if let Err(err) = thread.spawn(move || reply(ask())) {
+        without_layout(&err);
+        failed(None);
+    }
+}
+
+/// Say why the workspaces' popup has icons alone. It asks with each change that it sees, and an
+/// older compositor never has an answer: once is enough.
+fn without_layout(err: &dyn std::error::Error) {
+    static WAS_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WAS_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(%err, "no preview of the workspaces");
+    }
 }
 
 /// The taskbar's command surface — abstracted so a test can inject a recording
@@ -364,5 +409,48 @@ mod tests {
     fn spawn_app_member_matches_the_compositor_interface() {
         assert_eq!(SPAWN_APP_MEMBER, "SpawnApp");
         assert_eq!(OPEN_SETTINGS_MEMBER, "OpenSettings");
+    }
+
+    /// Without a thread there is an answer all the same, or nobody would be asked again. Why is
+    /// said once, not with each change of an open popup.
+    // Mutation check: do not reply; say it each time.
+    #[test]
+    fn a_question_that_cannot_be_asked_is_answered_with_nothing() {
+        let log = std::sync::Arc::<std::sync::Mutex<Vec<u8>>>::default();
+        let sink = std::sync::Arc::clone(&log);
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Sink(std::sync::Arc::clone(&sink)))
+            .finish();
+        let (tx, answers) = std::sync::mpsc::channel();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..2 {
+                let tx = tx.clone();
+                // More than there is.
+                let thread = std::thread::Builder::new().stack_size(1 << 60);
+                super::answer_from(
+                    thread,
+                    || Some(1),
+                    move |answer| {
+                        let _ = tx.send(answer);
+                    },
+                );
+            }
+        });
+        assert_eq!(answers.try_iter().collect::<Vec<_>>(), [None, None]);
+        let said = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert_eq!(said.matches("no preview").count(), 1, "{said}");
+    }
+
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }

@@ -62,6 +62,8 @@ pub enum CompositorUpdate {
     PressedOutside,
     /// The shortcut for the start menu was pressed.
     StartMenuRequested,
+    /// The screens are others, or elsewhere.
+    ScreensChanged,
 }
 
 impl TaskbarModel {
@@ -100,7 +102,8 @@ impl TaskbarModel {
             CompositorUpdate::Locked
             | CompositorUpdate::ShortcutsInhibited(_)
             | CompositorUpdate::PressedOutside
-            | CompositorUpdate::StartMenuRequested => {}
+            | CompositorUpdate::StartMenuRequested
+            | CompositorUpdate::ScreensChanged => {}
         }
     }
 }
