@@ -171,9 +171,18 @@ pub fn notif_sheet_for(theme: Theme) -> CompiledSheet {
 /// For `App::with_sheet_from`: the sheet of `window` in the look there is at the time. It is
 /// compiled once for each.
 pub fn following<M>(window: For) -> impl Fn(&M) -> Rc<CompiledSheet> {
+    following_that_of(window, |_| look())
+}
+
+/// As [`following`], in the look that the model has: for a view with colours of its own, which
+/// have to be those of the sheet in every frame.
+pub fn following_that_of<M>(
+    window: For,
+    of: impl Fn(&M) -> Look,
+) -> impl Fn(&M) -> Rc<CompiledSheet> {
     let had: RefCell<Option<(Look, Rc<CompiledSheet>)>> = RefCell::new(None);
-    move |_| {
-        let look = look();
+    move |model| {
+        let look = of(model);
         let mut had = had.borrow_mut();
         if let Some((_, sheet)) = had.as_ref().filter(|(was, _)| *was == look) {
             return Rc::clone(sheet);
@@ -184,10 +193,10 @@ pub fn following<M>(window: For) -> impl Fn(&M) -> Rc<CompiledSheet> {
     }
 }
 
-/// The colour of the text on a notification, and so of a symbolic icon beside it.
+/// The colour of the text on a notification in `look`, and so of a symbolic icon beside it.
 #[must_use]
-pub fn text_colour() -> Rgba {
-    let scheme = theme_from_env().map_or_else(|| look().scheme, scheme_of);
+pub fn text_colour(look: &Look) -> Rgba {
+    let scheme = theme_from_env().map_or(look.scheme, scheme_of);
     let [r, g, b] = icedtea_registry_schema::theme::channels(scheme.token("text"))
         .unwrap_or_default()
         .map(|channel| f32::from(channel) / 255.0);
@@ -245,7 +254,9 @@ pub fn follow_settings(on_appearance: impl Fn(&Appearance) + Send + 'static) {
 #[cfg(test)]
 pub(crate) mod looks {
     use super::*;
+    use icedtea_ui::anim::ManualClock;
     use icedtea_ui::legible::complaints;
+    use icedtea_ui::view::app::ScriptStep;
     use icedtea_ui::view::{App, Cmd, View};
     use icedtea_ui::widgets::types::Orientation;
 
@@ -285,6 +296,36 @@ pub(crate) mod looks {
             let found = complaints(probe.root(), &sheet(), &scheme.hues());
             assert!(found.is_empty(), "{scheme:?}: {found:#?}");
         }
+    }
+
+    /// The first frame after `told`, with which the light mode comes, is as every later one:
+    /// nothing in it is still dark. `begin` is what is done before.
+    ///
+    /// The test has to be [`alone`](super::tests::alone).
+    pub(crate) fn assert_one_frame<M: 'static, Msg: Clone + 'static>(
+        app: App<M, Msg>,
+        size: (u32, u32),
+        begin: Vec<ScriptStep<Msg>>,
+        told: Msg,
+    ) {
+        let settle = || (0..4).map(|_| ScriptStep::Advance(std::time::Duration::from_secs(1)));
+        let script = begin.into_iter().chain(settle());
+        let script = script.chain([ScriptStep::Capture, ScriptStep::CaptureOf(told)]);
+        let script = script.chain(settle()).chain([ScriptStep::Capture]);
+        let frames = app
+            .run_offscreen(size, Rc::new(ManualClock::ticking()), script.collect())
+            .expect("it runs");
+        let all = (size.0 * size.1) as usize;
+        assert!(frames.differing(0, 2) > all / 2, "the mode is another");
+        assert_eq!(frames.differing(1, 2), 0, "of {all} pixels");
+    }
+
+    /// Have the shell in the light mode.
+    pub(crate) fn to_light() {
+        set_look(Look {
+            scheme: ColorScheme::Light,
+            ..Look::default()
+        });
     }
 }
 
