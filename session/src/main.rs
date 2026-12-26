@@ -311,8 +311,9 @@ fn look_for_logout() {
 fn tell_of_logout() -> std::io::Result<()> {
     let word = || -> std::io::Result<_> {
         let file = open_word("Quit")?;
-        // Whoever asked has it for as long as they see to it themselves.
-        file.lock()?;
+        // Whoever asked has it for as long as they see to it themselves. Shared, by which a new
+        // request can tell us from them.
+        file.lock_shared()?;
         let word = read_word(&file);
         if word.is_none() {
             file.set_len(0)?;
@@ -329,7 +330,8 @@ fn tell_of_logout() -> std::io::Result<()> {
         }
         Ok(is_lost)
     };
-    // A new request must not find it taken for longer than it takes to read it.
+    // A new request waits for as long as it is taken here, which is not longer than it takes to
+    // read it.
     loop {
         let (_, Some(was)) = word()? else {
             return Ok(());
@@ -463,10 +465,19 @@ const GRACE: Duration = Duration::from_secs(2);
 
 /// The file by which a request knows that it is the only one of its kind that waits. The kernel
 /// lets go of it when we end, however that comes.
+///
+/// The daemon that reads it only shares it, and is no request: that is waited for.
 fn only_one(member: &str) -> Result<File, TryLockError> {
     let file = open_word(member).map_err(TryLockError::Error)?;
-    file.try_lock()?;
-    Ok(file)
+    loop {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {}
+            done => return done.map(|()| file),
+        }
+        file.try_lock_shared()?;
+        file.unlock().map_err(TryLockError::Error)?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn open_word(member: &str) -> std::io::Result<File> {
