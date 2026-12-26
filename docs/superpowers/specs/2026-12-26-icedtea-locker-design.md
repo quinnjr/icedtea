@@ -1,7 +1,7 @@
 # icedtea lock screen — Design
 
 **Date:** 2026-12-26
-**Status:** revised after a first security review; a second look comes before any code.
+**Status:** revised after two security reviews of the design; the code gets its own.
 **Builds on:** `2026-09-19-de-session-vm-design.md` ("Locking"), which this leaves as it is.
 **Mock-up:** canvas "Files + Lock screen", page "Lock screen".
 
@@ -64,7 +64,9 @@ made go with the process. It costs a few ms on top of PAM's own.
   as a try starts, and compares before it uses a `Yes`: if that has grown by more than
   100 ms, the machine slept, the `Yes` is worth nothing, and the field says "Type your
   password again". Else someone who types it, and closes the lid before the 2 s are over,
-  would find the machine open after waking up. The compositor sees to the other half: from
+  would find the machine open after waking up. A `Yes` that is read more than 120 s after
+  the try began is worth nothing either: how far the two clocks drift apart in
+  suspend-to-idle is up to the kernel and the machine. The compositor sees to the other half: from
   the announcement of sleep to its end no unlock opens the session (session spec, *Sleep*).
 - `Ready` is the first message, before anything of PAM. If two in a row end without it, the
   program cannot start (a library that an upgrade took away): the locker exits with 1, and
@@ -108,7 +110,9 @@ clock follows) within 100 ms of its start; 40 MB resident beyond the wallpaper's
 
 ## Locking, step by step
 
-0. Before anything else: `PR_SET_DUMPABLE 0`, no core dumps, and an environment of nothing
+0. Before anything else: `PR_SET_DUMPABLE 0`, no core dumps, `SIGALRM` unblocked and with
+   its default action (both are inherited, and the alarm below relies on them), and an
+   environment of nothing
    but `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` (for `--look`),
    `HOME`, `USER`, `PATH`, `LANG`, `LC_*`, `TZ`, `XCOMPOSEFILE`, `KRB5CCNAME` and
    `ICEDTEA_LOCKED`. With `WAYLAND_DEBUG=1`, which a developer has in a session easily,
@@ -131,8 +135,9 @@ clock follows) within 100 ms of its start; 40 MB resident beyond the wallpaper's
    come before `locked`, as no key counts before. What `--ask` has left to do
    ([PAM](#pam)) it does alone: the daemon ends the group of a locker that is still there
    about 60 ms after the unlock.
-6. `finished` after `locked`, or a connection that is lost (a compositor that crashed): the
-   lock is not ours any more. It clears the buffer and exits with 1, without an unlock.
+6. `finished` after `locked`, or a connection that is lost (a compositor that crashed, or a
+   protocol error of ours: the two look the same): the lock is not ours any more. It clears
+   the buffer and exits with 1, without an unlock.
 
 **If it dies**, at any step: the session stays locked, black, and the daemon starts
 another, which takes over through the socket for lockers. That one begins with an empty
@@ -145,8 +150,11 @@ lock screen that is drawn and hangs from one that works.
 
 **The plain version.** A locker that dies of a font, a theme or a picture would do so each
 time, perhaps only at the first key, a minute after it started. So each start adds one to a
-count in `$XDG_RUNTIME_DIR/icedtea-locker`, before the lock, and only an unlock, or an end
-by step 6, takes the file away. How long ago the last start was does not matter. The third
+count in `$XDG_RUNTIME_DIR/icedtea-locker`, before the lock, and only an unlock, or
+`finished` after `locked`, takes the file away. A lost connection does not: a protocol error
+at each start would never get to the plain version. A start without `ICEDTEA_LOCKED` locks
+an open session, so it begins at one, whatever the file says. `--check` does not count. How
+long ago the last start was does not matter. The third
 start is *plain*: no `--look`, no font, no icon, only field, dots and colours, as swaylock
 has them. A count that cannot be read or written counts as none, and is no reason not to
 lock. The plain version has no text, so it cannot show the prompt of a second factor or what
@@ -237,8 +245,9 @@ becomes its child, as it is a subreaper, and it ends those as well (`flow.rs`,
 |---|---|
 | `AUTH_ERR`, `USER_UNKNOWN`, `PERM_DENIED`, `MAXTRIES` | "That password is not right. Try again." and what PAM said |
 | any other, or `--ask` ended without an answer | "The password could not be checked." It is not called wrong. The journal has PAM's code, never its text |
-| nothing for 10 s | "Still checking. Press Esc to cancel." Esc cancels a try only from then on, and before that clears what is typed for the next |
-| nothing for 120 s | killed, as an error |
+| nothing for 10 s after an answer | "Still checking. Press Esc to cancel." Esc cancels from then on, and before that clears what is typed for the next |
+| a prompt is open, or no answer was given yet (a finger is waited for) | Esc cancels at once |
+| no end 120 s after the try began, whatever it waits for, the user too | killed, as an error |
 
 A try that cannot be killed (stuck in the kernel) is left alone, and the next one starts.
 With three of those no more are started, and the user is told of the way out, which is
@@ -326,7 +335,9 @@ switch to. Two people at one computer log out, or use another VT.
   Null set by hand still means none.
 - For who had none, this means that the session is locked before sleep from then on
   (`lock_before_sleep` is true by default), and that Lock in the menu works. The idle
-  timeout stays off by default. Release notes and the daemon's texts, which name
+  timeout stays off by default. Whether that is what everyone gets is not decided
+  ([Open questions](#open-questions)); it is one line, the default of `lock_before_sleep`.
+  Release notes and the daemon's texts, which name
   swaylock, say so.
 - Packages: the program and the PAM file belong to the desktop's package; `swaylock` is no
   optional dependency any more. Settings offers nothing else.
@@ -337,9 +348,16 @@ switch to. Two people at one computer log out, or use another VT.
   compositor (`sleep.rs`, `is_wanted`) both ask: a `locker_command` whose program is
   `icedtea-locker` and that has no PAM file is no locker. Any other command counts as one,
   as nothing is known of it. The compositor looks when it is about to lock.
+- **It is asked only before an open session is locked.** One that was locked comes up locked
+  after a crash of the compositor, whatever the answer is, and for a locked session the
+  daemon always starts `locker_command`. Else taking the file away would be a way in, and
+  one that is put back would not bring the lock screen back.
 - The daemon looks as the session starts and as the setting changes, with
   `icedtea-locker --check` (step 1), and tells the user *then* that this session cannot be
-  locked and why, and not when they close the lid.
+  locked and why, and not when they close the lid. If the file is there and has an error,
+  the compositor still locks before sleep, so the notice says what follows and what helps:
+  "If this computer sleeps, you will not be able to unlock it. Repair the file, or turn off
+  locking before sleep."
 
 ## What the compositor has to change
 
@@ -372,7 +390,9 @@ another PAM directory or says yes. Tests link the crate as a library and give
   the middle of a wrong try does not make the next one come sooner.
 - **Faults:** `--ask` hangs (Esc before and after 10 s, 120 s), ignores SIGTERM, crashes
   before and after the answer, closes its socket, sends rubbish, sends `Yes` twice or in a
-  try that was given up, exits with 0 and no word. None may unlock but the first `Yes` of
+  try that was given up, or more than 120 s after the try began, exits with 0 and no word.
+  Esc at an open prompt and before any answer ends the try at once; a prompt that nobody
+  answers ends after 120 s. None may unlock but the first `Yes` of
   the try that is running. An account part that says no or hangs after `Yes` does not keep
   it locked. `--look` hangs, crashes, sends pixels of the wrong size; the registry is gone;
   the picture is damaged; there is no font.
@@ -390,12 +410,15 @@ another PAM directory or says yes. Tests link the crate as a library and give
   the unlock. Each time: locked, no desktop in a screenshot, a new locker, and the right
   password unlocks. The third start gives the plain one, also with a crash at the first key
   and a minute in between; an unlock starts the count anew; a count that is a directory, or
-  rubbish, is none. A font directory that never answers (FUSE) ends the program after 10 s,
-  and the plain one works.
+  rubbish, is none. A protocol error at each start leads to the plain one; a start in an open
+  session begins at one, and `--check` leaves the count alone. A font directory that never
+  answers (FUSE) ends the program after 10 s, also if it was started with `SIGALRM` blocked
+  or ignored, and the plain one works.
 - **No PAM file:** nobody locks, not by the menu, idle, or sleep, and the user is told at
   the start. With one that has an error the user is told as well and the locker does not
-  lock, though the compositor does before sleep. With a check that hangs, it is locked after
-  1 s.
+  lock, though the compositor does before sleep. Locked, then the file taken away and the
+  compositor killed: still locked; the file back: the password unlocks. With a check that
+  hangs, it is locked after 1 s.
 - **Outputs:** gone and come back while clock, typing, checking; all gone; scale changed;
   one that never shows a frame.
 - **Keys:** a table of keymap, keys and expected bytes, with dead keys, Compose, two
