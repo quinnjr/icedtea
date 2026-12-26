@@ -3473,6 +3473,7 @@ pub(crate) mod tests {
             &|_| Msg::WallpaperPickerEnded,
             &|_| Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded)),
         ];
+        let is_changed = |m: &SettingsModel| m.is_dirty() || pages::displays::can_revert(m);
         let count = changes(&set_up().0, &image).len();
         for at in 0..count {
             let change = |m: &mut SettingsModel, workers: &TestWorkers| {
@@ -3482,7 +3483,7 @@ pub(crate) mod tests {
                     run_tasks(&update(m, msg));
                 }
                 workers.settle(m);
-                assert!(m.is_pending(), "{what} changes nothing");
+                assert!(is_changed(m), "{what} changes nothing");
                 what
             };
             for (number, success) in successes.iter().enumerate() {
@@ -3506,7 +3507,7 @@ pub(crate) mod tests {
 
                 run_tasks(&update(&mut m, Msg::RevertAll));
                 workers.settle(&mut m);
-                assert!(!m.is_pending(), "{changed}");
+                assert!(!is_changed(&m), "{changed}");
                 assert_eq!(bar_text(&m), "", "{what}, {changed}");
             }
 
