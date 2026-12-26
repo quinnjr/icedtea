@@ -404,22 +404,15 @@ impl Settings {
         self.pointer.pump();
     }
 
-    /// Turn the wheel over the page until what is below its end is in the window.
+    /// Turn the wheel over the page until what is below its end is in the window. Each notch has
+    /// had its effect before there is another, and before this returns: one that is still to come
+    /// would have the widget elsewhere by the time that it is clicked.
     fn scroll_to(&mut self, id: &str) {
-        self.wait_for_alloc(id);
+        let mut at = self.wait_for_alloc(id);
         let (w, h) = self.content_size;
         let (x, y) = self.to_screen(w - 60, h / 2);
         let (out_w, out_h) = self.output;
-        for _ in 0..40 {
-            let at = self.alloc(id);
-            if at.is_some_and(|it| it.1 + it.3 < h - 70) {
-                // It is where it stays once the wheel has had its effect.
-                std::thread::sleep(Duration::from_millis(500));
-                if self.alloc(id) == at {
-                    return;
-                }
-                continue;
-            }
+        while at.1 + at.3 >= h - 70 {
             self.pointer
                 .motion_absolute(f64::from(x), f64::from(y), out_w, out_h);
             self.pointer.frame();
@@ -428,7 +421,18 @@ impl Settings {
             self.pointer.axis(0.0, 60.0);
             self.pointer.frame();
             self.pointer.pump();
-            std::thread::sleep(POLL * 4);
+            let started = Instant::now();
+            at = loop {
+                let now = self.wait_for_alloc(id);
+                if now != at {
+                    break now;
+                }
+                assert!(
+                    started.elapsed() < REPORT_TIMEOUT,
+                    "the wheel does not get #{id} into the window, it is at {at:?}"
+                );
+                std::thread::sleep(POLL);
+            };
         }
     }
 

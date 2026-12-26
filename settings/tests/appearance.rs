@@ -122,14 +122,12 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
         let (w, h) = (top.0.width, top.0.height);
         let started = std::time::Instant::now();
         let last = ids.last().expect("one");
-        while !latest_allocations(report.path())
-            .get(*last)
-            .is_some_and(is_shown)
-        {
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "{last} is never seen"
-            );
+        let place = || latest_allocations(report.path()).get(*last).cloned();
+        loop {
+            let before = place();
+            if before.as_ref().is_some_and(is_shown) {
+                break;
+            }
             // Beside all controls, one of which might take the wheel for itself.
             let (x, y) = (ox + geometry.width - 12, oy + 200);
             pointer.motion_absolute(f64::from(x), f64::from(y), w, h);
@@ -137,7 +135,14 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
             pointer.axis(0.0, 60.0);
             pointer.frame();
             pointer.pump();
-            std::thread::sleep(Duration::from_millis(300));
+            // Or the page goes on while it is looked at.
+            while place() == before {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "{last} is never seen"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         std::thread::sleep(Duration::from_secs(1));
         look(screencopy.capture())
