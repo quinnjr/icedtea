@@ -293,7 +293,16 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
                 .on_selected(Msg::TransformSelected),
         ),
     ];
-    let several = (st.heads.len() > 1).then(|| arrangement_rows(st));
+    // Another display has rows of its own: a list that is open for one is not to go on as that of
+    // the next. But the one that it is chosen in is the same for all.
+    let of = selection(st).map_or("", |idx| &st.heads[idx].name);
+    let own = |name: &str, row: View<Msg>| row.key(format!("{name} of {of}"));
+    let several = (st.heads.len() > 1).then(|| {
+        let [screen, place] = arrangement_rows(st);
+        [screen, own("Place", place)]
+    });
+    let rows = rows.into_iter().enumerate();
+    let rows = rows.map(|(i, row)| own(&i.to_string(), row));
     let rows = several.into_iter().flatten().chain(rows);
     card(&title, rows).id("displays_controls")
 }
@@ -584,6 +593,99 @@ mod tests {
         let name = listed_name(&head);
         assert_eq!(name, "Some Great Company Inc\u{2026} (DP-1)");
         assert!(name.chars().count() <= NAME_CHARS);
+    }
+
+    /// The lists that are open once `id` was opened by the keys and `msg` has come.
+    fn open_after(id: &str, msg: Option<Msg>) -> Vec<String> {
+        use icedtea_ui::view::app::{App, ScriptStep};
+        use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+        use icedtea_ui::window::{InputEvent, SurfaceTarget};
+        use xkbcommon::xkb::{Keysym, keysyms};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = dir.path().join("report");
+        let (mut m, _workers) = crate::app::tests::test_model();
+        m.outputs_available = true;
+        m.page = crate::pages::PageId::Displays;
+        m.displays = three();
+        select(&mut m.displays, 1);
+        let key = |pressed| {
+            let keysym = Keysym::from(keysyms::KEY_space);
+            ScriptStep::Event(InputEvent::Key(KeyEvent {
+                keycode: 57,
+                keysym,
+                base: keysym,
+                utf8: None,
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            }))
+        };
+        let enter = InputEvent::KeyboardEnter {
+            serial: 1,
+            target: SurfaceTarget::Window,
+        };
+        let mut script = vec![
+            ScriptStep::Capture,
+            ScriptStep::Event(enter),
+            key(true),
+            key(false),
+        ];
+        script.extend(msg.map(ScriptStep::Message));
+        // The list may go in steps.
+        for _ in 0..4 {
+            script.push(ScriptStep::Advance(std::time::Duration::from_secs(1)));
+        }
+        script.push(ScriptStep::Capture);
+        App::new(m, crate::app::update, crate::app::view)
+            .with_sheet_from(crate::style::following())
+            .with_fonts(icedtea_ui::text::FontDatabase::probe_only())
+            .with_autofocus_id(id)
+            .with_probe_report(report.clone())
+            .run_offscreen(
+                (900, 1400),
+                std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
+                script,
+            )
+            .expect("it runs");
+        let report = std::fs::read_to_string(report).expect("a report");
+        let last = report.rfind("frame ").expect("a frame");
+        let shown = report[last..].lines().filter_map(|line| {
+            let id = line.strip_prefix("alloc ")?.split(' ').next()?;
+            id.ends_with("_list").then(|| id.to_string())
+        });
+        shown.collect()
+    }
+
+    /// A list that is open goes with the display that it is for, and none is open in its place:
+    /// neither the one that is there then, nor the same of another display. It stays with
+    /// anything else.
+    // Mutation checks: leave out the keys of the rows; have the same for each display.
+    #[test]
+    fn an_open_list_goes_with_its_display() {
+        let all = three().heads;
+        let without = |names: &[&str]| {
+            let left = all.iter().filter(|head| !names.contains(&&*head.name));
+            let heads = crate::outputs::OutputsMsg::HeadsChanged(left.cloned().collect());
+            Some(Msg::Outputs(std::sync::Arc::new(heads)))
+        };
+        for id in [
+            "displays_place",
+            "displays_resolution",
+            "displays_transform",
+        ] {
+            let its_list = [format!("{id}_list")];
+            assert_eq!(open_after(id, None), its_list);
+            assert_eq!(open_after(id, without(&[])), its_list);
+            assert_eq!(open_after(id, without(&["B", "C"])), [""; 0], "{id}");
+            assert_eq!(open_after(id, without(&["B"])), [""; 0], "{id}");
+        }
+        // The one that it is chosen in is for all of them, as long as there is more than one.
+        let screens = ["displays_screen_list"];
+        assert_eq!(open_after("displays_screen", without(&["B"])), screens);
+        assert_eq!(open_after("displays_screen", without(&["B", "C"])), [""; 0]);
     }
 
     /// What was wrong with the displays is over once one is put elsewhere, and not when another is

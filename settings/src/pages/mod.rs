@@ -94,11 +94,14 @@ fn caption(name: &str, note: &str, within: &Column) -> View<Msg> {
 }
 
 /// One setting: its name at the left, and `control` beside it, which is named after it.
+///
+/// What is open or typed in it goes with its name, wherever it is among the others.
 pub(crate) fn row(is_narrow: bool, name: &str, note: &str, control: View<Msg>) -> View<Msg> {
     let caption = Column::of(is_narrow).caption(name, note);
     line([caption, control.accessible_name(name)])
         .spacing(20)
         .class("setting")
+        .key(name)
 }
 
 /// The same with a field that takes the rest of the row.
@@ -111,6 +114,7 @@ pub(crate) fn field_row(is_narrow: bool, name: &str, note: &str, field: View<Msg
         .spacing(20)
         .halign(Align::Fill)
         .class("setting")
+        .key(name)
 }
 
 /// The same in a card: `control` is at its right.
@@ -123,12 +127,13 @@ pub(crate) fn card_row(name: &str, note: &str, control: View<Msg>) -> View<Msg> 
     .spacing(20)
     .halign(Align::Fill)
     .class("setting")
+    .key(name)
 }
 
 /// Settings that belong together, under a heading.
 pub(crate) fn group(title: &str, rows: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
     let heading = text(title).class("group-title");
-    column([heading, column(rows)]).spacing(8)
+    column([heading, column(rows)]).spacing(8).key(title)
 }
 
 /// The same, with the rows in a box of their own.

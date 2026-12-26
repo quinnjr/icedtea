@@ -108,7 +108,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             .map(|action| action_row(m, &taken, action))
             .peekable();
         rows.peek()?;
-        Some(crate::pages::group(title, rows).key(title))
+        Some(crate::pages::group(title, rows))
     });
     let list = crate::pages::column(groups)
         .spacing(24)
