@@ -392,6 +392,25 @@ fn clamp_margin(margin: wlr::LayerMargin, output: Option<&OutputSurface>) -> (i3
     )
 }
 
+/// `place`, where a window at `frame` is now, moved out of what is no longer free of its output:
+/// that was `free` and is `usable`. On a side where it was not in what was free it stays as it is.
+/// One that has no room is at the top left of it.
+fn cleared(frame: Rectangle, free: Rectangle, place: Rectangle, usable: Rectangle) -> Rectangle {
+    let along = |(was_at, size): (i32, i32), was: (i32, i32), at: i32, is: (i32, i32)| {
+        let ended_in = was_at + size <= was.0 + was.1;
+        let last = if ended_in { is.0 + is.1 - size } else { at };
+        let first = if was_at >= was.0 { is.0 } else { at.min(is.0) };
+        at.min(last).max(first)
+    };
+    let across = |it: Rectangle| (it.x, it.width);
+    let down = |it: Rectangle| (it.y, it.height);
+    Rectangle {
+        x: along(across(frame), across(free), place.x, across(usable)),
+        y: along(down(frame), down(free), place.y, down(usable)),
+        ..place
+    }
+}
+
 /// H2: bound a client-controlled exclusive zone to something sane before it
 /// is stored, so two panels with pathological `exclusive_zone` requests (a
 /// hostile or buggy client can request anything up to `i32::MAX`) cannot
@@ -3342,7 +3361,8 @@ impl State {
     /// A window belongs to the output that its center is on, or else to the one that shows most of
     /// it, or that is nearest. It keeps its place on it wherever that goes, or on the first one if
     /// it is gone. If that is smaller, or the title bar would be
-    /// out of reach, it is brought in. One that is maximized, snapped or fullscreen is laid out
+    /// out of reach, it is brought in. It makes room for a panel that takes more of the output, but
+    /// for what of it was not free before. One that is maximized, snapped or fullscreen is laid out
     /// anew, and what it goes back to follows like any other window.
     fn settle_windows(&mut self) {
         let gap = self.config.appearance.snap_gap;
@@ -3539,12 +3559,16 @@ impl State {
         let OutputSurface {
             geometry: is,
             usable,
+            settled,
             ..
         } = self.outputs[&on];
         let (x, y) = (frame.x + is.x - was.x, frame.y + is.y - was.y);
         let place = Rectangle { x, y, ..frame };
         let is_smaller = is.width < was.width || is.height < was.height;
         if !is_smaller && self.is_in_reach(place) {
+            // It may have been on one that is gone, which had other panels.
+            let settled = settled.filter(|(geometry, ..)| *geometry == was);
+            let place = settled.map_or(place, |(_, free, _)| cleared(frame, free, place, usable));
             return Some((on, place));
         }
         let (x, y) = Self::clamp_top_left(x, y, frame.width, frame.height, usable);
@@ -16261,6 +16285,80 @@ mod tests {
                     let expected = if is_fullscreen { to } else { below };
                     assert_eq!(shown, expected, "{case}");
                 }
+            }
+        }
+    }
+
+    /// A window makes room for a panel that gets larger, on each side of the output, by as much as
+    /// it takes and in no other direction, and does not come back. What the panel was over before,
+    /// or what was outside, stays. One that is maximized goes back to a place that is free.
+    // Mutation checks: leave out `cleared`; have it go by only one of the sides; move what was
+    // covered before as well; let one that has no room go above the panel at the top.
+    #[test]
+    fn windows_make_room_for_a_panel_that_grows() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        let anchor = |top, bottom, left, right| wlr::Anchor {
+            top,
+            bottom,
+            left,
+            right,
+        };
+        // On an output of 1000 by 800, from 28 to 96: where it was, and where it is then.
+        let below = anchor(false, true, true, true);
+        let above = anchor(true, false, true, true);
+        let left = anchor(true, true, true, false);
+        let right = anchor(true, true, false, true);
+        for (side, was, is) in [
+            (below, rect(50, 472, 400, 300), (50, 404)),
+            (below, rect(50, 420, 400, 300), (50, 404)),
+            (below, rect(50, 404, 400, 300), (50, 404)),
+            // It goes below the lower edge, or was behind the panel in part.
+            (below, rect(50, 650, 400, 300), (50, 650)),
+            (below, rect(50, 473, 400, 300), (50, 473)),
+            // Only as far as there is room; and off at the left, where it stays.
+            (below, rect(50, 10, 400, 760), (50, 0)),
+            (below, rect(-200, 472, 400, 300), (-200, 404)),
+            (above, rect(50, 28, 400, 300), (50, 96)),
+            (above, rect(50, 100, 400, 300), (50, 100)),
+            (above, rect(50, 28, 400, 772), (50, 96)),
+            (left, rect(28, 100, 400, 300), (96, 100)),
+            (left, rect(-100, 100, 400, 300), (-100, 100)),
+            (right, rect(572, 100, 400, 300), (504, 100)),
+            (right, rect(700, 100, 400, 300), (700, 100)),
+        ] {
+            let case = format!("{side:?} {was:?}");
+            let (mut state, _rx) = state_with_output(1000, 800);
+            let panel = wlr::LayerSurfaceId::dangling_for_test();
+            let grow = |state: &mut State, to: i32| {
+                let entry = LayerEntry {
+                    anchor: side,
+                    ..top_panel_entry(to, true)
+                };
+                state.layers.insert(panel, entry);
+                state.arrange_layers();
+            };
+            grow(&mut state, 28);
+            let floats = state.window_manager.add_window("a", "A", 1, was);
+            let maximized = state.window_manager.add_window("b", "B", 1, was);
+            state.set_maximized_target(maximized, true).unwrap();
+            // Theirs is where they are from here on.
+            state.arrange_layers();
+            for to in [96, 28] {
+                grow(&mut state, to);
+                let now = state.window_manager.get(floats).unwrap().geometry;
+                assert_eq!(now, rect(is.0, is.1, was.width, was.height), "{case}, {to}");
+                assert_eq!(state.floating[&maximized].geometry, now, "{case}, {to}");
+                let all = layout::maximized_geometry(
+                    state.outputs[&0].usable,
+                    state.config.appearance.snap_gap,
+                );
+                let now = state.window_manager.get(maximized).unwrap().geometry;
+                assert_eq!(now, all, "{case}, {to}");
             }
         }
     }

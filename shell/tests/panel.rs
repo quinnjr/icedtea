@@ -944,6 +944,8 @@ fn the_bar_is_as_high_as_was_chosen() {
     let _window = TestClient::map_toplevel(&panel.compositor.socket, "notes", "notes");
     let id = panel.compositor.snapshot().windows[0].id;
     panel.compositor.send(DbCommand::Maximize(id, true));
+    // This one floats, and is not to be behind the bar.
+    let _other = TestClient::map_toplevel(&panel.compositor.socket, "mail", "mail");
     panel.send(Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(
         snapshot(vec![win(1, "Terminal")], Vec::new()),
     ))));
@@ -961,7 +963,12 @@ fn the_bar_is_as_high_as_was_chosen() {
                 let found = support::pixel(&frame, x, y as u32).expect("inside");
                 support::same(found, bar)
             };
-            let window = panel.compositor.snapshot().windows[0].geometry.y;
+            let windows = panel.compositor.snapshot().windows;
+            let top = |name: &str| {
+                let window = windows.iter().find(|it| it.app_id == name);
+                window.expect("it is there").geometry.y
+            };
+            let (window, other) = (top("notes"), top("mail"));
             let fills = |id: &str| {
                 let (_, y, _, h) = panel.allocation(id);
                 (y, h) == (0, height)
@@ -972,13 +979,14 @@ fn the_bar_is_as_high_as_was_chosen() {
                 && x + width >= panel.output().0 as i32 - 4
                 && shows(height - 1)
                 && !shows(height)
-                && window == height + gap;
+                && window == height + gap
+                && other >= height;
             if is_there {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "{height}: the bar is {:?}, and the window at {window}",
+                "{height}: the bar is {:?}, and the windows at {window} and {other}",
                 panel.allocation("bar")
             );
             std::thread::sleep(Duration::from_millis(20));
