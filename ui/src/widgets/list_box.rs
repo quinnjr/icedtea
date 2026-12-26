@@ -35,8 +35,8 @@ use crate::view::controller::DndState;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
-    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_u16,
-    set_container,
+    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_i64,
+    prop_u16, set_container,
 };
 use crate::window::focus::FocusCause;
 
@@ -47,6 +47,11 @@ fn mark_activatable(row: &Node) {
     } else {
         row.remove_class("activatable");
     }
+}
+
+/// The row that a [`PropName::Selected`] of `value` names.
+fn index_of(value: &Prop) -> usize {
+    usize::try_from(prop_i64(value, 0)).unwrap_or(0)
 }
 
 /// `GtkListBox`.
@@ -71,6 +76,9 @@ pub struct ListBoxC {
     /// does not also activate; `PointerCancel` clears it when a
     /// drag actually begins.
     pressed_row: Option<usize>,
+    /// The row [`PropName::Selected`] asks for, until that is there: the rows come after the
+    /// properties.
+    wanted: Option<usize>,
 }
 
 impl ListBoxC {
@@ -90,6 +98,24 @@ impl ListBoxC {
                 point.0 >= r.x && point.0 < r.right() && point.1 >= r.y && point.1 < r.bottom()
             })
         })
+    }
+
+    /// Select the row that is asked for, if there is such a one.
+    fn select_wanted(&mut self) {
+        if let Some(index) = self.wanted.take_if(|index| *index < self.rows.len()) {
+            self.selection.select(index);
+            self.cursor = Some(index);
+            self.apply_selection();
+        }
+    }
+
+    /// Have the row that is asked for look selected. It is so with the next event.
+    fn show_wanted(&self, rows: &[Node]) {
+        if let Some(wanted) = self.wanted {
+            for (index, row) in rows.iter().enumerate() {
+                row.set_state(PseudoStates::SELECTED, index == wanted);
+            }
+        }
     }
 
     /// Push the selection onto the rows' `:selected` state.
@@ -140,6 +166,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             universal: Universal::new(node, Kind::ListBox),
             dnd: DndState::default(),
             pressed_row: None,
+            wanted: props.get(PropName::Selected).map(index_of),
         }
     }
 
@@ -169,6 +196,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                 }
             }
             PropName::ActivateOnSingleClick => self.activate_single = prop_bool(value, true),
+            PropName::Selected => {
+                self.wanted = Some(index_of(value));
+                self.show_wanted(&node.children());
+            }
             other => {
                 self.universal.apply(node, Kind::ListBox, other, value);
                 return;
@@ -186,6 +217,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
         for row in self.node.children().iter().take(view_count) {
             mark_activatable(row);
         }
+        let rows = self.node.children();
+        self.show_wanted(&rows[..view_count.min(rows.len())]);
         view_count
     }
 
@@ -199,6 +232,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
         // Rows come and go without a word to this controller.
         self.rows = self.node.children();
         self.selection.retain_below(self.rows.len());
+        self.select_wanted();
         let activatable = |row: Option<&Node>| {
             row.is_some_and(|row| crate::widgets::props_of(row).bool(PropName::Activatable, true))
         };
@@ -298,7 +332,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                         changed = self.selection.select_all(count);
                         cx.handled = true;
                     }
-                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                    // Both also select the row, as a click does. Tab gets to one that is not.
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
+                        if let Some(cursor) = self.cursor
+                            && self.mode != SelectionMode::Multiple
+                        {
+                            changed = self.selection.select(cursor);
+                            cx.handled |= changed;
+                        }
                         if let Some(cursor) = self.cursor
                             && activatable(self.rows.get(cursor))
                             && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, cursor)
@@ -376,6 +417,47 @@ mod tests {
             build_controller::<Msg>(Kind::ListBox, &node, &props(mode), &mut cx)
         };
         (node, controller)
+    }
+
+    /// The row a list opens on is there from the first frame, and another one that the view asks
+    /// for later is as well, with the arrows going on from it.
+    // Mutation check: do not show it in `reserved_total`, or not in `set_prop`, or do not select
+    // it with the event, and an assertion fails.
+    #[test]
+    fn a_view_can_say_which_row_is_selected() {
+        let node = Node::with_classes(Kind::ListBox.css_name(), Kind::ListBox.base_classes());
+        let mut hx = Headless::new();
+        let mut props = props(SelectionMode::Single);
+        props.set(PropName::Selected, Prop::Int(1));
+        let mut c = {
+            let mut cx = hx.cx();
+            build_controller::<usize>(Kind::ListBox, &node, &props, &mut cx)
+        };
+        // As the reconciler does it: the rows go in after the build, before what it made up.
+        for i in 0..3 {
+            node.insert_child(i, &Node::new("row"));
+        }
+        assert_eq!(c.reserved_total(3), 3);
+        node.child(3).expect("the placeholder").detach();
+        let is_marked = |at: usize| {
+            let row = node.child(at).expect("a row");
+            row.states().contains(PseudoStates::SELECTED)
+        };
+        assert!(is_marked(1) && !is_marked(0));
+
+        c.set_prop(&node, PropName::Selected, &Prop::Int(0), &mut hx.cx());
+        assert!(is_marked(0) && !is_marked(1));
+        c.set_prop(
+            &node,
+            PropName::ActivateOnSingleClick,
+            &Prop::Bool(true),
+            &mut hx.cx(),
+        );
+        let mut cx = hx.event_cx_with_handlers(&node, |h| {
+            h.set(EventKind::Selected, Handler::Index(std::rc::Rc::new(|i| i)));
+        });
+        let down = Event::Key(Headless::key("Down"));
+        assert_eq!(c.on_event(&down, &mut cx), vec![1]);
     }
 
     #[test]

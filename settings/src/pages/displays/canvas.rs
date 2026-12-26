@@ -13,7 +13,9 @@
 
 use std::rc::Rc;
 
-use icedtea_ui::css::value::{FontFamily, FontStyle, GenericFamily, Keyword, LineHeight, Rgba};
+use icedtea_ui::css::value::{
+    ColorValue, FontFamily, FontStyle, GenericFamily, Keyword, LineHeight, Rgba,
+};
 use icedtea_ui::layout::Rect as UiRect;
 use icedtea_ui::paint::{PaintCx, fill_paint};
 use icedtea_ui::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
@@ -135,14 +137,15 @@ pub fn scene(snap: &DisplaysSnapshot, width: f64, height: f64) -> CanvasScene {
     CanvasScene { view, tiles }
 }
 
-/// The canvas is darker than the page, and the page's tokens are what it is
-/// painted in: these are their names (`registry-schema/theme`).
-pub const CANVAS_BG: &str = "sidebar_bg";
+/// What the canvas has its colours from: tokens of the mode (`registry-schema/theme`).
+///
+/// The canvas backdrop, which is that of the area around it.
+pub const CANVAS_BG: &str = "bar_bg";
 /// An enabled monitor's body.
 const TILE_ON: &str = "control_bg";
-/// A disabled monitor's body, dimmed.
+/// A disabled monitor's body.
 const TILE_OFF: &str = "window_bg";
-/// The selected monitor's accent border.
+/// The selected monitor's border.
 const BORDER_SELECTED: &str = "accent";
 /// An enabled monitor's border.
 const BORDER_ON: &str = "control_border";
@@ -153,11 +156,11 @@ const TEXT_ON: &str = "text";
 /// A disabled monitor's label.
 const TEXT_OFF: &str = "text_dim";
 
-/// What the sheet has for `token`: nothing, if it does not know it.
+/// The colour of `token` in the sheet that is drawn by; none if it has no such one.
 pub(crate) fn colour(cx: &PaintCx<'_>, token: &str) -> Rgba {
-    let value = cx.colors.get(token);
-    let value = value.and_then(|value| value.resolve(&cx.color_ctx(Rgba::TRANSPARENT)));
-    value.unwrap_or(Rgba::TRANSPARENT)
+    let color = ColorValue::Named(token.into());
+    let found = color.resolve(&cx.color_ctx(Rgba::TRANSPARENT));
+    found.unwrap_or(Rgba::TRANSPARENT)
 }
 
 /// The selected monitor's border width, in canvas pixels.
@@ -232,7 +235,7 @@ pub fn draw(
         let save = canvas.save();
         canvas.clip_rect(&rect.to_skia(), ClipOp::Intersect, true);
         // Neutral background across the whole content box.
-        canvas.draw_rect(&rect.to_skia().clone(), &fill_paint(colour(cx, CANVAS_BG)));
+        canvas.draw_rect(&rect.to_skia(), &fill_paint(colour(cx, CANVAS_BG)));
 
         let sc = scene(&snap, f64::from(rect.width), f64::from(rect.height));
         for i in displays_canvas::stacked(&snap.enabled, snap.selected) {

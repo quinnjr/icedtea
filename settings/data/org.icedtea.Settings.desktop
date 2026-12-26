@@ -8,6 +8,6 @@ Exec=icedtea-settings
 Icon=org.icedtea.Settings
 Terminal=false
 Categories=Settings;DesktopSettings;GTK;
-Keywords=compositor;wayland;wm;appearance;keybindings;display;monitor;
+Keywords=compositor;wayland;wm;appearance;behavior;workspaces;windows;keybindings;shortcuts;display;monitor;wallpaper;taskbar;
 StartupNotify=true
 StartupWMClass=org.icedtea.Settings

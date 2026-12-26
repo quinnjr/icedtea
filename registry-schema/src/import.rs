@@ -85,7 +85,12 @@ fn read_config(bytes: &[u8]) -> Result<OldConfig, RegistryError> {
     let mut entries = Vec::new();
 
     if let Some(a) = read_json::<appearance::Appearance>(&read, T_APPEARANCE, "appearance")? {
-        entries.extend(a.entries());
+        let mut stored = a.entries();
+        let height = u64::try_from(a.bar_height).unwrap_or_default();
+        if appearance::chosen_before(height).is_none() {
+            stored.retain(|(path, _)| path != appearance::BAR_HEIGHT);
+        }
+        entries.extend(stored);
     }
     if let Some(b) = read_json::<behavior::Behavior>(&read, T_BEHAVIOR, "behavior")? {
         entries.extend(b.entries());

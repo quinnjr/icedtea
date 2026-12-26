@@ -68,6 +68,16 @@ pub fn spawn_app(state: &mut State, app_id: &str) -> bool {
         .expect("SpawnApp replies")
 }
 
+/// The same with `OpenSettings`.
+pub fn open_settings(state: &mut State, page: &str) -> bool {
+    let (reply, answer) = crossbeam_channel::bounded(1);
+    let page = page.to_string();
+    state.handle_command(DbCommand::OpenSettings { page, reply });
+    answer
+        .recv_timeout(Duration::from_secs(10))
+        .expect("OpenSettings replies")
+}
+
 /// Block until `path` exists (a spawn side effect landing).
 pub fn wait_for(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);

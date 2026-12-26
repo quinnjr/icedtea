@@ -53,6 +53,9 @@ impl CompositorCommands for MockWm {
         self.spawns.borrow_mut().push(app_id.to_string());
         self.succeed.get()
     }
+    fn open_settings(&self, page: &str) -> bool {
+        self.spawn_app(&format!("settings:{page}"))
+    }
 }
 
 /// Three fixture apps on disk: `dirs` + [`LauncherModel::open`] is the

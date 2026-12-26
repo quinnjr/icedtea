@@ -65,6 +65,15 @@ impl WorkerHandles {
         }
     }
 
+    /// Queue the small picture of the wallpaper at `path`. Never blocks: the answer arrives as
+    /// `Msg::WallpaperPreviewed`.
+    pub fn preview_wallpaper(&self, path: String) {
+        let request = fs::FsRequest::PreviewWallpaper { path };
+        if self.fs.send(request).is_err() {
+            tracing::warn!("the filesystem worker is gone; there is no picture of the wallpaper");
+        }
+    }
+
     /// Queue a re-read of the registry. Never blocks: the answer arrives
     /// as `Msg::ConfigLoaded` on the inbox, with this `number`. It fails at once if the registry
     /// does, unless it `insists`.

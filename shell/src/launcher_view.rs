@@ -44,7 +44,7 @@ use icedtea_ui::icons::entry::{self, desktop_paths, fingerprint, try_exec_resolv
 use crate::app_icon::{IconClient, IconWorker, Resolved, app_image, badge};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::menu_store::{Loaded, MenuStore, Saving};
-use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
+use crate::launcher::provider::SETTINGS_PAGES;
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
@@ -1164,39 +1164,19 @@ impl LauncherModel {
         (!try_exec_resolves(&program)).then_some(program)
     }
 
-    /// Spawn the settings app through the same compositor path as an app.
-    ///
-    /// `page` **cannot** cross the compositor `SpawnApp` call: that D-Bus
-    /// member takes an app id and no argv, and there is no env channel, so
-    /// neither a `--page` argument nor the settings app's own
-    /// `ICEDTEA_SETTINGS_PAGE` seam (`settings/src/main.rs` reads it via
-    /// `page_from_env`) can be set from here. A page-routed open needs an
-    /// argv/env-carrying spawn — which would mean changing the compositor's
-    /// D-Bus contract (out of scope for this branch, and deliberately not a
-    /// raw-argv-over-D-Bus path) or a post-spawn page-selection IPC to the
-    /// settings app. Until one exists the page id feeds the label/failure
-    /// line only, and "Displays" opens Settings on its default page.
+    /// Open the settings app through the compositor, on this page, or on none in particular for
+    /// an empty name. A failure keeps the menu open and says so.
     fn spawn_settings(&mut self, page: &str) -> Cmd<LauncherMsg> {
         let label = SETTINGS_PAGES
             .iter()
-            .find(|(name, _)| *name == page)
-            .map(|(_, title)| format!("Settings · {title}"))
+            .find(|it| it.name == page)
+            .map(|it| format!("Settings · {}", it.title))
             .unwrap_or_else(|| "Settings".to_string());
-        self.spawn_app_id(SETTINGS_APP_ID, &label, false)
-    }
-
-    /// The one app-spawn fold: success closes (optionally recording
-    /// recency), failure surfaces a status line and keeps the menu open.
-    fn spawn_app_id(&mut self, id: &str, label: &str, record: bool) -> Cmd<LauncherMsg> {
-        if self.wm.spawn_app(id) {
-            if record {
-                self.recency.record(id);
-            }
-            self.close()
-        } else {
-            self.status = Some(format!("Could not launch {label}"));
-            Cmd::None
+        if self.wm.open_settings(page) {
+            return self.close();
         }
+        self.status = Some(format!("Could not launch {label}"));
+        Cmd::None
     }
 
     /// Open one file path through the injected opener; success closes, an io
@@ -3525,7 +3505,7 @@ mod tests {
     /// `shell/tests/launcher.rs`, `shell/src/panel.rs`'s unit tests —
     /// threading genuinely differs, so no structural unification). Each
     /// must implement every [`CompositorCommands`] method: `focus_window`,
-    /// `close_window`, `set_workspace`, `spawn_app`.
+    /// `close_window`, `set_workspace`, `spawn_app`, `open_settings`.
     struct MockWm {
         spawns: RefCell<Vec<String>>,
         succeed: Cell<bool>,
@@ -3554,6 +3534,9 @@ mod tests {
         fn spawn_app(&self, app_id: &str) -> bool {
             self.spawns.borrow_mut().push(app_id.to_string());
             self.succeed.get()
+        }
+        fn open_settings(&self, page: &str) -> bool {
+            self.spawn_app(&format!("settings:{page}"))
         }
     }
 
@@ -5427,8 +5410,8 @@ mod tests {
         let cmd = update(&mut m, LauncherMsg::ActivateSelected);
         assert_eq!(
             wm.spawns.borrow().as_slice(),
-            [crate::launcher::provider::SETTINGS_APP_ID.to_string()],
-            "a settings page opens the settings app"
+            ["settings:displays".to_string()],
+            "a settings page opens the settings app there"
         );
         assert!(!m.open, "the settings spawn dismisses the menu");
         assert!(quits(&cmd));
@@ -6860,19 +6843,32 @@ mod tests {
         );
     }
 
-    /// The Settings rail action takes the same spawn path a settings search
-    /// result does (`spawn_settings` → `spawn_app`). Deleting the fold fails
-    /// the recorded spawn.
+    /// The Settings rail action takes the same path a settings search result does
+    /// (`spawn_settings`), to no page in particular. Deleting the fold fails the recorded spawn.
     #[test]
     fn the_settings_rail_action_spawns_the_settings_app() {
         let (mut m, wm) = seeded();
         m.open = true;
         let cmd = update(&mut m, LauncherMsg::OpenSettings);
-        assert_eq!(wm.spawns.borrow().as_slice(), [SETTINGS_APP_ID.to_string()]);
+        assert_eq!(wm.spawns.borrow().as_slice(), ["settings:".to_string()]);
         assert!(
             quits(&cmd),
             "a successful settings spawn closes the launcher"
         );
+    }
+
+    /// Enter opens the settings on the page that was searched for.
+    // Mutation check: call `spawn_settings("")` for a result.
+    #[test]
+    fn a_settings_page_that_is_found_is_the_one_that_opens() {
+        for (query, page) in [("monitor", "displays"), ("keybindings", "keybindings")] {
+            let (mut m, wm) = seeded();
+            m.open = true;
+            let _ = update(&mut m, LauncherMsg::SearchChanged(query.into()));
+            let cmd = update(&mut m, LauncherMsg::SearchActivated);
+            assert_eq!(*wm.spawns.borrow(), [format!("settings:{page}")]);
+            assert!(quits(&cmd));
+        }
     }
 
     /// Important 2 / spec §2: the A–Z list is a single *scrollable* list, so

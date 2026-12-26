@@ -28,10 +28,7 @@ use icedtea_contract::SeqEvent;
 
 use state::State;
 
-/// Where the session's default wallpaper is installed. Provisioning copies
-/// `session/assets/default-wallpaper.png` here; tests and unusual installs
-/// override it with `ICEDTEA_DEFAULT_WALLPAPER`.
-pub const DEFAULT_WALLPAPER_PATH: &str = "/usr/share/icedtea/default-wallpaper.png";
+pub use icedtea_registry_schema::appearance::DEFAULT_WALLPAPER_PATH;
 
 const CANNOT_LOCK: &str = "locking the session again after a crash";
 
@@ -120,12 +117,7 @@ pub(crate) fn resolve_wallpaper(
     if let Some(path) = configured {
         return Some(path.to_string());
     }
-    if let Some(path) = env_override {
-        return Some(path.to_string_lossy().into_owned());
-    }
-    installed
-        .exists()
-        .then(|| installed.to_string_lossy().into_owned())
+    icedtea_registry_schema::appearance::default_wallpaper_of(env_override, installed)
 }
 
 /// Boot and run the compositor.

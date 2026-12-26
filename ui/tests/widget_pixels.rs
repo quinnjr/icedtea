@@ -2577,10 +2577,12 @@ fn event_kind_all_lists_twenty_one_kinds() {
     // iterates ALL.
     //
     // M6 appends six drag-and-drop kinds after `PointerUp` (same ratchet):
-    // 21 → 27, earlier indices unmoved. B3 appends `Hover` (27 → 28).
+    // 21 → 27, earlier indices unmoved. B3 appends `Hover` (27 → 28), and
+    // the shortcut recorder `KeyReleased` (28 → 29).
     use icedtea_ui::view::EventKind;
-    assert_eq!(EventKind::ALL.len(), 28);
+    assert_eq!(EventKind::ALL.len(), 29);
     assert_eq!(EventKind::ALL[27], EventKind::Hover);
+    assert_eq!(EventKind::ALL[28], EventKind::KeyReleased);
     for kind in [
         EventKind::PointerDown,
         EventKind::PointerMotion,
@@ -3342,5 +3344,56 @@ fn a_switch_shows_its_track_and_whether_it_is_on() {
             "{name}"
         );
         assert!((48..=52).contains(&(to - from + 1)), "{name}: {from}..{to}");
+    }
+}
+
+/// A text that is longer than its field, and a picture that covers its box, end where that does.
+// Mutation checks: paint without the clip in `TextEditState::paint`, or in the picture.
+#[test]
+fn what_is_larger_than_its_widget_ends_with_it() {
+    use icedtea_ui::layout::Align;
+    use icedtea_ui::view::builders::{PictureExt, box_, entry, picture_from_bytes, search_entry};
+    use icedtea_ui::widgets::{ContentFit, Orientation};
+
+    const RED_2X2: &[u8] = include_bytes!("fixtures/images/red-2x2.png");
+    const SIZE: (u32, u32) = (160, 80);
+    fn view((kind, is_large): &(usize, bool)) -> View<()> {
+        let text = if *is_large {
+            "WWWW".repeat(20)
+        } else {
+            String::new()
+        };
+        let it = match kind {
+            0 => entry(&text),
+            1 => search_entry(&text),
+            _ => {
+                let fit = if *is_large {
+                    ContentFit::Cover
+                } else {
+                    ContentFit::Contain
+                };
+                picture_from_bytes(RED_2X2)
+                    .can_shrink(true)
+                    .content_fit(fit)
+                    .height_request(20)
+            }
+        };
+        let it = it.hexpand(true).halign(Align::Fill).valign(Align::Center);
+        box_(Orientation::Horizontal, [it])
+            .id("within")
+            .halign(Align::Fill)
+    }
+    for kind in 0..3 {
+        let [small, large] = [false, true].map(|is_large| {
+            let css = "#within { padding: 0 60px 0 0; } entry { min-width: 0; }";
+            let script = vec![ScriptStep::Capture];
+            run_styled(css, (kind, is_large), |_, ()| Cmd::None, view, SIZE, script)
+        });
+        let differs = |x: u32, y: u32| small.pixel(0, x, y) != large.pixel(0, x, y);
+        let all = (0..SIZE.0).flat_map(|x| (0..SIZE.1).map(move |y| (x, y)));
+        let (within, beside): (Vec<_>, Vec<_>) =
+            all.partition(|(x, y)| *x < 100 && (kind < 2 || (30..50).contains(y)));
+        assert!(within.iter().any(|(x, y)| differs(*x, *y)), "{kind}");
+        assert!(!beside.iter().any(|(x, y)| differs(*x, *y)), "{kind}");
     }
 }

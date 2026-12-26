@@ -91,6 +91,19 @@ pub struct PasswordEntryC {
     pointer: PointerState,
 }
 
+impl PasswordEntryC {
+    /// Where the text is in `content`: beside the peek icon, if there is one.
+    fn text_rect(&self, content: Rect) -> Rect {
+        let reserve = if self.peek_node.is_some() {
+            PEEK_WIDTH_PX
+        } else {
+            0.0
+        };
+        let width = (content.width - reserve).max(0.0);
+        self.edit.line_rect(Rect { width, ..content })
+    }
+}
+
 impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
     fn kind(&self) -> Kind {
         Kind::PasswordEntry
@@ -196,20 +209,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         // means.
         focus_on_press(ev, cx);
         if let Some(content) = content {
-            // The text occupies the content box less whatever the peek band
-            // reserves at its right (see `measure` below).
-            let reserve = if self.peek_node.is_some() {
-                PEEK_WIDTH_PX
-            } else {
-                0.0
-            };
-            let rect = Rect::new(
-                content.x,
-                content.y,
-                (content.width - reserve).max(0.0),
-                content.height,
-            );
-            let rect = self.edit.line_rect(rect);
+            let rect = self.text_rect(content);
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.edit.text_node,
@@ -310,39 +310,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
         let whole = alloc.content_box;
-        let content = self.edit.line_rect(whole);
-        // Selection behind the text, caret in front -- the same three steps,
-        // in the same order, as `EntryC::paint`. A password entry hides
-        // *which* characters were typed, not where the caret is: GTK draws
-        // both over the bullets, and without them a focused password entry is
-        // indistinguishable from an unfocused one.
-        for rect in self.edit.layout.selection_rects(self.edit.selection()) {
-            let placed = Rect::new(
-                content.x + rect.x,
-                content.y + rect.y,
-                rect.width,
-                rect.height,
-            );
-            canvas.draw_rect(
-                &placed.to_skia(),
-                &crate::widgets::edit::selection_paint(style, cx),
-            );
-        }
-        self.edit
-            .layout
-            .draw(canvas, (content.x, content.y), style.color());
-        // Masked like the buffer itself (`preedit_display` bullets the raw
-        // composing text while `visibility` is off).
-        let mut free = content;
-        if self.peek_node.is_some() {
-            free.width = (free.width - PEEK_WIDTH_PX).max(0.0);
-        }
-        self.edit.paint_placeholder(canvas, &free, style, cx);
-        self.edit.paint_preedit(canvas, &content, style, cx);
+        // A password entry hides *which* characters were typed, not where the caret is: GTK draws
+        // that and the selection over the bullets. What is being composed is masked as well.
+        let content = self.text_rect(whole);
+        self.edit.paint(canvas, content, style, cx);
         if self.peek_node.is_some() {
             let size = 16.0_f32.min(whole.height).min(PEEK_WIDTH_PX);
             let icon = Rect::new(
-                content.right() - PEEK_WIDTH_PX + (PEEK_WIDTH_PX - size) / 2.0,
+                whole.right() - PEEK_WIDTH_PX + (PEEK_WIDTH_PX - size) / 2.0,
                 whole.y + (whole.height - size) / 2.0,
                 size,
                 size,
@@ -356,7 +331,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
             let shown = crate::css::value::image::IconRef::Theme { name };
             crate::paint::icon::paint_icon(canvas, &shown, icon, style, cx);
         }
-        self.edit.paint_caret(canvas, &content, style);
         true
     }
 }

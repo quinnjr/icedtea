@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use icedtea_registry::{RegistryError, Store, Value};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
-const BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
+const BAR_HEIGHT: &str = "/org/icedtea/appearance/taskbar_height";
 const CORNER_RADIUS: &str = "/org/icedtea/appearance/corner_radius";
 const SNAP_GAP: &str = "/org/icedtea/appearance/snap_gap";
 const NAMES: &str = "/org/icedtea/workspaces/names";
@@ -207,6 +207,20 @@ fn the_first_start_takes_over_the_old_settings_once() {
     // Back to the defaults is not back to the old settings.
     desk.store().reset("/org").expect("reset");
     drop(desk.serve(&[]));
+    assert_eq!(desk.stored(BAR_HEIGHT), None);
+}
+
+/// The height that everyone had stored for the bar is not what they chose, and does not change it.
+// Mutation check: leave the height in what is imported.
+#[test]
+fn a_height_of_the_bar_that_nobody_chose_is_not_taken_over() {
+    let Some(desk) = Desk::new() else { return };
+    let mut appearance = icedtea_registry_schema::Config::default().appearance;
+    (appearance.bar_height, appearance.corner_radius) = (42, 5);
+    let json = serde_json::to_string(&appearance).unwrap();
+    old_config(&desk.path("config.redb"), &[("appearance", &json)]);
+    drop(desk.serve(&[]));
+    assert_eq!(desk.stored(CORNER_RADIUS), Some(Value::Uint(5)));
     assert_eq!(desk.stored(BAR_HEIGHT), None);
 }
 

@@ -740,6 +740,32 @@ fn the_keyboard_goes_past_an_insensitive_row() {
     }
 }
 
+/// Tab gets to a row that is not selected, and Space or Return then does what a click on it does.
+// Mutation checks: have either do no more than to activate, or Space nothing.
+#[test]
+fn space_and_return_select_the_row_with_the_focus() {
+    for (flow, key) in [
+        (false, SPACE),
+        (false, RETURN),
+        (true, SPACE),
+        (true, RETURN),
+    ] {
+        let view = move || {
+            let labels = ["a", "b", "c"].map(w::label);
+            let list = if flow {
+                let child = |label| View::new(Kind::FlowBoxChild).child(label);
+                let all = labels.map(child).into_iter();
+                all.fold(View::new(Kind::FlowBox), View::child)
+            } else {
+                w::list_box(labels.map(w::list_box_row))
+            };
+            list.on_selected(|i| i)
+        };
+        let told = play(ROWS, view, &[TAB, TAB, key, TAB, key]).0;
+        assert_eq!(told, ["1", "2"], "flow box: {flow}");
+    }
+}
+
 /// Mutation check: swap any two keys of a widget, or drop one.
 #[test]
 fn the_keys_of_each_widget_work() {
@@ -1551,8 +1577,8 @@ fn a_menu_bar_opens_its_menus() {
 /// A list of more items than fit is no higher than the limit, and the row the
 /// keyboard is at is in view, whatever the drop-down is in.
 ///
-/// Mutation check: have `DropDownC` leave out the limit, the scrolling of its
-/// list or `show_part`, or `ScrolledWindowC` the part to show.
+/// Mutation check: have `DropDownC` leave out the limit, or the scrolling of its
+/// list.
 #[test]
 fn a_long_drop_down_scrolls_to_where_the_keyboard_is() {
     let sheet = "dropdown button { min-height: 20px; min-width: 60px; }
@@ -1565,10 +1591,13 @@ fn a_long_drop_down_scrolls_to_where_the_keyboard_is() {
         w::drop_down(&names).on_selected(|i| i).valign(Align::Start)
     };
     let steps = [TAB, SPACE, END, UP, UP, HOME, DOWN, END, RETURN];
-    // By itself, and at the bottom of a page.
+    // At the top of a window, and at the bottom of a page.
     let alone = {
         let list = list.clone();
-        move || w::box_(Orientation::Vertical, [list()]).height_request(260)
+        move || {
+            let rest = w::label("").height_request(230);
+            w::box_(Orientation::Vertical, [list(), rest])
+        }
     };
     let below = move || {
         let room = w::label("").height_request(180);
@@ -1911,4 +1940,229 @@ fn a_notebook_can_be_told_to_show_a_tab_it_just_got() {
     assert!(blue(&frames).is_some(), "the second of two at first");
     let last = |x, y| frames.pixel(2, x, y) == Some((0, 0, 255, 255));
     assert!((0..SIZE.1).any(|y| (0..SIZE.0).any(|x| last(x, y))));
+}
+
+/// The three kinds of a field, for a text of one line.
+const FIELDS: [fn(&str) -> View<String>; 3] = [
+    |text| w::entry(text).on_change(str::to_owned),
+    |text| w::search_entry(text).on_change(str::to_owned),
+    |text| w::password_entry(text).on_change(str::to_owned),
+];
+
+/// Do `all` to a field that is `width` wide, both by the number of messages, and see where its
+/// caret is, after each.
+fn carets(
+    field: fn(&str) -> View<String>,
+    text: fn(usize) -> String,
+    width: fn(usize) -> i32,
+    all: &[Do],
+) -> (Vec<String>, Vec<Option<u32>>, Frames) {
+    TOLD.set(0);
+    let sheet = "entry { min-width: 0; min-height: 30px; color: rgb(255, 0, 0); }";
+    let view = move || {
+        let field = field(&text(TOLD.get())).hexpand(true);
+        let beside = SIZE.0.cast_signed() - width(TOLD.get());
+        let beside = w::box_(Orientation::Vertical, []).width_request(beside);
+        let field = field.halign(Align::Fill).valign(Align::Center);
+        w::box_(Orientation::Horizontal, [field, beside]).halign(Align::Fill)
+    };
+    let (told, frames) = play(sheet, view, all);
+    let is_red = |frame, x, y| frames.pixel(frame, x, y).is_some_and(|p| p.0 > 100);
+    // Nothing of the text is as high.
+    let is_caret = |frame, x| (0..SIZE.1).filter(|y| is_red(frame, x, *y)).count() > 12;
+    let all = 0..=all.len();
+    let carets = all.map(|frame| (0..SIZE.0).find(|x| is_caret(frame, *x)));
+    let carets = carets.collect();
+    (told, carets, frames)
+}
+
+/// A text that is longer than its field is moved, for the caret to be in there, whatever that is
+/// moved by; and what is clicked is where it is seen.
+// Mutation checks, in `TextEditState`: never move it; do not go back with the caret; click
+// without the offset; paint the selection without it; keep it without the focus.
+#[test]
+fn the_caret_of_a_long_text_is_in_its_field() {
+    const X: Do = Do::With(Mods::SHIFT, keysyms::KEY_x);
+    const SELECT: Do = Do::With(Mods::SHIFT, keysyms::KEY_Left);
+    let long = |_| format!("W{}", ".".repeat(60));
+    for (kind, field) in FIELDS.into_iter().enumerate() {
+        let all = [
+            TAB, HOME, END, LEFT, LEFT, LEFT, END, SELECT, SELECT, SELECT, END, X,
+        ];
+        let (told, carets, frames) = carets(field, long, |_| 100, &all);
+        assert_eq!(carets[0], None, "{kind}");
+        let at: Vec<u32> = carets[1..].iter().map(|x| x.expect("a caret")).collect();
+        let [first, home, end, a, b, c, ..] = at[..] else {
+            panic!("{kind}: {at:?}");
+        };
+        assert!((90..=100).contains(&first), "{kind}: {at:?}");
+        assert!(home <= 1, "{kind}: {at:?}");
+        assert!((90..=100).contains(&end), "{kind}: {at:?}");
+        assert!(end > a && a > b && b > c && c > 60, "{kind}: {at:?}");
+        assert!((90..=100).contains(&at[11]), "{kind}: {at:?}");
+        assert!(told[0].ends_with(".x"), "{kind}: {told:?}");
+        // What it shows without the focus is its start.
+        assert!(changed((&frames, 0), (&frames, 2)) <= 40, "{kind}");
+        assert!(changed((&frames, 0), (&frames, 3)) > 40, "{kind}");
+        // Selected is what the caret has gone over.
+        let differs = |x: &u32| {
+            (0..SIZE.1).any(|y| {
+                let is = |frame| frames.pixel(frame, *x, y);
+                is(6) != is(10)
+            })
+        };
+        let selected: Vec<u32> = (0..SIZE.0).filter(differs).collect();
+        let (Some(from), Some(to)) = (selected.first(), selected.last()) else {
+            panic!("{kind}: nothing is selected");
+        };
+        assert!(
+            from.abs_diff(c) <= 1 && to.abs_diff(end) <= 1,
+            "{kind}: {selected:?}"
+        );
+
+        let (told, carets, _) =
+            self::carets(field, long, |_| 100, &[TAB, Do::Click(40.0, 130.0), X]);
+        let clicked = carets[2].expect("a caret");
+        assert!(clicked.abs_diff(40) <= 5, "{kind}: {carets:?}");
+        let typed = told[0].find('x').expect("typed");
+        assert!((25..61).contains(&typed), "{kind}: {told:?}");
+    }
+}
+
+/// So it is when the field gets narrower, or its text another by the application.
+// Mutation check: see to it only with a key.
+#[test]
+fn the_caret_stays_in_a_field_that_changes() {
+    const X: Do = Do::With(Mods::SHIFT, keysyms::KEY_x);
+    for (kind, field) in FIELDS.into_iter().enumerate() {
+        let text = |_| ".".repeat(30);
+        let narrower = |told| if told == 0 { 200 } else { 60 };
+        let (_, at, _) = carets(field, text, narrower, &[TAB, X]);
+        assert!(at[1].is_some_and(|x| x > 70), "{kind}: {at:?}");
+        assert!(
+            at[2].is_some_and(|x| (50..=60).contains(&x)),
+            "{kind}: {at:?}"
+        );
+
+        let longer = |told| ".".repeat(if told == 0 { 3 } else { 90 });
+        let (_, at, _) = carets(field, longer, |_| 100, &[TAB, X]);
+        assert!(at[1].is_some_and(|x| x < 60), "{kind}: {at:?}");
+        assert!(
+            at[2].is_some_and(|x| (90..=100).contains(&x)),
+            "{kind}: {at:?}"
+        );
+        let shorter = |told| ".".repeat(if told == 0 { 90 } else { 3 });
+        let (_, at, _) = carets(field, shorter, |_| 100, &[TAB, X]);
+        assert!(at[2].is_some_and(|x| x < 60), "{kind}: {at:?}");
+    }
+}
+
+/// A key goes by what is typed, and not by what is shown for it.
+// Mutation check: ask the layout without a look at what is hidden.
+#[test]
+fn a_hidden_text_is_edited_by_its_letters() {
+    const X: Do = Do::With(Mods::SHIFT, keysyms::KEY_x);
+    const BACK: Do = Do::Key(keysyms::KEY_BackSpace);
+    const DELETE: Do = Do::Key(keysyms::KEY_Delete);
+    let field = || w::password_entry("ab\u{e9}de").on_change(str::to_owned);
+    let keys = |all: &[Do]| told(field, all).pop();
+    assert_eq!(keys(&[TAB, BACK]).as_deref(), Some("ab\u{e9}d"));
+    assert_eq!(keys(&[TAB, LEFT, LEFT, X]).as_deref(), Some("ab\u{e9}xde"));
+    assert_eq!(
+        keys(&[TAB, HOME, RIGHT, DELETE]).as_deref(),
+        Some("a\u{e9}de")
+    );
+    assert_eq!(keys(&[TAB, LEFT, LEFT, BACK]).as_deref(), Some("abde"));
+}
+
+/// A widget that goes with what it does leaves the focus to the nearest that is in view, for the
+/// window to have keys still; in a list to the one that took its place.
+// Mutation checks, in `FocusPlace::nearest`: find none; the first of all; also what is scrolled
+// away, or partly, or insensitive; of two that are as near the earlier; and in `repair_focus`,
+// do without.
+#[test]
+fn the_focus_of_a_widget_that_goes_is_taken_by_the_nearest() {
+    let named = |name: &str| w::button(name).key(name).on_click(name.to_string());
+    let bar = move || {
+        let rows = (0..20).map(|i| named(&format!("row {i}")));
+        let rows = w::scrolled_window(w::box_(Orientation::Vertical, rows)).height_request(90);
+        let off = w::box_(Orientation::Vertical, [named("off")]).sensitive(false);
+        let mut all = vec![named("first"), rows, off];
+        if TOLD.get() == 0 {
+            all.push(w::box_(Orientation::Horizontal, [named("bar")]));
+        }
+        w::box_(Orientation::Vertical, all)
+    };
+    let back = Do::With(Mods::SHIFT, keysyms::KEY_Tab);
+    TOLD.set(0);
+    let told_all = told(bar, &[back, SPACE, SPACE]);
+    assert_eq!(told_all[0], "bar");
+    // Each is 20 px high: of the fifth there is but a half within those 90.
+    assert_eq!(told_all[1], "row 3", "the last that is all in view");
+
+    let list = move || {
+        let is_there = |i: &usize| TOLD.get() == 0 || *i != 1;
+        let rows = (0..4).filter(is_there).map(|i| {
+            let parts = [named(&format!("name {i}")), named(&format!("remove {i}"))];
+            w::box_(Orientation::Horizontal, parts).key(format!("{i}"))
+        });
+        w::box_(Orientation::Vertical, rows)
+    };
+    TOLD.set(0);
+    let told = told(list, &[TAB, TAB, TAB, TAB, SPACE, SPACE]);
+    assert_eq!(told, ["remove 1", "remove 2"]);
+}
+
+/// Nobody chose to write in what the focus gets to by itself: it goes past the fields to what is
+/// further away, and to one of them only where there is nothing else.
+// Mutation checks: do not look for what is safe in `FocusPlace::nearest`; drop a kind of
+// `is_changed_by_keys`; leave out the last two wishes.
+#[test]
+fn the_focus_of_a_widget_that_goes_does_not_land_where_typing_writes() {
+    type Field = fn() -> View<String>;
+    let fields: [(&str, Field); 5] = [
+        ("entry", || w::entry("").on_change(|t| format!("field {t}"))),
+        ("text", || {
+            w::text_view("").on_change(|t| format!("field {t}"))
+        }),
+        ("spin", || {
+            w::spin_button(5.0, 0.0, 9.0).on_value_changed(|v| format!("field {v}"))
+        }),
+        ("scale", || {
+            w::scale(0.0, 9.0).on_value_changed(|v| format!("field {v}"))
+        }),
+        ("label", || {
+            w::editable_label("x").on_change(|t| format!("field {t}"))
+        }),
+    ];
+    for (kind, field) in fields {
+        for has_other in [true, false] {
+            let page = move || {
+                let named = |name: &str| w::button(name).key(name).on_click(name.to_string());
+                let mut all = vec![];
+                if has_other {
+                    all.push(named("far"));
+                }
+                all.push(field().key("field"));
+                if TOLD.get() == 0 {
+                    all.push(named("apply"));
+                }
+                w::box_(Orientation::Vertical, all)
+            };
+            TOLD.set(0);
+            let back = Do::With(Mods::SHIFT, keysyms::KEY_Tab);
+            let next = match has_other {
+                true => SPACE,
+                false => Do::With(Mods::SHIFT, keysyms::KEY_x),
+            };
+            let told = told(page, &[back, SPACE, next]);
+            assert_eq!(told[0], "apply", "{kind}");
+            let second = told.get(1).map(String::as_str);
+            if has_other {
+                assert_eq!(second, Some("far"), "{kind}");
+            } else if kind == "entry" {
+                assert_eq!(second, Some("field x"), "it is all there is");
+            }
+        }
+    }
 }

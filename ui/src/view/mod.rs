@@ -1248,9 +1248,19 @@ pub enum EventKind {
     /// inside it. Leaving one child for another inside the same node reports
     /// `false` then `true` in one fold, so the last value is the state.
     Hover,
+    /// A key was let go here: the other half of [`Self::KeyPressed`].
+    KeyReleased,
 }
 
 impl EventKind {
+    /// Which of the two `key` is.
+    pub(crate) fn of_key(key: &crate::window::keyboard::KeyEvent) -> EventKind {
+        match key.pressed {
+            true => EventKind::KeyPressed,
+            false => EventKind::KeyReleased,
+        }
+    }
+
     /// Every event kind, in declaration order.
     pub const ALL: &'static [EventKind] = &[
         EventKind::Click,
@@ -1281,6 +1291,7 @@ impl EventKind {
         EventKind::Drop,
         EventKind::DragEnd,
         EventKind::Hover,
+        EventKind::KeyReleased,
     ];
 }
 
@@ -1807,7 +1818,7 @@ mod tests {
 
     #[test]
     fn the_event_kind_table_is_the_contract_s_eighteen_plus_m5_d5s_three() {
-        assert_eq!(EventKind::ALL.len(), 28);
+        assert_eq!(EventKind::ALL.len(), 29);
         assert_eq!(EventKind::ALL[0], EventKind::Click);
         assert_eq!(EventKind::ALL[17], EventKind::DateSelected);
         assert_eq!(EventKind::ALL[20], EventKind::PointerUp);
@@ -1817,10 +1828,12 @@ mod tests {
         assert_eq!(EventKind::ALL[26], EventKind::DragEnd);
         // The hover binding, appended after the drag kinds for the same reason.
         assert_eq!(EventKind::ALL[27], EventKind::Hover);
+        // And the release of a key.
+        assert_eq!(EventKind::ALL[28], EventKind::KeyReleased);
         let mut sorted = EventKind::ALL.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 28);
+        assert_eq!(sorted.len(), 29);
     }
 
     #[test]

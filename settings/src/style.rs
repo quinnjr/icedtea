@@ -105,16 +105,48 @@ mod tests {
     use icedtea_ui::view::app::ScriptStep;
 
     /// Every page can be read in both modes, whatever state its controls are in, and is flat and
-    /// grey but for the accent and errors.
-    // Mutation check: write `.conflict`'s old colour out, or leave `button` out of
+    /// grey but for the accent and errors. So can the lists that are pulled down, the bar in each
+    /// of its forms, the palette, and all of that in a narrow window.
+    // Mutation check: have `.conflict` or `.note` be `text_disabled`, or leave `button` out of
     // `controls.css`.
     #[test]
     fn every_page_can_be_read_in_both_modes() {
+        use crate::app::ColorSlot;
+        type Change = fn(&mut SettingsModel);
+        let everywhere: [Change; 3] = [
+            |_| (),
+            |m| {
+                let _ = update(m, Msg::Narrowed(true));
+            },
+            |m| {
+                let _ = update(m, Msg::CloseAsked);
+            },
+        ];
+        let of_a_page: [(PageId, Change); 3] = [
+            (PageId::Appearance, |m| {
+                m.color_picker = Some(ColorSlot::Accent);
+            }),
+            (PageId::Keybindings, |m| {
+                let _ = update(m, Msg::CaptureArmed("close".to_string()));
+            }),
+            (PageId::Displays, |m| {
+                m.outputs_available = true;
+                let head = crate::pages::displays::fixtures::head;
+                m.displays.heads = vec![
+                    head("DP-1", 1920, 1080, 0, 0, true),
+                    head("DP-2", 1920, 1080, 1920, 0, true),
+                ];
+                m.displays.selected = Some(0);
+            }),
+        ];
+        let all = PageId::ALL.into_iter();
+        let all = all.flat_map(|page| everywhere.map(|change| (page, change)));
+        let all: Vec<_> = all.chain(of_a_page).collect();
         for scheme in ColorScheme::ALL {
             let sheet = || sheet_in(ThemeEnv::default(), scheme, &Palette::default());
-            for page in PageId::ALL {
+            for (at, (page, change)) in all.iter().enumerate() {
                 let (mut m, _workers) = crate::app::tests::test_model();
-                m.page = page;
+                m.page = *page;
                 m.wallpaper_error = Some("No such file".to_string());
                 let keys = &mut m.model.working.keybindings;
                 let combo = keys.values().next().expect("one").clone();
@@ -123,6 +155,7 @@ mod tests {
                 }
                 m.conflicts = crate::model::duplicate_bindings(&m.model.working);
                 assert!(!m.conflicts.is_empty());
+                change(&mut m);
                 let probe = App::new(m, update, view)
                     .probe(
                         (720, 540),
@@ -132,8 +165,118 @@ mod tests {
                         Rc::new(icedtea_ui::anim::ManualClock::new()),
                     )
                     .expect("it lays out");
+                let nodes: Vec<_> = probe.root().descendants().collect();
+                assert!(
+                    nodes
+                        .iter()
+                        .any(|node| node.id().is_some_and(|id| id.as_str() == "footer"))
+                );
                 let found = icedtea_ui::legible::complaints(probe.root(), &sheet(), &scheme.hues());
-                assert!(found.is_empty(), "{scheme:?} {page:?}: {found:#?}");
+                assert!(found.is_empty(), "{scheme:?} {page:?} {at}: {found:#?}");
+            }
+        }
+    }
+
+    /// The marks that tell which one it is can be seen on what they are on: at the page that is
+    /// shown, the entry of a list that is set, the mode and the colour that are chosen.
+    // Mutation checks: have any of them be `line`; have the rows of a list under the pointer be
+    // without a border.
+    #[test]
+    fn what_is_chosen_can_be_seen_in_both_modes() {
+        use icedtea_ui::css::computed::{ComputedStyle, ResolveEnv};
+        use icedtea_ui::css::node::{Node, PseudoStates};
+        use icedtea_ui::css::select::MatchCx;
+        use icedtea_ui::css::value::Rgba;
+        let surfaces = ["window_bg", "sidebar_bg", "raised_bg", "control_active_bg"];
+        let under_the_pointer =
+            PseudoStates::CHECKED | PseudoStates::SELECTED | PseudoStates::HOVER;
+        for scheme in ColorScheme::ALL {
+            let sheet = sheet_in(ThemeEnv::default(), scheme, &Palette::default());
+            for (name, class, state, on) in [
+                ("row", "", PseudoStates::SELECTED, &surfaces[1..2]),
+                ("row", "activatable", PseudoStates::CHECKED, &surfaces[2..]),
+                ("row", "activatable", under_the_pointer, &surfaces[2..]),
+                ("button", "pick", PseudoStates::empty(), &surfaces[..1]),
+                ("button", "dot", PseudoStates::empty(), &surfaces[..1]),
+                ("button", "swatch", PseudoStates::empty(), &surfaces[..1]),
+            ] {
+                let window = Node::with_classes("window", &["background"]);
+                let mut at = window.clone();
+                let mut go = |node: Node| {
+                    at.append_child(&node);
+                    at = node;
+                };
+                match (name, class) {
+                    ("row", "") => {
+                        let list = Node::new("box");
+                        list.set_id(Some("sidebar"));
+                        go(list);
+                    }
+                    _ => {
+                        let content = Node::new("box");
+                        content.set_id(Some("content"));
+                        go(content);
+                    }
+                }
+                if class == "activatable" {
+                    go(Node::new("dropdown"));
+                    go(Node::with_classes("popover", &["background", "menu"]));
+                    go(Node::new("contents"));
+                    go(Node::new("listview"));
+                }
+                let classes: Vec<&str> = match (name, class) {
+                    ("row", "") => vec![],
+                    ("row", class) => vec![class],
+                    (_, class) => vec![class, "chosen"],
+                };
+                let node = Node::with_classes(name, &classes);
+                node.set_states(state);
+                go(node.clone());
+                let env = ResolveEnv::default();
+                let style = ComputedStyle::resolve(&sheet, &node, None, &env, &mut MatchCx::new());
+                // The left one, which all of them have.
+                let mark = style.border_colors()[3];
+                assert!(style.border_widths()[3] >= 2.0, "{name} {class}");
+                for on in on {
+                    let [r, g, b] = icedtea_registry_schema::theme::channels(scheme.token(on))
+                        .expect("a colour")
+                        .map(|c| f32::from(c) / 255.0);
+                    let ratio = mark.contrast_on(Rgba { r, g, b, a: 1.0 });
+                    assert!(ratio >= 3.0, "{scheme:?} {name} {class} on {on}: {ratio}");
+                }
+            }
+        }
+    }
+
+    /// Which way a switch is can be seen though it cannot be moved now, on a page and on a card.
+    // Mutation check: have the knob be `line`.
+    #[test]
+    fn a_switch_that_is_disabled_says_which_way_it_is() {
+        use icedtea_ui::css::computed::{ComputedStyle, ResolveEnv};
+        use icedtea_ui::css::node::{Node, PseudoStates};
+        use icedtea_ui::css::registry::Prop;
+        use icedtea_ui::css::select::MatchCx;
+        use icedtea_ui::css::value::Rgba;
+        for scheme in ColorScheme::ALL {
+            let sheet = sheet_in(ThemeEnv::default(), scheme, &Palette::default());
+            for state in [PseudoStates::empty(), PseudoStates::CHECKED] {
+                let (switch, knob) = (Node::new("switch"), Node::new("slider"));
+                switch.append_child(&knob);
+                switch.set_states(state | PseudoStates::DISABLED);
+                let env = ResolveEnv::default();
+                let of = |node: &Node| {
+                    let style =
+                        ComputedStyle::resolve(&sheet, node, None, &env, &mut MatchCx::new());
+                    style.get::<Rgba>(Prop::BackgroundColor)
+                };
+                assert_eq!(of(&switch).a, 0.0, "what is behind it is seen");
+                for on in ["window_bg", "raised_bg"] {
+                    let [r, g, b] = icedtea_registry_schema::theme::channels(scheme.token(on))
+                        .expect("a colour")
+                        .map(|c| f32::from(c) / 255.0);
+                    let ratio = of(&knob).contrast_on(Rgba { r, g, b, a: 1.0 });
+                    assert!(ratio >= 3.0, "{scheme:?} {state:?} on {on}: {ratio}");
+                }
             }
         }
     }
@@ -239,7 +382,7 @@ mod tests {
             ],
         )
         .expect("it runs");
-        let corner = |frame| frames.pixel(frame, 4, 300).expect("a pixel");
+        let corner = |frame| frames.pixel(frame, 700, 300).expect("a pixel");
         let of = |scheme: ColorScheme| {
             let [r, g, b] = icedtea_registry_schema::theme::channels(scheme.token("window_bg"))
                 .expect("a colour");

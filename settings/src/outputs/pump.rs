@@ -163,7 +163,7 @@ impl OutputsPump {
         msgs
     }
 
-    /// Ship `edits` as a **preview** configuration.
+    /// Ship `edits` as a configuration.
     ///
     /// Non-blocking: it builds the configuration objects and flushes. The
     /// answer arrives later as `Msg::Outputs(ApplySucceeded/ApplyFailed)`.
@@ -173,19 +173,6 @@ impl OutputsPump {
     /// failure. `update` needs that synchronously to keep the in-flight latch
     /// honest, which `Cmd::Task` (no return value) cannot deliver (plan
     /// P4-D8).
-    ///
-    /// # Errors
-    /// [`crate::outputs::OutputsError`] from `OutputsConnection`.
-    pub fn test_configuration(
-        &self,
-        edits: &[HeadEdit],
-    ) -> Result<(), crate::outputs::OutputsError> {
-        self.conn.borrow_mut().test_configuration(edits)?;
-        self.flush()
-    }
-
-    /// Ship `edits` as a **real** configuration. See
-    /// [`OutputsPump::test_configuration`] for the return contract.
     ///
     /// # Errors
     /// [`crate::outputs::OutputsError`] from `OutputsConnection`.

@@ -5,19 +5,16 @@
 //! disappear: [`repopulate`] keeps only the model half — the two option
 //! vectors a dropdown index maps back through — and [`view`] renders them.
 
-use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{
-    BoxExt, DropDownExt, GridExt, SpinButtonExt, box_, drop_down, grid, label, spin_button, switch,
-};
-use icedtea_ui::widgets::types::Orientation;
+use icedtea_ui::view::builders::{DropDownExt, SpinButtonExt, drop_down, spin_button, switch};
 
 use crate::app::{Msg, SettingsModel};
 use crate::outputs::{Head, HeadEdit, ModeRequest};
 use crate::pages::displays::state::{
-    self, DisplaysState, TRANSFORM_LABELS, TRANSFORM_VALUES, distinct_resolutions, format_refresh,
-    refreshes_for,
+    self, DisplaysState, Side, TRANSFORM_LABELS, TRANSFORM_VALUES, distinct_resolutions,
+    format_refresh, refreshes_for,
 };
+use crate::pages::{card, card_row};
 
 /// The scale spinner's bounds and step — the GTK
 /// `SpinButton::with_range(0.5, 4.0, 0.25)` with `set_digits(2)`.
@@ -141,105 +138,173 @@ pub fn scale_value(st: &DisplaysState) -> f64 {
     typed.unwrap_or_else(|| reads_as(head.scale))
 }
 
-/// `"{x}, {y}"`, or an em dash when nothing is selected, or what is off and so is nowhere: it
-/// is drawn where there is room. It counts from 0,0 like the compositor does once it is applied.
-#[must_use]
-pub fn position_text(st: &DisplaysState) -> String {
-    match st
-        .selected
-        .and_then(|i| state::request(st).into_iter().nth(i))
-    {
-        Some(edit) if edit.enabled => {
-            let (x, y) = edit.position.unwrap_or((0, 0));
-            format!("{x}, {y}")
-        }
-        _ => "\u{2014}".to_string(),
+/// What a display is called: the screen of a laptop by where it is, another by what it says of
+/// itself, and by its connector if it says nothing.
+fn display_name(head: &Head) -> String {
+    let is_built_in = ["eDP", "LVDS", "DSI"]
+        .iter()
+        .any(|kind| head.name.starts_with(kind));
+    // The compositor's library writes these for a maker or a model that it does not know.
+    let is_known = |word: &&str| !matches!(*word, "(null)" | "Unknown");
+    let words = head.description.split_whitespace().filter(is_known);
+    let said = words.collect::<Vec<_>>().join(" ");
+    let connector = format!("({})", head.name);
+    let said = if said == connector { "" } else { &said };
+    match (is_built_in, said.is_empty()) {
+        (true, _) => format!("Built-in screen ({})", head.name),
+        (false, true) => head.name.clone(),
+        (false, false) if said.contains(&head.name) => said.to_string(),
+        (false, false) => format!("{said} {connector}"),
     }
 }
 
-/// The per-head panel: enabled, resolution, refresh, scale, transform,
-/// position — the same six controls, in the same order, as the GTK grid.
+/// How long a display's name gets in a list. All of it is over the card.
+const NAME_CHARS: usize = 30;
+
+/// The same for a list, which is as wide as its longest: cut before the connector, which is what
+/// tells two of a kind apart.
+fn listed_name(head: &Head) -> String {
+    let name = display_name(head);
+    if name.chars().count() <= NAME_CHARS {
+        return name;
+    }
+    let connector = format!(" ({})", head.name);
+    let said = name.replace(&connector, "");
+    let room = NAME_CHARS.saturating_sub(connector.chars().count() + 1);
+    let said: String = said.chars().take(room).collect();
+    format!("{}\u{2026}{connector}", said.trim_end())
+}
+
+/// What is first in the list of the places, for a display that is at none of those.
+const NO_SPOT: &str = "As shown above";
+
+/// The names of the places that there are for the selected display. The others go by what the
+/// arrangement calls them.
+#[must_use]
+pub fn place_labels(st: &DisplaysState) -> Vec<String> {
+    let spots = selection(st).map_or_else(Vec::new, |idx| state::spots(st, idx));
+    let label = |spot: &state::Spot| {
+        let side = match spot.side {
+            Side::Left => "Left of",
+            Side::Right => "Right of",
+            Side::Above => "Above",
+            Side::Below => "Below",
+        };
+        format!("{side} {}", st.heads[spot.of].name)
+    };
+    let first = std::iter::once(NO_SPOT.to_string());
+    first.chain(spots.iter().map(label)).collect()
+}
+
+/// Which of them it is at. One that is off is at none.
+#[must_use]
+pub fn place_index(st: &DisplaysState) -> usize {
+    let on = selection(st).filter(|_| shown(st).is_some_and(|edit| edit.enabled));
+    let spot = on.and_then(|idx| state::spot_of(st, idx));
+    spot.map_or(0, |at| at + 1)
+}
+
+/// Which display the card is of, and where that is, without a pointer.
+fn arrangement_rows(st: &DisplaysState) -> [View<Msg>; 2] {
+    let names: Vec<String> = st.heads.iter().map(listed_name).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let places = place_labels(st);
+    let places: Vec<&str> = places.iter().map(String::as_str).collect();
+    let is_on = shown(st).is_some_and(|edit| edit.enabled);
+    [
+        card_row(
+            "Screen",
+            "",
+            drop_down(&names)
+                .selected(selection(st).unwrap_or(0))
+                .id("displays_screen")
+                .on_selected(Msg::HeadSelected),
+        ),
+        card_row(
+            "Place",
+            "",
+            drop_down(&places)
+                .selected(place_index(st))
+                .id("displays_place")
+                .sensitive(is_on && places.len() > 1)
+                .on_selected(Msg::HeadPlaced),
+        ),
+    ]
+}
+
+/// What there is to set of the selected display, in a card.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
     let st = &m.displays;
     let live = selection(st).is_some();
     let enabled = shown(st).is_some_and(|edit| edit.enabled);
     let is_last = is_last_on(st);
+    let title = selection(st).map_or("No screen".to_string(), |idx| display_name(&st.heads[idx]));
 
     let res_labels = resolution_labels(st);
     let res_refs: Vec<&str> = res_labels.iter().map(String::as_str).collect();
     let ref_labels = refresh_labels(st);
     let ref_refs: Vec<&str> = ref_labels.iter().map(String::as_str).collect();
 
-    let mut children: Vec<View<Msg>> = Vec::with_capacity(12);
-    children.extend(crate::pages::labeled_row(
-        0,
-        "Enabled",
-        box_(
-            Orientation::Horizontal,
-            [
-                switch(enabled)
-                    .id("displays_enabled")
-                    .sensitive(live && !is_last)
-                    .on_toggle(Msg::HeadEnabledToggled),
-                label(if is_last { "One display stays on" } else { "" })
-                    .id("displays_enabled_why")
-                    .valign(Align::Center),
-            ],
-        )
-        .spacing(8)
-        .halign(Align::Start),
-    ));
-    children.extend(crate::pages::labeled_row(
-        1,
-        "Resolution",
-        drop_down(&res_refs)
-            .selected(resolution_index(st))
-            .id("displays_resolution")
-            .sensitive(live && !res_refs.is_empty())
-            .on_selected(Msg::ResolutionSelected),
-    ));
-    children.extend(crate::pages::labeled_row(
-        2,
-        "Refresh",
-        drop_down(&ref_refs)
-            .selected(refresh_index(st))
-            .id("displays_refresh")
-            .sensitive(live && !ref_refs.is_empty())
-            .on_selected(Msg::RefreshSelected),
-    ));
-    children.extend(crate::pages::labeled_row(
-        3,
-        "Scale",
-        spin_button(scale_value(st), SCALE_MIN, SCALE_MAX)
-            .step(SCALE_STEP)
-            .digits(SCALE_DIGITS)
-            .id("displays_scale")
-            .sensitive(live)
-            .on_value_changed(Msg::HeadScaleChanged),
-    ));
-    children.extend(crate::pages::labeled_row(
-        4,
-        "Transform",
-        drop_down(&TRANSFORM_LABELS)
-            .selected(transform_index(st))
-            .id("displays_transform")
-            .sensitive(live)
-            .on_selected(Msg::TransformSelected),
-    ));
-    children.extend(crate::pages::labeled_row(
-        5,
-        "Position",
-        label(&position_text(st))
-            .id("displays_position")
-            .halign(Align::Start),
-    ));
-
-    box_(
-        Orientation::Vertical,
-        [grid(children).row_spacing(8u32).column_spacing(12u32)],
-    )
-    .id("displays_controls")
+    let rows = [
+        card_row(
+            "Use this screen",
+            if is_last { "One display stays on" } else { "" },
+            switch(enabled)
+                .id("displays_enabled")
+                .sensitive(live && !is_last)
+                .on_toggle(Msg::HeadEnabledToggled),
+        ),
+        card_row(
+            "Resolution",
+            "",
+            drop_down(&res_refs)
+                .selected(resolution_index(st))
+                .id("displays_resolution")
+                .sensitive(live && !res_refs.is_empty())
+                .on_selected(Msg::ResolutionSelected),
+        ),
+        card_row(
+            "Refresh rate",
+            "",
+            drop_down(&ref_refs)
+                .selected(refresh_index(st))
+                .id("displays_refresh")
+                .sensitive(live && !ref_refs.is_empty())
+                .on_selected(Msg::RefreshSelected),
+        ),
+        card_row(
+            "Size of text and windows",
+            "2 is twice as large as 1",
+            spin_button(scale_value(st), SCALE_MIN, SCALE_MAX)
+                .step(SCALE_STEP)
+                .digits(SCALE_DIGITS)
+                .id("displays_scale")
+                .sensitive(live)
+                .on_value_changed(Msg::HeadScaleChanged),
+        ),
+        card_row(
+            "Rotation",
+            "",
+            drop_down(&TRANSFORM_LABELS)
+                .selected(transform_index(st))
+                .id("displays_transform")
+                .sensitive(live)
+                .on_selected(Msg::TransformSelected),
+        ),
+    ];
+    // Another display has rows of its own: a list that is open for one is not to go on as that of
+    // the next. But the one that it is chosen in is the same for all.
+    let of = selection(st).map_or("", |idx| &st.heads[idx].name);
+    let own = |name: &str, row: View<Msg>| row.key(format!("{name} of {of}"));
+    let several = (st.heads.len() > 1).then(|| {
+        let [screen, place] = arrangement_rows(st);
+        [screen, own("Place", place)]
+    });
+    let rows = rows.into_iter().enumerate();
+    let rows = rows.map(|(i, row)| own(&i.to_string(), row));
+    let rows = several.into_iter().flatten().chain(rows);
+    card(&title, rows).id("displays_controls")
 }
 
 /// Whether the selected head is the only one that is on. The compositor would not switch that off.
@@ -247,6 +312,31 @@ fn is_last_on(st: &DisplaysState) -> bool {
     let edits = state::edits(st);
     let is_on = |idx: usize| edits[idx].enabled;
     selection(st).is_some_and(is_on) && edits.iter().filter(|edit| edit.enabled).count() == 1
+}
+
+/// Have the card be of the head `index`.
+pub fn select(st: &mut DisplaysState, index: usize) {
+    if index < st.heads.len() {
+        st.selected = Some(index);
+        repopulate(st);
+    }
+}
+
+/// Pick `index` from the [list of the places](place_labels). Where another display is, it goes
+/// beside that, as if it was dragged there.
+pub fn pick_place(st: &mut DisplaysState, index: usize) {
+    let is_on = shown(st).is_some_and(|edit| edit.enabled);
+    let Some(idx) = selection(st).filter(|_| is_on && index != place_index(st)) else {
+        return;
+    };
+    let spot = index
+        .checked_sub(1)
+        .and_then(|at| state::spots(st, idx).get(at).copied());
+    if let Some(at) = spot.and_then(|spot| state::beside(st, idx, spot.at)) {
+        st.drag = None;
+        state::place(st, idx, at);
+        super::republish_view(st);
+    }
 }
 
 /// Toggle the selected head's `enabled` flag, unless none would be left on.
@@ -361,6 +451,258 @@ mod tests {
             vec!["1920\u{d7}1080", "1280\u{d7}720"]
         );
         assert_eq!(refresh_labels(&st), vec!["144.00 Hz", "60.00 Hz"]);
+        // A screen in a window has none of its own.
+        let st = state_with(head_with_modes(
+            "WL-1",
+            vec![mode(800, 600, 0, true)],
+            0,
+            0,
+            true,
+        ));
+        assert_eq!(refresh_labels(&st), ["Automatic"]);
+    }
+
+    /// The first is 1920 wide, and the others beside it: the second turned, and the third at a
+    /// scale of 2.
+    fn three() -> DisplaysState {
+        let head = |name, x| {
+            let mode = mode(1920, 1080, 60_000, true);
+            head_with_modes(name, vec![mode], x, 0, true)
+        };
+        let mut st = DisplaysState::new();
+        st.heads = vec![head("A", 0), head("B", 1920), head("C", 3000)];
+        st.heads[1].transform = 1;
+        st.heads[2].scale = 2.0;
+        select(&mut st, 0);
+        st
+    }
+
+    /// Without a pointer, a display goes to each side of each other one that is on. It goes by the
+    /// size that it has there: the scale and the rotation count. What there is no room for goes
+    /// beside that.
+    // Mutation checks: swap two sides; leave out the scale, or the rotation; offer the places of
+    // one that is off, or its own; place one that is off; put one over another.
+    #[test]
+    fn a_display_goes_where_the_list_says() {
+        let at = |st: &DisplaysState, idx: usize| state::all_rects(st).0[idx];
+        let mut two = three();
+        two.heads.pop();
+        assert_eq!(
+            place_labels(&two),
+            [
+                "As shown above",
+                "Left of B",
+                "Right of B",
+                "Above B",
+                "Below B"
+            ]
+        );
+        assert_eq!(place_index(&two), 1);
+        // B is 1080 wide and 1920 high.
+        for (index, (x, y)) in [
+            (1, (-1920, 0)),
+            (2, (1080, 0)),
+            (3, (0, -1080)),
+            (4, (0, 1920)),
+        ] {
+            let mut st = two.clone();
+            // From another one than it is at.
+            pick_place(&mut st, index % 4 + 1);
+            pick_place(&mut st, index);
+            let [it, other] = [0, 1].map(|idx| at(&st, idx));
+            let by = (it.x - other.x, it.y - other.y);
+            assert_eq!(by, (f64::from(x), f64::from(y)), "{index}");
+            assert_eq!(place_index(&st), index);
+            // It is taken for another size that it gets there, and stays beside it.
+            set_scale(&mut st, 2.0);
+            assert_eq!(at(&st, 0).w, 960.0);
+            assert!(state::is_edited(&st));
+        }
+
+        // The third is 960 wide and 540 high.
+        let mut st = three();
+        select(&mut st, 2);
+        assert_eq!(place_labels(&st).len(), 9);
+        assert_eq!(place_index(&st), 6, "right of the second");
+        for (index, of, by) in [
+            (3, 0, (0.0, -540.0)),
+            (4, 0, (0.0, 1080.0)),
+            (1, 0, (-960.0, 0.0)),
+            (7, 1, (0.0, -540.0)),
+            (8, 1, (0.0, 1920.0)),
+        ] {
+            pick_place(&mut st, index);
+            let (it, other) = (at(&st, 2), at(&st, of));
+            assert_eq!((it.x - other.x, it.y - other.y), by, "{index}");
+            assert_eq!(place_index(&st), index);
+        }
+        // "As shown above" is nothing to do: the list goes on to say where it is.
+        pick_place(&mut st, 0);
+        assert_eq!(place_index(&st), 8);
+        // The second is right of the first already.
+        pick_place(&mut st, 2);
+        let rects = state::all_rects(&st).0;
+        let is_free = |idx: usize| !rects[2].is_over(&rects[idx]);
+        assert!(is_free(0) && is_free(1), "{rects:?}");
+
+        // One that is off is at no place, and no other one is by it.
+        set_enabled(&mut st, false);
+        let before = st.wishes.clone();
+        assert_eq!(place_index(&st), 0);
+        pick_place(&mut st, 1);
+        assert_eq!(st.wishes, before);
+        select(&mut st, 0);
+        assert_eq!(place_labels(&st).len(), 5);
+        // Nor is there anything to be done with what is not in the list.
+        let before = st.wishes.clone();
+        for index in [0, 5, 99] {
+            pick_place(&mut st, index);
+        }
+        select(&mut st, 99);
+        assert_eq!((&st.wishes, st.selected), (&before, Some(0)));
+    }
+
+    /// The lists are there for more than one display. Each says how it is, and the card is of the
+    /// one that is chosen, with what it has to choose from.
+    // Mutation checks: have them always; leave the second always on; have `select` not repopulate;
+    // do not cut a name, or cut the connector.
+    #[test]
+    fn the_card_is_of_the_display_that_is_chosen() {
+        use crate::pages::find::by_id;
+        use icedtea_ui::view::PropName;
+        let (mut m, _workers) = crate::app::tests::test_model();
+        m.outputs_available = true;
+        m.displays = state_with(multi_mode_head());
+        let there = |m: &SettingsModel, id: &str| {
+            by_id(&view(m), id).map(|it| it.props.bool(PropName::Sensitive, true))
+        };
+        assert_eq!(there(&m, "displays_screen"), None);
+        assert_eq!(there(&m, "displays_place"), None);
+        m.displays = three();
+        m.displays.heads[1].modes = vec![mode(800, 600, 60_000, true)];
+        assert_eq!(there(&m, "displays_screen"), Some(true));
+        assert_eq!(there(&m, "displays_place"), Some(true));
+        crate::app::update(&mut m, Msg::HeadSelected(1));
+        assert_eq!(m.displays.res_options, [(800, 600)]);
+        crate::app::update(&mut m, Msg::HeadEnabledToggled(false));
+        assert_eq!(there(&m, "displays_screen"), Some(true));
+        assert_eq!(there(&m, "displays_place"), Some(false));
+
+        let mut head = head_with_modes("DP-1", Vec::new(), 0, 0, true);
+        head.description = "Some Great Company Inc. PA32UCDM 0x1234 (DP-1)".to_string();
+        let name = listed_name(&head);
+        assert_eq!(name, "Some Great Company Inc\u{2026} (DP-1)");
+        assert!(name.chars().count() <= NAME_CHARS);
+    }
+
+    /// The lists that are open once `id` was opened by the keys and `msg` has come.
+    fn open_after(id: &str, msg: Option<Msg>) -> Vec<String> {
+        use icedtea_ui::view::app::{App, ScriptStep};
+        use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+        use icedtea_ui::window::{InputEvent, SurfaceTarget};
+        use xkbcommon::xkb::{Keysym, keysyms};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = dir.path().join("report");
+        let (mut m, _workers) = crate::app::tests::test_model();
+        m.outputs_available = true;
+        m.page = crate::pages::PageId::Displays;
+        m.displays = three();
+        select(&mut m.displays, 1);
+        let key = |pressed| {
+            let keysym = Keysym::from(keysyms::KEY_space);
+            ScriptStep::Event(InputEvent::Key(KeyEvent {
+                keycode: 57,
+                keysym,
+                base: keysym,
+                utf8: None,
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            }))
+        };
+        let enter = InputEvent::KeyboardEnter {
+            serial: 1,
+            target: SurfaceTarget::Window,
+        };
+        let mut script = vec![
+            ScriptStep::Capture,
+            ScriptStep::Event(enter),
+            key(true),
+            key(false),
+        ];
+        script.extend(msg.map(ScriptStep::Message));
+        // The list may go in steps.
+        for _ in 0..4 {
+            script.push(ScriptStep::Advance(std::time::Duration::from_secs(1)));
+        }
+        script.push(ScriptStep::Capture);
+        App::new(m, crate::app::update, crate::app::view)
+            .with_sheet_from(crate::style::following())
+            .with_fonts(icedtea_ui::text::FontDatabase::probe_only())
+            .with_autofocus_id(id)
+            .with_probe_report(report.clone())
+            .run_offscreen(
+                (900, 1400),
+                std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
+                script,
+            )
+            .expect("it runs");
+        let report = std::fs::read_to_string(report).expect("a report");
+        let last = report.rfind("frame ").expect("a frame");
+        let shown = report[last..].lines().filter_map(|line| {
+            let id = line.strip_prefix("alloc ")?.split(' ').next()?;
+            id.ends_with("_list").then(|| id.to_string())
+        });
+        shown.collect()
+    }
+
+    /// A list that is open goes with the display that it is for, and none is open in its place:
+    /// neither the one that is there then, nor the same of another display. It stays with
+    /// anything else.
+    // Mutation checks: leave out the keys of the rows; have the same for each display.
+    #[test]
+    fn an_open_list_goes_with_its_display() {
+        let all = three().heads;
+        let without = |names: &[&str]| {
+            let left = all.iter().filter(|head| !names.contains(&&*head.name));
+            let heads = crate::outputs::OutputsMsg::HeadsChanged(left.cloned().collect());
+            Some(Msg::Outputs(std::sync::Arc::new(heads)))
+        };
+        for id in [
+            "displays_place",
+            "displays_resolution",
+            "displays_transform",
+        ] {
+            let its_list = [format!("{id}_list")];
+            assert_eq!(open_after(id, None), its_list);
+            assert_eq!(open_after(id, without(&[])), its_list);
+            assert_eq!(open_after(id, without(&["B", "C"])), [""; 0], "{id}");
+            assert_eq!(open_after(id, without(&["B"])), [""; 0], "{id}");
+        }
+        // The one that it is chosen in is for all of them, as long as there is more than one.
+        let screens = ["displays_screen_list"];
+        assert_eq!(open_after("displays_screen", without(&["B"])), screens);
+        assert_eq!(open_after("displays_screen", without(&["B", "C"])), [""; 0]);
+    }
+
+    /// What was wrong with the displays is over once one is put elsewhere, and not when another is
+    /// only looked at.
+    // Mutation check: take the one for an edit, or the other for none.
+    #[test]
+    fn only_a_place_is_an_edit() {
+        let (mut m, _workers) = crate::app::tests::test_model();
+        m.outputs_available = true;
+        m.displays = three();
+        let wrong = crate::pages::displays::STATUS_REJECTED;
+        m.displays_status = wrong.to_string();
+        crate::app::update(&mut m, Msg::HeadSelected(1));
+        assert_eq!(m.displays_status, wrong);
+        crate::app::update(&mut m, Msg::HeadPlaced(3));
+        assert_eq!(m.displays_status, "");
+        assert!(crate::pages::displays::can_revert(&m));
     }
 
     /// Mutation check: have `resolution_index` return `0` unconditionally;
@@ -388,27 +730,6 @@ mod tests {
         );
     }
 
-    /// Mutation checks: return `"—"` from `position_text` unconditionally; take the edit
-    /// instead of the request.
-    #[test]
-    fn the_position_text_is_the_edits_position_or_an_em_dash() {
-        let mut st = state_with(multi_mode_head());
-        let mut other = st.heads[0].clone();
-        other.name = "another".to_owned();
-        other.x = -5000;
-        st.heads.push(other);
-        assert_eq!(position_text(&st), "5000, 0");
-        state::place(&mut st, 0, (-7000, -180));
-        assert_eq!(position_text(&st), "0, 0");
-        state::place(&mut st, 0, (-3080, -180));
-        assert_eq!(position_text(&st), "1920, 0");
-        set_enabled(&mut st, false);
-        assert_eq!(position_text(&st), "\u{2014}");
-        st.selected = None;
-        repopulate(&mut st);
-        assert_eq!(position_text(&st), "\u{2014}");
-    }
-
     /// With nothing selected every list empties and the scale falls back to 1.
     ///
     /// Mutation check: drop the `_ =>` arm of `repopulate`; the stale option
@@ -433,7 +754,6 @@ mod tests {
         st.selected = Some(7);
         repopulate(&mut st);
         assert!(st.res_options.is_empty());
-        assert_eq!(position_text(&st), "\u{2014}");
     }
 
     /// Mutation check: drop the `.id("displays_transform")` from `view`; the
@@ -456,6 +776,26 @@ mod tests {
         out
     }
 
+    /// What the card is about: a laptop's own screen by where it is, others by what they say.
+    // Mutation checks: change the order of the arms; keep what is not known; keep a connector alone.
+    #[test]
+    fn a_display_has_a_name_that_tells_it_apart() {
+        for (name, description, called) in [
+            ("eDP-1", "BOE 0x0BCA", "Built-in screen (eDP-1)"),
+            ("DP-2", "Dell U2720Q", "Dell U2720Q (DP-2)"),
+            ("DP-2", "Dell U2720Q (DP-2)", "Dell U2720Q (DP-2)"),
+            ("HDMI-A-1", " ", "HDMI-A-1"),
+            ("Virtual-2", "(null) (null) (Virtual-2)", "Virtual-2"),
+            ("DP-2", "Dell (null) (DP-2)", "Dell (DP-2)"),
+            ("DP-2", "Unknown Unknown (DP-2)", "DP-2"),
+        ] {
+            let mut head = multi_mode_head();
+            head.name = name.to_string();
+            head.description = description.to_string();
+            assert_eq!(display_name(&head), called);
+        }
+    }
+
     #[test]
     fn the_control_panel_ids_are_the_contract_ids() {
         let (m, _workers) = crate::app::tests::test_model();
@@ -466,7 +806,6 @@ mod tests {
             "displays_refresh",
             "displays_scale",
             "displays_transform",
-            "displays_position",
         ] {
             assert!(
                 ids.iter().any(|got| got == id),

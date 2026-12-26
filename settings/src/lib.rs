@@ -11,4 +11,6 @@ pub mod model;
 pub mod outputs;
 pub mod pages;
 pub mod probe;
+pub mod single;
 pub mod style;
+pub mod wallpaper;

@@ -31,7 +31,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-pub use icedtea_compositor::dbus::DbCommand;
+pub use icedtea_compositor::dbus::{DbCommand, spawn_service};
 use icedtea_contract::{Event, SeqEvent, Snapshot};
 
 use wayland_client::protocol::wl_output::{self, WlOutput};

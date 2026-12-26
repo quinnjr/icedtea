@@ -890,9 +890,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
             // ancestor that did, and the innermost opt-in node consumes it so
             // exactly one target highlights and exactly one source observes
             // each drag.
-            Event::Key(key) if key.pressed => cx
+            Event::Key(key) => cx
                 .handlers
-                .fire_key(EventKind::KeyPressed, key)
+                .fire_key(EventKind::of_key(key), key)
                 .into_iter()
                 .inspect(|_| cx.handled = true)
                 .collect(),

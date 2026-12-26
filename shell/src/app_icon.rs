@@ -434,6 +434,9 @@ mod tests {
         fn spawn_app(&self, _: &str) -> bool {
             false
         }
+        fn open_settings(&self, _: &str) -> bool {
+            false
+        }
     }
 
     /// `icons` in a row, drawn from the table's theme in yellow.

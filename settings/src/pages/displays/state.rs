@@ -367,6 +367,52 @@ pub fn beside(st: &DisplaysState, idx: usize, at: (f64, f64)) -> Option<(i32, i3
     displays_canvas::dropped(dragged, &others, SNAP_THRESHOLD)
 }
 
+/// Where a head can go by the name of another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+/// A place at a side of the head `of`, with the corners that both have in common at the top, or
+/// at the left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub side: Side,
+    pub of: usize,
+    /// The upper left corner of a head that is there.
+    pub at: (f64, f64),
+}
+
+/// The places for the head `idx`: at each side of each other one that is on.
+pub fn spots(st: &DisplaysState, idx: usize) -> Vec<Spot> {
+    let (rects, enabled) = all_rects(st);
+    let Some(it) = rects.get(idx) else {
+        return Vec::new();
+    };
+    let others = rects.iter().zip(enabled).enumerate();
+    let others = others.filter(|(of, (_, is_on))| *is_on && *of != idx);
+    let sides = others.flat_map(|(of, (other, _))| {
+        [
+            (Side::Left, (other.x - it.w, other.y)),
+            (Side::Right, (other.x + other.w, other.y)),
+            (Side::Above, (other.x, other.y - it.h)),
+            (Side::Below, (other.x, other.y + other.h)),
+        ]
+        .map(|(side, at)| Spot { side, of, at })
+    });
+    sides.collect()
+}
+
+/// Which of the [`spots`] the head `idx` is at, if it is at one.
+pub fn spot_of(st: &DisplaysState, idx: usize) -> Option<usize> {
+    let at = *all_rects(st).0.get(idx)?;
+    let is_there = |spot: &Spot| (spot.at.0 - at.x).abs() < 0.5 && (spot.at.1 - at.y).abs() < 0.5;
+    spots(st, idx).iter().position(is_there)
+}
+
 /// The user drags the head `idx`, which is on, to `at`, which is [`beside`] the others, and has
 /// all of them as they are shown then.
 pub fn place(st: &mut DisplaysState, idx: usize, at: (i32, i32)) {
@@ -565,8 +611,12 @@ pub fn refreshes_for(modes: &[Mode], w: i32, h: i32) -> Vec<i32> {
     out
 }
 
+/// What a refresh rate is called. A screen in a window, or over the network, has none of its own.
 pub fn format_refresh(mhz: i32) -> String {
-    format!("{:.2} Hz", mhz as f64 / 1000.0)
+    match mhz {
+        ..=0 => "Automatic".to_string(),
+        _ => format!("{:.2} Hz", f64::from(mhz) / 1000.0),
+    }
 }
 
 /// The layout rect of `head` as `edit` has it, sized from the edit's mode, else one that it

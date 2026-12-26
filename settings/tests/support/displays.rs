@@ -159,7 +159,7 @@ impl Drop for Reaper {
 /// A harness compositor plus one `icedtea-settings` process, its probe report
 /// and its injectors.
 pub struct SettingsDriver {
-    _compositor: Compositor,
+    pub compositor: Compositor,
     _child: Reaper,
     /// Kept alive: dropping it deletes the isolated config store and report.
     _home: tempfile::TempDir,
@@ -219,7 +219,17 @@ impl SettingsDriver {
     /// developer's desktop.
     #[must_use]
     pub fn open_on_bus(theme: &str, page: &str, bus_address: Option<&str>) -> SettingsDriver {
-        let compositor = Compositor::spawn();
+        Self::open_in(Compositor::spawn(), theme, page, bus_address)
+    }
+
+    /// [`SettingsDriver::open_on_bus`], in a compositor that is there already.
+    #[must_use]
+    pub fn open_in(
+        compositor: Compositor,
+        theme: &str,
+        page: &str,
+        bus_address: Option<&str>,
+    ) -> SettingsDriver {
         let socket = compositor
             .socket_path()
             .file_name()
@@ -256,7 +266,7 @@ impl SettingsDriver {
 
         let pointer = VirtualPointerClient::spawn(&socket);
         let mut driver = SettingsDriver {
-            _compositor: compositor,
+            compositor,
             _child: Reaper(child),
             _home: home,
             report,
@@ -280,6 +290,17 @@ impl SettingsDriver {
         driver
     }
 
+    /// Press a key, by its evdev code, and let go of it.
+    pub fn press_key(&mut self, key: u32) {
+        self.keyboard.key_press(key);
+        self.keyboard.pump();
+    }
+
+    /// Look where the window is: it goes along with its output.
+    pub fn find_window(&mut self) {
+        (self.origin, self.window_size) = self.wait_for_window_origin();
+    }
+
     /// Poll the compositor's own model for this settings window's placement.
     ///
     /// # Panics
@@ -290,7 +311,7 @@ impl SettingsDriver {
         let started = Instant::now();
         while started.elapsed() < BOOT {
             if let Some(window) = self
-                ._compositor
+                .compositor
                 .snapshot()
                 .windows
                 .into_iter()
@@ -353,16 +374,7 @@ impl SettingsDriver {
     /// everywhere, so a widget that painted nothing would still read as
     /// "painted something" by inheriting the plain page background.
     ///
-    /// This instead samples a point just *below* the page's own root box, in
-    /// the window's own remaining space beneath it — the app footer's chrome,
-    /// not the page's `.margin(12, 12, 12, 12)` band itself (`root.h` already
-    /// includes that margin, so `root.y + root.h` is the margin's *outer*
-    /// edge, not a point inside it). A point just *above* the root box lands
-    /// in the nav switcher's own chrome instead (confirmed live: a beige/tan
-    /// sample, not the plain page background every widget rect is measured
-    /// against), so only the space below is used.
-    ///
-    /// [`boot_background`]: Self::boot_background
+    /// This instead samples a point in the padding of the page, left of all that is on it.
     ///
     /// # Panics
     ///
@@ -371,9 +383,8 @@ impl SettingsDriver {
     pub fn background(&mut self) -> (u8, u8, u8) {
         let root = self.alloc(&self.page_root.clone());
         let frame = self.capture();
-        let x = (root.x + 10).max(0) as u32;
-        let y = (root.y + root.h + 10).max(0) as u32;
-        pixel_at(&frame, x, y).expect("a point below the page's own root box is inside the frame")
+        let (x, y) = ((root.x + 10).max(0) as u32, (root.y + 40).max(0) as u32);
+        pixel_at(&frame, x, y).expect("a point in the page's padding is inside the frame")
     }
 
     /// Every line the settings process has reported so far.
@@ -456,6 +467,34 @@ impl SettingsDriver {
         found.unwrap_or_else(|| panic!("no allocation line for {id:?}"))
     }
 
+    /// Whether `id` is in the window as it was last laid out.
+    #[must_use]
+    pub fn is_shown(&self, id: &str) -> bool {
+        let lines = self.lines();
+        let last = lines.iter().rposition(|line| line.starts_with("frame "));
+        let wanted = format!("alloc {id} ");
+        lines[last.unwrap_or(0)..]
+            .iter()
+            .any(|line| line.starts_with(&wanted))
+    }
+
+    /// Wait until `id` is in the window, or is not any more.
+    ///
+    /// # Panics
+    ///
+    /// If it does not get so in time.
+    pub fn wait_shown(&self, id: &str, is_shown: bool) {
+        let started = Instant::now();
+        while self.is_shown(id) != is_shown {
+            assert!(
+                started.elapsed() < REACT,
+                "{id}: is it there? It should be {is_shown}; {:?}",
+                self.lines()
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// The most recent `state <key> <value…>` value, if any.
     #[must_use]
     pub fn state(&self, key: &str) -> Option<String> {
@@ -521,11 +560,11 @@ impl SettingsDriver {
             .iter()
             .rev()
             .find_map(|l| l.strip_prefix("status "))
-            .is_some_and(|status| status.trim() == "Unsaved changes")
+            .is_some_and(|status| status.trim() == icedtea_settings::app::UNSAVED)
     }
 
     /// Wait for the model's dirty state to *change from* `before` and return
-    /// the new state: `Some(true)` for dirty (`Unsaved changes`), `Some(false)`
+    /// the new state: `Some(true)` for dirty (`UNSAVED`), `Some(false)`
     /// for clean (`""`), `None` if it never changed.
     ///
     /// This is the signal a **toggle** must wait on, rather than polling for a
@@ -546,7 +585,7 @@ impl SettingsDriver {
             let current = current.trim();
             if current != before {
                 return match current {
-                    "Unsaved changes" => Some(true),
+                    icedtea_settings::app::UNSAVED => Some(true),
                     "" => Some(false),
                     _ => None,
                 };
@@ -627,6 +666,30 @@ impl SettingsDriver {
     pub fn click(&mut self, x: i32, y: i32) {
         self.press(x, y);
         self.release(x, y);
+    }
+
+    /// Turn the wheel by `dy` with the pointer at `(x, y)`.
+    pub fn wheel(&mut self, x: i32, y: i32, dy: f64) {
+        self.move_to(x, y);
+        self.pointer.axis(0.0, dy);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
+    /// Where `id` is, once it has been there for a while.
+    #[must_use]
+    pub fn at_rest(&self, id: &str) -> Alloc {
+        let started = Instant::now();
+        let mut at = self.alloc(id);
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let now = self.alloc(id);
+            if now == at {
+                return at;
+            }
+            assert!(started.elapsed() < REACT, "#{id} does not come to rest");
+            at = now;
+        }
     }
 
     /// Press at `from`, move through the midpoint, release at `to`.

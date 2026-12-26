@@ -47,9 +47,8 @@ fn the_settings_window_maps_and_reports_its_widgets() {
 /// are containers whose own paint is their children's, and asserting on them
 /// would pass for free. These are the leaves a user can see and touch.
 const APPEARANCE_REST_IDS: &[&str] = &[
-    "appearance_bar_position",
-    "appearance_bar_height",
-    "appearance_corner_radius",
+    "appearance_mode_light",
+    "appearance_mode_dark",
     "appearance_background",
     "appearance_foreground",
     "appearance_accent",
@@ -57,6 +56,8 @@ const APPEARANCE_REST_IDS: &[&str] = &[
     "appearance_wallpaper_browse",
     "appearance_wallpaper_clear",
     "appearance_wallpaper_status",
+    "appearance_bar_position",
+    "appearance_bar_height",
 ];
 
 /// The same, for Behavior.
@@ -87,6 +88,7 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
         cfg.appearance.wallpaper = None;
     });
     let report = tempfile::NamedTempFile::new().expect("report file");
+    let mut pointer = VirtualPointerClient::spawn(&socket);
     let _settings = spawn_settings(&socket, config.path(), theme, page, report.path());
 
     let first = format!("alloc {} ", ids[0]);
@@ -107,11 +109,53 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
         ),
     );
 
-    let allocations: HashMap<String, EntryAllocation> = latest_allocations(report.path());
-    let points = latest_probe_points(report.path());
+    let window_end = (geometry.height - support::TITLE_BAR_HEIGHT) as f32;
+    let is_shown = |at: &EntryAllocation| at.y >= 0.0 && at.y + at.height <= window_end;
+    let look = |frame| {
+        let allocations: HashMap<String, EntryAllocation> = latest_allocations(report.path());
+        (frame, allocations, latest_probe_points(report.path()))
+    };
+    let top = look(frame);
+    let is_all = ids.iter().all(|id| top.1.get(*id).is_none_or(&is_shown));
+    // The page is longer than the window: the rest of it is seen from its end.
+    let end = (!is_all).then(|| {
+        let (w, h) = (top.0.width, top.0.height);
+        let started = std::time::Instant::now();
+        let last = ids.last().expect("one");
+        let place = || latest_allocations(report.path()).get(*last).cloned();
+        loop {
+            let before = place();
+            if before.as_ref().is_some_and(is_shown) {
+                break;
+            }
+            // Beside all controls, one of which might take the wheel for itself.
+            let (x, y) = (ox + geometry.width - 12, oy + 200);
+            pointer.motion_absolute(f64::from(x), f64::from(y), w, h);
+            pointer.frame();
+            pointer.axis(0.0, 60.0);
+            pointer.frame();
+            pointer.pump();
+            // Or the page goes on while it is looked at.
+            while place() == before {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "{last} is never seen"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        look(screencopy.capture())
+    });
     let mut diagnostics: Vec<String> = Vec::new();
 
     for id in ids {
+        let looks = [Some(&top), end.as_ref()].into_iter().flatten();
+        let mut looks = looks.filter(|(_, all, _)| all.get(*id).is_some_and(is_shown));
+        let Some((frame, allocations, points)) = looks.next() else {
+            diagnostics.push(format!("{id} is in neither look at the page"));
+            continue;
+        };
         let Some(alloc) = allocations.get(*id) else {
             diagnostics.push(format!("{id} reported no allocation at all"));
             continue;
@@ -126,13 +170,13 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
             diagnostics.push(format!("{id} collapsed to {}x{}", rect.2, rect.3));
             continue;
         }
-        if !paints_something(&frame, rect, background) {
+        if !paints_something(frame, rect, background) {
             diagnostics.push(format!(
                 "{id} painted nothing in the {theme} theme; its box is {rect:?}"
             ));
         }
         if let Some(point) = points.iter().find(|p| p.label == *id)
-            && support::pixel_at(&frame, ox + point.x, oy + point.y).is_none()
+            && support::pixel_at(frame, ox + point.x, oy + point.y).is_none()
         {
             diagnostics.push(format!(
                 "{id}'s probe point ({}, {}) is outside the captured frame",
@@ -269,7 +313,7 @@ fn a_colour_pick_changes_the_swatch() {
     // Pick the first palette entry that is not one of the mode's own.
     let index = 3usize;
     let mode = icedtea_registry_schema::ColorScheme::default();
-    let expected = icedtea_settings::pages::appearance::picker_palette(mode)[index];
+    let expected = icedtea_settings::pages::appearance::picker_palette(mode)[index].1;
     let expected_rgb = (
         (expected.r * 255.0).round() as u8,
         (expected.g * 255.0).round() as u8,
@@ -334,24 +378,24 @@ fn a_colour_pick_changes_the_swatch() {
     );
 }
 
-/// It opens wide enough for its tabs, which are as wide as they ask to be.
-// Mutation checks: ask for less than the tabs take; have the first size the compositor
+/// It opens as large as it asks to be, with the list of the pages at the left of a page that has
+/// the rest.
+// Mutation checks: have the first size the compositor
 // names win in the toolkit.
 #[test]
-fn the_window_opens_as_wide_as_its_tabs() {
+fn the_window_opens_with_the_pages_beside_their_list() {
     let compositor = Compositor::spawn();
     let socket = compositor.socket_path().to_string_lossy().to_string();
     let config = seeded_config_dir(|_| {});
     let report = tempfile::NamedTempFile::new().expect("report file");
     let _settings = spawn_settings(&socket, config.path(), "", "appearance", report.path());
     let window = wait_for_window(&compositor);
-    wait_for_prefix(report.path(), "alloc nav ", Duration::from_secs(30)).expect("the tabs");
-    let tabs = latest_allocations(report.path()).remove("nav");
-    let tabs = tabs.expect("the tabs");
-    assert!(
-        tabs.x >= 0.0 && tabs.x + tabs.width <= window.width as f32,
-        "{tabs:?} in {window:?}"
-    );
+    assert_eq!(window.width, 960);
+    wait_for_prefix(report.path(), "alloc nav ", Duration::from_secs(30)).expect("the list");
+    let mut allocations = latest_allocations(report.path());
+    let [list, page] = ["sidebar", "appearance"].map(|id| allocations.remove(id).expect(id));
+    assert_eq!((list.x, list.width), (0.0, 212.0));
+    assert_eq!((page.x, page.width), (212.0, 748.0));
 }
 
 /// Escape closes the palette, as it does any dialog, and changes nothing. The keys go on from the
@@ -425,8 +469,6 @@ fn toggling_raise_on_focus_repaints_the_switch_and_the_footer() {
         Duration::from_secs(45),
     )
     .expect("the behavior page never reported its first switch");
-    wait_for_prefix(report.path(), "alloc apply ", Duration::from_secs(45))
-        .expect("the footer never reported its Apply button");
     let geometry = wait_for_window(&compositor);
     let (ox, oy) = client_origin(geometry);
 
@@ -481,7 +523,7 @@ fn toggling_raise_on_focus_repaints_the_switch_and_the_footer() {
     // swallow.
     wait_for_prefix(
         report.path(),
-        "status Unsaved changes",
+        "status You have changes",
         Duration::from_secs(180),
     )
     .expect("the footer never recomputed after the edit");

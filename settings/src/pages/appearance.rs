@@ -1,19 +1,22 @@
-//! The Appearance page: bar position/height, corner radius, snap gap,
-//! palette colors, and wallpaper.
+//! The Appearance page: colours, wallpaper, and where the taskbar is and how high.
 
-use icedtea_registry_schema::ColorScheme;
+use icedtea_registry_schema::appearance::BAR_HEIGHTS;
+use icedtea_registry_schema::{ColorScheme, Palette};
 use icedtea_ui::css::value::Rgba;
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::paint::fill_paint;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{
-    self as w, BoxExt, DrawingAreaExt, DropDownExt, EntryExt, GridExt, PictureExt, SpinButtonExt,
+    self as w, BoxExt, DrawingAreaExt, DropDownExt, EntryExt, GridExt, SpinButtonExt,
 };
 use icedtea_ui::widgets::color_dialog::ColorDialogC;
+use icedtea_ui::widgets::picture::picture_sized;
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{ColorSlot, Msg, SettingsModel};
 use crate::model::{BAR_POSITIONS, valid_hex};
+use crate::pages::{body, column, group, row, text};
+use crate::wallpaper::{PREVIEW_H, PREVIEW_W};
 
 /// Parse a `#RRGGBB` string into an opaque toolkit colour; falls back to
 /// opaque black for anything `valid_hex` rejects (should not happen for
@@ -99,22 +102,13 @@ pub fn spin_px(v: f64) -> i32 {
 /// GTK `SpinButton::with_range(0.0, 256.0, 1.0)` adjustments.
 pub const SPIN_MAX_PX: i32 = 256;
 
-/// The least bar height the registry takes.
-pub const BAR_HEIGHT_MIN_PX: i32 = 1;
-
 /// How wide and tall a colour swatch draws.
 const SWATCH_W: i32 = 40;
 const SWATCH_H: i32 = 22;
 
-/// A flat rectangle of `rgba`, with an edge: the colour may be that of what is
-/// around it.
-///
-/// Deviation P2-D11: `color_dialog_button`'s own chrome lives on a subnode
-/// that never gets a taffy allocation, so `ColorDialogButtonC::on_event`'s
-/// `local_rect` is always `None` and the widget cannot be clicked in a live
-/// window (`ui/src/widgets/scrollbar.rs:309-317` documents the same shape).
-/// A `drawing_area` is an ordinary leaf with a real allocation, a real probe
-/// point, and P0's three-argument `Prop::Draw`.
+/// A flat rectangle of `rgba`, on a button, with an edge: the colour may be that of what is around
+/// it. That of a `color_dialog_button` cannot be clicked in a live window
+/// (`ui/src/widgets/scrollbar.rs` has why).
 #[must_use]
 pub fn swatch(rgba: Rgba) -> View<Msg> {
     w::drawing_area(move |canvas, rect, cx| {
@@ -128,228 +122,465 @@ pub fn swatch(rgba: Rgba) -> View<Msg> {
     .content_height(SWATCH_H)
 }
 
+/// How wide a colour is that is there to be clicked.
+const DOT_PX: i32 = 24;
+
+/// The accent colours there are to choose from at a click, for the light mode and for the dark one,
+/// besides the one that each mode has itself.
+pub const ACCENTS: [(&str, [&str; 2]); 5] = [
+    ("Teal", ["#0f6e6a", "#7fd6cc"]),
+    ("Green", ["#2f6f2b", "#a6e3a1"]),
+    ("Orange", ["#a34a08", "#fab387"]),
+    ("Pink", ["#a82f74", "#f5a9d3"]),
+    ("Purple", ["#6b3fc0", "#cba6f7"]),
+];
+
+/// Which of [`ACCENTS`] `hex` is, in whichever mode.
+fn listed_accent(hex: &str) -> Option<[&'static str; 2]> {
+    let mut all = ACCENTS.into_iter().map(|(_, both)| both);
+    all.find(|both| both.iter().any(|one| one.eq_ignore_ascii_case(hex)))
+}
+
+/// The one of `both` that is for `scheme`.
+fn accent_for(scheme: ColorScheme, both: [&'static str; 2]) -> &'static str {
+    let [light, dark] = both;
+    match scheme {
+        ColorScheme::Light => light,
+        ColorScheme::Dark => dark,
+    }
+}
+
+/// What an accent colour is in `scheme`: one of [`ACCENTS`] is there in the shade for that, and any
+/// other is as it was.
+#[must_use]
+pub fn accent_in(scheme: ColorScheme, hex: &str) -> &str {
+    listed_accent(hex).map_or(hex, |both| accent_for(scheme, both))
+}
+
+/// The accent colours, with the one there is marked: the user's own comes after the others, and
+/// before it the one that is saved, to go back to.
+fn accents(m: &SettingsModel) -> View<Msg> {
+    let scheme = m.model.working.appearance.color_scheme;
+    let shown = |palette: &Palette| {
+        let hex = palette.shown(scheme).accent;
+        accent_in(scheme, &hex).to_string()
+    };
+    let accent = shown(&m.model.working.appearance.palette);
+    let saved = shown(&m.model.saved.appearance.palette);
+    let built_in = scheme.palette().accent;
+    let mut listed = vec![("Blue", built_in.as_str())];
+    listed.extend(ACCENTS.map(|(name, both)| (name, accent_for(scheme, both))));
+    let is_listed = |hex: &str| listed.iter().any(|(_, it)| it.eq_ignore_ascii_case(hex));
+    let is_new = !saved.eq_ignore_ascii_case(&accent);
+    let own = [
+        ("Your saved colour", saved.as_str(), is_new),
+        ("Your own colour", accent.as_str(), true),
+    ];
+    let own = own
+        .into_iter()
+        .filter(|(_, hex, is_one)| *is_one && !is_listed(hex));
+    let own: Vec<_> = own.map(|(name, hex, _)| (name, hex)).collect();
+    let has_own = !own.is_empty();
+    let dots = listed.iter().copied().chain(own).map(|(name, hex)| {
+        let rgba = hex_to_rgba(hex);
+        let dot = w::drawing_area(move |canvas, rect, _cx| {
+            canvas.draw_oval(&rect.to_skia(), &fill_paint(rgba));
+        })
+        .content_width(DOT_PX)
+        .content_height(DOT_PX);
+        let is_it = hex.eq_ignore_ascii_case(&accent);
+        let button = w::button_from(dot)
+            .class("dot")
+            .id(&format!(
+                "appearance_accent_{}",
+                hex.trim_start_matches('#')
+            ))
+            .tooltip(name)
+            .accessible_name(&match is_it {
+                true => format!("{name}, selected"),
+                false => name.to_string(),
+            })
+            .key(hex)
+            .on_click(Msg::AccentPicked(hex_to_packed(hex)));
+        match is_it {
+            true => button.class("chosen"),
+            false => button,
+        }
+    });
+    let more = w::button("Own colour\u{2026}")
+        .id("appearance_accent")
+        .on_click(Msg::ColorPickerOpened(ColorSlot::Accent));
+    let dots = w::box_(Orientation::Horizontal, dots).spacing(4);
+    // The button is below them if there is no room beside.
+    let direction = match m.is_narrow || has_own {
+        true => Orientation::Vertical,
+        false => Orientation::Horizontal,
+    };
+    w::box_(
+        direction,
+        [dots, more].map(|part| part.halign(Align::Start)),
+    )
+    .spacing(6)
+    .halign(Align::Start)
+}
+
 /// The modes as the page offers them.
 pub const MODES: [(ColorScheme, &str); 2] =
     [(ColorScheme::Light, "Light"), (ColorScheme::Dark, "Dark")];
 
-/// The palette the picker panel offers: the colours `scheme` itself has,
-/// background, foreground and accent, then GTK's own 45, with any duplicate
-/// dropped so no colour appears twice.
+/// How large the picture of a mode is.
+const PREVIEW: (i32, i32) = (196, 92);
+
+/// What is behind the windows in the picture of a mode.
+fn preview_desk(scheme: ColorScheme) -> &'static str {
+    match scheme {
+        ColorScheme::Light => "#a9bfe6",
+        ColorScheme::Dark => "#4a4a4a",
+    }
+}
+
+/// A picture of the desktop in `scheme`, with that `accent`: a window over the taskbar, in the
+/// colours that they have in that mode, whichever there is now.
+fn preview(scheme: ColorScheme, accent: Rgba) -> View<Msg> {
+    let [desk, window, text, bar] = [
+        preview_desk(scheme),
+        scheme.token("raised_bg"),
+        scheme.token("text_dim"),
+        scheme.token("bar_bg"),
+    ]
+    .map(hex_to_rgba);
+    // In px from the top left corner of a picture as large as `PREVIEW`.
+    let parts = [
+        ((0.0, 0.0, 196.0, 92.0), desk),
+        ((43.0, 16.0, 110.0, 50.0), window),
+        ((55.0, 30.0, 50.0, 5.0), text),
+        ((55.0, 42.0, 31.0, 8.0), accent),
+        ((0.0, 79.0, 196.0, 13.0), bar),
+    ];
+    let (width, height) = PREVIEW;
+    w::drawing_area(move |canvas, rect, _cx| {
+        for ((x, y, width, height), colour) in parts {
+            let part = Rect::new(rect.x + x, rect.y + y, width, height);
+            canvas.draw_rect(&part.to_skia(), &fill_paint(colour));
+        }
+    })
+    .content_width(width)
+    .content_height(height)
+}
+
+/// The modes, each with a picture of it, and the one that is chosen marked. It is that of the
+/// desktop, and of this window, once it is applied.
+fn modes(m: &SettingsModel) -> View<Msg> {
+    let a = &m.model.working.appearance;
+    let picks = MODES.iter().enumerate().map(|(index, (scheme, name))| {
+        let accent = a.palette.shown(*scheme).accent;
+        let accent = hex_to_rgba(accent_in(*scheme, &accent));
+        let label = w::label(name).halign(Align::Center).class("pick-name");
+        let content = w::box_(Orientation::Vertical, [preview(*scheme, accent), label]);
+        let is_it = *scheme == a.color_scheme;
+        let pick = w::button_from(content)
+            .class("pick")
+            .id(&format!("appearance_mode_{}", scheme.name()))
+            .accessible_name(&match is_it {
+                true => format!("{name}, selected"),
+                false => name.to_string(),
+            })
+            .key(scheme.name())
+            .on_click(Msg::ColorSchemeSelected(index));
+        match is_it {
+            true => pick.class("chosen"),
+            false => pick,
+        }
+    });
+    let picks = w::box_(Orientation::Horizontal, picks).spacing(16);
+    group("Mode", [picks.halign(Align::Start).class("setting")])
+}
+
+/// What the colours are called that a mode itself has.
+const OWN_NAMES: [&str; 3] = [
+    "Title bars of this mode",
+    "Title bar text of this mode",
+    "Accent colour of this mode",
+];
+
+/// What the colours of GTK's palette are called, in its order.
+fn gtk_names() -> impl Iterator<Item = String> {
+    let hues = [
+        "blue", "green", "yellow", "orange", "red", "purple", "brown",
+    ];
+    let shades = ["Very light ", "Light ", "", "Dark ", "Very dark "];
+    let hues = hues
+        .into_iter()
+        .flat_map(move |hue| shades.map(|shade| format!("{shade}{hue}")));
+    let greys = ["Light", "Dark"]
+        .into_iter()
+        .flat_map(|shade| (1..=4).map(move |number| format!("{shade} grey {number}")));
+    let white = std::iter::once("White".to_string());
+    hues.chain(white).chain(greys).chain(["Black".to_string()])
+}
+
+/// The palette the picker panel offers, with what each colour is called: those that `scheme` itself
+/// has first, then GTK's own, with any duplicate dropped so no colour appears twice.
 ///
-/// GTK's do not have those of icedtea, and the page offers no hex entry, so
-/// without them there would be no way back from a colour once chosen.
+/// GTK's do not have those of icedtea, and the page has no field to type one in.
 #[must_use]
-pub fn picker_palette(scheme: ColorScheme) -> Vec<Rgba> {
+pub fn picker_palette(scheme: ColorScheme) -> Vec<(String, Rgba)> {
     let own = scheme.palette();
-    let own = [own.background, own.foreground, own.accent];
-    let mut palette: Vec<Rgba> = own.iter().map(|hex| hex_to_rgba(hex)).collect();
-    for colour in ColorDialogC::default_palette() {
-        if !palette.contains(&colour) {
-            palette.push(colour);
+    let own = OWN_NAMES
+        .into_iter()
+        .zip([own.background, own.foreground, own.accent]);
+    let own = own.map(|(name, hex)| (name.to_string(), hex_to_rgba(&hex)));
+    let mut palette: Vec<(String, Rgba)> = own.collect();
+    for (name, colour) in gtk_names().zip(ColorDialogC::default_palette()) {
+        if !palette.iter().any(|(_, listed)| *listed == colour) {
+            palette.push((capitalised(&name), colour));
         }
     }
     palette
 }
 
-/// The palette panel, shown while `m.color_picker` names a slot.
-fn picker(slot: ColorSlot, scheme: ColorScheme) -> View<Msg> {
+fn capitalised(name: &str) -> String {
+    let mut chars = name.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars.clone()).collect()
+}
+
+/// How many colours there are in a line of the palette.
+const PALETTE_COLUMNS: u16 = 8;
+
+/// The palette for `slot`, in place of the page, with the colour that there is marked.
+fn picker(m: &SettingsModel, slot: ColorSlot) -> View<Msg> {
+    let appearance = &m.model.working.appearance;
+    let scheme = appearance.color_scheme;
+    let colours = appearance.palette.shown(scheme);
+    let (title, hex) = match slot {
+        ColorSlot::Background => ("Title bar background", &colours.background),
+        ColorSlot::Foreground => ("Title bar text", &colours.foreground),
+        ColorSlot::Accent => ("Accent colour", &colours.accent),
+    };
+    let current = rgba_to_hex(hex_to_rgba(hex));
     let palette = picker_palette(scheme);
-    let columns = 5u16;
-    let buttons = palette.iter().enumerate().map(|(index, rgba)| {
+    let is_listed = palette
+        .iter()
+        .any(|(_, rgba)| rgba_to_hex(*rgba) == current);
+    let buttons = palette.iter().enumerate().map(|(index, (name, rgba))| {
+        let hex = rgba_to_hex(*rgba);
+        let is_it = hex == current;
         let packed = ColorDialogC::pack(*rgba);
         let msg = match slot {
             ColorSlot::Background => Msg::BackgroundPicked(packed),
             ColorSlot::Foreground => Msg::ForegroundPicked(packed),
             ColorSlot::Accent => Msg::AccentPicked(packed),
         };
+        let classes: &[&str] = if is_it {
+            &["swatch", "chosen"]
+        } else {
+            &["swatch"]
+        };
         w::button_from(swatch(*rgba))
+            .classes(classes)
             .id(&format!("appearance_swatch_{index}"))
+            .tooltip(&format!("{name} ({hex})"))
+            .accessible_name(&match is_it {
+                true => format!("{name}, selected"),
+                false => name.clone(),
+            })
             .key(index)
-            .at(index as u16 % columns, index as u16 / columns)
+            .at(
+                index as u16 % PALETTE_COLUMNS,
+                index as u16 / PALETTE_COLUMNS,
+            )
             .on_click(msg)
     });
-    w::box_(
-        Orientation::Vertical,
-        [
-            w::grid(buttons).row_spacing(4).column_spacing(4),
-            w::button("Close")
-                .id("appearance_picker_close")
-                .halign(Align::Start)
-                .on_click(Msg::ColorPickerClosed),
-        ],
-    )
-    .id("appearance_picker")
+    let back = w::button("Back")
+        .id("appearance_picker_close")
+        .halign(Align::Start)
+        .on_click(Msg::ColorPickerClosed);
+    let palette = w::grid(buttons)
+        .row_spacing(4)
+        .column_spacing(4)
+        .halign(Align::Start);
+    let mut parts = vec![back, palette];
+    if !is_listed {
+        let note = text(&format!(
+            "The colour that is set, {current}, is not one of these."
+        ));
+        parts.insert(1, note.class("note").id("appearance_picker_current"));
+    }
+    body(title, parts).id("appearance_picker")
 }
 
 /// The Appearance page.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
-    // Deviation P2-D18: a picker is 45 swatches (9 rows), taller than the rest
-    // of the page has room for. It replaces the other rows while a slot is
-    // open, so it starts at the top and needs the least scrolling. This
-    // changes no id `opening_a_slot_reveals_the_palette_panel` asserts on, and
-    // the rest-state gate never opens a picker.
-    let scheme = m.model.working.appearance.color_scheme;
+    // The palette is taller than the rest of the page has room for. In its place it starts at
+    // the top and needs the least scrolling.
     if let Some(slot) = m.color_picker {
-        return w::grid(crate::pages::wide_row(0, picker(slot, scheme)))
-            .row_spacing(10)
-            .column_spacing(16)
-            .margin(16, 16, 16, 16)
-            .id("appearance");
+        return column([picker(m, slot)]).id("appearance");
     }
+    let a = &m.model.working.appearance;
+    // What the title bars will have, of the user's and the mode's own.
+    let palette = a.palette.shown(a.color_scheme);
+    let own = |id: &str, name: &str, hex: &str, slot: ColorSlot| {
+        let button = w::button_from(swatch(hex_to_rgba(hex)))
+            .id(id)
+            .tooltip(name)
+            .on_click(Msg::ColorPickerOpened(slot));
+        let name = w::label(name).valign(Align::Center);
+        w::box_(Orientation::Horizontal, [button, name]).spacing(8)
+    };
+    let built_in = a.color_scheme.palette();
+    let is_own =
+        palette.background != built_in.background || palette.foreground != built_in.foreground;
+    let follow = w::button("Follow the mode")
+        .id("appearance_title_bars_auto")
+        .sensitive(is_own)
+        .on_click(Msg::TitleBarsFollowMode);
+    let title_bars = w::box_(
+        Orientation::Horizontal,
+        [
+            own(
+                "appearance_background",
+                "Background",
+                &palette.background,
+                ColorSlot::Background,
+            ),
+            own(
+                "appearance_foreground",
+                "Text",
+                &palette.foreground,
+                ColorSlot::Foreground,
+            ),
+        ],
+    )
+    .spacing(16);
+    let title_bars = [title_bars, follow].map(|part| part.halign(Align::Start));
+    let title_bars = w::box_(Orientation::Vertical, title_bars).spacing(6);
+    let colours = group(
+        "Colours",
+        [
+            row(m.is_narrow, "Accent colour", "", accents(m)),
+            row(m.is_narrow, "Title bars", "", title_bars),
+        ],
+    );
+    body("Appearance", [modes(m), colours, wallpaper(m), taskbar(m)]).id("appearance")
+}
 
+/// Where the taskbar is, and how high.
+fn taskbar(m: &SettingsModel) -> View<Msg> {
     let a = &m.model.working.appearance;
     let position = BAR_POSITIONS
         .iter()
         .position(|p| *p == a.bar_position)
         .unwrap_or(0);
-
-    // What the title bars will have, of the user's and the mode's own.
-    let palette = a.palette.shown(scheme);
-
-    let mut children: Vec<View<Msg>> = Vec::new();
-    children.extend(crate::pages::labeled_row(
-        0,
-        "Mode",
-        w::drop_down(&MODES.map(|(_, name)| name))
-            .selected(MODES.iter().position(|(it, _)| *it == scheme).unwrap_or(0))
-            .id("appearance_color_scheme")
-            .halign(Align::Start)
-            .on_selected(Msg::ColorSchemeSelected),
-    ));
-    children.extend(crate::pages::labeled_row(
-        1,
-        "Bar position",
-        w::box_(
-            Orientation::Horizontal,
-            [
-                w::drop_down(&BAR_POSITIONS)
-                    .selected(position)
-                    .id("appearance_bar_position")
-                    .on_selected(Msg::BarPositionSelected),
-                w::label("Moves at the next login")
-                    .id("appearance_bar_position_when")
-                    .valign(Align::Center),
-            ],
-        )
-        .spacing(8)
-        .halign(Align::Start),
-    ));
-    children.extend(crate::pages::labeled_row(
-        2,
-        "Bar height",
-        w::spin_button(
-            f64::from(a.bar_height),
-            f64::from(BAR_HEIGHT_MIN_PX),
-            f64::from(SPIN_MAX_PX),
-        )
-        .step(1.0)
-        .id("appearance_bar_height")
-        .on_value_changed(Msg::BarHeightChanged),
-    ));
-    children.extend(crate::pages::labeled_row(
-        3,
-        "Corner radius",
-        w::spin_button(f64::from(a.corner_radius), 0.0, f64::from(SPIN_MAX_PX))
-            .step(1.0)
-            .id("appearance_corner_radius")
-            .on_value_changed(Msg::CornerRadiusChanged),
-    ));
-    for (index, (text, hex, slot, id)) in [
-        (
-            "Background",
-            palette.background.as_str(),
-            ColorSlot::Background,
-            "appearance_background",
-        ),
-        (
-            "Foreground",
-            palette.foreground.as_str(),
-            ColorSlot::Foreground,
-            "appearance_foreground",
-        ),
-        (
-            "Accent",
-            palette.accent.as_str(),
-            ColorSlot::Accent,
-            "appearance_accent",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        children.extend(crate::pages::labeled_row(
-            4 + index as u16,
-            text,
-            w::button_from(swatch(hex_to_rgba(hex)))
-                .id(id)
-                .halign(Align::Start)
-                .on_click(Msg::ColorPickerOpened(slot)),
-        ));
-    }
-    children.extend(crate::pages::labeled_row(
-        7,
-        "Wallpaper",
-        crate::pages::wide_field(
-            w::entry(m.wallpaper_text())
-                .placeholder("/path/to/image.png")
-                .id("appearance_wallpaper_entry")
-                .on_change(|s| Msg::WallpaperEdited(s.to_string())),
-        ),
-    ));
-    children.extend(crate::pages::wide_row(
-        8,
-        w::box_(
-            Orientation::Horizontal,
-            [
-                w::button("Choose\u{2026}")
-                    .id("appearance_wallpaper_browse")
-                    // Insensitive while a chooser is already up, not merely
-                    // ignored in `update`: a live button that does nothing is
-                    // what makes a user click it twice.
-                    .sensitive(m.portal_available && !m.browse_in_flight)
-                    .on_click(Msg::WallpaperBrowse),
-                w::button("Clear")
-                    .id("appearance_wallpaper_clear")
-                    .on_click(Msg::WallpaperCleared),
-            ],
-        )
-        .halign(Align::Start),
-    ));
-    children.extend(crate::pages::wide_row(9, wallpaper_status(m)));
-
-    w::grid(children)
-        .row_spacing(10)
-        .column_spacing(16)
-        .margin(16, 16, 16, 16)
-        .id("appearance")
+    let names = BAR_POSITIONS.map(|position| match position {
+        "top" => "Top",
+        "bottom" => "Bottom",
+        position => position,
+    });
+    let position = w::drop_down(&names)
+        .selected(position)
+        .id("appearance_bar_position")
+        .accessible_name("Taskbar position")
+        .on_selected(Msg::BarPositionSelected);
+    let when = w::label("Moves at the next login")
+        .id("appearance_bar_position_when")
+        .class("note")
+        .valign(Align::Center);
+    let position = w::box_(Orientation::Horizontal, [position, when]).spacing(12);
+    let height = w::spin_button(
+        f64::from(a.bar_height),
+        f64::from(*BAR_HEIGHTS.start()),
+        f64::from(*BAR_HEIGHTS.end()),
+    )
+    .step(1.0)
+    .id("appearance_bar_height")
+    .on_value_changed(Msg::BarHeightChanged);
+    group(
+        "Taskbar",
+        [
+            row(m.is_narrow, "Position", "", position),
+            row(m.is_narrow, "Height", "In pixels", height),
+        ],
+    )
 }
 
-/// The row under the wallpaper buttons: the error, or a preview of the image
-/// the model currently holds, or nothing to say.
-fn wallpaper_status(m: &SettingsModel) -> View<Msg> {
-    if let Some(error) = &m.wallpaper_error {
-        return w::label(error)
-            .halign(Align::Start)
-            .classes(&["error"])
-            .id("appearance_wallpaper_status");
+/// The wallpaper: a picture of it, which it is, and what there is to do about it.
+fn wallpaper(m: &SettingsModel) -> View<Msg> {
+    let current = m.model.working.appearance.wallpaper.as_deref();
+    let path = current.map(std::path::Path::new);
+    let preview = match &m.preview {
+        Some(Ok(picture)) => picture_sized(picture, PREVIEW_W, PREVIEW_H)
+            .key("picture")
+            .id("appearance_wallpaper_preview"),
+        _ => w::box_(Orientation::Horizontal, [])
+            .key("none")
+            .class("no-wallpaper"),
+    };
+    let preview = preview.width_request(PREVIEW_W).height_request(PREVIEW_H);
+    let error = match &m.preview {
+        Some(Err(error)) if m.wallpaper_error.is_none() && path.is_some() => Some(error),
+        _ => m.wallpaper_error.as_ref(),
+    };
+    let name = path.and_then(std::path::Path::file_name);
+    let name = name.map(|name| name.to_string_lossy());
+    let folder = path.and_then(std::path::Path::parent);
+    let status = match (error, folder) {
+        (Some(error), _) => text(error).classes(&["note", "error"]),
+        (None, Some(folder)) => text(&format!("In {}", folder.display())).class("note"),
+        (None, None) if m.has_default_wallpaper() => {
+            text("The desktop has it until you choose one").class("note")
+        }
+        (None, None) => text("The desktop has one plain colour").class("note"),
     }
-    match &m.model.working.appearance.wallpaper {
-        Some(path) => w::picture(std::path::Path::new(path))
-            .can_shrink(true)
-            .width_request(128)
-            .height_request(72)
-            .halign(Align::Start)
-            .id("appearance_wallpaper_status"),
-        None => w::label("No wallpaper")
-            .halign(Align::Start)
-            .id("appearance_wallpaper_status"),
-    }
+    .id("appearance_wallpaper_status");
+    let field = w::entry(m.wallpaper_text())
+        .placeholder("/path/to/image.png")
+        .id("appearance_wallpaper_entry")
+        .accessible_name("Path of the wallpaper")
+        .on_change(|s| Msg::WallpaperEdited(s.to_string()));
+    let buttons = w::box_(
+        Orientation::Horizontal,
+        [
+            w::button("Choose a picture\u{2026}")
+                .id("appearance_wallpaper_browse")
+                // Insensitive while a chooser is already up, not merely
+                // ignored in `update`: a live button that does nothing is
+                // what makes a user click it twice.
+                .sensitive(m.portal_available && !m.browse_in_flight)
+                .on_click(Msg::WallpaperBrowse),
+            w::button("Remove")
+                .id("appearance_wallpaper_clear")
+                .sensitive(!m.wallpaper_text().is_empty())
+                .on_click(Msg::WallpaperCleared),
+        ],
+    )
+    .spacing(8)
+    .halign(Align::Start);
+    let about = column([
+        text(name.as_deref().unwrap_or(match m.has_default_wallpaper() {
+            true => "The default picture",
+            false => "No wallpaper",
+        })),
+        status,
+        crate::pages::wide_field(field),
+        buttons,
+    ])
+    .spacing(8)
+    .hexpand(true);
+    let parts = w::box_(
+        Orientation::Horizontal,
+        [preview.hexpand(false).valign(Align::Start), about],
+    );
+    let parts = parts.spacing(20).halign(Align::Fill).class("setting");
+    group("Wallpaper", [parts])
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{hex_to_packed, hex_to_rgba, packed_to_hex, rgba_to_hex, view};
+    use super::{
+        ColorDialogC, ColorScheme, hex_to_packed, hex_to_rgba, packed_to_hex, rgba_to_hex, view,
+    };
     use icedtea_ui::anim::{Clock, ManualClock};
     use icedtea_ui::css::cascade::CompiledSheet;
     use icedtea_ui::icons::IconTheme;
@@ -381,11 +612,12 @@ mod tests {
         let (m, _workers) = crate::app::tests::test_model();
         let ids = ids_of(m);
         for id in [
-            "appearance_color_scheme",
+            "appearance_mode_light",
+            "appearance_mode_dark",
+            "appearance_title_bars_auto",
             "appearance_bar_position",
             "appearance_bar_position_when",
             "appearance_bar_height",
-            "appearance_corner_radius",
             "appearance_background",
             "appearance_foreground",
             "appearance_accent",
@@ -436,23 +668,165 @@ mod tests {
         );
     }
 
-    /// The colours the mode has itself are in the picker, so a user who
+    /// The colours that a mode itself has are in the picker, so a user who
     /// changed one has a way back from inside the app.
     ///
-    /// Mutation check: offer `ColorDialogC::default_palette()` alone.
+    /// Mutation check: offer `ColorDialogC::default_palette()` alone again
+    /// (what the page did) and every assertion here fails: GTK's palette does
+    /// not have them, and this page has no hex entry either.
     #[test]
     fn the_picker_offers_the_modes_own_colours_first_and_only_once() {
         use super::{picker_palette, rgba_to_hex};
-        for scheme in icedtea_registry_schema::ColorScheme::ALL {
+        for scheme in ColorScheme::ALL {
             let palette = picker_palette(scheme);
-            let hexes: Vec<String> = palette.iter().map(|c| rgba_to_hex(*c)).collect();
+            let hexes: Vec<String> = palette.iter().map(|(_, c)| rgba_to_hex(*c)).collect();
             let own = scheme.palette();
             let own = [own.background, own.foreground, own.accent];
-            assert_eq!(hexes[..3], own, "they lead");
+            assert_eq!(hexes[..3], own, "the mode's own lead");
             for wanted in own {
-                assert_eq!(hexes.iter().filter(|hex| **hex == wanted).count(), 1);
+                let times = hexes.iter().filter(|hex| **hex == wanted).count();
+                assert_eq!(times, 1, "{wanted} is offered exactly once");
             }
-            assert!(palette.len() > 40, "GTK's own palette is still there");
+            assert!(palette.len() > 3, "GTK's own palette is still there");
+        }
+    }
+
+    /// Each colour of the palette has a name, and the one that there is is marked in it. One that
+    /// is not in it is told of.
+    // Mutation checks: mark none, or that of another slot; call them by their numbers; leave out
+    // the note.
+    #[test]
+    fn the_palette_has_names_and_marks_the_colour_that_there_is() {
+        use super::picker_palette;
+        use crate::app::ColorSlot;
+        use crate::pages::find::{by_id, ids_with};
+        use icedtea_ui::view::{Prop, PropName};
+
+        let palette = picker_palette(ColorScheme::Dark);
+        let mut names: Vec<_> = palette.iter().map(|(name, _)| name.clone()).collect();
+        let named = |hex: &str| {
+            let mut all = palette.iter();
+            let found = all.find(|(_, rgba)| *rgba == hex_to_rgba(hex));
+            found.map(|(name, _)| name.as_str())
+        };
+        assert_eq!(named("#3584e4"), Some("Blue"));
+        assert_eq!(named("#63452c"), Some("Very dark brown"));
+        assert_eq!(named("#ffffff"), Some("White"));
+        assert_eq!(named("#77767b"), Some("Dark grey 1"));
+        assert_eq!(named("#000000"), Some("Black"));
+        assert_eq!(names.len(), ColorDialogC::default_palette().len() + 3);
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), palette.len(), "each has its own");
+
+        let (mut m, _workers) = crate::app::tests::test_model();
+        m.model.working.appearance.palette.accent = "#3584E4".to_string();
+        m.model.working.appearance.palette.background = "#123456".to_string();
+        let marked = |m: &crate::app::SettingsModel| {
+            let page = view(m);
+            let ids = ids_with(&page, "appearance_swatch_").into_iter();
+            let names = ids.filter_map(|id| {
+                let swatch = by_id(&page, &id)?;
+                let name = swatch.props.str(PropName::AccessibleName)?.to_string();
+                let classes = swatch.props.get(PropName::Classes);
+                let has_mark = matches!(classes, Some(Prop::Classes(all)) if all.iter().any(|it| &**it == "chosen"));
+                assert_eq!(has_mark, name.ends_with(", selected"), "{name}");
+                has_mark.then_some(name)
+            });
+            let names: Vec<_> = names.collect();
+            (names, by_id(&page, "appearance_picker_current").is_some())
+        };
+        m.color_picker = Some(ColorSlot::Accent);
+        assert_eq!(marked(&m), (vec!["Blue, selected".to_string()], false));
+        m.color_picker = Some(ColorSlot::Background);
+        assert_eq!(marked(&m), (Vec::new(), true));
+    }
+
+    /// The user's own accent colour stays to go back to when another is tried.
+    // Mutation checks: leave out the saved one; have it twice.
+    #[test]
+    fn the_saved_accent_colour_is_there_until_another_is_saved() {
+        use crate::pages::find::ids_with;
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let own = |m: &crate::app::SettingsModel| {
+            let mut dots = ids_with(&view(m), "appearance_accent_");
+            dots.split_off(super::ACCENTS.len() + 1)
+        };
+        assert!(own(&m).is_empty());
+        m.model.saved.appearance.palette.accent = "#123456".to_string();
+        assert_eq!(own(&m), ["appearance_accent_123456"], "a preset is tried");
+        m.model.working.appearance.palette.accent = "#123456".to_string();
+        assert_eq!(own(&m), ["appearance_accent_123456"]);
+        m.model.working.appearance.palette.accent = "#654321".to_string();
+        let both = ["appearance_accent_123456", "appearance_accent_654321"];
+        assert_eq!(own(&m), both);
+    }
+
+    /// The mode that is chosen is marked, and an accent colour of the list goes along with it, in
+    /// the shade for that mode.
+    // Mutation checks: mark the saved one; leave the accent as it is; mark no shade but that of
+    // the mode.
+    #[test]
+    fn a_mode_is_marked_and_takes_the_accent_along() {
+        use crate::app::{Msg, update};
+        use crate::pages::find::{by_id, ids_with};
+        use icedtea_ui::view::PropName;
+        let selected = |m: &crate::app::SettingsModel| {
+            let page = view(m);
+            let ids = ["appearance_mode_", "appearance_accent_"].map(|it| ids_with(&page, it));
+            let is_selected = |id: &String| {
+                let view = by_id(&page, id).expect("it is there");
+                let name = view.props.str(PropName::AccessibleName);
+                name.is_some_and(|name| name.ends_with(", selected"))
+            };
+            ids.concat()
+                .into_iter()
+                .filter(is_selected)
+                .collect::<Vec<_>>()
+        };
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let [light, dark] = ["appearance_mode_light", "appearance_mode_dark"];
+        assert_eq!(selected(&m), [dark, "appearance_accent_6b9bd8"]);
+        update(&mut m, Msg::ColorSchemeSelected(0));
+        assert_eq!(selected(&m), [light, "appearance_accent_1f5fa8"]);
+        update(&mut m, Msg::AccentPicked(hex_to_packed("#0f6e6a")));
+        assert_eq!(selected(&m), [light, "appearance_accent_0f6e6a"]);
+        update(&mut m, Msg::ColorSchemeSelected(1));
+        assert_eq!(m.model.working.appearance.palette.accent, "#7fd6cc");
+        assert_eq!(selected(&m), [dark, "appearance_accent_7fd6cc"]);
+        // The user's own stays as it is, and so does one that is in the store for the other mode.
+        update(&mut m, Msg::AccentPicked(hex_to_packed("#26a269")));
+        update(&mut m, Msg::ColorSchemeSelected(0));
+        assert_eq!(selected(&m), [light, "appearance_accent_26a269"]);
+        m.model.working.appearance.palette.accent = "#CBA6F7".to_string();
+        assert_eq!(selected(&m), [light, "appearance_accent_6b3fc0"]);
+    }
+
+    /// Title bars have the colours of the mode until others are picked, and again at a click.
+    // Mutation checks: leave one of the two; have the button on always, or for one of them only.
+    #[test]
+    fn title_bars_go_back_to_following_the_mode() {
+        use crate::app::{Msg, update};
+        use crate::pages::find::by_id;
+        use icedtea_registry_schema::theme::FOLLOWS_MODE;
+        use icedtea_ui::view::PropName;
+        let can_follow = |m: &crate::app::SettingsModel| {
+            let page = view(m);
+            let button = by_id(&page, "appearance_title_bars_auto").expect("the button");
+            button.props.bool(PropName::Sensitive, true)
+        };
+        let (mut m, _workers) = crate::app::tests::test_model();
+        assert!(!can_follow(&m));
+        for pick in [Msg::BackgroundPicked, Msg::ForegroundPicked] {
+            update(&mut m, pick(hex_to_packed("#26a269")));
+            assert!(can_follow(&m));
+            update(&mut m, Msg::TitleBarsFollowMode);
+            let palette = &m.model.working.appearance.palette;
+            assert_eq!(
+                [&palette.background, &palette.foreground],
+                [FOLLOWS_MODE; 2]
+            );
+            assert!(!can_follow(&m) && !m.is_dirty());
         }
     }
 
@@ -511,7 +885,7 @@ mod tests {
     /// this round trip fails on `#ffffff`. Restore.
     #[test]
     fn hex_rgba_round_trips() {
-        for hex in ["#241f31", "#f6f5f4", "#26a269", "#000000", "#ffffff"] {
+        for hex in ["#1e1e2e", "#cdd6f4", "#89b4fa", "#000000", "#ffffff"] {
             let rgba = hex_to_rgba(hex);
             assert_eq!(rgba_to_hex(rgba), hex);
         }
@@ -533,7 +907,7 @@ mod tests {
     /// Mutation check: swap `pack`/`unpack` in `packed_to_hex`; this fails.
     #[test]
     fn packed_round_trips_through_the_color_dialog_packing() {
-        for hex in ["#241f31", "#f6f5f4", "#26a269", "#000000", "#ffffff"] {
+        for hex in ["#1e1e2e", "#cdd6f4", "#89b4fa", "#000000", "#ffffff"] {
             assert_eq!(packed_to_hex(hex_to_packed(hex)), hex);
         }
     }

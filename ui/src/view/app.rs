@@ -648,6 +648,10 @@ pub struct App<M, Msg> {
     frame_hook: Option<Box<dyn FnMut(&crate::window::Window)>>,
     /// Whether the compositor's shortcuts are for the app, as the model is.
     shortcuts_hook: Option<fn(&M) -> bool>,
+    /// What to do instead of closing. See [`App::with_close`].
+    close_hook: Option<fn(&M) -> Option<Msg>>,
+    /// See [`App::on_active`].
+    active_hook: Option<fn(bool) -> Msg>,
     /// Where Tab goes on from, if not from the focus. See [`App::with_tab_from`].
     tab_hook: Option<fn(&M) -> Option<String>>,
     /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
@@ -699,6 +703,7 @@ struct Runtime<Msg> {
     /// The window's own last focus, to return to when a popup that took the
     /// focus closes; see [`repair_focus`].
     window_focus: Option<Node>,
+    window_focus_at: FocusPlace,
     /// The buttons whose press went into dismissing a popup, or a drag since
     /// cancelled, until released: that release is not the end of a click;
     /// see [`dismiss_popup_on_press`].
@@ -910,6 +915,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
             shortcuts_hook: None,
+            close_hook: None,
+            active_hook: None,
             tab_hook: None,
             autofocus_first: false,
             autofocus_id: None,
@@ -1014,6 +1021,23 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_shortcuts_while(mut self, wanted: fn(&M) -> bool) -> Self {
         self.shortcuts_hook = Some(wanted);
+        self
+    }
+
+    /// Have a request to close the window come as what `instead` says, and leave it open, as long
+    /// as that is something. [`Cmd::Quit`] closes it then. A connection that ends is the end
+    /// whatever this says.
+    #[must_use]
+    pub fn with_close(mut self, instead: fn(&M) -> Option<Msg>) -> Self {
+        self.close_hook = Some(instead);
+        self
+    }
+
+    /// Hear whether the window is the active one: at first, and whenever that changes, before
+    /// anything else that comes after it.
+    #[must_use]
+    pub fn on_active(mut self, f: fn(bool) -> Msg) -> Self {
+        self.active_hook = Some(f);
         self
     }
 
@@ -1326,6 +1350,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             pointer_inside: false,
             focused: None,
             window_focus: None,
+            window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
@@ -2144,10 +2169,13 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
 /// and count as a focus for `KeyboardEnter` to leave alone.
 ///
 /// It returns to the window's own last focus, or where that is gone as well,
-/// for an app that autofocuses, to the first widget.
+/// for an app that autofocuses, to the first widget. In another app it goes to
+/// the nearest widget that typing does not change: without a focus the window has
+/// no keys, and nobody chose to write there.
 fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
     if let Some(node) = rt.focus.focus() {
         if rt.root.is_ancestor_of(&node) {
+            rt.window_focus_at = FocusPlace::of(&node, &rt.layout);
             rt.window_focus = Some(node);
             return;
         }
@@ -2158,9 +2186,96 @@ fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
             .window_focus
             .take()
             .filter(|node| rt.root.is_ancestor_of(node))
-            .or_else(|| rt.autofocus_first.then(|| autofocus_target(rt)).flatten());
+            .or_else(|| rt.autofocus_first.then(|| autofocus_target(rt)).flatten())
+            .or_else(|| rt.window_focus_at.nearest(&rt.root, &rt.layout));
         rt.focus.set_focus(next.as_ref(), FocusCause::Programmatic);
     }
+}
+
+/// Where the window's focus was, for the time when it is gone.
+#[derive(Default)]
+struct FocusPlace {
+    /// What it was in, from the inside out.
+    ancestors: Vec<Node>,
+    at: crate::layout::Rect,
+}
+
+impl FocusPlace {
+    fn of(node: &Node, tree: &LayoutTree) -> Self {
+        let ancestors = node.ancestors().collect();
+        let at = tree.allocation(node).map(|it| it.border_box);
+        let at = at.unwrap_or_default();
+        FocusPlace { ancestors, at }
+    }
+
+    /// What can have the focus and is nearest to that, in the innermost that there still is
+    /// around it and has any. Of two that are as near it is the later one, which took the place
+    /// of the one that is gone. One that would have to be scrolled to is only for when no other
+    /// is left, and one that keys [change](is_changed_by_keys) for when there is none at all but
+    /// such.
+    fn nearest(&self, root: &Node, tree: &LayoutTree) -> Option<Node> {
+        let is_in_view = |node: &Node| {
+            let Some(at) = tree.allocation(node).map(|it| it.border_box) else {
+                return false;
+            };
+            let clips = node.ancestors().filter_map(|it| tree.viewport_clip(&it));
+            // All of it, or as much as there is room for.
+            let shows = |from: f32, to: f32, start: f32, end: f32| {
+                let has_room = to - from <= end - start;
+                (start <= from && to <= end) || (!has_room && from < end && start < to)
+            };
+            clips.into_iter().all(|clip| {
+                shows(at.x, at.right(), clip.x, clip.right())
+                    && shows(at.y, at.bottom(), clip.y, clip.bottom())
+            })
+        };
+        let distance = |node: &Node| {
+            let at = tree.allocation(node).map(|it| it.border_box);
+            let at = at.unwrap_or_default();
+            let x = (at.x - self.at.right())
+                .max(self.at.x - at.right())
+                .max(0.0);
+            let y = (at.y - self.at.bottom())
+                .max(self.at.y - at.bottom())
+                .max(0.0);
+            x.hypot(y)
+        };
+        let is_there = |it: &&Node| it.ptr_eq(root) || root.is_ancestor_of(it);
+        let within = |around: &Node, is_shown: bool, is_safe: bool| {
+            let all: Vec<Node> = around
+                .descendants()
+                .filter(|node| crate::window::focus::is_focusable(node, tree))
+                .filter(|node| !is_insensitive(node) && !is_hidden(tree, node))
+                .filter(|node| !is_safe || !is_changed_by_keys(node))
+                .filter(|node| !is_shown || is_in_view(node))
+                .collect();
+            let nearest = all
+                .iter()
+                .rev()
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+            nearest.cloned()
+        };
+        let there: Vec<&Node> = self.ancestors.iter().filter(is_there).collect();
+        let find = |(is_shown, is_safe)| {
+            let mut around = there.iter();
+            around.find_map(|around| within(around, is_shown, is_safe))
+        };
+        let wishes = [(true, true), (false, true), (true, false), (false, false)];
+        wishes.into_iter().find_map(find)
+    }
+}
+
+/// Whether typing or an arrow key changes the value that `node` has: it is where a text or a
+/// number is written, or a slider.
+fn is_changed_by_keys(node: &Node) -> bool {
+    let kinds = [
+        Kind::Entry,
+        Kind::TextView,
+        Kind::EditableLabel,
+        Kind::SpinButton,
+        Kind::Scale,
+    ];
+    kinds.iter().any(|kind| *node.name() == *kind.css_name())
 }
 
 /// Whether `key` presses what has the focus.
@@ -2382,6 +2497,48 @@ fn held<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<Node> {
     let alive = |node: &&Node| !path_to(&rt.instances, node).is_empty();
     let left = rt.grab_path.iter().rev().find(alive).cloned();
     Some(left.unwrap_or(pressed))
+}
+
+/// What closes the lists that are open over the page, but one that is at `point`.
+fn leave_layers<Msg>(rt: &Runtime<Msg>, point: Option<(f32, f32)>) -> Vec<(Node, Event)> {
+    let layers = rt.layout.layers(&rt.root).into_iter();
+    let left = layers.filter(|layer| {
+        let at = rt.layout.allocation(layer).map(|it| it.border_box);
+        !at.zip(point).is_some_and(|(at, (x, y))| {
+            (at.x..at.right()).contains(&x) && (at.y..at.bottom()).contains(&y)
+        })
+    });
+    left.filter_map(|layer| Some((layer.parent()?, Event::PopupDone)))
+        .collect()
+}
+
+/// Close the list that is open of a widget that the view just applied disabled.
+fn close_disabled_layers<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) {
+    for (node, event) in leave_layers(rt, None) {
+        if !is_insensitive(&node) {
+            continue;
+        }
+        let path = path_to(&rt.instances, &node);
+        let mut cx = Dispatch {
+            styles: &rt.styles,
+            tree: &rt.layout,
+            focus: &mut rt.focus,
+            clipboard,
+            icons,
+            fonts,
+            clock,
+            env: &rt.env,
+            cmds: &mut rt.cmds,
+        };
+        let msgs = deliver(&mut rt.instances, &path, &event, &mut cx);
+        rt.queue.extend(msgs);
+    }
 }
 
 /// End the press on what the view just applied disabled, and the drag it armed:
@@ -2674,7 +2831,19 @@ fn route_surface<Msg: Clone + 'static>(
             // the last motion's, and the target is the grab's while one is
             // held, exactly as the compositor's implicit grab decides it.
             let (x, y) = rt.last_pointer;
-            if let Some((node, local)) = aim(rt, x, y) {
+            let is_first = *pressed && rt.grab.target().is_none();
+            pending.extend(
+                is_first
+                    .then(|| leave_layers(rt, Some((x, y))))
+                    .into_iter()
+                    .flatten(),
+            );
+            // A press beside an open list only closes it, as with a popup
+            // ([`App::with_popups_dismissed_by_press`]): not even its button is
+            // pressed, which would open it again. The right one is not used up.
+            if !pending.is_empty() && *button != crate::window::pointer::BTN_RIGHT {
+                rt.spent_clicks.push(*button);
+            } else if let Some((node, local)) = aim(rt, x, y) {
                 if *pressed {
                     if rt.grab.press(*button, &node) {
                         rt.grab_path = path_to(&rt.instances, &node);
@@ -2765,6 +2934,8 @@ fn route_surface<Msg: Clone + 'static>(
             // Aimed afresh: the list may have changed under a still pointer,
             // and the node last hovered may be gone.
             let (x, y) = rt.last_pointer;
+            // The page is not to go on below an open list.
+            pending.extend(leave_layers(rt, Some((x, y))));
             if rt.pointer_inside
                 && let Some((node, _)) = aim(rt, x, y)
             {
@@ -2845,6 +3016,8 @@ fn route_surface<Msg: Clone + 'static>(
                 pending.push((root.node.clone(), Event::Key(key.clone())));
             }
         }
+        // The user is at another window.
+        InputEvent::KeyboardLeave => pending.extend(leave_layers(rt, None)),
         InputEvent::Configure { size, states } => {
             for instance in &rt.instances {
                 pending.push((
@@ -3080,6 +3253,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
         cancel_disabled_press(rt, fonts, icons, clipboard, clock);
+        close_disabled_layers(rt, fonts, icons, clipboard, clock);
     }
     // It may name what only the new view has.
     if let Some(id) = focus {
@@ -3378,6 +3552,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             pointer_inside: false,
             focused: None,
             window_focus: None,
+            window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
@@ -3436,6 +3611,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // exactly as it would after any other real wakeup, and paints: the
         // window has shown nothing yet, which is reason enough.
         let mut first_iteration = true;
+        let mut is_active = window.is_active();
+        rt.queue
+            .extend(self.active_hook.map(|told| told(is_active)));
         let mut pump = FramePump::default();
         pump.changed();
         let mut shown_geometry = Vec::new();
@@ -3502,8 +3680,19 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             backlog.extend(events);
             while let Some(event) = backlog.pop_front() {
                 let event = &event;
+                if let InputEvent::Configure { states, .. } = event
+                    && states.contains(crate::window::SurfaceStates::ACTIVATED) != is_active
+                {
+                    is_active = !is_active;
+                    rt.queue
+                        .extend(self.active_hook.map(|told| told(is_active)));
+                }
                 if matches!(event, InputEvent::Close) {
-                    rt.quit = true;
+                    let instead = self.close_hook.and_then(|instead| instead(&self.model));
+                    match instead {
+                        Some(msg) if window.stay_open() => rt.queue.push_back(msg),
+                        _ => rt.quit = true,
+                    }
                 }
                 // HiDPI: the output scale is what icons rasterise at.
                 if let InputEvent::ScaleChanged(factor) = event {
@@ -4292,6 +4481,7 @@ mod tests {
             pointer_inside: false,
             focused: None,
             window_focus: None,
+            window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
@@ -4762,6 +4952,71 @@ mod tests {
         };
         assert_eq!(focused("second"), ["second"]);
         assert_eq!(focused("absent"), ["first"]);
+    }
+
+    /// A button that has nothing more to do once it was pressed is off, and Tab goes on from there.
+    // Mutation check: have `navigate` start over from what is disabled.
+    #[test]
+    fn tab_goes_on_from_a_button_that_is_off_now() {
+        use crate::view::builders::{box_, button};
+        use crate::widgets::types::Orientation;
+        use crate::window::keyboard::{KeyEvent, Mods};
+        use xkbcommon::xkb::Keysym;
+        let run = |tab: Keysym| {
+            let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            let tap = |keysym: Keysym| {
+                [true, false].map(|pressed| {
+                    ScriptStep::Event(crate::window::InputEvent::Key(KeyEvent {
+                        keycode: 0,
+                        keysym,
+                        base: keysym,
+                        utf8: None,
+                        mods: Mods::empty(),
+                        consumed: Mods::empty(),
+                        pressed,
+                        repeat: false,
+                        serial: 0,
+                        time_ms: 0,
+                    }))
+                })
+            };
+            let keys = [Keysym::space, Keysym::space, tab, Keysym::space];
+            App::new(
+                false,
+                move |is_done: &mut bool, msg: &'static str| {
+                    sink.borrow_mut().push(msg);
+                    *is_done |= msg == "c";
+                    Cmd::None
+                },
+                |is_done| {
+                    let all = ["a", "b", "c", "d"].map(|it| {
+                        let is_on = it != "c" || !is_done;
+                        button(it).id(it).sensitive(is_on).on_click(it)
+                    });
+                    box_(Orientation::Vertical, all)
+                },
+            )
+            .with_autofocus_id("c")
+            .with_fonts(crate::text::FontDatabase::probe_only())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                Vec::new(),
+            ))
+            .run_offscreen(
+                (200, 240),
+                Rc::new(crate::anim::ManualClock::new()),
+                std::iter::once(ScriptStep::Event(
+                    crate::window::InputEvent::keyboard_enter(0),
+                ))
+                .chain(keys.into_iter().flat_map(tap))
+                .collect(),
+            )
+            .expect("the offscreen loop runs");
+            log.take()
+        };
+        assert_eq!(run(Keysym::Tab), ["c", "d"]);
+        assert_eq!(run(Keysym::ISO_Left_Tab), ["c", "b"]);
     }
 
     /// Tab and Shift+Tab go on from the node that the app tells, and from the focus while it tells

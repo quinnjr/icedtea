@@ -14,7 +14,7 @@ use icedtea_ui::a11y::A11yTree;
 use icedtea_ui::anim::{Clock, ManualClock};
 use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::css::computed::ResolveEnv;
-use icedtea_ui::css::node::Node;
+use icedtea_ui::css::node::{Node, PseudoStates};
 use icedtea_ui::icons::IconTheme;
 use icedtea_ui::layout::{BoxDirection, Container, FixedMeasure, LayoutTree};
 use icedtea_ui::text::FontDatabase;
@@ -400,18 +400,22 @@ fn drop_down_options_are_exposed_with_expanded_state() {
     );
 }
 
+// Mutation check: go by the property, which is only how it starts.
 #[test]
 fn collapsed_drop_down_reports_not_expanded() {
     let mut hx = Harness::new();
     let (_root, instances) = build_all(&mut hx, vec![drop_down()]);
-    let update = A11yTree::new().build_full(&instances, None);
-    let combo = update
-        .nodes
-        .iter()
-        .find(|(_, n)| n.role() == Role::ComboBox)
-        .map(|(_, n)| n.clone())
-        .expect("a ComboBox node");
-    assert_eq!(combo.is_expanded(), Some(false), "Expanded defaults false");
+    let is_expanded = || {
+        let update = A11yTree::new().build_full(&instances, None);
+        let mut nodes = update.nodes.iter();
+        let combo = nodes.find(|(_, n)| n.role() == Role::ComboBox);
+        combo.expect("a ComboBox node").1.is_expanded()
+    };
+    assert_eq!(is_expanded(), Some(false), "Expanded defaults false");
+    // As its controller has it once the user opened it.
+    let button = instances[0].node.child(0).expect("its button");
+    button.set_state(PseudoStates::CHECKED, true);
+    assert_eq!(is_expanded(), Some(true));
 }
 
 #[test]

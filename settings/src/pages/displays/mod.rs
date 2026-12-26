@@ -5,9 +5,9 @@
 //!
 //! Unlike the other pages this one does **not** go through the redb `Config`
 //! working-copy — the compositor persists applied layouts on its side. Edits
-//! accumulate into a per-head [`crate::outputs::HeadEdit`] set; **Test** and
-//! **Apply** ship that set down the protocol, and results (or a lost
-//! connection) come back on the toolkit's `App::on_fd` pump.
+//! accumulate into a per-head [`crate::outputs::HeadEdit`] set; **Apply**
+//! ships that set down the protocol, and results (or a lost connection) come
+//! back on the toolkit's `App::on_fd` pump.
 
 pub mod canvas;
 pub mod controls;
@@ -66,45 +66,36 @@ pub(crate) mod fixtures {
 
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{BoxExt, box_, button, label};
+use icedtea_ui::view::builders::{BoxExt, box_};
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{Msg, SettingsModel};
 use crate::outputs::OutputsMsg;
 use crate::pages::displays::state::{DisplaysState, Wishes};
+use crate::pages::{body, column, text};
 
-/// The whole Displays page.
-///
-/// Either the "output management unavailable" explanation, or the canvas, the
-/// per-head panel and the page's own footer — the GTK page's `unavailable`
-/// label / `content` box pair, now a branch instead of two visibility flags.
+/// The whole Displays page: where the displays are, and what there is to set of the selected one;
+/// or that there is no way to.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
     if !m.outputs_available {
-        return box_(
-            Orientation::Vertical,
-            [label(UNAVAILABLE_TEXT)
-                .id("displays_unavailable")
-                .halign(Align::Center)
-                .valign(Align::Center)],
-        )
-        .id("displays");
+        let why = text(UNAVAILABLE_TEXT).id("displays_unavailable");
+        return body("Displays", [why]).id("displays");
     }
-    box_(
+    let desk = box_(
         Orientation::Vertical,
-        [
-            box_(
-                Orientation::Horizontal,
-                [canvas::view(m), controls::view(m)],
-            )
-            .spacing(12u32)
-            .id("displays_content"),
-            footer(m),
-        ],
+        [canvas::view(m).halign(Align::Center)],
     )
-    .spacing(8u32)
-    .margin(12, 12, 12, 12)
-    .id("displays")
+    .halign(Align::Fill)
+    .id("displays_desk");
+    let how = text("Drag a screen to where it stands on your desk. Click one to change it.");
+    let arrangement = column([
+        text("Arrangement").class("card-title"),
+        desk,
+        how.class("note"),
+    ])
+    .spacing(8);
+    body("Displays", [arrangement, controls::view(m)]).id("displays")
 }
 
 /// Shown instead of the page when there is no compositor to talk to.
@@ -112,32 +103,14 @@ pub const UNAVAILABLE_TEXT: &str =
     "output management unavailable \u{2014} is the icedtea compositor running?";
 /// A hotplug discarded unapplied edits.
 pub const STATUS_DROPPED: &str = "Displays changed \u{2014} pending edits discarded";
-/// A preview was accepted.
-pub const STATUS_TEST_OK: &str = "Test succeeded";
-/// A preview was rejected.
-pub const STATUS_TEST_REJECTED: &str = "Test rejected by the compositor";
-/// A real apply landed.
+/// An Apply landed.
 pub const STATUS_APPLIED: &str = "Applied";
-/// A real apply was rejected.
+/// An Apply was rejected.
 pub const STATUS_REJECTED: &str = "Configuration rejected by the compositor";
 /// The compositor superseded the request.
 pub const STATUS_SUPERSEDED: &str = "Configuration superseded \u{2014} re-reading";
-/// A preview is in flight.
-pub const STATUS_TESTING: &str = "Testing\u{2026}";
-/// A real apply is in flight.
+/// An Apply is in flight.
 pub const STATUS_APPLYING: &str = "Applying\u{2026}";
-/// Shown in place of an empty `displays_status`: nothing has happened yet,
-/// but the label must still say something.
-///
-/// The page keeps an empty status label out of the tree on purpose: idle
-/// reads as "Ready" rather than blank. The original reason — that `hexpand`
-/// was inert for a plain `Container::Box` child, so an empty label measured
-/// zero-width and never painted — no longer holds, since the alignment and
-/// expansion props are honored on plain children now. The product choice
-/// stands on its own: an empty label paints no glyphs whatever width it is
-/// given, and "Ready" is the honest idle status anyway.
-pub const STATUS_READY: &str = "Ready";
-
 /// Recompute and publish the canvas view for the current edits.
 ///
 /// The GTK page did this from inside the draw callback; an Elm paint callback
@@ -156,29 +129,25 @@ pub fn republish_view(st: &mut DisplaysState) {
     );
 }
 
-/// Clear an outstanding Test/Apply latch. Returns what was to be applied.
+/// Clear an outstanding Apply latch. Returns what was to be applied.
 fn end_request(m: &mut SettingsModel) -> Option<Wishes> {
     m.displays_in_flight = false;
     m.displays.submitted.take()
 }
 
-/// Latch a Test/Apply of the current edits, which was sent.
-fn begin_request(m: &mut SettingsModel, is_test: bool) {
+/// Latch an Apply of the current edits, which was sent.
+fn begin_request(m: &mut SettingsModel) {
     m.displays_in_flight = true;
-    m.displays.submitted = (!is_test).then(|| m.displays.wishes.clone());
-    m.displays_status = if is_test {
-        STATUS_TESTING.to_string()
-    } else {
-        STATUS_APPLYING.to_string()
-    };
+    m.displays.submitted = Some(m.displays.wishes.clone());
+    m.displays_status = STATUS_APPLYING.to_string();
 }
 
-/// Submit the current edit set as a preview (`is_test`) or a real apply.
+/// Submit the current edit set.
 ///
 /// Runs on the loop thread, inside `update`: this is a wayland request build
 /// plus a flush, not a blocking D-Bus round trip, and its synchronous error is
 /// the only thing that can keep the in-flight latch honest (plan P4-D8).
-pub fn submit(m: &mut SettingsModel, is_test: bool) {
+pub fn submit(m: &mut SettingsModel) {
     if m.displays_in_flight {
         return;
     }
@@ -188,20 +157,9 @@ pub fn submit(m: &mut SettingsModel, is_test: bool) {
         return;
     };
     let edits = state::request(&m.displays);
-    let result = if is_test {
-        pump.test_configuration(&edits)
-    } else {
-        pump.build_and_send_configuration(&edits)
-    };
-    match result {
-        Ok(()) => begin_request(m, is_test),
-        Err(err) => {
-            m.displays_status = if is_test {
-                format!("Test failed: {err}")
-            } else {
-                format!("Apply failed: {err}")
-            };
-        }
+    match pump.build_and_send_configuration(&edits) {
+        Ok(()) => begin_request(m),
+        Err(err) => m.displays_status = format!("Apply failed: {err}"),
     }
 }
 
@@ -215,71 +173,48 @@ pub fn revert(m: &mut SettingsModel) {
     clear_status(m);
 }
 
-/// Have the page idle, unless a Test or an Apply is under way.
-fn clear_status(m: &mut SettingsModel) {
+/// Whether `status` says that what was asked for is done.
+#[must_use]
+pub fn is_success(status: &str) -> bool {
+    status == STATUS_APPLIED
+}
+
+/// Whether `status` says that it is not, and is not to be.
+#[must_use]
+pub(crate) fn is_failure(status: &str) -> bool {
+    let is_under_way = status == STATUS_APPLYING;
+    !status.is_empty() && !is_success(status) && !is_under_way
+}
+
+/// Say no more what has only to be read, and leaves nothing to do.
+pub(crate) fn forget_news(m: &mut SettingsModel) {
+    if is_success(&m.displays_status) || m.displays_status == STATUS_DROPPED {
+        m.displays_status.clear();
+    }
+}
+
+/// Have the page idle, unless an Apply is under way.
+pub(crate) fn clear_status(m: &mut SettingsModel) {
     if !m.displays_in_flight {
         m.displays_status = String::new();
     }
 }
 
-/// The page's own footer: status, Test, Revert, Apply.
-///
-/// The shared model footer never touches Displays — this page does not go
-/// through the redb working copy at all, the compositor persists applied
-/// layouts on its side.
-///
-/// Apply is held insensitive while a request is outstanding so a
-/// `HeadsChanged`-driven repaint cannot re-enable it under one (state.rs
-/// finding #15); Test is held for the same reason.
-///
-/// The action cluster leads and the status label takes the remaining width
-/// (`hexpand`). `displays_status` changes at runtime (`on_outputs`, `submit`),
-/// so a leading status label would move Test/Revert/Apply whenever its text
-/// changed — the same invariant `settings/src/app.rs::footer` pins for the
-/// shared footer. Leading the cluster keeps the buttons' hit targets fixed
-/// whatever the status says.
+/// Whether there is something to apply that can be.
 #[must_use]
-pub fn footer(m: &SettingsModel) -> View<Msg> {
-    let dirty = state::is_edited(&m.displays);
-    let busy = m.displays_in_flight;
-    let live = m.outputs_available;
-    let status = if m.displays_status.is_empty() {
-        STATUS_READY
-    } else {
-        m.displays_status.as_str()
-    };
-    box_(
-        Orientation::Horizontal,
-        [
-            button("Test")
-                .id("displays_test")
-                .sensitive(live && !busy)
-                .on_click(Msg::DisplaysTest),
-            button("Revert")
-                .id("displays_revert")
-                .sensitive(live && dirty)
-                .on_click(Msg::DisplaysRevert),
-            button("Apply")
-                .id("displays_apply")
-                .sensitive(live && dirty && !busy)
-                .on_click(Msg::DisplaysApply),
-            label(status)
-                .id("displays_status")
-                .hexpand(true)
-                .halign(Align::Start),
-        ],
-    )
-    .spacing(8u32)
-    .id("displays_footer")
+pub fn can_apply(m: &SettingsModel) -> bool {
+    can_revert(m) && !m.displays_in_flight
+}
+
+/// Whether there is something that the user has set and that is neither applied nor sent.
+#[must_use]
+pub fn can_revert(m: &SettingsModel) -> bool {
+    m.outputs_available && state::is_edited(&m.displays)
 }
 
 /// Fold one `zwlr_output_management_v1` message into the model.
 ///
 /// The arm-for-arm equivalent of the glib source's `match` in the GTK page.
-/// Which kind of request a reply answers rides on the reply itself as
-/// `is_test`, never on `displays_in_flight` — an overlapped Test/Apply pair
-/// can never have one reply read with the other's meaning.
-///
 /// This does not decide `Cmd`: the caller (`app::update`'s `Msg::Outputs`
 /// arm) still issues `Cmd::Unwatch` for `Disconnected` — retiring the dead
 /// fd's watch is a loop-level concern `on_outputs` (which only ever touches
@@ -293,58 +228,52 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             controls::repopulate(st);
             republish_view(st);
             // A `HeadsChanged` is NOT a terminal reply for an outstanding
-            // Test/Apply: the compositor still owes a
+            // Apply: the compositor still owes a
             // Succeeded/Failed/Cancelled, and clearing the latch here would let
             // a second request overlap the first (state.rs finding #15).
             if is_dropped {
                 m.displays_status = STATUS_DROPPED.to_string();
-            } else {
+            } else if !is_success(&m.displays_status) {
+                // It comes of the Apply, right after the reply to that.
                 clear_status(m);
             }
         }
-        OutputsMsg::ApplySucceeded { is_test } => {
-            let applied = end_request(m);
-            if *is_test {
-                // A preview succeeded: keep the edits, and Apply, live.
-                m.displays_status = STATUS_TEST_OK.to_string();
-            } else {
-                if let Some(applied) = applied {
-                    m.displays.drag = None;
-                    state::accept(&mut m.displays, &applied);
-                }
-                m.displays_status = STATUS_APPLIED.to_string();
+        OutputsMsg::ApplySucceeded => {
+            if let Some(applied) = end_request(m) {
+                m.displays.drag = None;
+                state::accept(&mut m.displays, &applied);
             }
+            m.displays_status = STATUS_APPLIED.to_string();
+            m.displays_unsettled = true;
         }
-        OutputsMsg::ApplyFailed { is_test } => {
+        OutputsMsg::ApplyFailed => {
             let refused = end_request(m);
-            if *is_test {
-                // A preview was rejected: leave the edits intact to adjust.
-                m.displays_status = STATUS_TEST_REJECTED.to_string();
-            } else {
-                let st = &mut m.displays;
-                if let Some(refused) = refused {
-                    st.drag = None;
-                    state::refuse(st, &refused);
-                }
-                controls::repopulate(st);
-                republish_view(st);
-                m.displays_status = STATUS_REJECTED.to_string();
+            let st = &mut m.displays;
+            if let Some(refused) = refused {
+                st.drag = None;
+                state::refuse(st, &refused);
             }
+            controls::repopulate(st);
+            republish_view(st);
+            m.displays_status = STATUS_REJECTED.to_string();
         }
         OutputsMsg::NotApplied(heads) => {
             // Not the end of a request: that was the `ApplySucceeded` before it.
+            m.displays_unsettled = false;
             let st = &mut m.displays;
             state::follow(st, heads);
             controls::repopulate(st);
             republish_view(st);
             m.displays_status = STATUS_REJECTED.to_string();
         }
+        OutputsMsg::Settled => m.displays_unsettled = false,
         OutputsMsg::ApplyCancelled => {
             end_request(m);
             m.displays_status = STATUS_SUPERSEDED.to_string();
         }
         OutputsMsg::ManagerUnavailable | OutputsMsg::Disconnected => {
             end_request(m);
+            m.displays_unsettled = false;
             m.outputs_available = false;
             m.displays_status = String::new();
         }
@@ -382,31 +311,52 @@ mod tests {
         m
     }
 
-    /// Contract §2.8's named unit test.
-    ///
-    /// Mutation check: have the `ApplySucceeded` arm read
-    /// `m.displays_in_flight` to decide whether it was a test, instead of the
-    /// reply's own `is_test`; the second assertion fails. Restore.
+    /// The compositor tells of the displays as they are right after it says that they are set.
+    /// That it did is to be read all the same, for as long as the bar says such things.
+    // Mutation checks: clear the text with the displays; keep whatever else there was.
     #[test]
-    fn an_apply_reply_clears_in_flight_by_its_own_is_test_tag() {
+    fn applied_is_said_though_the_displays_have_changed() {
         let mut m = dirty_model();
-        begin_request(&mut m, true);
-        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: true });
-        assert!(!m.displays_in_flight, "a terminal reply clears the latch");
-        assert_eq!(m.displays_status, STATUS_TEST_OK);
-        assert!(
-            state::is_edited(&m.displays),
-            "a preview keeps the edits live to commit"
-        );
-
-        begin_request(&mut m, false);
-        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
-        assert!(!m.displays_in_flight);
+        m.displays_in_flight = true;
+        m.displays.submitted = Some(m.displays.wishes.clone());
+        let heads = m.displays.heads.clone();
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded);
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.clone()));
         assert_eq!(m.displays_status, STATUS_APPLIED);
-        assert!(
-            !state::is_edited(&m.displays),
-            "a real apply leaves nothing to apply"
-        );
+        on_outputs(&mut m, &OutputsMsg::ApplyCancelled);
+        assert_eq!(m.displays_status, STATUS_SUPERSEDED);
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads));
+        assert_eq!(m.displays_status, "", "they are read again");
+    }
+
+    /// Mutation check: leave the latch in `end_request`; the first assertion fails. Restore.
+    #[test]
+    fn an_apply_reply_ends_what_is_in_flight() {
+        let mut m = dirty_model();
+        begin_request(&mut m);
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded);
+        assert!(!m.displays_in_flight, "a terminal reply clears the latch");
+        assert_eq!(m.displays_status, STATUS_APPLIED);
+        assert!(!state::is_edited(&m.displays), "it leaves nothing to apply");
+    }
+
+    /// What is changed while an Apply is under way is still to be applied, and the bar says so
+    /// after the answer.
+    // Mutation check: have `SettingsModel::settle` not forget what went well.
+    #[test]
+    fn a_late_applied_does_not_cover_what_is_changed_since() {
+        let mut m = dirty_model();
+        begin_request(&mut m);
+        state::place(&mut m.displays, 0, (100, 0));
+        let heads = m.displays.heads.clone();
+        let tell = |m: &mut _, msg| {
+            crate::app::update(m, Msg::Outputs(std::sync::Arc::new(msg)));
+        };
+        tell(&mut m, OutputsMsg::ApplySucceeded);
+        assert!(can_revert(&m));
+        assert_eq!(crate::app::bar_text(&m), crate::app::UNSAVED);
+        tell(&mut m, OutputsMsg::HeadsChanged(heads));
+        assert_eq!(crate::app::bar_text(&m), crate::app::UNSAVED);
     }
 
     /// The only display that is on cannot be switched off, and the page says why. What the
@@ -438,27 +388,22 @@ mod tests {
         assert!(can_switch(&m));
         controls::set_enabled(&mut m.displays, false);
         assert!(!edits(&m.displays)[0].enabled);
-        begin_request(&mut m, false);
-        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
+        begin_request(&mut m);
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded);
         assert_eq!(m.displays_status, STATUS_APPLIED);
         on_outputs(&mut m, &OutputsMsg::NotApplied(heads));
         assert_eq!(m.displays_status, STATUS_REJECTED);
         assert!(edits(&m.displays)[0].enabled && !state::is_edited(&m.displays));
     }
 
-    /// Mutation check: make the `ApplyFailed { is_test: true }` arm reset the
-    /// edits like the `false` arm; the retained-position assertion fails.
-    /// Restore.
+    /// Mutation check: do not `refuse` in the `ApplyFailed` arm; the position is still the one
+    /// that was asked for. Restore.
     #[test]
-    fn a_rejected_test_keeps_the_edits_and_a_rejected_apply_resets_them() {
+    fn a_rejected_apply_resets_the_edits() {
         let mut m = dirty_model();
-        m.displays_in_flight = true;
-        on_outputs(&mut m, &OutputsMsg::ApplyFailed { is_test: true });
         assert_eq!(edits(&m.displays)[0].position, Some((640, 480)));
-        assert_eq!(m.displays_status, STATUS_TEST_REJECTED);
-
-        begin_request(&mut m, false);
-        on_outputs(&mut m, &OutputsMsg::ApplyFailed { is_test: false });
+        begin_request(&mut m);
+        on_outputs(&mut m, &OutputsMsg::ApplyFailed);
         assert_eq!(
             edits(&m.displays)[0].position,
             Some((0, 0)),
@@ -559,9 +504,7 @@ mod tests {
     fn a_submit_without_a_pump_never_latches() {
         let mut m = dirty_model();
         assert!(m.outputs.is_none(), "the test model has no pump");
-        submit(&mut m, true);
-        assert!(!m.displays_in_flight);
-        submit(&mut m, false);
+        submit(&mut m);
         assert!(!m.displays_in_flight);
     }
 
@@ -573,10 +516,10 @@ mod tests {
     fn a_submit_while_one_is_outstanding_is_refused() {
         let mut m = dirty_model();
         m.displays_in_flight = true;
-        m.displays_status = STATUS_TESTING.to_string();
-        submit(&mut m, false);
+        m.displays_status = STATUS_APPLYING.to_string();
+        submit(&mut m);
         assert_eq!(
-            m.displays_status, STATUS_TESTING,
+            m.displays_status, STATUS_APPLYING,
             "the outstanding request's status survives"
         );
     }
@@ -616,15 +559,14 @@ mod tests {
                 |m| {
                     let heads = m.displays.heads.clone();
                     on_outputs(m, &OutputsMsg::HeadsChanged(heads));
-                    on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: true });
                 },
                 (1920, 1000),
             ),
             (
                 "applied",
                 |m| {
-                    begin_request(m, false);
-                    on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false });
+                    begin_request(m);
+                    on_outputs(m, &OutputsMsg::ApplySucceeded);
                 },
                 (1920, 0),
             ),
@@ -1197,7 +1139,7 @@ mod tests {
                 assert_eq!(st.wishes, was.page.wishes, "a click sets nothing");
             }
             Do::Apply if was.sent.is_none() => {
-                begin_request(m, false);
+                begin_request(m);
                 world.sent = Some(Some(before.map(|(edit, _)| edit).to_vec()));
                 world.log.push(Happened::Sent);
             }
@@ -1210,7 +1152,7 @@ mod tests {
                         *head = state::applied_to(head, edit);
                     }
                     world.origin = origin(&world.live);
-                    on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false });
+                    on_outputs(m, &OutputsMsg::ApplySucceeded);
                     world.log.push(Happened::Answered(true));
                     world.page = m.displays.clone();
                     world.in_flight = false;
@@ -1218,7 +1160,7 @@ mod tests {
                     world.tell(m, world.live.clone());
                 }
                 Some(_) => {
-                    on_outputs(m, &OutputsMsg::ApplyFailed { is_test: false });
+                    on_outputs(m, &OutputsMsg::ApplyFailed);
                     world.log.push(Happened::Answered(false));
                     world
                         .log
@@ -1391,13 +1333,9 @@ mod tests {
             (edit.enabled || was.enabled) && reads(edit) != reads(was)
         });
         assert_eq!(state::is_edited(&world.page), is_edited, "{how}: {sets:?}");
-        let is_on = |button: &View<Msg>| {
-            use icedtea_ui::view::PropName;
-            button.props.bool(PropName::Sensitive, true)
-        };
-        let on: Vec<bool> = footer(m).children[..3].iter().map(is_on).collect();
+        let on = [can_revert(m), can_apply(m)];
         let is_free = !m.displays_in_flight;
-        assert_eq!(on, [is_free, is_edited, is_edited && is_free], "{how}");
+        assert_eq!(on, [is_edited, is_edited && is_free], "{how}");
         assert_eq!(m.displays_in_flight, world.sent.is_some(), "{how}");
         assert!(is_free || m.displays_status == STATUS_APPLYING, "{how}");
     }
@@ -1794,7 +1732,7 @@ mod tests {
     /// no `ids_of` (reconciliation, matching `pages::displays::controls`'s
     /// own `view_ids`: contract §4.4's id is `PropName::Id` on `Props`, and
     /// `View`'s `children` is a plain public field) — this walks the raw,
-    /// unbuilt tree `footer` returns directly.
+    /// unbuilt tree `view` returns directly.
     fn view_ids(v: &icedtea_ui::view::View<crate::app::Msg>) -> Vec<String> {
         fn walk(v: &icedtea_ui::view::View<crate::app::Msg>, out: &mut Vec<String>) {
             if let Some(id) = v.props.str(icedtea_ui::view::PropName::Id) {
@@ -1807,26 +1745,6 @@ mod tests {
         let mut out = Vec::new();
         walk(v, &mut out);
         out
-    }
-
-    /// Mutation check: drop `.sensitive(...)` from the Apply button; the
-    /// footer's id set is unchanged but the interaction gate in Task 11 fails.
-    /// Assert the ids here so a rename is caught early.
-    #[test]
-    fn the_footer_ids_are_the_contract_ids() {
-        let m = dirty_model();
-        let ids = view_ids(&footer(&m));
-        for id in [
-            "displays_status",
-            "displays_test",
-            "displays_revert",
-            "displays_apply",
-        ] {
-            assert!(
-                ids.iter().any(|got| got == id),
-                "missing id {id}; got {ids:?}"
-            );
-        }
     }
 
     /// Mutation check: return the content branch unconditionally from `view`;
@@ -1846,7 +1764,7 @@ mod tests {
     /// Mutation check: drop `controls::view(m)` from the content branch; the
     /// `displays_enabled` id disappears and this fails. Restore.
     #[test]
-    fn an_available_page_shows_canvas_controls_and_footer() {
+    fn an_available_page_shows_canvas_and_controls() {
         let mut m = dirty_model();
         m.outputs_available = true;
         let ids = view_ids(&view(&m));
@@ -1857,11 +1775,6 @@ mod tests {
             "displays_refresh",
             "displays_scale",
             "displays_transform",
-            "displays_position",
-            "displays_status",
-            "displays_test",
-            "displays_revert",
-            "displays_apply",
         ] {
             assert!(
                 ids.iter().any(|got| got == id),

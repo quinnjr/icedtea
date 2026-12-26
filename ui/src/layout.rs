@@ -33,7 +33,7 @@ use crate::css::registry::Prop;
 use crate::css::value::{Keyword, Value};
 
 /// An axis-aligned box in absolute, tree-origin coordinates.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
 pub struct Rect {
     /// Left edge.
     pub x: f32,
@@ -336,6 +336,13 @@ struct ViewportState {
     offset: (f32, f32),
 }
 
+/// What is over the page: see [`LayoutTree::set_layer`].
+struct Layer {
+    anchor: Node,
+    /// The upper left corner, on the surface.
+    at: (f32, f32),
+}
+
 /// Whether `node` is one of the subnodes a `scrolledwindow` draws itself
 /// (bars, junction, overshoot glow) rather than its application child.
 #[must_use]
@@ -508,6 +515,10 @@ pub struct LayoutTree {
     viewports: HashMap<taffy::NodeId, ViewportState>,
     /// The reverse of [`ViewportState::frame`].
     frames: HashMap<taffy::NodeId, taffy::NodeId>,
+    /// What is laid out over the page: see [`LayoutTree::set_layer`].
+    layers: HashMap<taffy::NodeId, Layer>,
+    /// How large the surface is, as far as that is known.
+    surface: (Option<f32>, Option<f32>),
     /// `(root.tree_id(), root.generation())` as of the last successful
     /// [`sync`](Self::sync). Keyed on both, the same ABA fix as
     /// `css::select::MatchCx`: a generation counter alone can collide across
@@ -538,6 +549,8 @@ impl LayoutTree {
             root: None,
             viewports: HashMap::new(),
             frames: HashMap::new(),
+            layers: HashMap::new(),
+            surface: (None, None),
             synced_generation: None,
             env: ResolveEnv::default(),
             root_width_capped: false,
@@ -584,6 +597,7 @@ impl LayoutTree {
             .collect();
         for (key, id) in stale {
             self.ids.remove(&key);
+            self.layers.remove(&id);
             self.tree.remove(id)?;
             if let Some(viewport) = self.viewports.remove(&id) {
                 self.frames.remove(&viewport.frame);
@@ -643,6 +657,9 @@ impl LayoutTree {
         id: taffy::NodeId,
         children: &[(taffy::NodeId, bool)],
     ) -> Result<(), LayoutError> {
+        // A layer takes no room among them.
+        let is_in_flow = |(child, _): &&(taffy::NodeId, bool)| !self.layers.contains_key(child);
+        let children: Vec<_> = children.iter().filter(is_in_flow).copied().collect();
         let frame = self.viewports.get(&id).map(|viewport| viewport.frame);
         let direct: Vec<taffy::NodeId> = match frame {
             Some(frame) => std::iter::once(frame)
@@ -662,6 +679,127 @@ impl LayoutTree {
             if self.tree.children(frame)? != content {
                 self.tree.set_children(frame, &content)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Have `node` be over the page, outside of what its parent lays out, clips and scrolls:
+    /// right below `anchor` and from its left edge on, at least as wide, and within the surface.
+    /// It is above the anchor if it has no room below and more there; what scrolls in it is as
+    /// much lower as that takes.
+    ///
+    /// It stays where it is in the tree of the nodes, for its style and its events.
+    pub fn set_layer(&mut self, node: &Node, anchor: &Node) {
+        let Some(&id) = self.ids.get(&node.opaque()) else {
+            tracing::debug!(node = %node.name(), "set_layer on an unsynced node");
+            return;
+        };
+        let anchor = anchor.clone();
+        let at = (0.0, 0.0);
+        if self.layers.insert(id, Layer { anchor, at }).is_some() {
+            return;
+        }
+        if let Some(parent) = self.tree.parent(id)
+            && let Err(err) = self.tree.remove_child(parent, id)
+        {
+            tracing::debug!(node = %node.name(), %err, "taffy rejected a layer");
+        }
+    }
+
+    /// Whether `node` is a [layer](Self::set_layer).
+    #[must_use]
+    pub fn is_layer(&self, node: &Node) -> bool {
+        let id = self.ids.get(&node.opaque());
+        id.is_some_and(|id| self.layers.contains_key(id))
+    }
+
+    /// The [layers](Self::set_layer) below `root` that are shown, the topmost last.
+    #[must_use]
+    pub fn layers(&self, root: &Node) -> Vec<Node> {
+        let mut shown: Vec<(u64, Node)> = self
+            .layers
+            .keys()
+            .filter_map(|id| {
+                Some((
+                    u64::from(*id),
+                    self.tree.get_node_context(*id)?.node.clone(),
+                ))
+            })
+            .filter(|(_, node)| root.is_ancestor_of(node) && self.is_displayed(node))
+            .filter(|(_, node)| node.ancestors().all(|around| self.is_displayed(&around)))
+            .collect();
+        shown.sort_by_key(|(id, _)| *id);
+        shown.into_iter().map(|(_, node)| node).collect()
+    }
+
+    /// The size of the surface that the root is laid out for, which is where the
+    /// [layers](Self::set_layer) have to be.
+    pub fn set_surface(&mut self, size: (Option<f32>, Option<f32>)) {
+        self.surface = size;
+    }
+
+    /// Lay a layer out, and put it where it belongs. One that is not shown is where it would begin.
+    fn place_layer(
+        &mut self,
+        id: taffy::NodeId,
+        measure: &mut dyn Measure,
+    ) -> Result<(), LayoutError> {
+        let anchor = self.layers.get(&id).map(|layer| &layer.anchor);
+        let Some(anchor) = anchor.and_then(|node| self.allocation(node)) else {
+            return Ok(());
+        };
+        let anchor = anchor.border_box;
+        let as_it_likes = Size {
+            width: taffy::AvailableSpace::MaxContent,
+            height: taffy::AvailableSpace::MaxContent,
+        };
+        let ctx = self.tree.get_node_context(id);
+        if ctx.is_none_or(|ctx| !ctx.displayed) {
+            if let Some(layer) = self.layers.get_mut(&id) {
+                layer.at = (anchor.x, anchor.bottom());
+            }
+            return self.lay_out(id, as_it_likes, measure);
+        }
+        let (width, height) = self.surface;
+        let own = self.tree.style(id)?.clone();
+        let mut style = own.clone();
+        style.box_sizing = taffy::style::BoxSizing::BorderBox;
+        style.margin = taffy::geometry::Rect::length(0.0);
+        style.min_size.width = length(width.map_or(anchor.width, |w| anchor.width.min(w)));
+        if let Some(width) = width {
+            style.max_size.width = length(width);
+        }
+        self.tree.set_style(id, style)?;
+        self.lay_out(id, as_it_likes, measure)?;
+
+        let below = height.map_or(f32::INFINITY, |h| (h - anchor.bottom()).max(0.0));
+        let above = anchor.y.max(0.0);
+        let is_above = self.tree.layout(id)?.size.height > below && above > below;
+        let excess = self.tree.layout(id)?.size.height - if is_above { above } else { below };
+        let is_inside = |viewport: &taffy::NodeId| {
+            std::iter::successors(Some(*viewport), |at| self.tree.parent(*at)).any(|at| at == id)
+        };
+        let scrolls = self.viewports.keys().copied().find(is_inside);
+        if let Some(scrolls) = scrolls.filter(|_| excess > 0.0) {
+            let full = self.tree.style(scrolls)?.clone();
+            let mut less = full.clone();
+            let height = self.tree.layout(scrolls)?.size.height - excess;
+            less.max_size.height = length(height.max(0.0));
+            self.tree.set_style(scrolls, less)?;
+            self.lay_out(id, as_it_likes, measure)?;
+            self.tree.set_style(scrolls, full)?;
+        }
+        self.tree.set_style(id, own)?;
+
+        let size = self.tree.layout(id)?.size;
+        let x = width.map_or(anchor.x, |w| anchor.x.min(w - size.width).max(0.0));
+        let y = if is_above {
+            anchor.y - size.height
+        } else {
+            anchor.bottom()
+        };
+        if let Some(layer) = self.layers.get_mut(&id) {
+            layer.at = (x, y);
         }
         Ok(())
     }
@@ -898,7 +1036,8 @@ impl LayoutTree {
             }
             cursor = parent;
         }
-        Some((x, y))
+        let (left, top) = self.layers.get(&cursor).map_or((0.0, 0.0), |it| it.at);
+        Some((x + left, y + top))
     }
 
     /// The margins (top, right, bottom, left) inside `id`'s taffy box, see
@@ -1630,8 +1769,24 @@ impl LayoutTree {
         for &id in self.ids.values() {
             self.tree.mark_dirty(id)?;
         }
+        self.lay_out(root_id, available, measure)?;
+        self.settle_offsets();
+        for layer in self.layers.keys().copied().collect::<Vec<_>>() {
+            self.place_layer(layer, measure)?;
+        }
+        self.settle_offsets();
+        Ok(())
+    }
+
+    /// Lay out what is below `id`, which has no parent.
+    fn lay_out(
+        &mut self,
+        id: taffy::NodeId,
+        available: taffy::Size<taffy::AvailableSpace>,
+        measure: &mut dyn Measure,
+    ) -> Result<(), LayoutError> {
         self.tree
-            .compute_layout_with_measure(root_id, available, |inputs, _id, ctx, style| {
+            .compute_layout_with_measure(id, available, |inputs, _id, ctx, style| {
                 taffy::compute_leaf_layout(
                     inputs,
                     style,
@@ -1647,6 +1802,11 @@ impl LayoutTree {
                     },
                 )
             })?;
+        Ok(())
+    }
+
+    /// Have each viewport scrolled no further than its content goes.
+    fn settle_offsets(&mut self) {
         let offsets: Vec<(taffy::NodeId, (f32, f32))> = self
             .viewports
             .iter()
@@ -1668,7 +1828,6 @@ impl LayoutTree {
                 viewport.offset = offset;
             }
         }
-        Ok(())
     }
 
     /// `node`'s allocation in absolute, tree-origin coordinates, with every

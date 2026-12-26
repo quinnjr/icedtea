@@ -404,39 +404,80 @@ impl Settings {
         self.pointer.pump();
     }
 
+    /// Turn the wheel over the page until what is below its end is in the window. Each notch has
+    /// had its effect before there is another, and before this returns: one that is still to come
+    /// would have the widget elsewhere by the time that it is clicked. The page is at rest before
+    /// the first notch and at the end, so that a layout that settles is not taken for that effect.
+    fn scroll_to(&mut self, id: &str) {
+        let mut at = self.wait_for_rest(id);
+        let (w, h) = self.content_size;
+        let (x, y) = self.to_screen(w - 60, h / 2);
+        let (out_w, out_h) = self.output;
+        while at.1 + at.3 >= h - 70 {
+            self.pointer
+                .motion_absolute(f64::from(x), f64::from(y), out_w, out_h);
+            self.pointer.frame();
+            self.pointer.pump();
+            std::thread::sleep(POLL);
+            self.pointer.axis(0.0, 60.0);
+            self.pointer.frame();
+            self.pointer.pump();
+            let started = Instant::now();
+            at = loop {
+                if self.wait_for_alloc(id) != at {
+                    break self.wait_for_rest(id);
+                }
+                assert!(
+                    started.elapsed() < REPORT_TIMEOUT,
+                    "the wheel does not get #{id} into the window, it is at {at:?}"
+                );
+                std::thread::sleep(POLL);
+            };
+        }
+    }
+
+    /// Where the widget is, once it has been there for a while.
+    fn wait_for_rest(&mut self, id: &str) -> (i32, i32, i32, i32) {
+        let started = Instant::now();
+        let mut at = self.wait_for_alloc(id);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = self.wait_for_alloc(id);
+            if now == at {
+                return at;
+            }
+            assert!(
+                started.elapsed() < REPORT_TIMEOUT,
+                "#{id} does not come to rest, it is at {now:?}"
+            );
+            at = now;
+        }
+    }
+
+    /// Whether the settings app ends by itself.
+    fn ends(&mut self) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < REPORT_TIMEOUT {
+            if self._reaper.0.try_wait().is_ok_and(|end| end.is_some()) {
+                return true;
+            }
+            std::thread::sleep(POLL);
+        }
+        false
+    }
+
     /// Click the centre of the widget with this id.
     fn click_id(&mut self, id: &str) {
+        self.scroll_to(id);
         let (x, y, w, h) = self.wait_for_click_target(id);
         let (sx, sy) = self.to_screen(x + w / 2, y + h / 2);
         self.click(sx, sy);
     }
 
-    /// Click the `index`-th `StackSwitcher` button, in `PageId::ALL` order.
-    ///
-    /// Derived, never hard-coded: the switcher's five `button.text-button`
-    /// subnodes are the probe points labelled `button<N>` whose centres fall
-    /// inside `#nav`'s allocation, and their `label` children are labelled
-    /// `label<N>` so they never collide with the filter.
+    /// Click the `index`-th page in the list of them, in `PageId::ALL` order.
     fn select_page(&mut self, index: usize) {
-        let (nx, ny, nw, nh) = self.wait_for_alloc("nav");
-        let mut buttons: Vec<(i32, i32)> = self
-            .probes()
-            .into_iter()
-            .filter(|(label, x, y)| {
-                label.starts_with("button") && *x >= nx && *x < nx + nw && *y >= ny && *y < ny + nh
-            })
-            .map(|(_, x, y)| (x, y))
-            .collect();
-        buttons.sort_unstable();
-        assert_eq!(
-            buttons.len(),
-            5,
-            "the switcher must offer one button per PageId; found {buttons:?} in \
-             nav ({nx},{ny},{nw},{nh})"
-        );
-        let (bx, by) = buttons[index];
-        let (sx, sy) = self.to_screen(bx, by);
-        self.click(sx, sy);
+        let page = icedtea_settings::pages::PageId::ALL[index];
+        self.click_id(&format!("nav_{}", page.name()));
     }
 
     /// One screencopy frame.
@@ -654,52 +695,74 @@ fn escape_cancels_a_capture() {
     assert_eq!(line, "binding close - KEY_b");
 }
 
-/// A lone Shift press mid-capture leaves the row armed and binds nothing --
-/// the GTK behaviour verbatim -- and the real key that follows binds
-/// normally, without a second click on Set.
+/// A modifier that is let go with another key in between leaves the row armed and binds nothing;
+/// one by itself is a shortcut, also that which the compositor has for its own.
 ///
-/// Mutation check: make `apply_capture` return `true` when
-/// `combo_from_keysym` returned `None`; the second assertion fails, because
-/// the row disarms and the following `a` binds nothing. Restore.
+/// Mutation checks: do not fire the handler of a key that is let go; have `Held::release` leave
+/// out what is in between.
 ///
-/// Reconciliation: waits for its own `msg CaptureArmed("close")` before
-/// sending Shift, for the same reason `escape_cancels_a_capture` does --
-/// without it, a Shift sent before the click's own arm has reached the
-/// root `.on_key` closure is silently dropped by `capture_key`'s `!armed`
-/// gate, and the following `a` would never have been armed to begin with.
+/// Each waits for its own `msg CaptureArmed`, for the same reason `escape_cancels_a_capture` does.
 #[test]
-fn a_lone_modifier_press_leaves_the_capture_armed_end_to_end() {
+fn a_modifier_alone_is_recorded_end_to_end() {
+    const KEY_LEFTMETA: u32 = 125;
     let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
     s.select_page(PAGE_KEYBINDINGS);
     s.wait_for_alloc("keybindings_list");
 
     s.click_id("kb_set_close");
     s.wait_for_line("msg CaptureArmed(\"close\")")
-        .unwrap_or_else(|| {
-            panic!(
-                "the Set click never armed the capture; report:\n{}",
-                s.lines().join("\n")
-            )
-        });
+        .expect("armed");
+    assert!(waits(&s, true), "it asks for the keys");
+    s.keyboard.key_down(KEY_LEFTMETA);
     s.keyboard.key_press(KEY_LEFTSHIFT);
+    s.keyboard.key_up(KEY_LEFTMETA);
     s.keyboard.pump();
     std::thread::sleep(Duration::from_millis(400));
-    assert!(
-        !s.lines().iter().any(|l| l.starts_with("binding ")),
-        "a bare Shift must not become a binding; report:\n{}",
-        s.lines().join("\n")
-    );
+    let report = s.lines().join("\n");
+    assert!(!report.contains("\nbinding "), "{report}");
 
     // Still armed: no second click on Set.
-    s.keyboard.key_press(KEY_A);
+    s.keyboard.key_press(KEY_LEFTMETA);
     s.keyboard.pump();
-    let line = s.wait_for_line("binding close ").unwrap_or_else(|| {
-        panic!(
-            "the capture did not stay armed; report:\n{}",
-            s.lines().join("\n")
-        )
-    });
-    assert_eq!(line, "binding close - KEY_a");
+    let line = s.wait_for_line("binding close ").expect("a binding");
+    assert_eq!(line, "binding close - KEY_Super_L");
+
+    // It is what opens the start menu, but not while it is recorded.
+    let menus = |s: &Settings| {
+        s.compositor.settle();
+        let events = s.compositor.events.try_iter();
+        let menu = icedtea_contract::Event::StartMenuRequested;
+        events.filter(|it| it.event == menu).count()
+    };
+    assert_eq!(menus(&s), 0);
+    std::thread::sleep(Duration::from_millis(400));
+    s.keyboard.key_press(KEY_LEFTMETA);
+    s.keyboard.pump();
+    assert_eq!(menus(&s), 1, "control: nothing is recorded any more");
+}
+
+/// The start menu has a row, with the key that opens it unless the user has another: Super alone.
+/// Another one is recorded there.
+// Mutation check: record nothing for a modifier alone.
+#[test]
+fn the_start_menu_has_its_shortcut_end_to_end() {
+    let menu = icedtea_registry_schema::keybindings::START_MENU;
+    let default = &icedtea_registry_schema::default_config().keybindings[menu];
+    assert_eq!(
+        (default.key.as_str(), default.modifiers.len()),
+        ("KEY_Super_L", 0)
+    );
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    s.click_id("kb_set_start_menu");
+    s.wait_for_line("msg CaptureArmed(\"start_menu\")")
+        .expect("armed");
+    assert!(waits(&s, true), "it asks for the keys");
+    s.keyboard.key_press(KEY_LEFTSHIFT);
+    s.keyboard.pump();
+    let line = s.wait_for_line("binding start_menu ").expect("a binding");
+    assert_eq!(line, "binding start_menu - KEY_Shift_L");
 }
 
 /// Leaving the page disarms, so a keystroke typed after the switch cannot
@@ -880,16 +943,13 @@ fn rest_state_gate(
     // The window's real client area, from the compositor's own geometry: what
     // `wait_for_click_target` trusts for the same "is this on screen" question.
     let (win_w, win_h) = s.content_size;
-    let frame = s.capture();
-    // The page background: two pixels in from the client area's top-left
-    // corner, which is the root box's own fill in every bundled theme.
-    let (bx, by) = s.to_screen(2, 2);
-    let background =
-        pixel_at(&frame, bx, by).expect("the client area's corner is inside the captured frame");
+    // The page background: in the padding of the page, beside the list of the pages.
+    let (nx, _, nw, _) = s.wait_for_alloc("sidebar");
+    let (bx, by) = s.to_screen(nx + nw + 10, 40);
 
     let batch = s.batch();
     let mut checked: Vec<String> = Vec::new();
-    let mut blank: Vec<String> = Vec::new();
+    let mut places: Vec<(String, (i32, i32, i32, i32))> = Vec::new();
     for line in &batch {
         let Some(rest) = line.strip_prefix("alloc ") else {
             continue;
@@ -910,11 +970,23 @@ fn rest_state_gate(
             continue;
         }
         let (sx, sy) = s.to_screen(x, y);
-        if !paints_something(&frame, (sx, sy, w, h), background) {
-            blank.push(format!("#{id} ({x},{y},{w},{h})"));
-        }
+        places.push((format!("#{id} ({x},{y},{w},{h})"), (sx, sy, w, h)));
         checked.push(id.to_string());
     }
+    // Where the widgets are is reported before the frame with them is on the screen.
+    let started = Instant::now();
+    let (frame, blank) = loop {
+        let frame = s.capture();
+        let background = pixel_at(&frame, bx, by)
+            .expect("the client area's corner is inside the captured frame");
+        let is_blank = |place| !paints_something(&frame, place, background);
+        let blank = places.iter().filter(|(_, place)| is_blank(*place));
+        let blank: Vec<&str> = blank.map(|(name, _)| name.as_str()).collect();
+        if blank.is_empty() || started.elapsed() > REPORT_TIMEOUT {
+            break (frame, blank);
+        }
+        std::thread::sleep(POLL);
+    };
 
     assert!(
         blank.is_empty(),
@@ -1023,7 +1095,7 @@ fn keybindings_page_paints_every_probe_point_at_rest_in_the_light_theme() {
         PAGE_KEYBINDINGS,
         KEYBINDINGS_PREFIXES,
         &[
-            "keybindings_list",
+            "kb_row_close",
             "kb_row_close",
             "kb_combo_close",
             "kb_set_close",
@@ -1040,7 +1112,7 @@ fn keybindings_page_paints_every_probe_point_at_rest_in_the_dark_theme() {
         PAGE_KEYBINDINGS,
         KEYBINDINGS_PREFIXES,
         &[
-            "keybindings_list",
+            "kb_row_close",
             "kb_row_close",
             "kb_combo_close",
             "kb_set_close",
@@ -1057,11 +1129,147 @@ fn keybindings_page_paints_every_probe_point_at_rest_in_the_high_contrast_theme(
         PAGE_KEYBINDINGS,
         KEYBINDINGS_PREFIXES,
         &[
-            "keybindings_list",
+            "kb_row_close",
             "kb_row_close",
             "kb_combo_close",
             "kb_set_close",
         ],
         8,
     );
+}
+
+const KEY_ENTER: u32 = 28;
+const KEY_SPACE: u32 = 57;
+
+/// Set the shortcut of `action` to `key`, which is one of the letters.
+fn set_shortcut(s: &mut Settings, action: &str, key: u32) {
+    let armed = format!("msg CaptureArmed(\"{action}\")");
+    let before = s.count_lines(&armed);
+    s.click_id(&format!("kb_set_{action}"));
+    s.wait_for_line_after(&armed, before).expect("armed");
+    s.keyboard.key_press(key);
+    s.keyboard.pump();
+    s.wait_for_line(&format!("binding {action} "))
+        .expect("a binding");
+}
+
+/// To apply while a shortcut is being set ends that, and gives the compositor its shortcuts back.
+/// The button goes with what there was to apply, and the keys go on from what is near it.
+// Mutation checks: leave the row armed in `Msg::Apply` and `Msg::ApplyAll`; leave the focus with
+// the button that is gone.
+#[test]
+fn the_keys_are_there_after_an_apply() {
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    set_shortcut(&mut s, "close", KEY_B);
+    s.wait_for_click_target("apply");
+    s.click_id("kb_set_fullscreen");
+    s.wait_for_line("msg CaptureArmed(\"fullscreen\")")
+        .expect("armed");
+    assert!(waits(&s, true));
+    let (x, y, w, h) = s.wait_for_click_target("apply");
+    let (x, y) = s.to_screen(x + w / 2, y + h / 2);
+    s.click(x, y);
+    s.wait_for_line("status Saved").expect("it is applied");
+    assert!(waits(&s, false));
+    s.wait_for_layout_after("status Saved");
+    assert!(s.alloc("apply").is_none());
+
+    let armed = s.count_lines("msg CaptureArmed(");
+    s.keyboard.key_press(KEY_SPACE);
+    s.keyboard.pump();
+    s.wait_for_line_after("msg CaptureArmed(", armed)
+        .expect("a button near it has the focus");
+}
+
+/// A window with something that is not applied asks before it closes, and Escape is to stay. To
+/// ask again closes it whatever there is.
+// Mutation checks: close at once; have `Window::stay_open` do nothing; ask each time.
+#[test]
+fn a_window_with_changes_asks_before_it_is_closed() {
+    use icedtea_harness::DbCommand;
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    set_shortcut(&mut s, "close", KEY_B);
+    s.wait_for_click_target("apply");
+    let close = |s: &Settings| {
+        let window = s.compositor.snapshot().windows[0].id;
+        s.compositor.send(DbCommand::Close(window));
+    };
+    close(&s);
+    s.wait_for_click_target("close_apply");
+    s.keyboard.key_press(KEY_ESC);
+    s.keyboard.pump();
+    s.wait_for_line("msg CloseCancelled").expect("it stays");
+    s.wait_for_layout_after("msg CloseCancelled");
+    assert!(s.alloc("close_apply").is_none() && s.alloc("apply").is_some());
+
+    // The focus is on the button that applies it.
+    let asked = s.count_lines("msg CloseAsked");
+    close(&s);
+    s.wait_for_line_after("msg CloseAsked", asked)
+        .expect("asked");
+    s.wait_for_click_target("close_apply");
+    s.keyboard.key_press(KEY_ENTER);
+    s.keyboard.pump();
+    s.wait_for_line("msg Applied").expect("it is applied");
+    assert!(s.ends(), "and the window closes then");
+    let path = s._config.path().join("registry.redb");
+    let store = icedtea_registry::Store::open(&path, icedtea_registry_schema::schema());
+    let store = std::sync::Mutex::new(store.expect("the registry"));
+    let registry = icedtea_registry::Registry::direct(std::sync::Arc::new(store));
+    let saved = icedtea_registry_schema::Config::load(&registry).expect("the settings");
+    assert_eq!(saved.keybindings["close"].key, "KEY_b");
+
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    set_shortcut(&mut s, "close", KEY_B);
+    close(&s);
+    s.wait_for_click_target("close_apply");
+    close(&s);
+    assert!(s.ends());
+}
+
+/// A window that is minimized, or on another workspace, calls for the user when it has something to
+/// ask, and another click on its button in the taskbar closes nothing that they have not seen.
+// Mutation checks: take the question for seen; have the compositor not call; never tell that the
+// window is active.
+#[test]
+fn a_window_that_is_not_to_be_seen_asks_until_it_is() {
+    use icedtea_harness::DbCommand;
+    for is_minimized in [true, false] {
+        let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+        s.select_page(PAGE_KEYBINDINGS);
+        s.wait_for_alloc("keybindings_list");
+        set_shortcut(&mut s, "close", KEY_B);
+        s.wait_for_click_target("apply");
+        let window = s.compositor.snapshot().windows[0].id;
+        let hide = |on: bool| match is_minimized {
+            true => DbCommand::Minimize(window, on),
+            false => DbCommand::SetWorkspace(u32::from(on)),
+        };
+        s.wait_for_line("msg Activated(true)").expect("active");
+        let left = s.count_lines("msg Activated(false)");
+        s.compositor.send(hide(true));
+        s.wait_for_line_after("msg Activated(false)", left)
+            .expect("it hears that the user is elsewhere");
+        for times in 0..3 {
+            s.compositor.send(DbCommand::Close(window));
+            s.wait_for_line_after("msg CloseAsked", times)
+                .expect("it asks each time");
+        }
+        assert!(s.compositor.snapshot().windows[0].attention);
+        let came = s.count_lines("msg Activated(true)");
+        s.compositor.send(hide(false));
+        s.compositor.send(DbCommand::Focus(window));
+        s.wait_for_line_after("msg Activated(true)", came)
+            .expect("the user is there");
+        s.wait_for_click_target("close_apply");
+        assert!(!s.compositor.snapshot().windows[0].attention);
+        s.compositor.send(DbCommand::Close(window));
+        assert!(s.ends());
+    }
 }

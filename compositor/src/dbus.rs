@@ -107,6 +107,12 @@ pub enum DbCommand {
         app_id: String,
         reply: Sender<bool>,
     },
+    /// Launch the settings app like [`DbCommand::SpawnApp`] does, on the page of this name, or on
+    /// none in particular for an empty one. `false` for a name that no page has.
+    OpenSettings {
+        page: String,
+        reply: Sender<bool>,
+    },
     /// Test-only: synthesize a touch-down at `(x, y)` for touch point `id`
     /// via `wlr::Runtime::inject_touch_down`, replying with the grab serial
     /// it mints (`None` if there is no seat or no surface under the point).
@@ -788,6 +794,20 @@ impl CompositorInterface {
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or(false)
     }
+    /// Launch the settings app on one of its pages, see [`Self::spawn_app`]. A window of it that
+    /// is there already goes to that page and comes to the front.
+    fn open_settings(
+        &self,
+        page: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> bool {
+        if !caller_is_self(&header) {
+            return false;
+        }
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        self.send(DbCommand::OpenSettings { page, reply });
+        answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+    }
 }
 
 /// Serialize one `contract::Event` into its D-Bus signal on `conn`. Extracted
@@ -1201,19 +1221,21 @@ pub(crate) mod tests {
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
-        let method = xml
-            .split("<method")
-            .find(|chunk| chunk.contains("name=\"SpawnApp\""))
-            .expect("SpawnApp member present in introspection XML: {xml}");
-        let body = &method[..method.find("</method>").unwrap_or(method.len())];
-        assert!(
-            body.contains("type=\"s\"") && body.contains("direction=\"in\""),
-            "SpawnApp takes one string in-arg: {body}"
-        );
-        assert!(
-            body.contains("type=\"b\"") && body.contains("direction=\"out\""),
-            "SpawnApp returns one bool out-arg: {body}"
-        );
+        for member in ["SpawnApp", "OpenSettings"] {
+            let method = xml
+                .split("<method")
+                .find(|chunk| chunk.contains(&format!("name=\"{member}\"")))
+                .unwrap_or_else(|| panic!("{member} member present in introspection XML: {xml}"));
+            let body = &method[..method.find("</method>").unwrap_or(method.len())];
+            assert!(
+                body.contains("type=\"s\"") && body.contains("direction=\"in\""),
+                "{member} takes one string in-arg: {body}"
+            );
+            assert!(
+                body.contains("type=\"b\"") && body.contains("direction=\"out\""),
+                "{member} returns one bool out-arg: {body}"
+            );
+        }
     }
 
     /// Whoever asks hears that the session ends only if the loop has taken it. One that hangs

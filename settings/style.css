@@ -1,26 +1,239 @@
 /* icedtea-settings' own sheet, layered over the GTK theme as a user-origin
- * overlay — the mechanism the user's ~/.config/gtk-4.0/gtk.css uses.
+ * overlay, the mechanism the user's ~/.config/gtk-4.0/gtk.css uses.
  *
- * P3 adds the `.conflict` rule for duplicate keybindings. The colours are the
- * tokens of the user's mode (`registry-schema/theme`). */
+ * Flat, as the settings of Windows 10 are: no boxes but on Displays, no round
+ * corners (2 px at most), light headings. The colours are those of the mode, by what they are
+ * for (`registry-schema/theme/dark.css`). */
 
-/* The switcher's bar, darker than the page under it. */
-#nav_bar {
-  background-color: @bar_bg;
+/* The list of the pages. */
+#sidebar {
+    background-color: @sidebar_bg;
+    padding: 14px 0;
 }
 
-#footer {
-  border-top: 1px solid alpha(currentColor, 0.15);
+#sidebar row {
+    min-height: 44px;
+    padding: 0 14px 0 14px;
+    margin: 0 0 4px 0;
+    border-radius: 0;
+    border-left: 4px solid transparent;
 }
 
-/* A keybinding bound to more than one action. One that is not saved like
-   that keeps Apply off, and the footer says which it is. */
-.conflict {
-    color: @error_text;
+#sidebar row:selected {
+    background-color: transparent;
+    border-left-color: @accent;
     font-weight: bold;
 }
 
-/* The Displays canvas: `Event::PointerDown`'s `local` is border-box relative
+#sidebar row:selected:hover {
+    background-color: @control_hover_bg;
+}
+
+/* A page. */
+.page {
+    padding: 26px 36px 32px 36px;
+}
+
+.narrow .page {
+    padding: 20px 20px 24px 20px;
+}
+
+.page-title {
+    font-size: 32px;
+    font-weight: 300;
+}
+
+.group-title {
+    font-size: 20px;
+    font-weight: 400;
+}
+
+/* What takes more lines than usual keeps its distance as well. */
+.setting {
+    min-height: 40px;
+    padding: 6px 0;
+}
+
+.setting.slim {
+    min-height: 32px;
+}
+
+.note {
+    color: @text_dim;
+    font-size: 12px;
+}
+
+.note.error {
+    color: @error_text;
+}
+
+/* Controls: how large they are, and square. The rest is from the look that all our programs have
+   (`ui/themes/controls.css`). */
+#content button,
+#content entry,
+#content spinbutton {
+    border-radius: 2px;
+    min-height: 32px;
+}
+
+#content button {
+    padding: 0 16px;
+}
+
+#content entry {
+    padding: 0 10px;
+}
+
+#content dropdown > button {
+    min-width: 136px;
+}
+
+#content dropdown > button > arrow {
+    margin-left: 8px;
+}
+
+/* Its list, which is over the page. */
+#content dropdown > popover.menu.background > contents {
+    border-radius: 2px;
+    padding: 0;
+}
+
+#content dropdown popover listview {
+    margin: 0;
+}
+
+#content dropdown popover listview > row.activatable {
+    min-height: 30px;
+    padding: 0 12px;
+    border-left: 3px solid transparent;
+    border-radius: 0;
+}
+
+/* The one that is set. */
+#content dropdown popover listview > row.activatable:checked {
+    border-left-color: @accent;
+}
+
+#content spinbutton {
+    min-width: 108px;
+    padding: 0 0 0 10px;
+    -gtk-icon-size: 14px;
+}
+
+#content spinbutton button {
+    border: none;
+    min-width: 32px;
+    padding: 0;
+}
+
+#content button.swatch {
+    padding: 0 5px;
+}
+
+/* The colour that there is. */
+#content button.swatch.chosen {
+    padding: 0 3px;
+    border: 3px solid @accent;
+}
+
+#content button.dot {
+    min-height: 24px;
+    min-width: 24px;
+    padding: 3px;
+    border: 2px solid transparent;
+    border-radius: 17px;
+    background-color: transparent;
+}
+
+#content button.dot:hover {
+    border-color: @control_border;
+}
+
+#content button.dot.chosen {
+    border-color: @text;
+}
+
+/* A mode, with a picture of it. */
+#content button.pick {
+    min-height: 0;
+    padding: 0;
+    border: 2px solid @line;
+    background-color: transparent;
+}
+
+#content button.pick:hover {
+    border-color: @control_border;
+}
+
+#content button.pick.chosen {
+    border-color: @accent;
+}
+
+.pick-name {
+    padding: 8px 0;
+}
+
+/* There is no room for the focus within what is round, or has a mark all around. */
+#content button.dot:focus-visible,
+#content button.pick:focus-visible,
+#content button.swatch:focus-visible {
+    outline: 2px solid @accent;
+    outline-offset: 2px;
+}
+
+.no-wallpaper {
+    background-color: @line;
+}
+
+/* The cap of a key. */
+.key {
+    padding: 4px 9px;
+    border: 1px solid @line;
+    border-radius: 2px;
+    background-color: @control_bg;
+    font-size: 12px;
+}
+
+/* A shortcut that is set for more than one action. One that is not saved like
+   that keeps Apply off, and the bar says which it is. */
+.conflict .key {
+    color: @error_text;
+    border-color: @error_text;
+    font-weight: bold;
+}
+
+.in-conflict .note {
+    color: @error_text;
+}
+
+/* Displays: in cards. */
+.card-title {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+#displays_desk {
+    background-color: @bar_bg;
+    border-radius: 2px;
+}
+
+.settings-card {
+    background-color: @raised_bg;
+    border: 1px solid @line;
+    border-radius: 2px;
+}
+
+.settings-card .setting {
+    min-height: 40px;
+    padding: 10px 18px;
+    border-top: 1px solid @line;
+}
+
+.settings-card .setting:first-child {
+    border-top-color: transparent;
+}
+
+/* The canvas: `Event::PointerDown`'s `local` is border-box relative
    while `Prop::Draw`'s rect is the content box. With no padding, border or
    margin the two coincide, which is what makes the canvas hit test correct
    (plan P4-D4). */
@@ -30,9 +243,18 @@
     margin: 0;
 }
 
-/* A page whose controls are off until the saved settings are there. */
-#pages box:disabled,
-#pages grid:disabled,
-#pages scrolledwindow:disabled {
-    opacity: 0.5;
+#displays_desk frame {
+    border: none;
+    padding: 0;
+}
+
+/* The bar at the bottom. */
+#footer {
+    border-top: 1px solid @line;
+    background-color: @raised_bg;
+    padding: 12px 36px;
+}
+
+.narrow #footer {
+    padding: 12px 20px;
 }

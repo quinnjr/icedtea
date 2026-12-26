@@ -446,28 +446,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
             }
         }
         let content = self.text_rect(alloc.content_box);
-        for rect in self.edit.layout.selection_rects(self.edit.selection()) {
-            let placed = Rect::new(
-                content.x + rect.x,
-                content.y + rect.y,
-                rect.width,
-                rect.height,
-            );
-            canvas.draw_rect(
-                &placed.to_skia(),
-                &crate::widgets::edit::selection_paint(style, cx),
-            );
-        }
-        self.edit.layout.draw(
-            canvas,
-            (content.x - self.edit.scroll_offset, content.y),
-            style.color(),
-        );
-        // An in-flight composition paints at the caret, ahead of it.
-        self.edit.paint_placeholder(canvas, &content, style, cx);
-        self.edit.paint_preedit(canvas, &content, style, cx);
-        // The caret.
-        self.edit.paint_caret(canvas, &content, style);
+        self.edit.paint(canvas, content, style, cx);
         let _ = &self.menu;
         true
     }

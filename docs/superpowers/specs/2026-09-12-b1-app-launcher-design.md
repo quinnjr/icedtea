@@ -174,12 +174,14 @@ All pane; the pinned rail and tiles stay app-only.
   compositor `SpawnApp` path is app-id-only and is deliberately **not**
   extended to carry a path (no raw argv over D-Bus).
 - **Settings** (`SettingsProvider`): the settings pages as results whose id is
-  the page name; selecting one asks the compositor to spawn
-  `org.icedtea.Settings`. The page list is mirrored here (SYNC note) because
-  the shell crate does not depend on `icedtea-settings`. The page id is
-  discarded before the call — the compositor `SpawnApp` path is app-id-only
-  and carries no argv — so a settings result opens the app on its default
-  page, not the searched page.
+  the page name; both programs have the list from `icedtea-contract`. Selecting
+  one calls the compositor's `OpenSettings(page)`, which starts
+  `org.icedtea.Settings` as `SpawnApp` would, with `--page <name>` after its own
+  arguments: the name is looked up in that list, so still no argv crosses the
+  bus. The settings app has one window. One that is started later has the first
+  show the page (`ShowPage` on `org.icedtea.Settings`), where unsaved edits
+  stay, has the compositor focus it, and ends. A page comes before the settings
+  app itself when both match a query as well.
 
 Tests: each provider's parse/query (recent-xbel parse, page/name match,
 `scan` bounding), and a merge/rank test that pins the cross-provider order.

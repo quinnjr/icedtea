@@ -119,6 +119,29 @@ impl DecodedPicture {
             .unwrap_or_else(|| self.clone())
     }
 
+    /// The middle of the image file that `bytes` are, in the shape of `width` x `height` and at
+    /// most as large. `None` for what [`decode::decode`] refuses.
+    #[must_use]
+    pub fn covering(bytes: &[u8], width: u32, height: u32) -> Option<Self> {
+        let image = decode::decode(bytes, Bounds::CHOSEN)?;
+        let whole = |side: i32| u32::try_from(side).ok().filter(|side| *side > 0);
+        let (w, h) = (whole(image.width())?, whole(image.height())?);
+        let scale = (f64::from(w) / f64::from(width)).min(f64::from(h) / f64::from(height));
+        let of = |side: u32, most: u32| (f64::from(side) * scale).round().clamp(1.0, most.into());
+        let (cut_w, cut_h) = (of(width, w) as u32, of(height, h) as u32);
+        let (left, top) = ((w - cut_w) / 2, (h - cut_h) / 2);
+        let row = cut_w as usize * 4;
+        let mut rgba = vec![0; row * cut_h as usize];
+        let info = rgba_info(cut_w, cut_h)?;
+        let (left, top) = (i32::try_from(left).ok()?, i32::try_from(top).ok()?);
+        if !image.read_pixels(&info, &mut rgba, row, left, top) {
+            return None;
+        }
+        // Up to 512 MiB, which is not to be there twice.
+        drop(image);
+        Self::from_pixels(Pixels::new(cut_w, cut_h, rgba)?, width.max(height))
+    }
+
     #[must_use]
     pub fn width(&self) -> i32 {
         self.image.width()
@@ -357,7 +380,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
         if dest.is_empty() {
             return false;
         }
+        // One that covers the box is larger than that is.
+        let op = skia_rs_safe::canvas::ClipOp::Intersect;
+        canvas.save();
+        crate::paint::geometry::clip_rounded(canvas, alloc.content_box, &[[0.0; 2]; 4], op);
         canvas.draw_image_rect(image, None, &dest.to_skia(), Some(&Paint::new()));
+        canvas.restore();
         true
     }
 }
@@ -382,6 +410,49 @@ mod tests {
             let shown = PictureC::decode(&PictureSource::Bytes(Rc::from(bytes)));
             assert_eq!(shown.map(|i| i.width()), Some(1), "{name} shows");
         }
+    }
+
+    /// It is the middle that is left of an image of another shape, and it is not made larger.
+    // Mutation checks: start at the corner; take the larger scale; do not make it smaller.
+    #[test]
+    fn a_picture_that_covers_a_box_is_cut_to_it() {
+        // A BMP, from its lowest row up, of red with a blue middle.
+        let bmp = |width: u32, height: u32, is_blue: fn(u32, u32) -> bool| {
+            let row = (width * 3).next_multiple_of(4);
+            let mut bmp = b"BM".to_vec();
+            bmp.extend((54 + row * height).to_le_bytes());
+            bmp.extend([0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0]);
+            bmp.extend(width.to_le_bytes());
+            bmp.extend(height.to_le_bytes());
+            bmp.extend([1, 0, 24, 0]);
+            bmp.resize(54, 0);
+            for y in 0..height {
+                let start = bmp.len();
+                for x in 0..width {
+                    bmp.extend(if is_blue(x, y) {
+                        [255, 0, 0]
+                    } else {
+                        [0, 0, 255]
+                    });
+                }
+                bmp.resize(start + row as usize, 0);
+            }
+            bmp
+        };
+        let wide = bmp(400, 100, |x, _| (150..250).contains(&x));
+        let high = bmp(100, 400, |_, y| (150..250).contains(&y));
+        for bytes in [wide, high] {
+            let cut = DecodedPicture::covering(&bytes, 50, 50).expect("an image");
+            assert_eq!((cut.width(), cut.height()), (50, 50));
+            for (x, y) in [(1, 1), (48, 1), (1, 48), (48, 48), (25, 25)] {
+                let pixel = cut.image.read_pixel(x, y).expect("a pixel");
+                assert!(pixel.b > 0.9 && pixel.r < 0.1, "{x} {y}: {pixel:?}");
+            }
+            let cut = DecodedPicture::covering(&bytes, 400, 200).expect("an image");
+            assert!(cut.width() <= 400 && cut.height() <= 200);
+            assert_eq!(cut.width(), cut.height() * 2);
+        }
+        assert!(DecodedPicture::covering(b"no image", 50, 50).is_none());
     }
 
     #[test]

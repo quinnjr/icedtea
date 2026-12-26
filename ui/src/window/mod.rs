@@ -1871,6 +1871,22 @@ impl Window {
         self.state.closed
     }
 
+    /// Whether this is the window that the user is at, as the compositor has it.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.surface.states().contains(SurfaceStates::ACTIVATED)
+    }
+
+    /// Go on though the user asked for this window to be closed, and hear of it if they ask
+    /// again. Returns whether it can: a toplevel is only asked to close, and any other surface
+    /// is gone by then.
+    pub fn stay_open(&mut self) -> bool {
+        if matches!(self.surface, Surface::Toplevel(_)) {
+            self.state.closed = false;
+        }
+        !self.state.closed
+    }
+
     /// Name the cursor for whichever surface currently has pointer focus.
     ///
     /// The convenience entry point over [`Surface::set_cursor_shape`], for a
@@ -1930,6 +1946,25 @@ impl Window {
     pub fn set_title(&self, title: &str) {
         if let Surface::Toplevel(toplevel) = &self.surface {
             toplevel.set_title(title);
+        }
+    }
+
+    /// Have the compositor make the toplevel no smaller than `size`, once it is painted next. A
+    /// no-op for a layer surface or a popup.
+    pub fn set_min_size(&self, size: (u32, u32)) {
+        if let Surface::Toplevel(toplevel) = &self.surface {
+            toplevel.set_min_size(size);
+        }
+    }
+
+    /// Ask the compositor for another size of a layer surface, and to keep `exclusive_zone` of the
+    /// screen's edge free for it. The size is that once a configure has it. A no-op for a toplevel
+    /// or a popup.
+    pub fn request_layer_size(&self, size: (u32, u32), exclusive_zone: i32) {
+        if let Surface::Layer(layer) = &self.surface {
+            layer.layer_surface().set_size(size.0.max(1), size.1.max(1));
+            layer.set_exclusive_zone(exclusive_zone);
+            layer.wl_surface().commit();
         }
     }
 

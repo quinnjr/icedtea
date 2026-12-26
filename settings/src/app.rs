@@ -7,12 +7,11 @@
 use std::rc::Rc;
 
 use icedtea_registry_schema::Palette;
+use icedtea_registry_schema::appearance::BAR_HEIGHTS;
 use icedtea_registry_schema::theme::FOLLOWS_MODE;
 use icedtea_ui::layout::Align;
-use icedtea_ui::text::WrapMode;
 use icedtea_ui::view::builders::{
-    LabelExt, ScrolledWindowExt, StackExt, StackPagesExt, box_, button, label, scrolled_window,
-    stack, stack_page, stack_switcher,
+    BoxExt, ScrolledWindowExt, StackExt, box_, button, scrolled_window, stack, stack_page,
 };
 use icedtea_ui::view::{Cmd, View};
 use icedtea_ui::widgets::types::{Orientation, Policy};
@@ -58,12 +57,21 @@ pub struct SettingsModel {
     pub worker_warning: String,
     /// The action whose binding is being captured, if any (P3 arms it).
     pub capturing: Option<String>,
+    /// The modifiers that are held for it.
+    pub held: pages::keybindings::Held,
     /// Conflicting bindings, recomputed from `working` after every message.
     pub conflicts: Vec<(icedtea_registry_schema::KeyCombo, Vec<String>)>,
     /// What the user has typed for the wallpaper, or chosen, and the wallpaper that it stands
     /// for, once that is known: the path with its links followed, or none if this is empty.
     wallpaper_typed: Option<(String, Option<Option<String>>)>,
     pub wallpaper_error: Option<String>,
+    /// What the desktop has while there is no wallpaper, if it is a picture.
+    default_wallpaper: Option<String>,
+    /// The wallpaper that there is a small picture of, or that it was asked for: the default one
+    /// where none is chosen.
+    preview_of: Option<String>,
+    /// That picture once it is there, or why there is none.
+    pub preview: Option<Result<icedtea_ui::widgets::picture::DecodedPicture, String>>,
     pub portal_available: bool,
     /// A file chooser is open. A second Browse click while one is up served
     /// a second, unprompted dialog once the first closed — the same latch
@@ -76,6 +84,11 @@ pub struct SettingsModel {
     /// What failed to be written, or seemed to: it may be saved all the same. It is
     /// not known which until an Apply succeeds or the settings are read again.
     pub maybe_applied: Vec<icedtea_registry_schema::Config>,
+    pub closing: Closing,
+    /// How often the window was to close once all is applied.
+    closings: u64,
+    /// Whether the user is at this window.
+    pub is_active: bool,
     /// Counts each Revert and Apply. The answer to a Revert is only for that one: what it read
     /// may be from before a later Apply.
     pub asked: u64,
@@ -87,17 +100,37 @@ pub struct SettingsModel {
     /// The [`Self::asked`] of when it was read again for that, until that is answered. It is
     /// tried until it works.
     pub follows: Option<u64>,
+    /// What the bar last said that goes away by itself, and how many of those there have been.
+    fleeting: (String, u64),
+    /// Whether the window is too narrow for the names of the pages.
+    pub is_narrow: bool,
     /// The palette entry whose picker panel is open, if any.
     pub color_picker: Option<ColorSlot>,
     pub displays: DisplaysState,
     pub displays_status: String,
     pub displays_in_flight: bool,
+    /// The last Apply of the displays succeeded, and it is still to be told whether the
+    /// compositor has left it at that.
+    pub displays_unsettled: bool,
     pub outputs_available: bool,
     /// The second Wayland connection, when there is one. `Cmd::Task` reaches
-    /// Test/Apply through it (P4); `None` means output management is absent.
+    /// Apply through it (P4); `None` means output management is absent.
     pub outputs: Option<crate::outputs::pump::OutputsPump>,
     /// Worker senders, so `update` can `Cmd::Task` onto them.
     pub workers: crate::ipc::WorkerHandles,
+}
+
+/// What is to be of a window that the user wants closed though something is not applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closing {
+    No,
+    /// The bar asks what to do about that. The user has not seen it while they are at another
+    /// window.
+    Asked {
+        is_seen: bool,
+    },
+    /// It closes as soon as all is applied. It stays if that fails.
+    Applying,
 }
 
 /// The kinds of what can be wrong.
@@ -113,6 +146,24 @@ enum Failure {
     Read,
     Chooser,
 }
+
+/// How wide the window is at least for the names of the pages to be beside them.
+pub const WIDE_PX: u32 = 940;
+
+/// The least that all pages can be used in. It fits a screen of 640x480 beside the taskbar.
+pub const MIN_SIZE: (u32, u32) = (630, 360);
+
+/// How long the bar says something that is well, and that nothing has to be done about.
+const SAID_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What there is to say of changes that are not applied.
+pub const UNSAVED: &str = "You have changes that aren't applied yet";
+
+/// The same when the window is to be closed.
+const CLOSING: &str = "Unsaved changes. Apply them before Settings closes?";
+
+/// How long a window that is to close waits for the answers to what it has applied.
+const CLOSING_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
 
 const APPLYING: &str = "Applying\u{2026}";
 
@@ -182,6 +233,53 @@ impl SettingsModel {
         failures.join(". ")
     }
 
+    /// What the bar says for a while only.
+    fn fleeting_text(&self) -> String {
+        let is_over = self.failures.is_empty() && self.status != APPLYING;
+        let own = if is_over { self.status.as_str() } else { "" };
+        let is_well = pages::displays::is_success(&self.displays_status);
+        let displays = if is_well { &self.displays_status } else { "" };
+        format!("{own}{displays}")
+    }
+
+    /// Say that no more. One of the two may have something else to say, which stays.
+    fn forget_fleeting(&mut self) {
+        if self.failures.is_empty() && self.status != APPLYING {
+            self.status.clear();
+        }
+        if pages::displays::is_success(&self.displays_status) {
+            self.displays_status.clear();
+        }
+    }
+
+    /// Have what is only said for a while go away in time.
+    fn let_it_rest(&mut self) -> Cmd<Msg> {
+        let text = self.fleeting_text();
+        if text == self.fleeting.0 {
+            return Cmd::None;
+        }
+        let number = self.fleeting.1 + 1;
+        let is_said = !text.is_empty();
+        self.fleeting = (text, number);
+        match is_said {
+            true => Cmd::After(SAID_FOR, Rc::new(move || Msg::SaidLongEnough(number))),
+            false => Cmd::None,
+        }
+    }
+
+    /// Whether there is something to apply that can be, of the settings that are saved.
+    fn can_save(&self) -> bool {
+        self.is_dirty()
+            && self.can_edit()
+            && self.workers.reload_available()
+            && self.new_conflicts().is_empty()
+    }
+
+    /// Whether the saved settings can be read back, for there is something else here.
+    fn can_reload(&self) -> bool {
+        (self.is_dirty() || !self.model.is_loaded) && self.workers.fs_available()
+    }
+
     /// What follows from all else, after each message.
     fn settle(&mut self) {
         self.conflicts = crate::model::duplicate_bindings(&self.model.working);
@@ -192,11 +290,20 @@ impl SettingsModel {
             Failure::Left => is_damaged,
             Failure::Worker | Failure::Read | Failure::Chooser => true,
         });
+        // The row that waits for a key may be gone, with its workspace.
+        let working = &self.model.working;
+        let is_gone =
+            |action: &mut String| !pages::keybindings::action_list(working).contains(action);
+        self.capturing.take_if(is_gone);
         let text = worker_text(self);
         for (what, said) in &mut self.failures {
             if *what == Failure::Worker {
                 said.clone_from(&text);
             }
+        }
+        // That something went well says nothing of what is changed, whichever was first.
+        if self.is_pending() {
+            self.forget_fleeting();
         }
     }
 
@@ -206,7 +313,7 @@ impl SettingsModel {
     #[must_use]
     pub fn new_conflicts(&self) -> Vec<(icedtea_registry_schema::KeyCombo, Vec<String>)> {
         let working = &self.model.working;
-        let listed = pages::keybindings::action_list(working.workspace_names.len());
+        let listed = pages::keybindings::action_list(working);
         let taken = self.taken_over();
         let mut groups = crate::model::new_duplicates(working, &self.model.saved);
         for (_, actions) in &mut groups {
@@ -223,7 +330,7 @@ impl SettingsModel {
     #[must_use]
     pub fn taken_over(&self) -> Vec<String> {
         let working = &self.model.working;
-        let listed = pages::keybindings::action_list(working.workspace_names.len());
+        let listed = pages::keybindings::action_list(working);
         let is_listed = |action: &String| listed.contains(action);
         let groups = crate::model::new_duplicates(working, &self.model.saved);
         let groups = groups.into_iter().map(|(_, actions)| actions);
@@ -264,7 +371,17 @@ impl SettingsModel {
     ) -> Self {
         let model = crate::model::Model::new(loaded);
         let conflicts = crate::model::duplicate_bindings(&model.working);
+        let preview_of = model.working.appearance.wallpaper.clone();
+        if let Some(path) = &preview_of {
+            workers.preview_wallpaper(path.clone());
+        }
         SettingsModel {
+            default_wallpaper: None,
+            preview_of,
+            preview: None,
+            closing: Closing::No,
+            closings: 0,
+            is_active: false,
             model,
             registry,
             page: PageId::Appearance,
@@ -272,6 +389,7 @@ impl SettingsModel {
             status: String::new(),
             failures: Vec::new(),
             capturing: None,
+            held: Default::default(),
             conflicts,
             wallpaper_typed: None,
             wallpaper_error: None,
@@ -284,10 +402,13 @@ impl SettingsModel {
             reverts: None,
             is_stale: false,
             follows: None,
+            fleeting: (String::new(), 0),
+            is_narrow: false,
             color_picker: None,
             displays: DisplaysState::new(),
             displays_status: String::new(),
             displays_in_flight: false,
+            displays_unsettled: false,
             outputs_available: false,
             outputs: None,
             workers,
@@ -363,6 +484,76 @@ impl SettingsModel {
         self.model.is_dirty() || !self.maybe_applied.is_empty()
     }
 
+    /// Whether there are changes that are not applied yet, here or of a display.
+    fn is_pending(&self) -> bool {
+        self.is_dirty() || pages::displays::can_revert(self)
+    }
+
+    /// Whether something would be lost if the window closed now: what is sent to be written, or
+    /// set, is not.
+    #[must_use]
+    pub fn is_unsaved(&self) -> bool {
+        let is_unsent = match self.applying.last() {
+            Some(sent) => self.model.working != *sent,
+            None => self.is_dirty(),
+        };
+        is_unsent && !self.is_reverting() || pages::displays::can_revert(self)
+    }
+
+    /// Whether the bar asks what to do before the window closes.
+    fn is_asked_to_close(&self) -> bool {
+        matches!(self.closing, Closing::Asked { .. })
+    }
+
+    /// What becomes of a window that is to be closed, after each message.
+    fn close(&mut self) -> Cmd<Msg> {
+        let is_applying = !self.applying.is_empty() || self.displays_in_flight;
+        let is_busy = is_applying || self.displays_unsettled;
+        match self.closing {
+            Closing::Asked { .. } if !self.is_unsaved() => self.closing = Closing::No,
+            Closing::Applying if !is_busy => {
+                self.closing = Closing::No;
+                let is_well = self.failures.is_empty() && !self.is_unsaved();
+                if is_well && !pages::displays::is_failure(&self.displays_status) {
+                    return Cmd::Quit;
+                }
+            }
+            _ => {}
+        }
+        Cmd::None
+    }
+
+    /// With the picture that the desktop has while no wallpaper is chosen.
+    #[must_use]
+    pub fn with_default_wallpaper(mut self, path: Option<String>) -> Self {
+        self.default_wallpaper = path;
+        if let Cmd::Task(ask) = self.preview_wallpaper() {
+            ask();
+        }
+        self
+    }
+
+    /// Whether the desktop has a picture where no wallpaper is chosen, as far as is known.
+    #[must_use]
+    pub fn has_default_wallpaper(&self) -> bool {
+        self.default_wallpaper.is_some() && !matches!(self.preview, Some(Err(_)))
+    }
+
+    /// Have the small picture made of the wallpaper that there is by now.
+    fn preview_wallpaper(&mut self) -> Cmd<Msg> {
+        let chosen = self.model.working.appearance.wallpaper.as_ref();
+        let wallpaper = chosen.or(self.default_wallpaper.as_ref()).cloned();
+        if self.preview_of == wallpaper {
+            return Cmd::None;
+        }
+        self.preview_of.clone_from(&wallpaper);
+        self.preview = None;
+        let (Some(path), workers) = (wallpaper, self.workers.clone()) else {
+            return Cmd::None;
+        };
+        Cmd::Task(Rc::new(move || workers.preview_wallpaper(path.clone())))
+    }
+
     /// Attach the outputs connection, if the window got one.
     #[must_use]
     pub fn with_outputs(mut self, pump: Option<crate::outputs::pump::OutputsPump>) -> Self {
@@ -387,8 +578,28 @@ impl SettingsModel {
 /// pages' variants (deviation P1-D1).
 #[derive(Clone, Debug)]
 pub enum Msg {
-    /// A `StackSwitcher` button, by index.
+    /// A page in the list of them, by index.
     PageSelected(usize),
+    /// Somebody has started the settings again, on this page if any, and has this window instead.
+    Wanted(Option<PageId>),
+    /// Whether the window is narrower than [`WIDE_PX`] by now.
+    Narrowed(bool),
+    /// What the bar says is said for long enough, if it is the one with this number.
+    SaidLongEnough(u64),
+    /// The bar's Apply: of what is saved and of the displays, whatever there is to apply.
+    ApplyAll,
+    /// The bar's Revert, of the same.
+    RevertAll,
+    /// The user wants the window closed, and something is not applied.
+    CloseAsked,
+    /// What the bar has for that: apply it before, or drop it, or stay.
+    CloseApplied,
+    CloseDiscarded,
+    CloseCancelled,
+    /// [`CLOSING_TAKES`] is over for the time with this number that the window was to close.
+    CloseWaited(u64),
+    /// The user is at this window now, or no more.
+    Activated(bool),
     Apply,
     Revert,
     /// From the reload worker, through the inbox.
@@ -424,10 +635,11 @@ pub enum Msg {
     // --- Appearance (P2) --------------------------------------------------
     /// Light or dark, by its place in the page's list.
     ColorSchemeSelected(usize),
+    /// Title bars are to have the colours of the mode.
+    TitleBarsFollowMode,
     /// A `drop_down` selection, by index into `model::BAR_POSITIONS`.
     BarPositionSelected(usize),
     BarHeightChanged(f64),
-    CornerRadiusChanged(f64),
     /// A palette swatch's picker panel opened or closed (contract P2-D11).
     ColorPickerOpened(ColorSlot),
     ColorPickerClosed,
@@ -478,6 +690,11 @@ pub enum Msg {
         text: String,
         result: Result<String, String>,
     },
+    /// The small picture of the wallpaper at `path`, or why there is none.
+    WallpaperPreviewed {
+        path: String,
+        result: Result<icedtea_ui::widgets::picture::DecodedPicture, String>,
+    },
 
     // --- Workspaces (P3) --------------------------------------------------
     /// A workspace `Entry` changed, by row index.
@@ -500,6 +717,11 @@ pub enum Msg {
         keysym: u32,
         mods: crate::model::CaptureMods,
     },
+    /// A key was let go while a row was armed: a modifier that was pressed by itself is what is
+    /// set.
+    KeyReleased {
+        keysym: u32,
+    },
     /// The window-root capture handler saw Escape while a row was armed. Its
     /// arm clears `m.capturing`.
     CaptureCancelled,
@@ -514,6 +736,11 @@ pub enum Msg {
     HeadDragged(f64, f64),
     /// The pointer released over the canvas, at canvas-space `(x, y)`.
     HeadDragEnded(f64, f64),
+    /// The control panel's list of the screens, by index into `DisplaysState::heads`.
+    HeadSelected(usize),
+    /// The control panel's list of the places beside the others: see
+    /// `pages::displays::controls::pick_place`.
+    HeadPlaced(usize),
     /// The control panel's Enabled switch. Its arm writes the selected head's
     /// `enabled` flag via `pages::displays::controls::set_enabled`.
     HeadEnabledToggled(bool),
@@ -528,8 +755,6 @@ pub enum Msg {
     /// The control panel's Transform dropdown, by index into
     /// `TRANSFORM_VALUES`.
     TransformSelected(usize),
-    /// The Displays footer's Test button.
-    DisplaysTest,
     /// The Displays footer's Revert button.
     DisplaysRevert,
     /// The Displays footer's Apply button.
@@ -628,8 +853,93 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
     if clears_status(&msg) {
         m.say("");
     }
+    if is_display_edit(&msg) {
+        pages::displays::clear_status(m);
+    }
     let cmd = match msg {
+        Msg::Narrowed(is_narrow) => {
+            m.is_narrow = is_narrow;
+            Cmd::None
+        }
+        Msg::SaidLongEnough(number) => {
+            if m.fleeting.1 == number && !m.fleeting.0.is_empty() {
+                m.forget_fleeting();
+            }
+            Cmd::None
+        }
+        // Each for itself: a shortcut that cannot be applied keeps no display from it.
+        Msg::ApplyAll => {
+            m.capturing = None;
+            let (saves, displays) = (m.can_save(), pages::displays::can_apply(m));
+            let all = [(displays, Msg::DisplaysApply), (saves, Msg::Apply)];
+            fold_all(m, all)
+        }
+        Msg::RevertAll => {
+            m.capturing = None;
+            let (reloads, displays) = (m.can_reload(), pages::displays::can_revert(m));
+            let all = [(displays, Msg::DisplaysRevert), (reloads, Msg::Revert)];
+            fold_all(m, all)
+        }
+        Msg::CloseAsked => {
+            m.closing = Closing::Asked {
+                is_seen: m.is_active,
+            };
+            m.capturing = None;
+            let first = if can_apply_all(m) {
+                "close_apply"
+            } else {
+                "close_cancel"
+            };
+            Cmd::FocusId(first.to_string())
+        }
+        Msg::CloseApplied => {
+            // What went wrong before says nothing of this.
+            m.failures.clear();
+            pages::displays::clear_status(m);
+            let cmd = update(m, Msg::ApplyAll);
+            m.closing = Closing::Applying;
+            m.closings += 1;
+            let number = m.closings;
+            let waited = Cmd::After(CLOSING_TAKES, Rc::new(move || Msg::CloseWaited(number)));
+            Cmd::Batch(vec![cmd, waited])
+        }
+        Msg::CloseDiscarded => Cmd::Quit,
+        Msg::CloseCancelled => {
+            m.closing = Closing::No;
+            Cmd::None
+        }
+        Msg::CloseWaited(number) => {
+            if m.closing == Closing::Applying && number == m.closings {
+                // All that was asked for may be done, and only that is not told.
+                m.displays_unsettled = false;
+                if !m.applying.is_empty() || m.displays_in_flight {
+                    m.closing = Closing::No;
+                }
+            }
+            Cmd::None
+        }
+        Msg::Activated(is_active) => {
+            m.is_active = is_active;
+            // What is let go now is not heard of.
+            m.held = Default::default();
+            if let Closing::Asked { is_seen } = &mut m.closing {
+                *is_seen |= is_active;
+            }
+            Cmd::None
+        }
+        Msg::Wanted(page) => {
+            // It would be gone as soon as they have it.
+            if m.closing == Closing::Applying {
+                m.closing = Closing::No;
+            }
+            match page {
+                Some(page) => update(m, Msg::PageSelected(page.index())),
+                None => Cmd::None,
+            }
+        }
         Msg::PageSelected(index) => {
+            // That it went well is read by now. What did not is still to be seen to.
+            pages::displays::forget_news(m);
             m.page = PageId::from_index(index);
             // Leaving the Keybindings page disarms a capture — the GTK
             // `connect_unmap`/`EventControllerFocus` reset, in one line.
@@ -638,6 +948,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::Apply if !m.model.is_loaded || !m.new_conflicts().is_empty() => Cmd::None,
         Msg::Apply => {
+            m.capturing = None;
             for action in m.taken_over() {
                 m.model.working.keybindings.remove(&action);
             }
@@ -698,8 +1009,8 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.model.damaged = damaged;
             m.failures.retain(|(what, _)| *what != Failure::Read);
             m.mention("");
-            // Displays is deliberately not reverted: it owns its own Revert
-            // and never routes through this working copy (main.rs:165-174).
+            // Displays is not reverted here: it has a message of its own, which the bar sends as
+            // well, and never routes through this working copy.
             Cmd::None
         }
         Msg::ConfigLoaded { result: Err(_), .. } => {
@@ -735,8 +1046,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                         // The next one leaves out the same.
                         m.say(APPLYING);
                     } else if left.is_empty() {
-                        // What was edited since is not.
-                        m.say(if m.is_dirty() { "" } else { done });
+                        m.say(done);
                     } else {
                         m.say("");
                         m.fail(Failure::Left, format!("{done}, but for what is damaged"));
@@ -790,25 +1100,30 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::ColorSchemeSelected(index) => {
             if let Some((scheme, _)) = crate::pages::appearance::MODES.get(index) {
-                m.model.working.appearance.color_scheme = *scheme;
+                let appearance = &mut m.model.working.appearance;
+                appearance.color_scheme = *scheme;
+                let accent = &mut appearance.palette.accent;
+                *accent = crate::pages::appearance::accent_in(*scheme, accent).to_string();
             }
+            Cmd::None
+        }
+        Msg::TitleBarsFollowMode => {
+            let palette = &mut m.model.working.appearance.palette;
+            palette.background = FOLLOWS_MODE.to_string();
+            palette.foreground = FOLLOWS_MODE.to_string();
             Cmd::None
         }
         Msg::BarHeightChanged(v) => {
             let height = crate::pages::appearance::spin_px(v);
             m.model.working.appearance.bar_height =
-                height.max(crate::pages::appearance::BAR_HEIGHT_MIN_PX);
-            Cmd::None
-        }
-        Msg::CornerRadiusChanged(v) => {
-            m.model.working.appearance.corner_radius = crate::pages::appearance::spin_px(v);
+                height.clamp(*BAR_HEIGHTS.start(), *BAR_HEIGHTS.end());
             Cmd::None
         }
         Msg::ColorPickerOpened(slot) => {
             m.color_picker = Some(slot);
             // The button that had the focus goes, and without a focus there are no keys.
-            // Tab leads from the switcher to the palette.
-            Cmd::FocusId("nav".to_string())
+            // Tab leads from there to the palette.
+            Cmd::FocusId("appearance_picker_close".to_string())
         }
         Msg::ColorPickerClosed => close_color_picker(m),
         Msg::BackgroundPicked(packed) => {
@@ -880,12 +1195,21 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             if let Some((_, stands_for)) = m.wallpaper_typed.as_mut().filter(|it| it.0 == text) {
                 match result {
                     Ok(path) => {
+                        // It may be another picture by now.
+                        m.preview_of.take_if(|of| *of == path);
                         *stands_for = Some(Some(path.clone()));
                         m.wallpaper_error = None;
                         m.model.working.appearance.wallpaper = Some(path);
                     }
                     Err(reason) => m.wallpaper_error = Some(reason),
                 }
+            }
+            Cmd::None
+        }
+        Msg::WallpaperPreviewed { path, result } => {
+            // There may be another wallpaper by now.
+            if m.preview_of.as_ref() == Some(&path) {
+                m.preview = Some(result);
             }
             Cmd::None
         }
@@ -937,8 +1261,12 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.browse_in_flight = false;
             Cmd::None
         }
+        // It may not have opened at all, which has to be said whatever else is pending.
         Msg::WallpaperPickerEnded => {
-            m.mention("No wallpaper chosen: the file dialog was closed, or could not open");
+            m.fail(
+                Failure::Chooser,
+                "No wallpaper chosen: the file dialog was closed, or could not open",
+            );
             m.browse_in_flight = false;
             Cmd::None
         }
@@ -960,6 +1288,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // the view renders "Press a key…" from `capturing` alone, so the
             // superseded row's button goes back to "Set" on the same frame.
             m.capturing = Some(action);
+            m.held = Default::default();
             Cmd::None
         }
         Msg::CaptureCancelled => {
@@ -978,6 +1307,14 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::HeadDragEnded(x, y) => {
             crate::pages::displays::canvas::drag_ended(&mut m.displays, x, y);
+            Cmd::None
+        }
+        Msg::HeadSelected(i) => {
+            crate::pages::displays::controls::select(&mut m.displays, i);
+            Cmd::None
+        }
+        Msg::HeadPlaced(i) => {
+            crate::pages::displays::controls::pick_place(&mut m.displays, i);
             Cmd::None
         }
         Msg::HeadEnabledToggled(on) => {
@@ -1000,12 +1337,8 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             crate::pages::displays::controls::pick_transform(&mut m.displays, i);
             Cmd::None
         }
-        Msg::DisplaysTest => {
-            crate::pages::displays::submit(m, true);
-            Cmd::None
-        }
         Msg::DisplaysApply => {
-            crate::pages::displays::submit(m, false);
+            crate::pages::displays::submit(m);
             Cmd::None
         }
         Msg::DisplaysRevert => {
@@ -1013,16 +1346,27 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::KeyCaptured { keysym, mods } => {
-            // `false` means `combo_from_keysym` declined -- a lone modifier
-            // press. Stay armed and wait for the real key (contract §2.7
-            // rule 5), the GTK behaviour verbatim. Nothing armed is inert:
+            // `false` means `combo_from_keysym` declined -- a modifier, which is
+            // on the way to a shortcut or one by itself, as is known once it is
+            // let go. Nothing armed is inert:
             // `capture_key` already declines an unarmed press (deviation
             // P3-D1); this is the second gate, for a message that reached
             // the queue some other way.
-            if let Some(action) = m.capturing.clone()
-                && pages::keybindings::apply_capture(&mut m.model.working, &action, keysym, mods)
+            if let Some(action) = m.capturing.clone() {
+                if pages::keybindings::apply_capture(&mut m.model.working, &action, keysym, mods) {
+                    m.capturing = None;
+                } else {
+                    m.held.press(keysym, mods);
+                }
+            }
+            Cmd::None
+        }
+        Msg::KeyReleased { keysym } => {
+            let alone = m.held.release(keysym);
+            if let Some(combo) = alone
+                && let Some(action) = m.capturing.take()
             {
-                m.capturing = None;
+                pages::keybindings::set_binding(&mut m.model.working, &action, combo);
             }
             Cmd::None
         }
@@ -1037,12 +1381,38 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         read => Cmd::Batch(vec![cmd, read]),
     };
     m.settle();
+    let more = [m.preview_wallpaper(), m.let_it_rest(), m.close()];
+    let cmd = more.into_iter().fold(cmd, |cmd, more| match more {
+        Cmd::None => cmd,
+        more => Cmd::Batch(vec![cmd, more]),
+    });
     crate::probe::report(&format!("page {}", m.page.name()));
-    crate::probe::report(&format!("status {}", footer_text(m)));
+    crate::probe::report(&format!("status {}", bar_text(m)));
     for line in state_report_lines(m) {
         crate::probe::report(&line);
     }
     cmd
+}
+
+/// Fold those of `all` that are to be. What the last one says stays.
+fn fold_all(m: &mut SettingsModel, all: [(bool, Msg); 2]) -> Cmd<Msg> {
+    let all = all.into_iter().filter(|(is_to_be, _)| *is_to_be);
+    Cmd::Batch(all.map(|(_, msg)| update(m, msg)).collect())
+}
+
+/// Whether folding `msg` changes what is set of the displays, after which what came of the last
+/// Apply says nothing any more.
+fn is_display_edit(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::HeadDragBegan(..)
+            | Msg::HeadPlaced(_)
+            | Msg::HeadEnabledToggled(_)
+            | Msg::ResolutionSelected(_)
+            | Msg::RefreshSelected(_)
+            | Msg::HeadScaleChanged(_)
+            | Msg::TransformSelected(_)
+    )
 }
 
 /// Whether folding `msg` changes the settings, or begins to.
@@ -1057,15 +1427,15 @@ fn is_edit(msg: &Msg) -> bool {
 /// state. Letting dirty win outright (what the GTK `update_footer` closure
 /// did, and what this used to copy) meant "Failed to save: …" — which
 /// deliberately leaves the model dirty — could never be displayed at all,
-/// nor "Applying…", nor the picker's cancelled/unavailable lines. So the
+/// nor "Applying…", nor that the picker is unavailable. So the
 /// status wins while it is fresh, and the user's next edit is what makes it
-/// stale. Exhaustive on purpose: a new `Msg` has to decide.
+/// stale. What is only said for a while never wins: `SettingsModel::settle` drops it. Exhaustive on purpose: a new `Msg` has to decide.
 fn clears_status(msg: &Msg) -> bool {
     match msg {
         Msg::BarPositionSelected(_)
         | Msg::ColorSchemeSelected(_)
+        | Msg::TitleBarsFollowMode
         | Msg::BarHeightChanged(_)
-        | Msg::CornerRadiusChanged(_)
         | Msg::BackgroundPicked(_)
         | Msg::ForegroundPicked(_)
         | Msg::AccentPicked(_)
@@ -1080,8 +1450,21 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::WorkspaceRenamed(..)
         | Msg::WorkspaceAdded
         | Msg::WorkspaceRemoved(_)
-        | Msg::KeyCaptured { .. } => true,
+        | Msg::KeyCaptured { .. }
+        | Msg::KeyReleased { .. } => true,
         Msg::PageSelected(_)
+        | Msg::Wanted(_)
+        | Msg::Narrowed(_)
+        | Msg::SaidLongEnough(_)
+        | Msg::ApplyAll
+        | Msg::RevertAll
+        | Msg::CloseAsked
+        | Msg::CloseApplied
+        | Msg::CloseDiscarded
+        | Msg::CloseCancelled
+        | Msg::CloseWaited(_)
+        | Msg::Activated(_)
+        | Msg::WallpaperPreviewed { .. }
         | Msg::Apply
         | Msg::Revert
         | Msg::Applied { .. }
@@ -1103,12 +1486,13 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::HeadDragBegan(..)
         | Msg::HeadDragged(..)
         | Msg::HeadDragEnded(..)
+        | Msg::HeadSelected(_)
+        | Msg::HeadPlaced(_)
         | Msg::HeadEnabledToggled(_)
         | Msg::ResolutionSelected(_)
         | Msg::RefreshSelected(_)
         | Msg::HeadScaleChanged(_)
         | Msg::TransformSelected(_)
-        | Msg::DisplaysTest
         | Msg::DisplaysRevert
         | Msg::DisplaysApply => false,
     }
@@ -1117,8 +1501,8 @@ fn clears_status(msg: &Msg) -> bool {
 /// The `state <key> <value…>` lines the probe report carries (plan P4-D10).
 ///
 /// M5-D9's `probe`/`alloc` lines carry geometry only, and the Displays drag
-/// gate has to assert the *model's* rectangle. These four lines are what it
-/// reads; they are written by the same once-per-changed-frame writer as the
+/// gate has to assert the *model's* rectangle. These lines are what it, and that
+/// of the drop-down lists, read; they are written by the same once-per-changed-frame writer as the
 /// other two kinds.
 #[must_use]
 pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
@@ -1145,6 +1529,14 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
         ),
         format!("state displays.scale {scale}"),
         format!("state displays.in_flight {}", m.displays_in_flight),
+        format!(
+            "state displays.transform {}",
+            crate::pages::displays::controls::transform_index(&m.displays)
+        ),
+        format!(
+            "state appearance.bar_position {}",
+            m.model.working.appearance.bar_position
+        ),
     ]
 }
 
@@ -1155,8 +1547,8 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 ///    this process that nothing clears;
 /// 3. why the controls are off: that a Revert reads, or that the saved settings are yet to come;
 /// 4. which shortcuts are why nothing can be applied;
-/// 5. what the app last said;
-/// 6. that there are unsaved changes;
+/// 5. what the app last said, which is nothing that went well while there are changes to apply;
+/// 6. that there are changes to apply, if nothing else is said of the displays that have some;
 /// 7. that any other worker is missing: without the file chooser all can be saved.
 ///
 /// So nothing that is only slow, or fine, hides what is wrong. That goes away once it works,
@@ -1165,6 +1557,23 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 /// After that, what is damaged, as long as it is.
 #[must_use]
 pub fn footer_text(m: &SettingsModel) -> String {
+    let (first, damage) = footer_texts(m);
+    sentences([first, damage])
+}
+
+/// `texts` that say something, each once.
+fn sentences<const N: usize>(texts: [String; N]) -> String {
+    let mut all: Vec<String> = Vec::new();
+    for text in texts {
+        if !text.is_empty() && !all.contains(&text) {
+            all.push(text);
+        }
+    }
+    all.join(". ")
+}
+
+/// The first of those that there is, and what is damaged.
+fn footer_texts(m: &SettingsModel) -> (String, String) {
     let is_save_path_down = !m.workers.reload_available() || !m.workers.fs_available();
     let said = m.said();
     let conflict = conflict_text(m);
@@ -1180,202 +1589,188 @@ pub fn footer_text(m: &SettingsModel) -> String {
         &conflict
     } else if !said.is_empty() {
         &said
-    } else if m.is_dirty() {
-        "Unsaved changes"
+    } else if m.is_dirty() || m.displays_status.is_empty() && pages::displays::can_revert(m) {
+        UNSAVED
     } else {
         &m.worker_warning
     };
-    let damage = damage_text(&m.model.damaged);
-    match first.is_empty() || damage.is_empty() {
-        true => format!("{first}{damage}"),
-        false => format!("{first}. {damage}"),
+    (first.to_string(), damage_text(&m.model.damaged))
+}
+
+/// What the bar says: [`footer_text`], after what there is to say of the displays.
+#[must_use]
+pub fn bar_text(m: &SettingsModel) -> String {
+    let (own, damage) = footer_texts(m);
+    if m.is_asked_to_close() {
+        return sentences([CLOSING.to_string(), conflict_text(m)]);
     }
+    sentences([m.displays_status.clone(), own, damage])
+}
+
+/// Whether the bar's Apply does anything.
+fn can_apply_all(m: &SettingsModel) -> bool {
+    m.can_save() || pages::displays::can_apply(m)
+}
+
+/// What a request to close the window is to come as, if it is not to close.
+///
+/// It closes the second time, so that nothing here can keep it open for good, but only if the user
+/// was at the window since the first: that may have been a click in the taskbar on one that is
+/// minimized, or on another workspace, where nobody has seen what it asks.
+#[must_use]
+pub fn instead_of_closing(m: &SettingsModel) -> Option<Msg> {
+    let is_answered = !matches!(m.closing, Closing::No | Closing::Asked { is_seen: false });
+    (!is_answered && m.is_unsaved()).then_some(Msg::CloseAsked)
 }
 
 /// Which shortcut is for which actions, if that is why nothing can be applied.
 fn conflict_text(m: &SettingsModel) -> String {
-    let listed = pages::keybindings::action_list(m.model.working.workspace_names.len());
     let text = |(combo, actions): (_, Vec<String>)| {
         let combo = pages::keybindings::format_combo(&combo);
-        let (listed, others): (Vec<_>, Vec<_>) = actions
-            .into_iter()
-            .partition(|action| listed.contains(action));
-        if others.is_empty() {
-            let actions = listed.join(" and ");
-            return format!(
-                "{combo} is set for {actions}. Set another for one of them to be able to apply"
-            );
-        }
-        // One that has no row, as those of the power keys.
-        let others: Vec<_> = others
+        let names = actions
             .iter()
-            .map(|action| match action.as_str() {
-                "spawn:icedtea-session lock" => "locking the screen",
-                "spawn:icedtea-session suspend" => "going to sleep",
-                "spawn:icedtea-session hibernate" => "hibernating",
-                action => action,
-            })
-            .collect();
-        let (others, listed) = (others.join(" and "), listed.join(" and "));
-        format!("{combo} is for {others}. Set another for {listed} to be able to apply")
+            .map(|action| pages::keybindings::action_name(action));
+        let names = names.collect::<Vec<_>>().join(" and ");
+        format!("{combo} is set for {names}. Set another for one of them to be able to apply")
     };
     let first = m.new_conflicts().into_iter().next();
     first.map(text).unwrap_or_default()
 }
 
-/// The whole window, rebuilt from the model on every frame.
+/// The whole window, rebuilt from the model on every frame: the list of the pages at the left,
+/// and beside it the page over the bar.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
     let editable = |body: View<Msg>| body.sensitive(m.can_edit());
-    box_(
-        Orientation::Vertical,
-        [
-            // The switcher is wider than a default-sized window. Scrolling it
-            // keeps that width its own: otherwise every page is laid out as
-            // wide as the switcher, with its right edge off the surface.
-            // The bar gets its own space: over the tabs it would take clicks
-            // on their lower edge.
-            scrolled_window(nav(m))
-                .vscrollbar_policy(Policy::Never)
-                .overlay_scrolling(false)
-                .halign(Align::Fill)
-                .id("nav_bar"),
-            stack([
-                page(
-                    "appearance",
-                    "Appearance",
-                    editable(pages::appearance::view(m)),
-                ),
-                page("behavior", "Behavior", editable(pages::behavior::view(m))),
-                page(
-                    "workspaces",
-                    "Workspaces",
-                    editable(pages::workspaces::view(m)),
-                ),
-                // Scrolls itself, and its rows use the full width.
-                stack_page(
-                    "keybindings",
-                    "Keybindings",
-                    editable(pages::keybindings::view(m)),
-                ),
-                page("displays", "Displays", pages::displays::view(m)),
-            ])
-            .visible_child(m.page.name())
-            .id("pages")
-            .halign(Align::Fill)
-            .vexpand(true),
-            footer(m),
-        ],
-    )
-    .id("root")
+    let pages = stack([
+        page(PageId::Appearance, editable(pages::appearance::view(m))),
+        page(PageId::Behavior, editable(pages::behavior::view(m))),
+        page(PageId::Workspaces, editable(pages::workspaces::view(m))),
+        page(PageId::Keybindings, editable(pages::keybindings::view(m))),
+        page(PageId::Displays, pages::displays::view(m)),
+    ])
+    .visible_child(m.page.name())
+    .id("pages")
     .halign(Align::Fill)
-    .vexpand(true)
-    .on_key({
-        // Armed from the model each frame (deviation P3-D1): an unarmed
-        // handler must decline, or `GenericC::on_event` sets `cx.handled`
-        // for every key press and M3's P4-D19 whole-dispatch stop swallows
-        // the keystroke a focused `Entry` was waiting for.
-        let armed = m.capturing.is_some();
-        let has_picker = m.page == PageId::Appearance && m.color_picker.is_some();
-        move |ev| {
-            if has_picker && ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape {
-                return Some(Msg::ColorPickerClosed);
+    .vexpand(true);
+    let content = box_(Orientation::Vertical, std::iter::once(pages).chain(bar(m)))
+        .id("content")
+        .hexpand(true)
+        .valign(Align::Fill);
+    let root = box_(
+        Orientation::Horizontal,
+        [pages::nav(m.page, m.is_narrow), content],
+    );
+    let root = match m.is_narrow {
+        true => root.class("narrow"),
+        false => root,
+    };
+    root.id("root")
+        .halign(Align::Fill)
+        .vexpand(true)
+        .on_key({
+            // Armed from the model each frame (deviation P3-D1): an unarmed
+            // handler must decline, or `GenericC::on_event` sets `cx.handled`
+            // for every key press and M3's P4-D19 whole-dispatch stop swallows
+            // the keystroke a focused `Entry` was waiting for.
+            let armed = m.capturing.is_some();
+            let is_asked = m.is_asked_to_close();
+            let has_picker = m.page == PageId::Appearance && m.color_picker.is_some();
+            move |ev| {
+                let is_escape =
+                    ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape;
+                if is_escape && is_asked {
+                    return Some(Msg::CloseCancelled);
+                }
+                if is_escape && has_picker {
+                    return Some(Msg::ColorPickerClosed);
+                }
+                pages::keybindings::capture_key(armed, ev)
             }
-            pages::keybindings::capture_key(armed, ev)
-        }
-    })
+        })
+        .on_key_released({
+            let armed = m.capturing.is_some();
+            move |ev| pages::keybindings::release_key(armed, ev)
+        })
 }
 
 /// One stack page over a body that sizes itself: scrollable, because the
-/// window may be shorter than the body and the footer below must stay put.
+/// window may be shorter than the body and the bar below must stay put.
 /// A body must not `vexpand`: a scroller has no spare height to hand out, and
 /// an expanding child asks for none of its own.
-fn page(name: &str, title: &str, body: View<Msg>) -> View<Msg> {
-    stack_page(
-        name,
-        title,
-        scrolled_window(body.halign(Align::Center).valign(Align::Center))
-            .halign(Align::Fill)
-            .vexpand(true),
-    )
+fn page(page: PageId, body: View<Msg>) -> View<Msg> {
+    let scroller = scrolled_window(body.valign(Align::Start))
+        .hscrollbar_policy(Policy::Never)
+        .halign(Align::Fill)
+        .vexpand(true);
+    stack_page(page.name(), page.title(), scroller)
 }
 
-/// The page switcher. `Stack` + `StackSwitcher`, not `StackSidebar` (spec D7:
-/// the sidebar's eviction defect is out of M5's scope).
-fn nav(m: &SettingsModel) -> View<Msg> {
-    // Without this the switcher builds with `selected = 0` whatever page the
-    // stack is showing: `$ICEDTEA_SETTINGS_PAGE=behavior` opened on Behavior
-    // with "Appearance" checked, and clicking the lit button was swallowed by
-    // `StackSwitcherC::on_event`'s `index == self.selected` early return.
-    stack_switcher(pages::page_infos())
-        .selected(m.page.index())
-        .id("nav")
-        .on_selected(Msg::PageSelected)
-}
-
-/// How tall the status gets, about five lines, before it scrolls.
+/// How tall the bar's text gets, about five lines, before it scrolls.
 const STATUS_MAX_PX: i32 = 90;
 
-/// Status line plus Revert and Apply. Every value here is computed from the
-/// model — there is no dirty flag and no `Rc<dyn Fn()>` to call.
+/// The bar at the bottom, for as long as there is something to say, or to apply: the text, and
+/// Revert and Apply. They are for all pages.
 ///
-/// The action cluster leads and the status label takes the remaining width, so
-/// the buttons keep a fixed position whatever the status says: a trailing
-/// cluster's hit target moved with the text, and a click read from a
-/// just-changed frame landed on Revert instead of Apply.
-///
-/// They are at the bottom, which stays where it is when the status takes more
-/// lines.
-fn footer(m: &SettingsModel) -> View<Msg> {
-    let dirty = m.is_dirty();
-    box_(
-        Orientation::Horizontal,
-        [
-            // Dirty is not enough: a worker that never started accepts the
-            // request and never answers, so the button would stay live and
-            // the footer would park on "Applying…" for the session. Revert
-            // reads the store on the filesystem worker; Apply writes it on
-            // the reload worker.
-            button("Revert")
-                .id("revert")
-                .valign(Align::End)
-                .sensitive((dirty || !m.model.is_loaded) && m.workers.fs_available())
-                .on_click(Msg::Revert),
-            button("Apply")
-                .id("apply")
-                .valign(Align::End)
-                .sensitive(
-                    dirty
-                        && m.can_edit()
-                        && m.workers.reload_available()
-                        && m.new_conflicts().is_empty(),
-                )
-                .on_click(Msg::Apply),
-            // The list of damaged settings can be longer than the window is
-            // wide, and than there is room for on several lines.
-            scrolled_window(
-                label(&footer_text(m))
-                    .id("status")
-                    .wrap_mode(WrapMode::WordChar)
-                    .halign(Align::Fill),
-            )
-            .id("status_scroll")
-            .hscrollbar_policy(Policy::Never)
-            .propagate_natural_height(true)
-            .max_content_height(STATUS_MAX_PX)
-            .valign(Align::Center)
-            .hexpand(true),
-        ],
-    )
-    .id("footer")
-    .margin(8, 8, 8, 8)
+/// The text takes what the buttons leave, on several lines if need be: their place is the same
+/// whatever it says, and the bottom of the window stays where it is.
+fn bar(m: &SettingsModel) -> Option<View<Msg>> {
+    let text = bar_text(m);
+    if text.is_empty() {
+        return None;
+    }
+    // The list of damaged settings can be longer than the window is
+    // wide, and than there is room for on several lines.
+    let status = scrolled_window(crate::pages::text(&text).id("status"))
+        .id("status_scroll")
+        .hscrollbar_policy(Policy::Never)
+        .propagate_natural_height(true)
+        .max_content_height(STATUS_MAX_PX)
+        .valign(Align::Center)
+        .hexpand(true);
+    let mut parts = vec![status];
+    let choice = |id: &str, name: &str, msg: Msg| {
+        button(name).id(id).key(id).valign(Align::End).on_click(msg)
+    };
+    let is_asked = m.is_asked_to_close();
+    if is_asked {
+        parts.extend([
+            choice("close_cancel", "Cancel", Msg::CloseCancelled),
+            choice("close_discard", "Discard", Msg::CloseDiscarded),
+            choice("close_apply", "Apply", Msg::CloseApplied)
+                .class("suggested-action")
+                .sensitive(can_apply_all(m)),
+        ]);
+    }
+    let is_changed = m.is_dirty() || !m.model.is_loaded || pages::displays::can_revert(m);
+    if is_changed && !is_asked {
+        // Something to apply is not enough: a worker that never started accepts the
+        // request and never answers, so the button would stay live and
+        // the bar would park on "Applying…" for the session. Revert
+        // reads the store on the filesystem worker; Apply writes it on
+        // the reload worker.
+        parts.push(
+            choice("revert", "Revert", Msg::RevertAll)
+                .sensitive(m.can_reload() || pages::displays::can_revert(m)),
+        );
+        parts.push(
+            choice("apply", "Apply", Msg::ApplyAll)
+                .class("suggested-action")
+                .sensitive(can_apply_all(m)),
+        );
+    }
+    let bar = box_(Orientation::Horizontal, parts).spacing(10);
+    Some(bar.id("footer").halign(Align::Fill))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{ColorSlot, Failure, Msg, SettingsModel, footer_text, update, view};
+    use super::{
+        APPLYING, ColorSlot, Failure, Msg, SettingsModel, UNSAVED, bar_text, footer_text, update,
+        view,
+    };
     use crate::compositor_reload::ReloadOutcome;
-    use crate::pages::PageId;
+    use crate::pages::{self, PageId};
     use icedtea_registry_schema::ColorScheme;
     use icedtea_registry_schema::theme::FOLLOWS_MODE;
     use icedtea_ui::view::Cmd;
@@ -1439,6 +1834,10 @@ pub(crate) mod tests {
                                 .map(|path| path.display().to_string()),
                         }
                     }
+                    crate::ipc::fs::FsRequest::PreviewWallpaper { path } => {
+                        let result = crate::wallpaper::preview(std::path::Path::new(&path));
+                        Msg::WallpaperPreviewed { path, result }
+                    }
                     crate::ipc::fs::FsRequest::LoadConfig {
                         registry, number, ..
                     } => {
@@ -1473,9 +1872,17 @@ pub(crate) mod tests {
             failures: Vec::new(),
             worker_warning: String::new(),
             capturing: None,
+            held: Default::default(),
             conflicts: Vec::new(),
             wallpaper_typed: None,
             wallpaper_error: None,
+            default_wallpaper: None,
+            preview_of: None,
+            preview: None,
+            closing: super::Closing::No,
+            closings: 0,
+            is_active: true,
+            displays_unsettled: false,
             portal_available: true,
             browse_in_flight: false,
             chosen: None,
@@ -1485,6 +1892,8 @@ pub(crate) mod tests {
             reverts: None,
             is_stale: false,
             follows: None,
+            fleeting: (String::new(), 0),
+            is_narrow: false,
             color_picker: None,
             displays: crate::pages::displays::state::DisplaysState::new(),
             displays_status: String::new(),
@@ -1520,29 +1929,23 @@ pub(crate) mod tests {
     fn the_pixel_spin_buttons_write_clamped_integers() {
         let (mut m, _workers) = test_model();
         update(&mut m, Msg::BarHeightChanged(31.6));
-        update(&mut m, Msg::CornerRadiusChanged(-4.0));
+        update(&mut m, Msg::SnapGapChanged(-4.0));
         assert_eq!(m.model.working.appearance.bar_height, 32);
-        assert_eq!(m.model.working.appearance.corner_radius, 0);
+        assert_eq!(m.model.working.appearance.snap_gap, 0);
         assert!(m.model.is_dirty(), "an edit makes the model dirty");
     }
 
-    /// The registry refuses a bar without a height, and all else that is applied with it.
-    // Mutation check: let the control or the message go down to 0.
+    /// The registry refuses a height that the bar cannot have, and all else that is applied with it.
+    // Mutation checks: let the message go below, and above, what there can be.
     #[test]
-    fn the_smallest_bar_height_can_be_saved() {
-        let (mut m, _workers) = test_model();
-        let opened = m.model.saved.clone();
-        update(&mut m, Msg::BarHeightChanged(0.0));
-        assert_eq!(m.model.working.appearance.bar_height, 1);
-        crate::model::apply(&m.model.working, &[&opened], &m.registry).expect("it is taken");
-        let path = icedtea_registry_schema::appearance::BAR_HEIGHT;
-        let spec = icedtea_registry_schema::first_party_schema()
-            .into_iter()
-            .find(|spec| spec.path == path)
-            .and_then(|spec| spec.range)
-            .expect("a range");
-        let low = u64::try_from(crate::pages::appearance::BAR_HEIGHT_MIN_PX).expect("positive");
-        assert_eq!(spec.0, icedtea_registry::Value::Uint(low));
+    fn the_smallest_and_the_largest_bar_height_can_be_saved() {
+        for (asked, is) in [(0.0, 28), (1000.0, 96)] {
+            let (mut m, _workers) = test_model();
+            let opened = m.model.saved.clone();
+            update(&mut m, Msg::BarHeightChanged(asked));
+            assert_eq!(m.model.working.appearance.bar_height, is);
+            crate::model::apply(&m.model.working, &[&opened], &m.registry).expect("it is taken");
+        }
     }
 
     #[test]
@@ -1653,7 +2056,7 @@ pub(crate) mod tests {
         saved.workspace_names = vec!["mine".to_string()];
         saved.save(&m.registry).expect("save");
         m.model.is_loaded = false;
-        assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
+        assert!(is_idle(&update(&mut m, Msg::Apply)));
         assert_eq!(footer_text(&m), super::NOT_LOADED);
         run_task(&update(&mut m, Msg::Revert));
         workers.settle(&mut m);
@@ -1798,7 +2201,7 @@ pub(crate) mod tests {
         run_task(&update(&mut m, Msg::SettingsChanged));
         workers.settle(&mut m);
         assert_eq!(m.model.working.behavior.terminal, "mine");
-        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert_eq!(footer_text(&m), UNSAVED);
     }
 
     /// An edit made while an Apply is in flight is still unsaved when the
@@ -1949,10 +2352,10 @@ pub(crate) mod tests {
         assert!(m.is_dirty());
         assert_eq!(footer_text(&m), "Applying\u{2026}");
 
-        update(&mut m, Msg::CornerRadiusChanged(4.0));
+        update(&mut m, Msg::SnapGapChanged(4.0));
         assert_eq!(
             footer_text(&m),
-            "Unsaved changes",
+            UNSAVED,
             "the next edit is what makes a status stale"
         );
     }
@@ -1970,7 +2373,7 @@ pub(crate) mod tests {
         run_task(&first);
         assert!(m.browse_in_flight);
         assert!(
-            matches!(update(&mut m, Msg::WallpaperBrowse), Cmd::None),
+            is_idle(&update(&mut m, Msg::WallpaperBrowse)),
             "the latch holds while a chooser is up"
         );
         assert!(workers.portal.try_recv().is_ok(), "one request went out");
@@ -1999,7 +2402,7 @@ pub(crate) mod tests {
         run_task(&update(&mut m, Msg::WallpaperChosen(path.clone())));
         workers.settle(&mut m);
         assert_eq!(m.wallpaper_text(), path.display().to_string());
-        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert_eq!(footer_text(&m), UNSAVED);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -2019,7 +2422,7 @@ pub(crate) mod tests {
         let (workers, reload, _portal, fs) = crate::ipc::handles_for_test();
         let mut m = SettingsModel::with_loaded(direct_registry(), None, workers);
         assert_eq!(footer_text(&m), super::NOT_LOADED);
-        assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
+        assert!(is_idle(&update(&mut m, Msg::Apply)));
         update(&mut m, came(0, "late"));
         assert_eq!(m.model.saved.workspace_names, ["late"]);
         assert!(m.model.is_loaded && m.status.is_empty());
@@ -2081,13 +2484,13 @@ pub(crate) mod tests {
             let before = m.model.working.clone();
             m.browse_in_flight = true;
             for msg in [
-                Msg::BarHeightChanged(99.0),
+                Msg::BarHeightChanged(90.0),
                 Msg::CaptureArmed("close".to_string()),
                 Msg::WallpaperBrowse,
                 Msg::WallpaperChosen("/a.png".into()),
                 Msg::ConfigReloaded,
             ] {
-                assert!(matches!(update(&mut m, msg), Cmd::None));
+                assert!(is_idle(&update(&mut m, msg)));
             }
             assert_eq!(m.model.working, before);
             assert!(m.capturing.is_none() && !m.browse_in_flight);
@@ -2107,7 +2510,7 @@ pub(crate) mod tests {
                 m.workers = crate::ipc::dead_handles_for_test();
             }
             m.worker_warning = "a worker is missing".to_string();
-            m.model.working.appearance.bar_height = 99;
+            m.model.working.appearance.bar_height = 90;
             (m, workers)
         };
         type Set = fn(&mut SettingsModel);
@@ -2124,7 +2527,7 @@ pub(crate) mod tests {
             (false, &[reverts, not_loaded, said], super::READING),
             (false, &[not_loaded, said], super::NOT_LOADED),
             (false, &[said], "Applied"),
-            (false, &[], "Unsaved changes"),
+            (false, &[], UNSAVED),
             (false, &[clean], missing),
         ];
         for (is_save_path_down, there, says) in cases {
@@ -2183,7 +2586,7 @@ pub(crate) mod tests {
             assert_eq!(line.contains("not saved"), m.is_dirty(), "{line}");
             update(&mut m, Msg::BarHeightChanged(50.0));
             let line = footer_text(&m);
-            assert!(line.starts_with("Unsaved changes"), "{line}");
+            assert!(line.starts_with(UNSAVED), "{line}");
             assert_eq!(line.contains("Damaged"), says == "Damaged", "{line}");
         }
 
@@ -2257,7 +2660,7 @@ pub(crate) mod tests {
         update(&mut m, Msg::WallpaperEdited("/not/yet".to_string()));
         elsewhere(&m, &|now| {
             now.appearance.bar_height = 60;
-            now.appearance.corner_radius = 3;
+            now.appearance.snap_gap = 3;
             now.appearance.wallpaper = Some("/b.png".to_string());
             now.behavior.terminal = "foot".to_string();
         });
@@ -2271,12 +2674,12 @@ pub(crate) mod tests {
         workers.settle(&mut m);
         let working = &m.model.working;
         assert_eq!(working.appearance.bar_height, 50, "the user's own");
-        assert_eq!(working.appearance.corner_radius, 3);
+        assert_eq!(working.appearance.snap_gap, 3);
         assert_eq!(working.behavior.terminal, "foot");
         assert_eq!(m.wallpaper_text(), "/not/yet");
         assert_eq!(m.model.saved.appearance.bar_height, 60);
         assert!(m.is_dirty() && !m.is_stale);
-        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert_eq!(footer_text(&m), UNSAVED);
 
         // Not while an Apply is under way, but after it.
         run_task(&update(&mut m, Msg::Apply));
@@ -2385,8 +2788,8 @@ pub(crate) mod tests {
         store: std::sync::Arc<std::sync::Mutex<icedtea_registry::Store>>,
         /// Read, and not answered yet.
         read: Vec<Msg>,
-        /// What the user has set the corner radius to, unless they took it back.
-        radius: Option<i32>,
+        /// What the user has set the gap to, unless they took it back.
+        gap: Option<i32>,
         /// Whether the window is yet to hear of a change.
         is_news: bool,
         seq: u64,
@@ -2429,7 +2832,7 @@ pub(crate) mod tests {
                 workers,
                 store,
                 read: Vec::new(),
-                radius: None,
+                gap: None,
                 is_news: false,
                 seq,
                 next: 20,
@@ -2496,13 +2899,13 @@ pub(crate) mod tests {
             match event {
                 Event::Edits if self.m.can_edit() => {
                     self.next += 1;
-                    self.radius = Some(self.next);
-                    self.send(Msg::CornerRadiusChanged(self.next.into()));
+                    self.gap = Some(self.next);
+                    self.send(Msg::SnapGapChanged(self.next.into()));
                 }
                 Event::PutsBack if self.m.can_edit() => {
-                    let radius = self.m.model.saved.appearance.corner_radius;
-                    self.radius = Some(radius);
-                    self.send(Msg::CornerRadiusChanged(radius.into()));
+                    let gap = self.m.model.saved.appearance.snap_gap;
+                    self.gap = Some(gap);
+                    self.send(Msg::SnapGapChanged(gap.into()));
                 }
                 Event::Edits | Event::PutsBack => {}
                 Event::Applies => {
@@ -2517,7 +2920,8 @@ pub(crate) mod tests {
                 }
                 Event::ChangedElsewhere => {
                     self.next += 1;
-                    let height = icedtea_registry::Value::Uint(self.next.unsigned_abs().into());
+                    let height = super::BAR_HEIGHTS.start() + self.next;
+                    let height = icedtea_registry::Value::Uint(height.unsigned_abs().into());
                     let path = icedtea_registry_schema::appearance::BAR_HEIGHT;
                     self.m.registry.set(path, &height).expect("set");
                 }
@@ -2554,7 +2958,7 @@ pub(crate) mod tests {
             let worked = matches!(answer, Msg::ConfigLoaded { result: Ok(_), .. });
             self.send(answer);
             if was_reverting && !self.m.is_reverting() && worked {
-                self.radius = None;
+                self.gap = None;
             }
         }
 
@@ -2577,8 +2981,8 @@ pub(crate) mod tests {
             let (stored, damaged) = crate::model::load(&m.registry).expect("load");
             assert_eq!(m.model.saved, *stored);
             let mut working = (*stored).clone();
-            if let Some(radius) = self.radius {
-                working.appearance.corner_radius = radius;
+            if let Some(gap) = self.gap {
+                working.appearance.snap_gap = gap;
             }
             assert_eq!(m.model.working, working);
             assert_eq!(m.model.damaged, damaged);
@@ -2586,7 +2990,7 @@ pub(crate) mod tests {
             assert_eq!(line.matches("Damaged").count(), damaged.len(), "{line}");
             let is_unsaved = working != *stored;
             assert_eq!(m.is_dirty(), is_unsaved, "{line}");
-            let says_so = line.contains("Unsaved") || line.contains("Failed to save");
+            let says_so = line.contains(UNSAVED) || line.contains("Failed to save");
             let read_failed = line.contains("Could not read");
             assert!(says_so == is_unsaved || read_failed && is_unsaved, "{line}");
             assert!(!line.contains("Applying"), "{line}");
@@ -2647,20 +3051,50 @@ pub(crate) mod tests {
         });
     }
 
-    /// Whether nothing is asked for.
+    /// Whether nothing is asked for: what is said for a while only is not.
     fn is_idle(cmd: &Cmd<Msg>) -> bool {
         match cmd {
-            Cmd::None => true,
+            Cmd::None | Cmd::After(..) => true,
             Cmd::Batch(cmds) => cmds.iter().all(is_idle),
             _ => false,
         }
     }
 
     /// A Revert disarms the row that waits for a key: the next one the user presses may be for
-    /// anything.
-    // Mutation check: leave it armed.
+    /// anything. So do an Apply, also one of the displays alone, a request to close the window,
+    /// and another page.
+    // Mutation check: leave it armed, by each of what ends it.
     #[test]
     fn a_revert_ends_the_wait_for_a_key() {
+        for end in [
+            Msg::Apply,
+            Msg::ApplyAll,
+            Msg::RevertAll,
+            Msg::CloseAsked,
+            Msg::PageSelected(0),
+        ] {
+            for is_display in [false, true] {
+                let (mut m, _workers) = test_model();
+                if is_display {
+                    edit_display(&mut m);
+                } else {
+                    update(&mut m, Msg::BarHeightChanged(50.0));
+                }
+                update(&mut m, Msg::CaptureArmed("close".to_string()));
+                assert!(m.capturing.is_some());
+                let what = format!("{end:?}");
+                update(&mut m, end.clone());
+                assert_eq!(m.capturing, None, "{what}, a display: {is_display}");
+            }
+        }
+        // Its row goes, with the workspace.
+        let (mut m, _workers) = test_model();
+        let count = m.model.working.workspace_names.len();
+        update(&mut m, Msg::CaptureArmed(format!("workspace:{count}")));
+        assert!(m.capturing.is_some());
+        update(&mut m, Msg::WorkspaceRemoved(0));
+        assert_eq!(m.capturing, None);
+
         let (mut m, workers) = test_model();
         update(&mut m, Msg::CaptureArmed("close".to_string()));
         run_task(&update(&mut m, Msg::Revert));
@@ -2721,8 +3155,8 @@ pub(crate) mod tests {
         assert!(!m.can_edit());
         let result = Err("away".to_string());
         update(&mut m, Msg::ConfigLoaded { number: 1, result });
-        update(&mut m, Msg::BarHeightChanged(99.0));
-        assert_eq!(m.model.working.appearance.bar_height, 99);
+        update(&mut m, Msg::BarHeightChanged(90.0));
+        assert_eq!(m.model.working.appearance.bar_height, 90);
     }
 
     /// A Revert reads only once all that is applied is written, however that ends. The last thing
@@ -2745,13 +3179,13 @@ pub(crate) mod tests {
                 update(&mut m, Msg::BarHeightChanged(height));
                 update(&mut m, Msg::Apply);
             }
-            assert!(matches!(update(&mut m, Msg::Revert), Cmd::None));
+            assert!(is_idle(&update(&mut m, Msg::Revert)));
             assert_eq!(footer_text(&m), super::READING);
             let answer = applied(&m);
-            assert!(matches!(update(&mut m, answer), Cmd::None));
+            assert!(is_idle(&update(&mut m, answer)));
             assert_eq!(footer_text(&m), super::READING);
             let answer = last(&m);
-            assert!(matches!(update(&mut m, answer), Cmd::Task(_)));
+            run_task(&update(&mut m, answer));
         }
         let (mut m, _workers) = test_model();
         update(&mut m, Msg::BarHeightChanged(40.0));
@@ -2760,7 +3194,7 @@ pub(crate) mod tests {
         update(&mut m, Msg::Apply);
         for _ in 0..2 {
             let answer = applied(&m);
-            assert!(matches!(update(&mut m, answer), Cmd::None));
+            assert!(is_idle(&update(&mut m, answer)));
         }
         assert!(m.can_edit() && m.model.working.appearance.bar_height == 40);
     }
@@ -2789,8 +3223,8 @@ pub(crate) mod tests {
         //
         // Mutation check: seed `m.status` from `worker_warning` in
         // `SettingsModel::new` again and leave `footer_text` reading only
-        // `status`; this assertion fails with "Unsaved changes".
-        update(&mut m, Msg::CornerRadiusChanged(4.0));
+        // `status`; this assertion fails with UNSAVED.
+        update(&mut m, Msg::SnapGapChanged(4.0));
         assert!(m.is_dirty());
         assert!(
             footer_text(&m).contains("could not start"),
@@ -2866,20 +3300,20 @@ pub(crate) mod tests {
             let probe = probe_of(m);
             let mut nodes = probe.root().descendants();
             let revert = nodes.find(|node| node.id().is_some_and(|id| id.as_str() == "revert"));
-            let states = revert.expect("it is in the tree").states();
-            let is_disabled = states.contains(icedtea_ui::css::node::PseudoStates::DISABLED);
-            assert_eq!(is_disabled, is_loaded);
+            // With all as it is saved there is nothing to revert.
+            assert_eq!(revert.is_none(), is_loaded);
+            if let Some(revert) = revert {
+                let off = icedtea_ui::css::node::PseudoStates::DISABLED;
+                assert!(!revert.states().contains(off));
+            }
         }
     }
 
-    /// The page switcher is told which page the stack is showing.
+    /// The list of the pages is told which one the stack is showing.
     ///
-    /// Mutation check: drop `nav`'s `.selected(m.page.index())` and the
-    /// switcher checks "Appearance" while Behavior is on screen — and
-    /// clicking the lit button is then swallowed by `StackSwitcherC::
-    /// on_event`'s `index == self.selected` early return.
+    /// Mutation check: drop `nav`'s `.selected(current.index())`.
     #[test]
-    fn the_switcher_checks_the_page_the_stack_is_showing() {
+    fn the_list_marks_the_page_the_stack_is_showing() {
         let (mut m, _dir, _workers) = model();
         m.page = PageId::Behavior;
         let index = m.page.index();
@@ -2889,7 +3323,7 @@ pub(crate) mod tests {
             .root()
             .descendants()
             .find(|node| node.id().is_some_and(|id| id.as_str() == "nav"))
-            .expect("the switcher is in the tree");
+            .expect("the list is in the tree");
         let checked: Vec<usize> = nav
             .children()
             .into_iter()
@@ -2897,11 +3331,11 @@ pub(crate) mod tests {
             .filter(|(_, button)| {
                 button
                     .states()
-                    .contains(icedtea_ui::css::node::PseudoStates::CHECKED)
+                    .contains(icedtea_ui::css::node::PseudoStates::SELECTED)
             })
             .map(|(i, _)| i)
             .collect();
-        assert_eq!(checked, vec![index], "exactly the shown page is checked");
+        assert_eq!(checked, vec![index], "exactly the shown page is marked");
     }
 
     /// `update` never blocks and never calls D-Bus: Apply hands the work to
@@ -2929,7 +3363,188 @@ pub(crate) mod tests {
             m.is_dirty(),
             "an external reload must not touch the working copy"
         );
+        m.model.saved = m.model.working.clone();
+        update(&mut m, Msg::ConfigReloaded);
         assert_eq!(m.status, "Compositor reloaded its configuration");
+    }
+
+    /// Run what there is to run of `cmd`, if anything.
+    fn run_tasks(cmd: &Cmd<Msg>) {
+        match cmd {
+            Cmd::Task(task) => task(),
+            Cmd::Batch(cmds) => cmds.iter().for_each(run_tasks),
+            _ => {}
+        }
+    }
+
+    /// Every way to change something: what is typed, dragged, or chosen in a list or by the keys.
+    fn changes(m: &SettingsModel, image: &std::path::Path) -> Vec<Vec<Msg>> {
+        use crate::model::CaptureMods;
+        use pages::displays::canvas::{CANVAS_H, CANVAS_W};
+        use xkbcommon::xkb::keysyms;
+        let accent = f64::from(0x0012_3456);
+        let none = CaptureMods::default();
+        let armed = || Msg::CaptureArmed("close".to_string());
+        let (left, right, y) = (CANVAS_W / 4.0, CANVAS_W - 8.0, CANVAS_H / 2.0);
+        let behavior = &m.model.working.behavior;
+        vec![
+            vec![Msg::ColorSchemeSelected(0)],
+            vec![Msg::BarPositionSelected(0)],
+            vec![Msg::BarHeightChanged(50.0)],
+            vec![Msg::BackgroundPicked(accent)],
+            vec![Msg::BackgroundPicked(accent), Msg::ForegroundPicked(accent)],
+            vec![Msg::AccentPicked(accent)],
+            vec![Msg::SnapGapChanged(77.0)],
+            vec![Msg::RaiseOnFocusToggled(!behavior.raise_on_focus)],
+            vec![Msg::HideBarOnFullscreenToggled(
+                !behavior.hide_bar_on_fullscreen,
+            )],
+            vec![Msg::SnapEnabledToggled(!behavior.snap_enabled)],
+            vec![Msg::TerminalEdited("another".to_string())],
+            vec![Msg::WallpaperEdited(image.display().to_string())],
+            vec![Msg::WallpaperChosen(image.to_path_buf())],
+            vec![Msg::WorkspaceRenamed(0, "another".to_string())],
+            vec![Msg::WorkspaceAdded],
+            vec![Msg::WorkspaceRemoved(0)],
+            vec![
+                armed(),
+                Msg::KeyCaptured {
+                    keysym: keysyms::KEY_F9,
+                    mods: none,
+                },
+            ],
+            vec![
+                armed(),
+                Msg::KeyCaptured {
+                    keysym: keysyms::KEY_Control_R,
+                    mods: none,
+                },
+                Msg::KeyReleased {
+                    keysym: keysyms::KEY_Control_R,
+                },
+            ],
+            vec![Msg::HeadDragBegan(left, y), Msg::HeadDragged(right, y)],
+            vec![Msg::HeadDragBegan(left, y), Msg::HeadDragEnded(right, y)],
+            vec![Msg::HeadPlaced(2)],
+            vec![Msg::HeadEnabledToggled(false)],
+            vec![Msg::ResolutionSelected(1)],
+            vec![Msg::RefreshSelected(1)],
+            vec![Msg::HeadScaleChanged(2.0)],
+            vec![Msg::TransformSelected(1)],
+        ]
+    }
+
+    /// The two displays that there are for [`changes`].
+    fn two_heads() -> Vec<Head> {
+        use pages::displays::fixtures::{head_with_modes, mode};
+        [("A", 0), ("B", 1920)]
+            .map(|(name, x)| {
+                let modes = vec![
+                    mode(1920, 1080, 60_000, true),
+                    mode(1920, 1080, 50_000, false),
+                    mode(800, 600, 60_000, false),
+                ];
+                head_with_modes(name, modes, x, 0, true)
+            })
+            .to_vec()
+    }
+
+    /// That something went well never covers that there are changes to apply, whichever is first,
+    /// whatever was changed and however. It is not back either once they are taken back. What is
+    /// wrong is said all the same.
+    // Mutation checks: do not have `settle` forget it; forget only the one of the settings, or of
+    // the displays; go by the settings only, or by the displays only; forget what is wrong.
+    #[test]
+    fn what_is_to_be_applied_is_said_after_any_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = a_real_image(dir.path(), "a.png");
+        let set_up = || {
+            let (mut m, workers) = test_model();
+            let heads = OutputsMsg::HeadsChanged(two_heads());
+            update(&mut m, Msg::Outputs(Arc::new(heads)));
+            (m, workers)
+        };
+        let applied = |m: &SettingsModel, outcome| Msg::Applied {
+            shipped: Arc::new(m.model.saved.clone()),
+            result: Ok((outcome, Vec::new())),
+        };
+        type Well<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
+        let successes: [Well; 5] = [
+            &|m| applied(m, ReloadOutcome::Reloaded),
+            &|m| applied(m, ReloadOutcome::CompositorAbsent),
+            &|_| Msg::ConfigReloaded,
+            &|_| Msg::WallpaperPickerCancelled,
+            &|_| Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded)),
+        ];
+        let is_changed = |m: &SettingsModel| m.is_dirty() || pages::displays::can_revert(m);
+        let count = changes(&set_up().0, &image).len();
+        for at in 0..count {
+            let change = |m: &mut SettingsModel, workers: &TestWorkers| {
+                let all = changes(m, &image).swap_remove(at);
+                let what = format!("{all:?}");
+                for msg in all {
+                    run_tasks(&update(m, msg));
+                }
+                workers.settle(m);
+                assert!(is_changed(m), "{what} changes nothing");
+                what
+            };
+            for (number, success) in successes.iter().enumerate() {
+                let (mut m, workers) = set_up();
+                let msg = success(&m);
+                let what = format!("success {number}");
+                update(&mut m, msg);
+                assert!(!["", UNSAVED].contains(&&*bar_text(&m)), "{what}");
+                let changed = change(&mut m, &workers);
+                assert_eq!(bar_text(&m), UNSAVED, "{what}, {changed}");
+                let msg = success(&m);
+                update(&mut m, msg);
+                assert_eq!(bar_text(&m), UNSAVED, "{changed}, {what}");
+
+                // As the displays are told anew by another program.
+                let mut heads = two_heads();
+                heads[1].y = 300;
+                let heads = OutputsMsg::HeadsChanged(heads);
+                update(&mut m, Msg::Outputs(Arc::new(heads)));
+                assert_eq!(bar_text(&m), UNSAVED, "{changed}, {what}");
+
+                run_tasks(&update(&mut m, Msg::RevertAll));
+                workers.settle(&mut m);
+                assert!(!is_changed(&m), "{changed}");
+                assert_eq!(bar_text(&m), "", "{what}, {changed}");
+            }
+
+            // What is wrong with the one stays with a change of the other.
+            let (mut m, workers) = set_up();
+            m.fail(Failure::Worker, "");
+            m.displays_status = pages::displays::STATUS_REJECTED.to_string();
+            let failure = super::worker_text(&m);
+            let changed = change(&mut m, &workers);
+            let wrong = match m.is_dirty() {
+                true => pages::displays::STATUS_REJECTED,
+                false => failure.as_str(),
+            };
+            assert!(bar_text(&m).contains(wrong), "{changed}: {}", bar_text(&m));
+            // So does that an Apply is under way.
+            let (mut m, workers) = set_up();
+            m.status = APPLYING.to_string();
+            m.displays_status = APPLYING.to_string();
+            m.displays_in_flight = true;
+            let changed = change(&mut m, &workers);
+            assert!(bar_text(&m).contains(APPLYING), "{changed}");
+        }
+    }
+
+    /// A worker that is missed only for the file chooser is said after what is to be applied, also
+    /// if that is a display.
+    // Mutation check: leave out the displays in `footer_texts`.
+    #[test]
+    fn a_display_to_apply_is_said_before_a_missing_chooser() {
+        let (mut m, _workers) = test_model();
+        m.worker_warning = "a worker is missing".to_string();
+        assert_eq!(bar_text(&m), "a worker is missing");
+        edit_display(&mut m);
+        assert_eq!(bar_text(&m), UNSAVED);
     }
 
     /// What was said before is over with a reload, but for what is wrong and for an Apply
@@ -2957,7 +3572,7 @@ pub(crate) mod tests {
             (&|m| applied(m, reloaded, &[]), false),
             (&|m| applied(m, absent, &[]), false),
             (&|_| Msg::WallpaperPickerCancelled, false),
-            (&|_| Msg::WallpaperPickerEnded, false),
+            (&|_| Msg::WallpaperPickerEnded, true),
             (&|_| Msg::ConfigReloaded, false),
             (&|m| applied(m, reloaded, &[terminal]), true),
             (&|m| applied(m, absent, &[terminal]), true),
@@ -3022,11 +3637,26 @@ pub(crate) mod tests {
         out
     }
 
-    pub(crate) fn probe_of(m: SettingsModel) -> icedtea_ui::view::app::Probe<Msg> {
+    pub(crate) fn probe_of(mut m: SettingsModel) -> icedtea_ui::view::app::Probe<Msg> {
+        // As the first frame would tell it.
+        m.is_narrow = true;
+        probe_in(m, (480, 420))
+    }
+
+    /// The same in a window of that `size`.
+    pub(crate) fn probe_in(
+        m: SettingsModel,
+        size: (u32, u32),
+    ) -> icedtea_ui::view::app::Probe<Msg> {
+        let sheet = crate::style::sheet_in(
+            icedtea_ui::app::ThemeEnv::default(),
+            ColorScheme::Dark,
+            &icedtea_registry_schema::Palette::default(),
+        );
         icedtea_ui::view::App::new(m, update, view)
             .probe(
-                (480, 420),
-                icedtea_ui::app::compile_theme(&icedtea_ui::app::ThemeSource::Bundled),
+                size,
+                sheet,
                 icedtea_ui::text::FontDatabase::probe_only(),
                 icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
                 std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
@@ -3065,48 +3695,573 @@ pub(crate) mod tests {
                 }
                 is - left
             };
-            assert!(width("a") >= 320.0, "{id}");
+            assert!(width("a") >= 200.0, "{id}");
             assert!((width("a") - width("foot")).abs() < 0.5, "{id}");
         }
     }
 
-    /// The switcher is wider than the window, so it has a scrollbar, which
-    /// must not cover the tabs: it would take the clicks meant for them.
+    /// The list of the pages has only their icons in a window that is narrow, and is at its left
+    /// from its top to its bottom; the page has the rest.
+    // Mutation checks: do not make it narrower; have it as high as its rows.
     #[test]
-    fn the_switchers_scrollbar_is_below_the_tabs() {
-        let (m, _dir, _workers) = model();
-        let probe = probe_of(m);
-        let nav = probe
-            .root()
-            .descendants()
-            .find(|node| node.id().is_some_and(|id| id.as_str() == "nav"))
-            .expect("the switcher");
-        let scroller = nav.parent().expect("its scroller");
-        let bar = scroller
-            .children()
-            .into_iter()
-            .find(|node| &*node.name() == "scrollbar")
-            .expect("a scrollbar");
-        let rect = |node| probe.allocation(node).expect("laid out").border_box;
-        let (nav, bar) = (rect(&nav), rect(&bar));
-        assert!(bar.height > 0.0 && bar.y >= nav.bottom(), "{bar:?} {nav:?}");
+    fn the_list_of_the_pages_gets_narrow() {
+        for (is_narrow, width) in [(false, 212.0), (true, 52.0)] {
+            let (mut m, _dir, _workers) = model();
+            update(&mut m, Msg::Narrowed(is_narrow));
+            let probe = probe_in(m, (480, 420));
+            let [list, page, row] =
+                ["sidebar", "appearance", "nav_displays"].map(|id| box_of(&probe, id));
+            assert_eq!(
+                (list.x, list.y, list.width, list.height),
+                (0.0, 0.0, width, 420.0)
+            );
+            assert_eq!((page.x, page.width), (width, 480.0 - width));
+            assert!(row.width == width && row.bottom() <= 420.0, "{row:?}");
+        }
     }
 
-    /// The frame every page hangs off. Mutation check: drop `footer(m)` from
-    /// `view`; this test fails on `apply`. Restore.
+    /// Every control is as wide as it is to be, and all there is on each page is in the window,
+    /// from the smallest that there is: nothing scrolls sideways.
+    // Mutation checks: keep the wide column of names, or the wide padding, in a narrow window; have
+    // it narrow only below 800 px; put the button beside the colours; have the page scroll sideways.
     #[test]
-    fn the_root_carries_the_nav_the_stack_and_the_footer() {
-        let (m, _dir, _workers) = model();
-        let probe = probe_of(m);
-        let ids = node_ids(&probe);
-        for wanted in [
-            "root", "nav", "pages", "footer", "status", "revert", "apply",
-        ] {
+    fn there_is_room_for_the_controls() {
+        let closing = (PageId::Appearance, super::Closing::Asked { is_seen: true });
+        let pages = PageId::ALL.map(|page| (page, super::Closing::No));
+        for (page, closing) in pages.into_iter().chain([closing]) {
+            let layout = |width: u32| {
+                let (mut m, _dir, _workers) = model();
+                m.page = page;
+                m.closing = closing;
+                m.is_narrow = width < super::WIDE_PX;
+                // A colour more than there is by itself.
+                m.model.working.appearance.palette.accent = "#123456".to_string();
+                m.model.saved.appearance.palette.accent = "#654321".to_string();
+                m.model.working.appearance.bar_height += 1;
+                m.capturing = Some("snap:left".to_string());
+                edit_display(&mut m);
+                let mut second = head("DP-2");
+                second.description = "Some Great Company Inc. PA32UCDM 0x1234".to_string();
+                second.x = 5000;
+                m.displays.heads.push(second);
+                let probe = probe_in(m, (width, super::MIN_SIZE.1));
+                let shown = probe.root().descendants();
+                let shown =
+                    shown.filter_map(|node| Some((probe.allocation(&node)?.border_box, node)));
+                shown.collect::<Vec<_>>()
+            };
+            let controls = |all: &[(icedtea_ui::layout::Rect, icedtea_ui::css::node::Node)]| {
+                let nodes = all.iter();
+                let nodes = nodes.filter(|(_, node)| ["button", "switch"].contains(&&*node.name()));
+                let named =
+                    nodes.filter_map(|(at, node)| Some((node.id()?.as_str().to_string(), *at)));
+                named.collect::<Vec<_>>()
+            };
+            let free = controls(&layout(1400));
+            assert!(!free.is_empty());
+            let least = super::MIN_SIZE.0;
+            let widths = (least..960).step_by(30).chain([super::WIDE_PX - 1, 960]);
+            for width in widths {
+                let all = layout(width);
+                for (at, node) in &all {
+                    let is_within = at.x >= -0.5 && at.right() <= width as f32 + 0.5;
+                    let what = (node.name(), node.id(), node.classes());
+                    assert!(
+                        is_within || at.width < 0.5,
+                        "{page:?} in {width}: {what:?} {at:?}"
+                    );
+                    let is_bar = node.classes().iter().any(|it| it.as_str() == "horizontal")
+                        && &*node.name() == "scrollbar";
+                    assert!(!is_bar || at.height < 0.5, "{page:?} in {width}: {at:?}");
+                }
+                for ((id, it), (_, free)) in controls(&all).iter().zip(&free) {
+                    let is_whole = (it.width - free.width).abs() < 0.5;
+                    let is_within = it.right() <= width as f32 - 12.0;
+                    assert!(is_whole && is_within, "{id} in {width}: {it:?}, {free:?}");
+                }
+            }
+        }
+    }
+
+    /// The frame every page hangs off. The bar is there for as long as there is something to say,
+    /// and its buttons for as long as there is something that they are for: a change of a display
+    /// counts as well, and there is one pair for all.
+    // Mutation checks: leave out the bar; have it always; have the buttons always; leave out the
+    // displays.
+    #[test]
+    fn the_bar_is_there_when_there_is_something_to_say() {
+        let has = |m: SettingsModel| {
+            let ids = node_ids(&probe_of(m));
             assert!(
-                ids.contains(&wanted.to_string()),
-                "missing #{wanted} in {ids:?}"
+                ["root", "nav", "pages"]
+                    .iter()
+                    .all(|id| ids.contains(&(*id).to_string()))
+            );
+            let count = |id: &str| ids.iter().filter(|it| *it == id).count();
+            ["footer", "revert", "apply"].map(count)
+        };
+        let of = |change: fn(&mut SettingsModel)| {
+            let (mut m, _dir, _workers) = model();
+            change(&mut m);
+            has(m)
+        };
+        assert_eq!(of(|_| {}), [0, 0, 0]);
+        assert_eq!(of(|m| m.status = "Applied".to_string()), [1, 0, 0]);
+        assert_eq!(
+            of(|m| m.model.working.appearance.bar_height = 50),
+            [1, 1, 1]
+        );
+        assert_eq!(of(edit_display), [1, 1, 1]);
+    }
+
+    /// Have a display that is moved, which is not applied.
+    fn edit_display(m: &mut SettingsModel) {
+        m.outputs_available = true;
+        m.displays.heads = vec![head("DP-1")];
+        crate::pages::displays::state::place(&mut m.displays, 0, (640, 480));
+    }
+
+    /// The one Apply is for all pages, and each part of it only where there is something to apply
+    /// and nothing in its way: a shortcut in conflict keeps no display from it.
+    // Mutation checks: send both always; none if one of them cannot be; leave one of them out of
+    // `RevertAll`.
+    #[test]
+    fn apply_and_revert_are_for_all_pages() {
+        for (saves, in_conflict, moves) in [
+            (true, false, false),
+            (false, false, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let (mut m, _workers) = test_model();
+            if moves {
+                edit_display(&mut m);
+            }
+            if saves {
+                update(&mut m, Msg::BarHeightChanged(50.0));
+            }
+            if in_conflict {
+                let keys = &mut m.model.working.keybindings;
+                let combo = keys["close"].clone();
+                keys.insert("quit".to_string(), combo);
+            }
+            assert!(!bar_text(&m).is_empty());
+            let displays = pages::displays::can_apply(&m);
+            assert_eq!((m.can_save(), displays), (saves && !in_conflict, moves));
+            update(&mut m, Msg::ApplyAll);
+            assert_eq!(m.status == APPLYING, saves && !in_conflict);
+            update(&mut m, Msg::RevertAll);
+            assert!(!pages::displays::can_revert(&m));
+            assert_eq!(m.is_reverting(), saves);
+        }
+    }
+
+    /// What is well is said for a while, and what is wrong until something is done about it.
+    // Mutation checks: do not start the wait; clear what came since; clear a failure.
+    #[test]
+    fn what_is_well_is_not_said_for_good() {
+        fn waits(cmd: &Cmd<Msg>) -> Option<Msg> {
+            match cmd {
+                Cmd::After(_, msg) => Some(msg()),
+                Cmd::Batch(all) => all.iter().find_map(waits),
+                _ => None,
+            }
+        }
+        let (mut m, _workers) = test_model();
+        let first = waits(&update(&mut m, Msg::WallpaperPickerCancelled)).expect("a wait");
+        assert_eq!(bar_text(&m), "Wallpaper selection cancelled");
+        m.displays_status = pages::displays::STATUS_APPLIED.to_string();
+        let second = waits(&update(&mut m, Msg::PageSelected(0)));
+        // Leaving the page has cleared that again, and it is the first text still.
+        assert!(second.is_none());
+        update(&mut m, first.clone());
+        assert_eq!(bar_text(&m), "");
+        update(&mut m, Msg::WallpaperPickerCancelled);
+        update(&mut m, first);
+        assert_eq!(bar_text(&m), "Wallpaper selection cancelled", "a later one");
+
+        let (mut m, _workers) = test_model();
+        m.fail(Failure::Chooser, "It did not work");
+        assert!(waits(&update(&mut m, Msg::ConfigReloaded)).is_none());
+        assert!(bar_text(&m).contains("It did not work"));
+    }
+
+    /// Another page is no answer to what went wrong with the displays. That it went well is read
+    /// by then.
+    // Mutation checks: clear it all; clear nothing.
+    #[test]
+    fn what_is_wrong_with_the_displays_is_said_on_another_page() {
+        use pages::displays::{STATUS_APPLIED, STATUS_DROPPED, STATUS_REJECTED};
+        for (status, stays) in [
+            (STATUS_REJECTED, true),
+            ("Apply failed: no way", true),
+            (STATUS_APPLIED, false),
+            (STATUS_DROPPED, false),
+        ] {
+            let (mut m, _workers) = test_model();
+            m.displays_status = status.to_string();
+            update(&mut m, Msg::PageSelected(2));
+            assert_eq!(bar_text(&m), if stays { status } else { "" });
+        }
+    }
+
+    /// The bar says each thing once, though the settings and the displays are applied together.
+    // Mutation checks: compare only what is all the same; leave out what is damaged.
+    #[test]
+    fn the_bar_does_not_repeat_itself() {
+        let (mut m, _workers) = test_model();
+        m.model.damaged = vec!["/org/icedtea/a".to_string()];
+        let damage = super::damage_text(&m.model.damaged);
+        m.displays_status = pages::displays::STATUS_APPLIED.to_string();
+        m.status = "Applied".to_string();
+        assert_eq!(bar_text(&m), format!("Applied. {damage}"));
+        m.status = String::new();
+        assert_eq!(bar_text(&m), format!("Applied. {damage}"));
+        m.displays_status = String::new();
+        assert_eq!(bar_text(&m), damage);
+        edit_display(&mut m);
+        assert_eq!(bar_text(&m), format!("{UNSAVED}. {damage}"));
+    }
+
+    fn quits(cmd: &Cmd<Msg>) -> bool {
+        match cmd {
+            Cmd::Quit => true,
+            Cmd::Batch(all) => all.iter().any(quits),
+            _ => false,
+        }
+    }
+
+    /// The window asks before it closes over changes that are not applied, once: to be asked again
+    /// closes it, so nothing waits for it for good. What is sent to be written is not lost.
+    // Mutation checks: never ask; ask each time; ask with an Apply under way; do not look at the
+    // displays; ask while the settings are being reverted; take a question for seen that was asked
+    // while the user was at another window, or for not seen by one who came and left.
+    #[test]
+    fn a_window_with_changes_asks_before_it_closes() {
+        let asks = |m: &SettingsModel| super::instead_of_closing(m).is_some();
+        let (mut m, _workers) = test_model();
+        assert!(!asks(&m), "nothing is changed");
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        let asked = super::instead_of_closing(&m).expect("it asks");
+        let cmd = update(&mut m, asked);
+        assert!(matches!(cmd, Cmd::FocusId(id) if id == "close_apply"));
+        assert!(!asks(&m), "the second time it closes");
+        m.closing = super::Closing::Asked { is_seen: false };
+        assert!(asks(&m), "nobody has seen that");
+        update(&mut m, Msg::Activated(false));
+        assert!(asks(&m));
+        update(&mut m, Msg::Activated(true));
+        update(&mut m, Msg::Activated(false));
+        assert!(!asks(&m), "the user has been there");
+        update(&mut m, Msg::CloseAsked);
+        assert!(asks(&m), "and is not by now");
+        assert!(bar_text(&m).contains("Unsaved changes"));
+        let ids = node_ids(&probe_of(m));
+        let has = |id: &str| ids.iter().any(|it| it == id);
+        assert!(has("close_cancel") && has("close_discard") && has("close_apply"));
+        assert!(!has("apply") && !has("revert"));
+
+        let (mut m, _workers) = test_model();
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        update(&mut m, Msg::Apply);
+        assert!(!asks(&m), "it is on its way");
+        update(&mut m, Msg::BarHeightChanged(51.0));
+        assert!(asks(&m), "and that is not");
+        update(&mut m, Msg::Revert);
+        assert!(!asks(&m), "the user has dropped it");
+
+        let (mut m, _workers) = test_model();
+        edit_display(&mut m);
+        assert!(asks(&m));
+        m.displays.submitted = Some(m.displays.wishes.clone());
+        m.displays_in_flight = true;
+        assert!(!asks(&m), "it is on its way");
+
+        // The user puts it back by hand, or stays.
+        let (mut m, _workers) = test_model();
+        let height = m.model.working.appearance.bar_height;
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        update(&mut m, Msg::CloseAsked);
+        update(&mut m, Msg::BarHeightChanged(f64::from(height)));
+        assert_eq!((m.closing, bar_text(&m).as_str()), (super::Closing::No, ""));
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        update(&mut m, Msg::CloseAsked);
+        assert!(!quits(&update(&mut m, Msg::CloseCancelled)));
+        assert!(asks(&m) && bar_text(&m) == UNSAVED);
+        update(&mut m, Msg::CloseAsked);
+        assert!(quits(&update(&mut m, Msg::CloseDiscarded)));
+    }
+
+    /// Apply closes the window once all is applied, and not if it is not.
+    // Mutation checks: close at once; close whatever comes of it; do not wait for the displays, or
+    // for whether the compositor leaves it at that; stay for good.
+    #[test]
+    fn apply_before_closing_closes_only_when_it_worked() {
+        let answer = |m: &SettingsModel, works: bool| Msg::Applied {
+            shipped: std::sync::Arc::new(m.model.working.clone()),
+            result: match works {
+                true => Ok((ReloadOutcome::Reloaded, Vec::new())),
+                false => Err("no room".to_string()),
+            },
+        };
+        for works in [true, false] {
+            let (mut m, _workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            update(&mut m, Msg::CloseAsked);
+            assert!(!quits(&update(&mut m, Msg::CloseApplied)));
+            assert_eq!(bar_text(&m), APPLYING);
+            let msg = answer(&m, works);
+            assert_eq!(quits(&update(&mut m, msg)), works);
+            assert_eq!(m.closing, super::Closing::No);
+            assert_eq!(bar_text(&m).contains("no room"), !works);
+        }
+
+        let reply = |msg| Msg::Outputs(std::sync::Arc::new(msg));
+        for works in [true, false] {
+            use crate::outputs::OutputsMsg;
+            let (mut m, _workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            edit_display(&mut m);
+            m.closing = super::Closing::Applying;
+            m.displays_in_flight = true;
+            m.displays.submitted = Some(m.displays.wishes.clone());
+            update(&mut m, Msg::Apply);
+            let msg = answer(&m, true);
+            assert!(!quits(&update(&mut m, msg)), "the displays are to come");
+            let msg = match works {
+                true => OutputsMsg::ApplySucceeded,
+                false => OutputsMsg::ApplyFailed,
+            };
+            let is_over = quits(&update(&mut m, reply(msg)));
+            assert!(!is_over, "the compositor may take it back");
+            assert_eq!(m.closing == super::Closing::Applying, works);
+        }
+        for is_kept in [true, false] {
+            use crate::outputs::OutputsMsg;
+            let (mut m, _workers) = test_model();
+            edit_display(&mut m);
+            m.closing = super::Closing::Applying;
+            m.displays_in_flight = true;
+            m.displays.submitted = Some(m.displays.wishes.clone());
+            update(&mut m, reply(OutputsMsg::ApplySucceeded));
+            let heads = m.displays.heads.clone();
+            let msg = match is_kept {
+                true => OutputsMsg::Settled,
+                false => OutputsMsg::NotApplied(heads),
+            };
+            assert_eq!(quits(&update(&mut m, reply(msg))), is_kept);
+            assert_eq!(m.closing, super::Closing::No);
+        }
+
+        // What cannot be applied says why, and is there still.
+        let (mut m, _workers) = test_model();
+        let combo = m.model.working.keybindings["close"].clone();
+        m.model.working.keybindings.insert("quit".into(), combo);
+        let cmd = update(&mut m, Msg::CloseAsked);
+        assert!(matches!(cmd, Cmd::FocusId(id) if id == "close_cancel"));
+        assert!(bar_text(&m).contains("is set for"));
+        assert!(!quits(&update(&mut m, Msg::CloseApplied)));
+        assert_eq!(m.closing, super::Closing::No);
+    }
+
+    /// One that is to close once all is applied stays if somebody wants it meanwhile. What was
+    /// asked before it closes is still to be answered.
+    // Mutation checks: let it close, with a page or without; answer the question.
+    #[test]
+    fn a_window_that_is_wanted_again_does_not_close() {
+        for page in [None, Some(PageId::Displays)] {
+            let (mut m, _workers) = test_model();
+            let was = m.page;
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            update(&mut m, Msg::CloseAsked);
+            let asked = m.closing;
+            update(&mut m, Msg::Wanted(page));
+            assert_eq!(m.closing, asked);
+            update(&mut m, Msg::CloseApplied);
+            assert_eq!(m.closing, super::Closing::Applying);
+            update(&mut m, Msg::Wanted(page));
+            let shipped = std::sync::Arc::new(m.model.working.clone());
+            let result = Ok((ReloadOutcome::Reloaded, Vec::new()));
+            let msg = Msg::Applied { shipped, result };
+            assert!(!quits(&update(&mut m, msg)));
+            assert!(!m.is_unsaved(), "it is applied");
+            assert_eq!(
+                (m.closing, m.page),
+                (super::Closing::No, page.unwrap_or(was))
             );
         }
+    }
+
+    /// A window that is to close does not wait for good for a compositor, or a worker, that does not
+    /// answer: it closes if all was applied as far as is known, and else it stays.
+    // Mutation checks: do not start the wait; take that of an earlier time; close whatever is
+    // still to come; stay when only the last word is.
+    #[test]
+    fn a_window_that_closes_does_not_wait_for_good() {
+        fn waited(cmd: &Cmd<Msg>) -> Option<Msg> {
+            match cmd {
+                Cmd::After(after, msg) if *after == super::CLOSING_TAKES => {
+                    Some(msg()).filter(|msg| matches!(msg, Msg::CloseWaited(_)))
+                }
+                Cmd::Batch(all) => all.iter().find_map(waited),
+                _ => None,
+            }
+        }
+        for (is_unsettled, closes) in [(true, true), (false, false)] {
+            let (mut m, _workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            update(&mut m, Msg::CloseAsked);
+            let old = waited(&update(&mut m, Msg::CloseApplied)).expect("a wait");
+            update(&mut m, Msg::CloseCancelled);
+            let new = waited(&update(&mut m, Msg::CloseApplied)).expect("a wait");
+            m.displays_unsettled = is_unsettled;
+            while is_unsettled && !m.applying.is_empty() {
+                let shipped = std::sync::Arc::new(m.model.working.clone());
+                let result = Ok((ReloadOutcome::Reloaded, Vec::new()));
+                update(&mut m, Msg::Applied { shipped, result });
+            }
+            assert!(!quits(&update(&mut m, old)));
+            assert_eq!(m.closing, super::Closing::Applying);
+            assert_eq!(quits(&update(&mut m, new)), closes);
+            assert_eq!(m.closing, super::Closing::No);
+            assert!(super::instead_of_closing(&m).is_none());
+        }
+    }
+
+    /// What went wrong before, and is no matter of what is applied, keeps no window open. It is said
+    /// until then.
+    // Mutation checks: keep either, or one that is of no page; drop them with the question already.
+    #[test]
+    fn an_old_failure_does_not_keep_the_window_open() {
+        let (mut m, _workers) = test_model();
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        m.fail(Failure::Chooser, "no chooser");
+        m.displays_status = pages::displays::STATUS_REJECTED.to_string();
+        update(&mut m, Msg::CloseAsked);
+        assert_eq!(m.failures.len(), 1);
+        update(&mut m, Msg::CloseApplied);
+        let shipped = std::sync::Arc::new(m.model.working.clone());
+        let result = Ok((ReloadOutcome::Reloaded, Vec::new()));
+        assert!(quits(&update(&mut m, Msg::Applied { shipped, result })));
+
+        // Only a display is to be applied, so that no answer about a save takes it back.
+        let (mut m, _workers) = test_model();
+        edit_display(&mut m);
+        for what in [Failure::Chooser, Failure::Read, Failure::Worker] {
+            m.fail(what, "it did not work");
+        }
+        update(&mut m, Msg::CloseAsked);
+        update(&mut m, Msg::CloseApplied);
+        assert!(m.failures.is_empty());
+    }
+
+    /// The small picture of the wallpaper is made elsewhere, for each wallpaper once: not again
+    /// for the palette, which takes the place of the page. One that cannot be made says why.
+    // Mutation checks: ask with each message; take an answer for another wallpaper; keep the
+    // picture of the last one; do not say what is wrong.
+    #[test]
+    fn the_picture_of_the_wallpaper_is_made_once_and_elsewhere() {
+        use crate::ipc::fs::FsRequest;
+        fn run_all(cmd: &Cmd<Msg>) {
+            match cmd {
+                Cmd::Batch(all) => all.iter().for_each(run_all),
+                Cmd::Task(task) => task(),
+                _ => {}
+            }
+        }
+        let says = |m: &SettingsModel| {
+            let page = pages::appearance::view(m);
+            let status = pages::find::by_id(&page, "appearance_wallpaper_status");
+            pages::find::texts(status.expect("a status")).join(" ")
+        };
+        let (mut m, workers) = test_model();
+        let asked = |workers: &TestWorkers| {
+            let asked = workers.fs.try_iter().map(|request| match request {
+                FsRequest::PreviewWallpaper { path } => path,
+                _ => panic!("not asked for"),
+            });
+            asked.collect::<Vec<_>>()
+        };
+        m.model.working.appearance.wallpaper = Some("/a.png".to_string());
+        run_all(&update(&mut m, Msg::PageSelected(0)));
+        assert_eq!(asked(&workers), ["/a.png"]);
+        let whole = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ui/tests/fixtures/images/red-2x2.png"
+        );
+        let picture = crate::wallpaper::preview(std::path::Path::new(whole)).expect("a picture");
+        let answer = |path: &str, result| Msg::WallpaperPreviewed {
+            path: path.to_string(),
+            result,
+        };
+        run_all(&update(&mut m, answer("/a.png", Ok(picture.clone()))));
+        assert!(matches!(m.preview, Some(Ok(_))));
+        run_all(&update(&mut m, Msg::ColorPickerOpened(ColorSlot::Accent)));
+        run_all(&update(&mut m, Msg::ColorPickerClosed));
+        run_all(&update(&mut m, Msg::BarHeightChanged(50.0)));
+        assert!(asked(&workers).is_empty() && m.preview.is_some());
+        assert_eq!(says(&m), "In /");
+
+        m.model.working.appearance.wallpaper = Some("/b.png".to_string());
+        run_all(&update(&mut m, Msg::PageSelected(0)));
+        assert!(m.preview.is_none());
+        assert_eq!(asked(&workers), ["/b.png"]);
+        update(&mut m, answer("/a.png", Ok(picture)));
+        assert!(m.preview.is_none(), "that was for the last one");
+        let missing = crate::wallpaper::MISSING;
+        update(&mut m, answer("/b.png", Err(missing.to_string())));
+        assert_eq!(says(&m), missing);
+        run_all(&update(&mut m, Msg::WallpaperCleared));
+        assert!(m.preview.is_none() && asked(&workers).is_empty());
+
+        // The one that the program starts with.
+        let mut cfg = icedtea_registry_schema::default_config();
+        cfg.appearance.wallpaper = Some("/c.png".to_string());
+        let loaded = (std::sync::Arc::new(cfg), Vec::new());
+        let (handles, _reload, _portal, fs) = crate::ipc::handles_for_test();
+        let _m = SettingsModel::with_loaded(direct_registry(), Some(loaded), handles);
+        let first = fs.try_recv();
+        assert!(matches!(first, Ok(FsRequest::PreviewWallpaper { path }) if path == "/c.png"));
+    }
+
+    /// Without a wallpaper the page has what the desktop has then: the default picture, or a plain
+    /// colour where that is not there or is none.
+    // Mutation checks: leave the default out of `preview_wallpaper`; do not ask in
+    // `with_default_wallpaper`; look only for its path in `has_default_wallpaper`.
+    #[test]
+    fn without_a_wallpaper_the_page_has_what_the_desktop_has() {
+        use crate::ipc::fs::FsRequest;
+        let says = |m: &SettingsModel| {
+            let page = pages::appearance::view(m);
+            let all = pages::find::texts(&page).join("\n");
+            let has = |text: &str| all.contains(text);
+            (has("The default picture"), has("one plain colour"))
+        };
+        let (m, workers) = test_model();
+        assert_eq!(says(&m), (false, true));
+        let mut m = m.with_default_wallpaper(Some("/default.png".to_string()));
+        let asked = || match workers.fs.try_recv() {
+            Ok(FsRequest::PreviewWallpaper { path }) => path,
+            _ => panic!("not asked for"),
+        };
+        assert_eq!(asked(), "/default.png");
+        assert_eq!(says(&m), (true, false));
+
+        m.model.working.appearance.wallpaper = Some("/a.png".to_string());
+        let _ = m.preview_wallpaper();
+        assert_eq!(says(&m), (false, false));
+        m.model.working.appearance.wallpaper = None;
+        match m.preview_wallpaper() {
+            Cmd::Task(ask) => ask(),
+            _ => panic!("not asked for"),
+        }
+        assert_eq!(asked(), "/default.png");
+        let answer = Msg::WallpaperPreviewed {
+            path: "/default.png".to_string(),
+            result: Err(crate::wallpaper::BROKEN.to_string()),
+        };
+        let _ = update(&mut m, answer);
+        assert_eq!(says(&m), (false, true), "nor has the desktop that one");
     }
 
     /// Only the selected page's body is in the tree the stack shows, and the
@@ -3141,10 +4296,13 @@ pub(crate) mod tests {
     fn a_long_list_of_damaged_settings_can_be_read_to_its_end() {
         let layout = |damaged: usize| {
             let (mut m, _dir, _workers) = model();
+            // For the bar to be there in any case.
+            m.model.working.appearance.bar_height += 1;
             m.model.damaged = (0..damaged)
                 .map(|n| format!("/org/icedtea/appearance/some_long_setting_{n}"))
                 .collect();
-            let probe = probe_of(m);
+            m.is_narrow = true;
+            let probe = probe_in(m, (640, 420));
             ["status", "status_scroll", "apply"].map(|id| box_of(&probe, id))
         };
         let [one, view, apply] = layout(0);
@@ -3153,10 +4311,10 @@ pub(crate) mod tests {
             (middle(view) - middle(apply)).abs() <= 1.0,
             "{view:?}, {apply:?}"
         );
-        for (damaged, scrolls) in [(3, false), (40, true)] {
+        for (damaged, scrolls) in [(2, false), (40, true)] {
             let [text, view, buttons] = layout(damaged);
             assert!(text.height > one.height * 2.0, "{text:?}");
-            assert!(view.x + text.width <= 480.0, "{text:?} in {view:?}");
+            assert!(view.x + text.width <= 640.0, "{text:?} in {view:?}");
             assert_eq!(
                 text.height > view.height + 1.0,
                 scrolls,
@@ -3180,18 +4338,27 @@ pub(crate) mod tests {
         std::fs::write(&path, IMAGE).expect("write the image");
         let layout = |wallpaper: Option<String>| {
             let (mut m, _dir, _workers) = model();
+            let has_one = wallpaper.is_some();
             m.model.working.appearance.wallpaper = wallpaper;
             m.wallpaper_typed = Some((path.display().to_string(), None));
+            if has_one {
+                m.preview = Some(crate::wallpaper::preview(&path));
+            }
             let probe = probe_of(m);
-            ["appearance_wallpaper_status", "appearance_bar_position"].map(|id| box_of(&probe, id))
+            let ids: &[&str] = match has_one {
+                true => &["appearance_wallpaper_preview", "appearance_wallpaper_entry"],
+                false => &["appearance_wallpaper_entry"],
+            };
+            ids.iter().map(|id| box_of(&probe, id)).collect::<Vec<_>>()
         };
-        let [_, field] = layout(None);
-        let [picture, beside] = layout(Some(path.to_string_lossy().into_owned()));
-        assert_eq!((picture.width, picture.height), (128.0, 72.0));
+        let field = layout(None)[0];
+        let with = layout(Some(path.to_string_lossy().into_owned()));
+        let (picture, beside) = (with[0], with[1]);
+        assert_eq!((picture.width, picture.height), (150.0, 88.0));
         assert_eq!((beside.x, beside.width), (field.x, field.width));
     }
 
-    /// The footer is computed, not pushed: `Unsaved changes` is what
+    /// The footer is computed, not pushed: that there are changes is what
     /// `is_dirty()` says, and Revert/Apply are insensitive while clean —
     /// `main.rs:73-84`'s `update_footer` closure, with the Rc<dyn Fn()> gone.
     ///
@@ -3202,7 +4369,7 @@ pub(crate) mod tests {
         let clean = footer_text(&m);
         assert_eq!(clean, "");
         m.model.working.appearance.palette.accent = "#ff00aa".to_string();
-        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert_eq!(footer_text(&m), UNSAVED);
         m.status = "Applied".to_string();
         m.model.saved = m.model.working.clone();
         assert_eq!(footer_text(&m), "Applied");
@@ -3265,29 +4432,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// A reply's own `is_test` tag decides what it means — never a shared
-    /// in-flight flag, which an overlapped Test/Apply pair would misread.
+    /// The answer to an Apply reaches the page as any message does.
+    // Mutation check: fold nothing of it but `Disconnected`.
     #[test]
-    fn an_apply_reply_clears_in_flight_by_its_own_is_test_tag() {
+    fn an_apply_reply_ends_what_is_in_flight() {
         let (mut m, _dir, _workers) = model();
         let is_edited = |m: &SettingsModel| crate::pages::displays::state::is_edited(&m.displays);
         m.displays.heads = vec![head("DP-1")];
         crate::pages::displays::state::place(&mut m.displays, 0, (640, 480));
-        m.displays_in_flight = true;
-        update(
-            &mut m,
-            Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded { is_test: true })),
-        );
-        assert!(!m.displays_in_flight);
-        assert!(is_edited(&m), "a successful *test* keeps the pending edits");
-        assert_eq!(m.displays_status, "Test succeeded");
-
+        assert!(is_edited(&m));
         m.displays_in_flight = true;
         m.displays.submitted = Some(m.displays.wishes.clone());
-        update(
-            &mut m,
-            Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded { is_test: false })),
-        );
+        update(&mut m, Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded)));
         assert!(!m.displays_in_flight);
         assert!(
             !is_edited(&m),

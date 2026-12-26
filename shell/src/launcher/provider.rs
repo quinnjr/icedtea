@@ -14,26 +14,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{DesktopIndex, RecencyStore, entry_score, file_score, name_score};
+use super::{DesktopIndex, RecencyStore, entry_score, file_score, keyword_score, name_score};
 
 pub use super::recent::parse_recent;
 
 /// The settings app id the launcher asks the compositor to spawn. Mirrors
 /// `settings/src/main.rs`'s `APP_ID` and the desktop file's stem.
-pub use icedtea_contract::SETTINGS_APP_ID;
-
-/// The settings pages offered as search results, in switcher order.
-///
-/// SYNC: mirrors `icedtea_settings::pages::PageId::ALL` (name, title). The
-/// shell crate does not depend on `icedtea-settings`, so the list is
-/// duplicated here; keep both in step when a page is added.
-pub const SETTINGS_PAGES: &[(&str, &str)] = &[
-    ("appearance", "Appearance"),
-    ("behavior", "Behavior"),
-    ("workspaces", "Workspaces"),
-    ("keybindings", "Keybindings"),
-    ("displays", "Displays"),
-];
+pub use icedtea_contract::{SETTINGS_APP_ID, SETTINGS_PAGES};
 
 /// Cap on files one [`FilesProvider`] holds (and can return). Keeps the
 /// per-open scan bounded on a large home directory.
@@ -87,7 +74,8 @@ pub trait SearchProvider {
 
 /// Merge and rank results from every provider: score desc, files last, weight desc,
 /// kind tie-rank ([`ProviderKind`] order), case-insensitive title, id. The weight of
-/// a file is not one that compares to an app's.
+/// a file is not one that compares to an app's. The settings app comes after its pages of the same
+/// score, however much it is used: it has their words among its own, and they say where.
 pub fn rank_results(mut results: Vec<SearchResult>) -> Vec<SearchResult> {
     results.sort_by(|a, b| {
         b.score
@@ -98,6 +86,15 @@ pub fn rank_results(mut results: Vec<SearchResult>) -> Vec<SearchResult> {
             .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
             .then(a.id.cmp(&b.id))
     });
+    let is_settings = |it: &SearchResult| it.kind == ProviderKind::App && it.id == SETTINGS_APP_ID;
+    if let Some(app) = results.iter().position(is_settings) {
+        let score = results[app].score;
+        let is_page = |it: &SearchResult| it.kind == ProviderKind::Settings && it.score == score;
+        if let Some(last) = results.iter().rposition(is_page).filter(|last| *last > app) {
+            // By whether it is one, in the order that there is otherwise.
+            results[app..=last].sort_by_key(|it| !is_page(it));
+        }
+    }
     results
 }
 
@@ -138,7 +135,8 @@ impl SearchProvider for AppsProvider<'_> {
     }
 }
 
-/// The settings pages, matched by title, page name, or the word "settings".
+/// The settings pages, matched by title, by page name and keywords as an app is by its own, or by
+/// the word "settings".
 pub struct SettingsProvider;
 
 impl SearchProvider for SettingsProvider {
@@ -154,16 +152,18 @@ impl SearchProvider for SettingsProvider {
         let is_generic = "settings".contains(&normalized);
         SETTINGS_PAGES
             .iter()
-            .filter_map(|(name, title)| {
-                let mut score = name_score(&title.to_lowercase(), &normalized);
-                score = score.max(name_score(name, &normalized));
+            .filter_map(|page| {
+                let words = page.keywords.iter().chain([&page.name]);
+                let words = words.map(|word| keyword_score(word, &normalized));
+                let title = name_score(&page.title.to_lowercase(), &normalized);
+                let mut score = words.fold(title, u32::max);
                 if score == 0 && is_generic {
                     score = 25;
                 }
                 (score > 0).then(|| SearchResult {
                     kind: ProviderKind::Settings,
-                    id: (*name).to_string(),
-                    title: (*title).to_string(),
+                    id: page.name.to_string(),
+                    title: page.title.to_string(),
                     subtitle: Some("Settings".to_string()),
                     score,
                     weight: 0,
@@ -584,17 +584,29 @@ mod tests {
         std::fs::remove_dir_all(&outside).unwrap();
     }
 
+    /// The pages were called otherwise once, and are looked for by what is on them.
+    ///
+    /// Mutation check: leave the keywords out of `search`, and each of these finds nothing.
     #[test]
-    fn settings_pages_and_app_id_stay_in_sync_with_icedtea_settings() {
-        let expected: Vec<(&str, &str)> = icedtea_settings::pages::PageId::ALL
-            .iter()
-            .map(|page| (page.name(), page.title()))
-            .collect();
-        assert_eq!(
-            SETTINGS_PAGES,
-            expected.as_slice(),
-            "SETTINGS_PAGES drifted from icedtea_settings::pages::PageId::ALL"
-        );
+    fn a_settings_page_is_found_by_its_other_names() {
+        for (query, page) in [
+            ("behavior", "Windows"),
+            ("Keybindings", "Shortcuts"),
+            ("wallpaper", "Appearance"),
+            ("dark", "Appearance"),
+            ("light", "Appearance"),
+            ("mode", "Appearance"),
+            ("theme", "Appearance"),
+            ("monitor", "Displays"),
+        ] {
+            let found = SettingsProvider.search(query);
+            let titles: Vec<&str> = found.iter().map(|it| it.title.as_str()).collect();
+            assert_eq!(titles, [page], "{query}");
+        }
+    }
+
+    #[test]
+    fn the_app_id_stays_in_sync_with_the_desktop_file() {
         let desktop = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../settings/data/org.icedtea.Settings.desktop");
         assert_eq!(
@@ -768,7 +780,8 @@ mod tests {
             let ranked = rank_results(all.concat()).into_iter();
             ranked.take(5).map(|result| result.title).collect()
         };
-        let table: [(&str, &[&str]); 12] = [
+        let table: [(&str, &[&str]); 13] = [
+            ("monitor", &["Displays", "icedtea Settings"]),
             (
                 "browser",
                 &[
@@ -810,9 +823,15 @@ mod tests {
             ),
             (
                 "term",
-                &["Terminal", "terminal.txt", "Foot", "determined.txt"],
+                &[
+                    "Terminal",
+                    "terminal.txt",
+                    "Foot",
+                    "Windows",
+                    "determined.txt",
+                ],
             ),
-            ("terminal", &["Terminal", "Foot", "terminal.txt"]),
+            ("terminal", &["Terminal", "Foot", "Windows", "terminal.txt"]),
             (
                 "thunar",
                 &[
@@ -837,6 +856,36 @@ mod tests {
         for (query, expected) in table {
             assert_eq!(find(query), expected, "{query}");
         }
+    }
+
+    /// Its use does not bring the settings app before the page that was asked for, and no other app
+    /// loses its place to that.
+    // Mutation checks: leave the settings app where its weight has it; have it after each page.
+    #[test]
+    fn a_settings_page_comes_before_the_settings_app() {
+        let result = |kind, id: &str, score, weight| SearchResult {
+            kind,
+            id: id.to_string(),
+            title: id.to_string(),
+            subtitle: None,
+            score,
+            weight,
+        };
+        let order = |results| -> Vec<String> {
+            let ranked = rank_results(results).into_iter();
+            ranked.map(|result| result.id).collect()
+        };
+        let all = |app, page| {
+            vec![
+                result(ProviderKind::App, SETTINGS_APP_ID, app, 9),
+                result(ProviderKind::App, "most-used", app, 20),
+                result(ProviderKind::App, "unused", app, 0),
+                result(ProviderKind::Settings, "displays", page, 0),
+            ]
+        };
+        let (own, page) = (SETTINGS_APP_ID, "displays");
+        assert_eq!(order(all(250, 250)), ["most-used", page, own, "unused"]);
+        assert_eq!(order(all(300, 25)), ["most-used", own, "unused", page]);
     }
 
     #[test]

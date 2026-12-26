@@ -80,18 +80,8 @@ pub struct HeadEdit {
     pub transform: Option<i32>,
 }
 
-/// Per-configuration `Dispatch` user-data: which kind of submission this
-/// `ZwlrOutputConfigurationV1` was. Attached at `create_configuration` time so
-/// the terminal event (`succeeded`/`failed`) can be matched back to the exact
-/// request that produced it, rather than a process-wide "last was test" flag a
-/// concurrent request would clobber.
-#[derive(Clone, Debug)]
-pub struct ConfigData {
-    pub is_test: bool,
-    asked: Asked,
-}
-
-/// Which heads were to be on, and which off.
+/// Which heads were to be on, and which off: goes with a configuration, and with the question what
+/// came of it.
 #[derive(Clone, Debug)]
 struct Asked(Vec<(ObjectId, bool)>);
 
@@ -103,19 +93,16 @@ pub enum OutputsMsg {
     HeadsChanged(Vec<Head>),
     /// The compositor is not advertising `zwlr_output_manager_v1`.
     ManagerUnavailable,
-    /// A submitted configuration completed successfully. `is_test` is `true`
-    /// when it came from [`OutputsConnection::test_configuration`] (a preview
-    /// that changed nothing) and `false` for a real apply. It is carried per
-    /// reply — tagged onto the configuration object itself (see [`ConfigData`])
-    /// — rather than read from a shared flag, so an overlapped Test/Apply pair
-    /// can never have one reply interpreted with the other's meaning.
-    ApplySucceeded { is_test: bool },
-    /// A submitted configuration was rejected. `is_test` as in
-    /// [`OutputsMsg::ApplySucceeded`].
-    ApplyFailed { is_test: bool },
+    /// A submitted configuration completed successfully.
+    ApplySucceeded,
+    /// A submitted configuration was rejected.
+    ApplyFailed,
     /// A configuration was reported as applied, but a display is on that was to be off, or the
     /// other way round: the compositor took that back. Carries what the displays are like.
     NotApplied(Vec<Head>),
+    /// It was not taken back: the displays are as they were asked to be. After each apply that
+    /// succeeded comes either this or [`Self::NotApplied`].
+    Settled,
     /// A submitted configuration was cancelled (superseded by a change the
     /// compositor made meanwhile); the client should re-read and retry.
     ApplyCancelled,
@@ -404,16 +391,6 @@ impl OutputsConnection {
     /// Results arrive asynchronously as [`OutputsMsg::ApplySucceeded`] /
     /// `ApplyFailed` / `ApplyCancelled`.
     pub fn build_and_send_configuration(&mut self, edits: &[HeadEdit]) -> Result<(), OutputsError> {
-        self.build_configuration(edits, true)
-    }
-
-    /// Like [`Self::build_and_send_configuration`] but `test()`s the
-    /// configuration instead of applying it — no state change on success.
-    pub fn test_configuration(&mut self, edits: &[HeadEdit]) -> Result<(), OutputsError> {
-        self.build_configuration(edits, false)
-    }
-
-    fn build_configuration(&mut self, edits: &[HeadEdit], apply: bool) -> Result<(), OutputsError> {
         let manager = self
             .state
             .manager
@@ -438,10 +415,7 @@ impl OutputsConnection {
         let config = manager.create_configuration(
             self.state.serial,
             &self.qh,
-            ConfigData {
-                is_test: !apply,
-                asked: Asked(self.state.heads.iter().map(asked_of).collect()),
-            },
+            Asked(self.state.heads.iter().map(asked_of).collect()),
         );
         for head in &self.state.heads {
             let edit = edits.iter().find(|e| e.name == head.name);
@@ -484,12 +458,8 @@ impl OutputsConnection {
             config_head.set_transform(transform_from_i32(transform));
         }
 
-        if apply {
-            config.apply();
-        } else {
-            config.test();
-        }
-        // A flush failure after apply()/test() would otherwise leak the
+        config.apply();
+        // A flush failure after apply() would otherwise leak the
         // configuration object: no terminal event ever arrives for it, so the
         // page would hang in its "Applying…" state forever. Destroy it and
         // surface the error so the caller leaves that state.
@@ -662,33 +632,27 @@ impl Dispatch<ZwlrOutputModeV1, ()> for OutputsState {
     }
 }
 
-impl Dispatch<ZwlrOutputConfigurationV1, ConfigData> for OutputsState {
+impl Dispatch<ZwlrOutputConfigurationV1, Asked> for OutputsState {
     fn event(
         state: &mut Self,
         config: &ZwlrOutputConfigurationV1,
         event: zwlr_output_configuration_v1::Event,
-        data: &ConfigData,
+        asked: &Asked,
         conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_output_configuration_v1::Event::Succeeded => {
                 config.destroy();
-                if !data.is_test {
-                    // wlroots says so before the compositor has a say. What that made of it is
-                    // sent by the time this is answered.
-                    let _ = conn.display().sync(qh, data.asked.clone());
-                    let _ = conn.flush();
-                }
-                state.emit(OutputsMsg::ApplySucceeded {
-                    is_test: data.is_test,
-                });
+                // wlroots says so before the compositor has a say. What that made of it is
+                // sent by the time this is answered.
+                let _ = conn.display().sync(qh, asked.clone());
+                let _ = conn.flush();
+                state.emit(OutputsMsg::ApplySucceeded);
             }
             zwlr_output_configuration_v1::Event::Failed => {
                 config.destroy();
-                state.emit(OutputsMsg::ApplyFailed {
-                    is_test: data.is_test,
-                });
+                state.emit(OutputsMsg::ApplyFailed);
             }
             zwlr_output_configuration_v1::Event::Cancelled => {
                 config.destroy();
@@ -715,6 +679,8 @@ impl Dispatch<WlCallback, Asked> for OutputsState {
         if state.heads.iter().any(is_otherwise) {
             let heads = state.heads.iter().map(HeadEntry::snapshot).collect();
             state.emit(OutputsMsg::NotApplied(heads));
+        } else {
+            state.emit(OutputsMsg::Settled);
         }
     }
 }

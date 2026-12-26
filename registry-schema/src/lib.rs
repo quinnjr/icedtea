@@ -62,7 +62,7 @@ impl Default for Config {
             appearance: Appearance {
                 color_scheme: theme::ColorScheme::default(),
                 bar_position: "bottom".into(),
-                bar_height: 42,
+                bar_height: *appearance::BAR_HEIGHTS.start(),
                 corner_radius: 8,
                 snap_gap: 8,
                 palette: Palette::default(),
@@ -665,7 +665,7 @@ mod tests {
         let row = |field: &str| Value::Record([(field.to_string(), Value::Bool(true))].into());
         let mut bad = [
             (behavior::TERMINAL.to_string(), Value::Bool(true)),
-            (appearance::BAR_HEIGHT.to_string(), Value::Null),
+            (appearance::CORNER_RADIUS.to_string(), Value::Null),
             (keybindings::path_for("close"), row("key")),
             (keybindings::path_for("quit"), Value::Bool(true)),
             (displays::output_root("DP-1"), row("scale")),
@@ -758,9 +758,16 @@ mod tests {
     // Mutation check: read a key with `?` past `fixed` and its round fails.
     #[test]
     fn an_unreadable_key_costs_only_itself() {
-        let stored = fixed_entries(&unusual());
+        let unusual = fixed_entries(&unusual());
+        let usual_height = Value::Uint(28);
         let keys = first_party_schema();
         for key in &keys {
+            let mut stored = unusual.clone();
+            if key.path == appearance::OLD_BAR_HEIGHT {
+                // It only counts without the other.
+                let height = stored.remove(appearance::BAR_HEIGHT).expect("stored");
+                stored.insert(key.path.to_string(), height);
+            }
             assert!(
                 stored
                     .get(key.path)
@@ -788,6 +795,10 @@ mod tests {
 
                 let mut expected = stored.clone();
                 expected.insert(key.path.to_string(), key.default.clone());
+                if [appearance::OLD_BAR_HEIGHT, appearance::BAR_HEIGHT].contains(&key.path) {
+                    expected.remove(appearance::OLD_BAR_HEIGHT);
+                    expected.insert(appearance::BAR_HEIGHT.to_string(), usual_height.clone());
+                }
                 let config = Config::load(&reg).unwrap();
                 assert_eq!(fixed_entries(&config), expected, "without {}", key.path);
             }
@@ -805,8 +816,15 @@ mod tests {
         let store = icedtea_registry::Store::in_memory(schema()).unwrap();
         let store = std::sync::Arc::new(std::sync::Mutex::new(store));
         let config = unusual();
-        config.save(&Registry::direct(store.clone())).unwrap();
+        let direct = Registry::direct(store.clone());
         for key in first_party_schema() {
+            config.save(&direct).unwrap();
+            if key.path == appearance::OLD_BAR_HEIGHT {
+                // It is read only without the other.
+                direct.unset(appearance::BAR_HEIGHT).unwrap();
+                let height = Value::Uint(config.appearance.bar_height.unsigned_abs().into());
+                direct.set(key.path, &height).unwrap();
+            }
             // The key's reads that fail.
             let load = |failing: u32| {
                 let reads = std::sync::Arc::new(AtomicU32::new(0));

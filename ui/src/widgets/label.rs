@@ -20,7 +20,7 @@ use skia_rs_safe::canvas::Canvas;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Allocation, Rect};
-use crate::text::{Ellipsize, Fit, MarkupSpan, TextLayout, WrapMode, parse_markup};
+use crate::text::{Ellipsize, Fit, MarkupSpan, TextLayout, TextStyle, WrapMode, parse_markup};
 use crate::view::controller::{Controller, DndState, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::layouts::Layouts;
@@ -57,7 +57,8 @@ pub trait LabelExt<Msg>: Sized {
     fn use_underline(self, on: bool) -> Self;
     /// `GtkLabel:width-chars`.
     fn width_chars(self, n: i32) -> Self;
-    /// `GtkLabel:max-width-chars`.
+    /// `GtkLabel:max-width-chars`: as wide as so many digits at most, where it wraps or
+    /// ellipsizes; no limit if that is not positive.
     fn max_width_chars(self, n: i32) -> Self;
     /// `GtkLabel::activate-link`.
     fn on_activate_link(self, f: impl Fn(&str) -> Msg + 'static) -> Self;
@@ -125,7 +126,7 @@ fn wrap_from_u16(raw: u16) -> WrapMode {
     }
 }
 
-/// `GtkLabel:lines` from its prop: a positive count, or `None` for no limit
+/// `GtkLabel:lines` or `:max-width-chars` from its prop: a positive count, or `None` for no limit
 /// (GTK's -1, and anything else that is not a positive number).
 fn lines_from(value: Option<&Prop>) -> Option<usize> {
     match value {
@@ -195,6 +196,10 @@ pub struct LabelC {
     ellipsize: Ellipsize,
     /// `GtkLabel:lines`; `None` for no limit (GTK's -1).
     lines: Option<usize>,
+    /// [`LabelExt::max_width_chars`].
+    most_chars: Option<usize>,
+    /// How wide that is, in the font it was measured in.
+    most: Option<(TextStyle, f32)>,
     xalign: f32,
     markup: Markup,
     selectable: bool,
@@ -241,6 +246,10 @@ impl LabelC {
 
     /// Lay the paragraph out in at most `width`.
     fn fit(&mut self, width: Option<f32>, cx: &mut BuildCx<'_>) {
+        let width = match self.most_width(cx) {
+            Some(most) => Some(width.map_or(most, |width| width.min(most))),
+            None => width,
+        };
         let fit = Fit {
             width,
             wrap: self.wrap,
@@ -251,6 +260,19 @@ impl LabelC {
             .fit(&mut self.layout, &self.plain, width, |style| {
                 TextLayout::build_marked(&self.plain, &self.spans, style, cx.fonts, fit)
             });
+    }
+
+    /// How wide it gets at most by itself.
+    fn most_width(&mut self, cx: &mut BuildCx<'_>) -> Option<f32> {
+        let chars = self.most_chars?;
+        let style = self.layouts.style();
+        if self.most.as_ref().is_none_or(|(of, _)| of != style) {
+            let none = (WrapMode::None, Ellipsize::None);
+            let digit = TextLayout::build("0", style, cx.fonts, None, none.0, none.1);
+            self.most = Some((style.clone(), digit.size().0));
+        }
+        let digit = self.most.as_ref().map(|(_, digit)| *digit)?;
+        Some(digit * chars as f32).filter(|most| *most > 0.0)
     }
 
     /// Re-read the text props and rebuild the paragraph and the subnodes.
@@ -371,6 +393,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
                 _ => Ellipsize::None,
             },
             lines: lines_from(props.get(PropName::Rows)),
+            most_chars: lines_from(props.get(PropName::MaxLength)),
+            most: None,
             xalign: props.float(PropName::Xalign, 0.5) as f32,
             markup: Markup::from_prop(props.get(PropName::Markup)),
             selectable: props.bool(PropName::Selectable, false),
@@ -411,6 +435,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
                 };
             }
             PropName::Rows => self.lines = lines_from(Some(value)),
+            PropName::MaxLength => self.most_chars = lines_from(Some(value)),
             PropName::Markup => self.markup = Markup::from_prop(Some(value)),
             PropName::Selectable => self.selectable = matches!(value, Prop::Bool(true)),
             PropName::Xalign => {
@@ -509,5 +534,105 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         let text = self.text_rect(alloc.content_box);
         self.layout.draw(canvas, (text.x, text.y), style.color());
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::app::App;
+
+    /// It is as wide as so many digits at most, and then has more lines; without a limit, or with
+    /// one that is not reached, it is as wide as its text.
+    // Mutation checks: do not look at the limit in `fit`; do not take a new one.
+    #[test]
+    fn a_label_is_no_wider_than_it_is_told_to_be() {
+        let size = |text: &'static str, most: i32| {
+            let probe = App::new(
+                (),
+                |(), (): ()| crate::view::Cmd::None,
+                move |()| {
+                    let text = label(text).wrap(true).max_width_chars(most).id("text");
+                    crate::view::builders::box_(crate::widgets::Orientation::Horizontal, [text])
+                },
+            )
+            .probe(
+                (900, 200),
+                crate::css::cascade::CompiledSheet::compile(""),
+                crate::text::FontDatabase::probe_only(),
+                crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                Rc::new(crate::anim::ManualClock::new()),
+            )
+            .expect("it is laid out");
+            let mut nodes = probe.root().descendants();
+            let node = nodes.find(|node| node.id().is_some_and(|id| id.as_str() == "text"));
+            let text = probe
+                .allocation(&node.expect("the label"))
+                .expect("a place");
+            (text.border_box.width, text.border_box.height)
+        };
+        let ten = size("0000000000", 0);
+        let long = "0000 0000 0000 0000 0000 0000";
+        let free = size(long, 0);
+        assert!(free.0 > ten.0 * 2.0 && free.1 == ten.1);
+        let held = size(long, 10);
+        assert!(
+            held.0 <= ten.0 + 0.5 && held.1 >= ten.1 * 2.0,
+            "{held:?} {ten:?}"
+        );
+        assert_eq!(size("000", 10), size("000", 0));
+    }
+
+    /// A text that has the room it asked for is shown whole, whatever fraction of a pixel it is
+    /// wide and whatever stands around it.
+    // Mutation check: compare with the bare `limit` in `TextLayout::build_marked`.
+    #[test]
+    fn a_text_is_not_cut_in_the_room_it_asked_for() {
+        const TEXTS: [&str; 12] = [
+            "F",
+            "R",
+            "Q",
+            "Tab",
+            "Shift",
+            "Super",
+            "Print",
+            "Page Up",
+            "Escape",
+            "Left Alt",
+            "1",
+            "Scroll Lock",
+        ];
+        for tenths in 90..=200 {
+            let size = tenths as f32 / 10.0;
+            let probe = App::new(
+                (),
+                |(), (): ()| crate::view::Cmd::None,
+                |()| {
+                    let texts = TEXTS.iter().flat_map(|text| {
+                        let cut = label(text).ellipsize(crate::text::Ellipsize::End);
+                        [cut, label(text).wrap(true)]
+                    });
+                    crate::view::builders::box_(crate::widgets::Orientation::Horizontal, texts)
+                },
+            )
+            .probe(
+                (9000, 200),
+                crate::css::cascade::CompiledSheet::compile(&format!(
+                    "label {{ font-size: {size}px; padding: 4px 9px; border: 1px solid red }}"
+                )),
+                crate::text::FontDatabase::probe_only(),
+                crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                Rc::new(crate::anim::ManualClock::new()),
+            )
+            .expect("it is laid out");
+            let labels = &probe.instances()[0].children;
+            assert_eq!(labels.len(), TEXTS.len() * 2);
+            for (index, instance) in labels.iter().enumerate() {
+                let any: &dyn std::any::Any = instance.controller.as_ref();
+                let label = any.downcast_ref::<LabelC>().expect("a label");
+                let shown = (label.layout.display_line(0), label.layout.line_count());
+                assert_eq!(shown, (TEXTS[index / 2].to_owned(), 1), "at {size}px");
+            }
+        }
     }
 }

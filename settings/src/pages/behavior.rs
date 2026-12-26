@@ -1,4 +1,4 @@
-//! The Behavior page: three boolean switches, the snap gap and the terminal.
+//! The page called Windows: three switches, the snap gap and the terminal.
 //!
 //! Every control is a pure function of `model.working`; there is no populate
 //! pass and therefore no populate-vs-write-back guard (contract §2.2). The
@@ -7,78 +7,89 @@
 //! layout is not part of this migration.
 
 use icedtea_registry_schema::behavior::DEFAULT_TERMINAL;
-use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{self as w, EntryExt, GridExt, SpinButtonExt};
+use icedtea_ui::view::builders::{self as w, EntryExt, SpinButtonExt};
 
 use crate::app::{Msg, SettingsModel};
 use crate::pages::appearance::SPIN_MAX_PX;
-use crate::pages::{labeled_row, wide_field};
+use crate::pages::{body, field_row, group, row};
 
-/// The Behavior page.
+/// The page called Windows.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
     let b = &m.model.working.behavior;
-    let children = [
-        labeled_row(
-            0,
-            "Raise on focus",
-            w::switch(b.raise_on_focus)
-                .halign(Align::Start)
-                .id("behavior_raise_on_focus")
-                .on_toggle(Msg::RaiseOnFocusToggled),
-        ),
-        labeled_row(
-            1,
-            "Hide bar on fullscreen",
-            w::switch(b.hide_bar_on_fullscreen)
-                .halign(Align::Start)
-                .id("behavior_hide_bar_on_fullscreen")
-                .on_toggle(Msg::HideBarOnFullscreenToggled),
-        ),
-        labeled_row(
-            2,
-            "Snap enabled",
-            w::switch(b.snap_enabled)
-                .halign(Align::Start)
-                .id("behavior_snap_enabled")
-                .on_toggle(Msg::SnapEnabledToggled),
-        ),
-        labeled_row(
-            3,
-            "Snap gap",
-            w::spin_button(
-                f64::from(m.model.working.appearance.snap_gap),
-                0.0,
-                f64::from(SPIN_MAX_PX),
-            )
-            .halign(Align::Start)
-            .step(1.0)
-            .id("behavior_snap_gap")
-            .on_value_changed(Msg::SnapGapChanged),
-        ),
-        labeled_row(
-            4,
-            "Terminal",
-            wide_field(
-                w::entry(&b.terminal)
-                    .placeholder(DEFAULT_TERMINAL)
-                    .tooltip(
-                        "Opened by Super+Return, and by apps that need a terminal. An app's \
-                         command is added at the end, after an option that takes one, if yours \
-                         needs it (alacritty -e).",
-                    )
-                    .id("behavior_terminal")
-                    .on_change(|command| Msg::TerminalEdited(command.to_string())),
+    let switch = |id: &str, is_on: bool, toggled: fn(bool) -> Msg| {
+        w::switch(is_on).id(id).on_toggle(toggled)
+    };
+    let focus = group(
+        "Focus",
+        [
+            row(
+                m.is_narrow,
+                "Bring a window to the front when it gets the focus",
+                "",
+                switch(
+                    "behavior_raise_on_focus",
+                    b.raise_on_focus,
+                    Msg::RaiseOnFocusToggled,
+                ),
             ),
-        ),
-    ];
-
-    w::grid(children.into_iter().flatten())
-        .row_spacing(10)
-        .column_spacing(16)
-        .margin(16, 16, 16, 16)
-        .id("behavior")
+            row(
+                m.is_narrow,
+                "Hide the taskbar for full-screen windows",
+                "",
+                switch(
+                    "behavior_hide_bar_on_fullscreen",
+                    b.hide_bar_on_fullscreen,
+                    Msg::HideBarOnFullscreenToggled,
+                ),
+            ),
+        ],
+    );
+    let gap = w::spin_button(
+        f64::from(m.model.working.appearance.snap_gap),
+        0.0,
+        f64::from(SPIN_MAX_PX),
+    )
+    .step(1.0)
+    .id("behavior_snap_gap")
+    .on_value_changed(Msg::SnapGapChanged);
+    let snapping = group(
+        "Snapping",
+        [
+            row(
+                m.is_narrow,
+                "Snap windows to the screen edges",
+                "Drag a window to an edge to fill half of the screen",
+                switch(
+                    "behavior_snap_enabled",
+                    b.snap_enabled,
+                    Msg::SnapEnabledToggled,
+                ),
+            ),
+            row(m.is_narrow, "Gap between snapped windows", "In pixels", gap),
+        ],
+    );
+    let terminal = {
+        w::entry(&b.terminal)
+            .placeholder(DEFAULT_TERMINAL)
+            .tooltip(
+                "An app's command is added at the end, after an option that takes one, if yours \
+                 needs it (alacritty -e).",
+            )
+            .id("behavior_terminal")
+            .on_change(|command| Msg::TerminalEdited(command.to_string()))
+    };
+    let programs = group(
+        "Programs",
+        [field_row(
+            m.is_narrow,
+            "Terminal",
+            "Opened by its shortcut, and by apps that need one",
+            terminal,
+        )],
+    );
+    body("Windows", [focus, snapping, programs]).id("behavior")
 }
 
 #[cfg(test)]
@@ -137,11 +148,7 @@ mod tests {
         let (mut m, _workers) = crate::app::tests::test_model();
         m.model.working.behavior.terminal = "kitty".into();
         let page = view(&m);
-        let entry = page
-            .children
-            .iter()
-            .find(|v| v.props.str(PropName::Id) == Some("behavior_terminal"))
-            .expect("the field");
+        let entry = crate::pages::find::by_id(&page, "behavior_terminal").expect("the field");
         assert_eq!(entry.props.str(PropName::Text), Some("kitty"));
         let msg = entry
             .handlers

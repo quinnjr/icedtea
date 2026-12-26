@@ -5,16 +5,7 @@ mod support;
 
 use std::time::Duration;
 
-use icedtea_settings::pages::displays::canvas::CANVAS_BG;
 use support::{REACT, SettingsDriver, TEST_THEME};
-
-/// What a screencopy pixel of the backdrop is compared with. A theme that
-/// `$ICEDTEA_UI_THEME` names has the light tokens.
-fn canvas_bg_rgb() -> (u8, u8, u8) {
-    let value = icedtea_registry_schema::ColorScheme::Light.token(CANVAS_BG);
-    let [r, g, b] = icedtea_registry_schema::theme::channels(value).expect("a colour");
-    (r, g, b)
-}
 
 /// Every id the Displays page is contractually required to expose
 /// (M5 contract §2.3's widget-id list, the `displays.*` row).
@@ -25,11 +16,6 @@ const DISPLAYS_IDS: &[&str] = &[
     "displays_refresh",
     "displays_scale",
     "displays_transform",
-    "displays_position",
-    "displays_status",
-    "displays_test",
-    "displays_revert",
-    "displays_apply",
 ];
 
 /// The rest-state gate: at rest, in `theme`, every probe point of the Displays
@@ -82,29 +68,15 @@ fn displays_page_paints_every_probe_point_at_rest_in_the_high_contrast_theme() {
     displays_page_paints_at_rest("hc");
 }
 
-/// The canvas specifically: its own backdrop must be [`CANVAS_BG`], not
-/// merely "some colour that differs from the window background" — a
-/// transparent/gutted `draw()` lets the harness wallpaper bleed through the
-/// drawing area, which *also* differs from the plain page background and
-/// would pass a differs-from-page check by accident. Sampling a point inside
-/// the canvas rect but away from every head tile (the margin band
-/// `displays_canvas::compute_view` always leaves around the content, per
-/// `state::CANVAS_MARGIN`) and asserting it is [`CANVAS_BG`] catches that: the
-/// real `draw()` fills the whole rect with `CANVAS_BG` as its first
-/// statement, but a canvas that painted nothing shows wallpaper, not
-/// `CANVAS_BG`, at that point.
-///
-/// Mutation check: make `CANVAS_BG` equal the theme's window background; this
-/// fails (the assertion below no longer distinguishes canvas from page).
-/// Mutation check 2 (the whole gate, not just this assertion): gut
-/// `canvas::draw`'s body so it issues no `draw_rect` calls at all; the sampled
-/// point then reads harness wallpaper instead of `CANVAS_BG` and this fails.
-/// Restore both.
+/// The canvas specifically: its own backdrop is that of the area around it, which is not that of
+/// the page. A point inside the canvas rect but away from every head tile is sampled: the margin
+/// band `displays_canvas::compute_view` always leaves around the content, per
+/// `state::CANVAS_MARGIN`.
+// Mutation checks: paint the canvas in another colour; misspell the token of the area's.
 #[test]
 fn the_canvas_paints_its_own_backdrop() {
     let mut driver = SettingsDriver::open(TEST_THEME, "displays");
     assert!(driver.wait_state("displays.dirty", "false", REACT));
-    let expected = canvas_bg_rgb();
     // Just inside the canvas rect's top-left corner: within the margin band
     // every layout leaves around the content (`state::CANVAS_MARGIN`, 16
     // canvas px), so no head tile ever reaches it regardless of how many
@@ -113,20 +85,21 @@ fn the_canvas_paints_its_own_backdrop() {
     // Where that is gets read again for every look: the page moves down as its
     // first frames settle, and the canvas is no longer where the first had it.
     let started = std::time::Instant::now();
+    let mut expected;
     let inside = loop {
         let canvas = driver.alloc("displays_canvas");
         let inside = driver.pixel(canvas.x + 4, canvas.y + 4);
+        let desk = driver.alloc("displays_desk");
+        expected = driver.pixel(desk.x + 20, desk.y + desk.h / 2);
         if support::matches(inside, expected) || started.elapsed() >= REACT {
             break inside;
         }
         std::thread::sleep(support::POLL);
     };
-    let footer = driver.alloc("displays_footer");
-    let page = driver.pixel(footer.x + 2, footer.y + footer.h / 2);
+    let page = driver.background();
     assert!(
         support::matches(inside, expected),
-        "the canvas backdrop {inside:?} does not match CANVAS_BG {expected:?} \
-         (a blank/transparent draw() would show the harness wallpaper here instead)"
+        "the canvas backdrop {inside:?} is not that of the area around it, {expected:?}"
     );
     assert!(
         !support::matches(inside, page),
@@ -170,12 +143,13 @@ fn the_displays_page_comes_up_live_under_the_harness() {
         !labels.iter().any(|l| l == "displays_unavailable"),
         "output management should be available under the harness; got {labels:?}"
     );
-    assert!(labels.iter().any(|l| l == "displays_apply"));
+    assert!(labels.iter().any(|l| l == "displays_canvas"));
     let _ = Duration::from_secs(0); // keep the import honest if REACT is unused
 }
 
 /// Contract §2.8's P7-D54 regression: an embedded `DropDown` list must open
-/// sized to its content rather than at a flat 240px.
+/// sized to its content rather than at a flat 240px, and over the page: beside
+/// its button, with everything else where it was, and gone with a press on the page.
 ///
 /// What the probe report actually exposes for an open drop-down (observed
 /// live under this harness): the list body is retained in the settings
@@ -185,20 +159,19 @@ fn the_displays_page_comes_up_live_under_the_harness() {
 /// `scrolledwindow` that has the list and the cap.
 ///
 /// The harness head advertises a single resolution, so its one-row body is
-/// about 50px: a row of text with 8px of padding, and 8px of margin around
-/// the list, far below the 240px cap. Two facts prove it opened content-sized
+/// 32px, far below the 240px cap. Two facts prove it opened content-sized
 /// rather than flat: it is at least one row tall (not the old collapsed
 /// ~16px), and it is *strictly* below the cap (not the flat 240 the bug
 /// produced). It also fits inside the window.
 ///
 /// The transform list is deliberately not asserted here: its eight variants
-/// clamp to exactly `DROP_DOWN_MAX_PX`, indistinguishable from the flat-240
-/// bug and, anchored low on the page, genuinely taller than the window — the
-/// short resolution list is the one that can tell content-sizing from the cap.
+/// are as high as `DROP_DOWN_MAX_PX`, indistinguishable from the flat-240
+/// bug — the short resolution list is the one that can tell content-sizing from
+/// the cap.
 ///
 /// Mutation check: have `DropDownC::build` set a `MinContentHeight` of the cap
 /// as well; the strict-below-cap assertion fails. That a long list is no higher
-/// than the cap is in `ui/tests/keyboard.rs`.
+/// than the cap is in `ui/tests/keyboard.rs`. And: leave the list in the page.
 #[test]
 fn a_drop_down_list_fits_inside_the_settings_window() {
     use icedtea_ui::widgets::drop_down::DROP_DOWN_MAX_PX;
@@ -217,7 +190,6 @@ fn a_drop_down_list_fits_inside_the_settings_window() {
     // The retained list body reports its own allocation once it is revealed.
     // Poll past the collapsed intrinsic height: an unsized body reports ~16px,
     // so wait until it has actually been floored to at least one row.
-    // A line of text, and the 8px of padding above and below it.
     let one_row = 30;
     let cap = i32::try_from(DROP_DOWN_MAX_PX).unwrap();
     let list = {
@@ -261,6 +233,19 @@ fn a_drop_down_list_fits_inside_the_settings_window() {
          content height (a single {one_row}px resolution row)",
         list.h
     );
+    let above = list.y + list.h == resolution.y;
+    assert!(
+        above || list.y == resolution.y + resolution.h,
+        "{list:?} {resolution:?}"
+    );
+    assert_eq!(list.x, resolution.x);
+    assert!(list.w >= resolution.w);
+    let same = driver.alloc("displays_resolution");
+    assert_eq!((same.x, same.y), (resolution.x, resolution.y));
+
+    let canvas = driver.alloc("displays_canvas");
+    driver.click(canvas.x + 3, canvas.y + 3);
+    driver.wait_shown("displays_resolution_list", false);
 }
 
 /// A scale is typed one key at a time, and the model repeats each value it gets;
@@ -322,7 +307,10 @@ fn a_scale_can_be_typed_and_reverted() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    let revert = driver.alloc("displays_revert");
+    let revert = {
+        driver.wait_shown("revert", true);
+        driver.alloc("revert")
+    };
     driver.click(revert.x + revert.w / 2, revert.y + revert.h / 2);
     assert!(driver.wait_state("displays.scale", "1", REACT));
     let deadline = std::time::Instant::now() + REACT;

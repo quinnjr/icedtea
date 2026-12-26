@@ -881,8 +881,8 @@ pub fn stack_sidebar<Msg: Clone + 'static>(
         .prop(PropName::NeedsAttention, mask)
 }
 
-/// [`stack_switcher`]/[`stack_sidebar`]'s own `.selected`, chained after
-/// either. Scoped to its own trait for the same reason [`HeaderBarExt`]'s
+/// [`stack_switcher`]/[`stack_sidebar`]/[`list_box`]'s own `.selected`, chained after
+/// one of them. Scoped to its own trait for the same reason [`HeaderBarExt`]'s
 /// doc comment gives -- `DropDownExt` already has a `.selected` of its own,
 /// over the same `PropName::Selected`, so this one only exists to let a
 /// caller write `stack_switcher(pages).selected(1)` without importing
@@ -1154,6 +1154,12 @@ impl<Msg: Clone + 'static> View<Msg> {
         self.on(EventKind::KeyPressed, Handler::Key(Rc::new(f)))
     }
 
+    /// The same for a key that is let go, which [`Self::on_key`] does not hear of.
+    #[must_use]
+    pub fn on_key_released(self, f: impl Fn(&KeyEvent) -> Option<Msg> + 'static) -> Self {
+        self.on(EventKind::KeyReleased, Handler::Key(Rc::new(f)))
+    }
+
     /// A raw pointer press, with the point in this node's border box.
     #[must_use]
     pub fn on_pointer_down(self, f: impl Fn(f64, f64) -> Msg + 'static) -> Self {
@@ -1375,6 +1381,7 @@ mod tests {
             widget::<Msg>(Kind::Scale).on_value_changed(|v| Msg::Value(v as u64)),
             widget::<Msg>(Kind::ScrolledWindow).on_scrolled(|v| Msg::Value(v as u64)),
             widget::<Msg>(Kind::Entry).on_key(|_| Some(Msg::Clicked)),
+            widget::<Msg>(Kind::Entry).on_key_released(|_| Some(Msg::Clicked)),
             // M6: the six drag-and-drop kinds, each with its setter.
             widget::<Msg>(Kind::Box).on_drag_start(Msg::Clicked),
             widget::<Msg>(Kind::Box).on_drag_enter(Msg::Clicked),
@@ -1399,7 +1406,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(
             sorted.len(),
-            25,
+            26,
             "two setters bound the same EventKind: {bound:?}"
         );
 

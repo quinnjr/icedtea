@@ -447,6 +447,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                     self.cursor = clamp_to_boundary(&self.buffer, self.cursor);
                     self.anchor = None;
                     self.preedit = None;
+                    // As in the other fields: `TextEditState::set_text`.
+                    self.undo.clear();
                     self.reshape(cx, None);
                     self.sync_selection();
                 }
@@ -653,6 +655,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::TextViewC;
     use crate::css::node::Node;
     use crate::view::{Controller, Kind, Prop, PropName, Props};
@@ -684,6 +688,23 @@ mod tests {
         assert_eq!(lines(&mut c, Some(Prop::Enum(1))), 2);
         assert!(lines(&mut c, Some(Prop::Enum(2))) > 2);
         assert_eq!(lines(&mut c, Some(Prop::None)), 1);
+    }
+
+    /// Mutation checks: keep the steps; drop them for the same text as well.
+    #[test]
+    fn a_text_from_the_model_is_not_undone() {
+        let node = Node::new("textview");
+        let mut hx = Headless::new();
+        let mut c = <TextViewC as Controller<()>>::build(&node, &with_text(), &mut hx.cx());
+        let mut set = |c: &mut TextViewC, text: &str| {
+            let text = Prop::Str(text.into());
+            Controller::<()>::set_prop(c, &node, PropName::Text, &text, &mut hx.cx());
+        };
+        c.undo.record("hello", "hello world", 11, Duration::ZERO);
+        set(&mut c, "hello world");
+        assert!(c.undo.can_undo());
+        set(&mut c, "another");
+        assert_eq!(c.undo.undo(), None);
     }
 
     /// Mutation: gate `on_event`'s focus grab and caret move on

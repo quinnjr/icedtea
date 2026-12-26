@@ -17,10 +17,8 @@
        box past the surface's own committed width and overflow its right
        edge. The buttons keep their own `padding: 1px 8px` for visible
        chrome; that is inside their own boxes, not `#bar`'s.
-       Height: bounded to the 28px layer-surface exclusive zone
-       (`panel::BAR_HEIGHT`), zero padding either axis, so the border box
-       cannot overflow it. */
-    min-height: 28px;
+       Height: that of the surface, `PanelModel::bar_height`, in the same way
+       and with zero padding for the same reason. */
     padding: 0;
     background-color: @bar_bg;
     color: @text;

@@ -17,7 +17,9 @@ use std::sync::PoisonError;
 
 use std::time::Instant;
 
-use icedtea_contract::{AltTabState, Event, Rectangle, SeqEvent, WindowId};
+use icedtea_contract::{
+    AltTabState, Event, Rectangle, SETTINGS_APP_ID, SETTINGS_PAGES, SeqEvent, WindowId,
+};
 use icedtea_icons::entry;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
@@ -388,6 +390,25 @@ fn clamp_margin(margin: wlr::LayerMargin, output: Option<&OutputSurface>) -> (i3
         c(margin.bottom),
         c(margin.left),
     )
+}
+
+/// `place`, where a window at `frame` is now, moved out of what is no longer free of its output:
+/// that was `free` and is `usable`. On a side where it was not in what was free it stays as it is.
+/// One that has no room is at the top left of it.
+fn cleared(frame: Rectangle, free: Rectangle, place: Rectangle, usable: Rectangle) -> Rectangle {
+    let along = |(was_at, size): (i32, i32), was: (i32, i32), at: i32, is: (i32, i32)| {
+        let ended_in = was_at + size <= was.0 + was.1;
+        let last = if ended_in { is.0 + is.1 - size } else { at };
+        let first = if was_at >= was.0 { is.0 } else { at.min(is.0) };
+        at.min(last).max(first)
+    };
+    let across = |it: Rectangle| (it.x, it.width);
+    let down = |it: Rectangle| (it.y, it.height);
+    Rectangle {
+        x: along(across(frame), across(free), place.x, across(usable)),
+        y: along(down(frame), down(free), place.y, down(usable)),
+        ..place
+    }
 }
 
 /// H2: bound a client-controlled exclusive zone to something sane before it
@@ -3340,7 +3361,8 @@ impl State {
     /// A window belongs to the output that its center is on, or else to the one that shows most of
     /// it, or that is nearest. It keeps its place on it wherever that goes, or on the first one if
     /// it is gone. If that is smaller, or the title bar would be
-    /// out of reach, it is brought in. One that is maximized, snapped or fullscreen is laid out
+    /// out of reach, it is brought in. It makes room for a panel that takes more of the output, but
+    /// for what of it was not free before. One that is maximized, snapped or fullscreen is laid out
     /// anew, and what it goes back to follows like any other window.
     fn settle_windows(&mut self) {
         let gap = self.config.appearance.snap_gap;
@@ -3537,12 +3559,16 @@ impl State {
         let OutputSurface {
             geometry: is,
             usable,
+            settled,
             ..
         } = self.outputs[&on];
         let (x, y) = (frame.x + is.x - was.x, frame.y + is.y - was.y);
         let place = Rectangle { x, y, ..frame };
         let is_smaller = is.width < was.width || is.height < was.height;
         if !is_smaller && self.is_in_reach(place) {
+            // It may have been on one that is gone, which had other panels.
+            let settled = settled.filter(|(geometry, ..)| *geometry == was);
+            let place = settled.map_or(place, |(_, free, _)| cleared(frame, free, place, usable));
             return Some((on, place));
         }
         let (x, y) = Self::clamp_top_left(x, y, frame.width, frame.height, usable);
@@ -4551,10 +4577,18 @@ impl State {
     }
 
     /// Ask window `id` to close.
+    ///
+    /// It may ask back, say about what is not saved. Where the user is not at it, as after a click
+    /// on its button in the taskbar, that button calls for them until they are: it may be minimized,
+    /// on another workspace, or behind another window.
     pub fn request_close(&mut self, id: WindowId) {
         if self.wayland.close(id) {
             // A real client: the model row stays until the client actually
             // destroys its toplevel, which lands in `forget_toplevel`.
+            if self.focused_id() != Some(id) {
+                self.raise_attention_if_answerable(id);
+                self.emit_pending();
+            }
             return;
         }
         self.wayland.forget(id);
@@ -6501,6 +6535,29 @@ impl State {
         Some((terminal, words))
     }
 
+    /// Launch the app of this id, with `args` after its own. Whether it was.
+    fn spawn_app(&self, app_id: &str, args: &[&str]) -> bool {
+        let Some(entry) = self.lookup_app_exec(app_id) else {
+            tracing::warn!(%app_id, "SpawnApp: unknown or hidden app id; spawning nothing");
+            return false;
+        };
+        let Some((program, mut words)) = self.launch_argv(&entry) else {
+            tracing::warn!(
+                %app_id,
+                "SpawnApp: unparseable Exec or terminal; spawning nothing"
+            );
+            return false;
+        };
+        words.extend(args.iter().map(|&arg| arg.to_owned()));
+        match spawn_reaped(&program, &words) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
+                false
+            }
+        }
+    }
+
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
         use crate::dbus::DbCommand;
         match cmd {
@@ -6517,6 +6574,13 @@ impl State {
                 // keyboard grab for a focus assertion that never actually
                 // happened.
                 self.release_layer_focus();
+                // The user has asked for it, in the taskbar or by starting it again, and wants
+                // to see it, wherever it is.
+                let workspace = self.window_manager.get(id)?.workspace;
+                if workspace != self.window_manager.active_workspace() {
+                    self.switch_workspace(workspace)?;
+                    self.dismiss_popups_of_hidden_roots();
+                }
                 self.sync_focus_change(previous);
                 self.bring_forward(id);
             }
@@ -6585,32 +6649,21 @@ impl State {
                 // (no-shell) `parse_spawn_argv` + `Command::spawn` path as a
                 // config keybinding. An unknown id or an unparseable `Exec`
                 // replies `false` having spawned nothing.
-                let ok = match self.lookup_app_exec(&app_id) {
-                    Some(entry) => match self.launch_argv(&entry) {
-                        Some((program, args)) => match spawn_reaped(&program, &args) {
-                            Ok(()) => true,
-                            Err(e) => {
-                                tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
-                                false
-                            }
-                        },
-                        None => {
-                            tracing::warn!(
-                                %app_id,
-                                "SpawnApp: unparseable Exec or terminal; spawning nothing"
-                            );
-                            false
-                        }
-                    },
+                let _ = reply.send(self.spawn_app(&app_id, &[]));
+                return Some(());
+            }
+            DbCommand::OpenSettings { page, reply } => {
+                // What crosses the bus is a name out of our own list, or nothing.
+                let known = SETTINGS_PAGES.iter().find(|it| it.name == page);
+                let is_opened = match known {
+                    Some(page) => self.spawn_app(SETTINGS_APP_ID, &["--page", page.name]),
+                    None if page.is_empty() => self.spawn_app(SETTINGS_APP_ID, &[]),
                     None => {
-                        tracing::warn!(
-                            %app_id,
-                            "SpawnApp: unknown or hidden app id; spawning nothing"
-                        );
+                        tracing::warn!(%page, "OpenSettings: there is no such page");
                         false
                     }
                 };
-                let _ = reply.send(ok);
+                let _ = reply.send(is_opened);
                 return Some(());
             }
             DbCommand::InjectTouchDown {
@@ -9647,6 +9700,9 @@ impl wlr::ToplevelHandler for State {
         self.wayland.set_visible(window, false);
         let previous = self.focused_id();
         self.window_manager.set_mapped(window, false);
+        // Nothing could answer it: see `raise_attention_if_answerable`. The window may have
+        // hidden instead of closing, which it was asked to do.
+        self.window_manager.clear_attention(window);
         // Review finding I2: this used to re-pick only when the unmapping
         // window was the *active* workspace's focus, so an unmap on an
         // inactive workspace left that workspace's `focused_window` pointing
@@ -16233,6 +16289,80 @@ mod tests {
         }
     }
 
+    /// A window makes room for a panel that gets larger, on each side of the output, by as much as
+    /// it takes and in no other direction, and does not come back. What the panel was over before,
+    /// or what was outside, stays. One that is maximized goes back to a place that is free.
+    // Mutation checks: leave out `cleared`; have it go by only one of the sides; move what was
+    // covered before as well; let one that has no room go above the panel at the top.
+    #[test]
+    fn windows_make_room_for_a_panel_that_grows() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        let anchor = |top, bottom, left, right| wlr::Anchor {
+            top,
+            bottom,
+            left,
+            right,
+        };
+        // On an output of 1000 by 800, from 28 to 96: where it was, and where it is then.
+        let below = anchor(false, true, true, true);
+        let above = anchor(true, false, true, true);
+        let left = anchor(true, true, true, false);
+        let right = anchor(true, true, false, true);
+        for (side, was, is) in [
+            (below, rect(50, 472, 400, 300), (50, 404)),
+            (below, rect(50, 420, 400, 300), (50, 404)),
+            (below, rect(50, 404, 400, 300), (50, 404)),
+            // It goes below the lower edge, or was behind the panel in part.
+            (below, rect(50, 650, 400, 300), (50, 650)),
+            (below, rect(50, 473, 400, 300), (50, 473)),
+            // Only as far as there is room; and off at the left, where it stays.
+            (below, rect(50, 10, 400, 760), (50, 0)),
+            (below, rect(-200, 472, 400, 300), (-200, 404)),
+            (above, rect(50, 28, 400, 300), (50, 96)),
+            (above, rect(50, 100, 400, 300), (50, 100)),
+            (above, rect(50, 28, 400, 772), (50, 96)),
+            (left, rect(28, 100, 400, 300), (96, 100)),
+            (left, rect(-100, 100, 400, 300), (-100, 100)),
+            (right, rect(572, 100, 400, 300), (504, 100)),
+            (right, rect(700, 100, 400, 300), (700, 100)),
+        ] {
+            let case = format!("{side:?} {was:?}");
+            let (mut state, _rx) = state_with_output(1000, 800);
+            let panel = wlr::LayerSurfaceId::dangling_for_test();
+            let grow = |state: &mut State, to: i32| {
+                let entry = LayerEntry {
+                    anchor: side,
+                    ..top_panel_entry(to, true)
+                };
+                state.layers.insert(panel, entry);
+                state.arrange_layers();
+            };
+            grow(&mut state, 28);
+            let floats = state.window_manager.add_window("a", "A", 1, was);
+            let maximized = state.window_manager.add_window("b", "B", 1, was);
+            state.set_maximized_target(maximized, true).unwrap();
+            // Theirs is where they are from here on.
+            state.arrange_layers();
+            for to in [96, 28] {
+                grow(&mut state, to);
+                let now = state.window_manager.get(floats).unwrap().geometry;
+                assert_eq!(now, rect(is.0, is.1, was.width, was.height), "{case}, {to}");
+                assert_eq!(state.floating[&maximized].geometry, now, "{case}, {to}");
+                let all = layout::maximized_geometry(
+                    state.outputs[&0].usable,
+                    state.config.appearance.snap_gap,
+                );
+                let now = state.window_manager.get(maximized).unwrap().geometry;
+                assert_eq!(now, all, "{case}, {to}");
+            }
+        }
+    }
+
     /// A change of one output ends a resize, as if it had not begun, and leaves a window on
     /// another one be: also one that its client draws smaller than the zone it is snapped to.
     // Mutation checks: go on with the resize; lay out all that is snapped.
@@ -17818,6 +17948,30 @@ mod tests {
             "DbCommand::Focus must release layer_focus"
         );
         assert!(state.window_manager.get(a).unwrap().focused);
+    }
+
+    /// Who asks for a window that is on another workspace gets to see it. One that cannot be
+    /// focused takes nobody anywhere.
+    // Mutation checks: do not switch; switch before it is known that it can be focused.
+    #[test]
+    fn a_window_that_is_asked_for_brings_its_workspace() {
+        use crate::dbus::DbCommand;
+        let (mut state, _rx) = state_with_output(1000, 800);
+        let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
+        let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
+        state.handle_command(DbCommand::SetWorkspace(1)).unwrap();
+        let c = state.window_manager.add_window("c", "c", 3, DEFAULT_GEO);
+        let is = |state: &State| {
+            let focused = state.window_manager.focused_window().map(|w| w.id);
+            (state.window_manager.active_workspace(), focused)
+        };
+        for (id, workspace) in [(a, 0), (c, 1), (b, 0), (a, 0)] {
+            state.handle_command(DbCommand::Focus(id)).unwrap();
+            assert_eq!(is(&state), (workspace, Some(id)));
+        }
+        state.window_manager.set_mapped(c, false);
+        assert_eq!(state.handle_command(DbCommand::Focus(c)), None);
+        assert_eq!(is(&state), (0, Some(a)));
     }
 
     /// Round-2 re-review finding Important-2: `release_layer_focus()` ran
@@ -20226,6 +20380,29 @@ mod tests {
         }
     }
 
+    /// A test for each quarter of what can be first: they take long, and run beside each other.
+    macro_rules! in_parts {
+        ($start:expr) => {
+            #[test]
+            fn part_1() {
+                super::the_outputs_keep_their_arrangement($start, 0);
+            }
+            #[test]
+            fn part_2() {
+                super::the_outputs_keep_their_arrangement($start, 1);
+            }
+            #[test]
+            fn part_3() {
+                super::the_outputs_keep_their_arrangement($start, 2);
+            }
+            #[test]
+            fn part_4() {
+                super::the_outputs_keep_their_arrangement($start, 3);
+            }
+        };
+    }
+    use in_parts;
+
     /// Whatever clients ask for, and whatever goes, comes, or is read from the settings, in any
     /// order: the outputs start at 0,0, none is over another, and the pointer gets to each. They
     /// are to each other as a client had asked last, whatever was off since, and so they are
@@ -20235,22 +20412,19 @@ mod tests {
     // change the arrangement; let a shift of all be one; have clients told in the middle of a
     // request; keep nothing but what was saved from somebody else; take 0,0 of one that is off for
     // a place, or no place that is saved for 0,0; keep each request until they are read.
-    #[test]
-    fn outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement() {
-        the_outputs_keep_their_arrangement(Start::Row);
+    mod outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement {
+        super::in_parts!(super::Start::Row);
     }
 
     /// The same if they are saved, with two others that are saved to be at one place.
-    #[test]
-    fn saved_outputs_start_at_the_origin_and_keep_their_arrangement() {
-        the_outputs_keep_their_arrangement(Start::Saved);
+    mod saved_outputs_start_at_the_origin_and_keep_their_arrangement {
+        super::in_parts!(super::Start::Saved);
     }
 
     /// The same if clients ask for something before that is read.
     // Mutation check: do not apply that to what is read.
-    #[test]
-    fn outputs_that_are_read_late_start_at_the_origin_and_keep_their_arrangement() {
-        the_outputs_keep_their_arrangement(Start::Late);
+    mod outputs_that_are_read_late_start_at_the_origin_and_keep_their_arrangement {
+        super::in_parts!(super::Start::Late);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20260,19 +20434,23 @@ mod tests {
         Late,
     }
 
-    fn the_outputs_keep_their_arrangement(start: Start) {
+    fn the_outputs_keep_their_arrangement(start: Start, part: usize) {
         const COUNT: usize = 26;
-        for number in 0..COUNT.pow(3) {
-            let steps = [0, 1, 2].map(|i| number / COUNT.pow(i) % COUNT);
+        // How far the last run got before there was nothing to do for a step.
+        let went = std::rc::Rc::new(std::cell::Cell::new(3));
+        let mut number = 0;
+        while number < COUNT.pow(3) {
+            let steps = [2, 1, 0].map(|i| number / COUNT.pow(i) % COUNT);
+            number += 1;
             // The last kind is that they are read.
             let reads = steps.iter().filter(|step| **step == COUNT - 1).count();
-            if reads > usize::from(start == Start::Late) {
+            if steps[0] % 4 != part || reads > usize::from(start == Start::Late) {
                 continue;
             }
             // Each start of the backend counts on in the same process.
             static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let number = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let names = [1, 2, 3].map(|i| format!("HEADLESS-{}", 3 * number + i));
+            let started = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let names = [1, 2, 3].map(|i| format!("HEADLESS-{}", 3 * started + i));
             // Above, on the left, and in the middle. The others were once on the left above.
             let places = [(0, -720), (-1280, 0), (0, 0), (-1280, -720), (-1280, -720)];
             let gone = ["X".to_string(), "Y".to_string()];
@@ -20298,9 +20476,15 @@ mod tests {
                     state.config.displays = known;
                 }
             };
+            let went_to = went.clone();
             with_headless_outputs(3, before, move |state, runtime| {
-                outputs_keep_their_arrangement(state, runtime, &names, steps, start, &saved);
+                went_to.set(outputs_keep_their_arrangement(
+                    state, runtime, &names, steps, start, &saved,
+                ));
             });
+            // All that begin like this end there too.
+            let alike = COUNT.pow(2_u32.saturating_sub(went.get() as u32));
+            number = number.next_multiple_of(alike);
         }
     }
 
@@ -20588,7 +20772,7 @@ mod tests {
         steps: [usize; 3],
         start_as: Start,
         saved_displays: &[icedtea_registry_schema::DisplayConfig],
-    ) {
+    ) -> usize {
         use wlr::OutputHandler as _;
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Does {
@@ -20773,7 +20957,7 @@ mod tests {
             match does {
                 Does::Above | Does::Left => {
                     if first == last {
-                        return;
+                        return step;
                     }
                     let mut all = is.clone();
                     all[last] = Some(match does {
@@ -20793,7 +20977,7 @@ mod tests {
                     };
                     asks = asked.take().filter(|asked| on(asked) == on(&is));
                     if asks.is_none() {
-                        return;
+                        return step;
                     }
                 }
                 Does::Scale => {
@@ -20803,7 +20987,7 @@ mod tests {
                 Does::Switch(i, is_left) => {
                     let mut all = is.clone();
                     if ids[i].is_none() || on == [i] {
-                        return;
+                        return step;
                     }
                     let row = on.iter().map(|i| at(*i));
                     all[i] = match is[i] {
@@ -20818,7 +21002,7 @@ mod tests {
                 Does::On(i) | Does::OnScaled(i) | Does::Blind(i) => {
                     // `wlr` fills in what it knows of it.
                     let Some(id) = ids[i].filter(|_| is[i].is_none()) else {
-                        return;
+                        return step;
                     };
                     let mut all = is.clone();
                     all[i] = Some(match does {
@@ -20832,11 +21016,11 @@ mod tests {
                 }
                 Does::Power(i) => {
                     let (Some(id), false) = (ids[i], on == [i]) else {
-                        return;
+                        return step;
                     };
                     let is_disabled = state.off_outputs.get(&id);
                     if is_disabled.is_some_and(|off| off.why == OffReason::Disabled) {
-                        return;
+                        return step;
                     }
                     let mode = match is[i] {
                         Some(_) => wlr::PowerMode::Off,
@@ -20863,7 +21047,7 @@ mod tests {
                     let saved = displays.find(|saved| saved.name == names[last]);
                     let (Some(saved), Some(left), true) = (saved, left, state.displays_loaded)
                     else {
-                        return;
+                        return step;
                     };
                     let (_, y) = saved.place.unwrap_or_default();
                     saved.place = Some((left - 1280, y));
@@ -20871,7 +21055,7 @@ mod tests {
                 }
                 Does::Bare => {
                     if !state.displays_loaded || at(last).width != 1280 {
-                        return;
+                        return step;
                     }
                     let mut config = state.config.clone();
                     let mut displays = config.displays.iter();
@@ -20932,7 +21116,7 @@ mod tests {
                     config.displays = saved_displays.to_vec();
                     state.apply_reloaded_config(config);
                 }
-                Does::Reload if !state.displays_loaded => return,
+                Does::Reload if !state.displays_loaded => return step,
                 Does::Reload => {
                     state.arrangement.reload(&state.config.displays);
                     state.apply_saved_displays(&[]);
@@ -20940,7 +21124,7 @@ mod tests {
                 Does::Unplug(i) => {
                     // Nothing can be unplugged there: it is only told.
                     let Some(id) = ids[i].filter(|_| on != [i]) else {
-                        return;
+                        return step;
                     };
                     let output = runtime.output(id).expect("it is there");
                     output.disable().expect("off");
@@ -21217,6 +21401,7 @@ mod tests {
                 }
             }
         }
+        steps.len()
     }
 
     #[test]
