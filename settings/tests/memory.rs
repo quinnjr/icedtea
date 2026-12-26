@@ -9,6 +9,7 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use icedtea_harness::Compositor;
+use icedtea_registry_schema::{ColorScheme, WallpaperSet};
 use support::Reaper;
 
 /// How much memory of its own the process has, in MiB.
@@ -21,9 +22,9 @@ fn own_memory(pid: u32) -> u64 {
     own.parse::<u64>().expect("a number") / 1024
 }
 
-/// What the settings have in memory, in MiB, once they are open and have made `count` small
-/// pictures of the wallpapers in `data`.
-fn after_pictures(compositor: &Compositor, data: &Path, count: usize) -> u64 {
+/// What the settings have in memory, in MiB, once they are open and have made the small pictures
+/// of the wallpapers in `data`: those of one mode.
+fn after_pictures(compositor: &Compositor, data: &Path) -> u64 {
     let home = tempfile::tempdir().expect("a directory");
     let child = Command::new(env!("CARGO_BIN_EXE_icedtea-settings"))
         .args(["--page", "appearance"])
@@ -49,7 +50,7 @@ fn after_pictures(compositor: &Compositor, data: &Path, count: usize) -> u64 {
         }
     });
     let _window = support::wait_for_window(compositor);
-    for _ in 0..count {
+    for _ in WallpaperSet::ALL {
         made.recv_timeout(Duration::from_secs(60)).expect("another");
     }
     // Until they are drawn, and what is no longer needed is freed.
@@ -62,13 +63,27 @@ fn after_pictures(compositor: &Compositor, data: &Path, count: usize) -> u64 {
 #[test]
 fn small_pictures_take_little_memory() {
     let compositor = Compositor::spawn();
-    let data = tempfile::tempdir().expect("a directory");
-    let without = after_pictures(&compositor, data.path(), 0);
     let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../session/assets/wallpapers");
-    let dir = data.path().join("icedtea");
-    std::fs::create_dir(&dir).expect("made");
-    std::os::unix::fs::symlink(assets, dir.join("wallpapers")).expect("linked");
-    // Those of one mode.
-    let with = after_pictures(&compositor, data.path(), 3);
+    let tiny = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ui/tests/fixtures/images/red-2x2.png"
+    );
+    // Tiny ones under the same names, not none: those that are installed would be found then.
+    let [without, with] = [true, false].map(|is_tiny| {
+        let data = tempfile::tempdir().expect("a directory");
+        let dir = data.path().join("icedtea/wallpapers");
+        std::fs::create_dir_all(&dir).expect("made");
+        for set in WallpaperSet::ALL {
+            for scheme in ColorScheme::ALL {
+                let name = format!("{}-{}.png", set.name(), scheme.name());
+                let picture = match is_tiny {
+                    true => Path::new(tiny).to_path_buf(),
+                    false => Path::new(assets).join(&name),
+                };
+                std::os::unix::fs::symlink(picture, dir.join(name)).expect("linked");
+            }
+        }
+        after_pictures(&compositor, data.path())
+    });
     assert!(with < without + 15, "{with} MiB, {without} without");
 }
