@@ -23,7 +23,6 @@ pub mod wayland;
 pub mod window;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use icedtea_contract::SeqEvent;
 
@@ -424,13 +423,9 @@ pub fn run() -> wlr::Result<()> {
         follow_settings(registry, sleep::Loop::new(cmd_tx.clone(), wake));
     }
 
-    let dbus_quit_signal = Arc::new(AtomicBool::new(false));
-    let (dbus_conn, dbus_emitter_thread) = dbus::spawn_service(
-        dbus_events_rx,
-        cmd_tx,
-        dbus_quit_signal.clone(),
-        cmd_wake_write,
-    );
+    let (dbus_goes_on, dbus_quit) = crossbeam_channel::bounded(0);
+    let (dbus_conn, dbus_emitter_thread) =
+        dbus::spawn_service(dbus_events_rx, cmd_tx, dbus_quit, cmd_wake_write);
     dbus::open_locker_socket(&dbus_conn);
 
     let wallpaper_path = resolve_wallpaper(
@@ -463,7 +458,7 @@ pub fn run() -> wlr::Result<()> {
     // as the live path.
     state.drain_wallpaper();
 
-    dbus_quit_signal.store(true, Ordering::Relaxed);
+    drop(dbus_goes_on);
     dbus::wait_for_emitter(&dbus_emitter_thread);
     ended
 }
