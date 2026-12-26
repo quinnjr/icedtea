@@ -1429,6 +1429,7 @@ dependencies = [
  "icedtea-registry-schema",
  "icedtea-shell",
  "image",
+ "pkg-config",
  "rustix 1.1.7",
  "serde",
  "signal-hook",

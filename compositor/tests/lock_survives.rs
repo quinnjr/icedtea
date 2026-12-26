@@ -927,6 +927,22 @@ fn an_output_that_the_user_disabled_is_not_powered_on() {
     }
 }
 
+/// One client knows the output from when it was on, and one does not. wlroots before 0.20.3 ends
+/// the compositor when it is switched on again.
+// Mutation check: run it with wlroots 0.20.0.
+#[test]
+fn an_output_is_switched_on_before_clients_that_came_before_and_after_it_was_off() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start_with_outputs(2);
+    let _before = OutputManagerClient::stay(&socket);
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
+    let _after = OutputManagerClient::stay(&socket);
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Enable);
+    assert_eq!(enabled(&socket), ["HEADLESS-1", "HEADLESS-2"]);
+}
+
 /// A login with these outputs saved as disabled.
 fn login_with_disabled<'a>(
     session: &Session,

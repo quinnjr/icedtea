@@ -6027,6 +6027,11 @@ impl OutputManagerClient {
         (queue, state)
     }
 
+    /// Be a client that knows the outputs, until what this returns is dropped.
+    pub fn stay(socket: &str) -> impl Sized + use<> {
+        Self::connect(socket)
+    }
+
     /// The outputs there are, the ones that are off included.
     pub fn outputs(socket: &str) -> Vec<OutputInfo> {
         let (_, state) = Self::connect(socket);
