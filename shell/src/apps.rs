@@ -265,7 +265,7 @@ fn keep_gsettings(told: &Receiver<Told>) {
         is_set = match wanted.set(&mut kept) {
             Ok(()) => Some(wanted),
             Err(err) => {
-                tracing::warn!(err, "GTK programs do not hear of the mode");
+                tracing::warn!(err, "GTK programs do not hear of all that is chosen");
                 None
             }
         };
@@ -314,32 +314,43 @@ impl Wanted {
     }
 
     /// `gsettings` is part of GLib, and what it writes every GTK program is told of.
+    /// What cannot be done holds up nothing else, and the first of that is the error.
     fn set(&self, kept: &mut Kept) -> Result<(), String> {
         let (scheme, usual) = match self.scheme {
             ColorScheme::Dark => ("prefer-dark", "Adwaita-dark"),
             ColorScheme::Light => ("prefer-light", "Adwaita"),
         };
         gsettings(&["set", SCHEMA, "color-scheme", scheme])?;
-        match &self.theme {
-            Some(theme) => kept.set(THEME, theme)?,
-            None => {
-                let without = kept.without(THEME)?;
-                if matches!(without.trim_matches('\''), "Adwaita" | "Adwaita-dark") {
+        let now = || gsettings(&["get", SCHEMA, THEME]);
+        let mut done = match &self.theme {
+            Some(theme) => kept.set(THEME, theme).or_else(|err| {
+                if is_own_of_gtk(&now()?) {
                     gsettings(&["set", SCHEMA, THEME, usual])?;
-                    kept.forget(THEME)?;
-                } else {
-                    kept.give_back(THEME)?;
                 }
-            }
-        }
+                Err(err)
+            }),
+            None => kept.without(THEME).or_else(|_| now()).and_then(|it| {
+                if is_own_of_gtk(&it) {
+                    gsettings(&["set", SCHEMA, THEME, usual])?;
+                    kept.forget(THEME)
+                } else {
+                    kept.give_back(THEME)
+                }
+            }),
+        };
         for (key, value) in &self.others {
-            match value {
-                Some(value) => kept.set(key, value)?,
-                None => kept.give_back(key)?,
-            }
+            done = done.and(match value {
+                Some(value) => kept.set(key, value),
+                None => kept.give_back(key),
+            });
         }
-        Ok(())
+        done
     }
+}
+
+/// Whether the theme `name`, as it is read, is GTK's own, which goes with the mode.
+fn is_own_of_gtk(name: &str) -> bool {
+    matches!(name.trim_matches('\''), "Adwaita" | "Adwaita-dark")
 }
 
 /// What was there before we set a key of [`SCHEMA`].
@@ -386,12 +397,16 @@ impl Kept {
     }
 
     /// Each line has a key, what there was, and what is ours, with a tab between: in what
-    /// `gsettings` writes there is neither.
+    /// `gsettings` writes there is neither. As long as there is a file that cannot be read,
+    /// nothing is set that may be in it: the user's own value would be lost.
     fn read(&self) -> Result<BTreeMap<String, Own>, String> {
-        let text = match self.file.as_ref().map(std::fs::read_to_string) {
-            Some(Ok(text)) => text,
-            Some(Err(err)) if err.kind() != ErrorKind::NotFound => return Err(err.to_string()),
-            _ => return Ok(BTreeMap::new()),
+        let Some(file) = &self.file else {
+            return Ok(BTreeMap::new());
+        };
+        let text = match std::fs::read(file) {
+            Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(err) => return Err(format!("{}: {err}", file.display())),
         };
         let own = |line: &str| {
             let mut parts = line.split('\t').map(str::to_owned);
