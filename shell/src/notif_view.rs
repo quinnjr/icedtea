@@ -141,6 +141,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use crate::bus_link::next_pause;
 use crate::notif_client::{Card, NotifModel, NotifUpdate, NotifierCommands, ReadError, Snapshot};
 use crate::notif_icons::{ICON_SIZE, IconJob, IconLoader, LoadedIcon, MAX_SCALE, from_pixels};
+use crate::style::Look;
 
 /// The size the surface asks for. The width is the stack's; the height fits
 /// [`MAX_SHOWN`] usual cards, or three as tall as a card gets
@@ -339,6 +340,9 @@ pub struct NotifView {
     kept: Option<Kept>,
     /// How long a card's popup stays up, by urgency ([`timeout_for`]).
     timeout: fn(Urgency) -> Option<Duration>,
+    /// What this surface looks like: its sheet and its icons go by this one, so that they change
+    /// in the same frame.
+    look: Look,
 }
 
 impl NotifView {
@@ -356,7 +360,13 @@ impl NotifView {
             wanted: Vec::new(),
             kept: None,
             timeout: timeout_for,
+            look: crate::style::look(),
         }
+    }
+
+    /// What a symbolic icon beside the text of a card is drawn in.
+    fn text_palette(&self) -> Palette {
+        Palette::for_color(crate::style::text_colour(&self.look))
     }
 
     /// Take over the model the last surface left in `kept`, and leave it
@@ -555,7 +565,8 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.sync_holds(Some(&seed.held))
         }
         NotifMsg::LookChanged => {
-            m.stack.recolour(&text_palette());
+            m.look = crate::style::look();
+            m.stack.recolour(&m.text_palette());
             Cmd::None
         }
         NotifMsg::Arrived(card) => {
@@ -747,9 +758,12 @@ fn counts(m: &mut NotifView, msg: &NotifMsg) -> bool {
 pub fn view(m: &NotifView) -> View<NotifMsg> {
     let answered = m.daemon != Daemon::Away;
     let cards = m.stack.up().take(m.fitting());
+    let colours = m.text_palette();
     let stack = box_(
         Orientation::Vertical,
-        cards.map(|up| card(up, answered)).collect::<Vec<_>>(),
+        cards
+            .map(|up| card(up, answered, &colours))
+            .collect::<Vec<_>>(),
     )
     .id("notifications")
     .class("notifications")
@@ -774,7 +788,7 @@ pub fn view(m: &NotifView) -> View<NotifMsg> {
 /// (a click activates the card), and a row of its non-default actions. These
 /// are insensitive when they reach no one: the notification is closed, or its
 /// daemon is not there (`answered`), and then the text is too.
-fn card(up: &Card, answered: bool) -> View<NotifMsg> {
+fn card(up: &Card, answered: bool, colours: &Palette) -> View<NotifMsg> {
     let (n, key) = (&up.n, up.n.key);
     let id = key.id;
     // A press ends with its node, so what a part's key is made of is what has
@@ -786,7 +800,7 @@ fn card(up: &Card, answered: bool) -> View<NotifMsg> {
     let header = box_(
         Orientation::Horizontal,
         [
-            card_icon(n, up.image.as_ref()),
+            card_icon(n, up.image.as_ref(), colours),
             label(&clamp_line(&n.app_name))
                 .class("app-name")
                 .xalign(0.0)
@@ -894,18 +908,17 @@ fn card(up: &Card, answered: bool) -> View<NotifMsg> {
     card
 }
 
-/// What a symbolic icon beside the text of a card is drawn in.
-fn text_palette() -> Palette {
-    Palette::for_color(crate::style::text_colour())
-}
-
 /// The card's icon: its decoded image, or its app name's first letter.
-fn card_icon(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg> {
+fn card_icon(
+    n: &Notification,
+    image: Option<&DecodedPicture>,
+    colours: &Palette,
+) -> View<NotifMsg> {
     let id = n.key.id;
     if let Some(image) = image {
         let side = ICON_SIZE as i32;
         // One that was drawn while the mode changed still has the old colour.
-        return picture_sized(&image.in_colours(&text_palette()), side, side)
+        return picture_sized(&image.in_colours(colours), side, side)
             .id(&format!("notif_icon_{id}"))
             .class("icon");
     }
@@ -1546,6 +1559,13 @@ pub fn supervise(bridge: &Bridge) {
     }
 }
 
+/// The sheet of a surface: that of the look its view has.
+fn sheet_of() -> impl Fn(&NotifView) -> Rc<icedtea_ui::css::cascade::CompiledSheet> {
+    crate::style::following_that_of(crate::style::For::Notifications, |m: &NotifView| {
+        m.look.clone()
+    })
+}
+
 /// One stack surface, from opening to its end.
 fn run_surface(bridge: &Bridge) {
     // The stack's own commands (dismiss, invoke) are sent without waiting,
@@ -1576,14 +1596,15 @@ fn run_surface(bridge: &Bridge) {
             return;
         }
     };
+    // First, or the view may miss a change.
+    let _listening = crate::style::on_change(move || drop(look_tx.send(NotifMsg::LookChanged)));
     let view = NotifView::new(cmds)
         .with_kept(bridge.kept())
         .with_icons(bridge.icons());
-    let _listening = crate::style::on_change(move || drop(look_tx.send(NotifMsg::LookChanged)));
     let mut app = build_app(view, inbox, move |laid| {
         let _ = to_self.send(NotifMsg::Laid(laid));
     })
-    .with_sheet_from(crate::style::following(crate::style::For::Notifications));
+    .with_sheet_from(sheet_of());
     // The stack's probe lines, beside `$ICEDTEA_PROBE_REPORT` (the panel's
     // own pattern in `main.rs`). Only a harness sets the env var.
     if let Some(value) = std::env::var_os("ICEDTEA_PROBE_REPORT") {
@@ -1700,9 +1721,36 @@ mod tests {
         crate::style::looks::assert_legible(crate::style::For::Notifications, None, || view(&m));
     }
 
+    /// Mutation check: start transitions of no length.
+    #[test]
+    fn the_cards_change_mode_in_one_frame() {
+        let _alone = crate::style::tests::alone();
+        let mut n = mk("app", 1);
+        n.actions = vec![action("reply")];
+        let key = n.key;
+        let (mut m, mock) = view_with(vec![n]);
+        // They would be gone before all is still.
+        m.timeout = |_| None;
+        let _ = feed(&mut m, &mock, NotifUpdate::Added(key));
+        let app = App::new(
+            m,
+            |m: &mut NotifView, msg| {
+                if matches!(msg, NotifMsg::LookChanged) {
+                    crate::style::looks::to_light();
+                }
+                update(m, msg)
+            },
+            view,
+        )
+        .with_sheet_from(sheet_of());
+        let size = (SURFACE_SIZE.0, 90);
+        crate::style::looks::assert_one_frame(app, size, Vec::new(), NotifMsg::LookChanged);
+    }
+
     /// A symbolic icon on a card is in the colour of its text, also when that changes while the
-    /// card is up.
-    // Mutation check: have neither `recolour` nor `card_icon` change its colour.
+    /// card is up; and in every frame, also in one that was begun just before.
+    // Mutation checks: have neither `recolour` nor `card_icon` change its colour; have
+    // `text_palette` go by the look there is, and not by the view's.
     #[test]
     fn a_symbolic_icon_has_the_colour_of_the_cards_text() {
         use icedtea_registry_schema::ColorScheme;
@@ -1739,34 +1787,34 @@ mod tests {
         let (mut m, mock) = view_with(vec![n]);
         let _ = feed(&mut m, &mock, NotifUpdate::Added(key));
         m.stack.card_mut(1).expect("up").draw(1, image);
-        let frames = App::new(
-            m,
-            |m: &mut NotifView, msg| {
-                crate::style::set_look(crate::style::Look {
-                    scheme: ColorScheme::Light,
-                    ..Default::default()
-                });
-                update(m, msg)
-            },
-            |m| {
-                card_icon(
-                    m.shown()[0],
-                    m.stack.card(1).and_then(|card| card.image.as_ref()),
-                )
-            },
-        )
-        .with_sheet_from(crate::style::following(crate::style::For::Notifications))
+        let (sheet, asked) = (sheet_of(), std::cell::Cell::new(0));
+        let frames = App::new(m, update, |m| {
+            card_icon(
+                m.shown()[0],
+                m.stack.card(1).and_then(|card| card.image.as_ref()),
+                &m.text_palette(),
+            )
+        })
+        .with_sheet_from(move |m| {
+            let sheet = sheet(m);
+            // The mode changes between the sheet and the view of the second frame.
+            if asked.replace(asked.get() + 1) == 1 {
+                crate::style::looks::to_light();
+            }
+            sheet
+        })
         .run_offscreen(
             (60, 60),
-            Rc::new(icedtea_ui::anim::ManualClock::new()),
+            Rc::new(icedtea_ui::anim::ManualClock::ticking()),
             vec![
                 ScriptStep::Capture,
-                ScriptStep::Message(NotifMsg::LookChanged),
-                ScriptStep::Capture,
+                ScriptStep::CaptureOf(NotifMsg::Dnd(false)),
+                ScriptStep::CaptureOf(NotifMsg::LookChanged),
             ],
         )
         .expect("it runs");
-        for (frame, scheme) in [ColorScheme::Dark, ColorScheme::Light]
+        assert_eq!(crate::style::look().scheme, ColorScheme::Light);
+        for (frame, scheme) in [ColorScheme::Dark, ColorScheme::Dark, ColorScheme::Light]
             .into_iter()
             .enumerate()
         {

@@ -1994,6 +1994,42 @@ mod tests {
         assert_legible(For::Panel, None, || popover_body(&m));
     }
 
+    /// The bar and what is open from it, with the pointer on a window's button.
+    // Mutation checks: start transitions of no length; leave out `Animations::sheet_changed` for
+    // the bar, or for the popups.
+    #[test]
+    fn the_bar_and_the_clipboard_change_mode_in_one_frame() {
+        use crate::style::{For, following, looks};
+        use icedtea_ui::view::app::ScriptStep;
+        let _alone = crate::style::tests::alone();
+        let (mut m, _, _) = seeded();
+        (m.bar_width, m.taskbar.windows[0].focused) = (400, true);
+        let rows: Vec<_> = (0..3).map(|i| clip_entry(i, "copied", i == 0)).collect();
+        m.clipboard.entries = rows.clone();
+        *m.history.borrow_mut() = rows;
+        let app = icedtea_ui::view::App::new(
+            m,
+            |m: &mut PanelModel, msg| {
+                if matches!(msg, Msg::LookChanged) {
+                    looks::to_light();
+                }
+                update(m, msg)
+            },
+            view,
+        )
+        .with_sheet_from(following(For::Panel));
+        let begin = vec![
+            ScriptStep::Message(Msg::ClipButtonClicked),
+            ScriptStep::Event(icedtea_ui::window::InputEvent::PointerEnter {
+                x: 200.0,
+                y: 14.0,
+                serial: 1,
+                target: icedtea_ui::window::SurfaceTarget::Window,
+            }),
+        ];
+        looks::assert_one_frame(app, (400, 300), begin, Msg::LookChanged);
+    }
+
     /// The bar's buttons are spaced by `#bar button { margin: 0 2px }` alone:
     /// 2px from the bar's leading edge, and 4px (the two margins, no box
     /// spacing on top) between neighbours, across the start group's own
