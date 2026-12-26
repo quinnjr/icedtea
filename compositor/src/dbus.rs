@@ -223,6 +223,9 @@ pub enum DbCommand {
         expected: bool,
         reply: Sender<()>,
     },
+    /// The machine is about to sleep and is not to have the desktop on its screens when it
+    /// wakes, or that is over. Sent by [`crate::sleep`] alone.
+    Sleeping(bool),
     /// Whether the setting that names the locker is damaged, so that there is none.
     /// Sent by [`crate::sleep`] alone.
     LockerDamaged(bool),

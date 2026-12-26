@@ -98,6 +98,8 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>) {
                 let held = system
                     .and_then(|system| hold_sleep(&system, &ask, &socket, &policy, &mut delay_max));
                 if let Err(err) = held {
+                    // Nobody says any more when sleep is over.
+                    ask.send(DbCommand::Sleeping(false));
                     // There may be no system bus at all, which is said once.
                     let text = err.to_string();
                     if text != said {
@@ -289,10 +291,13 @@ fn hold_sleep(
                         };
                         (asked, due) = (Asked::default(), None);
                         let lock_after = own_lock_after(*delay_max);
+                        // Before anyone is told that it is locked, who could unlock then.
+                        ask.send(DbCommand::Sleeping(wanted()));
                         hide_desktop(ask, lock_after, wanted, || crate::lock::take(socket));
                         drop(held.take());
                     }
                     Ok(false) => {
+                        ask.send(DbCommand::Sleeping(false));
                         (asked, due) = (Asked::send(system)?, Some(Instant::now() + SILENCE));
                         refusals = 0;
                     }
@@ -304,6 +309,8 @@ fn hold_sleep(
                 if let Ok((name, _, new)) = owner
                     && name == LOGIND
                 {
+                    // It does not say any more that sleep is over.
+                    ask.send(DbCommand::Sleeping(false));
                     if !new.is_empty() {
                         (asked, due) = (Asked::send(system)?, Some(Instant::now() + SILENCE));
                         refusals = 0;
@@ -513,6 +520,8 @@ mod tests {
         inhibited: crossbeam_channel::Receiver<(Does, UnixStream)>,
         /// When it took the lock itself.
         locked: crossbeam_channel::Receiver<Instant>,
+        /// Whether it said that sleep is near.
+        sleeping: crossbeam_channel::Receiver<bool>,
         /// The name of the one that is guarded, on the bus.
         guard: String,
         log: Log,
@@ -567,6 +576,7 @@ mod tests {
                 })
             });
             let (took, locked) = crossbeam_channel::unbounded();
+            let (said, sleeping) = crossbeam_channel::unbounded();
             std::thread::spawn(move || {
                 let _held = held;
                 // Off the screens once it is locked, until the next time.
@@ -586,6 +596,9 @@ mod tests {
                             is_locked = true;
                             let _ = reply.send(());
                         }
+                        DbCommand::Sleeping(is_near) => {
+                            let _ = said.send(is_near);
+                        }
                         other => panic!("{other:?}"),
                     }
                 }
@@ -595,6 +608,7 @@ mod tests {
                 delay_max,
                 inhibited,
                 locked,
+                sleeping,
                 guard,
                 log,
                 bus,
@@ -693,6 +707,29 @@ mod tests {
             let mut next = guarded.inhibited(Does::Grants);
             assert!(!is_released(&mut next, Duration::from_millis(300)));
         }
+    }
+
+    /// Who unlocks in between comes too late. But it ends, or nobody could unlock any more.
+    // Mutation checks: do not say so, or not when logind is gone.
+    #[test]
+    fn sleep_is_near_until_logind_says_otherwise_or_is_gone() {
+        let Some(guarded) = Guarded::new(&[Does::Grants], Some(5_000_000)) else {
+            return;
+        };
+        let said = || guarded.sleeping.recv_timeout(PATIENCE).expect("it says so");
+        let _first = guarded.inhibited(Does::Grants);
+        guarded.announce(true);
+        assert!(said());
+        guarded.announce(false);
+        assert!(!said());
+        let _second = guarded.inhibited(Does::Grants);
+        guarded.announce(true);
+        assert!(said());
+        guarded
+            .logind
+            .wait(guarded.logind.inner().release_name(LOGIND))
+            .expect("it goes");
+        assert!(!said());
     }
 
     /// One that is granted only while the machine goes to sleep would hold that up, and a

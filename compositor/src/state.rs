@@ -6785,6 +6785,10 @@ impl State {
                 let _ = reply.send(());
                 return Some(());
             }
+            DbCommand::Sleeping(is_sleeping) => {
+                self.expect_sleep(is_sleeping);
+                return Some(());
+            }
             DbCommand::LockerDamaged(is_damaged) => {
                 self.set_locker_damaged(is_damaged);
                 return Some(());
@@ -9025,7 +9029,7 @@ impl wlr::OutputHandler for State {
             }
         }
         // It would show what is not to be seen. It is asked for again once locked.
-        if self.lock_is_missing() {
+        if self.lock_screen.is_to_come() {
             return;
         }
         let Some(runtime) = self.wayland.runtime() else {
@@ -11314,6 +11318,10 @@ impl wlr::SeatHandler for State {
     /// changed it while locked, since the crate refused it) back out to
     /// the seat and scene in one go.
     fn session_lock_changed(&mut self, locked: bool) {
+        if !locked && self.sleep_is_near() {
+            self.lock_again();
+            return;
+        }
         if locked {
             self.enter_lock();
             self.boot_lock_arrived();

@@ -637,17 +637,12 @@ fn it_does_not_start_where_it_cannot_record_the_lock() {
 /// ([`Session::registry`]). The notice and the lock screen of these tests have none.
 fn desktop_shows(socket: &str) -> Vec<bool> {
     let frames = ScreencopyClient::spawn(socket).capture_all();
-    frames
-        .iter()
-        .map(|frame| {
-            frame
-                .bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| pixel[0] != pixel[1] || pixel[1] != pixel[2])
-        })
-        .collect()
+    frames.iter().map(is_coloured).collect()
+}
+
+fn is_coloured(frame: &CapturedFrame) -> bool {
+    let mut pixels = frame.bytes.as_chunks::<4>().0.iter();
+    pixels.any(|pixel| pixel[0] != pixel[1] || pixel[1] != pixel[2])
 }
 
 /// Everything that can happen to the outputs of a locked session.
@@ -1323,9 +1318,9 @@ fn the_last_output_is_not_disabled() {
 
 /// logind, as far as whoever holds up sleep needs it.
 struct Logind {
-    held: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    held: Held,
     /// Who asked.
-    holder: std::sync::Arc<std::sync::Mutex<String>>,
+    holder: Holder,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
@@ -1360,23 +1355,114 @@ fn the_machine_does_not_sleep_unlocked_without_the_settings() {
     sleep_without_the_session_daemon(false);
 }
 
-fn sleep_without_the_session_daemon(has_settings: bool) {
+/// An unlock can come after the session was found to be locked and before the machine is
+/// off. It would wake up with the desktop open to anyone.
+#[test]
+fn nobody_unlocks_a_machine_that_is_about_to_sleep() {
     let Some(session) = Session::new() else {
         return;
     };
-    let held = std::sync::Arc::<std::sync::Mutex<Vec<_>>>::default();
-    let holder = std::sync::Arc::<std::sync::Mutex<String>>::default();
+    let (system, held, _) = serve_logind(&session);
+    set_locker(&session);
+    let (_compositor, socket) = session.start();
+    wait_for("the hold", || is_held(&held).filter(|is| *is));
+    let mut locker = locked_by_a_locker(&session);
+    prepare_for_sleep(&system, true);
+    wait_for("the release", || is_held(&held).filter(|is| !is));
+
+    let mut camera = ScreencopyClient::spawn(&socket);
+    locker.unlock();
+    let mut seen = Vec::new();
+    wait_for("the compositor's own lock", || {
+        seen.extend(camera.capture_all());
+        let screen = session.lock_screen();
+        assert!(screen.0, "it was open");
+        let is_told = session.call("IsLocked") == Some(true);
+        (screen == (true, ABSENT) && is_told).then_some(())
+    });
+    seen.extend(camera.capture_all());
+    assert!(
+        !seen.iter().any(is_coloured),
+        "the desktop was on the screen"
+    );
+    session.refuses_a_stranger(&socket);
+
+    // The locker that is started for that one, which is there before the machine sleeps.
+    let locker = locked_by_a_locker(&session);
+    prepare_for_sleep(&system, false);
+    wait_for("the hold, again", || is_held(&held).filter(|is| *is));
+    unlock(&session, locker);
+    assert_eq!(desktop_shows(&socket), [true]);
+}
+
+/// Without a locker of the session's own, nobody would get in again.
+#[test]
+fn whoever_locked_by_hand_can_unlock_before_sleep() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (system, held, _) = serve_logind(&session);
+    let (_compositor, _socket) = session.start();
+    wait_for("the hold", || is_held(&held).filter(|is| *is));
+    let locker = locked_by_a_locker(&session);
+    prepare_for_sleep(&system, true);
+    wait_for("the release", || is_held(&held).filter(|is| !is));
+    unlock(&session, locker);
+}
+
+type Held = std::sync::Arc<std::sync::Mutex<Vec<UnixStream>>>;
+type Holder = std::sync::Arc<std::sync::Mutex<String>>;
+
+/// The session's bus is the system's as well, in these tests.
+fn serve_logind(session: &Session) -> (Connection, Held, Holder) {
+    let (held, holder) = (Held::default(), Holder::default());
     let logind = Logind {
         held: std::sync::Arc::clone(&held),
         holder: std::sync::Arc::clone(&holder),
     };
-    // The session's bus is the system's as well, in these tests.
     let system = icedtea_bus::connect(
         zbus::connection::Builder::address(session.address.as_str())
             .serve_at("/org/freedesktop/login1", logind)
             .name("org.freedesktop.login1"),
-    )
-    .expect("serve logind");
+    );
+    (system.expect("serve logind"), held, holder)
+}
+
+fn set_locker(session: &Session) {
+    let schema = icedtea_registry_schema::schema();
+    let store = icedtea_registry::store::Store::open(&session.registry(), schema);
+    let locker = icedtea_registry::Value::Str("true".to_string());
+    let store = store.expect("registry");
+    store
+        .set("/org/icedtea/power/locker_command", &locker)
+        .expect("set");
+}
+
+/// Whether sleep is held, if it ever was.
+fn is_held(held: &Held) -> Option<bool> {
+    let held = held.lock().expect("held");
+    let mut last = held.last()?;
+    last.set_nonblocking(true).expect("nonblocking");
+    Some(std::io::Read::read(&mut last, &mut [0]).is_err())
+}
+
+fn prepare_for_sleep(logind: &Connection, is_near: bool) {
+    logind
+        .emit_signal(
+            None::<&str>,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &is_near,
+        )
+        .expect("emit");
+}
+
+fn sleep_without_the_session_daemon(has_settings: bool) {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (system, held, holder) = serve_logind(&session);
     let registry = session.registry();
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
@@ -1389,15 +1475,7 @@ fn sleep_without_the_session_daemon(has_settings: bool) {
     let (_compositor, socket) = session.start_with(|compositor| {
         compositor.env("ICEDTEA_REGISTRY_DB", &registry);
     });
-    let is_held = || {
-        let mut held = held.lock().expect("held");
-        let mut last = held.pop()?;
-        last.set_nonblocking(true).expect("nonblocking");
-        let mut byte = [0];
-        let is_open = std::io::Read::read(&mut last, &mut byte).is_err();
-        held.push(last);
-        Some(is_open)
-    };
+    let is_held = || is_held(&held);
     let prepare = |from: &Connection, to: Option<&str>, sleep: bool| {
         from.emit_signal(
             to,

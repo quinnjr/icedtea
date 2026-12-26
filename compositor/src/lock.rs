@@ -408,6 +408,9 @@ impl Drop for RuntimeDirSwap {
 /// so. The session daemon has a new one up well within that, if there is to be
 /// one.
 const NOTICE_DELAY: Duration = Duration::from_secs(4);
+/// How long the machine is awake at most from when sleep was announced until it is over. A
+/// session that never hears of the end would stay locked for good.
+const SLEEP_TAKES: Duration = Duration::from_secs(60);
 /// How long the notice stays that the user asked for. Nobody may be there any
 /// more, and the next one is not to find it.
 const ASKED_FOR: Duration = Duration::from_secs(30);
@@ -479,6 +482,10 @@ pub(crate) struct LockScreen {
     /// The next lock is the compositor's own, see [`crate::sleep`]: nobody is
     /// there to show anything on it.
     own: bool,
+    /// Until when an unlock comes too late, as the machine is about to sleep.
+    asleep_until: Option<Instant>,
+    /// Whether it was unlocked then, and the compositor's own lock is not there yet.
+    again: bool,
     /// Whether a locker asked for this lock.
     asked: bool,
     /// The mapped lock surfaces.
@@ -520,6 +527,11 @@ impl LockScreen {
     /// Whether the lock that was asked for at the start is still not there.
     pub(crate) fn boot_lock_is_missing(&self) -> bool {
         self.boot.is_some()
+    }
+
+    /// Whether what `wlr` would paint now is the desktop, though the session is locked.
+    pub(crate) fn is_to_come(&self) -> bool {
+        self.boot_lock_is_missing() || self.again
     }
 
     /// Have the timer fire at whatever is due next, if anything is.
@@ -581,9 +593,50 @@ impl State {
         self.enter_lock();
     }
 
+    /// The machine is about to sleep, or that is over. In between nobody unlocks: it would
+    /// lie there with the desktop open.
+    pub(crate) fn expect_sleep(&mut self, is_near: bool) {
+        // This clock stands still while the machine sleeps, or most of that time.
+        self.lock_screen.asleep_until = is_near.then(|| Instant::now() + SLEEP_TAKES);
+    }
+
+    pub(crate) fn sleep_is_near(&self) -> bool {
+        let until = self.lock_screen.asleep_until;
+        until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// The locker has unlocked while the machine is about to sleep. `wlr` leaves no say in
+    /// that. So the session goes on as a locked one whose locker is gone, and nothing is
+    /// painted, until the compositor has the lock itself.
+    pub(crate) fn lock_again(&mut self) {
+        tracing::warn!("unlocked while the machine is about to sleep; locking again");
+        self.lock_screen.again = true;
+        self.lock_screen.own = true;
+        self.lock_screen.asked = false;
+        self.lock_screen.broken = false;
+        self.expect_lock_screen();
+        let Some(socket) = &self.socket else {
+            return;
+        };
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default();
+        let socket = Path::new(&runtime_dir).join(socket);
+        // It waits for the loop, which this is. Whoever comes first will do: the session
+        // daemon starts a locker, as there is none.
+        let locking = std::thread::Builder::new().spawn(move || {
+            while let Err(err) = take(&socket) {
+                tracing::error!(%err, "cannot lock the session again; trying again");
+                std::thread::sleep(NOTICE_DELAY);
+            }
+        });
+        if let Err(err) = locking {
+            tracing::error!(%err, "cannot lock the session again; a locker has to");
+        }
+    }
+
     pub(crate) fn enter_lock(&mut self) {
         // First of all: a crash from here on must not unlock.
         self.lock_screen.record.set(true);
+        self.lock_screen.again = false;
         self.lock_screen.count = self.lock_screen.count.wrapping_add(1);
         self.lock_screen.unreported = true;
         self.lock_screen.painted.clear();
@@ -1043,6 +1096,20 @@ mod tests {
         );
     }
 
+    /// Whoever is not told that sleep is over must not lock the user out for good.
+    #[test]
+    fn sleep_is_not_near_for_ever() {
+        let (events, _) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), events);
+        assert!(!state.sleep_is_near());
+        state.expect_sleep(true);
+        assert!(state.sleep_is_near());
+        let until = state.lock_screen.asleep_until.expect("it is near");
+        assert!(until <= Instant::now() + SLEEP_TAKES);
+        state.lock_screen.asleep_until = until.checked_sub(SLEEP_TAKES);
+        assert!(!state.sleep_is_near());
+    }
+
     /// Before it has the lock, `wlr` would paint the desktop.
     #[test]
     fn nothing_is_painted_before_the_lock_that_was_asked_for_at_the_start() {
@@ -1062,6 +1129,34 @@ mod tests {
                 wlr::OutputHandler::frame(state, &output);
                 assert!(state.lock_screen.painted.is_empty());
                 state.boot_lock_arrived();
+                wlr::OutputHandler::frame(state, &output);
+                assert!(state.lock_screen.painted.contains(&id), "control");
+            },
+        );
+    }
+
+    /// The same goes for the time from an unlock that comes too late to the lock that follows.
+    // Mutation checks: paint meanwhile, or leave what the locker before was like.
+    #[test]
+    fn nothing_is_painted_before_it_is_locked_again() {
+        crate::state::with_headless_outputs(
+            1,
+            |_| {},
+            |state, runtime| {
+                state.session_locked = true;
+                state.enter_lock();
+                state.lock_screen.broken = true;
+                assert!(state.lock_screen.asked, "control: a locker's");
+                state.expect_sleep(true);
+                wlr::SeatHandler::session_lock_changed(state, false);
+                assert!(state.session_locked);
+                assert_eq!(state.lock_screen_state(), LockScreenState::Absent);
+                let id = *state.output_ids.keys().next().expect("an output");
+                let output = runtime.output(id).expect("it is there");
+                wlr::OutputHandler::frame(state, &output);
+                assert!(state.lock_screen.painted.is_empty());
+                wlr::SeatHandler::session_lock_changed(state, true);
+                assert!(!state.lock_screen.asked, "it is the compositor's own");
                 wlr::OutputHandler::frame(state, &output);
                 assert!(state.lock_screen.painted.contains(&id), "control");
             },
