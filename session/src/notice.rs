@@ -164,7 +164,7 @@ impl Trouble {
             }
             // The compositor locks before sleep all the same.
             Self::LockerBroken if locks.before_sleep => {
-                "Repair icedtea-locker or its file in /etc/pam.d, or run “registry set /org/icedtea/power/lock_before_sleep false” to get in after a sleep."
+                "Repair icedtea-locker or its PAM file, or run “registry set /org/icedtea/power/lock_before_sleep false” to get in after sleep."
             }
             Self::LockerBroken => {
                 "Repair icedtea-locker or its file in /etc/pam.d. It could not check your password, so it does not lock."
