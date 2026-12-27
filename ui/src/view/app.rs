@@ -3990,9 +3990,6 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 painted.push(SurfaceTarget::Popup(key));
             }
 
-            // What a paint has found is owed, too.
-            pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
-
             if look.painting == Painting::Check {
                 let has_other_icons = || window.has_other_icons();
                 let (mut tree, images) = rt.tree_and_images();
@@ -4015,6 +4012,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     tree.check(&mut look, images, now, shown, &has_other_icons)?;
                 }
             }
+
+            // What a paint has found, or the check, is owed, too.
+            pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
+
             tooltip::update(&mut rt, &mut window, &mut look)?;
 
             last_paint = clock.now();
