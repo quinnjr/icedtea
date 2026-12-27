@@ -21,6 +21,8 @@
 
 use std::time::Duration;
 
+use zeroize::Zeroize as _;
+
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::LayoutTree;
@@ -74,6 +76,9 @@ struct Edit {
     cursor_after: usize,
     at: Duration,
 }
+
+/// How long a password can be before its buffer has to grow.
+const SECRET_ROOM: usize = 128;
 
 /// `GtkText`'s undo stack.
 pub struct UndoStack {
@@ -218,6 +223,8 @@ pub struct TextEditState {
     pub selection_node: Option<Node>,
     /// Whether what is typed goes here.
     has_focus: bool,
+    /// See [`TextEditState::keep_secret`].
+    is_secret: bool,
 }
 
 impl TextEditState {
@@ -259,9 +266,45 @@ impl TextEditState {
             preedit: None,
             selection_node: None,
             has_focus: false,
+            is_secret: false,
         };
         this.reshape(cx);
         this
+    }
+
+    /// Have the text for a password from now on. There is no undo, which would keep each text there
+    /// was, and what the buffer leaves behind in memory is wiped.
+    pub fn keep_secret(&mut self) {
+        self.is_secret = true;
+        self.undo = UndoStack::new(false);
+        self.make_room(SECRET_ROOM);
+    }
+
+    fn wipe(&self, mut text: String) {
+        if self.is_secret {
+            text.zeroize();
+        }
+    }
+
+    fn replace_buffer(&mut self, text: String) {
+        let last = std::mem::replace(&mut self.buffer, text);
+        self.wipe(last);
+    }
+
+    /// Before the buffer grows: it would leave a copy behind where it was.
+    fn make_room(&mut self, more: usize) {
+        let needs = self.buffer.len() + more;
+        if self.is_secret && self.buffer.capacity() < needs {
+            let mut larger = String::with_capacity(needs.max(SECRET_ROOM) * 2);
+            larger.push_str(&self.buffer);
+            self.replace_buffer(larger);
+        }
+    }
+
+    /// The buffer has changed from `before`: a step for the undo stack.
+    fn record(&mut self, before: String, now: Duration) {
+        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.wipe(before);
     }
 
     /// Replace the buffer from a prop, without recording an undo step — the
@@ -275,7 +318,7 @@ impl TextEditState {
             return;
         }
         let at_end = self.cursor >= self.buffer.len();
-        self.buffer = text.to_owned();
+        self.replace_buffer(text.to_owned());
         self.cursor = if at_end {
             self.buffer.len()
         } else {
@@ -420,12 +463,14 @@ impl TextEditState {
             None => text,
         };
         if text.is_empty() && range.is_empty() {
+            self.wipe(before);
             return false;
         }
+        self.make_room(text.len());
         self.buffer.replace_range(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.record(before, now);
         true
     }
 
@@ -552,10 +597,9 @@ impl TextEditState {
                 if self.apply_ime_commit(text, now) {
                     cx.handled = true;
                     self.ime_resync(cx, hint, purpose);
-                    let buffer = self.buffer.clone();
                     Some(
                         cx.handlers
-                            .fire_text(crate::view::EventKind::Change, &buffer)
+                            .fire_text(crate::view::EventKind::Change, &self.buffer)
                             .map_or_else(Vec::new, |m| vec![m]),
                     )
                 } else {
@@ -567,10 +611,9 @@ impl TextEditState {
                 if self.apply_ime_delete(*before, *after, now) {
                     cx.handled = true;
                     self.ime_resync(cx, hint, purpose);
-                    let buffer = self.buffer.clone();
                     Some(
                         cx.handlers
-                            .fire_text(crate::view::EventKind::Change, &buffer)
+                            .fire_text(crate::view::EventKind::Change, &self.buffer)
                             .map_or_else(Vec::new, |m| vec![m]),
                     )
                 } else {
@@ -752,12 +795,14 @@ impl TextEditState {
         let (buffer, cursor) = apply_commit_string(&self.buffer, self.cursor, self.anchor, text);
         self.preedit = None;
         if buffer == before {
+            self.wipe(before);
+            self.wipe(buffer);
             return false;
         }
-        self.buffer = buffer;
+        self.replace_buffer(buffer);
         self.cursor = cursor;
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.record(before, now);
         self.sync_selection_node();
         true
     }
@@ -771,12 +816,14 @@ impl TextEditState {
         let (buffer, cursor) =
             apply_delete_surrounding(&self.buffer, self.cursor, before_len, after_len);
         if buffer == before {
+            self.wipe(before);
+            self.wipe(buffer);
             return false;
         }
-        self.buffer = buffer;
+        self.replace_buffer(buffer);
         self.cursor = cursor;
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.record(before, now);
         self.sync_selection_node();
         true
     }
@@ -869,14 +916,15 @@ impl TextEditState {
             },
             keysyms::KEY_c if ctrl && !shifted => {
                 let range = self.selection();
-                if !range.is_empty() {
+                // What is hidden is not told to whoever reads the clipboard.
+                if !range.is_empty() && self.visibility {
                     cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
                 }
                 EditOutcome::Ignored
             }
             keysyms::KEY_x if ctrl && !shifted => {
                 let range = self.selection();
-                if range.is_empty() {
+                if range.is_empty() || !self.visibility {
                     EditOutcome::Ignored
                 } else {
                     cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
@@ -885,7 +933,7 @@ impl TextEditState {
                     self.buffer.replace_range(range.clone(), "");
                     self.cursor = range.start;
                     self.anchor = None;
-                    self.undo.record(&before, &self.buffer, self.cursor, now);
+                    self.record(before, now);
                     EditOutcome::Changed
                 }
             }
@@ -894,7 +942,7 @@ impl TextEditState {
                 self.buffer.clear();
                 self.cursor = 0;
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, 0, now);
+                self.record(before, now);
                 EditOutcome::Changed
             }
             keysyms::KEY_BackSpace => {
@@ -903,6 +951,7 @@ impl TextEditState {
                 if range.is_empty() {
                     let from = self.stepped(TextLayout::prev_grapheme);
                     if from == self.cursor {
+                        self.wipe(before);
                         return EditOutcome::Ignored;
                     }
                     self.buffer.replace_range(from..self.cursor, "");
@@ -912,7 +961,7 @@ impl TextEditState {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.record(before, now);
                 EditOutcome::Changed
             }
             keysyms::KEY_Delete => {
@@ -921,6 +970,7 @@ impl TextEditState {
                 if range.is_empty() {
                     let to = self.stepped(TextLayout::next_grapheme);
                     if to == self.cursor {
+                        self.wipe(before);
                         return EditOutcome::Ignored;
                     }
                     self.buffer.replace_range(self.cursor..to, "");
@@ -929,7 +979,7 @@ impl TextEditState {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.record(before, now);
                 EditOutcome::Changed
             }
             keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter => {
@@ -957,6 +1007,14 @@ impl TextEditState {
         // `Cmd::Paste` needs a message to deliver the text, which only the
         // embedding controller can build, so Ctrl+V is handled there.
         outcome
+    }
+}
+
+impl Drop for TextEditState {
+    fn drop(&mut self) {
+        if self.is_secret {
+            self.buffer.zeroize();
+        }
     }
 }
 

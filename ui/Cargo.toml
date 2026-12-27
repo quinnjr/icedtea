@@ -47,6 +47,8 @@ taffy = "0.14"
 # neither adds a crate to the tree.
 unicode-segmentation = "1.13"
 unicode-linebreak = "0.1"
+# A password that was typed is wiped (`widgets/edit.rs`).
+zeroize = "1.9.2"
 fontconfig = { version = "0.11", optional = true }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

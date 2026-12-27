@@ -118,6 +118,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
         edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
         edit.visibility = false;
+        edit.keep_secret();
         edit.reshape(cx);
         let caps_node = Node::with_classes("image", &["caps-lock-indicator"]);
         edit.text_node.append_child(&caps_node);
@@ -263,10 +264,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 cx.handled = true;
                 self.edit
                     .ime_resync(cx, ContentHint::SENSITIVE_DATA, ContentPurpose::Password);
-                let text = self.edit.buffer.clone();
-                cx.handlers
-                    .fire_text(EventKind::Change, &text)
-                    .map_or_else(Vec::new, |m| vec![m])
+                let msg = cx.handlers.fire_text(EventKind::Change, &self.edit.buffer);
+                msg.into_iter().collect()
             }
             EditOutcome::Activated => {
                 // With no use for it here it is for the default button.
@@ -386,5 +385,59 @@ mod tests {
         });
         let msgs = c.on_event(&Event::ImeCommit("x".to_owned()), &mut cx);
         assert_eq!(msgs, vec!["hix".to_owned()]);
+    }
+
+    /// A hidden password goes nowhere, and stays as it is. One that is shown can be copied.
+    // Mutation checks: copy or cut whatever is shown; copy nothing at all; keep an undo stack.
+    #[test]
+    fn a_hidden_password_is_not_copied() {
+        use crate::widgets::edit::TextEditState;
+        use crate::widgets::password_entry::PasswordEntryC;
+        use crate::window::keyboard::{KeyEvent, Mods};
+        use xkbcommon::xkb::{Keysym, keysyms};
+
+        fn edit(c: &mut dyn crate::view::controller::Controller<String>) -> &mut TextEditState {
+            let any: &mut dyn std::any::Any = c;
+            let c: &mut PasswordEntryC = any.downcast_mut().expect("its controller");
+            &mut c.edit
+        }
+        let press = |sym: u32, mods: Mods| {
+            Event::Key(KeyEvent {
+                keysym: Keysym::new(sym),
+                base: Keysym::new(sym),
+                keycode: 0,
+                mods,
+                consumed: Mods::empty(),
+                pressed: true,
+                repeat: false,
+                utf8: None,
+                serial: 0,
+                time_ms: 0,
+            })
+        };
+        let mut props = Props::default();
+        props.set(PropName::Text, Prop::Str("secret".into()));
+        let mut hx = Headless::new();
+        let mut built = build_widget::<String>(Kind::PasswordEntry, &props);
+        for (is_shown, key, copied, left) in [
+            (false, keysyms::KEY_c, None, "secret"),
+            (false, keysyms::KEY_x, None, "secret"),
+            (true, keysyms::KEY_c, Some("secret"), "secret"),
+            (true, keysyms::KEY_x, Some("secret"), ""),
+            (true, keysyms::KEY_z, None, ""),
+        ] {
+            edit(&mut *built.controller).visibility = is_shown;
+            let mut cx = hx.event_cx::<String>(&built.node);
+            for key in [keysyms::KEY_a, key] {
+                built.controller.on_event(&press(key, Mods::CTRL), &mut cx);
+            }
+            let has = cx.cmds.iter().find_map(|cmd| match cmd {
+                Cmd::Copy(text) => Some(text.clone()),
+                _ => None,
+            });
+            assert_eq!(has.as_deref(), copied, "{is_shown} {key}");
+            let buffer = &edit(&mut *built.controller).buffer;
+            assert_eq!(buffer, left, "{is_shown} {key}");
+        }
     }
 }
