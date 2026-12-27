@@ -64,6 +64,10 @@ struct Pending {
     /// `GtkWidget:width-request`/`height-request`, in px: a floor on this
     /// node's own size, folded into taffy by [`flush_layout`].
     size_request: Option<(f32, f32)>,
+    /// `GtkWidget:margin-*` (top, right, bottom, left; px), added to the CSS margin by
+    /// [`flush_layout`]. Not part of `child_layout`: a node with one is placed by it alone,
+    /// and containers write their own over it.
+    margin: Option<[f32; 4]>,
     /// `GtkWidget:visible` for a controller-owned node, folded into taffy by
     /// [`flush_layout`] as `display: none`.
     displayed: Option<bool>,
@@ -207,6 +211,7 @@ const CENTRAL_UNIVERSAL: &[PropName] = &[
     PropName::Valign,
     PropName::Hexpand,
     PropName::Vexpand,
+    PropName::Margin,
 ];
 
 /// Write one universal prop onto `node`, from the reconciler, before the
@@ -945,6 +950,13 @@ pub(crate) fn set_size_request(node: &Node, width: f32, height: f32) {
     });
 }
 
+/// Record `GtkWidget:margin-*` for `node` (top, right, bottom, left), in px.
+pub(crate) fn set_margin(node: &Node, margin: [f32; 4]) {
+    PENDING.with(|p| {
+        p.borrow_mut().entry_mut(node).margin = Some(margin);
+    });
+}
+
 /// The `width-request`/`height-request` last recorded for `node`, or `(0, 0)`.
 ///
 /// The read side of [`set_size_request`], for the one caller that needs the
@@ -1042,6 +1054,9 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
             }
             if let Some((w, h)) = entry.size_request {
                 tree.set_size_floor(&node, w, h);
+            }
+            if let Some(margin) = entry.margin {
+                tree.set_margin(&node, margin);
             }
             if let Some(viewport) = entry.viewport {
                 tree.set_viewport(&node, viewport);

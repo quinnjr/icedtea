@@ -718,6 +718,9 @@ const POLICY_BUDGET: Duration = Duration::from_secs(10);
 /// Go by the policy that is set, and by each that is set later.
 fn follow_policy(flow: Arc<LockFlow>, idle: idle::IdleLock) -> std::io::Result<()> {
     let set_timeout = move |timeout_ms| idle.set_timeout(timeout_ms);
+    if let Err(err) = flow.watch_locker() {
+        tracing::error!(%err, "nobody checks whether the lock screen works");
+    }
     let connect = icedtea_registry_schema::connect_in_time;
     power::follow(None, connect, go_by(flow, set_timeout, Instant::now()))?;
     Ok(())
@@ -740,6 +743,7 @@ fn go_by(
             }
             set_timeout(policy.power.lock_idle_timeout_ms);
             flow.follow(policy);
+            flow.check_locker();
         }
         // There may be a locker, so it does not count as there being none. Trying again
         // does not help, so the user hears of it at once.

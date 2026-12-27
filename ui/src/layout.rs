@@ -467,6 +467,9 @@ struct NodeCtx {
     /// minimums this floors the *content* box (see this module's own header),
     /// so a widget with padding ends up at least this big inside its chrome.
     size_floor: (f32, f32),
+    /// The widget's own margins (top, right, bottom, left; px), from `GtkWidget:margin-*`.
+    /// GTK has them besides the CSS margin, outside the border.
+    margin: [f32; 4],
     /// A ceiling on the node's own `(width, height)` in px (the content box,
     /// like [`NodeCtx::size_floor`] and the root's CSS floor), or
     /// `None` on an axis with none. Only the window root carries one: a
@@ -527,7 +530,8 @@ pub struct LayoutTree {
     /// old tree was last synced at), which would make `is_synced` wrongly
     /// report the new, never-mirrored tree as already synced.
     synced_generation: Option<(u64, u64)>,
-    env: ResolveEnv,
+    /// What each node has until it is given a style: one for all of them, as it is 14 KiB.
+    initial: Rc<ComputedStyle>,
     /// Whether the root's width is capped at the available width (see
     /// [`LayoutTree::set_root_width_capped`]). Off by default.
     root_width_capped: bool,
@@ -552,7 +556,7 @@ impl LayoutTree {
             layers: HashMap::new(),
             surface: (None, None),
             synced_generation: None,
-            env: ResolveEnv::default(),
+            initial: ComputedStyle::initial(&ResolveEnv::default()),
             root_width_capped: false,
         }
     }
@@ -624,13 +628,14 @@ impl LayoutTree {
             None => {
                 let ctx = NodeCtx {
                     node: node.clone(),
-                    style: ComputedStyle::initial(&self.env),
+                    style: Rc::clone(&self.initial),
                     container: Container::default(),
                     child: None,
                     measure: None,
                     env: ResolveEnv::default(),
                     gap_floor: (0.0, 0.0),
                     size_floor: (0.0, 0.0),
+                    margin: [0.0; 4],
                     size_cap: (None, None),
                     folded: [0.0; 4],
                     displayed: true,
@@ -1096,16 +1101,45 @@ impl LayoutTree {
         container: Container,
         env: &ResolveEnv,
     ) {
+        self.share_style(node, &Rc::new(style.clone()), container, env);
+    }
+
+    /// The same without a copy, which is 14 KiB for each node: for a caller that keeps the
+    /// style as well.
+    pub fn share_style(
+        &mut self,
+        node: &Node,
+        style: &Rc<ComputedStyle>,
+        container: Container,
+        env: &ResolveEnv,
+    ) {
         let Some(&id) = self.ids.get(&node.opaque()) else {
             tracing::debug!(node = %node.name(), "set_style on an unsynced node");
             return;
         };
         if let Some(ctx) = self.tree.get_node_context_mut(id) {
-            ctx.style = Rc::new(style.clone());
+            ctx.style = Rc::clone(style);
             ctx.container = container;
             ctx.env = *env;
         }
         self.write_taffy_style(id);
+    }
+
+    /// Let go of the styles, each of which is given anew before the next layout. While the nodes
+    /// are restyled there would be all the old ones besides the new ones.
+    pub(crate) fn drop_styles(&mut self) {
+        for &id in self.ids.values() {
+            if let Some(ctx) = self.tree.get_node_context_mut(id) {
+                ctx.style = Rc::clone(&self.initial);
+            }
+        }
+    }
+
+    /// The style `node` is laid out by.
+    #[cfg(test)]
+    pub(crate) fn style_of(&self, node: &Node) -> Option<&Rc<ComputedStyle>> {
+        let id = self.ids.get(&node.opaque())?;
+        self.tree.get_node_context(*id).map(|ctx| &ctx.style)
     }
 
     /// Set the container without re-running the cascade.
@@ -1202,6 +1236,19 @@ impl LayoutTree {
         let clamp = |px: f32| if px.is_finite() { px.max(0.0) } else { 0.0 };
         if let Some(ctx) = self.tree.get_node_context_mut(id) {
             ctx.size_floor = (clamp(w), clamp(h));
+        }
+        self.write_taffy_style(id);
+    }
+
+    /// Have `node` keep `margin` px (top, right, bottom, left) free around itself, besides its
+    /// CSS margin. What is not finite or below zero is none.
+    pub fn set_margin(&mut self, node: &Node, margin: [f32; 4]) {
+        let Some(&id) = self.ids.get(&node.opaque()) else {
+            tracing::debug!(node = %node.name(), "set_margin on an unsynced node");
+            return;
+        };
+        if let Some(ctx) = self.tree.get_node_context_mut(id) {
+            ctx.margin = margin.map(|px| finite(px).max(0.0));
         }
         self.write_taffy_style(id);
     }
@@ -1526,7 +1573,18 @@ impl LayoutTree {
         let Some(ctx) = self.tree.get_node_context(id) else {
             return;
         };
-        let (node, style, container, child, env, gap_floor, size_floor, size_cap, displayed) = (
+        let (
+            node,
+            style,
+            container,
+            child,
+            env,
+            gap_floor,
+            size_floor,
+            margin,
+            size_cap,
+            displayed,
+        ) = (
             ctx.node.clone(),
             Rc::clone(&ctx.style),
             ctx.container,
@@ -1534,10 +1592,17 @@ impl LayoutTree {
             ctx.env,
             ctx.gap_floor,
             ctx.size_floor,
+            ctx.margin,
             ctx.size_cap,
             ctx.displayed,
         );
         let mut taffy_style = Self::box_model_style(&style, &env, gap_floor, size_floor);
+        taffy_style.margin = taffy::geometry::Rect {
+            top: plus_margin(taffy_style.margin.top, margin[0]),
+            right: plus_margin(taffy_style.margin.right, margin[1]),
+            bottom: plus_margin(taffy_style.margin.bottom, margin[2]),
+            left: plus_margin(taffy_style.margin.left, margin[3]),
+        };
         let mut folded = [0.0; 4];
         if let Some(w) = size_cap.0 {
             taffy_style.max_size.width = length(w);

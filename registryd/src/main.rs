@@ -194,6 +194,9 @@ fn parse_args(args: &[String]) -> Result<Option<PathBuf>, String> {
 const UNBOUND: &str = "unbound-keybindings";
 /// The step that has the old keybindings in the registry.
 const KEYBINDINGS: &str = "imported-keybindings";
+/// The step that takes away the null that earlier versions wrote for each user who had set no
+/// locker, as there was none by default. One that is set after that is meant.
+const LOCKER: &str = "default-locker";
 
 /// The first schema version whose registries have a row for each removed keybinding,
 /// whether they are marked for it or not.
@@ -325,6 +328,10 @@ fn settle(store: &Store, old: Option<&Path>, is_import: bool) -> Result<(), Regi
         },
     };
     let plan = plan(found);
+    let has_old_locker = !store.is_done(LOCKER)?;
+    if has_old_locker {
+        give_locker(store)?;
+    }
     if plan.unbind {
         unbind(store)?;
     }
@@ -338,12 +345,24 @@ fn settle(store: &Store, old: Option<&Path>, is_import: bool) -> Result<(), Regi
     // first settings.
     let is_settled = old.is_some() && taken.is_ok();
     let steps = [
+        (has_old_locker, LOCKER),
         (plan.mark_unbound, UNBOUND),
         (plan.mark_keybindings && is_settled, KEYBINDINGS),
     ];
     let done: Vec<&str> = steps.iter().filter(|it| it.0).map(|it| it.1).collect();
     store.mark_done(&done, (plan.stamp && is_settled).then_some(SCHEMA_VERSION))?;
     taken
+}
+
+/// Who has no locker as nobody ever set one gets that of the desktop.
+fn give_locker(store: &Store) -> Result<(), RegistryError> {
+    use icedtea_registry_schema::power::LOCKER_COMMAND;
+    // One that is damaged is not that.
+    if matches!(store.get(LOCKER_COMMAND), Ok(Some(Value::Null))) {
+        store.unset(LOCKER_COMMAND)?;
+        tracing::info!("the lock screen is that of the desktop from now on");
+    }
+    Ok(())
 }
 
 /// Give each keybinding that an earlier version of the registry removed a row.
@@ -451,6 +470,34 @@ mod tests {
         std::fs::remove_file(&old).expect("remove");
         settle(&store, Some(&old), false).expect("there is none");
         assert_eq!(settled(), (true, true, Some(SCHEMA_VERSION)));
+    }
+
+    /// Earlier versions wrote a null for everyone. It is taken away once, and nothing else is.
+    // Mutation checks: take it away each time, or never, or whatever is set.
+    #[test]
+    fn a_locker_that_nobody_took_away_comes_once() {
+        use icedtea_registry_schema::power::LOCKER_COMMAND;
+        let mine = Value::Str("mine".to_string());
+        for (before, after) in [
+            (Some(Value::Null), None),
+            (Some(mine.clone()), Some(mine)),
+            (None, None),
+        ] {
+            let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
+            if let Some(before) = &before {
+                store.set(LOCKER_COMMAND, before).expect("set");
+            }
+            settle(&store, None, false).expect("settle");
+            assert_eq!(
+                store.get(LOCKER_COMMAND).expect("read"),
+                after,
+                "{before:?}"
+            );
+            store.set(LOCKER_COMMAND, &Value::Null).expect("set");
+            settle(&store, None, false).expect("settle");
+            let kept = store.get(LOCKER_COMMAND).expect("read");
+            assert_eq!(kept, Some(Value::Null), "it is meant now");
+        }
     }
 
     /// Every combination of what can be found. `None` stands for each value.

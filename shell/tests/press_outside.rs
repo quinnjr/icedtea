@@ -18,6 +18,8 @@ const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
 const ESCAPE: u32 = 1;
+const ONE: u32 = 2;
+const TWO: u32 = 3;
 const Z: u32 = 44;
 const SUPER: u32 = 125;
 
@@ -234,9 +236,13 @@ fn a_press_outside_the_menu_closes_it() {
         window,
         compositor,
     };
-    it.wait("the bar", |_| {
+    it.wait("the bar", |it| {
         node(&report, "bar").is_some_and(|[_, _, width, _]| width >= 1270.0)
-            && node(&report, "ws_1").is_some()
+            && node(
+                &report,
+                &format!("window_{}", it.compositor.snapshot().windows[0].id.0),
+            )
+            .is_some()
     });
     it.wait("the keyboard", |it| it.window.toplevel_has_keyboard());
     let bar = node(&report, "bar").expect("the bar");
@@ -288,15 +294,6 @@ fn a_press_outside_the_menu_closes_it() {
     let Rectangle { x, y, .. } = geometry(&it);
     assert_eq!((x, y), (850, 160), "the window is dragged");
 
-    it.open(start, "another workspace");
-    it.click(LEFT, on_bar("ws_1"));
-    it.wait("another workspace", |it| {
-        it.compositor.snapshot().active_workspace == 1
-    });
-    std::thread::sleep(Duration::from_millis(500));
-    it.click(LEFT, on_bar("ws_0"));
-    it.assert_closed("another workspace");
-
     it.open(start, "what leaves it open");
     it.go(in_menu);
     it.button(LEFT, true);
@@ -338,9 +335,90 @@ fn a_press_outside_the_menu_closes_it() {
     // Or the next menu seems to be there before it is.
     it.assert_closed("the popover");
 
-    let has_text = |_: &mut Desktop| {
-        std::fs::read_to_string(&popover).is_ok_and(|it| it.contains("history_open_7"))
+    let shows = |what: &str| std::fs::read_to_string(&popover).is_ok_and(|it| it.contains(what));
+    let has_tiles = |_: &mut Desktop| shows("ws_1");
+    let workspaces = on_bar("workspaces");
+    let is_on = |it: &mut Desktop, workspace| {
+        let case = format!("workspace {workspace}");
+        it.wait(&case, |it| {
+            it.compositor.snapshot().active_workspace == workspace
+        });
     };
+    for held in [30, 30, 800] {
+        let case = format!("the workspaces' button for {held} ms");
+        it.open(start, &case);
+        it.go(workspaces);
+        it.button(LEFT, true);
+        std::thread::sleep(Duration::from_millis(held));
+        it.button(LEFT, false);
+        it.wait(&case, has_tiles);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(has_tiles(&mut it), "{case}: the popup stays");
+        // It has the keyboard, and the menu is gone.
+        keyboard.key_press(TWO);
+        is_on(&mut it, 1);
+        it.wait("the popup", |it| !is_there(it));
+        it.click(LEFT, workspaces);
+        it.wait(&case, has_tiles);
+        std::thread::sleep(Duration::from_millis(300));
+        keyboard.key_press(ONE);
+        is_on(&mut it, 0);
+        it.assert_closed(&case);
+
+        // Start and the clipboard take its place, and it takes that of the clipboard.
+        it.click(LEFT, workspaces);
+        it.wait(&case, has_tiles);
+        it.click(LEFT, clip);
+        it.wait("the clipboard", |_| shows("history_open_7"));
+        std::thread::sleep(Duration::from_millis(300));
+        it.click(LEFT, workspaces);
+        it.wait(&case, has_tiles);
+        std::thread::sleep(Duration::from_millis(300));
+        it.click(LEFT, start);
+        it.wait("Start", |it| !is_there(it));
+        it.wait_open("Start with the workspaces open");
+        keyboard.key_press(ESCAPE);
+        it.assert_closed("Escape");
+        assert!(!is_there(&mut it), "{case}: the popup is there again");
+
+        // A second click closes it, and there is no menu beneath.
+        it.open(start, &case);
+        it.click(LEFT, workspaces);
+        it.wait(&case, has_tiles);
+        std::thread::sleep(Duration::from_millis(300));
+        it.click(LEFT, workspaces);
+        it.assert_closed(&case);
+        assert!(!is_there(&mut it), "{case}: the popup is there again");
+    }
+    // The compositor knows that the menu is gone with it: what is typed next waits for the menu.
+    it.open(start, "the workspaces' button");
+    it.click(LEFT, workspaces);
+    it.wait("the popup", has_tiles);
+    std::thread::sleep(Duration::from_millis(500));
+    keyboard.key_press(SUPER);
+    it.wait("the popup goes", |it| !is_there(it));
+    it.wait_open("the Super key with the workspaces open");
+    let keys = it.window.key_events();
+    keyboard.key_press(SUPER);
+    it.assert_closed("the Super key");
+    let keys_of_super = it.window.key_events() - keys;
+    assert!(keys_of_super <= 2, "{keys_of_super}");
+    keyboard.key_press(SUPER);
+    keyboard.key_press(Z);
+    it.wait_open("the Super key, and a letter at once");
+    assert_eq!(
+        it.window.key_events(),
+        keys + keys_of_super + 2,
+        "the letter is the menu's"
+    );
+    keyboard.key_press(ESCAPE);
+    keyboard.key_press(ESCAPE);
+    it.assert_closed("Escape");
+    it.open(start, "the workspaces' button");
+    it.click(RIGHT, workspaces);
+    it.assert_closed("the workspaces' button");
+
+    let has_text = |_: &mut Desktop| shows("history_open_7");
     for held in [30, 30, 800] {
         let case = format!("the clipboard's button for {held} ms");
         it.open(start, &case);

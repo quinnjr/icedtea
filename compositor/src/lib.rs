@@ -199,7 +199,7 @@ pub fn run() -> wlr::Result<()> {
     if let Err(err) = runtime.create_screencopy_manager(&display) {
         tracing::error!(%err, "screen capture is unavailable");
     }
-    // Secure screen locking (loginctl lock-session, swaylock, etc.).
+    // Secure screen locking (loginctl lock-session, icedtea-locker, swaylock, etc.).
     // Non-fatal: the crate enforces the security invariants internally, so a
     // failure here just means no client can lock this session.
     // Who may is up to `State::may_lock`.

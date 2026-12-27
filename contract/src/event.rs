@@ -60,6 +60,10 @@ pub enum Event {
     PressedOutside,
     /// The user pressed what opens and closes the start menu: by default the Super key, alone.
     StartMenuRequested,
+    /// The user pressed Escape after that, before the menu was there. It closes, or stays closed.
+    StartMenuDismissed,
+    /// [`crate::ScreenLayout::screens`] are others now: whoever shows them asks again.
+    ScreensChanged,
 }
 
 /// An [`Event`] tagged with the `seq` its producing mutation advanced the

@@ -14,6 +14,7 @@ pub mod notif_icons;
 pub mod notif_view;
 pub mod panel;
 pub mod style;
+pub mod switcher;
 pub mod taskbar;
 mod watch;
 

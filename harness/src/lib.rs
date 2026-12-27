@@ -3800,6 +3800,12 @@ impl TestClient {
         self.queue.roundtrip(&mut self.state).expect("roundtrip");
     }
 
+    /// Have that object and say by it who is to draw the title bar, without waiting for an answer.
+    pub fn open_decoration_asking(&mut self, ours: Option<bool>) {
+        self.open_decoration();
+        Ask::TitleBar(ours).send(&self.toplevel, self.decoration.as_ref());
+    }
+
     /// The numbers of `xdg_toplevel.wm_capabilities`, if they were told.
     pub fn wm_capabilities(&self) -> Option<&[u32]> {
         self.state.wm_capabilities.as_deref()

@@ -67,7 +67,8 @@ const LARGE: libc::c_int = 1 << 20;
 /// Have this process give a large piece of memory back as soon as it is freed. The C library does
 /// so at first, but keeps those as large as any that was freed before: after ten changes of the
 /// wallpaper the compositor had 40 MiB of its own instead of 19 at 1920x1080, and 82 instead of
-/// 66 at 3840x2160, with the same frame times. This goes to the start of `main`, as
+/// 66 at 3840x2160, with the same frame times. The settings kept 42 MiB of the wallpapers they
+/// had made small pictures of. This goes to the start of `main`, as
 /// [`keep_small`] does. Returns whether it could be done.
 #[must_use]
 pub fn give_large_back() -> bool {
