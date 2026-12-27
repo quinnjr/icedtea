@@ -25,11 +25,16 @@ pub struct Wanted {
     pub visit: u64,
 }
 
-/// What was found.
+/// What there is to choose from.
 #[derive(Clone, Debug, Default)]
-pub struct Found {
+pub struct Listed {
     pub installed: Installed,
     pub fonts: Vec<String>,
+}
+
+/// What there is to show and say of what is chosen.
+#[derive(Clone, Debug, Default)]
+pub struct Pictures {
     /// Of the GTK theme that is chosen, in the mode that is.
     pub colours: Option<Colours>,
     /// Files with some icons of the icon theme.
@@ -40,30 +45,35 @@ pub struct Found {
     pub missing_in_flatpak: Option<String>,
 }
 
-/// The answer to a [`Wanted`].
+/// The answer to a [`Wanted`], after what is [`Listed`].
 #[derive(Clone, Debug)]
 pub struct Answer {
     pub wanted: Wanted,
-    pub found: Arc<Found>,
+    pub pictures: Arc<Pictures>,
 }
 
-/// Look for all of it.
+/// Look for what is installed.
 #[must_use]
-pub fn look(wanted: &Wanted) -> Found {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let own = home.map(|home| home.join(".local/share/flatpak"));
-    let flatpak: Vec<PathBuf> = own.into_iter().chain(["/var/lib/flatpak".into()]).collect();
+pub fn list() -> Listed {
     let mut fonts = icedtea_ui::text::font_families();
     fonts.retain(|font| is_theme_name(font));
     fonts.truncate(MAX_FONTS);
-    Found {
+    Listed {
+        installed: ThemeDirs::from_env().scan(),
         fonts,
-        ..look_in(&ThemeDirs::from_env(), &flatpak, wanted)
     }
 }
 
-/// The same without the fonts.
-fn look_in(dirs: &ThemeDirs, flatpak: &[PathBuf], wanted: &Wanted) -> Found {
+/// Look at what is chosen.
+#[must_use]
+pub fn look(wanted: &Wanted) -> Pictures {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let own = home.map(|home| home.join(".local/share/flatpak"));
+    let flatpak: Vec<PathBuf> = own.into_iter().chain(["/var/lib/flatpak".into()]).collect();
+    look_in(&ThemeDirs::from_env(), &flatpak, wanted)
+}
+
+fn look_in(dirs: &ThemeDirs, flatpak: &[PathBuf], wanted: &Wanted) -> Pictures {
     let Themes {
         gtk,
         icons,
@@ -87,9 +97,7 @@ fn look_in(dirs: &ThemeDirs, flatpak: &[PathBuf], wanted: &Wanted) -> Found {
         let side = it.width.max(it.height);
         DecodedPicture::from_pixels(Pixels::new(it.width, it.height, it.rgba)?, side)
     });
-    Found {
-        installed: dirs.scan(),
-        fonts: Vec::new(),
+    Pictures {
         colours: gtk.as_deref().and_then(|gtk| dirs.colours(gtk)),
         icons: icons.unwrap_or_default(),
         pointer,

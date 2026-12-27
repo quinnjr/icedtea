@@ -10,11 +10,14 @@
 //! The registry may hang, and has no limit. So each read of it has a thread of its own,
 //! which holds up neither the checks of a path nor the end of the program.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use icedtea_registry::Registry;
 use icedtea_registry_schema::loading::until_it_works;
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
+use crate::themes::{Answer, Listed, Pictures, Wanted};
 
 /// What the loop asks the filesystem worker for.
 pub enum FsRequest {
@@ -24,8 +27,9 @@ pub enum FsRequest {
     /// Make the small pictures of these wallpapers, one after the other. Each is answered with
     /// [`Msg::WallpaperPreviewed`].
     PreviewWallpapers { paths: Vec<String> },
-    /// Look for the themes that are installed. Answered with [`Msg::ThemesFound`].
-    FindThemes { wanted: crate::themes::Wanted },
+    /// Look for the themes that are installed, and at those that are wanted. Answered with
+    /// [`Msg::ThemesListed`], unless that fails, and then in any case with [`Msg::ThemesFound`].
+    FindThemes { wanted: Wanted },
     /// Read the registry back. Answered with [`Msg::ConfigLoaded`], which has the same number,
     /// and only once it works if this `insists`.
     LoadConfig {
@@ -63,7 +67,7 @@ pub fn spawn(
                         continue;
                     }
                     FsRequest::FindThemes { wanted } => {
-                        find_themes(wanted, tx.clone());
+                        find_themes(wanted, tx.clone(), crate::themes::list, crate::themes::look);
                         continue;
                     }
                     FsRequest::LoadConfig {
@@ -105,16 +109,42 @@ fn preview(paths: Vec<String>, tx: InboxSender<Msg>) {
     }
 }
 
-/// On a thread of its own too, as they may be on such a disk.
-fn find_themes(wanted: crate::themes::Wanted, tx: InboxSender<Msg>) {
-    let work = move || {
-        let found = crate::themes::look(&wanted).into();
-        let answer = crate::themes::Answer { wanted, found };
-        let _ = tx.send(Msg::ThemesFound(answer));
-    };
+/// On a thread of its own too, as they may be on such a disk. What there is to choose from comes
+/// first: a picture may take longer. If either fails the answer has nothing of it.
+fn find_themes(
+    wanted: Wanted,
+    tx: InboxSender<Msg>,
+    list: impl FnOnce() -> Listed + Send + 'static,
+    look: impl FnOnce(&Wanted) -> Pictures + Send + 'static,
+) {
     let thread = std::thread::Builder::new().name("settings-themes".to_string());
+    find_themes_on(thread, wanted, tx, list, look);
+}
+
+fn find_themes_on(
+    thread: std::thread::Builder,
+    wanted: Wanted,
+    tx: InboxSender<Msg>,
+    list: impl FnOnce() -> Listed + Send + 'static,
+    look: impl FnOnce(&Wanted) -> Pictures + Send + 'static,
+) {
+    let answer = |wanted, pictures: Pictures| {
+        let pictures = pictures.into();
+        Msg::ThemesFound(Answer { wanted, pictures })
+    };
+    let failed = (wanted.clone(), tx.clone());
+    let work = move || {
+        // Nothing of ours is left half done by a panic, which is reported as any other.
+        if let Ok(listed) = catch_unwind(AssertUnwindSafe(list)) {
+            let _ = tx.send(Msg::ThemesListed(listed.into()));
+        }
+        let pictures = catch_unwind(AssertUnwindSafe(|| look(&wanted)));
+        let _ = tx.send(answer(wanted, pictures.unwrap_or_default()));
+    };
     if let Err(err) = thread.spawn(work) {
         tracing::warn!(%err, "nobody looks for the themes that are installed");
+        let (wanted, tx) = failed;
+        let _ = tx.send(answer(wanted, Pictures::default()));
     }
 }
 
@@ -143,6 +173,58 @@ mod tests {
     use icedtea_ui::view::Inbox;
 
     use super::*;
+
+    /// There is an answer whatever happens, and the lists do not wait for the pictures.
+    // Mutation checks: say nothing if there is no thread; look first and send both then; let a
+    // panic end the thread; have empty lists for those that failed.
+    #[test]
+    fn themes_are_answered_for_whatever_happens() {
+        let wanted = || Wanted {
+            themes: icedtea_registry_schema::Themes::default(),
+            scheme: icedtea_registry_schema::ColorScheme::Light,
+            visit: 3,
+        };
+        let (inbox, tx) = Inbox::new().expect("an inbox");
+        let next = || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                if let Some(msg) = inbox.try_recv() {
+                    return msg;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("nothing came");
+        };
+        let is_end = |msg: Msg| matches!(msg, Msg::ThemesFound(it) if it.wanted == wanted());
+
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        find_themes(wanted(), tx.clone(), Listed::default, move |_| {
+            let _ = may_go_on.recv();
+            Pictures::default()
+        });
+        assert!(matches!(next(), Msg::ThemesListed(_)));
+        assert!(inbox.try_recv().is_none(), "the pictures are not there");
+        drop(go_on);
+        assert!(is_end(next()));
+
+        find_themes(wanted(), tx.clone(), Listed::default, |_| panic!("a test"));
+        assert!(matches!(next(), Msg::ThemesListed(_)));
+        assert!(is_end(next()));
+        find_themes(
+            wanted(),
+            tx.clone(),
+            || panic!("a test"),
+            |_| Pictures::default(),
+        );
+        assert!(is_end(next()));
+
+        // There is no room for such a stack.
+        let thread = std::thread::Builder::new().stack_size(1 << 60);
+        find_themes_on(thread, wanted(), tx, Listed::default, |_| {
+            Pictures::default()
+        });
+        assert!(is_end(next()));
+    }
 
     /// Nobody asks again for a read that insists.
     // Mutation check: fail as the others do.

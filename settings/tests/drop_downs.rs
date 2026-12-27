@@ -60,7 +60,9 @@ fn with_themes(names: &[&str]) -> tempfile::TempDir {
 
 fn is_found(driver: &SettingsDriver) -> bool {
     let lines = driver.lines();
-    lines.iter().any(|line| line.starts_with("msg ThemesFound"))
+    lines
+        .iter()
+        .any(|line| line.starts_with("msg ThemesListed"))
 }
 
 /// Wait until the settings know what is installed. The lists on the page are off before.

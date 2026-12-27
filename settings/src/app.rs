@@ -136,6 +136,10 @@ struct ThemesState {
     is_open: bool,
     /// What is being looked for. One at a time: it may never come back.
     asked: Option<crate::themes::Wanted>,
+    /// What there is to choose from, by the last look that came to that.
+    listed: Option<std::sync::Arc<crate::themes::Listed>>,
+    /// It was waited for long enough, or failed. The page is not off for that any more.
+    is_late: bool,
     answer: Option<crate::themes::Answer>,
 }
 
@@ -171,6 +175,10 @@ pub const WIDE_PX: u32 = 940;
 
 /// The least that all pages can be used in. It fits a screen of 640x480 beside the taskbar.
 pub const MIN_SIZE: (u32, u32) = (630, 360);
+
+/// How long the page Themes is off at most while what is installed is looked for. A folder on a
+/// disk that does not answer would have it off for good.
+const LISTS_TAKE: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// How long the bar says something that is well, and that nothing has to be done about.
 const SAID_FOR: std::time::Duration = std::time::Duration::from_secs(5);
@@ -609,6 +617,24 @@ impl SettingsModel {
         self.themes.answer.as_ref()
     }
 
+    /// What there is to choose from on the page Themes, once that is known.
+    #[must_use]
+    pub fn themes_listed(&self) -> Option<&crate::themes::Listed> {
+        self.themes.listed.as_deref()
+    }
+
+    /// Whether that is still waited for.
+    #[must_use]
+    pub fn awaits_themes(&self) -> bool {
+        self.themes.listed.is_none() && !self.themes.is_late && self.workers.fs_available()
+    }
+
+    /// Whether pictures of what is chosen there are still to come.
+    #[must_use]
+    pub fn awaits_pictures(&self) -> bool {
+        self.themes.asked.is_some() && self.workers.fs_available()
+    }
+
     fn themes_wanted(&self) -> crate::themes::Wanted {
         let working = &self.model.working;
         crate::themes::Wanted {
@@ -639,7 +665,14 @@ impl SettingsModel {
         }
         self.themes.asked = Some(wanted.clone());
         let workers = self.workers.clone();
-        Cmd::Task(Rc::new(move || workers.find_themes(wanted.clone())))
+        let look = Cmd::Task(Rc::new(move || workers.find_themes(wanted.clone())));
+        match self.awaits_themes() {
+            true => Cmd::Batch(vec![
+                look,
+                Cmd::After(LISTS_TAKE, Rc::new(|| Msg::ThemesLate)),
+            ]),
+            false => look,
+        }
     }
 
     /// Attach the outputs connection, if the window got one.
@@ -790,6 +823,10 @@ pub enum Msg {
     Themed(pages::themes::Edit),
     /// What is installed, and what the chosen ones look like.
     ThemesFound(crate::themes::Answer),
+    /// What there is to choose from, which comes before that.
+    ThemesListed(std::sync::Arc<crate::themes::Listed>),
+    /// It could have come by now.
+    ThemesLate,
 
     // --- Workspaces (P3) --------------------------------------------------
     /// A workspace `Entry` changed, by row index.
@@ -1328,6 +1365,16 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         Msg::ThemesFound(answer) => {
             m.themes.asked = None;
             m.themes.answer = Some(answer);
+            // If there are no lists by now, that failed.
+            m.themes.is_late = true;
+            Cmd::None
+        }
+        Msg::ThemesListed(listed) => {
+            m.themes.listed = Some(listed);
+            Cmd::None
+        }
+        Msg::ThemesLate => {
+            m.themes.is_late = true;
             Cmd::None
         }
         Msg::WallpaperBrowse => {
@@ -1593,6 +1640,8 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::Activated(_)
         | Msg::WallpaperPreviewed { .. }
         | Msg::ThemesFound(_)
+        | Msg::ThemesListed(_)
+        | Msg::ThemesLate
         | Msg::Apply
         | Msg::Revert
         | Msg::Applied { .. }
@@ -1982,8 +2031,10 @@ pub(crate) mod tests {
                         Msg::WallpaperPreviewed { path, result }
                     }
                     crate::ipc::fs::FsRequest::FindThemes { wanted } => {
-                        let found = crate::themes::look(&wanted).into();
-                        Msg::ThemesFound(crate::themes::Answer { wanted, found })
+                        let listed = crate::themes::list().into();
+                        let _ = update(m, Msg::ThemesListed(listed));
+                        let pictures = crate::themes::look(&wanted).into();
+                        Msg::ThemesFound(crate::themes::Answer { wanted, pictures })
                     }
                     crate::ipc::fs::FsRequest::LoadConfig {
                         registry, number, ..
