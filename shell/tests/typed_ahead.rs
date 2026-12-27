@@ -136,6 +136,15 @@ impl Desktop {
         self.window.pump();
         self.window.keys_pressed()[before..].to_vec()
     }
+
+    /// The same, once the window has `last`: the shell may take a while to say whom the keys
+    /// are for, and no menu may come and go meanwhile.
+    fn heard_up_to(&mut self, before: usize, last: u32, case: &str) -> Vec<u32> {
+        self.wait(&format!("{case}: the window has it"), |it| {
+            it.heard(before).last() == Some(&last)
+        });
+        self.heard(before)
+    }
 }
 
 /// Whoever types on after the shortcut for the start menu types into its search, however long it
@@ -205,7 +214,7 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
         started,
     };
     it.wait("the bar", |_| {
-        std::fs::read_to_string(&report).is_ok_and(|it| it.contains("alloc bar "))
+        icedtea_ui::report::read(&report).is_ok_and(|it| it.contains("alloc bar "))
     });
     it.wait("the keyboard", |it| it.window.toplevel_has_keyboard());
     it.wait_held();
@@ -243,16 +252,12 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
         assert_eq!(it.heard(before), [SUPER], "{case}");
     }
 
-    // Escape is for the menu, and the next one begins anew.
+    // Escape before the menu is there, and the next one begins anew.
     let before = it.window.keys_pressed().len();
     it.shell.signal(Signal::STOP);
     it.type_keys(&[SUPER, A, B, ESCAPE]);
-    // It is a while until the menu is closed, and all this is meant for it.
     std::thread::sleep(pause);
     it.shell.signal(Signal::CONT);
-    it.wait("Escape: the menu comes", |it| {
-        !it.window.toplevel_has_keyboard()
-    });
     it.wait_closed("Escape");
     assert_eq!(it.heard(before), [SUPER], "Escape");
     it.type_keys(&[SUPER]);
@@ -260,6 +265,36 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
     it.type_keys(&[ENTER]);
     assert_eq!(it.wait_started("after Escape"), "abcd");
     it.wait_closed("after Escape");
+
+    // Whoever pressed it by mistake presses Escape and types on: the window has all of that. The
+    // menu may not have come by then, or be there for long.
+    for delay in [0, 8, 20, 30, 60, 130] {
+        for is_open in [false, true] {
+            let case = format!("Escape and on, {delay} ms, {is_open}");
+            if is_open {
+                it.type_keys(&[SUPER]);
+                it.wait_open(&case);
+                std::thread::sleep(Duration::from_millis(300));
+                it.type_keys(&[A, B]);
+            }
+            let before = it.window.keys_pressed().len();
+            let first = if is_open { ESCAPE } else { SUPER };
+            for key in [&[first, ESCAPE], &word[..]].concat() {
+                it.keyboard.key_press(key);
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            it.type_keys(&[]);
+            it.wait_closed(&case);
+            let heard = it.heard_up_to(before, D, &case);
+            let typed = heard.strip_prefix(&[SUPER]).unwrap_or(&heard);
+            // Whoever is slow presses the second Escape when the menu is gone.
+            let typed = typed
+                .strip_prefix(&[ESCAPE])
+                .filter(|_| is_open)
+                .unwrap_or(typed);
+            assert_eq!(typed, word, "{case}");
+        }
+    }
 
     // The shortcut again. What comes after it is for the window, once the shell has closed it.
     let before = it.window.keys_pressed().len();
@@ -273,7 +308,8 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
     std::thread::sleep(Duration::from_secs(1));
     it.wait_closed("Super, and again");
     it.type_keys(&[D]);
-    assert_eq!(it.heard(before), [SUPER, C, D], "Super, and again");
+    let heard = it.heard_up_to(before, D, "Super, and again");
+    assert_eq!(heard, [SUPER, C, D], "Super, and again");
 
     // Once more before the shell has done anything. The first two come to nothing.
     let before = it.window.keys_pressed().len();
@@ -316,7 +352,8 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
     it.wait_closed("Super on an open menu");
     let before = it.window.keys_pressed().len();
     it.type_keys(&[A]);
-    assert_eq!(it.heard(before), [A], "after it was closed");
+    let heard = it.heard_up_to(before, A, "after it was closed");
+    assert_eq!(heard, [A], "after it was closed");
 
     // A press on the window, which closes the menu that has yet to come.
     let before = it.window.keys_pressed().len();

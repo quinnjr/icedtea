@@ -62,6 +62,9 @@ pub enum Event {
     StartMenuRequested,
     /// The user pressed what opens and closes the notification area for the keyboard.
     TrayRequested,
+    /// The user pressed Escape after either, before what was asked for was there. It closes, or
+    /// stays closed.
+    StartMenuDismissed,
     /// [`crate::ScreenLayout::screens`] are others now: whoever shows them asks again.
     ScreensChanged,
 }

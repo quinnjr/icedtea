@@ -6,8 +6,8 @@ mod x11;
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_contract::{Event, Rectangle, WindowId};
 use icedtea_harness::{
-    Compositor, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
-    SessionLockClient, TestClient, VirtualPointerClient,
+    Compositor, OutputChange, OutputManagerClient, OutputPowerClient, PopupSpec, ScreencopyClient,
+    SessionLockClient, TestClient, VirtualKeyboardClient, VirtualPointerClient,
 };
 use x11::*;
 use x11rb::connection::Connection as _;
@@ -554,4 +554,76 @@ fn the_screen_layout_is_that_of_both_outputs() {
     assert!(told() > 0, "one is off");
     first.detach();
     second.detach();
+}
+
+/// Any panel's menu closes as the panel has to go to another output, and as it comes back from
+/// there: it was placed for the one that it leaves. The window has the keyboard then.
+// Mutation checks: leave them open; close them only as it goes, or only as it comes back.
+#[test]
+fn a_panels_menu_closes_as_the_panel_goes_to_another_output() {
+    let comp = spawn();
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let _keyboard = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut window = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+    let on = || {
+        let all = OutputManagerClient::outputs(&comp.socket).into_iter();
+        let mut on: Vec<_> = all.filter(|output| output.enabled).collect();
+        on.sort_by_key(|output| output.position.0);
+        on
+    };
+    // Returns the output whose panel was clicked.
+    let mut open = |panel: &mut icedtea_harness::LayerPanelClient| {
+        let on = on();
+        let width = 1280 * on.len() as u32;
+        for output in &on {
+            let clicks = panel.pointer_buttons().len();
+            let x = output.position.0 - on[0].position.0 + 40;
+            pointer.motion_absolute(f64::from(x), 14.0, width, 720);
+            pointer.frame();
+            for is_pressed in [true, false] {
+                pointer.button(0x110, is_pressed);
+                pointer.frame();
+            }
+            pointer.pump();
+            comp.settle();
+            panel.pump();
+            if panel.pointer_buttons().len() == clicks + 2 {
+                let serial = panel.last_pointer_serial().expect("of the click");
+                panel.open_popup(PopupSpec::new(64, 48).reactive(true).grab(serial));
+                assert!(panel.wait_until(|it| it.popup_has_keyboard()));
+                return output.name.clone();
+            }
+        }
+        panic!("the panel is on none of {on:?}");
+    };
+    let home = open(&mut panel);
+    let mut dismissed = 0;
+    for change in [OutputChange::Disable, OutputChange::Enable] {
+        assert!(window.wait_until(|it| !it.toplevel_has_keyboard()));
+        assert_eq!(comp.popups_dismissed(), dismissed);
+        OutputManagerClient::apply(&comp.socket, &home, change);
+        comp.settle();
+        dismissed += 1;
+        assert_eq!(comp.popups_dismissed(), dismissed, "{change:?}");
+        assert!(panel.wait_until(|it| it.popup_done()));
+        assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+        panel.destroy_popup();
+        let is_home = open(&mut panel) == home;
+        assert_eq!(is_home, matches!(change, OutputChange::Enable));
+    }
+    // One that only goes on or off beside it does not matter.
+    let other = on().into_iter().find(|output| output.name != home);
+    let other = other.expect("two").name;
+    for change in [OutputChange::Disable, OutputChange::Enable] {
+        OutputManagerClient::apply(&comp.socket, &other, change);
+        comp.settle();
+        assert_eq!(
+            comp.popups_dismissed(),
+            dismissed,
+            "{change:?} of the other"
+        );
+    }
+    window.detach();
 }

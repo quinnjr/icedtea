@@ -1,5 +1,5 @@
-//! What is typed while the start menu is on its way, or the notification area, which the keyboard
-//! has a surface of its own for. Both are a menu here.
+//! What is typed while the start menu is on its way, or the notification area for the keyboard,
+//! which is another [`Menu`] here and has the same rules.
 //!
 //! The menu is the shell's, and takes a moment to come once it was asked for. Whoever knows what
 //! they want types on meanwhile, and that is for the search in the menu, not for the window that
@@ -8,10 +8,12 @@
 //! They may be a password by mistake, or anything else, so it has to be the menu that gets them:
 //! a surface that says it is one, of the process that has [`SHELL_BUS_NAME`], and of nobody in a
 //! sandbox. The bus gives a name to one connection at a time and tells the process that connected,
-//! and a sandbox may not take it. While nobody has it, no key is held.
+//! and a sandbox may not take it. While nobody has it, no key is held for a menu that is
+//! to come.
 //!
 //! If the menu is late, what was held is lost, and so is the rest of what is being typed: the
-//! window would have the end of a word, and Enter after it. See [`StartMenu::typed`].
+//! window would have the end of a word, and Enter after it. See [`StartMenu::typed`]. So it is if
+//! the menu goes in the middle of a word, as when the shell crashes: see [`StartMenu::breaks_off`].
 //!
 //! Who asks for the menu while it is there, or on its way, has the shell close it. Only the shell
 //! knows which it was: it closes the menu for reasons of its own too, and the surface of one that
@@ -22,14 +24,16 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{
-    BAR_NAMESPACE, LAUNCHER_NAMESPACE, SHELL_BUS_NAME, TRAY_NAMESPACE, WindowId,
+    BAR_NAMESPACE, Event, LAUNCHER_NAMESPACE, SHELL_BUS_NAME, TRAY_NAMESPACE, WindowId,
 };
 use icedtea_registry::bus;
 use wlr::{KeyboardTarget, LayerSurfaceId};
+use xkbcommon::xkb;
 
 use crate::dbus::DbCommand;
+use crate::input::is_a_modifier;
 use crate::sleep::Loop;
-use crate::state::State;
+use crate::state::{PopupRoot, State};
 use crate::wayland::SurfaceKey;
 
 /// How long keys are held for the menu. If it is not there by then, they are dropped: who has
@@ -52,6 +56,8 @@ pub(crate) enum Menu {
 struct Shown<Id> {
     menu: Menu,
     id: Id,
+    /// The process that has it.
+    of: Option<u32>,
     /// Whether it has got the keyboard, once it is on screen.
     has_keyboard: Option<bool>,
 }
@@ -62,12 +68,23 @@ pub(crate) struct StartMenu<Id = LayerSurfaceId> {
     holds: Duration,
     /// The process of the shell, if there is one.
     shell: Option<u32>,
-    /// At most the last one of each. One may still be there while the other comes.
+    /// At most the last one of each, until it goes: one may still be there while the other comes.
+    /// The name of the shell may go before that.
     surfaces: Vec<Shown<Id>>,
     /// What the shell was asked last, until the keys have gone where they belong.
     asked: Option<Asked>,
     /// There while what is typed is for a menu that has yet to have the keyboard.
     typing: Option<Typing>,
+    /// When the last text was typed into the menu, or is held for it.
+    text: Option<Instant>,
+    /// Whether the user has done with this menu what closes it, by a key or a press. What is typed
+    /// from then on is not for it.
+    is_done: bool,
+    /// Whether Escape was the last key, and closes a menu that is not gone yet.
+    is_escaped: bool,
+    /// Whether the last key or press may have chosen something in the menu. That may open a popup,
+    /// which is not there at once, and the next Escape is for it.
+    has_chosen: bool,
     /// The surfaces that say they are the shell's bar, and the process that connected each.
     bars: HashMap<Id, u32>,
 }
@@ -81,17 +98,20 @@ struct Typing {
 #[derive(Debug, Clone, Copy)]
 struct Asked {
     menu: Menu,
-    /// The number of the event that told the shell.
-    event: u64,
+    /// The number of the event that told the shell. There is none for an Escape that the menu had
+    /// itself.
+    event: Option<u64>,
     /// The window that was typed into then.
     window: Option<WindowId>,
     /// Whether the menu is open now, once the shell has said so.
     is_open: Option<bool>,
+    /// Whether that was to close it, by Escape.
+    is_dismissal: bool,
 }
 
 /// Whom the held keys are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum For<Id = LayerSurfaceId> {
+enum For<Id> {
     Menu { id: Id, has_keyboard: bool },
     Window(Option<WindowId>),
 }
@@ -104,6 +124,10 @@ impl<Id> Default for StartMenu<Id> {
             surfaces: Vec::new(),
             asked: None,
             typing: None,
+            text: None,
+            is_done: false,
+            is_escaped: false,
+            has_chosen: false,
             bars: HashMap::new(),
         }
     }
@@ -116,11 +140,31 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         self.typing = None;
         self.asked = self.shell.map(|_| Asked {
             menu,
-            event,
+            event: Some(event),
             window,
             is_open: None,
+            is_dismissal: false,
         });
         self.asked.is_some()
+    }
+
+    /// This menu gets Escape, which closes it: what follows is for the window once it is gone.
+    fn escapes(&mut self, menu: Menu, window: Option<WindowId>) {
+        self.asked = Some(Asked {
+            menu,
+            event: None,
+            window,
+            is_open: Some(false),
+            is_dismissal: true,
+        });
+    }
+
+    /// The keys are held no longer, and the menu that had Escape is there yet: it goes on.
+    fn stays(&mut self) {
+        if self.asked.is_some_and(|asked| asked.event.is_none()) {
+            self.asked = None;
+            self.is_done = false;
+        }
     }
 
     /// Anyone on the bus may say so, and the shell may still be at one from before.
@@ -128,27 +172,35 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         let is_shell = process.is_some() && process == self.shell;
         if let Some(asked) = &mut self.asked
             && is_shell
-            && asked.event == event
+            && asked.event == Some(event)
         {
             asked.is_open = Some(is_open);
         }
     }
 
-    /// Whom the keys are for, once that is known and it can have them. A menu that has closed is
-    /// waited for: it has the keyboard until it is gone.
-    fn settles(&mut self) -> Option<For<Id>> {
+    /// Which of them it is.
+    fn shown(&self, id: Id) -> Option<&Shown<Id>> {
+        self.surfaces.iter().find(|shown| shown.id == id)
+    }
+
+    /// Whom the keys are for, once that is known and it can have them. One that has closed is
+    /// waited for: it has the keyboard until it is gone, and so is the other, which goes for this
+    /// one. One that a shell before this left is not, unless it `has_keyboard` now: this shell will
+    /// not close it.
+    fn settles(&mut self, has_keyboard: Option<Id>) -> Option<For<Id>> {
         let asked = self.asked?;
+        let mut surfaces = self.surfaces.iter();
+        let is_of_shell = |shown: &Shown<Id>| shown.of == self.shell;
         let goes_to = if asked.is_open? {
-            let mut surfaces = self.surfaces.iter();
-            let shown = surfaces.find(|shown| shown.menu == asked.menu)?;
+            let shown = surfaces.find(|it| it.menu == asked.menu && is_of_shell(it))?;
             For::Menu {
                 id: shown.id,
                 has_keyboard: shown.has_keyboard?,
             }
-        } else if self.surfaces.is_empty() {
-            For::Window(asked.window)
-        } else {
+        } else if surfaces.any(|it| is_of_shell(it) || Some(it.id) == has_keyboard) {
             return None;
+        } else {
+            For::Window(asked.window)
         };
         self.asked = None;
         if let For::Menu {
@@ -183,6 +235,51 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         !is_holding && goes_on
     }
 
+    /// A key was pressed that this menu gets, now or later.
+    fn gets(&mut self, menu: Menu, keysym: u32, now: Instant) {
+        use xkb::keysyms::{
+            KEY_Escape, KEY_F10, KEY_ISO_Enter, KEY_KP_Enter, KEY_KP_Space, KEY_Menu, KEY_Return,
+            KEY_space,
+        };
+        let is_enter = [KEY_Return, KEY_KP_Enter, KEY_ISO_Enter].contains(&keysym);
+        let is_space = [KEY_space, KEY_KP_Space].contains(&keysym);
+        let opens_menu = menu == Menu::Tray && [KEY_Menu, KEY_F10].contains(&keysym);
+        self.has_chosen = is_enter || is_space || opens_menu;
+        if is_enter || keysym == KEY_Escape {
+            self.text = None;
+            // The notification area stays for its popups, one of which may ask for a password.
+            self.is_done = menu == Menu::Start || self.is_escaped;
+        } else if is_space {
+            // It may choose what has the focus, or be one of the search: the next letter tells.
+            self.text = None;
+        } else if !self.is_done && !is_a_modifier(keysym) {
+            self.text = Some(now);
+        }
+    }
+
+    /// Something was pressed that is no key, `on` one of them or elsewhere: what was typed before
+    /// that is over.
+    fn pressed(&mut self, on: Option<Menu>) {
+        self.text = None;
+        self.is_done = on == Some(Menu::Start);
+        self.has_chosen = on.is_some();
+        self.is_escaped = false;
+    }
+
+    /// The menu goes, and had the keyboard. If that is in the middle of a word the rest is lost,
+    /// until a pause: the window would have the end of it, and Enter. After the shortcut the shell
+    /// tells whom the keys are for.
+    fn breaks_off(&mut self) {
+        if let Some(text) = self.text.take()
+            && self.asked.is_none()
+        {
+            self.typing = Some(Typing {
+                since: text,
+                last: text,
+            });
+        }
+    }
+
     /// The shell closes the menu, or will once it has come.
     fn close(&mut self) {
         self.typing = None;
@@ -194,6 +291,7 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         self.surfaces.push(Shown {
             menu,
             id,
+            of: self.shell,
             has_keyboard: None,
         });
     }
@@ -210,11 +308,11 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         self.surfaces.retain(|shown| shown.id != id);
     }
 
-    /// It is another process, or none any more.
+    /// It is another process, or none any more. Its menu may be there yet, and is typed into: see
+    /// [`Self::breaks_off`].
     fn shell_is(&mut self, shell: Option<u32>) {
         if self.shell != shell {
             self.shell = shell;
-            self.surfaces.clear();
             self.asked = None;
         }
     }
@@ -248,6 +346,7 @@ impl State {
     /// The shell is told by `event` that the user wants this menu, or to be rid of it. Hold what is
     /// typed from now on until it is known which.
     pub(crate) fn menu_requested(&mut self, menu: Menu, event: u64) {
+        self.start_menu.pressed(None);
         let window = self.window_manager.focused_window().map(|window| window.id);
         let may = !self.session_locked && !self.shortcuts_inhibited();
         let holds = may && self.start_menu.ask(menu, event, window);
@@ -272,12 +371,82 @@ impl State {
         }
     }
 
+    /// Which of them has the keyboard, if one does.
+    fn start_menu_with_keyboard(&self) -> Option<(Menu, LayerSurfaceId)> {
+        let shown = self.start_menu.shown(self.layer_focus?)?;
+        Some((shown.menu, shown.id))
+    }
+
     /// A key was pressed that is no shortcut. Whether to have it go nowhere, as the menu that it
-    /// was meant for is late.
-    pub(crate) fn typed_for_late_start_menu(&mut self) -> bool {
+    /// was meant for is late, or gone.
+    pub(crate) fn typed_with_start_menu(&mut self, keysym: u32) -> bool {
         let runtime = self.wayland.runtime();
         let is_holding = runtime.is_some_and(wlr::Runtime::is_holding_keys);
-        self.start_menu.typed(Instant::now(), is_holding)
+        if !is_holding {
+            self.start_menu.stays();
+        }
+        let is_escape = keysym == xkb::keysyms::KEY_Escape;
+        if is_escape && self.escaped_with_start_menu(is_holding) {
+            return true;
+        }
+        self.start_menu.is_escaped &= is_escape;
+        let runtime = self.wayland.runtime();
+        let is_holding = runtime.is_some_and(wlr::Runtime::is_holding_keys);
+        let now = Instant::now();
+        let is_lost = self.start_menu.typed(now, is_holding);
+        let asked = self.start_menu.asked.filter(|_| is_holding);
+        let has_it = self.start_menu_with_keyboard().map(|(menu, _)| menu);
+        let menu = asked.map(|asked| asked.menu).or(has_it);
+        if let Some(menu) = menu.filter(|_| !is_lost) {
+            self.start_menu.gets(menu, keysym, now);
+        }
+        is_lost
+    }
+
+    /// Escape was pressed. If it closes the menu, on screen or yet to come, what follows is held
+    /// until that is gone, for the window: the menu would have the beginning of a word. Whether
+    /// that is all there is to do with it.
+    fn escaped_with_start_menu(&mut self, is_holding: bool) -> bool {
+        if is_holding {
+            // Once more, to be sure.
+            if self.start_menu.is_escaped {
+                return true;
+            }
+            // The menu would get what follows as well. So the shell closes it. Once it was told to,
+            // Escape is for the window as any other key.
+            let is_to_come = |asked: &Asked| !asked.is_dismissal && asked.is_open != Some(false);
+            let Some(asked) = self.start_menu.asked.filter(is_to_come) else {
+                return false;
+            };
+            self.emit(Event::StartMenuDismissed);
+            self.menu_requested(asked.menu, self.window_manager.seq());
+            self.start_menu.is_escaped = true;
+            if let Some(asked) = &mut self.start_menu.asked {
+                asked.is_dismissal = true;
+            }
+            return true;
+        }
+        let Some((menu, id)) = self.start_menu_with_keyboard() else {
+            return false;
+        };
+        // It may be for a popup of the menu, or for what an input method composes.
+        // A popup without a grab, as a tooltip, has no keys.
+        let has_popup = self.popups.iter().any(|(key, entry)| {
+            entry.root == PopupRoot::Layer(id)
+                && (entry.grabbing || self.wayland.popup_has_grab(*key))
+        });
+        let is_for_menu = !has_popup && !self.start_menu.has_chosen;
+        let window = self.window_manager.focused_window().map(|window| window.id);
+        if let Some(runtime) = self.wayland.runtime()
+            && is_for_menu
+            && !runtime.input_method_active()
+            && runtime.hold_keys(self.start_menu.holds).is_some()
+        {
+            self.start_menu.escapes(menu, window);
+            self.start_menu.holds(Instant::now());
+            self.start_menu.is_escaped = true;
+        }
+        false
     }
 
     /// A button was pressed. The shell closes the menu for a press outside, and for one on the
@@ -286,8 +455,29 @@ impl State {
         let runtime = self.wayland.runtime();
         let runtime = runtime.filter(|runtime| runtime.popup_at(x, y).is_none());
         let layer = runtime.and_then(|runtime| runtime.layer_surface_at(x, y));
+        let is_on_bar = layer.is_some_and(|id| self.start_menu.bars.contains_key(&id));
+        self.start_menu_pressed(!is_outside && !is_on_bar);
         if self.start_menu.closes_for(layer, is_outside) {
             self.start_menu_closes();
+        }
+    }
+
+    /// A finger is on the screen, and may choose something in the menu.
+    pub(crate) fn touched_with_start_menu(&mut self) {
+        self.start_menu_pressed(true);
+    }
+
+    /// If it may be `on_menu`, that is the one that has the keyboard, or else the start menu.
+    fn start_menu_pressed(&mut self, on_menu: bool) {
+        let has_it = self.start_menu_with_keyboard().map(|(menu, _)| menu);
+        let menu = on_menu.then(|| has_it.unwrap_or(Menu::Start));
+        self.start_menu.pressed(menu);
+    }
+
+    /// The layer surface that has the keyboard is about to lose it, as it goes.
+    pub(crate) fn start_menu_loses_keyboard(&mut self) {
+        if self.start_menu_with_keyboard().is_some() {
+            self.start_menu.breaks_off();
         }
     }
 
@@ -321,7 +511,8 @@ impl State {
 
     /// If it is known by now whom they are for.
     fn send_keys_typed_ahead(&mut self) {
-        let Some(goes_to) = self.start_menu.settles() else {
+        let has_keyboard = self.start_menu_with_keyboard().map(|(_, id)| id);
+        let Some(goes_to) = self.start_menu.settles(has_keyboard) else {
             return;
         };
         let target = match goes_to {
@@ -441,31 +632,31 @@ mod tests {
         assert!(menu.ask(Menu::Start, 2, window));
         menu.came(Menu::Start, id);
         menu.is_on_screen(id, true);
-        assert_eq!(menu.settles(), None, "it may be the one before");
+        assert_eq!(menu.settles(Some(id)), None, "it may be the one before");
         for (process, event) in [(None, 2), (Some(2), 2), (Some(1), 1)] {
             menu.answered(process, event, true);
-            assert_eq!(menu.settles(), None, "{process:?} {event}");
+            assert_eq!(menu.settles(Some(id)), None, "{process:?} {event}");
         }
         menu.answered(Some(1), 2, true);
-        assert_eq!(menu.settles(), to_menu);
-        assert_eq!(menu.settles(), None, "once");
+        assert_eq!(menu.settles(Some(id)), to_menu);
+        assert_eq!(menu.settles(Some(id)), None, "once");
 
         assert!(
             menu.ask(Menu::Start, 3, window),
             "it is there, and may be on its way out"
         );
         menu.answered(Some(1), 3, false);
-        assert_eq!(menu.settles(), None, "it has the keyboard still");
+        assert_eq!(menu.settles(Some(id)), None, "it has the keyboard still");
         menu.went(id);
-        assert_eq!(menu.settles(), Some(For::Window(window)));
+        assert_eq!(menu.settles(Some(id)), Some(For::Window(window)));
 
         assert!(menu.ask(Menu::Start, 4, window));
         menu.answered(Some(1), 4, true);
-        assert_eq!(menu.settles(), None, "the bus was faster");
+        assert_eq!(menu.settles(Some(id)), None, "the bus was faster");
         menu.came(Menu::Start, id);
-        assert_eq!(menu.settles(), None, "it is not on screen");
+        assert_eq!(menu.settles(Some(id)), None, "it is not on screen");
         menu.is_on_screen(id, true);
-        assert_eq!(menu.settles(), to_menu);
+        assert_eq!(menu.settles(Some(id)), to_menu);
 
         type Ends = fn(&mut StartMenu);
         let ends: [Ends; 2] = [StartMenu::close, |menu| menu.shell_is(Some(2))];
@@ -474,7 +665,7 @@ mod tests {
             end(&mut menu);
             menu.went(id);
             menu.answered(menu.shell, 5, false);
-            assert_eq!(menu.settles(), None);
+            assert_eq!(menu.settles(Some(id)), None);
         }
     }
 
@@ -517,6 +708,134 @@ mod tests {
         }
     }
 
+    /// A menu is known until it goes, and gets nothing of what the next shell is asked for.
+    // Mutation checks: forget it with the name; take it for that of the next shell; wait for it to
+    // go though it has no keyboard, or do not though it has; do not wait for the shell's own.
+    #[test]
+    fn a_menu_outlasts_the_name_of_its_shell() {
+        let id = LayerSurfaceId::dangling_for_test();
+        let mut menu = StartMenu::<LayerSurfaceId>::default();
+        menu.shell_is(Some(1));
+        menu.came(Menu::Start, id);
+        menu.is_on_screen(id, true);
+        for shell in [None, Some(2)] {
+            menu.shell_is(shell);
+            assert!(menu.shown(id).is_some(), "{shell:?}");
+        }
+        assert!(menu.ask(Menu::Start, 1, None));
+        menu.answered(Some(2), 1, true);
+        assert_eq!(menu.settles(Some(id)), None, "it is of the shell before");
+        menu.answered(Some(2), 1, false);
+        assert_eq!(menu.settles(Some(id)), None, "it has the keyboard");
+        assert_eq!(menu.settles(None), Some(For::Window(None)));
+
+        // As when that lost the bus for a moment.
+        menu.shell_is(Some(1));
+        assert!(menu.ask(Menu::Start, 2, None));
+        menu.answered(Some(1), 2, true);
+        assert!(matches!(menu.settles(Some(id)), Some(For::Menu { .. })));
+        assert!(menu.ask(Menu::Start, 3, None));
+        menu.answered(Some(1), 3, false);
+        assert_eq!(menu.settles(None), None, "the shell closes its own");
+    }
+
+    /// Only text counts, and not what follows the key or the press that closes the menu. The shell
+    /// tells whom it is for after the shortcut.
+    // Mutation checks: count Enter, Space, or a modifier; count what follows Enter, or a press on the menu;
+    // keep the text for a press outside; break off with an answer outstanding.
+    #[test]
+    fn a_menu_that_goes_in_the_middle_of_a_word_breaks_that_off() {
+        use xkb::keysyms::{
+            KEY_Escape, KEY_ISO_Enter, KEY_KP_Enter, KEY_KP_Space, KEY_Return, KEY_Shift_L, KEY_a,
+            KEY_b, KEY_space,
+        };
+        type Does = fn(&mut StartMenu);
+        let nothing: Does = |_| {};
+        let cases: [(&str, Does, &[u32], Does, bool); 14] = [
+            ("nothing", nothing, &[], nothing, false),
+            ("text", nothing, &[KEY_a], nothing, true),
+            ("Shift", nothing, &[KEY_Shift_L], nothing, false),
+            ("Enter", nothing, &[KEY_a, KEY_Return], nothing, false),
+            (
+                "Enter, text",
+                nothing,
+                &[KEY_KP_Enter, KEY_a],
+                nothing,
+                false,
+            ),
+            (
+                "ISO Enter, text",
+                nothing,
+                &[KEY_ISO_Enter, KEY_a],
+                nothing,
+                false,
+            ),
+            ("Space", nothing, &[KEY_a, KEY_space], nothing, false),
+            (
+                "keypad Space",
+                nothing,
+                &[KEY_a, KEY_KP_Space],
+                nothing,
+                false,
+            ),
+            (
+                "Space, text",
+                nothing,
+                &[KEY_a, KEY_space, KEY_b],
+                nothing,
+                true,
+            ),
+            (
+                "Escape, text",
+                nothing,
+                &[KEY_Escape, KEY_a],
+                nothing,
+                false,
+            ),
+            (
+                "on it, text",
+                |it| it.pressed(Some(Menu::Start)),
+                &[KEY_a],
+                nothing,
+                false,
+            ),
+            (
+                "outside, text",
+                |it| it.pressed(None),
+                &[KEY_a],
+                nothing,
+                true,
+            ),
+            (
+                "text, outside",
+                nothing,
+                &[KEY_a],
+                |it| it.pressed(None),
+                false,
+            ),
+            (
+                "asked",
+                |it| assert!(it.ask(Menu::Start, 1, None)),
+                &[KEY_a],
+                nothing,
+                false,
+            ),
+        ];
+        let now = Instant::now();
+        for (case, first, keys, last, breaks_off) in cases {
+            let mut menu = StartMenu::<LayerSurfaceId>::default();
+            menu.shell_is(Some(1));
+            first(&mut menu);
+            for key in keys {
+                menu.gets(Menu::Start, *key, now);
+            }
+            last(&mut menu);
+            menu.breaks_off();
+            let next = now + Duration::from_millis(100);
+            assert_eq!(menu.typed(next, false), breaks_off, "{case}");
+        }
+    }
+
     /// A press on anything of the shell's but its bar leaves the menu alone, and so does one on
     /// what another program calls a bar.
     // Mutation checks: any layer; any process; not the bar.
@@ -556,20 +875,58 @@ mod tests {
         menu.is_on_screen(start, true);
         assert!(menu.ask(Menu::Tray, 1, None));
         menu.answered(Some(1), 1, true);
-        assert_eq!(menu.settles(), None, "the start menu is not it");
+        assert_eq!(menu.settles(None), None, "the start menu is not it");
         menu.came(Menu::Tray, tray);
         menu.is_on_screen(tray, true);
         let to_tray = For::Menu {
             id: tray,
             has_keyboard: true,
         };
-        assert_eq!(menu.settles(), Some(to_tray));
+        assert_eq!(menu.settles(None), Some(to_tray));
 
         assert!(menu.ask(Menu::Tray, 2, None));
         menu.answered(Some(1), 2, false);
         menu.went(tray);
-        assert_eq!(menu.settles(), None, "the start menu is there");
+        assert_eq!(menu.settles(None), None, "the start menu is there");
         menu.went(start);
-        assert_eq!(menu.settles(), Some(For::Window(None)));
+        assert_eq!(menu.settles(None), Some(For::Window(None)));
+    }
+
+    /// The area stays when Enter opens a popup, and a password may be typed there. What opens one is
+    /// not followed by an Escape for the area itself.
+    // Mutation checks: take the area for closed by Enter, or by a press on it; or not by Escape; leave out Menu.
+    #[test]
+    fn what_is_typed_into_a_popup_of_the_area_breaks_off_too() {
+        use xkb::keysyms::{KEY_Escape, KEY_F10, KEY_Menu, KEY_Return, KEY_a};
+        let now = Instant::now();
+        let next = now + Duration::from_millis(100);
+        type Does = fn(&mut StartMenu<u32>);
+        let enter: Does = |it| it.gets(Menu::Tray, KEY_Return, Instant::now());
+        let press: Does = |it| it.pressed(Some(Menu::Tray));
+        let popup_closes: Does = |it| it.gets(Menu::Tray, KEY_Escape, Instant::now());
+        let area_closes: Does = |it| {
+            it.is_escaped = true;
+            it.gets(Menu::Tray, KEY_Escape, Instant::now());
+        };
+        for (case, first, breaks_off) in [
+            ("Enter", enter, true),
+            ("a press", press, true),
+            ("Escape for a popup", popup_closes, true),
+            ("Escape", area_closes, false),
+        ] {
+            let mut menu = StartMenu::<u32>::default();
+            menu.shell_is(Some(1));
+            first(&mut menu);
+            menu.gets(Menu::Tray, KEY_a, now);
+            menu.breaks_off();
+            assert_eq!(menu.typed(next, false), breaks_off, "{case}");
+        }
+        for (menu, opens) in [(Menu::Tray, true), (Menu::Start, false)] {
+            for key in [KEY_Menu, KEY_F10] {
+                let mut it = StartMenu::<u32>::default();
+                it.gets(menu, key, now);
+                assert_eq!(it.has_chosen, opens, "{menu:?} {key}");
+            }
+        }
     }
 }

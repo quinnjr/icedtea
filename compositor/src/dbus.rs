@@ -102,8 +102,8 @@ pub enum DbCommand {
         reply: Sender<ScreenLayout>,
     },
     /// `process` says that the start menu is open now, or closed, after the
-    /// [`Event::StartMenuRequested`] of this number, or that the notification area is after the
-    /// [`Event::TrayRequested`].
+    /// [`Event::StartMenuRequested`] or [`Event::StartMenuDismissed`] of this number, or that the
+    /// notification area is after the [`Event::TrayRequested`] or the same dismissal.
     StartMenuIs {
         process: Option<u32>,
         event: u64,
@@ -472,6 +472,7 @@ pub fn event_signal_name(event: &Event) -> &'static str {
         Event::PressedOutside => "PressedOutside",
         Event::StartMenuRequested => "StartMenuRequested",
         Event::TrayRequested => "TrayRequested",
+        Event::StartMenuDismissed => "StartMenuDismissed",
         Event::ScreensChanged => "ScreensChanged",
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this arm).
         // A future variant must add an explicit arm here *and* in `emit_event`
@@ -833,9 +834,9 @@ impl CompositorInterface {
         self.send(DbCommand::OpenSettings { page, reply });
         answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
     }
-    /// The shell has done what the `StartMenuRequested` or `TrayRequested` of this number asked for:
-    /// that is on screen now, or it has closed it. Whatever was typed since goes there, or to the window. It
-    /// counts from the process with the shell's name only.
+    /// The shell has done what the `StartMenuRequested`, `TrayRequested` or `StartMenuDismissed` of
+    /// this number asked for: that is on screen now, or it is closed. Whatever was typed since goes
+    /// there, or to the window. It counts from the process with the shell's name only.
     fn start_menu_is(
         &self,
         event: u64,
@@ -885,6 +886,7 @@ impl CompositorInterface {
 ///   PressedOutside t
 ///   StartMenuRequested t
 ///   TrayRequested  t
+///   StartMenuDismissed t
 ///   ScreensChanged t
 /// (M7: the gesture signals carry no payload beyond `seq` -- the phase is the
 /// member name itself, since the full-fidelity gesture data already reached
@@ -950,6 +952,7 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
         | Event::PressedOutside
         | Event::StartMenuRequested
         | Event::TrayRequested
+        | Event::StartMenuDismissed
         | Event::ScreensChanged => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
@@ -1251,6 +1254,7 @@ pub(crate) mod tests {
         Event::PressedOutside,
         Event::StartMenuRequested,
         Event::TrayRequested,
+        Event::StartMenuDismissed,
         Event::ScreensChanged,
     ];
 

@@ -149,6 +149,7 @@ fn only_the_compositor_says_what_windows_there_are() {
     emit(&first, None, "PressedOutside", &4u64);
     emit(&first, None, "StartMenuRequested", &4u64);
     emit(&first, None, "TrayRequested", &4u64);
+    emit(&first, None, "StartMenuDismissed", &4u64);
     emit(&first, None, "SessionLockChanged", &(4u64, false));
     emit(&first, None, "SessionLockChanged", &(4u64, true));
     // This one is over by the time of the state.
@@ -165,6 +166,7 @@ fn only_the_compositor_says_what_windows_there_are() {
     assert!(matches!(next(), CompositorUpdate::PressedOutside));
     assert!(matches!(next(), CompositorUpdate::StartMenuRequested(4)));
     assert!(matches!(next(), CompositorUpdate::TrayRequested(4)));
+    assert!(matches!(next(), CompositorUpdate::StartMenuDismissed(4)));
     assert!(matches!(next(), CompositorUpdate::Locked));
     assert!(matches!(next(), CompositorUpdate::Opened(it) if it.id == WindowId(2)));
     forge();

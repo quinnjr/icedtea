@@ -347,17 +347,12 @@ fn write_binding_line(
     action: &str,
     combo: &KeyCombo,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
     let mods = if combo.modifiers.is_empty() {
         "-".to_string()
     } else {
         combo.modifiers.join("+")
     };
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(file, "binding {action} {mods} {}", combo.key)
+    icedtea_ui::report::append(path, &format!("binding {action} {mods} {}\n", combo.key))
 }
 
 /// All actions that there is a row for: the fixed ones, a `workspace:N` and a
@@ -1017,7 +1012,7 @@ mod tests {
     /// app's `probe`/`alloc` batches, and a capture that truncated them
     /// would blind every gate in this part.
     ///
-    /// Mutation check: use `File::create` instead of `OpenOptions::append`;
+    /// Mutation check: use `report::replace` instead of `append`;
     /// this fails -- the earlier line is gone. Restore.
     #[test]
     fn a_binding_report_line_appends_to_what_is_already_there() {

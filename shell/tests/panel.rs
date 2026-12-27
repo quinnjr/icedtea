@@ -315,8 +315,8 @@ fn a_window_opened_signal_through_the_inbox_adds_a_button() {
 /// Reconciliation (P5 Task 15). The brief wrote the dismissal and replacement
 /// checks as whole-report `!any("popup ...")` scans, which assume a report
 /// that forgets. `$ICEDTEA_PROBE_REPORT` is append-only (Task 11 moved its
-/// writer into `App::run`), so the popover's *current* rows are a separate,
-/// truncate-written file (`panel::write_popup_report`) that `support::Panel`
+/// writer into `App::run`), so the popover's *current* rows are a separate
+/// file that is written anew (`panel::write_popup_report`) that `support::Panel`
 /// folds into `report()`; against that current-state view the brief's scans
 /// hold as written.
 #[test]

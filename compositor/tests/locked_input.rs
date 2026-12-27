@@ -314,9 +314,10 @@ fn no_call_takes_the_keys_from_the_lock_screen() {
 /// there for a reason.
 #[test]
 fn nothing_else_is_offered() {
-    const KNOWN: [&str; 36] = [
+    const KNOWN: [&str; 37] = [
         "ext_idle_notifier_v1",
         "ext_session_lock_manager_v1",
+        "org_kde_kwin_server_decoration_manager",
         "wl_compositor",
         "wl_data_device_manager",
         "wl_output",

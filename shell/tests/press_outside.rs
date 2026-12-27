@@ -54,7 +54,7 @@ impl Drop for Killed {
 
 /// The box of the node in the last frame of a report: its left, top, width and height.
 fn node(report: &Path, id: &str) -> Option<[f64; 4]> {
-    let report = std::fs::read_to_string(report).ok()?;
+    let report = icedtea_ui::report::read(report).ok()?;
     let start = report.rfind("frame ")?;
     let line = report[start..].lines().find_map(|line| {
         let place = line.strip_prefix("alloc ")?.strip_prefix(id)?;
@@ -355,7 +355,7 @@ fn presses_close_the_menu(mut it: Desktop, mut keyboard: VirtualKeyboardClient, 
     // Or the next menu seems to be there before it is.
     it.assert_closed("the popover");
 
-    let shows = |what: &str| std::fs::read_to_string(&popover).is_ok_and(|it| it.contains(what));
+    let shows = |what: &str| icedtea_ui::report::read(&popover).is_ok_and(|it| it.contains(what));
     let has_tiles = |_: &mut Desktop| shows("ws_1");
     let workspaces = on_bar("workspaces");
     let is_on = |it: &mut Desktop, workspace| {

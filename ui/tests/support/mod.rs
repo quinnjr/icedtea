@@ -280,7 +280,7 @@ pub fn spawn_window_probe_with(
 /// Every line the probe has reported so far.
 #[must_use]
 pub fn probe_report(path: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(path)
+    icedtea_ui::report::read(path)
         .unwrap_or_default()
         .lines()
         .map(str::to_owned)

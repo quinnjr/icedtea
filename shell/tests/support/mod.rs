@@ -34,6 +34,7 @@ use icedtea_shell::tray_items::Order;
 use icedtea_ui::gallery::Theme;
 use icedtea_ui::icons::desktop::AppIcons;
 use icedtea_ui::icons::helper::{Helper, install};
+use icedtea_ui::report;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::{App, Inbox, InboxSender};
 
@@ -290,7 +291,7 @@ pub struct Panel {
     pointer: VirtualPointerClient,
     screencopy: ScreencopyClient,
     report: PathBuf,
-    /// The open popover's own probe lines, truncate-written beside `report`
+    /// The open popover's own probe lines, written anew each time beside `report`
     /// (see `panel::write_popup_report` for why it is a separate, current-state
     /// file rather than an append to `report`).
     popup_report: PathBuf,
@@ -420,6 +421,7 @@ impl Panel {
             // popover's own probe lines, and the surface-width message.
             let boxes = model.boxes();
             let open_popover = model.open_popover_cell.clone();
+            let dismissed = model.dismissed_popover.clone();
             let bar_width = model.bar_width;
             let bar_height = model.bar_height.clone();
             // The popover's own probe lines go beside the probe report (which
@@ -433,7 +435,7 @@ impl Panel {
             };
             let _ = App::new(model, update, panel::view)
                 .with_inbox(inbox)
-                .on_popup(panel::popup_message)
+                .on_popup(panel::popup_hook(dismissed))
                 .on_frame(panel::frame_hook(
                     boxes,
                     open_popover,
@@ -549,13 +551,13 @@ impl Panel {
     /// popover's `popup <label> <x> <y>` lines.
     ///
     /// The window's `probe`/`alloc` lines are append-only across frames (see
-    /// `wait_for`); the popover's lines are the *current* state of a separate,
-    /// truncate-written file (`panel::write_popup_report`), so a dismissal or
+    /// `wait_for`); the popover's lines are the *current* state of a separate
+    /// file that is written anew (`panel::write_popup_report`), so a dismissal or
     /// a replacement shows up as those `popup ` lines simply being gone — the
     /// current-state semantics the gate reads with a whole-report scan.
     #[must_use]
     pub fn report(&self) -> Vec<String> {
-        let mut lines: Vec<String> = std::fs::read_to_string(&self.report)
+        let mut lines: Vec<String> = report::read(&self.report)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -567,7 +569,7 @@ impl Panel {
     /// The open popover's current probe lines, or empty when it is closed.
     #[must_use]
     pub fn popup_report(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.popup_report)
+        report::read(&self.popup_report)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -1001,6 +1003,27 @@ impl Panel {
         self.background
     }
 
+    /// Change the output that the bar is on, and wait until the bar spans what it is then.
+    ///
+    /// # Panics
+    ///
+    /// If it does not within [`timeout()`].
+    pub fn change_output(&mut self, change: OutputChange) {
+        let socket = &self.compositor.socket;
+        let name = OutputManagerClient::outputs(socket).remove(0).name;
+        OutputManagerClient::apply(socket, &name, change);
+        let (width, height) = self.compositor.output_size();
+        self.output = (width as u32, height as u32);
+        self.wait_until(
+            |lines| {
+                let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+                bar.and_then(|l| l.split_whitespace().nth(4)?.parse::<f32>().ok())
+                    .is_some_and(|w| (w - width as f32).abs() <= 2.0)
+            },
+            "the bar spans the output as it is now",
+        );
+    }
+
     #[must_use]
     pub fn output(&self) -> (u32, u32) {
         self.output
@@ -1116,14 +1139,11 @@ pub fn clip_entry(id: u64, preview: &str) -> ClipEntry {
     }
 }
 
-/// The nodes of the last frame in a report, each with its middle. The report grows line by line
-/// while it is read, so there may be only the first ones: look for the last one that is needed.
+/// The nodes of the last frame in a report, each with its middle.
 #[must_use]
 pub fn nodes(report: &Path) -> Vec<(String, (f64, f64))> {
-    let report = std::fs::read_to_string(report).unwrap_or_default();
-    // Not of a line that has only begun.
-    let whole = report.rfind('\n').map_or("", |end| &report[..end]);
-    let last = whole.rfind("frame ").map_or("", |start| &whole[start..]);
+    let report = report::read(report).unwrap_or_default();
+    let last = report.rfind("frame ").map_or("", |start| &report[start..]);
     let node = |line: &str| {
         let mut words = line.strip_prefix("alloc ")?.split_whitespace();
         let id = words.next()?.to_string();
@@ -1139,6 +1159,113 @@ pub fn nodes(report: &Path) -> Vec<(String, (f64, f64))> {
 pub fn middle(report: &Path, id: &str) -> Option<(f64, f64)> {
     let mut nodes = nodes(report).into_iter();
     nodes.find(|(other, _)| other == id).map(|(_, at)| at)
+}
+
+/// What `poll` finds, once it does. The time is for a machine that is busy with much else.
+///
+/// # Panics
+///
+/// If it finds nothing in that time.
+pub fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if let Some(found) = poll() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The Start menu of a real shell that is alone on its compositor, with the pointer that opens it.
+pub struct StartMenu {
+    pointer: std::cell::RefCell<VirtualPointerClient>,
+    screen: std::cell::RefCell<ScreencopyClient>,
+    width: u32,
+    height: u32,
+    /// The middle of the button in the bar.
+    start: (f64, f64),
+    /// What the menu reports.
+    pub report: PathBuf,
+}
+
+impl StartMenu {
+    /// Wait for the bar of the shell that writes `report`.
+    ///
+    /// # Panics
+    ///
+    /// If it does not come.
+    #[must_use]
+    pub fn new(compositor: &Compositor, report: &Path) -> Self {
+        let (width, height) = compositor.output_size();
+        let mut menu = Self {
+            pointer: VirtualPointerClient::spawn(&compositor.socket).into(),
+            screen: ScreencopyClient::spawn(&compositor.socket).into(),
+            width: width as u32,
+            height: height as u32,
+            start: (0.0, 0.0),
+            report: report.with_extension("launchers"),
+        };
+        menu.start = wait_for("Start in its place", || {
+            // It is elsewhere in the bar's first frame.
+            let (x, y) = middle(report, "start").filter(|(x, _)| *x < 100.0)?;
+            // The bar is 40 px high unless the user has it otherwise.
+            let y = f64::from(height) - 40.0 + y;
+            menu.is_covered(1, menu.height - 2).then_some((x, y))
+        });
+        menu
+    }
+
+    /// What is on the screen.
+    pub fn capture(&self) -> CapturedFrame {
+        self.screen.borrow_mut().capture()
+    }
+
+    /// Whether something is on the screen there, which is not the desktop.
+    fn is_covered(&self, x: u32, y: u32) -> bool {
+        let now = self.capture();
+        // Nothing is ever shown there.
+        pixel(&now, x, y) != pixel(&now, self.width - 1, 0)
+    }
+
+    /// Whether the menu is on the screen.
+    pub fn is_open(&self) -> bool {
+        // In its rail, high above the bar: a tooltip of that does not get there.
+        self.is_covered(2, self.height / 2)
+    }
+
+    /// Click with the left button.
+    pub fn click(&self, x: f64, y: f64) {
+        let mut pointer = self.pointer.borrow_mut();
+        pointer.motion_absolute(x, y, self.width, self.height);
+        pointer.frame();
+        for is_down in [true, false] {
+            pointer.button(0x110, is_down);
+            pointer.frame();
+        }
+        pointer.pump();
+    }
+
+    /// Open it with one click on Start, once the last one is gone. A second click would close it,
+    /// however late it comes.
+    ///
+    /// # Panics
+    ///
+    /// If the last one stays, or none comes.
+    pub fn open(&self, step: &str) {
+        // The click would close one that is still there.
+        wait_for(&format!("the last menu to be gone before {step}"), || {
+            (!self.is_open()).then_some(())
+        });
+        let _ = std::fs::remove_file(&self.report);
+        self.click(self.start.0, self.start.1);
+        // It is laid out before it is on the screen, and a click until then is one beside it, which
+        // closes it.
+        wait_for(&format!("the menu with {step}"), || {
+            middle(&self.report, "launcher_power")?;
+            self.is_open().then_some(())
+        });
+    }
 }
 
 /// Write `frame` to `path` as a picture that ImageMagick reads.

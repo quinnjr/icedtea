@@ -49,6 +49,12 @@ The lock screen requires libpam's headers (`libpam0g-dev`, `pam-devel`; Arch
 has them in `pam`). GTK is not needed: the settings and shell apps draw with
 `icedtea-ui`.
 
+An installed session should have `xdg-user-dirs` (its name on Arch, Debian and
+Fedora), which makes Documents, Music and the user's other folders at the login,
+in the user's language. Without it the session makes them with English names.
+If it is installed later, `xdg-user-dirs-update --force` makes those of the
+language, and leaves the English ones and what is in them where they are.
+
 ### Services it works with
 
 `icedtea-system` talks to these. None is required: without one, its part of the
@@ -65,12 +71,6 @@ desktop says that it is not available, and it is there as soon as the service is
 Bluetooth headsets need `libspa-0.2-bluetooth` besides on Debian. On Arch,
 `NetworkManager.service` and `bluetooth.service` have to be enabled. The old
 PulseAudio daemon may work, but is not supported.
-
-An installed session should have `xdg-user-dirs` (its name on Arch, Debian and
-Fedora), which makes Documents, Music and the user's other folders at the login,
-in the user's language. Without it the session makes them with English names.
-If it is installed later, `xdg-user-dirs-update --force` makes those of the
-language, and leaves the English ones and what is in them where they are.
 
 ### Running in a window
 

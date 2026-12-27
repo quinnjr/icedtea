@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use icedtea_harness::{Compositor, ScreencopyClient, VirtualPointerClient};
 use icedtea_ui::anim::ManualClock;
 use icedtea_ui::css::cascade::CompiledSheet;
-use icedtea_ui::layout::Align;
+use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::builders::{box_, button};
 use icedtea_ui::view::{App, Cmd, Frames, ScriptStep, View};
@@ -17,6 +17,7 @@ use icedtea_ui::wayland::BTN_LEFT;
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::pointer::{Scroll, ScrollSource};
+use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{InputEvent, LayerSpec, Role, SurfaceSpec, SurfaceTarget, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb::Keysym;
@@ -32,11 +33,19 @@ fn sheet() -> CompiledSheet {
     )
 }
 
-/// The model is the second button's tooltip.
+/// What takes the second button away.
+const GONE: &str = "gone";
+
+/// What has a popup open, in the corner.
+const OPEN: &str = "open";
+
+/// The model is the second button's tooltip, and there is no such button without one.
 fn view(tip: &str) -> View<String> {
     box_(
         Orientation::Horizontal,
         [("a", "First"), ("b", tip)]
+            .into_iter()
+            .filter(|(_, tip)| *tip != GONE)
             .map(|(name, tip)| button(name).tooltip(tip).valign(Align::Center)),
     )
 }
@@ -45,6 +54,14 @@ fn drawn(steps: Vec<ScriptStep<String>>) -> Frames {
     App::new(
         "Second".to_string(),
         |model: &mut String, msg: String| {
+            if msg == OPEN {
+                let corner = Rect::new(0.0, 0.0, 10.0, 10.0);
+                return Cmd::OpenPopup {
+                    anchor: PopupAnchorPoint::Rect(corner),
+                    positioner: Positioner::menu(corner, (100, 30)),
+                    view: Rc::new(|| button("c").tooltip("Inside")),
+                };
+            }
             *model = msg;
             Cmd::None
         },
@@ -178,6 +195,95 @@ fn input_puts_a_tooltip_away() {
         let shown: Vec<bool> = (0..4).map(|n| tip(&frames, n).is_some()).collect();
         assert_eq!(shown, [true, false, false, true], "{what}");
     }
+}
+
+/// A popup that closes leaves the pointer where it was, and that has not come to the widget anew:
+/// what was put away before stays so. It does come anew from the popup.
+// Mutation checks: have `is_beneath` be false, or leave out the press there; have `follow` do
+// nothing there, or always keep the widget.
+#[test]
+fn a_popup_that_closes_brings_no_tooltip_back() {
+    let press = |pressed| {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed,
+            serial: 2,
+            time_ms: 0,
+        })
+    };
+    let say = |text: &str| ScriptStep::Message(text.to_string());
+    let popup = PopupKey::from_raw(0);
+    let close = || ScriptStep::Event(InputEvent::PopupDone(popup));
+    let into_popup = || {
+        ScriptStep::Event(InputEvent::PointerEnter {
+            x: 5.0,
+            y: 5.0,
+            serial: 3,
+            target: SurfaceTarget::Popup(popup),
+        })
+    };
+    let leave = || ScriptStep::Event(InputEvent::PointerLeave);
+    // The first button is there also when it is alone, in the middle.
+    let shown = |during: Vec<ScriptStep<String>>| {
+        let mut steps = vec![enter(110.0), wait(600), ScriptStep::Capture];
+        steps.extend([press(true), press(false), say(OPEN), wait(600)]);
+        steps.extend(during);
+        steps.extend([ScriptStep::Capture, close(), wait(100), wait(600)]);
+        steps.extend([ScriptStep::Capture, leave(), wait(100)]);
+        steps.extend([enter(110.0), wait(600), ScriptStep::Capture]);
+        let frames = drawn(steps);
+        [0, 1, 2, 3].map(|n| tip(&frames, n).is_some())
+    };
+    assert_eq!(shown(vec![]), [true, false, false, true], "it stays");
+    assert_eq!(
+        shown(vec![
+            leave(),
+            into_popup(),
+            wait(100),
+            leave(),
+            enter(110.0)
+        ]),
+        [true, false, true, true],
+        "to the popup and back"
+    );
+    assert_eq!(
+        shown(vec![motion(230.0), wait(100)]),
+        [true, false, true, true],
+        "to the other button"
+    );
+    assert_eq!(
+        shown(vec![motion(230.0), press(true), press(false), wait(100)]),
+        [true, false, false, true],
+        "a click on the other button"
+    );
+    // The widget that the pointer was on is gone, and one that takes its place is another.
+    let other = |then: Vec<ScriptStep<String>>| {
+        let to_other = vec![motion(230.0), press(true), press(false), say(GONE)];
+        shown(to_other.into_iter().chain(then).collect())
+    };
+    assert_eq!(other(vec![]), [true, false, false, true], "gone");
+    assert_eq!(
+        other(vec![wait(100), say("Third")]),
+        [true, false, true, true],
+        "another in its place"
+    );
+
+    // One in the popup goes when the pointer does, and comes when that is back.
+    let frames = drawn(vec![
+        enter(110.0),
+        say(OPEN),
+        into_popup(),
+        wait(600),
+        ScriptStep::Capture,
+        leave(),
+        enter(290.0),
+        ScriptStep::Capture,
+        into_popup(),
+        wait(600),
+        ScriptStep::Capture,
+    ]);
+    let is_up = [0, 1, 2].map(|n| tip(&frames, n).is_some());
+    assert_eq!(is_up, [true, false, true], "in the popup");
 }
 
 /// An open tooltip follows its text, and goes when there is none.

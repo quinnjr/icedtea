@@ -11,7 +11,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -491,13 +491,8 @@ pub struct RecordingLogind {
     /// testable.
     pid_session_path: OwnedObjectPath,
     calls: Arc<Mutex<Vec<LogindCall>>>,
-    /// The read end of every pipe whose *write* end [`Logind::inhibit`] handed
-    /// out, so [`Self::live_inhibitors`] can tell whether the caller's guard
-    /// still holds its end open. Read, never written: a non-blocking read
-    /// returns `0` (EOF) exactly when every write end is closed, which is
-    /// deterministic where probing the write side with `write_all` was not
-    /// (the OS may still buffer a write, and a sibling fd can keep the pipe
-    /// from ever reporting `EPIPE`).
+    /// The read end of every pipe whose *write* end [`Logind::inhibit`] handed out, for
+    /// [`Self::live_inhibitors`]. While it is open no other pipe is the same file.
     inhibitors: Arc<Mutex<Vec<File>>>,
     /// Optional `Lock` signal echo: invoked after recording a [`Logind::lock`]
     /// call, so a test can drive the single funnel (`LockFlow::on_lock`) the
@@ -576,33 +571,28 @@ impl RecordingLogind {
     }
 
     /// How many inhibitor fds [`Logind::inhibit`] handed out are still open.
-    /// The read end of each returned pipe is retained; a non-blocking read
-    /// reports EOF (`Ok(0)`) exactly when the caller's guard has dropped its
-    /// write end, so a closed guard is observed deterministically rather than
-    /// relying on a write-side probe.
+    ///
+    /// It goes by what this process has open, also if that is a copy. The other end of the
+    /// pipe tells only when nobody has it any more, and whatever is started meanwhile, by any
+    /// thread, has a copy of it until it executes its program.
     pub fn live_inhibitors(&self) -> usize {
-        use std::os::fd::AsFd as _;
-        // A pipe's read end reports `POLLHUP` exactly when every write end is
-        // closed, which is the guard-dropped state -- deterministic, unlike a
-        // write-side probe whose result depends on buffering and on whether
-        // any other copy of the fd is open.
+        use std::os::unix::fs::MetadataExt as _;
         let mut live = self.inhibitors.lock().unwrap_or_else(|e| e.into_inner());
+        let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+            .expect("what is open")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let number: RawFd = path.file_name()?.to_str()?.parse().ok()?;
+                // Another thread may have closed it by now.
+                let file = std::fs::metadata(&path).ok()?;
+                Some((number, file.dev(), file.ino()))
+            })
+            .collect();
         live.retain(|read| {
-            let borrowed = read.as_fd();
-            let mut fds = [rustix::event::PollFd::new(
-                &borrowed,
-                rustix::event::PollFlags::HUP,
-            )];
-            let zero = rustix::event::Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            match rustix::event::poll(&mut fds, Some(&zero)) {
-                Ok(_) => !fds[0].revents().contains(rustix::event::PollFlags::HUP),
-                // A poll error is treated as "still held" so a broken probe
-                // cannot report a live guard as released.
-                Err(_) => true,
-            }
+            let file = read.metadata().expect("a pipe");
+            open.iter().any(|&(number, dev, ino)| {
+                number != read.as_raw_fd() && (dev, ino) == (file.dev(), file.ino())
+            })
         });
         live.len()
     }
@@ -645,10 +635,6 @@ impl Logind for RecordingLogind {
             mode,
         });
         let (read, write) = io::pipe()?;
-        // Keep the *read* end and hand the caller the write end:
-        // `live_inhibitors` reads it and sees EOF once the guard's write end
-        // is closed, which is the deterministic direction (a write-side probe
-        // can be buffered and is defeated by any other copy of the fd).
         self.inhibitors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1205,13 +1191,26 @@ mod tests {
 
     /// A delay guard holds the fd open; dropping it closes the fd (releasing
     /// sleep). This is the spec's "release on every path" invariant.
+    // Mutation checks: wait for the end of the pipe; look for the number of the guard alone.
     #[test]
     fn a_sleep_inhibitor_is_released_when_its_guard_drops() {
         let logind = RecordingLogind::new("/org/freedesktop/login1/session/c1");
         let guard = SleepInhibitor::acquire(&logind).expect("inhibit returns a guard");
         assert_eq!(logind.live_inhibitors(), 1);
+        let copy = guard._fd.try_clone().expect("a copy");
         drop(guard);
-        assert_eq!(logind.live_inhibitors(), 0);
+        assert_eq!(logind.live_inhibitors(), 1, "it still has a copy");
+        // As one has it that another test is starting.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(copy)
+            .spawn()
+            .expect("a process");
+        let live = logind.live_inhibitors();
+        let has_ended = child.try_wait().expect("look");
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        assert_eq!((live, has_ended), (0, None));
     }
 
     /// The power-key block inhibitor is acquired with the `handle-*` set and

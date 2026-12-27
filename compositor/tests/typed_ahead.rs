@@ -12,15 +12,17 @@ use std::time::{Duration, Instant};
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_contract::{
     BAR_NAMESPACE, COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Event,
-    LAUNCHER_NAMESPACE, SHELL_BUS_NAME,
+    LAUNCHER_NAMESPACE, SHELL_BUS_NAME, TRAY_NAMESPACE,
 };
 use icedtea_harness::{
-    Compositor, LayerPanelClient, SessionLockClient, ShortcutsInhibitClient, TestClient,
+    Compositor, LayerPanelClient, PopupSpec, SessionLockClient, ShortcutsInhibitClient, TestClient,
     VirtualKeyboardClient, VirtualPointerClient,
 };
 use icedtea_registry::{Registry, Store};
 use icedtea_registry_schema::keybindings::{self, KeyCombo, START_MENU};
 
+const ESCAPE: u32 = 1;
+const ENTER: u32 = 28;
 const A: u32 = 30;
 const B: u32 = 48;
 const C: u32 = 46;
@@ -97,7 +99,12 @@ impl Desktop {
         while self.asked.get() == before {
             assert!(Instant::now() < deadline, "nobody asked for the menu");
             for it in self.compositor.events.try_iter() {
-                if it.event == Event::StartMenuRequested {
+                let asks = [
+                    Event::StartMenuRequested,
+                    Event::TrayRequested,
+                    Event::StartMenuDismissed,
+                ];
+                if asks.contains(&it.event) {
                     self.asked.set(it.seq);
                 }
             }
@@ -134,6 +141,15 @@ impl Desktop {
             self.pointer.frame();
         }
         self.pointer.pump();
+        self.compositor.settle();
+    }
+
+    /// The shortcut of the notification area.
+    fn ask_for_tray(&mut self) {
+        self.keyboard.key_down(SUPER);
+        self.keyboard.key_press(B);
+        self.keyboard.key_up(SUPER);
+        self.keyboard.pump();
         self.compositor.settle();
     }
 
@@ -193,6 +209,8 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
     let registry = Registry::direct(Arc::new(Mutex::new(store)));
     when_the_menu_is_late(&registry);
+    when_the_menu_goes_while_typing(&registry);
+    when_it_is_the_notification_area(&registry);
     // For a machine that is slow by itself.
     let mut it = Desktop::new(&registry, Duration::from_secs(10));
 
@@ -413,6 +431,320 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     }
 }
 
+/// The menu had the beginning of a word and the window gets nothing of the rest, until a pause. So
+/// it is not for a menu that the user has closed: what follows is for the window then.
+// Mutation checks: lose nothing; lose it whatever the surface was, or was closed by;
+// forget the menu when the shell's name goes, or have it lose what is typed then;
+// wait for the menu of the shell before though it has no keyboard, or do not though it has.
+fn when_the_menu_goes_while_typing(registry: &Registry) {
+    // Shorter than what the compositor sees as a pause.
+    const PAUSE: Duration = Duration::from_millis(500);
+    let shell = icedtea_bus::Connection::session().expect("the bus");
+    shell.request_name(SHELL_BUS_NAME).expect("the name");
+    let mut it = Desktop::new(registry, Duration::from_secs(10));
+    it.wait_for_shell(&shell);
+    let last_event = Cell::new(0);
+    let open = |it: &mut Desktop| {
+        it.type_keys(&[SUPER]);
+        let menu = it.map(LAUNCHER_NAMESPACE, false);
+        it.answer(&shell, true);
+        it.heard();
+        menu
+    };
+    let window = it.compositor.snapshot().windows[0].geometry;
+    let on_window = (window.x + 60, window.y + 60);
+    let on_menu = (100, it.compositor.output_size().1 - 100);
+
+    for (before, press, is_lost) in [
+        (&[A][..], None, true),
+        (&[A, ENTER], None, false),
+        (&[A, ESCAPE, B], None, false),
+        (&[A], Some(on_menu), false),
+        (&[A], Some(on_window), true),
+    ] {
+        let case = format!("{before:?} {press:?}");
+        let menu = if press == Some(on_window) {
+            // It is on its way yet, and has the keyboard for a moment.
+            it.type_keys(&[SUPER]);
+            it.click(on_window);
+            it.asked();
+            let menu = it.map(LAUNCHER_NAMESPACE, false);
+            it.heard();
+            menu
+        } else {
+            open(&mut it)
+        };
+        if press == Some(on_menu) {
+            it.click(on_menu);
+        }
+        let start = Instant::now();
+        for key in before {
+            it.keyboard.key_press(*key);
+        }
+        it.keyboard.pump();
+        let _ = it.compositor.snapshot();
+        drop(menu);
+        assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+        for key in [B, ENTER] {
+            it.keyboard.key_press(key);
+        }
+        it.keyboard.pump();
+        let is_steady = start.elapsed() < PAUSE;
+        it.compositor.settle();
+        let heard = it.heard();
+        if !is_lost {
+            // What follows Escape waits for the menu to go.
+            let early = before.iter().skip_while(|key| **key != ESCAPE).skip(1);
+            let all: Vec<u32> = early.chain(&[B, ENTER]).copied().collect();
+            assert_eq!(heard, all, "{case}");
+        } else if is_steady {
+            assert_eq!(heard, [0; 0], "{case}");
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        it.type_keys(&[C]);
+        assert_eq!(it.heard().last(), Some(&C), "{case}: a pause");
+    }
+
+    // Escape closes the menu, and what follows is for the window, but for another Escape right
+    // after it.
+    let mut menu = open(&mut it);
+    let had = menu.keys_pressed().len();
+    it.type_keys(&[C, ESCAPE, ESCAPE, A, B, ESCAPE]);
+    menu.pump();
+    assert_eq!(menu.keys_pressed()[had..], [C, ESCAPE]);
+    assert_eq!(it.heard(), [0; 0], "Escape");
+    it.unmap(menu);
+    assert_eq!(it.heard(), [A, B, ESCAPE], "Escape");
+    it.type_keys(&[ESCAPE, A]);
+    assert_eq!(it.heard(), [ESCAPE, A], "there is no menu");
+
+    // It is on its way yet. The shell closes it, and says so.
+    it.type_keys(&[SUPER, C, ESCAPE, ESCAPE, A, ESCAPE]);
+    let is_dismissed = |event: &&Event| **event == Event::StartMenuDismissed;
+    let events: Vec<Event> = it
+        .compositor
+        .events
+        .try_iter()
+        .map(|it| {
+            last_event.set(it.seq);
+            it.event
+        })
+        .collect();
+    assert_eq!(events.iter().filter(is_dismissed).count(), 1, "{events:?}");
+    let mut menu = it.map(LAUNCHER_NAMESPACE, false);
+    it.say(&shell, last_event.get(), false);
+    it.type_keys(&[B]);
+    menu.pump();
+    assert_eq!(menu.keys_pressed(), [0; 0], "Escape before it is there");
+    it.unmap(menu);
+    assert_eq!(
+        it.heard(),
+        [SUPER, A, ESCAPE, B],
+        "Escape before it is there"
+    );
+
+    // One for a popup of the menu closes that alone. A tooltip is none that has the keys.
+    for has_grab in [true, false] {
+        let mut menu = open(&mut it);
+        it.click(on_menu);
+        it.type_keys(&[C]);
+        menu.pump();
+        let serial = menu.last_pointer_serial().expect("a click");
+        let popup = PopupSpec::new(50, 50);
+        menu.open_popup(if has_grab { popup.grab(serial) } else { popup });
+        let had = menu.keys_pressed().len();
+        it.type_keys(&[ESCAPE, A]);
+        menu.pump();
+        let gets: &[u32] = if has_grab { &[ESCAPE, A] } else { &[ESCAPE] };
+        assert_eq!(menu.keys_pressed()[had..], *gets, "a popup {has_grab}");
+        it.unmap(menu);
+        std::thread::sleep(Duration::from_millis(700));
+        let after: &[u32] = if has_grab { &[] } else { &[A] };
+        assert_eq!(it.heard(), after, "a popup {has_grab}");
+    }
+
+    // It may be on its way after any of these, and not after something else.
+    for (first, is_held) in [
+        (&[][..], false),
+        (&[ENTER], false),
+        (&[SPACE], false),
+        (&[SPACE, C], true),
+    ] {
+        let mut menu = open(&mut it);
+        if first.is_empty() {
+            it.click(on_menu);
+        }
+        it.type_keys(first);
+        menu.pump();
+        let had = menu.keys_pressed().len();
+        it.type_keys(&[ESCAPE, A]);
+        menu.pump();
+        let gets: &[u32] = if is_held { &[ESCAPE] } else { &[ESCAPE, A] };
+        assert_eq!(menu.keys_pressed()[had..], *gets, "{first:?}, Escape");
+        it.unmap(menu);
+        it.heard();
+    }
+
+    // After a pause, and in what is no menu.
+    let menu = open(&mut it);
+    it.type_keys(&[A]);
+    std::thread::sleep(Duration::from_millis(700));
+    it.unmap(menu);
+    it.type_keys(&[B]);
+    assert_eq!(it.heard(), [B], "a pause before it goes");
+    let other = it.map("other", false);
+    it.keyboard.key_press(A);
+    it.keyboard.pump();
+    let _ = it.compositor.snapshot();
+    drop(other);
+    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+    it.type_keys(&[B]);
+    assert_eq!(it.heard(), [B], "another surface");
+
+    // The lock screen gets all of a password.
+    let menu = open(&mut it);
+    let mut locker = SessionLockClient::spawn(&it.compositor.socket);
+    it.keyboard.key_press(A);
+    it.keyboard.pump();
+    locker.lock();
+    assert!(locker.wait_locked());
+    drop(menu);
+    let _ = it.compositor.snapshot();
+    let before = locker.key_events();
+    it.type_keys(&[B]);
+    assert!(locker.key_events() >= before + 2, "the lock screen");
+    locker.unlock();
+    it.compositor
+        .wait_event(|event| *event == Event::SessionLockChanged(false));
+    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+
+    // The shell's name goes before the menu does. That has what is typed until it goes too, after
+    // a pause as well. The compositor is told by the test, which knows then that it has heard it.
+    let mut menu = open(&mut it);
+    it.type_keys(&[A]);
+    it.compositor.send(DbCommand::ShellIs(None));
+    it.type_keys(&[B]);
+    menu.pump();
+    assert!(menu.keys_pressed().ends_with(&[A, B]), "it has no name");
+    std::thread::sleep(Duration::from_millis(700));
+    let start = Instant::now();
+    it.keyboard.key_press(A);
+    it.keyboard.pump();
+    let _ = it.compositor.snapshot();
+    menu.pump();
+    assert!(menu.keys_pressed().ends_with(&[A, B, A]), "after a pause");
+    drop(menu);
+    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+    for key in [B, ENTER] {
+        it.keyboard.key_press(key);
+    }
+    it.keyboard.pump();
+    let is_steady = start.elapsed() < PAUSE;
+    it.compositor.settle();
+    let heard = it.heard();
+    assert!(
+        !is_steady || heard.is_empty(),
+        "the shell is gone: {heard:?}"
+    );
+
+    // The next shell says that its menu is closed, and that of the one before is there yet. The
+    // window has its keys at once, or when that is gone if it has the keyboard.
+    let next = std::process::id() + 1;
+    for has_keyboard in [false, true] {
+        it.compositor
+            .send(DbCommand::ShellIs(Some(std::process::id())));
+        let old = if has_keyboard {
+            it.map(LAUNCHER_NAMESPACE, false)
+        } else {
+            LayerPanelClient::map_without_keyboard(&it.compositor.socket, LAUNCHER_NAMESPACE)
+        };
+        it.compositor.send(DbCommand::ShellIs(Some(next)));
+        it.heard();
+        it.type_keys(&[SUPER, A]);
+        it.compositor.send(DbCommand::StartMenuIs {
+            process: Some(next),
+            event: it.asked(),
+            is_open: false,
+        });
+        it.compositor.settle();
+        let at_once: &[u32] = if has_keyboard { &[] } else { &[SUPER, A] };
+        assert_eq!(it.heard(), at_once, "the next shell, {has_keyboard}");
+        it.unmap(old);
+        let after: &[u32] = if has_keyboard { &[A] } else { &[] };
+        assert_eq!(it.heard(), after, "the next shell, {has_keyboard}");
+    }
+
+    // The next to ask for the name gets it.
+    shell.release_name(SHELL_BUS_NAME).expect("the name");
+}
+
+/// Its surface has the rules of the menu, but stays when Enter chooses something in it.
+// Mutation checks: take Enter for the end of it; have Escape for the menu alone, or for whichever
+// surface was there first; take one for the other; take that of another process.
+fn when_it_is_the_notification_area(registry: &Registry) {
+    let shell = icedtea_bus::Connection::session().expect("the bus");
+    shell.request_name(SHELL_BUS_NAME).expect("the name");
+    let mut it = Desktop::new(registry, Duration::from_secs(10));
+    it.wait_for_shell(&shell);
+    it.heard();
+    let open = |it: &mut Desktop| {
+        it.ask_for_tray();
+        let area = it.map(TRAY_NAMESPACE, false);
+        it.answer(&shell, true);
+        it.heard();
+        area
+    };
+
+    // What is typed ahead is for it alone.
+    it.ask_for_tray();
+    it.type_keys(&[A]);
+    let mut menu = it.map(LAUNCHER_NAMESPACE, false);
+    it.answer(&shell, true);
+    menu.pump();
+    assert_eq!(menu.keys_pressed(), [0; 0], "the menu is not it");
+    it.unmap(menu);
+    let mut area = it.map(TRAY_NAMESPACE, false);
+    area.pump();
+    assert_eq!(area.keys_pressed(), [A]);
+
+    // Escape closes it, and what follows is for the window.
+    it.heard();
+    it.type_keys(&[ESCAPE, B]);
+    area.pump();
+    assert_eq!(area.keys_pressed(), [A, ESCAPE]);
+    assert_eq!(it.heard(), [0; 0], "Escape");
+    it.unmap(area);
+    assert_eq!(it.heard(), [B], "Escape");
+
+    // So it does on its way.
+    it.ask_for_tray();
+    it.asked();
+    it.type_keys(&[C, ESCAPE, A]);
+    it.answer(&shell, false);
+    assert_eq!(it.heard(), [SUPER, A], "Escape before it is there");
+
+    // It may go in the middle of a password, which is typed after Enter.
+    let area = open(&mut it);
+    for key in [ENTER, A] {
+        it.keyboard.key_press(key);
+    }
+    it.keyboard.pump();
+    let start = Instant::now();
+    let _ = it.compositor.snapshot();
+    drop(area);
+    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+    for key in [B, ENTER] {
+        it.keyboard.key_press(key);
+    }
+    it.keyboard.pump();
+    let is_steady = start.elapsed() < Duration::from_millis(500);
+    it.compositor.settle();
+    let heard = it.heard();
+    assert!(!is_steady || heard.is_empty(), "{heard:?}");
+
+    shell.release_name(SHELL_BUS_NAME).expect("the name");
+}
+
 /// What was held is lost, and so is what is typed on: the window has not the end of a word. The
 /// user may well see that and begin again.
 fn when_the_menu_is_late(registry: &Registry) {
@@ -534,6 +866,29 @@ fn when_the_menu_is_late(registry: &Registry) {
         it.heard();
     }
 
+    // The menu had Escape and is there yet. What it gets then is a word as any other.
+    it.type_keys(&[SUPER]);
+    let mut menu = it.map(LAUNCHER_NAMESPACE, false);
+    it.answer(&shell, true);
+    it.type_keys(&[ESCAPE]);
+    pause();
+    it.heard();
+    let start = Instant::now();
+    it.keyboard.key_press(A);
+    it.keyboard.pump();
+    let _ = it.compositor.snapshot();
+    menu.pump();
+    assert_eq!(menu.keys_pressed().last(), Some(&A), "it stays");
+    drop(menu);
+    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+    it.keyboard.key_press(B);
+    it.keyboard.pump();
+    let is_steady = start.elapsed() < PAUSE;
+    it.compositor.settle();
+    let heard = it.heard();
+    assert!(!is_steady || heard.is_empty(), "it stayed: {heard:?}");
+    pause();
+
     // The shortcut does what it does, and closes it. What follows is not the rest of the word.
     type_on(&mut it, &past_the_hold);
     it.heard();
@@ -547,4 +902,6 @@ fn when_the_menu_is_late(registry: &Registry) {
     let is_in_time = start.elapsed() < HOLD;
     let heard = it.heard();
     assert!(!is_in_time || heard == [SUPER, C], "{heard:?}");
+    // The next to ask for the name gets it.
+    shell.release_name(SHELL_BUS_NAME).expect("the name");
 }

@@ -17,13 +17,5 @@ pub fn report(line: &str) {
     let Some(path) = report_path() else {
         return;
     };
-    use std::io::Write as _;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
-    }
+    let _ = icedtea_ui::report::append(&path, &format!("{line}\n"));
 }
