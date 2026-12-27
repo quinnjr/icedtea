@@ -826,7 +826,6 @@ enum TestAction {
 /// What a toplevel that has yet to map was told it will open as.
 struct Opening {
     frame: icedtea_contract::Rectangle,
-    app_id: String,
     fullscreen: bool,
 }
 
@@ -961,6 +960,10 @@ pub struct State {
     /// request only while a real button-down backs it, never on the
     /// client's claim alone.
     pub pointer_pressed: bool,
+    /// The window whose client was told that the left button is pressed, on it or a popup of it,
+    /// and where that was. Not for our title bar or an edge: the client may ask for nothing by
+    /// what it does not know of.
+    pressed_on: Option<(WindowId, (i32, i32))>,
     /// Every button that is held.
     held_buttons: HashSet<u32>,
     /// The edges that the pointer is on, or that it has hold of. Its cursor says so.
@@ -1252,20 +1255,12 @@ pub struct State {
     /// so "the seam holds generation N" can only ever mean one exact set of
     /// pixels -- across windows as well as within one.
     next_title_generation: u64,
-    /// Decoration preferences stated by clients that have no model window
-    /// yet, in `Window::client_decorations_requested`'s own three-valued
-    /// spelling.
+    /// Whether each client that speaks of its title bar sees to it itself. It says so before its
+    /// initial commit, when there is no window yet, and need not say it again to map once more.
     ///
-    /// A client creates its `zxdg_toplevel_decoration_v1` and calls
-    /// `set_mode` on it *before* its initial commit, which is well before
-    /// `mapped` creates the model row -- so the preference arrives with
-    /// nowhere to put it. Parking it here and applying it at `new_toplevel`
-    /// is what keeps an explicit "I draw my own decorations" from being
-    /// silently dropped and the window handed a band it asked not to have.
-    /// Entries are removed when the toplevel is bound (`new_toplevel`) or
-    /// dies unmapped (`forget_toplevel`), so this never outgrows the set of
-    /// unmapped toplevels.
-    pending_decorations: HashMap<crate::wayland::ToplevelKey, Option<bool>>,
+    /// An entry goes with the object by which it speaks (`note_lost_decoration`) or its toplevel
+    /// (`forget_toplevel`).
+    own_bars: HashMap<crate::wayland::ToplevelKey, bool>,
     /// The toplevels between their initial commit and their mapping, with what
     /// each was last told: the only unmapped ones that may be sent a configure.
     opening: HashMap<crate::wayland::ToplevelKey, Opening>,
@@ -1817,6 +1812,7 @@ impl State {
             socket: None,
             pointer_location: (0, 0),
             pointer_pressed: false,
+            pressed_on: None,
             held_buttons: HashSet::new(),
             grip: None,
             grip_shield: None,
@@ -1879,7 +1875,7 @@ impl State {
             title_icons: crate::icons::TitleIcons::from_env(),
             icon_wake_source: None,
             next_title_generation: 0,
-            pending_decorations: HashMap::new(),
+            own_bars: HashMap::new(),
             opening: HashMap::new(),
             layers: HashMap::new(),
             layer_homes: HashMap::new(),
@@ -2647,11 +2643,7 @@ impl State {
         match root {
             PopupRoot::Window(id) => {
                 let window = self.window_manager.get(id)?;
-                let ssd = crate::decoration::has_ssd(
-                    &window.app_id,
-                    window.client_decorations_requested,
-                    window.fullscreen,
-                );
+                let ssd = crate::decoration::has_ssd(window.has_own_bar, window.fullscreen);
                 let content = crate::decoration::content_rect(window.geometry, ssd);
                 // That is where its window geometry is. A shadow the client
                 // draws around it is part of the surface.
@@ -3762,8 +3754,9 @@ impl State {
         let visible = self.window_manager.is_visible(w);
         // Re-review finding New-4: the model's geometry is the *frame*; an
         // SSD window's client owns only the band below the title bar.
-        let ssd = crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, fullscreen);
+        let ssd = crate::decoration::has_ssd(w.has_own_bar, fullscreen);
         let content = crate::decoration::content_rect(geo, ssd);
+        let tiled = self.tiled_edges(id);
         self.sync_decoration(id);
 
         self.wayland.set_visible(id, visible);
@@ -3803,8 +3796,14 @@ impl State {
                 self.sync_hidden_bars();
             }
         }
-        self.wayland
-            .configure(id, content, focused && visible, maximized, fullscreen);
+        self.wayland.configure(
+            id,
+            content,
+            focused && visible,
+            maximized,
+            fullscreen,
+            tiled,
+        );
 
         // Keyboard focus is the other half of "focus reached the client".
         self.sync_seat_focus();
@@ -3826,7 +3825,7 @@ impl State {
         let visible = self.window_manager.is_visible(w);
         // Re-review finding New-4: the model's geometry is the *frame*; an
         // SSD window's client owns only the band below the title bar.
-        let ssd = crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, fullscreen);
+        let ssd = crate::decoration::has_ssd(w.has_own_bar, fullscreen);
         let content = crate::decoration::content_rect(geo, ssd);
 
         // Review finding I2: paint (or hide) the SSD decoration. `geo`,
@@ -3841,7 +3840,11 @@ impl State {
         // or fullscreen window's title is never drawn, and shaping it would
         // be pure waste on the most common client kind there is.
         let decorated = ssd && visible;
-        let grips = crate::decoration::grip_rects(geo, self.free_edges(id));
+        let grips = if visible {
+            crate::decoration::grip_rects(geo, self.free_edges(id))
+        } else {
+            [None; 4]
+        };
         let (gw, gh) = button_cell(bar);
         let button_fg = self.button_fg(id, focused);
         if decorated {
@@ -3899,19 +3902,17 @@ impl State {
             title_px,
             button_glyph_px,
             active_button,
-            grips,
         );
+        wayland.sync_grips(id, content, grips);
     }
 
-    /// The edges by which the user can resize window `id`: none that its client draws itself, or
-    /// that lie against the screen's, or that cannot move.
+    /// The edges by which the user can resize window `id`: none that lie against the screen's, or
+    /// that cannot move. A client that has edges of its own there has them above ours.
     fn free_edges(&self, id: WindowId) -> input::ResizeEdges {
         let Some(w) = self.window_manager.get(id) else {
             return input::ResizeEdges::default();
         };
-        let ssd =
-            crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, w.fullscreen);
-        if !ssd || w.maximized {
+        if w.fullscreen || w.maximized {
             return input::ResizeEdges::default();
         }
         let all = input::ResizeEdges {
@@ -3929,6 +3930,24 @@ impl State {
             bottom: edges.bottom && !is_high,
             left: edges.left && !is_wide,
             right: edges.right && !is_wide,
+        }
+    }
+
+    /// The edges of window `id` that lie against the screen's, where its client is to leave out
+    /// its shadow, round corners and edges to take.
+    fn tiled_edges(&self, id: WindowId) -> wlr::Edges {
+        let window = self.window_manager.get(id);
+        let is_seen = window.is_some_and(|w| !w.fullscreen);
+        let zone = self.floating.get(&id).and_then(|it| it.snapped);
+        let Some(zone) = zone.filter(|_| is_seen) else {
+            return wlr::Edges::default();
+        };
+        let free = zone.free_edges();
+        wlr::Edges {
+            top: !free.top,
+            bottom: !free.bottom,
+            left: !free.left,
+            right: !free.right,
         }
     }
 
@@ -4011,6 +4030,7 @@ impl State {
         edges: input::ResizeEdges,
         pointer: (i32, i32),
     ) -> Option<()> {
+        self.pressed_on = None;
         self.focus_pressed_window(id)?;
         self.bring_forward(id);
         self.begin_resize(id, edges, pointer)?;
@@ -4037,9 +4057,10 @@ impl State {
     /// What the client of window `id` allows for the frame.
     fn frame_limits(&self, id: WindowId) -> input::SizeLimits {
         let limits = self.size_limits.get(&id).copied().unwrap_or_default();
-        let ssd = self.window_manager.get(id).is_some_and(|w| {
-            crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, w.fullscreen)
-        });
+        let ssd = self
+            .window_manager
+            .get(id)
+            .is_some_and(|w| crate::decoration::has_ssd(w.has_own_bar, w.fullscreen));
         let bar = if ssd {
             crate::decoration::TITLE_BAR_HEIGHT
         } else {
@@ -4757,7 +4778,7 @@ impl State {
         // Decorations are decided the same way `sync_window_to_scene` will for
         // this window (a fresh row has no client-decoration request yet, and a
         // just-mapped window is not fullscreen).
-        let ssd = crate::decoration::has_ssd(&app_id, None, false);
+        let ssd = crate::decoration::has_ssd(false, false);
         let content = Rectangle {
             x: 0,
             y: 0,
@@ -7200,15 +7221,15 @@ impl State {
     }
 
     /// Get the decoration action for a given window at the specified local coordinates.
-    /// Returns the action if the window is focused and not fullscreen, None otherwise.
-    /// Note: This gates on focused state (click-to-focus design), not CSD state.
+    /// Returns the action if the window is focused and has a title bar of ours, None otherwise:
+    /// the buttons at the top of a client's own are not where ours would be.
     pub fn decoration_action_for(
         &self,
         id: WindowId,
         local: (i32, i32),
     ) -> Option<crate::decoration::DecorationAction> {
         let w = self.window_manager.get(id)?;
-        if !w.focused || w.fullscreen {
+        if !w.focused || !crate::decoration::has_ssd(w.has_own_bar, w.fullscreen) {
             return None;
         }
         Some(crate::decoration::hit_test(w.geometry, local))
@@ -7888,6 +7909,7 @@ impl State {
         // genuine window-relative offset.
         let action = self.decoration_action_for(id, pointer)?;
         if action != crate::decoration::DecorationAction::None {
+            self.pressed_on = None;
             self.bring_forward(id);
         }
         if action == crate::decoration::DecorationAction::Move {
@@ -8070,8 +8092,7 @@ impl State {
         let Some(w) = self.window_manager.get(id) else {
             return;
         };
-        let ssd =
-            crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, w.fullscreen);
+        let ssd = crate::decoration::has_ssd(w.has_own_bar, w.fullscreen);
         let content = crate::decoration::content_rect(self.shown_geometry(w), ssd);
         self.sync_decoration(id);
         self.wayland.set_position(id, content.x, content.y);
@@ -8086,8 +8107,11 @@ impl State {
     /// seam.
     fn update_ssd_hover(&mut self, pointer: (i32, i32), over: Option<WindowId>) {
         let hovered = over.and_then(|id| {
-            let geo = self.window_manager.get(id)?.geometry;
-            crate::decoration::button_at(geo, pointer).map(|idx| (id, idx))
+            let w = self.window_manager.get(id)?;
+            if !crate::decoration::has_ssd(w.has_own_bar, w.fullscreen) {
+                return None;
+            }
+            crate::decoration::button_at(w.geometry, pointer).map(|idx| (id, idx))
         });
         if hovered == self.ssd_hover {
             return;
@@ -8103,19 +8127,20 @@ impl State {
         }
     }
 
-    /// Honors a client move request (`xdg_toplevel.move`): only when the
-    /// pointer is pressed and currently over `id`'s window; begins the
-    /// existing `DragMachine` grab. A no-op otherwise -- per
-    /// `wlr::ToplevelHandler::request_move`'s doc, an interactive move that
-    /// never starts is legal, not a protocol violation, so there is nothing
-    /// to answer.
-    ///
-    /// Finding 6, testing: the success path (guards pass, `self.drag.begin`
-    /// actually runs) is untested -- it needs a live `wlr::Runtime` to read
-    /// a real `pointer_position()` from, and there is no headless-runtime
-    /// way to inject one in this crate's unit tests, the same gap
-    /// `arrange_layers_leaves_layer_focus_alone_and_unmap_clears_it`
-    /// documents for a live keyboard device.
+    /// Where the button was pressed by which the client of window `id` may move or resize it, if it
+    /// still is. That and not where the pointer is: a client asks once it is dragged, and it may
+    /// have left the window by then. One press is good for one of the two: whatever has hold of a
+    /// window ends with the release, and a second one would not.
+    fn pressed_for_grab(&self, id: WindowId) -> Option<(i32, i32)> {
+        let is_held = self.drag.window_id().or(self.resize.window_id()).is_some();
+        let (on, pointer) = self.pressed_on?;
+        (self.pointer_pressed && !is_held && on == id).then_some(pointer)
+    }
+
+    /// Honors a client move request (`xdg_toplevel.move`): only while the button is held that was
+    /// pressed on `id`'s window; begins the existing `DragMachine` grab. A no-op otherwise -- per
+    /// `wlr::ToplevelHandler::request_move`'s doc, an interactive move that never starts is legal,
+    /// not a protocol violation, so there is nothing to answer.
     fn begin_client_move(&mut self, id: WindowId) {
         if !self.client_grab_requests_allowed() {
             tracing::debug!(
@@ -8124,17 +8149,9 @@ impl State {
             );
             return;
         }
-        if !self.pointer_pressed {
-            return;
-        }
-        let Some(rt) = self.wayland.runtime() else {
+        let Some(pointer) = self.pressed_for_grab(id) else {
             return;
         };
-        let (px, py) = rt.pointer_position();
-        let pointer = (px as i32, py as i32);
-        if self.window_at_point(pointer) != Some(id) {
-            return;
-        }
         let w = self.window_manager.get(id).filter(|w| !w.fullscreen);
         let Some(geo) = w.map(|w| w.geometry) else {
             return;
@@ -8173,7 +8190,7 @@ impl State {
             return;
         }
 
-        let ssd = crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, false);
+        let ssd = crate::decoration::has_ssd(w.has_own_bar, false);
         let content = crate::decoration::content_rect(w.geometry, ssd);
         if (drawn.width, drawn.height) == (content.width, content.height) {
             return;
@@ -8247,11 +8264,6 @@ impl State {
     /// maps the client's `wlr::Edges` onto `input::ResizeEdges`
     /// ([`resize_edges_from_wlr`]) and begins the existing `ResizeMachine`
     /// grab.
-    ///
-    /// Finding 6, testing: same untested-success-path limitation as
-    /// `begin_client_move` -- see its doc. `resize_edges_from_wlr` is
-    /// exactly the part of this method that stays testable without a live
-    /// pointer.
     fn begin_client_resize(&mut self, id: WindowId, edges: wlr::Edges) {
         if !self.client_grab_requests_allowed() {
             tracing::debug!(
@@ -8260,17 +8272,9 @@ impl State {
             );
             return;
         }
-        if !self.pointer_pressed {
-            return;
-        }
-        let Some(rt) = self.wayland.runtime() else {
+        let Some(pointer) = self.pressed_for_grab(id) else {
             return;
         };
-        let (px, py) = rt.pointer_position();
-        let pointer = (px as i32, py as i32);
-        if self.window_at_point(pointer) != Some(id) {
-            return;
-        }
         let w = self.window_manager.get(id);
         if w.is_some_and(|w| !w.fullscreen && !w.maximized) {
             self.begin_resize(id, resize_edges_from_wlr(edges), pointer);
@@ -8425,17 +8429,10 @@ impl State {
         // It has its place since it was created, below those that were since.
         self.raise(id);
         self.keep_back_behind_lock(id, previous);
-        // Any decoration preference this client stated before it had a model
-        // row (the normal ordering -- see `pending_decorations`) lands now.
-        // The client itself was already answered at `initial_commit`, with
-        // this same preference and the app-id both in hand (L1), so there is
-        // nothing to re-negotiate here -- only the model to bring in line
-        // with what the client was told.
-        let requested = self.pending_decorations.remove(&toplevel).flatten();
-        if requested.is_some() {
-            self.window_manager
-                .set_client_decorations_requested(id, requested);
-        }
+        // What its client said of the title bar before there was a window, and was answered at
+        // `initial_commit`. One that said nothing sees to it itself.
+        self.window_manager
+            .set_has_own_bar(id, self.has_own_bar(toplevel));
         // Explicit sync of the new window first (re-review minor 2):
         // `sync_focus_change` also reaches it today, but only because
         // `add_window` autofocuses onto the active workspace.
@@ -8459,13 +8456,57 @@ impl State {
         }
     }
 
-    /// The decoration preference of a toplevel that is not mapped: parked if
-    /// it never was, its window's if it was.
-    fn opening_decorations(&self, key: crate::wayland::ToplevelKey) -> Option<bool> {
-        match self.wayland.window_for(key) {
-            Some(id) => self.window_manager.get(id)?.client_decorations_requested,
-            None => self.pending_decorations.get(&key).copied().flatten(),
+    /// Whether the client of a toplevel, mapped or not, sees to the title bar. That is so also
+    /// where it says nothing: one that knows of others' title bars asks for them.
+    fn has_own_bar(&self, key: crate::wayland::ToplevelKey) -> bool {
+        self.own_bars.get(&key).copied().unwrap_or(true)
+    }
+
+    /// Whether the client sees to the title bar of `key` from now on.
+    fn set_has_own_bar(&mut self, key: crate::wayland::ToplevelKey, has_own_bar: bool) {
+        self.own_bars.insert(key, has_own_bar);
+        if let Some(window) = self.wayland.window_for(key) {
+            self.window_manager.set_has_own_bar(window, has_own_bar);
         }
+    }
+
+    /// Tell the client of `key` who sees to the title bar, if it asked. Not that nobody does while
+    /// it is fullscreen: it is not told again when it no longer is.
+    fn answer_decoration(&self, key: crate::wayland::ToplevelKey) {
+        self.wayland
+            .set_decoration_mode(key, self.decoration_answer(key));
+    }
+
+    /// What [`Self::answer_decoration`] tells the client of `key`.
+    fn decoration_answer(&self, key: crate::wayland::ToplevelKey) -> wlr::DecorationMode {
+        if self.has_own_bar(key) {
+            wlr::DecorationMode::ClientSide
+        } else {
+            wlr::DecorationMode::ServerSide
+        }
+    }
+
+    /// Have a client that is to map get our title bar if it has the object to speak of one and
+    /// never did: it leaves that to us. Nobody tells of that.
+    fn note_open_decoration(&mut self, key: crate::wayland::ToplevelKey) {
+        let ours = wlr::DecorationMode::ServerSide;
+        if !self.own_bars.contains_key(&key) && self.wayland.has_decoration(key, ours) {
+            self.set_has_own_bar(key, false);
+        }
+    }
+
+    /// Take the title bar from a client that no longer wants to talk about it, as Qt does for a
+    /// window that becomes frameless. Nobody tells of that. Returns whether it had ours.
+    fn note_lost_decoration(&mut self, key: crate::wayland::ToplevelKey) -> bool {
+        let answer = self.decoration_answer(key);
+        if !self.own_bars.contains_key(&key) || self.wayland.has_decoration(key, answer) {
+            return false;
+        }
+        let had_ours = !self.has_own_bar(key);
+        self.set_has_own_bar(key, true);
+        // What it says from here on is the first word again.
+        self.own_bars.remove(&key);
+        had_ours
     }
 
     /// Stage the size and state `toplevel` will have once `mapped` has run, so
@@ -8509,11 +8550,7 @@ impl State {
                 )
             }
         };
-        let opening = Opening {
-            frame,
-            app_id: toplevel.app_id().unwrap_or_default(),
-            fullscreen,
-        };
+        let opening = Opening { frame, fullscreen };
         self.stage_opening_size(key, &opening);
         if let Some(runtime) = self.wayland.runtime() {
             runtime.set_toplevel_maximized(toplevel.id(), maximized);
@@ -8525,8 +8562,7 @@ impl State {
     /// Stage the size of what `opening` leaves for the content, which is less
     /// under a title bar.
     fn stage_opening_size(&self, key: crate::wayland::ToplevelKey, opening: &Opening) {
-        let requested = self.opening_decorations(key);
-        let ssd = crate::decoration::has_ssd(&opening.app_id, requested, opening.fullscreen);
+        let ssd = crate::decoration::has_ssd(self.has_own_bar(key), opening.fullscreen);
         let content = crate::decoration::content_rect(opening.frame, ssd);
         if let Some(runtime) = self.wayland.runtime() {
             runtime.set_toplevel_size(key.0, content.width, content.height);
@@ -8557,7 +8593,7 @@ impl State {
         // Before the early return: a toplevel that dies without ever
         // mapping still had a decoration preference parked for it, and
         // nothing else would ever come to collect it.
-        self.pending_decorations.remove(&toplevel);
+        self.own_bars.remove(&toplevel);
         self.opening.remove(&toplevel);
         let Some(id) = self.wayland.window_for(toplevel) else {
             return;
@@ -8587,6 +8623,16 @@ impl State {
             self.sync_window_to_scene(id);
             self.emit_pending();
         }
+    }
+
+    /// The window that is hit at `(x, y)`. A client that draws its own shadow has edges to take in
+    /// it, outside its frame, and what is below them is not to notice. Where the scene has no
+    /// window the model knows best: see [`Self::window_at_point`].
+    fn window_hit(&self, x: f64, y: f64) -> Option<WindowId> {
+        let hit = self.wayland.runtime().and_then(|rt| rt.toplevel_at(x, y));
+        let hit = hit.map(|(id, _, _)| crate::wayland::ToplevelKey::new(id));
+        hit.and_then(|key| self.wayland.window_for(key))
+            .or_else(|| self.window_at_point((x as i32, y as i32)))
     }
 
     /// The topmost model window at `point` (frame space), or `None`.
@@ -9704,27 +9750,14 @@ impl wlr::ToplevelHandler for State {
         // xdg-shell requires a configure here; `stage_opening` has what is in
         // it.
         let key = crate::wayland::ToplevelKey::new(toplevel.id());
-        let app_id = toplevel.app_id().unwrap_or_default();
-        // Review finding L1: this is also the first -- and only -- moment
-        // before the client's first frame at which both halves of the
-        // decoration answer are known: the app-id (from `toplevel`) and any
-        // preference the client stated on its decoration object (parked in
-        // `pending_decorations`, since `set_mode` precedes this commit).
-        // Answering here rather than from `request_decoration_mode` is what
-        // makes the client's *first* decoration configure the correct one:
-        // an earlier `set_decoration_mode` is staged rather than sent, and
-        // staging is last-write-wins, so this overwrites the provisional
-        // answer instead of adding a second configure after it.
-        let requested = self.opening_decorations(key);
-        let ssd = crate::decoration::has_ssd(&app_id, requested, false);
-        self.wayland.set_decoration_mode(
-            key,
-            if ssd {
-                wlr::DecorationMode::ServerSide
-            } else {
-                wlr::DecorationMode::ClientSide
-            },
-        );
+        self.note_open_decoration(key);
+        self.note_lost_decoration(key);
+        self.answer_decoration(key);
+        if let Some(runtime) = self.wayland.runtime() {
+            // What a client can ask for in its own title bar. Of the rest we do not hear.
+            let can = wlr::WmCapabilities::MAXIMIZE | wlr::WmCapabilities::FULLSCREEN;
+            runtime.set_toplevel_wm_capabilities(toplevel.id(), can);
+        }
         self.stage_opening(toplevel);
     }
 
@@ -9732,6 +9765,8 @@ impl wlr::ToplevelHandler for State {
         let id = toplevel.id();
         let key = crate::wayland::ToplevelKey::new(id);
         self.opening.remove(&key);
+        self.note_open_decoration(key);
+        self.note_lost_decoration(key);
         if let Some(window_id) = self.wayland.window_for(key) {
             // Remapped after an unmap: the model row survived, so this is a
             // visibility change rather than a new window. Task 14: the
@@ -9884,10 +9919,7 @@ impl wlr::ToplevelHandler for State {
     /// `compositor/tests/compat_protocols.rs`), which drives this handler
     /// from a real client holding a real implicit pointer grab. Deleting the
     /// gate there turns it red. The
-    /// `client_grab_requests_allowed`-only unit test could not: with no
-    /// runtime attached, `begin_client_move` returns at its
-    /// `pointer_pressed`/`runtime()`/`window_at_point` guards long before
-    /// `focus`, so a unit test cannot tell a refusal from those.
+    /// `client_grab_requests_allowed`-only unit test could not.
     fn request_move(&mut self, id: wlr::ToplevelId) {
         let key = crate::wayland::ToplevelKey::new(id);
         let Some(window_id) = self.wayland.window_for(key) else {
@@ -9924,6 +9956,10 @@ impl wlr::ToplevelHandler for State {
             return;
         };
         self.note_size_limits(window_id, toplevel.state());
+        if self.note_lost_decoration(key) {
+            self.sync_window_to_scene(window_id);
+            self.emit_pending();
+        }
         if toplevel.configure_pending() {
             return;
         }
@@ -9947,74 +9983,19 @@ impl wlr::ToplevelHandler for State {
         self.begin_client_resize(window_id, edges);
     }
 
-    /// xdg-decoration negotiation, both halves in one place: record what the
-    /// client asked for in the model, then answer with what this compositor
-    /// is actually going to do.
+    /// A client says who is to see to its title bar, before it maps or at any time after. It has
+    /// what it asks for, and one that leaves it to us has ours.
     ///
-    /// The answer is `decoration::has_ssd`, not an echo of the preference:
-    /// that predicate is already the single definition of "do we draw a
-    /// title bar for this window" (`sync_window_to_scene`, `content_rect`,
-    /// the hit-test), so routing the reply through it is what keeps the
-    /// client's belief and the compositor's own drawing from ever
-    /// disagreeing. A client asking for client-side decorations gets them
-    /// (`is_csd` honors an explicit request); a client asking for
-    /// server-side, or stating no preference at all, gets our band.
-    ///
-    /// A toplevel with no model window yet -- the normal case, since a
-    /// decoration is created before the initial commit and `mapped` has not
-    /// run -- has its preference parked in `pending_decorations` and is
-    /// still answered here, because a request must never be left unanswered
-    /// (the dispatch layer would otherwise impose its own blanket
-    /// server-side default). Before the initial commit that answer is made
-    /// from the preference alone: there is no app-id to read from a bare
-    /// `ToplevelId`. It is only provisional, and it is *staged* rather than
-    /// sent while the surface is uninitialized, so `initial_commit` -- which
-    /// has both the app-id and the parked preference -- overwrites it before
-    /// anything reaches the client (review finding L1). After it, `opening`
-    /// has the app-id, and the size goes with the answer.
+    /// Before the initial commit the answer is only staged: `initial_commit` gives it.
     fn request_decoration_mode(
         &mut self,
         id: wlr::ToplevelId,
         preference: Option<wlr::DecorationMode>,
     ) {
-        // `client_decorations_requested` is the model's own spelling of the
-        // same three-valued answer: "the client wants to draw them itself",
-        // "the client wants the server to", "the client did not say".
-        let requested = match preference {
-            Some(wlr::DecorationMode::ClientSide) => Some(true),
-            Some(wlr::DecorationMode::ServerSide) => Some(false),
-            None => None,
-        };
         let key = crate::wayland::ToplevelKey::new(id);
         let window = self.wayland.window_for(key);
-        let app_id = match window.and_then(|w| self.window_manager.get(w)) {
-            Some(w) => w.app_id.clone(),
-            None => self
-                .opening
-                .get(&key)
-                .map(|opening| opening.app_id.clone())
-                .unwrap_or_default(),
-        };
-        match window {
-            Some(window) => {
-                self.window_manager
-                    .set_client_decorations_requested(window, requested);
-            }
-            None => {
-                self.pending_decorations.insert(key, requested);
-            }
-        }
-
-        // Whether it is fullscreen is left out, as in `initial_commit`: nobody
-        // draws a title bar then, and the client is not asked again when it no
-        // longer is.
-        let ssd = crate::decoration::has_ssd(&app_id, requested, false);
-        let mode = if ssd {
-            wlr::DecorationMode::ServerSide
-        } else {
-            wlr::DecorationMode::ClientSide
-        };
-        self.wayland.set_decoration_mode(key, mode);
+        self.set_has_own_bar(key, preference == Some(wlr::DecorationMode::ClientSide));
+        self.answer_decoration(key);
         // Its first frame has a title bar over it, or none, by this answer.
         if let Some(opening) = self.opening.get(&key) {
             self.stage_opening_size(key, opening);
@@ -10467,8 +10448,7 @@ impl wlr::ToplevelHandler for State {
             .class()
             .or_else(|| surface.instance())
             .unwrap_or_default();
-        // `app_id` drives `decoration::has_ssd`, so a class change can flip a
-        // window between decorated and undecorated; resync when it actually
+        // The title bar has the icon that goes with it; resync when it actually
         // changed (`set_app_id` returns `None` on a no-op, and emits nothing —
         // the contract has no `app_id` update field, but a snapshot reads the
         // model fresh).
@@ -10520,8 +10500,7 @@ impl wlr::ToplevelHandler for State {
         let Some(w) = self.window_manager.get(window_id) else {
             return;
         };
-        let ssd =
-            crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, w.fullscreen);
+        let ssd = crate::decoration::has_ssd(w.has_own_bar, w.fullscreen);
         // A maximized/fullscreen window's geometry is WM-owned; ignore a
         // client's attempt to move out of it, matching how xdg toplevels are
         // pinned in those states.
@@ -11182,7 +11161,7 @@ impl wlr::SeatHandler for State {
         self.show_grip(there);
         // The title bar below an edge has no button to press there.
         let is_on_edge = there.or(self.grip).is_some();
-        let over = self.window_at_point(pointer).filter(|_| !is_on_edge);
+        let over = self.window_hit(x, y).filter(|_| !is_on_edge);
         self.handle_pointer_motion_with_hit(pointer, over);
         self.emit_pending();
     }
@@ -11228,6 +11207,12 @@ impl wlr::SeatHandler for State {
         }
         if button == BTN_LEFT {
             self.pointer_pressed = pressed;
+            let on = match self.press_above_windows(x, y) {
+                Some(on) => on,
+                None => self.window_hit(x, y),
+            };
+            let on = on.filter(|_| pressed);
+            self.pressed_on = on.map(|id| (id, (x as i32, y as i32)));
         }
         self.quit_was_kept = false;
         self.tapping = None;
@@ -11281,7 +11266,7 @@ impl wlr::SeatHandler for State {
                         }
                         Some(None) => return,
                         None => {
-                            let Some(id) = self.window_at_point(pointer) else {
+                            let Some(id) = self.window_hit(x, y) else {
                                 return;
                             };
                             self.handle_pointer(PointerEvent::Press { id, pointer });
@@ -11857,6 +11842,18 @@ mod tests {
         height: 400,
     };
 
+    /// A client that leaves the title bar to us maps a window.
+    fn map_with_our_bar(
+        state: &mut State,
+        key: crate::wayland::ToplevelKey,
+        app_id: &str,
+        title: &str,
+        pid: u32,
+    ) {
+        wlr::ToplevelHandler::request_decoration_mode(state, key.0, None);
+        state.new_toplevel(key, app_id, title, pid);
+    }
+
     #[test]
     fn state_emits_pending_events_on_channel() {
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -11963,7 +11960,7 @@ mod tests {
     }
 
     #[test]
-    fn decoration_action_for_ignores_csd_and_still_returns_close() {
+    fn decoration_action_for_returns_none_where_the_client_has_its_own_bar() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         let id = state
@@ -11982,10 +11979,7 @@ mod tests {
             )
             .unwrap();
         state.window_manager.focus(id).unwrap();
-        state
-            .window_manager
-            .set_client_decorations_requested(id, Some(true))
-            .unwrap();
+        state.window_manager.set_has_own_bar(id, true).unwrap();
         let geo = Rectangle {
             x: 100,
             y: 100,
@@ -11993,12 +11987,28 @@ mod tests {
             height: 400,
         };
         let close_pt = (geo.x + geo.width - 5, geo.y + 5);
-        // Should work even though client requested decorations (decoration_action_for doesn't filter by CSD)
-        // CSD filtering happens at rendering time in draw_frame
+        assert_eq!(state.decoration_action_for(id, close_pt), None);
+        state.window_manager.set_has_own_bar(id, false).unwrap();
         assert_eq!(
             state.decoration_action_for(id, close_pt),
-            Some(crate::decoration::DecorationAction::Close)
+            Some(crate::decoration::DecorationAction::Close),
+            "control"
         );
+    }
+
+    /// The edges of a window that fills one output would be on the next one.
+    // Mutation checks: leave out either.
+    #[test]
+    fn a_window_that_fills_the_screen_has_no_free_edges() {
+        let (mut state, _rx) = state_with_output(1000, 800);
+        let id = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
+        let none = input::ResizeEdges::default();
+        assert_ne!(state.free_edges(id), none, "control");
+        state.set_fullscreen_target(id, true).unwrap();
+        assert_eq!(state.free_edges(id), none, "fullscreen");
+        state.set_fullscreen_target(id, false).unwrap();
+        state.set_maximized_target(id, true).unwrap();
+        assert_eq!(state.free_edges(id), none, "maximized");
     }
 
     #[test]
@@ -12438,7 +12448,7 @@ mod tests {
     fn reload_rethemes_surviving_windows_and_recolors_background() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(icedtea_registry_schema::default_config(), tx);
-        // "app" is not GTK-style, so `decoration::has_ssd` gives it a
+        // It has no client to draw one, so `decoration::has_ssd` gives it a
         // server-side title bar -- `sync_window_to_scene` only rasterizes a
         // title for a decorated, visible window.
         let id = state.window_manager.add_window(
@@ -12951,8 +12961,14 @@ mod tests {
                 let case = format!("{name}, resizes: {resizes}");
                 let (mut state, _rx) = state_with_output(1000, 800);
                 let key = crate::wayland::ToplevelKey::for_test(1);
-                state.new_toplevel(crate::wayland::ToplevelKey::for_test(2), "b", "B", 1);
-                state.new_toplevel(key, "a", "A", 1);
+                map_with_our_bar(
+                    &mut state,
+                    crate::wayland::ToplevelKey::for_test(2),
+                    "b",
+                    "B",
+                    1,
+                );
+                map_with_our_bar(&mut state, key, "a", "A", 1);
                 let id = state.wayland.window_for(key).unwrap();
                 let other = crate::wayland::ToplevelKey::for_test(2);
                 let other = state.wayland.window_for(other).unwrap();
@@ -13024,7 +13040,7 @@ mod tests {
         for resizes in [false, true] {
             let (mut state, _rx) = state_with_output(1000, 800);
             let key = crate::wayland::ToplevelKey::for_test(1);
-            state.new_toplevel(key, "a", "A", 1);
+            map_with_our_bar(&mut state, key, "a", "A", 1);
             let id = state.wayland.window_for(key).unwrap();
             let before = state.window_manager.get(id).unwrap().geometry;
             let pointer = (before.x + 20, before.y + 5);
@@ -13081,7 +13097,7 @@ mod tests {
         for (name, place) in places {
             let (mut state, _rx) = state_with_output(1000, 800);
             let key = crate::wayland::ToplevelKey::for_test(1);
-            state.new_toplevel(key, "a", "A", 1);
+            map_with_our_bar(&mut state, key, "a", "A", 1);
             let id = state.wayland.window_for(key).unwrap();
             let floating = Rectangle {
                 x: 100,
@@ -13226,7 +13242,7 @@ mod tests {
             let acts = [0, 1, 2].map(|i| ACTS[run / ACTS.len().pow(i) % ACTS.len()]);
             let (mut state, _rx) = state_with_output(OUTPUT.width, OUTPUT.height);
             let key = crate::wayland::ToplevelKey::for_test(1);
-            state.new_toplevel(key, "a", "A", 1);
+            map_with_our_bar(&mut state, key, "a", "A", 1);
             let id = state.wayland.window_for(key).unwrap();
             state.window_manager.set_geometry(id, start).unwrap();
             let (mut place, mut floating, mut is_fullscreen) = (Place::Floats, start, false);
@@ -15004,14 +15020,11 @@ mod tests {
         let ssd = state
             .window_manager
             .add_window("org.example.Ssd", "t", 1, geo);
-        let csd = state.window_manager.add_window("org.gtk.Csd", "t", 2, geo);
+        let csd = state.window_manager.add_window("own.bar", "t", 2, geo);
+        state.window_manager.set_has_own_bar(csd, true).unwrap();
 
         let w = state.window_manager.get(ssd).unwrap();
-        assert!(has_ssd(
-            &w.app_id,
-            w.client_decorations_requested,
-            w.fullscreen
-        ));
+        assert!(has_ssd(w.has_own_bar, w.fullscreen));
         assert_eq!(
             content_rect(w.geometry, true),
             Rectangle {
@@ -15023,11 +15036,7 @@ mod tests {
         );
 
         let w = state.window_manager.get(csd).unwrap();
-        assert!(!has_ssd(
-            &w.app_id,
-            w.client_decorations_requested,
-            w.fullscreen
-        ));
+        assert!(!has_ssd(w.has_own_bar, w.fullscreen));
         assert_eq!(
             content_rect(w.geometry, false),
             geo,
@@ -15037,11 +15046,7 @@ mod tests {
         // Fullscreen drops the strip, so the client gets the whole output.
         state.set_fullscreen_target(ssd, true).unwrap();
         let w = state.window_manager.get(ssd).unwrap();
-        assert!(!has_ssd(
-            &w.app_id,
-            w.client_decorations_requested,
-            w.fullscreen
-        ));
+        assert!(!has_ssd(w.has_own_bar, w.fullscreen));
         assert_eq!(content_rect(w.geometry, false), w.geometry);
     }
 
@@ -15393,37 +15398,20 @@ mod tests {
             key.0,
             Some(wlr::DecorationMode::ClientSide),
         );
-        assert_eq!(
-            state
-                .window_manager
-                .get(id)
-                .expect("w")
-                .client_decorations_requested,
-            Some(true)
-        );
+        assert!(state.window_manager.get(id).expect("w").has_own_bar);
 
         wlr::ToplevelHandler::request_decoration_mode(
             &mut state,
             key.0,
             Some(wlr::DecorationMode::ServerSide),
         );
-        assert_eq!(
-            state
-                .window_manager
-                .get(id)
-                .expect("w")
-                .client_decorations_requested,
-            Some(false)
-        );
+        assert!(!state.window_manager.get(id).expect("w").has_own_bar);
 
+        state.window_manager.set_has_own_bar(id, true).unwrap();
         wlr::ToplevelHandler::request_decoration_mode(&mut state, key.0, None);
-        assert_eq!(
-            state
-                .window_manager
-                .get(id)
-                .expect("w")
-                .client_decorations_requested,
-            None
+        assert!(
+            !state.window_manager.get(id).expect("w").has_own_bar,
+            "one that leaves it to us has ours"
         );
     }
 
@@ -15449,17 +15437,12 @@ mod tests {
 
         state.new_toplevel(key, "plain.app", "t", 1);
         let id = state.wayland.window_for(key).expect("bound at map");
-        assert_eq!(
-            state
-                .window_manager
-                .get(id)
-                .expect("w")
-                .client_decorations_requested,
-            Some(true),
+        assert!(
+            state.window_manager.get(id).expect("w").has_own_bar,
             "the pre-map preference must reach the model"
         );
         assert!(
-            !crate::decoration::has_ssd("plain.app", Some(true), false),
+            !crate::decoration::has_ssd(true, false),
             "and must suppress the band"
         );
     }
@@ -15477,10 +15460,10 @@ mod tests {
             key.0,
             Some(wlr::DecorationMode::ClientSide),
         );
-        assert_eq!(state.pending_decorations.len(), 1);
+        assert_eq!(state.own_bars.len(), 1);
         state.forget_toplevel(key);
         assert!(
-            state.pending_decorations.is_empty(),
+            state.own_bars.is_empty(),
             "an unmapped toplevel's preference must not leak"
         );
     }
@@ -16762,7 +16745,7 @@ mod tests {
         let before = state.window_manager.get(snapped).unwrap().geometry;
         assert_eq!(before.width, 400);
         let key = crate::wayland::ToplevelKey::for_test(1);
-        state.new_toplevel(key, "b", "B", 1);
+        map_with_our_bar(&mut state, key, "b", "B", 1);
         let resized = state.wayland.window_for(key).unwrap();
         let geometry = Rectangle {
             x: 1200,
@@ -17040,7 +17023,7 @@ mod tests {
         );
 
         let key = ToplevelKey::for_test(1);
-        state.new_toplevel(key, "app", "t", 1);
+        map_with_our_bar(&mut state, key, "app", "t", 1);
         let id = state.wayland.window_for(key).expect("bound");
         let geo = state.window_manager.get(id).expect("model row").geometry;
 
@@ -18713,7 +18696,7 @@ mod tests {
         for (name, ask, is, leaves) in asks {
             let (mut state, _rx) = state_with_output(1000, 800);
             state.window_manager.add_window("b", "B", 2, DEFAULT_GEO);
-            state.new_toplevel(key, "a", "A", 1);
+            map_with_our_bar(&mut state, key, "a", "A", 1);
             let id = state.wayland.window_for(key).unwrap();
             let sid = wlr::XwaylandSurfaceId::dangling_for_test();
             state.xwayland_windows.insert(sid, id);
@@ -18745,7 +18728,7 @@ mod tests {
             state.config.behavior.raise_on_focus = raises;
             let open = |state: &mut State, n: u64| {
                 let key = crate::wayland::ToplevelKey::for_test(n);
-                state.new_toplevel(key, "a", "A", 1);
+                map_with_our_bar(state, key, "a", "A", 1);
                 state.wayland.window_for(key).unwrap()
             };
             let before = had_one.then(|| open(&mut state, 1));
@@ -18787,7 +18770,7 @@ mod tests {
             state.config.behavior.raise_on_focus = raises;
             let [first, second] = [(1, below), (2, above)].map(|(n, at)| {
                 let key = crate::wayland::ToplevelKey::for_test(n);
-                state.new_toplevel(key, "a", "A", 1);
+                map_with_our_bar(&mut state, key, "a", "A", 1);
                 let id = state.wayland.window_for(key).unwrap();
                 state.window_manager.set_geometry(id, at);
                 id
@@ -18825,7 +18808,7 @@ mod tests {
             state.config.behavior.raise_on_focus = raises;
             let [a, b, c, d] = [1, 2, 3, 4].map(|n| {
                 let key = crate::wayland::ToplevelKey::for_test(n);
-                state.new_toplevel(key, "a", "A", 1);
+                map_with_our_bar(&mut state, key, "a", "A", 1);
                 let id = state.wayland.window_for(key).unwrap();
                 state.raise(id);
                 id
@@ -18872,7 +18855,7 @@ mod tests {
         state.config.behavior.raise_on_focus = false;
         let [below, keyboard, top, hidden] = [1, 2, 3, 4].map(|n| {
             let key = crate::wayland::ToplevelKey::for_test(n);
-            state.new_toplevel(key, "a", "A", 1);
+            map_with_our_bar(&mut state, key, "a", "A", 1);
             state.wayland.window_for(key).unwrap()
         });
         state.window_manager.set_minimized(hidden, true);
@@ -18880,7 +18863,7 @@ mod tests {
         state.session_lock_changed(true);
         let [first, second] = [5, 6].map(|n| {
             let key = crate::wayland::ToplevelKey::for_test(n);
-            state.new_toplevel(key, "a", "A", 1);
+            map_with_our_bar(&mut state, key, "a", "A", 1);
             state.wayland.window_for(key).unwrap()
         });
         state.session_lock_changed(false);
@@ -20276,7 +20259,7 @@ mod tests {
         );
 
         let key = crate::wayland::ToplevelKey::for_test(1);
-        state.new_toplevel(key, "a", "A", 1);
+        map_with_our_bar(&mut state, key, "a", "A", 1);
         let id = state.wayland.window_for(key).expect("bound");
 
         // Focus it on workspace 1 (`move_to_workspace` switches there and
@@ -22571,7 +22554,7 @@ mod tests {
                 height: 570,
             };
         }
-        // "app" is not GTK-style, so `has_ssd` gives it a title bar.
+        // It has no client to draw one, so `has_ssd` gives it a title bar.
         let window = state.window_manager.add_window(
             "app",
             "t",
@@ -22583,7 +22566,7 @@ mod tests {
                 height: 200,
             },
         );
-        let ssd = crate::decoration::has_ssd("app", None, false);
+        let ssd = crate::decoration::has_ssd(false, false);
         assert!(ssd, "this test needs a server-decorated window");
         let content = crate::decoration::content_rect(
             Rectangle {
@@ -22655,7 +22638,7 @@ mod tests {
                 height: 200,
             },
         );
-        let ssd = crate::decoration::has_ssd("app", None, false);
+        let ssd = crate::decoration::has_ssd(false, false);
         let content = crate::decoration::content_rect(
             Rectangle {
                 x: 100,

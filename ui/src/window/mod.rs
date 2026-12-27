@@ -40,6 +40,9 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -755,6 +758,8 @@ pub(crate) struct WindowState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    /// Without it a toplevel has no title bar.
+    decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     /// The layer role's shell global.
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     /// The seat `move`/`resize`/`show_window_menu` and the clipboard use.
@@ -869,6 +874,7 @@ impl WindowState {
             compositor: None,
             shm: None,
             wm_base: None,
+            decoration_manager: None,
             layer_shell: None,
             seat: None,
             pointer: None,
@@ -1471,7 +1477,14 @@ impl Window {
                     .ok_or(SurfaceError::MissingGlobal("xdg_wm_base"))?;
                 let xdg_surface = wm_base.get_xdg_surface(&wl_surface, &qh, SurfaceTarget::Window);
                 let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+                // We draw none ourselves, and who does not ask has none.
+                let decoration = state.decoration_manager.as_ref().map(|manager| {
+                    let decoration = manager.get_toplevel_decoration(&xdg_toplevel, &qh, ());
+                    decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+                    decoration
+                });
                 let toplevel = toplevel::Toplevel {
+                    decoration,
                     wl_surface: wl_surface.clone(),
                     xdg_surface,
                     xdg_toplevel,
@@ -3076,6 +3089,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(6), qh, ())),
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
             "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(5), qh, ())),
+            "zxdg_decoration_manager_v1" => {
+                state.decoration_manager = Some(registry.bind(name, 1, qh, ()));
+            }
             "zwlr_layer_shell_v1" => {
                 state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
             }
@@ -3413,6 +3429,9 @@ pub fn region_rect(rect: &crate::layout::Rect) -> (i32, i32, i32, i32) {
 
 delegate_noop!(WindowState: ignore wl_compositor::WlCompositor);
 delegate_noop!(WindowState: ignore wl_region::WlRegion);
+delegate_noop!(WindowState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+// Nothing is drawn otherwise by the answer.
+delegate_noop!(WindowState: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 delegate_noop!(WindowState: ignore wl_shm::WlShm);
 delegate_noop!(WindowState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WindowState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);

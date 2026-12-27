@@ -1,125 +1,26 @@
 //! Resizing a window that has our title bar, by its edges: a real pointer on a real compositor.
 
+#[path = "support/desk.rs"]
+mod desk;
 #[allow(dead_code)]
 #[path = "support/x11.rs"]
 mod x11;
 
+use desk::*;
 use icedtea_compositor::dbus::DbCommand;
-use icedtea_contract::{Rectangle, WindowId, WindowInfo};
+use icedtea_contract::Rectangle;
 use icedtea_harness::{
-    Compositor, OutputChange, OutputManagerClient, PopupAnchor, PopupGravity, PopupSpec,
-    ScreencopyClient, SessionLockClient, TestClient, VirtualKeyboardClient, VirtualPointerClient,
+    OutputChange, OutputManagerClient, PopupAnchor, PopupGravity, PopupSpec, ScreencopyClient,
+    SessionLockClient, TestClient, VirtualKeyboardClient,
 };
 use x11::*;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
-const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
 const KEY_ESC: u32 = 1;
 const TITLE_BAR: i32 = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
-
-struct Desk {
-    pointer: VirtualPointerClient,
-    comp: Compositor,
-    size: (i32, i32),
-}
-
-impl Desk {
-    fn new() -> Self {
-        let comp = Compositor::spawn();
-        Desk {
-            pointer: VirtualPointerClient::spawn(&comp.socket),
-            size: comp.output_size(),
-            comp,
-        }
-    }
-
-    fn go(&mut self, (x, y): (i32, i32)) {
-        let (width, height) = (self.size.0 as u32, self.size.1 as u32);
-        self.pointer
-            .motion_absolute(f64::from(x), f64::from(y), width, height);
-        self.settle();
-    }
-
-    fn button(&mut self, button: u32, is_down: bool) {
-        self.pointer.button(button, is_down);
-        self.settle();
-    }
-
-    fn settle(&mut self) {
-        self.pointer.frame();
-        self.pointer.pump();
-        self.comp.settle();
-    }
-
-    /// Press the left button there, go on by `by`, and let go.
-    fn drag(&mut self, at: (i32, i32), by: (i32, i32)) {
-        self.go(at);
-        self.button(LEFT, true);
-        self.go((at.0 + by.0, at.1 + by.1));
-        self.button(LEFT, false);
-    }
-
-    fn window(&self, app_id: &str) -> WindowInfo {
-        let windows = self.comp.snapshot().windows;
-        let mut windows = windows.into_iter().filter(|w| w.app_id == app_id);
-        windows.next().expect("no such window")
-    }
-
-    fn frame(&self, app_id: &str) -> Rectangle {
-        self.window(app_id).geometry
-    }
-
-    fn id(&self, app_id: &str) -> WindowId {
-        self.window(app_id).id
-    }
-
-    fn send(&mut self, command: DbCommand) {
-        self.comp.send(command);
-        self.comp.settle();
-    }
-
-    /// Have the top left corner of the window be there, by its title bar.
-    fn place(&mut self, app_id: &str, (x, y): (i32, i32)) {
-        let at = self.frame(app_id);
-        self.drag((at.x + 100, at.y + 10), (x - at.x, y - at.y));
-        let now = self.frame(app_id);
-        assert_eq!((now.x, now.y), (x, y), "it is placed");
-    }
-
-    fn map(&mut self, app_id: &str) -> TestClient {
-        let window = TestClient::map_decorated_toplevel(&self.comp.socket, app_id, app_id);
-        self.comp.settle();
-        window
-    }
-}
-
-fn rectangle(x: i32, y: i32, width: i32, height: i32) -> Rectangle {
-    Rectangle {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
-/// The middle of each side, just outside, and then the corners.
-fn spots(at: Rectangle) -> [((i32, i32), &'static str); 8] {
-    let (right, bottom) = (at.x + at.width, at.y + at.height);
-    let (across, down) = (at.x + at.width / 2, at.y + at.height / 2);
-    [
-        ((across, at.y - 1), "NResize"),
-        ((across, bottom), "SResize"),
-        ((at.x - 1, down), "WResize"),
-        ((right, down), "EResize"),
-        ((at.x - 3, at.y - 3), "NwResize"),
-        ((right + 2, at.y - 3), "NeResize"),
-        ((at.x - 3, bottom + 2), "SwResize"),
-        ((right + 2, bottom + 2), "SeResize"),
-    ]
-}
 
 /// Each side and corner takes the window along by its own edges, and shows so in the cursor from
 /// before it is pressed until it is let go of. The client gets none of it but the new size.
@@ -357,11 +258,10 @@ fn the_bar_wins_over_an_edge() {
     client.detach();
 }
 
-/// A window that fills the screen has no edge to take, nor one that draws its own or is not to be
-/// resized. A snapped one has those that are not the screen's. Nor is there one on a locked
+/// A window that fills the screen has no edge to take, nor one that is not to be resized. A snapped one has those that are not the screen's. Nor is there one on a locked
 /// screen, or where a window was that is gone from there.
-// Mutation checks: leave out each of them; stop looking at one that draws its own; have a snapped window have all edges, or none; take a
-// fixed width for a fixed height; keep the cursor when the window goes.
+// Mutation checks: leave out each of them; have a snapped window have all edges, or none; take a fixed width
+// for a fixed height; keep the cursor when the window goes.
 #[test]
 fn only_an_edge_that_can_move_is_taken() {
     let mut desk = Desk::new();
@@ -472,20 +372,6 @@ fn only_an_edge_that_can_move_is_taken() {
         .wait_event(|e| matches!(e, icedtea_contract::Event::SessionLockChanged(false)));
     desk.send(DbCommand::Minimize(id, true));
 
-    let own = TestClient::map_toplevel(&desk.comp.socket, "org.gtk.Own", "own");
-    desk.settle();
-    assert_eq!(cursors(&mut desk, "org.gtk.Own"), none, "its own edges");
-    // Right beside it is the edge of another one.
-    let at = desk.frame("org.gtk.Own");
-    let right = at.x + at.width;
-    desk.send(DbCommand::Minimize(id, false));
-    desk.send(DbCommand::Focus(id));
-    desk.place("a.app", (right + 4, 150));
-    let own_id = desk.id("org.gtk.Own");
-    desk.send(DbCommand::Focus(own_id));
-    desk.go((right + 2, 250));
-    assert_eq!(desk.comp.cursor_shape(), "WResize", "beside its own edge");
-    own.detach();
     client.detach();
 }
 
