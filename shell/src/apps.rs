@@ -641,10 +641,8 @@ impl Kept {
             // what may still come of that.
             Some(mut own) => {
                 let given_up = own.ours[0].clone();
-                if given_up != USUAL_BUTTONS {
-                    // No call is for those: if they are there again, it is by the user.
-                    own.ours.retain(|one| one != USUAL_BUTTONS);
-                }
+                // If the last call was not for those, and they are there again, it is by the user.
+                own.ours.retain(|one| one != USUAL_BUTTONS);
                 own.may_be(given_up);
                 self.all()?.insert(BUTTONS.to_owned(), own);
                 now.clone()
