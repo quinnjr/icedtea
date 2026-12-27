@@ -10,6 +10,7 @@ Documentation=https://github.com/quinnjr/icedtea
 Requires=icedtea-compositor.service
 Wants=icedtea-registryd.service
 Wants=icedtea-wayland-env.service
+Wants=icedtea-user-dirs.service
 Wants=icedtea-notifications.service
 Wants=icedtea-clipboard.service
 Wants=icedtea-session.service

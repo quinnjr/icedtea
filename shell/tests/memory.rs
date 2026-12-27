@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use icedtea_harness::{Compositor, VirtualKeyboardClient, VirtualPointerClient};
 
 mod support;
-use support::TempDir;
+use support::{TempDir, middle};
 
 /// It ends with the test.
 struct Killed(Child);
@@ -29,22 +29,6 @@ fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// The middle of the node in the last frame of a report.
-fn middle(report: &Path, id: &str) -> Option<(f64, f64)> {
-    let report = std::fs::read_to_string(report).ok()?;
-    let start = report.rfind("frame ")?;
-    let line = report[start..].lines().find_map(|line| {
-        let place = line.strip_prefix("alloc ")?.strip_prefix(id)?;
-        place.strip_prefix(' ')
-    })?;
-    let mut place = line
-        .split_whitespace()
-        .filter_map(|n| n.parse::<f64>().ok());
-    let mut next = || place.next();
-    let (x, y, width, height) = (next()?, next()?, next()?, next()?);
-    Some((x + width / 2.0, y + height / 2.0))
 }
 
 /// What a process has in memory for itself, and how much of that is in the arenas of threads,
@@ -134,11 +118,11 @@ fn what_the_menu_took_is_given_back() {
     std::thread::sleep(Duration::from_secs(2));
     show("at the start");
     let (at_start, ..) = memory(shell.0.id());
-    let start = middle(&report, "start").expect("it is laid out");
     for round in 1..=rounds.unwrap_or(4) {
         let before = frames();
-        let y = f64::from(height) - bar + start.1;
         wait_for("the menu", || {
+            let start = middle(&report, "start")?;
+            let y = f64::from(height) - bar + start.1;
             pointer.motion_absolute(start.0, y, width as u32, height as u32);
             pointer.frame();
             pointer.button(0x110, true);

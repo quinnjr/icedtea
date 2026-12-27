@@ -7,12 +7,13 @@
 
 use std::path::PathBuf;
 
-/// Extract up to `limit` local paths from a `recently-used.xbel`, in
-/// document order (newest first in the real file). Non-`file://` schemes,
-/// malformed escapes and duplicates are dropped.
+/// Extract up to `limit` local paths from a `recently-used.xbel`, from its
+/// end, where GLib adds what is new. Non-`file://` schemes, malformed escapes
+/// and duplicates are dropped.
 pub fn parse_recent(xbel: &str, limit: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for line in xbel.lines() {
+    let mut seen = std::collections::HashSet::new();
+    for line in xbel.lines().rev() {
         if out.len() >= limit {
             break;
         }
@@ -23,14 +24,23 @@ pub fn parse_recent(xbel: &str, limit: usize) -> Vec<PathBuf> {
         let Some(end) = rest.find('"') else {
             continue;
         };
-        let Some(path) = decode_file_uri(&rest[..end]) else {
+        let Some(path) = decode_file_uri(&unescape_xml(&rest[..end])) else {
             continue;
         };
-        if !out.contains(&path) {
+        if seen.insert(path.clone()) {
             out.push(path);
         }
     }
     out
+}
+
+/// The text of an XML attribute, as far as a URI needs it: GLib writes `'` and `&` so, which stay
+/// as they are in a URI.
+fn unescape_xml(text: &str) -> String {
+    let text = text.replace("&apos;", "'").replace("&quot;", "\"");
+    let text = text.replace("&lt;", "<").replace("&gt;", ">");
+    // Last, as what comes of it is text.
+    text.replace("&amp;", "&")
 }
 
 /// Decode a `file://` URI to a local path. `None` for any other scheme, a
@@ -87,19 +97,31 @@ mod tests {
         assert_eq!(
             paths,
             vec![
-                PathBuf::from("/home/u/My Docs/notes.txt"),
                 PathBuf::from("/home/u/a.txt"),
+                PathBuf::from("/home/u/My Docs/notes.txt"),
             ],
             "decoded, deduped, non-file schemes and bad escapes dropped"
         );
     }
 
+    // Mutation check: undo `&amp;` first, or after the URI's own escapes.
+    #[test]
+    fn parse_recent_undoes_the_escapes_of_xml() {
+        let href = "file:///home/u/Tom%20&amp;%20Ann&apos;s%20&amp;lt;%26amp;.txt";
+        assert_eq!(
+            parse_recent(&format!("<bookmark href=\"{href}\"/>"), 10),
+            [PathBuf::from("/home/u/Tom & Ann's &lt;&amp;.txt")]
+        );
+    }
+
+    /// GLib adds at the end.
     #[test]
     fn parse_recent_caps_at_the_limit() {
         let mut xbel = String::new();
         for i in 0..10 {
             xbel.push_str(&format!("<bookmark href=\"file:///tmp/f{i}\"/>\n"));
         }
-        assert_eq!(parse_recent(&xbel, 3).len(), 3);
+        let last = ["/tmp/f9", "/tmp/f8", "/tmp/f7"].map(PathBuf::from);
+        assert_eq!(parse_recent(&xbel, 3), last);
     }
 }

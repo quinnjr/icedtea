@@ -595,6 +595,45 @@ fn power_is_pinned_to_the_bottom_of_the_left_rail() {
     );
 }
 
+/// All there can be in the rail fits, one below the other, and leaves what was there where it was.
+/// There is room to spare for a screen that cuts off the top of the menu: the first to go is the
+/// avatar, then Documents.
+// Mutation check: put the folders below Files, or make a button 60 px high.
+#[test]
+fn the_folders_of_the_user_fit_in_the_rail() {
+    use icedtea_shell::launcher::user_dirs::{Folder, UserDir};
+    let dir = app_dir();
+    let boxes = |dirs: &[UserDir]| {
+        let (mut model, _) = seeded_model(&dir);
+        let folder = |dir: &UserDir| Folder {
+            dir: *dir,
+            name: dir.id().to_string(),
+            path: format!("/{}", dir.id()),
+        };
+        model.folders = dirs.iter().map(folder).collect();
+        let probe = probe(Theme::Dark, model);
+        let rail = border_box_of(&probe, "launcher_rail");
+        let old = [
+            "launcher_rail_files",
+            "launcher_rail_settings",
+            "launcher_power",
+        ];
+        let mut ids = vec!["launcher_user".to_string()];
+        ids.extend(dirs.iter().map(|dir| format!("launcher_rail_{}", dir.id())));
+        ids.extend(old.map(str::to_string));
+        let boxes: Vec<_> = ids.iter().map(|id| border_box_of(&probe, id)).collect();
+        (rail, boxes)
+    };
+    let (_, without) = boxes(&[]);
+    let (rail, with) = boxes(&UserDir::ALL[1..]);
+    assert_eq!(with.len(), 9);
+    assert_eq!(with[6..], without[1..], "they have moved");
+    for pair in with.windows(2) {
+        assert!((pair[1].y - pair[0].bottom()).abs() < 1.0, "{pair:?}");
+    }
+    assert!(with[0].y >= rail.y + 150.0, "{:?} in {rail:?}", with[0]);
+}
+
 #[test]
 fn search_narrows_the_all_apps_list_offscreen() {
     let dir = app_dir();
