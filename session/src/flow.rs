@@ -667,8 +667,8 @@ impl LockFlow {
         }
     }
 
-    /// The locker of `tried` does not lock, or `cannot_unlock` and so has not. Returns whether the user was told, which they
-    /// are not if there is another by now that was not tried yet.
+    /// The locker of `tried` does not lock, perhaps as it `cannot_unlock`. Returns whether the user
+    /// was told: not if there is another by now.
     fn does_not_lock(&self, tried: Power, cannot_unlock: bool) -> bool {
         let now = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let is_told = is_same_locker(&Ok(undamaged(tried)), &now);

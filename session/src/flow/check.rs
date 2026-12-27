@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use icedtea_registry_schema::power::NO_ANSWER;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 
@@ -76,7 +77,8 @@ impl LockFlow {
         (matters && self.can_lock(&policy)).then(|| program.to_string())
     }
 
-    fn says_that_it_works(&self, program: &str, patience: Duration) -> bool {
+    /// `None` if it has not said in time.
+    fn says_that_it_works(&self, program: &str, patience: Duration) -> Option<bool> {
         // As it is started to lock: the word may have something for the shell in it.
         let mut shell = Command::new(self.locker_shell());
         shell.arg("-c").arg(format!("exec {program} --check"));
@@ -93,18 +95,28 @@ impl LockFlow {
                 Ok(child) => child,
                 Err(err) => {
                     tracing::error!(%err, program, "cannot check the lock screen");
-                    return false;
+                    return Some(false);
                 }
             };
             self.state().check = Some(child.id());
             child
         };
-        let mut works = true;
+        let mut works = None;
         let mut is_gone = is_gone_within(child.id(), patience).unwrap_or(false);
         if is_gone {
-            works = child.wait().is_ok_and(|status| status.success());
-        } else {
-            tracing::warn!(program, "checking the lock screen takes too long");
+            let status = child.wait().ok();
+            works = match status.and_then(|status| status.code()) {
+                Some(code) if code == i32::from(NO_ANSWER) => None,
+                code => Some(code == Some(0)),
+            };
+        }
+        if works.is_none() && !self.is_known_broken() {
+            tracing::warn!(
+                program,
+                "the lock screen does not say in time whether it could unlock"
+            );
+        }
+        if !is_gone {
             let _ = child.kill();
             is_gone =
                 is_gone_within(child.id(), KILL_GRACE).unwrap_or(false) && child.wait().is_ok();
@@ -115,7 +127,11 @@ impl LockFlow {
         works
     }
 
-    fn learn_whether_it_works(&self, program: &str, works: bool) {
+    /// If it has not said, all stays as it is.
+    fn learn_whether_it_works(&self, program: &str, works: Option<bool>) {
+        let Some(works) = works else {
+            return;
+        };
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let is_it = policy
             .as_ref()
@@ -184,11 +200,13 @@ mod tests {
     fn the_user_hears_of_a_locker_that_says_no() {
         let directory = tempfile::tempdir().expect("a directory");
         let long = Duration::from_secs(20);
+        let no_answer = format!("exit {NO_ANSWER}");
         for (script, patience, trouble) in [
             ("[ \"$*\" = --check ]", long, None),
             ("exit 1", long, Some(Trouble::LockerBroken)),
             ("kill -9 $$", long, Some(Trouble::LockerBroken)),
             ("exec sleep 60", Duration::from_millis(100), None),
+            (&no_answer, long, None),
         ] {
             let (flow, told) = flow(directory.path(), script);
             flow.check_now(patience);
@@ -209,12 +227,12 @@ mod tests {
         let directory = tempfile::tempdir().expect("a directory");
         let (flow, told) = flow(directory.path(), "exit 1");
         let now = || *told.lock().unwrap();
-        flow.learn_whether_it_works("another", false);
+        flow.learn_whether_it_works("another", Some(false));
         assert_eq!(now(), None);
         flow.check_now(PATIENCE);
         assert_eq!(now(), Some(Trouble::LockerBroken));
         let program = flow.own_locker().expect("its own");
-        flow.learn_whether_it_works(&program, true);
+        flow.learn_whether_it_works(&program, Some(true));
         assert_eq!(now(), None);
         flow.check_now(PATIENCE);
         assert_eq!(now(), Some(Trouble::LockerBroken));
@@ -228,7 +246,7 @@ mod tests {
     }
 
     /// What the notice says to do ends it: to lock no more by itself, or to repair it.
-    // Mutation checks: keep it; look at one that is not to lock by itself.
+    // Mutation checks: keep it; look at one that is not to lock by itself; take no answer for a yes.
     #[test]
     fn the_notice_goes_with_what_it_advises() {
         let directory = tempfile::tempdir().expect("a directory");
@@ -257,6 +275,14 @@ mod tests {
         flow.set_policy(policy(None, true));
         flow.check_now(PATIENCE);
         assert_eq!(now(), Some(Trouble::LockerBroken));
+        for (script, patience) in [
+            ("exec sleep 60".to_string(), Duration::from_millis(100)),
+            (format!("exit {NO_ANSWER}"), PATIENCE),
+        ] {
+            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("write");
+            flow.check_now(patience);
+            assert_eq!(now(), Some(Trouble::LockerBroken), "{script}: nobody knows");
+        }
         std::fs::write(&program, "#!/bin/sh\n").expect("write");
         flow.check_now(PATIENCE);
         assert_eq!(now(), None, "it is repaired");

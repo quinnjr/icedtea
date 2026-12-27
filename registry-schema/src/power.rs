@@ -24,6 +24,8 @@ pub const OWN_LOCKER: &str = "icedtea-locker";
 /// Its status when it has not locked, as PAM could not say yes to anyone. Another try would end the
 /// same.
 pub const CANNOT_UNLOCK: u8 = 3;
+/// That of its `--check` when PAM has not answered in time, so that nothing is known.
+pub const NO_ANSWER: u8 = 4;
 /// Where PAM has the services of programs: those that the administrator has written, and those of
 /// the packages.
 pub const PAM_DIRECTORIES: [&str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"];

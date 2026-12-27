@@ -20,7 +20,7 @@ use icedtea_harness::{
 };
 use icedtea_locker::{LOCKED, Setup};
 use icedtea_registry::Value;
-use icedtea_registry_schema::power::CANNOT_UNLOCK;
+use icedtea_registry_schema::power::{CANNOT_UNLOCK, NO_ANSWER};
 use libtest_mimic::{Arguments, Trial};
 use rustix::process::{Resource, Rlimit, setrlimit};
 use rustix::thread::{
@@ -719,6 +719,7 @@ fn nobody_locks_what_nobody_can_unlock() {
     // One that does not answer.
     std::fs::remove_file(session.service()).expect("remove");
     assert!(status_of(Command::new("mkfifo").arg(session.service())).success());
+    assert_eq!(check(|_| {}), Some(i32::from(NO_ANSWER)));
     let mut user = User::new(&socket);
     let locker = session.locker("locker", false);
     session.wait_until_shown();

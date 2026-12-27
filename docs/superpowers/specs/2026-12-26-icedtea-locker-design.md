@@ -407,7 +407,10 @@ switch to. Two people at one computer log out, or use another VT.
   `icedtea-locker --check` (step 1), and tells the user *then* that this session cannot be
   locked and why, and not when they close the lid. If the file is there and has an error,
   the compositor still locks before sleep, so the notice says what follows and what helps:
-  to repair the lock screen or its file, or to turn off locking before sleep to get in after one. A check that takes more than 10 s has not said no.
+  to repair the lock screen or its file, or to turn off locking before sleep to get in after one.
+  A check has three results: yes (0), no, and no answer. That is if PAM has not answered within
+  the 1 s of step 1, for which it exits with 4 (`power::NO_ANSWER`), or if the check itself takes
+  more than 10 s. No answer neither begins a notice nor ends one.
   Who is locked neither before sleep nor when idle is not told at the start, but when they ask for
   a lock. While one of these notices stands, the daemon looks again every 30 s, so that it goes
   once that is repaired. Otherwise it does not wake up for this.

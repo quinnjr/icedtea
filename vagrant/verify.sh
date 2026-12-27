@@ -253,7 +253,7 @@ ssh_user 'registry get-stored /org/icedtea/power/locker_command >/dev/null' \
 
 # The lock screen could unlock: it is there, and so is its service of PAM.
 ssh_user 'icedtea-locker --check' \
-  || fail "the lock screen could not check a password: this session cannot be unlocked"
+  || fail "the lock screen does not say that it could check a password: this session may not be unlocked again"
 
 # What other programs hear of light and dark: the real portal answers with what our shell says,
 # which it only finds by XDG_CURRENT_DESKTOP and the files of session/launch/portal.
