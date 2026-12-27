@@ -3536,33 +3536,24 @@ fn write_probe_report(
     last: &mut Vec<String>,
     frame: &mut u64,
 ) {
-    use std::io::Write;
-
     if lines.is_empty() || lines == last.as_slice() {
         return;
     }
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
-        tracing::warn!(
-            ?path,
-            "could not open the probe report; skipping this frame's lines"
-        );
-        return;
-    };
-    // In one piece: a test that reads along would take a half for the whole.
     let batch = format!("frame {frame}\n{}\n", lines.join("\n"));
     // The dedup cache is committed only once the lines are really on disk: it
     // used to be updated before the fallible open, so a report that could not
     // be opened (a directory removed under it, a full disk) silently dropped
     // that state forever — the next differing batch was compared against
     // lines nobody ever wrote.
-    if file.write_all(batch.as_bytes()).is_ok() {
-        last.clear();
-        last.extend_from_slice(lines);
-        *frame += 1;
+    match crate::report::append(path, &batch) {
+        Ok(()) => {
+            last.clear();
+            last.extend_from_slice(lines);
+            *frame += 1;
+        }
+        Err(err) => {
+            tracing::warn!(?path, %err, "could not write the probe report; skipping this frame's lines");
+        }
     }
 }
 

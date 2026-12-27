@@ -32,6 +32,7 @@ use icedtea_shell::style;
 use icedtea_ui::gallery::Theme;
 use icedtea_ui::icons::desktop::AppIcons;
 use icedtea_ui::icons::helper::{Helper, install};
+use icedtea_ui::report;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::{App, Inbox, InboxSender};
 
@@ -254,7 +255,7 @@ pub struct Panel {
     pointer: VirtualPointerClient,
     screencopy: ScreencopyClient,
     report: PathBuf,
-    /// The open popover's own probe lines, truncate-written beside `report`
+    /// The open popover's own probe lines, written anew each time beside `report`
     /// (see `panel::write_popup_report` for why it is a separate, current-state
     /// file rather than an append to `report`).
     popup_report: PathBuf,
@@ -508,13 +509,13 @@ impl Panel {
     /// popover's `popup <label> <x> <y>` lines.
     ///
     /// The window's `probe`/`alloc` lines are append-only across frames (see
-    /// `wait_for`); the popover's lines are the *current* state of a separate,
-    /// truncate-written file (`panel::write_popup_report`), so a dismissal or
+    /// `wait_for`); the popover's lines are the *current* state of a separate
+    /// file that is written anew (`panel::write_popup_report`), so a dismissal or
     /// a replacement shows up as those `popup ` lines simply being gone — the
     /// current-state semantics the gate reads with a whole-report scan.
     #[must_use]
     pub fn report(&self) -> Vec<String> {
-        let mut lines: Vec<String> = std::fs::read_to_string(&self.report)
+        let mut lines: Vec<String> = report::read(&self.report)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -526,7 +527,7 @@ impl Panel {
     /// The open popover's current probe lines, or empty when it is closed.
     #[must_use]
     pub fn popup_report(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.popup_report)
+        report::read(&self.popup_report)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -1064,14 +1065,11 @@ pub fn clip_entry(id: u64, preview: &str) -> ClipEntry {
     }
 }
 
-/// The nodes of the last frame in a report, each with its middle. The report grows line by line
-/// while it is read, so there may be only the first ones: look for the last one that is needed.
+/// The nodes of the last frame in a report, each with its middle.
 #[must_use]
 pub fn nodes(report: &Path) -> Vec<(String, (f64, f64))> {
-    let report = std::fs::read_to_string(report).unwrap_or_default();
-    // Not of a line that has only begun.
-    let whole = report.rfind('\n').map_or("", |end| &report[..end]);
-    let last = whole.rfind("frame ").map_or("", |start| &whole[start..]);
+    let report = report::read(report).unwrap_or_default();
+    let last = report.rfind("frame ").map_or("", |start| &report[start..]);
     let node = |line: &str| {
         let mut words = line.strip_prefix("alloc ")?.split_whitespace();
         let id = words.next()?.to_string();
