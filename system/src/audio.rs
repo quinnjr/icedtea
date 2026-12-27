@@ -145,9 +145,13 @@ pub async fn run(door: &Door<AudioState, Command>, longest: Duration) {
             or(or(watch.change(), over), or(hint, door.closed())).await;
             continue;
         }
+        // Also what no watch tells of, such as another directory in place of this one.
         let renewed = || async {
             while look() == last {
-                watch.change().await;
+                or(watch.change(), async {
+                    Timer::after(longest).await;
+                })
+                .await;
             }
         };
         if !pause.is_zero() {

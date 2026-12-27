@@ -101,10 +101,11 @@ codec, and nothing that came later is needed.
   also where a link leads). The next pauses go by how it ended. A server that had told
   all: 3 s at most, as it may crash or be started again. One that turns us away: they
   grow fourfold, up to 5 min. A socket at which nobody listens: 4 s, then 5 min, as
-  whoever comes to listen makes a new one. So whatever the watch misses is found within
-  5 min. Where the server says nothing, because systemd holds the socket of one that is
-  stopped, we stay in the queue until it does, with no clock at all.
-- Between those tries nothing wakes us, with two exceptions: while there is no directory
+  whoever comes to listen makes a new one. Where the server says nothing, because
+  systemd holds the socket of one that is stopped, we stay in the queue until it does, and
+  only look every 5 min whether the socket is another one by now. So whatever the watch
+  misses is found within 5 min, everywhere.
+- Between those tries and looks nothing wakes us, with two exceptions: while there is no directory
   `pulse/`, or no socket of PipeWire itself, the runtime directory is watched for it, and
   each file that anybody makes there wakes us for a moment.
 - Volume is in percent of the protocol's 100 %, by the loudest channel, as

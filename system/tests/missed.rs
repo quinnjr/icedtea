@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::time::Duration;
@@ -13,8 +14,9 @@ use support::client::Audio;
 use support::sound::Sound;
 use support::{wait, world};
 
-/// Mutation checks: wait for the watch alone, where there is no socket or where nobody listens
-/// at it.
+/// Mutation checks: wait for the watch alone, where there is no socket, where nobody listens
+/// at it, or in the queue of a server that says nothing; leave that queue
+/// though nothing is new.
 #[test]
 fn a_socket_that_nobody_told_of_is_found() {
     let Some(world) = world() else { return };
@@ -39,8 +41,11 @@ fn a_socket_that_nobody_told_of_is_found() {
     let sound = Sound::room();
     let real = runtime.join("full/native");
     sound.listen(&real);
-    symlink("full", runtime.join("new")).unwrap();
-    std::fs::rename(runtime.join("new"), runtime.join("pulse")).unwrap();
+    let lead_to = |dir: &str| {
+        symlink(dir, runtime.join("new")).unwrap();
+        std::fs::rename(runtime.join("new"), runtime.join("pulse")).unwrap();
+    };
+    lead_to("full");
     is(true);
 
     // One that is bound, and listens long after that.
@@ -54,5 +59,20 @@ fn a_socket_that_nobody_told_of_is_found() {
     listen(&late, 8).unwrap();
     let another = Sound::room();
     another.accept(UnixListener::from(late));
+    is(true);
+
+    // Another directory, while we wait at a server that goes on to say nothing.
+    std::fs::create_dir(runtime.join("silent")).unwrap();
+    let silent = UnixListener::bind(runtime.join("silent/native")).unwrap();
+    lead_to("silent");
+    another.hang_up();
+    let (mut held, _) = silent.accept().unwrap();
+    is(false);
+    // It stays there past a look that finds nothing new.
+    held.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    let end = held.read_to_end(&mut Vec::new());
+    assert!(end.is_err_and(|err| err.kind() == ErrorKind::WouldBlock));
+    Sound::room().listen(&runtime.join("third/native"));
+    lead_to("third");
     is(true);
 }
