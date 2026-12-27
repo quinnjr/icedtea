@@ -6655,6 +6655,32 @@ impl IdleInhibitClient {
     }
 }
 
+/// A program that has no window and keeps the session from being idle for as long as it runs. Its
+/// inhibitor is on a surface that is nothing.
+pub struct IdleInhibitHelper {
+    conn: Connection,
+    _surface: wl_surface::WlSurface,
+}
+
+impl IdleInhibitHelper {
+    pub fn spawn(socket: &str) -> IdleInhibitHelper {
+        let (conn, mut queue, qh, mut state) = connect_and_bind(socket);
+        let compositor = state.compositor.as_ref().expect("no wl_compositor");
+        let surface = compositor.create_surface(&qh, ());
+        state.inhibit_idle(&surface, &qh);
+        let _ = queue.roundtrip(&mut state);
+        IdleInhibitHelper {
+            conn,
+            _surface: surface,
+        }
+    }
+
+    /// End it, by which its connection closes.
+    pub fn quit(self) {
+        self.conn.flush().expect("flush");
+    }
+}
+
 /// A `zwp_keyboard_shortcuts_inhibit_manager_v1` client: maps one toplevel
 /// (via [`TestClient`], so it holds keyboard focus -- an inhibitor only
 /// activates on the currently focused surface) and can inhibit the

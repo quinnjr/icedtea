@@ -12,10 +12,10 @@
 use icedtea_contract::{Event, Rectangle, WindowInfo};
 
 use icedtea_harness::{
-    Ask, Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleNotifyClient,
-    InputMethodClient, PointerClient, PointerConstraintsClient, SessionLockClient,
-    ShortcutsInhibitClient, TestClient, TextInputClient, TouchClient, VirtualKeyboardClient,
-    VirtualPointerClient,
+    Ask, Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleInhibitHelper,
+    IdleNotifyClient, InputMethodClient, PointerClient, PointerConstraintsClient,
+    SessionLockClient, ShortcutsInhibitClient, TestClient, TextInputClient, TouchClient,
+    VirtualKeyboardClient, VirtualPointerClient,
 };
 
 /// A data-control client's set (no serial) reaches a focused wl_data_device
@@ -3275,6 +3275,30 @@ fn a_film_keeps_the_screen_on_again_after_the_unlock_if_it_is_shown() {
         comp.settle();
         assert_eq!(is_kept_on(&mut idle), !minimized, "unlocked");
     }
+}
+
+/// A program without a window that the user started for just that does, but for the lock screen.
+#[test]
+fn a_helper_without_a_window_keeps_the_screen_on() {
+    let comp = Compositor::spawn();
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    assert!(!is_kept_on(&mut idle), "the control");
+    let helper = IdleInhibitHelper::spawn(&comp.socket);
+    assert!(is_kept_on(&mut idle), "it runs");
+    comp.send(icedtea_compositor::dbus::DbCommand::SetWorkspace(1));
+    comp.settle();
+    assert!(is_kept_on(&mut idle), "on another workspace");
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session never locked");
+    comp.settle();
+    assert!(!is_kept_on(&mut idle), "locked");
+    locker.unlock();
+    comp.settle();
+    assert!(is_kept_on(&mut idle), "unlocked");
+    helper.quit();
+    comp.settle();
+    assert!(!is_kept_on(&mut idle), "it ended");
 }
 
 /// As a panel with a button for it does, on every workspace.
