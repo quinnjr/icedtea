@@ -149,6 +149,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         view_count + self.face.count()
     }
 
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         focus_on_press(ev, cx);
         let bounds = cx

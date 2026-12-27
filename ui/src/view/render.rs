@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::anim::{AnimationState, Overrides};
 use crate::css::cascade::CompiledSheet;
 use crate::css::computed::{ComputedStyle, ResolveEnv};
-use crate::css::node::Node;
+use crate::css::node::{Node, PseudoStates};
 use crate::css::select::MatchCx;
 
 /// How deep a `View` tree may nest before the walkers stop descending.
@@ -41,6 +41,18 @@ pub struct Animations {
     states: HashMap<NodeAddr, AnimationState>,
     /// The next restyle is by another sheet: see [`Self::sheet_changed`].
     is_new_sheet: bool,
+    /// What the last restyle went by.
+    last: Option<LastRestyle>,
+}
+
+/// What a restyle went by, for the next one to restyle only what is another.
+struct LastRestyle {
+    tree: u64,
+    generation: u64,
+    sheet: u64,
+    env: ResolveEnv,
+    /// The [`Node::identity`] of each node.
+    nodes: HashMap<NodeAddr, (u64, PseudoStates)>,
 }
 
 impl Animations {
@@ -60,6 +72,37 @@ impl Animations {
         for state in self.states.values_mut() {
             state.end_transitions();
         }
+    }
+
+    /// Whether the next restyle is of all nodes, for not being like the last one.
+    fn restyles_all(
+        &self,
+        root: &Node,
+        sheet: &CompiledSheet,
+        env: &ResolveEnv,
+        styles: &StyleMap,
+    ) -> bool {
+        let is_same = |last: &LastRestyle| {
+            last.tree == root.tree_id()
+                && last.sheet == sheet.id()
+                && last.env == *env
+                && last.nodes.len() == styles.len()
+        };
+        !self.last.as_ref().is_some_and(is_same)
+    }
+
+    /// Whether the styles are those of the tree of `root` as it is. A layout can change a node
+    /// after that, as one that is told on which side of an overlay it is.
+    pub(crate) fn is_current(&self, root: &Node) -> bool {
+        let now = (root.tree_id(), root.generation());
+        self.last
+            .as_ref()
+            .is_some_and(|last| (last.tree, last.generation) == now)
+    }
+
+    /// Have the next restyle be of all nodes.
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
     }
 
     /// This frame's animated overrides for `node`; empty when nothing runs.
@@ -95,6 +138,13 @@ impl Animations {
             .map(|at| at.saturating_sub(now))
     }
 
+    /// Whether `node` has something to show at `now` that was not there at `shown`.
+    pub(crate) fn has_moved(&self, node: &Node, shown: Duration, now: Duration) -> bool {
+        let state = self.states.get(&node_addr(node));
+        let next = state.and_then(|state| state.next_deadline(shown));
+        next.is_some_and(|next| next <= now)
+    }
+
     /// Drop the state of every node that is no longer styled — i.e. no
     /// longer in the tree.
     pub fn retain_live(&mut self, styles: &StyleMap) {
@@ -114,8 +164,27 @@ impl Animations {
     }
 }
 
-/// Recascade the whole tree under `root`, feeding every change into the
-/// per-node [`Animations`], and return how many nodes' styles changed.
+/// What a restyle found.
+#[derive(Default)]
+pub(crate) struct Restyled {
+    /// The nodes that have another style, or their first one, and the one before: that only for as
+    /// long as neither of the two below is so. Then all is painted, and nobody asks for it. The old
+    /// styles of a whole tree would be megabytes, and leave a hole of that size in the heap.
+    pub nodes: Vec<(Node, Option<Rc<ComputedStyle>>)>,
+    /// A node is another than it was in more than the pointer that is on it.
+    pub is_other: bool,
+    /// Something can be of another size, or at another place.
+    pub is_layout_old: bool,
+}
+
+/// Bring the styles of the tree under `root` up to date, feeding every change into
+/// the per-node [`Animations`], and return how many nodes' styles changed.
+///
+/// A rule can ask a node for what it is, for what it is in and for what comes
+/// before it. So what is another since the last time is restyled, with all that
+/// is in it, and all that comes after it in the same parent. A node counts as
+/// another for a child that came or went, too. For another sheet or environment
+/// all of them are.
 ///
 /// The parent's `ComputedStyle` is threaded down, so this is M2's
 /// `ComputedStyle::resolve` (one cascade per node) and not `resolve_chain`
@@ -133,92 +202,252 @@ pub fn restyle_tree(
     anims: &mut Animations,
     now: Duration,
 ) -> usize {
-    let mut cx = MatchCx::new();
-    let mut live: Vec<NodeAddr> = Vec::with_capacity(styles.len().max(16));
-    let mut changed = 0usize;
-    restyle_one(
-        root,
-        None,
-        sheet,
-        env,
-        styles,
-        anims,
-        now,
-        &mut cx,
-        &mut live,
-        &mut changed,
-        0,
-    );
-    let live: std::collections::HashSet<NodeAddr> = live.into_iter().collect();
-    styles.retain(|addr, _| live.contains(addr));
-    anims.retain_live(styles);
-    anims.is_new_sheet = false;
-    changed
+    restyle_changed(root, sheet, env, styles, None, anims, now)
+        .nodes
+        .len()
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one recursive walker threading the whole per-frame context; \
-              bundling it into a struct would only rename the arguments"
-)]
-fn restyle_one(
-    node: &Node,
-    parent: Option<&ComputedStyle>,
+/// [`restyle_tree`], and what it found. `layout` lets go of each old style for which it has to be
+/// made again anyway, so that there is never a second style for each node.
+pub(crate) fn restyle_changed(
+    root: &Node,
     sheet: &CompiledSheet,
     env: &ResolveEnv,
     styles: &mut StyleMap,
+    layout: Option<&mut LayoutTree>,
     anims: &mut Animations,
     now: Duration,
-    cx: &mut MatchCx,
-    live: &mut Vec<NodeAddr>,
-    changed: &mut usize,
-    depth: usize,
-) {
-    if depth > MAX_TREE_DEPTH {
-        tracing::warn!(
-            depth,
-            limit = MAX_TREE_DEPTH,
-            node = %node.name(),
-            "view tree deeper than the walker's budget; the subtree is not styled"
-        );
-        return;
-    }
-
-    let addr = node_addr(node);
-    live.push(addr);
-    let computed = Rc::new(ComputedStyle::resolve(sheet, node, parent, env, cx));
-    let previous = styles.insert(addr, Rc::clone(&computed));
-
-    let differs = previous
+) -> Restyled {
+    let (tree, generation) = (root.tree_id(), root.generation());
+    let is_all = anims.restyles_all(root, sheet, env, styles);
+    let last = anims.last.take().filter(|_| !is_all);
+    if last
         .as_ref()
-        .is_none_or(|old| !styles_equal(old, &computed));
-    if differs {
-        *changed += 1;
-        let state = anims.states.entry(addr).or_default();
-        let before = previous.as_deref().filter(|_| !anims.is_new_sheet);
-        state.restyle(before, &computed, now, sheet);
-        // A node that started nothing carries no state worth keeping; the
-        // entry would otherwise grow once per node and never shrink.
-        if !state.is_active(now) && state.transition_count() == 0 && state.animation_count() == 0 {
-            anims.states.remove(&addr);
+        .is_some_and(|last| last.generation == generation)
+    {
+        anims.last = last;
+        return Restyled::default();
+    }
+    let is_forced = last.is_none();
+    let nodes = last.map(|last| last.nodes).unwrap_or_default();
+    let mut restyle = Restyle {
+        sheet,
+        env,
+        styles,
+        layout,
+        anims,
+        now,
+        cx: MatchCx::new(),
+        nodes,
+        live: 0,
+        found: Restyled::default(),
+    };
+    restyle.node(root, None, is_forced, 0);
+    let Restyle {
+        mut nodes,
+        live,
+        found,
+        ..
+    } = restyle;
+    if live != styles.len() || live != nodes.len() {
+        let live: std::collections::HashSet<NodeAddr> = std::iter::once(root.clone())
+            .chain(root.descendants())
+            .map(|node| node_addr(&node))
+            .collect();
+        styles.retain(|addr, _| live.contains(addr));
+        nodes.retain(|addr, _| live.contains(addr));
+        anims.retain_live(styles);
+    }
+    anims.is_new_sheet = false;
+    anims.last = Some(LastRestyle {
+        tree,
+        generation,
+        sheet: sheet.id(),
+        env: *env,
+        nodes,
+    });
+    found
+}
+
+/// One walk of [`restyle_tree`].
+struct Restyle<'a> {
+    sheet: &'a CompiledSheet,
+    env: &'a ResolveEnv,
+    styles: &'a mut StyleMap,
+    layout: Option<&'a mut LayoutTree>,
+    anims: &'a mut Animations,
+    now: Duration,
+    cx: MatchCx,
+    nodes: HashMap<NodeAddr, (u64, PseudoStates)>,
+    /// How many nodes there are that have a style.
+    live: usize,
+    found: Restyled,
+}
+
+impl Restyle<'_> {
+    /// Restyle `node` if it is another than it was, or if that `is_forced`, and what is in it.
+    /// Returns whether it was restyled.
+    fn node(
+        &mut self,
+        node: &Node,
+        parent: Option<&ComputedStyle>,
+        is_forced: bool,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_TREE_DEPTH {
+            tracing::warn!(
+                depth,
+                limit = MAX_TREE_DEPTH,
+                node = %node.name(),
+                "view tree deeper than the walker's budget; the subtree is not styled"
+            );
+            return false;
         }
+
+        let addr = node_addr(node);
+        self.live += 1;
+        let identity = node.identity();
+        let before = self.nodes.insert(addr, identity);
+        let is_other = before != Some(identity);
+        if is_other {
+            let same = before.filter(|(generation, _)| *generation == identity.0);
+            self.found.is_layout_old |= same.is_none();
+            let states = same.map(|(_, states)| states.symmetric_difference(identity.1));
+            let is_hover = states.is_some_and(|states| PseudoStates::HOVER.contains(states));
+            self.found.is_other |= !is_hover;
+        }
+        let shown = self.styles.get(&addr).filter(|_| !(is_forced || is_other));
+        let shown = shown.map(Rc::clone);
+        let is_restyled = shown.is_none();
+        let style = shown.unwrap_or_else(|| self.restyle(node, addr, parent));
+
+        // Those that come after one that is another may be by a rule with `+` or `~`.
+        let mut is_forced = is_restyled;
+        for child in node.children() {
+            is_forced |= self.node(&child, Some(&style), is_forced, depth + 1);
+        }
+        is_restyled
     }
 
-    for child in node.children() {
-        restyle_one(
-            &child,
-            Some(&computed),
-            sheet,
-            env,
-            styles,
-            anims,
-            now,
-            cx,
-            live,
-            changed,
-            depth + 1,
-        );
+    fn restyle(
+        &mut self,
+        node: &Node,
+        addr: NodeAddr,
+        parent: Option<&ComputedStyle>,
+    ) -> Rc<ComputedStyle> {
+        let (sheet, now) = (self.sheet, self.now);
+        let computed = ComputedStyle::resolve(sheet, node, parent, self.env, &mut self.cx);
+        let computed = Rc::new(computed);
+        let previous = self.styles.insert(addr, Rc::clone(&computed));
+
+        let differs = previous
+            .as_ref()
+            .is_none_or(|old| !styles_equal(old, &computed));
+        if differs {
+            let same = previous.as_deref();
+            self.found.is_layout_old |= same.is_none_or(|old| !lays_out_alike(old, &computed));
+            let is_all = self.found.is_layout_old || self.found.is_other;
+            let kept = previous.clone().filter(|_| !is_all);
+            self.found.nodes.push((node.clone(), kept));
+            let states = &mut self.anims.states;
+            let state = states.entry(addr).or_default();
+            let before = previous.as_deref().filter(|_| !self.anims.is_new_sheet);
+            state.restyle(before, &computed, now, sheet);
+            // A node that started nothing carries no state worth keeping; the
+            // entry would otherwise grow once per node and never shrink.
+            let is_idle = !state.is_active(now)
+                && state.transition_count() == 0
+                && state.animation_count() == 0;
+            if is_idle {
+                states.remove(&addr);
+            }
+        } else {
+            match previous {
+                Some(previous) if says_the_same(&previous, &computed) => {
+                    // The layout has this one.
+                    self.styles.insert(addr, Rc::clone(&previous));
+                    return previous;
+                }
+                _ => self.found.nodes.push((node.clone(), None)),
+            }
+            self.found.is_layout_old = true;
+        }
+        if let Some(layout) = self
+            .layout
+            .as_deref_mut()
+            .filter(|_| self.found.is_layout_old)
+        {
+            layout.drop_style(node);
+        }
+        computed
     }
+}
+
+/// Whether a node of the style `a` is as large as one of `b`, and has what is in it at the same
+/// place.
+fn lays_out_alike(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    crate::css::registry::longhands()
+        .filter(|prop| !is_only_painted(*prop))
+        .all(|prop| a.raw(prop) == b.raw(prop) && a.is_specified(prop) == b.is_specified(prop))
+}
+
+/// Whether `prop` is only for how a node is painted, in the box that it has anyway.
+fn is_only_painted(prop: crate::css::registry::Prop) -> bool {
+    use crate::css::registry::Prop;
+    matches!(
+        prop,
+        Prop::Color
+            | Prop::Opacity
+            | Prop::Filter
+            | Prop::CaretColor
+            | Prop::GtkSecondaryCaretColor
+            | Prop::TextDecorationColor
+            | Prop::TextShadow
+            | Prop::GtkIconPalette
+            | Prop::GtkIconShadow
+            | Prop::GtkIconFilter
+            | Prop::GtkIconTransform
+            | Prop::Transform
+            | Prop::TransformOrigin
+            | Prop::BorderTopLeftRadius
+            | Prop::BorderTopRightRadius
+            | Prop::BorderBottomRightRadius
+            | Prop::BorderBottomLeftRadius
+            | Prop::BorderTopColor
+            | Prop::BorderRightColor
+            | Prop::BorderBottomColor
+            | Prop::BorderLeftColor
+            | Prop::OutlineStyle
+            | Prop::OutlineWidth
+            | Prop::OutlineColor
+            | Prop::OutlineOffset
+            | Prop::BackgroundColor
+            | Prop::BackgroundClip
+            | Prop::BackgroundOrigin
+            | Prop::BackgroundSize
+            | Prop::BackgroundPosition
+            | Prop::BackgroundRepeat
+            | Prop::BackgroundImage
+            | Prop::BackgroundBlendMode
+            | Prop::BoxShadow
+            | Prop::TransitionProperty
+            | Prop::TransitionDuration
+            | Prop::TransitionTimingFunction
+            | Prop::TransitionDelay
+            | Prop::AnimationName
+            | Prop::AnimationDuration
+            | Prop::AnimationTimingFunction
+            | Prop::AnimationIterationCount
+            | Prop::AnimationDirection
+            | Prop::AnimationPlayState
+            | Prop::AnimationDelay
+            | Prop::AnimationFillMode
+    )
+}
+
+/// Whether the rules had something to say of the same longhands.
+fn says_the_same(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    crate::css::registry::longhands().all(|prop| a.is_specified(prop) == b.is_specified(prop))
 }
 
 /// Whether two computed styles are the same for every longhand.
@@ -433,6 +662,19 @@ pub trait NodePainter {
         style: &ComputedStyle,
         cx: &mut PaintCx<'_>,
     ) -> bool;
+
+    /// Where that is, if not only in the content box: see
+    /// [`Controller::ink`](crate::view::Controller::ink).
+    fn ink(
+        &self,
+        node: &Node,
+        content: crate::layout::Rect,
+        style: &ComputedStyle,
+        fonts: &mut crate::text::FontDatabase,
+    ) -> crate::layout::Rect {
+        let _ = (node, style, fonts);
+        content
+    }
 }
 
 /// A [`NodePainter`] that paints nothing — boxes, borders and backgrounds only.
@@ -479,6 +721,29 @@ pub fn paint_tree(
     cx: &mut PaintCx<'_>,
     painter: &mut dyn NodePainter,
 ) -> usize {
+    paint_tree_part(
+        canvas, root, styles, tree, anims, now, origin, cx, painter, None,
+    )
+}
+
+/// [`paint_tree`] where `canvas` is clipped to `part`: a node that draws nothing there is passed
+/// over.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one recursive walker threading the whole per-frame paint context"
+)]
+pub(crate) fn paint_tree_part(
+    canvas: &mut Canvas<'_>,
+    root: &Node,
+    styles: &StyleMap,
+    tree: &LayoutTree,
+    anims: &mut Animations,
+    now: Duration,
+    origin: (f32, f32),
+    cx: &mut PaintCx<'_>,
+    painter: &mut dyn NodePainter,
+    part: Option<crate::layout::Rect>,
+) -> usize {
     let mut painted = 0usize;
     paint_one(
         canvas,
@@ -493,6 +758,7 @@ pub fn paint_tree(
         &mut painted,
         0,
         None,
+        part,
     );
     for layer in tree.layers(root) {
         paint_one(
@@ -508,6 +774,7 @@ pub fn paint_tree(
             &mut painted,
             1,
             None,
+            part,
         );
     }
     painted
@@ -537,6 +804,8 @@ fn paint_one(
     // outside it, and painting a row only to clip it all away costs the same
     // as showing it.
     visible: Option<crate::layout::Rect>,
+    // What of the surface is painted, if not all.
+    part: Option<crate::layout::Rect>,
 ) {
     if depth > MAX_TREE_DEPTH {
         return;
@@ -579,69 +848,115 @@ fn paint_one(
     }
 
     let overrides = anims.sample(node, now);
-    *painted += 1;
     let children = node.children();
+    let is_plain = part.is_none() || !has_effect(&style.with_overrides(&overrides));
+    // A transform moves what is below, to where only the canvas knows.
+    let part = part.filter(|_| is_plain);
+    let is_apart = part.is_some_and(|part| {
+        let content = painter.ink(node, alloc.content_box, style, cx.fonts);
+        !drawn(
+            &style.with_overrides(&overrides),
+            &alloc,
+            content,
+            &cx.base_length_ctx(),
+        )
+        .intersects(&part)
+    });
+    *painted += usize::from(!is_apart);
 
-    paint_node_with_children(
-        canvas,
-        node,
-        style,
-        &alloc,
-        Some(&overrides),
-        cx,
-        |canvas, cx| {
-            // The node's own content first, then its children — GTK's order,
-            // and both inside the layer `paint_node_with_children` opened, so
-            // `opacity`, `transform` and `filter` reach all of it.
+    let contents = |canvas: &mut Canvas<'_>, cx: &mut PaintCx<'_>| {
+        // The node's own content first, then its children — GTK's order,
+        // and both inside the layer `paint_node_with_children` opened, so
+        // `opacity`, `transform` and `filter` reach all of it.
+        if !is_apart {
             painter.paint_content(node, canvas, &alloc, style, cx);
-            let viewport = tree.viewport_clip(node).map(|clip| {
-                crate::layout::Rect::new(
-                    clip.x + origin.0,
-                    clip.y + origin.1,
-                    clip.width,
-                    clip.height,
-                )
-            });
-            for child in children {
-                // It is painted over all of them.
-                if tree.is_layer(&child) {
-                    continue;
-                }
-                // A scroll container's content is clipped to its viewport;
-                // its own bars and glow are painted over the top, unclipped.
-                let clip = viewport.filter(|_| !crate::layout::is_viewport_chrome(&child));
-                let visible = match (clip, visible) {
-                    (Some(clip), Some(outer)) => Some(clip.intersection(&outer)),
-                    (clip, outer) => clip.or(outer),
-                };
-                if let Some(clip) = clip {
-                    canvas.save();
-                    canvas.clip_rect(
-                        &clip.to_skia(),
-                        skia_rs_safe::canvas::ClipOp::Intersect,
-                        false,
-                    );
-                }
-                paint_one(
-                    canvas,
-                    &child,
-                    styles,
-                    tree,
-                    anims,
-                    now,
-                    origin,
-                    cx,
-                    painter,
-                    painted,
-                    depth + 1,
-                    visible,
-                );
-                if clip.is_some() {
-                    canvas.restore();
-                }
+        }
+        let viewport = tree.viewport_clip(node).map(|clip| {
+            crate::layout::Rect::new(
+                clip.x + origin.0,
+                clip.y + origin.1,
+                clip.width,
+                clip.height,
+            )
+        });
+        for child in children {
+            // It is painted over all of them.
+            if tree.is_layer(&child) {
+                continue;
             }
-        },
-    );
+            // A scroll container's content is clipped to its viewport;
+            // its own bars and glow are painted over the top, unclipped.
+            let clip = viewport.filter(|_| !crate::layout::is_viewport_chrome(&child));
+            let visible = match (clip, visible) {
+                (Some(clip), Some(outer)) => Some(clip.intersection(&outer)),
+                (clip, outer) => clip.or(outer),
+            };
+            if let Some(clip) = clip {
+                canvas.save();
+                canvas.clip_rect(
+                    &clip.to_skia(),
+                    skia_rs_safe::canvas::ClipOp::Intersect,
+                    false,
+                );
+            }
+            paint_one(
+                canvas,
+                &child,
+                styles,
+                tree,
+                anims,
+                now,
+                origin,
+                cx,
+                painter,
+                painted,
+                depth + 1,
+                visible,
+                part,
+            );
+            if clip.is_some() {
+                canvas.restore();
+            }
+        }
+    };
+    if is_apart {
+        contents(canvas, cx);
+        return;
+    }
+    paint_node_with_children(canvas, node, style, &alloc, Some(&overrides), cx, contents);
+}
+
+/// Whether what is in a node of this style is not painted as it is and where it is.
+pub(crate) fn has_effect(style: &ComputedStyle) -> bool {
+    use crate::css::registry::Prop;
+    use crate::css::value::Value;
+    style.opacity() < 1.0
+        || matches!(style.raw(Prop::Transform), Value::Transform(list) if !list.is_empty())
+        || matches!(style.raw(Prop::Filter), Value::Filter(list) if !list.is_empty())
+}
+
+/// Where a node of this style draws, without what is in it: its box, its shadows and outline, and
+/// the `content` that is drawn by itself. Text and icons can be some more px out.
+pub(crate) fn drawn(
+    style: &ComputedStyle,
+    alloc: &Allocation,
+    content: crate::layout::Rect,
+    lengths: &crate::css::value::LengthCtx,
+) -> crate::layout::Rect {
+    use crate::css::registry::Prop;
+    use crate::css::value::Shadow;
+    use crate::paint::shadow::outset_shadow_ink_rect;
+    let shadows = style.box_shadows();
+    let ink = outset_shadow_ink_rect(alloc.border_box, &shadows, lengths);
+    let outline: f32 = style.get::<f32>(Prop::OutlineWidth) + style.get::<f32>(Prop::OutlineOffset);
+    let boxes = alloc.border_box.outset([CULL_MARGIN.max(outline + 1.0); 4]);
+    let ink = ink.outset([1.0; 4]).united(&boxes);
+    let mut content = content;
+    for of_text in [Prop::TextShadow, Prop::GtkIconShadow] {
+        let shadows: Rc<[Shadow]> = style.get(of_text);
+        content = content.united(&outset_shadow_ink_rect(content, &shadows, lengths));
+    }
+    ink.united(&content.outset([CULL_MARGIN; 4]))
 }
 
 #[cfg(test)]
@@ -767,9 +1082,18 @@ mod tests {
             let laid_out_by = tree.style_of(node).expect("a style");
             assert!(Rc::ptr_eq(laid_out_by, &styles[&node_addr(node)]));
         }
-        // Mutation check: have `drop_styles` do nothing.
-        tree.drop_styles();
-        assert_eq!(Rc::strong_count(&styles[&node_addr(&label)]), 1);
+
+        // All are styled anew. An old style goes as soon as there is a new one, or there would be
+        // two for each node at the end.
+        // Mutation check: have `drop_style` do nothing, or keep each old style in `Restyled`.
+        let old: Vec<_> = styles.values().map(Rc::downgrade).collect();
+        window.add_class("other");
+        let layout = Some(&mut tree);
+        let sheet = CompiledSheet::compile("* { padding: 3px; }");
+        let now = Duration::ZERO;
+        let restyled = restyle_changed(&window, &sheet, &env, &mut styles, layout, &mut anims, now);
+        assert_eq!(restyled.nodes.len(), 3);
+        assert!(old.iter().all(|style| style.upgrade().is_none()));
     }
 
     /// The fixture (window > button > label) laid out as a row (a taskbar)
@@ -1039,6 +1363,30 @@ mod tests {
             Duration::from_millis(1),
         );
         assert_eq!(changed, 0);
+    }
+
+    /// A change that no style shows can still be one that a controller draws, or that has the rest
+    /// move up.
+    // Mutation check: have `Restyle::node` leave out either of the two for a node that is not as
+    // it was.
+    #[test]
+    fn a_restyle_tells_what_else_is_not_as_it_was() {
+        let (sheet, env, window, button, label) = fixture();
+        let (mut styles, mut anims) = (StyleMap::new(), Animations::new());
+        let mut restyle = || {
+            let now = Duration::ZERO;
+            let styles = &mut styles;
+            let found = restyle_changed(&window, &sheet, &env, styles, None, &mut anims, now);
+            (found.nodes.len(), found.is_other, found.is_layout_old)
+        };
+        restyle();
+        assert_eq!(restyle(), (0, false, false), "nothing");
+        label.set_state(PseudoStates::HOVER, true);
+        assert_eq!(restyle(), (0, false, false), "the pointer");
+        label.set_state(PseudoStates::SELECTED, true);
+        assert_eq!(restyle(), (0, true, false), "another state");
+        button.remove_child(&label);
+        assert_eq!(restyle(), (0, true, true), "a node less");
     }
 
     #[test]

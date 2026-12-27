@@ -116,10 +116,14 @@ pub(crate) fn classify_overlay_child(index: usize, child: &Node) -> ChildLayout 
         Some(Prop::Align(a)) => *a,
         _ => Align::Fill,
     };
+    // It is asked at each layout: one that has its class already stays untouched.
+    let own = OverlayC::positional_class(halign, valign);
     for class in ["left", "right", "top", "bottom"] {
-        child.remove_class(class);
+        if own != Some(class) {
+            child.remove_class(class);
+        }
     }
-    if let Some(class) = OverlayC::positional_class(halign, valign) {
+    if let Some(class) = own {
         child.add_class(class);
     }
     ChildLayout {
@@ -180,6 +184,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for OverlayC {
         }
     }
 
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
+    }
+
     fn on_event(&mut self, _ev: &Event, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         Vec::new()
     }
@@ -187,11 +196,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for OverlayC {
 
 #[cfg(test)]
 mod tests {
+    use crate::css::node::Node;
     use crate::layout::Align;
     use crate::view::builders::{OverlayExt, label, overlay};
-    use crate::view::{Cmd, Kind, Props, ScriptStep, View};
+    use crate::view::{Cmd, Kind, Prop, PropName, Props, ScriptStep, View};
     use crate::widgets::offscreen::px;
-    use crate::widgets::overlay::OverlayC;
+    use crate::widgets::overlay::{OverlayC, classify_overlay_child};
     use crate::widgets::{build_widget, matches_fixture};
 
     #[test]
@@ -219,6 +229,21 @@ mod tests {
             OverlayC::positional_class(Align::Center, Align::Center),
             None
         );
+    }
+
+    /// It is asked at each layout, and a node that changes is styled and painted anew.
+    // Mutation check: take all four classes away before the one is given.
+    #[test]
+    fn a_child_that_has_its_class_stays_as_it_is() {
+        let child = Node::new("label");
+        let mut props = Props::default();
+        props.set(PropName::Valign, Prop::Align(Align::End));
+        crate::widgets::state::record_props(&child, &props);
+        let _ = classify_overlay_child(1, &child);
+        assert_eq!(child.classes().len(), 1);
+        let generation = child.self_generation();
+        let _ = classify_overlay_child(1, &child);
+        assert_eq!(child.self_generation(), generation);
     }
 
     #[derive(Clone)]

@@ -449,6 +449,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         self.rebuild(node, cx, width);
     }
 
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
@@ -522,6 +527,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
     ) -> Option<(f32, f32)> {
         self.layouts.restyle(style);
         Controller::<Msg>::measure(self, available, cx)
+    }
+
+    fn ink(&self, content: Rect) -> Rect {
+        self.text_rect(content)
     }
 
     fn paint(

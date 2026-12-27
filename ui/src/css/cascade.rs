@@ -36,6 +36,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cssparser::{Parser, ParserInput};
 use selectors::SelectorList;
@@ -88,9 +89,18 @@ pub struct CompiledSheet {
     pub buckets: RuleBuckets,
     /// The media environment these rules were selected under.
     pub env: MediaEnv,
+    id: u64,
 }
 
+/// Where [`CompiledSheet::id`] comes from.
+static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
+
 impl CompiledSheet {
+    /// Tells it from any other sheet of this process. A copy is the same one.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Parse and compile `css` under the default media environment.
     #[must_use]
     pub fn compile(css: &str) -> Self {
@@ -173,6 +183,7 @@ impl CompiledSheet {
             keyframes,
             buckets,
             env: *env,
+            id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
