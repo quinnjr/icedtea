@@ -45,6 +45,9 @@ use crate::app_icon::{IconClient, IconWorker, Resolved, app_image, badge};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::menu_store::{Loaded, MenuStore, Saving};
 use crate::launcher::provider::SETTINGS_PAGES;
+use crate::launcher::user_dirs::{
+    CLICK_ANSWER, Folder, FolderReader, FoldersProvider, Places, why_gone,
+};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
@@ -221,6 +224,8 @@ pub enum LauncherMsg {
     /// file result and Open-file-location use); an unset `$HOME` or a failed
     /// open surfaces as a status line.
     OpenHome,
+    /// Open the user's folder at this path, from the rail or a search.
+    OpenFolder(String),
     /// The rail's Settings action: spawn the settings app through the
     /// existing [`LauncherModel::spawn_settings`] path a settings search
     /// result uses.
@@ -271,6 +276,10 @@ pub enum LauncherMsg {
     MenuPopupFailed,
     /// The icons [`LauncherModel::open`] asked for.
     IconsResolved(Resolved),
+    /// The user's folders, if they are others than the last time.
+    FoldersRead(Vec<Folder>),
+    /// The files to search.
+    FilesRead(std::sync::Arc<FilesProvider>),
     /// What the registry has of the menu, which took too long to wait for.
     ConfigCame(std::sync::Arc<Loaded>),
     /// From the store: whether what the menus change can be saved.
@@ -456,9 +465,13 @@ pub struct LauncherModel {
     /// supervisor (production) and hermetic tmpdirs (tests).
     pub dirs: Vec<PathBuf>,
     /// Bounded file index behind the files search provider. `None` (unit
-    /// tests) means no file results; `run_surface` fills it from the XDG
-    /// user dirs + recent list (`FilesProvider::from_env`).
-    pub files: Option<FilesProvider>,
+    /// tests) means no file results, and so it is until they were read
+    /// ([`LauncherMsg::FilesRead`]).
+    pub files: Option<std::sync::Arc<FilesProvider>>,
+    /// The user's folders in the rail.
+    pub folders: Vec<Folder>,
+    /// How long one that is clicked has to say that it is gone.
+    folder_answer: std::time::Duration,
     scanned: Option<u64>,
     wm: Rc<dyn CompositorCommands>,
     /// Fires after a close fold (successful launch, Escape): the supervisor
@@ -695,6 +708,8 @@ impl LauncherModel {
             logout_armed: Rc::default(),
             dirs: default_dirs(),
             files: None,
+            folders: Vec::new(),
+            folder_answer: CLICK_ANSWER,
             scanned: None,
             wm,
             on_close: None,
@@ -764,7 +779,8 @@ impl LauncherModel {
     }
 
     /// Do `change`, which may put the rows in another order, and leave selected what is, or
-    /// another copy of it if that one is gone.
+    /// another copy of it if that one is gone. If nothing is, and the focus is on a button, that
+    /// stays so: Enter is the button's.
     fn keep_selection(&mut self, change: impl FnOnce(&mut Self)) {
         // What Enter opens, which the user has seen by now.
         let before = self.results();
@@ -776,9 +792,20 @@ impl LauncherModel {
         // The rows may be in another order now.
         let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
         let now = self.results().iter().position(is_it);
-        self.selected = now.filter(|at| !(is_top_hit && *at == 0));
+        let is_ours = |at: &usize| !is_top_hit || self.search_focused && *at != 0;
+        self.selected = now.filter(is_ours);
         self.settle();
         self.show_selected();
+    }
+
+    /// Do `change`, which came by itself and may put other rows into the results of a search.
+    fn news(&mut self, change: impl FnOnce(&mut Self)) -> Cmd<LauncherMsg> {
+        if self.query.trim().is_empty() {
+            change(self);
+            return Cmd::None;
+        }
+        self.keep_selection(change);
+        self.refocus()
     }
 
     /// Have the selection on a row that there is: that of the same app elsewhere if its own is
@@ -1041,6 +1068,7 @@ impl LauncherModel {
         }
         .search(&self.query);
         results.extend(SettingsProvider.search(&self.query));
+        results.extend(FoldersProvider(&self.folders).search(&self.query));
         if let Some(files) = &self.files {
             results.extend(files.search(&self.query));
         }
@@ -1128,6 +1156,7 @@ impl LauncherModel {
         match kind {
             ProviderKind::App => self.launch(id),
             ProviderKind::Settings => self.spawn_settings(id),
+            ProviderKind::File if self.folder(id).is_some() => self.open_folder(id),
             ProviderKind::File => self.open_file(id),
         }
     }
@@ -1209,6 +1238,21 @@ impl LauncherModel {
                 Cmd::None
             }
         }
+    }
+
+    /// The user's folder at `path`, if that is one.
+    fn folder(&self, path: &str) -> Option<&Folder> {
+        self.folders.iter().find(|folder| folder.path == path)
+    }
+
+    /// Open one of the user's folders like Files. One that is gone since the menu was opened is a
+    /// status line: the opener would say so to nobody.
+    fn open_folder(&mut self, path: &str) -> Cmd<LauncherMsg> {
+        if let Some(err) = why_gone(path, self.folder_answer) {
+            self.status = Some(format!("Could not open {path}: {err}"));
+            return Cmd::None;
+        }
+        self.open_file(path)
     }
 
     /// The rail's Settings action: the shared [`LauncherModel::spawn_settings`]
@@ -1367,6 +1411,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         | LauncherMsg::RowFocused(..)
         | LauncherMsg::SearchFocused(_)
         | LauncherMsg::IconsResolved(_)
+        | LauncherMsg::FoldersRead(_)
+        | LauncherMsg::FilesRead(_)
         | LauncherMsg::ConfigCame(_)
         | LauncherMsg::Saving(_)
         | LauncherMsg::StoreChanged(_)
@@ -1591,6 +1637,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             m.index.set_icons(|id| found.icon(id));
             Cmd::None
         }
+        LauncherMsg::FoldersRead(folders) => m.news(|m| m.folders = folders),
+        LauncherMsg::FilesRead(files) => m.news(|m| m.files = Some(files)),
         LauncherMsg::PinToTaskbar(id) => {
             m.taskbar_pins.pin(&id);
             m.save();
@@ -1633,6 +1681,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         // The rail's Files/Settings actions (spec §1): Files opens `$HOME`
         // through the file seam, Settings takes the settings spawn path.
         LauncherMsg::OpenHome => m.open_home(),
+        LauncherMsg::OpenFolder(path) => m.open_folder(&path),
         LauncherMsg::OpenSettings => m.open_settings(),
         // Power actions: each calls the `icedtea-session` CLI per
         // [`power_argv`]. A failed call surfaces as `m.status`, never silently;
@@ -2398,33 +2447,36 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
 }
 
 /// The left rail (spec §3): a 48 px column of icon buttons at its bottom —
-/// the user's avatar, Files, Settings, then Power — the way Win10's Start
-/// keeps them in the panel's lower-left corner.
+/// the user's avatar, their folders, Files, Settings, then Power — the way
+/// Win10's Start keeps them in the panel's lower-left corner.
 ///
 /// The [`rail_spacer`] is what pushes them down: the toolkit's `Box`
 /// centres its children as a group (`justify_content: center`,
 /// `ui/src/layout.rs`), so without a flexible child the buttons would sit
 /// in the rail's vertical centre.
-fn left_rail(_m: &LauncherModel) -> View<LauncherMsg> {
+fn left_rail(m: &LauncherModel) -> View<LauncherMsg> {
+    let folder = |folder: &Folder| {
+        let open = LauncherMsg::OpenFolder(folder.path.clone());
+        rail_action(folder.dir.id(), &folder.name, folder.dir.icon(), open)
+    };
+    let mut actions = vec![user_chip()];
+    actions.extend(m.folders.iter().map(folder));
+    actions.extend([
+        rail_action("files", "Files", "folder-symbolic", LauncherMsg::OpenHome),
+        rail_action(
+            "settings",
+            "Settings",
+            "preferences-system-symbolic",
+            LauncherMsg::OpenSettings,
+        ),
+    ]);
     box_(
         Orientation::Vertical,
         [
             rail_spacer(),
-            box_(
-                Orientation::Vertical,
-                [
-                    user_chip(),
-                    rail_action("files", "Files", "folder-symbolic", LauncherMsg::OpenHome),
-                    rail_action(
-                        "settings",
-                        "Settings",
-                        "preferences-system-symbolic",
-                        LauncherMsg::OpenSettings,
-                    ),
-                ],
-            )
-            .id("launcher_rail_actions")
-            .halign(Align::Fill),
+            box_(Orientation::Vertical, actions)
+                .id("launcher_rail_actions")
+                .halign(Align::Fill),
             rail_power(),
         ],
     )
@@ -2444,10 +2496,12 @@ fn rail_spacer() -> View<LauncherMsg> {
 
 /// One rail entry: an icon-only button folding `msg` on click (spec §1:
 /// Files opens `$HOME`, Settings opens the settings app). Its tooltip is
-/// its name, for the eye and for the accessibility tree alike.
+/// its name, for the eye and for the accessibility tree alike. The folders come
+/// and go, and by its key each button keeps the focus that it has.
 fn rail_action(id: &str, name: &str, icon: &str, msg: LauncherMsg) -> View<LauncherMsg> {
     button_from(image_named(icon).pixel_size(RAIL_ICON_PX))
         .id(&format!("launcher_rail_{id}"))
+        .key(stable_key(id))
         .class("rail")
         .tooltip(name)
         .halign(Align::Fill)
@@ -2854,8 +2908,15 @@ fn result_row(
             Some(entry) => app_row(m, entry, Section::All, results, top),
             None => label(&result.title),
         },
-        ProviderKind::Settings => result_button("settings", result, selected, top),
-        ProviderKind::File => result_button("file", result, selected, top),
+        ProviderKind::Settings => {
+            let icon = "preferences-system-symbolic";
+            result_button("settings", icon, result, selected, top)
+        }
+        ProviderKind::File => {
+            let folder = m.folder(&result.id).map(|folder| folder.dir.icon());
+            let icon = folder.unwrap_or("text-x-generic-symbolic");
+            result_button("file", icon, result, selected, top)
+        }
     }
 }
 
@@ -2866,14 +2927,11 @@ fn result_row(
 /// collide with it.
 fn result_button(
     prefix: &str,
+    icon: &str,
     result: &SearchResult,
     selected: bool,
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let icon = match result.kind {
-        ProviderKind::Settings => "preferences-system-symbolic",
-        ProviderKind::App | ProviderKind::File => "text-x-generic-symbolic",
-    };
     let title = row_text(&result.title, RESULT_TITLE_CHARS);
     let mut content = vec![
         image_named(icon).pixel_size(ROW_ICON_PX),
@@ -3191,6 +3249,7 @@ pub fn supervise(
         icons,
         store: MenuStore::new(icedtea_registry_schema::connect_in_time, tell_bar),
         power: PowerLine::default(),
+        folders: FolderReader::new(Places::from_env()),
     };
     // A reopen that arrives while the old menu is still tearing down (an
     // `Open` during shutdown) cannot spawn yet — the slot is held — so the
@@ -3255,6 +3314,7 @@ struct Shared {
     icons: IconWorker,
     store: MenuStore,
     power: PowerLine,
+    folders: FolderReader,
 }
 
 /// Spawn one launcher surface into `running`: the `supervise` loop's spawn
@@ -3374,6 +3434,7 @@ fn run_surface(
         icons,
         store,
         power,
+        folders,
     } = shared;
     let notify = {
         let panel_tx = panel_tx.clone();
@@ -3403,9 +3464,8 @@ fn run_surface(
     model.icons = Some(icons.client(move |found| {
         let _ = icons_tx.send(LauncherMsg::IconsResolved(found));
     }));
-    // The files provider is a runtime-only, bounded, read-only index of the
-    // XDG user dirs + recent list. Unit tests leave `files` at `None`.
-    model.files = Some(FilesProvider::from_env());
+    // Not waited for: they may be on a disk that hangs. The files to search come the same way.
+    (model.folders, model.files) = folders.open(inbox.sender());
     model.on_close = Some(notify.clone());
     // Write-back for the next open: pins reach the launcher keys as they are made,
     // and what was launched on every close, on the thread of the store: the menu goes at once.
@@ -3494,6 +3554,7 @@ mod tests {
     use icedtea_ui::view::{Kind, PropName};
 
     use super::*;
+    use crate::launcher::user_dirs::UserDir;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
@@ -3648,6 +3709,8 @@ mod tests {
             assert_legible(For::Panel, Some("launcher-surface"), || view(m));
         };
         let (mut m, _) = seeded();
+        let all = UserDir::ALL.map(|dir| folder(dir, std::path::Path::new("/home/me/Music")));
+        m.folders = all.into();
         shows(&m);
         let _ = update(&mut m, LauncherMsg::AllAppsToggled);
         shows(&m);
@@ -4079,7 +4142,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(dir.join("report.txt"), b"x").expect("fixture");
         let (mut m, _) = seeded();
-        m.files = Some(FilesProvider::scan(std::slice::from_ref(&dir), 10));
+        m.files = Some(FilesProvider::scan(std::slice::from_ref(&dir), 10).into());
         let _ = update(&mut m, LauncherMsg::SearchChanged("report".into()));
         let results = m.results();
         let idx = results
@@ -4572,6 +4635,7 @@ mod tests {
         for down in [0, 1, 2] {
             for favourite in ["firefox", "firetools"] {
                 let (mut m, wm) = seeded();
+                let _ = update(&mut m, LauncherMsg::SearchFocused(true));
                 let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
                 for _ in 0..down {
                     let _ = update(&mut m, LauncherMsg::MoveDown);
@@ -5488,7 +5552,7 @@ mod tests {
         std::fs::write(dir.join("report.txt"), b"x").expect("fixture");
 
         let (mut m, _) = seeded();
-        m.files = Some(FilesProvider::scan(std::slice::from_ref(&dir), 10));
+        m.files = Some(FilesProvider::scan(std::slice::from_ref(&dir), 10).into());
         m.open = true;
         let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let sink = opened.clone();
@@ -6865,6 +6929,143 @@ mod tests {
         assert!(!status.contains(&dir), "{status}");
     }
 
+    fn folder(dir: UserDir, path: &std::path::Path) -> Folder {
+        Folder {
+            dir,
+            name: path.file_name().unwrap().to_str().unwrap().to_string(),
+            path: path.display().to_string(),
+        }
+    }
+
+    /// The folders are between the user and Files, each with its name and icon. A click opens it.
+    // Mutation check: open Files instead, or leave out the look whether it is there.
+    #[test]
+    fn the_rail_has_the_folders_of_the_user_and_opens_them() {
+        use icedtea_ui::view::EventKind;
+        let dir = tempfile::tempdir().expect("a home");
+        let (music, videos) = (dir.path().join("Musik"), dir.path().join("Videos"));
+        std::fs::create_dir(&music).expect("a folder");
+        let (mut m, _) = seeded();
+        m.open = true;
+        m.folder_answer = std::time::Duration::from_secs(60);
+        let opened: Rc<RefCell<Vec<String>>> = Rc::default();
+        let sink = opened.clone();
+        m.file_open = Rc::new(move |path| {
+            sink.borrow_mut().push(path.to_string());
+            Ok(())
+        });
+        let folders = vec![
+            folder(UserDir::Music, &music),
+            folder(UserDir::Videos, &videos),
+        ];
+        let done = update(&mut m, LauncherMsg::FoldersRead(folders));
+        assert!(matches!(done, Cmd::None), "the focus stays where it is");
+        let v = view(&m);
+        let actions = by_id(&v, "launcher_rail_actions").expect("the rail");
+        let ids = actions.children.iter();
+        let ids: Vec<_> = ids
+            .filter_map(|child| child.props.str(PropName::Id))
+            .collect();
+        let expected = [
+            "launcher_user",
+            "launcher_rail_music",
+            "launcher_rail_videos",
+            "launcher_rail_files",
+            "launcher_rail_settings",
+        ];
+        assert_eq!(ids, expected);
+        let button = &actions.children[1];
+        assert_eq!(button.props.str(PropName::Tooltip), Some("Musik"));
+        let icon = icon_name(&button.children[0]);
+        assert_eq!(icon.as_deref(), Some("folder-music-symbolic"));
+
+        let click = |at: usize| actions.children[at].handlers.fire_unit(EventKind::Click);
+        let done = update(&mut m, click(2).expect("it folds"));
+        let status = m.status.clone().expect("a status line");
+        assert!(!quits(&done) && opened.borrow().is_empty());
+        assert!(
+            status.contains("Could not open") && status.contains(&*videos.to_string_lossy()),
+            "{status}"
+        );
+        assert!(quits(&update(&mut m, click(1).expect("it folds"))));
+        assert_eq!(*opened.borrow(), [music.display().to_string()]);
+    }
+
+    /// The folders and files come when they come, and Enter opens what the user has seen.
+    // Mutation check: put them in without `keep_selection`, or search no folders.
+    #[test]
+    fn a_folder_is_found_by_its_name_and_moves_no_selection() {
+        let dir = tempfile::tempdir().expect("a home");
+        let music = dir.path().join("Musicals");
+        std::fs::create_dir(&music).expect("a folder");
+        std::fs::write(dir.path().join("musicals.txt"), b"x").expect("a file");
+        let files = FilesProvider::scan(&[dir.path().to_path_buf()], 10);
+        let titles = |m: &LauncherModel| -> Vec<String> {
+            m.results().into_iter().map(|result| result.title).collect()
+        };
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, LauncherMsg::SearchFocused(true));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("musicals".into()));
+        let _ = update(&mut m, LauncherMsg::FilesRead(files.into()));
+        assert_eq!(titles(&m), ["musicals.txt"]);
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        let _ = update(&mut m, LauncherMsg::MoveUp);
+        let before = m.selected.map(|at| titles(&m)[at].clone());
+        let folders = vec![folder(UserDir::Music, &music)];
+        let _ = update(&mut m, LauncherMsg::FoldersRead(folders));
+        assert_eq!(titles(&m), ["Musicals", "musicals.txt"]);
+        let after = m.selected.map(|at| titles(&m)[at].clone());
+        assert_eq!(after, before.or(Some("musicals.txt".to_string())));
+        let row = result_node_id(ProviderKind::File, &music.display().to_string());
+        let v = view(&m);
+        let row = by_id(&v, &row).expect("its row");
+        let icon = icon_name(&row.children[0].children[0]);
+        assert_eq!(icon.as_deref(), Some("folder-music-symbolic"));
+        assert_eq!(m.files.as_ref().map(|files| files.len()), Some(1));
+    }
+
+    /// The focus is on a button of the rail while a search shows. What comes by itself leaves it
+    /// there, and Enter to it.
+    // Mutation check: select in `keep_selection` what a search would open, wherever the focus is.
+    #[test]
+    fn news_take_no_focus_from_a_button() {
+        let dir = tempfile::tempdir().expect("a home");
+        let first = dir.path().join("fire");
+        std::fs::create_dir(&first).expect("a folder");
+        std::fs::write(dir.path().join("fire.txt"), b"x").expect("a file");
+        let files = FilesProvider::scan(&[dir.path().to_path_buf()], 10);
+        let used = LauncherConfig {
+            recency: [("firetools".to_string(), (9, 9))].into(),
+            ..LauncherConfig::default()
+        };
+        let loaded = Loaded {
+            launcher: used.clone(),
+            ..Loaded::default()
+        };
+        for news in [
+            LauncherMsg::FoldersRead(vec![folder(UserDir::Music, &first)]),
+            LauncherMsg::FilesRead(files.into()),
+            LauncherMsg::ConfigCame(loaded.into()),
+            LauncherMsg::StoreChanged((LauncherConfig::default(), used).into()),
+        ] {
+            let what = format!("{news:?}");
+            for is_searching in [false, true] {
+                let (mut m, _) = seeded();
+                m.reset(&LauncherConfig::default());
+                let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+                let _ = update(&mut m, LauncherMsg::SearchFocused(is_searching));
+                let opens = |m: &LauncherModel| m.results()[m.selected.unwrap_or(0)].id.clone();
+                let before = opens(&m);
+                let done = update(&mut m, news.clone());
+                assert!(matches!(done, Cmd::None), "{what}");
+                match is_searching {
+                    true => assert_eq!(opens(&m), before, "{what}"),
+                    false => assert_eq!(m.selected, None, "{what}"),
+                }
+            }
+        }
+    }
+
     /// The unset/empty `$HOME` guard is where the "no home" judgement is
     /// made; it is a status line rather than a silent no-op.
     #[test]
@@ -7210,7 +7411,7 @@ mod tests {
                 score: 0,
                 weight: 0,
             };
-            let row = result_button("file", &result, false, None);
+            let row = result_button("file", "icon", &result, false, None);
             assert_eq!(
                 told(&row, &result_node_id(ProviderKind::File, "f")),
                 expected

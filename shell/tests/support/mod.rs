@@ -1015,6 +1015,31 @@ pub fn clip_entry(id: u64, preview: &str) -> ClipEntry {
     }
 }
 
+/// The nodes of the last frame in a report, each with its middle. The report grows line by line
+/// while it is read, so there may be only the first ones: look for the last one that is needed.
+#[must_use]
+pub fn nodes(report: &Path) -> Vec<(String, (f64, f64))> {
+    let report = std::fs::read_to_string(report).unwrap_or_default();
+    // Not of a line that has only begun.
+    let whole = report.rfind('\n').map_or("", |end| &report[..end]);
+    let last = whole.rfind("frame ").map_or("", |start| &whole[start..]);
+    let node = |line: &str| {
+        let mut words = line.strip_prefix("alloc ")?.split_whitespace();
+        let id = words.next()?.to_string();
+        let mut next = || words.next()?.parse::<f64>().ok();
+        let (x, y, width, height) = (next()?, next()?, next()?, next()?);
+        Some((id, (x + width / 2.0, y + height / 2.0)))
+    };
+    last.lines().filter_map(node).collect()
+}
+
+/// The middle of the node in the last frame of a report.
+#[must_use]
+pub fn middle(report: &Path, id: &str) -> Option<(f64, f64)> {
+    let mut nodes = nodes(report).into_iter();
+    nodes.find(|(other, _)| other == id).map(|(_, at)| at)
+}
+
 /// Write `frame` to `path` as a picture that ImageMagick reads.
 ///
 /// # Panics

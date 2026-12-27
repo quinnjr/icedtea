@@ -78,6 +78,7 @@ fn the_target_pulls_in_every_component() {
     for unit in [
         "icedtea-registryd.service",
         "icedtea-wayland-env.service",
+        "icedtea-user-dirs.service",
         "icedtea-notifications.service",
         "icedtea-clipboard.service",
         "icedtea-session.service",
@@ -203,6 +204,7 @@ fn the_registry_is_started_first_and_nothing_waits_until_it_is_ready() {
                 "icedtea-registryd.service"
                     | "icedtea-wayland-env.service"
                     | "icedtea-session-end.service"
+                    | "icedtea-user-dirs.service"
             );
         assert!(
             !is_client || before.split_whitespace().any(|unit| unit == name),
@@ -232,6 +234,34 @@ fn only_what_starts_nothing_is_restricted() {
         restricts("icedtea-registryd.service"),
         ["NoNewPrivileges=yes", "RestrictAddressFamilies=AF_UNIX"]
     );
+}
+
+/// The login goes on whatever becomes of the user's folders: the unit counts as started once the
+/// script runs, and it has an end.
+#[test]
+fn nothing_waits_for_the_folders_of_the_user() {
+    let read = |file: &str| std::fs::read_to_string(units_dir().join(file)).expect("unit file");
+    let unit = read("icedtea-user-dirs.service");
+    for line in [
+        "Type=exec",
+        "RuntimeMaxSec=30",
+        "TimeoutStopSec=5",
+        "Before=icedtea-shell.service",
+        // The package's own would run the tool without a look at the folders.
+        "Conflicts=xdg-user-dirs.service xdg-user-dirs-update.service",
+        "ExecStart=/usr/bin/env icedtea-user-dirs",
+    ] {
+        assert!(unit.lines().any(|other| other == line), "{line}");
+    }
+    let needs = |line: &str| line.starts_with("Requires=") || line.starts_with("BindsTo=");
+    for file in unit_files() {
+        let unit = std::fs::read_to_string(&file).expect("unit file");
+        let mut lines = unit.lines().filter(|line| needs(line));
+        assert!(!lines.any(|line| line.contains("user-dirs")), "{file:?}");
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vagrant/provision-system.sh");
+    let script = std::fs::read_to_string(script).expect("provisioning script");
+    assert!(script.contains(" xdg-user-dirs ") && script.contains("bin/icedtea-user-dirs"));
 }
 
 #[test]

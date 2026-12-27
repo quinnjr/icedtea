@@ -44,6 +44,12 @@ The compositor requires system wlroots 0.20, at least 0.20.3 (with XWayland
 headers for X11 support). Older ones can crash when an output is switched on.
 GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
 
+An installed session should have `xdg-user-dirs` (its name on Arch, Debian and
+Fedora), which makes Documents, Music and the user's other folders at the login,
+in the user's language. Without it the session makes them with English names.
+If it is installed later, `xdg-user-dirs-update --force` makes those of the
+language, and leaves the English ones and what is in them where they are.
+
 ### Running in a window
 
 For development the compositor runs in a window on another desktop, Wayland or
