@@ -213,9 +213,10 @@ impl FocusRing {
     /// remembers the focus; the matching release clears the flag only if the
     /// focus did not move while the key was down, and sets it otherwise --
     /// so `Tab` shows the ring and typing a letter hides it. `Alt` alone
-    /// forces it on, which is how a menu mnemonic reveals itself. An arrow that
-    /// has nowhere to go leaves it as it is, where GTK's would hide it: the
-    /// user is still looking for where they are.
+    /// forces it on, which is how a menu mnemonic reveals itself. An arrow, or
+    /// `Home` and its like, that does not move the focus leaves it as it is,
+    /// where GTK's would hide it: the user is still looking for where they are,
+    /// or moves what has the focus, as the separator of a paned.
     pub fn note_key(&mut self, ev: &KeyEvent) {
         if matches!(ev.keysym, xkb::Keysym::Alt_L | xkb::Keysym::Alt_R) {
             self.focus_visible = true;
@@ -234,13 +235,22 @@ impl FocusRing {
             (Some(a), Some(b)) => !a.ptr_eq(b),
             _ => true,
         };
-        let stays = matches!(
-            window_binding(&KeyEvent {
-                pressed: true,
-                ..ev.clone()
-            }),
-            Some(Binding::Move(_))
-        );
+        let press = KeyEvent {
+            pressed: true,
+            ..ev.clone()
+        };
+        let stays = matches!(window_binding(&press), Some(Binding::Move(_)))
+            || matches!(
+                ev.keysym,
+                xkb::Keysym::Home
+                    | xkb::Keysym::End
+                    | xkb::Keysym::Page_Up
+                    | xkb::Keysym::Page_Down
+                    | xkb::Keysym::KP_Home
+                    | xkb::Keysym::KP_End
+                    | xkb::Keysym::KP_Page_Up
+                    | xkb::Keysym::KP_Page_Down
+            );
         self.focus_visible = moved || (stays && self.focus_visible);
         self.apply_visible();
     }
@@ -925,7 +935,7 @@ mod tests {
     }
 
     /// At the edge, or where there is one widget alone.
-    // Mutation check: have an arrow that moves nothing hide the ring, or show it.
+    // Mutation check: have an arrow, or `End`, that moves nothing hide the ring, or show it.
     #[test]
     fn an_arrow_with_nowhere_to_go_leaves_the_ring_as_it_is() {
         let grid = grid();
@@ -933,14 +943,14 @@ mod tests {
         for (cause, shown) in [(FocusCause::Keyboard, true), (FocusCause::Pointer, false)] {
             let mut ring = <FocusRing as Default>::default();
             ring.set_focus(Some(&first), cause);
-            for pressed in [true, false] {
-                ring.note_key(&key(
-                    xkb::Keysym::Left,
-                    Mods::empty(),
-                    Mods::empty(),
-                    pressed,
-                ));
-                assert_eq!(ring.focus_visible(), shown, "{pressed}");
+            for (sym, pressed) in [
+                (xkb::Keysym::Left, true),
+                (xkb::Keysym::Left, false),
+                (xkb::Keysym::End, true),
+                (xkb::Keysym::End, false),
+            ] {
+                ring.note_key(&key(sym, Mods::empty(), Mods::empty(), pressed));
+                assert_eq!(ring.focus_visible(), shown, "{sym:?} {pressed}");
                 let state = first.states().contains(PseudoStates::FOCUS_VISIBLE);
                 assert_eq!(state, shown);
             }

@@ -266,8 +266,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
     }
 
     fn tick(&mut self, _now: std::time::Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        if let Some((at, _)) = self.span(cx.tree, cx.node) {
+        if let Some((at, _)) = self.span(cx.tree, cx.node)
+            && at != self.handle
+        {
             self.handle = at;
+            // The ring is not a node that moves.
+            cx.node.note_look();
         }
         Vec::new()
     }

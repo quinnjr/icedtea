@@ -3954,7 +3954,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         close_popup(&mut rt, key);
                         window.close_popup(key);
                     }
-                    Cmd::ResizePopup(key, size) => window.resize_popup(key, size)?,
+                    Cmd::ResizePopup(key, size) => match window.resize_popup(key, size) {
+                        Err(error @ SurfaceError::Protocol(_)) => {
+                            tracing::warn!(?error, "a popup keeps its size");
+                        }
+                        done => done?,
+                    },
                     // P0-D7: the only way out of a watch once `run` owns the
                     // window. An id `run` minted for the inbox is not one an
                     // app can name, and an unknown id is a no-op, so this can

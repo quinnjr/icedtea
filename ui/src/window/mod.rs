@@ -1641,6 +1641,9 @@ impl Window {
                     // gets 16 px icons stretched to 32.
                     self.icons.set_scale(u32::try_from(*factor).unwrap_or(1));
                     self.dirty = true;
+                    for popup in &mut self.popups {
+                        popup.dirty = true;
+                    }
                 }
                 _ => {}
             }
