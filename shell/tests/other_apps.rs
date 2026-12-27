@@ -103,7 +103,7 @@ fn other_programs_are_told_of_the_mode() {
     };
     let asked_for = || std::fs::read_to_string(&asked);
     // Or it may go by the last of the two only.
-    let dark = wanted("prefer-dark", "Adwaita-dark");
+    let dark = wanted("prefer-dark", "'Adwaita-dark'");
     assert!(is_as_wanted(&dark), "{:?}", asked_for());
 
     let registry = Registry::connect().expect("the registry");
@@ -130,7 +130,7 @@ fn other_programs_are_told_of_the_mode() {
     let last = looks.try_iter().last().expect("a look");
     assert_eq!(last.scheme, ColorScheme::Light);
 
-    let mut wanted = [dark, wanted("prefer-light", "Adwaita")].concat();
+    let mut wanted = [dark, wanted("prefer-light", "'Adwaita'")].concat();
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
 
     // A theme that the user has chosen stays.

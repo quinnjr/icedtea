@@ -261,12 +261,12 @@ struct Limits {
 const LIMITS: Limits = Limits {
     call: CALL_TIMEOUT,
     pause: Duration::from_secs(1),
-    // There may never be a `gsettings`, which is not to wake anybody all the time.
     longest: Duration::from_secs(300),
 };
 
 /// Have GNOME's settings be the last of what is `told`, as far as it is installed. What fails is
-/// tried again, less and less often, and at once if there is news. Once all is done it waits.
+/// tried again, less and less often, and at once if there is news. Once all is done, or refused
+/// for long enough, it waits.
 fn keep_gsettings(told: &Receiver<Told>, file: Option<PathBuf>, limits: Limits) {
     let mut wish = None;
     let mut is_set = None;
@@ -300,13 +300,19 @@ fn keep_gsettings(told: &Receiver<Told>, file: Option<PathBuf>, limits: Limits) 
                 Some(wanted)
             }
             Err(err) => {
-                pause = Some(match pause {
-                    Some(last) => (last * 2).min(limits.longest),
+                pause = match pause {
+                    // Another try after so long is only for what may be slow. What is refused, or
+                    // not there, will be with the next news.
+                    Some(last) if last >= limits.longest && !kept.program.is_stuck.get() => {
+                        tracing::warn!(err, "GTK programs are not told before the next change");
+                        None
+                    }
+                    Some(last) => Some((last * 2).min(limits.longest)),
                     None => {
                         tracing::warn!(err, "GTK programs do not hear of all that is chosen yet");
-                        limits.pause
+                        Some(limits.pause)
                     }
-                });
+                };
                 None
             }
         };
@@ -358,8 +364,8 @@ impl Wanted {
     /// What cannot be done holds up nothing else, and the first of that is the error.
     fn set(&self, kept: &mut Kept) -> Result<(), String> {
         let (scheme, usual) = match self.scheme {
-            ColorScheme::Dark => ("prefer-dark", "Adwaita-dark"),
-            ColorScheme::Light => ("prefer-light", "Adwaita"),
+            ColorScheme::Dark => ("prefer-dark", "'Adwaita-dark'"),
+            ColorScheme::Light => ("prefer-light", "'Adwaita'"),
         };
         kept.program.is_stuck.set(false);
         kept.program.run(&["set", SCHEMA, "color-scheme", scheme])?;
@@ -398,13 +404,27 @@ fn is_own_of_gtk(name: &str) -> bool {
 }
 
 /// What was there before we set a key of [`SCHEMA`].
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Own {
     /// The user's value, if it is another than the key has by itself.
     had: Option<String>,
     /// What we set. While that is not sure to have been done it is also all that may be there
     /// instead: a call that is given up may still be served, later.
     ours: Vec<String>,
+}
+
+impl Own {
+    /// `value` may be there as well from now on. The first one stands for itself: with another
+    /// after it, be it the same, it is not sure.
+    fn may_be(&mut self, value: String) {
+        if !self.ours.iter().skip(1).any(|one| *one == value) {
+            self.ours.push(value);
+        }
+    }
+
+    fn is_sure(&self) -> bool {
+        self.ours.len() <= 1
+    }
 }
 
 /// The values that are the user's own, in a file: whoever takes a choice back gets them again,
@@ -496,22 +516,20 @@ impl Kept {
         let now = self.program.get(key)?;
         let own = self.all()?.remove(key);
         // What was given up before may still come.
-        let maybe = own.as_ref().filter(|own| own.ours.len() > 1);
+        let maybe = own.as_ref().filter(|own| !own.is_sure());
         let maybe = maybe.map(|own| own.ours.clone()).unwrap_or_default();
         let is_sure = maybe.is_empty();
         let had = match own {
             Some(own) if own.ours.contains(&now) => own.had,
-            _ => Some(now.clone()).filter(|now| self.program.usual(key).as_ref() != Ok(now)),
+            _ => self.theirs(key, &now),
         };
-        let mut ours = vec![value.to_owned()];
+        let ours = vec![value.to_owned()];
+        let mut own = Own { had, ours };
         for one in maybe.into_iter().chain([now.clone()]) {
-            // The first stands for itself: with another there it is not sure.
-            if !ours[1..].contains(&one) {
-                ours.push(one);
-            }
+            own.may_be(one);
         }
         // Not before that is safe: there is nothing else that knows it.
-        self.all()?.insert(key.to_owned(), Own { had, ours });
+        self.all()?.insert(key.to_owned(), own);
         self.write()?;
         // One after the other is served: after this, nothing from before comes any more.
         if now != value || !is_sure {
@@ -524,54 +542,69 @@ impl Kept {
         self.write()
     }
 
+    /// `now` as what the user has set, or nothing if `key` has that by itself.
+    fn theirs(&self, key: &str, now: &str) -> Option<String> {
+        let is_usual = self.program.usual(key).is_ok_and(|usual| usual == now);
+        (!is_usual).then(|| now.to_owned())
+    }
+
     /// Have `key` be `value`, which is not ours, or what it is by itself.
     fn put(&mut self, key: &'static str, value: Option<&str>) -> Result<(), String> {
         self.told.remove(key);
+        // If the file cannot be read, nothing is ours.
+        let own = self.all().ok().and_then(|all| all.get_mut(key));
+        if let Some(own) = own {
+            // Until it is sure to be done, either may be there.
+            let value = value.map(str::to_owned);
+            if let Some(value) = value.or_else(|| own.ours.first().cloned()) {
+                own.may_be(value);
+            }
+            self.write()?;
+        }
         let done = match value {
             Some(value) => self.program.run(&["set", SCHEMA, key, value]),
             None => self.program.run(&["reset", SCHEMA, key]),
         };
-        if done.is_err()
-            && let Some(own) = self.all()?.get_mut(key)
-        {
-            // It may be done yet, and what is ours is not sure to be there.
-            let maybe = value
-                .map(str::to_owned)
-                .or_else(|| own.ours.first().cloned());
-            own.ours.extend(maybe);
-            self.write()?;
-        }
         done.map(drop)
+    }
+
+    /// What `key` is, and what is kept of it. What somebody has set since a call that was given up
+    /// is theirs from now on: it has to be put there once more, after what may still come of that,
+    /// and is then no longer told from what is ours.
+    fn look(&mut self, key: &'static str) -> Result<(String, Option<Own>), String> {
+        let now = self.program.get(key)?;
+        let own = self.all()?.get(key);
+        if own.is_some_and(|own| !own.is_sure() && !own.ours.contains(&now)) {
+            let had = self.theirs(key, &now);
+            if let Some(own) = self.all()?.get_mut(key) {
+                own.had = had;
+            }
+        }
+        let own = self.all()?.get(key).cloned();
+        Ok((now, own))
     }
 
     /// What `key` would be without us.
     fn without(&mut self, key: &'static str) -> Result<String, String> {
-        let now = self.program.get(key)?;
-        match self.all()?.get(key) {
-            Some(own) if own.ours.contains(&now) => match own.had.clone() {
+        match self.look(key)? {
+            (now, Some(own)) if own.ours.contains(&now) => match own.had {
                 Some(had) => Ok(had),
                 None => self.program.usual(key),
             },
-            _ => Ok(now),
+            (now, _) => Ok(now),
         }
     }
 
-    /// Have `key` be what it was before us, if it is ours.
+    /// Have `key` be what it was before us, if it is ours or may still become so.
     fn give_back(&mut self, key: &'static str) -> Result<(), String> {
         if !self.all()?.contains_key(key) {
             return Ok(());
         }
-        let now = self.program.get(key)?;
-        let own = self.all()?.get(key);
-        let (had, is_ours, is_sure) = own.map_or((None, false, true), |own| {
-            let is_ours = own.ours.contains(&now);
-            (own.had.clone(), is_ours, own.ours.len() == 1)
-        });
-        if is_ours {
-            self.put(key, had.as_deref())?;
-        } else if !is_sure {
-            // What somebody has set since is to be there after ours as well, if that still comes.
-            self.put(key, Some(&now))?;
+        let (now, own) = self.look(key)?;
+        if let Some(own) = own
+            && (own.ours.contains(&now) || !own.is_sure())
+        {
+            self.put(key, own.had.as_deref())?;
         }
         self.forget(key)
     }
@@ -749,6 +782,7 @@ echo "$@" >> "$0.asked"
 date +%s%N >> "$0.times"
 if mv "$0.once.stuck" "$0.was" 2> /dev/null; then exec sleep 1000; fi
 if [ -e "$0.all.stuck" ]; then exec sleep 1000; fi
+if [ -e "$0.no.stuck" ]; then echo "No such schema" >&2; exit 1; fi
 if [ "$1 $3" = "set gtk-theme" ] && [ -e "$0.theme.stuck" ]; then exec sleep 1000; fi
 case $1 in
     get) cat "$0.$3";;
@@ -934,6 +968,75 @@ esac
         thread.join().expect("it ended");
         assert!(begun.elapsed() < Duration::from_secs(5));
         drop(home);
+    }
+
+    // Mutation checks: go on for ever; stop for good; stop before the pause is as long as it gets.
+    #[test]
+    fn what_is_refused_is_left_until_there_is_news() {
+        let ms = Duration::from_millis;
+        let fake = Fake::start("no.stuck", 5000, ms(100), ms(400));
+        fake.wish(ColorScheme::Dark, None, None);
+        // At once, and after 100, 200 and 400 ms.
+        fake.wait_asked("prefer-dark", 4);
+        std::thread::sleep(ms(500));
+        let sleeps = fake.sleeps();
+        std::thread::sleep(ms(1500));
+        assert_eq!((fake.count("prefer-dark"), fake.sleeps()), (4, sleeps));
+        fake.wish(ColorScheme::Light, None, None);
+        fake.wait_asked("prefer-light", 2);
+        fake.free("no.stuck");
+        fake.is("color-scheme", "prefer-light");
+    }
+
+    /// While a call that gives theirs back is not served, somebody sets another value. That is
+    /// theirs from then on, however often it takes to have it there for good.
+    // Mutation checks: leave what they had as it was, for GTK's own theme or for any other; keep a
+    // value once more with each try; note only after a call what it may do; set what is there by
+    // itself.
+    #[test]
+    fn what_is_set_in_between_is_theirs() {
+        let fake = Fake::start("", 1000, NEVER, NEVER);
+        let set = |theme: &str| format!("set org.gnome.desktop.interface gtk-theme {theme}\n");
+        let write = |name: &str, text: &str| std::fs::write(fake.file(name), text).expect("a file");
+        let kept = || std::fs::read_to_string(fake.home.path().join("kept")).expect("a file");
+        let give_back = |theme: &str| {
+            let before = fake.count(&set(theme));
+            fake.wish(ColorScheme::Light, None, None);
+            fake.wait_asked(&set(theme), before + 1);
+        };
+        for theirs in ["'X'", "'Adwaita'"] {
+            for is_another_chosen in [false, true] {
+                write("gtk-theme", "'Own'\n");
+                fake.wish(ColorScheme::Light, Some("Arc"), None);
+                fake.is("gtk-theme", "'Arc'");
+                write("theme.stuck", "");
+                for _ in 0..2 {
+                    give_back("'Own'");
+                    // It is there before the call is through, and not once more for the second.
+                    assert_eq!(kept(), "gtk-theme\t'Own'\t'Arc'\t'Own'\n");
+                }
+                write("gtk-theme", &format!("{theirs}\n"));
+                give_back(theirs);
+                fake.free("theme.stuck");
+                if is_another_chosen {
+                    fake.wish(ColorScheme::Light, Some("Arc-Dark"), None);
+                    fake.is("gtk-theme", "'Arc-Dark'");
+                }
+                fake.wish(ColorScheme::Light, None, None);
+                fake.is_theirs("gtk-theme", theirs);
+            }
+        }
+        // Where nobody had set it nobody has after it.
+        write("gtk-theme", "'Usual'\n");
+        fake.wish(ColorScheme::Light, Some("Arc"), None);
+        fake.is("gtk-theme", "'Arc'");
+        write("late.stuck", "");
+        fake.wish(ColorScheme::Light, None, None);
+        fake.is("gtk-theme", "'Usual'");
+        fake.free("late.stuck");
+        fake.wish(ColorScheme::Light, None, None);
+        fake.is_theirs("gtk-theme", "'Usual'");
+        assert_eq!(fake.count(&set("'Usual'")), 0);
     }
 
     /// It is not waited for the end of a pause, and what was wished in between is passed over.

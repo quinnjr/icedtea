@@ -142,7 +142,7 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     };
 
     // Nothing is chosen, and nothing touched but what goes by the mode.
-    wait_for("gtk-theme", "Adwaita-dark");
+    wait_for("gtk-theme", "'Adwaita-dark'");
     let asked = || std::fs::read_to_string(at("bin/gsettings.asked")).unwrap_or_default();
     for key in ["icon-theme", "cursor-", "font-name"] {
         assert!(!asked().contains(key), "{}", asked());
@@ -166,7 +166,7 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     home.install_icons();
     wait_for("icon-theme", "'Pretty'");
     set(themes::GTK, name("../Arc"));
-    wait_for("gtk-theme", "Adwaita-dark");
+    wait_for("gtk-theme", "'Adwaita-dark'");
     set(themes::ICONS, Value::Null);
     wait_for("icon-theme", "'Theirs'");
 
@@ -177,7 +177,7 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     wait_for("cursor-size", "reset");
     settle(ColorScheme::Light);
     wait_for("cursor-theme", "'Another'");
-    wait_for("gtk-theme", "Adwaita");
+    wait_for("gtk-theme", "'Adwaita'");
     set(themes::FONT, Value::Null);
     wait_for("font-name", "'Theirs 10'");
 }
@@ -285,10 +285,10 @@ fn what_was_kept_is_not_lost_for_a_file_that_is_damaged() {
     std::os::unix::fs::symlink("gsettings", &kept).expect("a link");
     let second = apps::Apps::start();
     tell(&second, Some("Pretty"), ColorScheme::Dark);
-    is("gtk-theme", "Adwaita-dark");
+    is("gtk-theme", "'Adwaita-dark'");
     // By then it is through with that.
     tell(&second, Some("Pretty"), ColorScheme::Light);
-    is("gtk-theme", "Adwaita");
+    is("gtk-theme", "'Adwaita'");
     is("icon-theme", "'Theirs'");
     let asked = std::fs::read_to_string(home.at("bin/gsettings.asked")).expect("it was asked");
     assert!(!asked.contains("icon-theme 'Pretty'"), "{asked}");
@@ -301,5 +301,5 @@ fn what_was_kept_is_not_lost_for_a_file_that_is_damaged() {
     is("icon-theme", "'Pretty'");
     tell(&second, None, ColorScheme::Light);
     is("icon-theme", "'Theirs'");
-    is("gtk-theme", "Adwaita");
+    is("gtk-theme", "'Adwaita'");
 }

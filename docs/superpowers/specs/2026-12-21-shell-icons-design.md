@@ -397,7 +397,8 @@ order reversed. The B3 review loop is not interrupted for it.
   waits for them, and a `gsettings` that does not end is ended, as the
   service behind it may be long at writing to the disk. That may still be served
   later. The shell tries again, after 1 s and then twice as long each time up to
-  5 min, at once if there is news, and not at all once it is done. The portal
+  5 min, at once if there is news, and not at all once it is done. What is refused,
+  as without `gsettings`, is left there until there is news. The portal
   finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
   gives to the user manager for as long as the session is there, and it starts
   only within `graphical-session.target`, which `icedtea-session.target` binds.
