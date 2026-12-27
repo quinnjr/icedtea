@@ -158,7 +158,8 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// * `14` -- `StartMenuIs(tb)`: what the shell did for the `StartMenuRequested` of this `seq`,
 ///   `true` once the menu is on screen and `false` once it closes it. Keys are held until then.
 ///   And the `StartMenuDismissed` signal, for Escape before the menu is there, which is answered
-///   in the same way.
+///   in the same way. Since `16` it is for the notification area as well, whichever was asked for
+///   last, and has kept its name.
 /// * `15` -- `ScreenLayout()->(a(iiii)au)` (a [`ScreenLayout`]), and the `ScreensChanged` signal.
 /// * `16` -- the `TrayRequested` signal, for the shortcut that opens and closes the notification
 ///   area. `StartMenuIs` answers it as well.

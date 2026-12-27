@@ -698,7 +698,7 @@ fn when_it_is_the_notification_area(registry: &Registry) {
     // What is typed ahead is for it alone.
     it.ask_for_tray();
     it.type_keys(&[A]);
-    let mut menu = it.map(LAUNCHER_NAMESPACE, false);
+    let mut menu = LayerPanelClient::map_for(&it.compositor.socket, LAUNCHER_NAMESPACE);
     it.answer(&shell, true);
     menu.pump();
     assert_eq!(menu.keys_pressed(), [0; 0], "the menu is not it");
@@ -741,6 +741,47 @@ fn when_it_is_the_notification_area(registry: &Registry) {
     it.compositor.settle();
     let heard = it.heard();
     assert!(!is_steady || heard.is_empty(), "{heard:?}");
+
+    // The other may be late, once this one was asked for. It has the keyboard only when this one
+    // goes, and before the window.
+    std::thread::sleep(Duration::from_millis(700));
+    it.heard();
+    let menus = [LAUNCHER_NAMESPACE, TRAY_NAMESPACE];
+    for (first, last) in [(0, 1), (1, 0)] {
+        let case = format!("{} is late", menus[first]);
+        for at in [first, last] {
+            if menus[at] == TRAY_NAMESPACE {
+                it.ask_for_tray();
+            } else {
+                it.type_keys(&[SUPER]);
+            }
+        }
+        let mut wanted = it.map(menus[last], false);
+        it.answer(&shell, true);
+        let mut late = LayerPanelClient::map_for(&it.compositor.socket, menus[first]);
+        it.compositor.settle();
+        it.type_keys(&[A]);
+        wanted.pump();
+        late.pump();
+        let keys = (wanted.keys_pressed(), late.keys_pressed());
+        assert_eq!(keys, (&[A][..], &[][..]), "{case}");
+        drop(wanted);
+        assert!(
+            late.wait_until(LayerPanelClient::panel_has_keyboard),
+            "{case}"
+        );
+        // The end of a word that was for the other is for nobody.
+        std::thread::sleep(Duration::from_millis(700));
+        it.type_keys(&[A, ENTER]);
+        late.pump();
+        assert_eq!(late.keys_pressed(), [A, ENTER], "{case}");
+        it.unmap(late);
+        let heard = it.heard();
+        assert!(
+            !heard.contains(&A) && !heard.contains(&ENTER),
+            "{case}: {heard:?}"
+        );
+    }
 
     shell.release_name(SHELL_BUS_NAME).expect("the name");
 }

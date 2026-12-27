@@ -73,6 +73,9 @@ pub(crate) struct StartMenu<Id = LayerSurfaceId> {
     surfaces: Vec<Shown<Id>>,
     /// What the shell was asked last, until the keys have gone where they belong.
     asked: Option<Asked>,
+    /// The menu that was asked for last, until it goes or something is pressed. The other may be
+    /// late, and comes on screen without the keyboard then.
+    wanted: Option<Menu>,
     /// There while what is typed is for a menu that has yet to have the keyboard.
     typing: Option<Typing>,
     /// When the last text was typed into the menu, or is held for it.
@@ -82,6 +85,8 @@ pub(crate) struct StartMenu<Id = LayerSurfaceId> {
     is_done: bool,
     /// Whether Escape was the last key, and closes a menu that is not gone yet.
     is_escaped: bool,
+    /// Whether Escape was the last key, whatever it was for.
+    was_escape: bool,
     /// Whether the last key or press may have chosen something in the menu. That may open a popup,
     /// which is not there at once, and the next Escape is for it.
     has_chosen: bool,
@@ -123,10 +128,12 @@ impl<Id> Default for StartMenu<Id> {
             shell: None,
             surfaces: Vec::new(),
             asked: None,
+            wanted: None,
             typing: None,
             text: None,
             is_done: false,
             is_escaped: false,
+            was_escape: false,
             has_chosen: false,
             bars: HashMap::new(),
         }
@@ -145,6 +152,7 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
             is_open: None,
             is_dismissal: false,
         });
+        self.wanted = self.shell.map(|_| menu);
         self.asked.is_some()
     }
 
@@ -179,6 +187,7 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
             && asked.event == Some(event)
         {
             asked.is_open = Some(is_open);
+            self.wanted = self.wanted.filter(|_| is_open);
         }
     }
 
@@ -252,13 +261,18 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         if is_enter || keysym == KEY_Escape {
             self.text = None;
             // The notification area stays for its popups, one of which may ask for a password.
-            self.is_done = menu == Menu::Start || self.is_escaped;
+            // The first Escape after Enter may be for such a popup, or close the area if there is
+            // none. That can't be told here, so a word typed right after it is lost if the area
+            // goes meanwhile. A second one in a row leaves no doubt.
+            let is_twice = keysym == KEY_Escape && self.was_escape;
+            self.is_done = menu == Menu::Start || self.is_escaped || is_twice;
         } else if is_space {
             // It may choose what has the focus, or be one of the search: the next letter tells.
             self.text = None;
         } else if !self.is_done && !is_a_modifier(keysym) {
             self.text = Some(now);
         }
+        self.was_escape = keysym == KEY_Escape;
     }
 
     /// Something was pressed that is no key, `on` one of them or elsewhere: what was typed before
@@ -267,7 +281,8 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         self.text = None;
         self.is_done = on == Some(Menu::Start);
         self.has_chosen = on.is_some();
-        self.is_escaped = false;
+        (self.is_escaped, self.was_escape) = (false, false);
+        self.wanted = None;
     }
 
     /// The menu goes, and had the keyboard. If that is in the middle of a word the rest is lost,
@@ -288,6 +303,13 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
     fn close(&mut self) {
         self.typing = None;
         self.asked = None;
+        self.wanted = None;
+    }
+
+    /// Whether this is a menu that the user no longer waits for, as they asked for the other since.
+    fn is_too_late(&self, id: Id) -> bool {
+        let other = |it: &Shown<Id>| self.wanted.is_some_and(|wanted| wanted != it.menu);
+        self.shown(id).is_some_and(other)
     }
 
     fn came(&mut self, menu: Menu, id: Id) {
@@ -309,6 +331,14 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
     }
 
     fn went(&mut self, id: Id) {
+        // It may be an old one of the same menu, while that is asked for anew.
+        if self.asked.is_none()
+            && self
+                .shown(id)
+                .is_some_and(|it| Some(it.menu) == self.wanted)
+        {
+            self.wanted = None;
+        }
         self.surfaces.retain(|shown| shown.id != id);
     }
 
@@ -318,6 +348,7 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         if self.shell != shell {
             self.shell = shell;
             self.asked = None;
+            self.wanted = None;
         }
     }
 
@@ -473,10 +504,12 @@ impl State {
         self.tray_activated = None;
     }
 
-    /// If it may be `on_menu`, that is the one that has the keyboard, or else the start menu.
+    /// If it may be `on_menu`, that is the one that has the keyboard, or is on its way, or else the
+    /// start menu.
     fn start_menu_pressed(&mut self, on_menu: bool) {
         let has_it = self.start_menu_with_keyboard().map(|(menu, _)| menu);
-        let menu = on_menu.then(|| has_it.unwrap_or(Menu::Start));
+        let asked = self.start_menu.asked.map(|asked| asked.menu);
+        let menu = on_menu.then(|| has_it.or(asked).unwrap_or(Menu::Start));
         self.start_menu.pressed(menu);
     }
 
@@ -501,6 +534,12 @@ impl State {
         if let Some(pid) = pid.filter(|_| namespace == BAR_NAMESPACE && !is_sandboxed) {
             menu.bars.insert(surface.id(), pid);
         }
+    }
+
+    /// Whether this layer surface is to come on screen without the keyboard: see
+    /// [`StartMenu::is_too_late`].
+    pub(crate) fn is_menu_too_late(&self, id: LayerSurfaceId) -> bool {
+        self.start_menu.is_too_late(id)
     }
 
     /// A layer surface is on screen, and has the keyboard if it is to and nothing kept it.
@@ -672,6 +711,76 @@ mod tests {
             menu.went(id);
             menu.answered(menu.shell, 5, false);
             assert_eq!(menu.settles(Some(id)), None);
+        }
+    }
+
+    /// The one that was asked for before the last one comes without the keyboard: until the last one
+    /// is gone or refused, or something is pressed.
+    // Mutation checks: never; for ever; for the last one as well; forget it with an old surface.
+    #[test]
+    fn a_menu_that_the_user_no_longer_waits_for_is_too_late() {
+        let start = || {
+            let mut menu = StartMenu::<u32>::default();
+            menu.shell_is(Some(1));
+            assert!(menu.ask(Menu::Start, 1, None) && menu.ask(Menu::Tray, 2, None));
+            menu.came(Menu::Start, 1);
+            assert!(menu.is_too_late(1));
+            menu
+        };
+        type Then = fn(&mut StartMenu<u32>);
+        let ends: [Then; 5] = [
+            |menu| menu.pressed(None),
+            |menu| menu.answered(Some(1), 2, false),
+            |menu| menu.shell_is(Some(2)),
+            StartMenu::close,
+            |menu| {
+                menu.asked = None;
+                menu.went(2);
+            },
+        ];
+        for (at, end) in ends.into_iter().enumerate() {
+            let mut menu = start();
+            menu.came(Menu::Tray, 2);
+            assert!(!menu.is_too_late(2));
+            menu.answered(Some(1), 2, true);
+            assert!(menu.is_too_late(1));
+            end(&mut menu);
+            assert!(!menu.is_too_late(1), "{at}");
+        }
+        // This was there before it was asked for again.
+        let mut menu = start();
+        menu.came(Menu::Tray, 2);
+        menu.went(2);
+        assert!(menu.is_too_late(1));
+        assert!(!menu.is_too_late(3), "it is no menu");
+    }
+
+    /// In the notification area Escape may be for a popup, but not twice in a row. And a press
+    /// while it is on its way is not one on the start menu.
+    // Mutation checks: count the first; count two with something in between; go by the keyboard alone.
+    #[test]
+    fn the_notification_area_is_done_with_by_the_second_escape() {
+        use xkb::keysyms::{KEY_Escape, KEY_Return, KEY_a};
+        let now = Instant::now();
+        let is_done = |keys: &[u32]| {
+            let mut menu = StartMenu::<LayerSurfaceId>::default();
+            for key in keys {
+                menu.gets(Menu::Tray, *key, now);
+            }
+            menu.is_done
+        };
+        assert!(!is_done(&[KEY_Return, KEY_Escape]));
+        assert!(is_done(&[KEY_Return, KEY_Escape, KEY_Escape]));
+        assert!(!is_done(&[KEY_Escape, KEY_a, KEY_Escape]));
+        assert!(is_done(&[KEY_Escape, KEY_Escape, KEY_a]));
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+        state.shell_is(Some(1));
+        for (menu, is_done) in [(Menu::Start, true), (Menu::Tray, false)] {
+            state.start_menu.ask(menu, 1, None);
+            state.touched_with_start_menu();
+            assert_eq!(state.start_menu.is_done, is_done, "{menu:?}");
         }
     }
 
