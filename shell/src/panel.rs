@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{ClipEntry, ScreenLayout, WindowInfo};
+use icedtea_registry_schema::tray::Places;
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::builders::{
@@ -34,6 +35,9 @@ use crate::launcher::TaskbarPin;
 use crate::launcher_view::{in_full, row_text, text_cells};
 use crate::switcher::{Switcher, name_of};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
+use crate::tray::{Side, SystemUpdate, Target, Tray};
+use crate::tray_store::TrayStore;
+use crate::tray_view::{self, TrayMsg};
 
 /// The height that the bar has until another is chosen, and its exclusive zone then. It has room
 /// for its buttons, and no more.
@@ -139,6 +143,12 @@ pub enum Opener {
     Start,
     Clip,
     Workspaces,
+    /// The arrow of the notification area.
+    More,
+    /// The icon [`PanelModel::tray_icon`], for its own popup.
+    TrayIcon,
+    /// That, for its menu.
+    TrayMenu,
 }
 
 /// A popup that was asked for, and of which it is not known yet whether it opened. No other is
@@ -265,6 +275,14 @@ pub struct PanelModel {
     /// [`sync_icons`]. The default resolves nothing: generic icons, and the
     /// word "Start".
     pub icons: BarIcons,
+    /// The notification area. Its popups read it as they are painted, so it is shared.
+    pub tray: Rc<RefCell<Tray>>,
+    /// Whose popup [`Opener::TrayIcon`] and [`Opener::TrayMenu`] are.
+    pub tray_icon: String,
+    /// Where the area is in the bar, republished as `clip_rect` is.
+    pub tray_rect: Rc<Cell<Option<Rect>>>,
+    /// Has the places of the icons stored.
+    pub tray_store: Option<TrayStore>,
 }
 
 impl PanelModel {
@@ -307,6 +325,10 @@ impl PanelModel {
             asked_window: None,
             taskbar_pinned: Vec::new(),
             icons: BarIcons::default(),
+            tray: Rc::default(),
+            tray_icon: String::new(),
+            tray_rect: Rc::default(),
+            tray_store: None,
         }
     }
 }
@@ -421,6 +443,11 @@ pub enum Msg {
     IconsResolved(Resolved),
     /// The mode or the accent has changed: the sheet is the news ([`crate::style`]).
     LookChanged,
+    /// What the system daemon says of the devices.
+    System(Arc<SystemUpdate>),
+    /// The settings have the icons of the notification area there.
+    TrayPlaces(Places),
+    Tray(TrayMsg),
 
     /// The workspaces button was clicked: open its popup, or close it.
     WorkspacesClicked,
@@ -557,7 +584,7 @@ fn is_open(m: &PanelModel, what: Opener) -> bool {
         Opener::Start => m.launcher_open,
         // From the click on: it waits for the layout first.
         Opener::Workspaces => m.switcher.is_open(),
-        Opener::Clip => {
+        _ => {
             let comes = m.opening.next.is_some() || (m.opening.asked && !m.opening.unwanted);
             m.popover == what && (m.open_popover.is_some() || comes)
         }
@@ -586,7 +613,7 @@ fn close_others(m: &mut PanelModel, kept: Option<Opener>) -> Cmd<Msg> {
     let goes = match kept {
         None => true,
         Some(Opener::Start) => false,
-        Some(Opener::Clip | Opener::Workspaces) => !m.launcher_shown,
+        Some(_) => !m.launcher_shown,
     };
     if m.launcher_open && goes {
         toggle_launcher(m);
@@ -607,6 +634,7 @@ fn open_popover(m: &mut PanelModel, what: Opener) -> Cmd<Msg> {
     let open = match what {
         Opener::Clip => open_clipboard(m),
         Opener::Workspaces => open_switcher(m),
+        Opener::More | Opener::TrayIcon | Opener::TrayMenu => open_tray(m, what),
         // The menu is a surface of its own.
         Opener::Start => return Cmd::None,
     };
@@ -666,6 +694,211 @@ fn open_switcher(m: &mut PanelModel) -> Cmd<Msg> {
         positioner: Positioner::menu(anchor, size),
         view,
     }
+}
+
+/// Which icon of the notification area has a popup, or is about to.
+fn open_in_tray(m: &PanelModel) -> Option<&str> {
+    match m.popover {
+        Opener::More if is_open(m, Opener::More) => Some(tray_view::ARROW),
+        Opener::TrayIcon if is_open(m, Opener::TrayIcon) => Some(&m.tray_icon),
+        _ => None,
+    }
+}
+
+/// Open a popup of the notification area, at what it is of: for an icon behind the arrow that is
+/// the arrow.
+fn open_tray(m: &mut PanelModel, what: Opener) -> Cmd<Msg> {
+    let icon = m.tray_icon.clone();
+    let tray = m.tray.borrow();
+    let of = match what {
+        Opener::More => tray_view::ARROW,
+        _ => icon.as_str(),
+    };
+    let group = m.tray_rect.get();
+    let place = |of| group.and_then(|group| tray_view::place_in_bar(&tray, of, group));
+    let end = (m.bar_width as f32 - 1.0, m.bar_height.get() as f32);
+    let anchor = place(of)
+        .or_else(|| place(tray_view::ARROW))
+        .unwrap_or_else(|| Rect::new(end.0, 0.0, 1.0, end.1));
+    let size = match what {
+        Opener::More => tray_view::behind_size(&tray),
+        Opener::TrayMenu => tray_view::menu_size(),
+        _ => tray_view::popup_size(&tray, &icon),
+    };
+    let shared = m.tray.clone();
+    let view: Rc<dyn Fn() -> View<Msg>> = match what {
+        Opener::More => Rc::new(move || tray_view::behind(&shared.borrow(), Msg::Tray)),
+        Opener::TrayMenu => Rc::new(move || tray_view::menu(&icon, Msg::Tray)),
+        _ => Rc::new(move || tray_view::popup(&shared.borrow(), &icon, Msg::Tray)),
+    };
+    Cmd::OpenPopup {
+        anchor: PopupAnchorPoint::Rect(anchor),
+        positioner: Positioner::menu(anchor, size),
+        view,
+    }
+}
+
+/// The icons are others, or elsewhere. A popup goes with what it is of, and is as large as it has
+/// to be.
+fn sync_tray(m: &mut PanelModel) -> Cmd<Msg> {
+    let (is_there, size) = {
+        let tray = m.tray.borrow();
+        match m.popover {
+            Opener::More => {
+                let is_there = tray.has_arrow() || tray.dragged.is_some();
+                (is_there, Some(tray_view::behind_size(&tray)))
+            }
+            Opener::TrayIcon => {
+                let is_there = tray.icon(&m.tray_icon).is_some();
+                (is_there, Some(tray_view::popup_size(&tray, &m.tray_icon)))
+            }
+            Opener::TrayMenu => (tray.side(&m.tray_icon) == Some(Side::Bar), None),
+            _ => return Cmd::None,
+        }
+    };
+    if !is_open(m, m.popover) {
+        return Cmd::None;
+    }
+    if !is_there {
+        return close_popover(m);
+    }
+    match (m.open_popover, size) {
+        (Some(key), Some(size)) => Cmd::ResizePopup(key, size),
+        _ => Cmd::None,
+    }
+}
+
+/// Close what is open, and open the popup of an icon of the notification area.
+fn show_in_tray(m: &mut PanelModel, what: Opener, icon: &str) -> Cmd<Msg> {
+    // It may be that of another icon.
+    let close = close_others(m, None);
+    m.tray_icon = icon.to_string();
+    both(close, open_popover(m, what))
+}
+
+fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
+    let has_moved = match msg {
+        TrayMsg::Pressed(name) => {
+            // The arrow's popup stays for a drag. The click closes it.
+            m.pressed_opener = Some(match open_in_tray(m) {
+                Some(open) if open == name && name != tray_view::ARROW => Opener::TrayIcon,
+                _ => Opener::More,
+            });
+            return Cmd::None;
+        }
+        TrayMsg::ArrowClicked => {
+            if is_open(m, Opener::More) {
+                return close_others(m, None);
+            }
+            let first = m
+                .tray
+                .borrow()
+                .shown(Side::Behind)
+                .first()
+                .map(|it| it.0.to_string());
+            let mut tray = m.tray.borrow_mut();
+            (tray.chosen, tray.focused) = (None, first);
+            drop(tray);
+            return show_in_tray(m, Opener::More, "");
+        }
+        TrayMsg::Clicked(name) => {
+            if open_in_tray(m) == Some(name.as_str()) {
+                return close_others(m, None);
+            }
+            return show_in_tray(m, Opener::TrayIcon, &name);
+        }
+        TrayMsg::Menu(name) => {
+            let side = m.tray.borrow().side(&name);
+            match side {
+                Some(Side::Bar) => return show_in_tray(m, Opener::TrayMenu, &name),
+                Some(Side::Behind) => {
+                    m.tray.borrow_mut().chosen = Some(name);
+                    return Cmd::None;
+                }
+                None => return Cmd::None,
+            }
+        }
+        TrayMsg::MenuHere => {
+            let mut tray = m.tray.borrow_mut();
+            tray.chosen = tray.focused.clone();
+            return Cmd::None;
+        }
+        TrayMsg::Move(name, side) => {
+            let has_moved = m.tray.borrow_mut().put(&name, &Target::End(side));
+            if m.popover == Opener::TrayMenu {
+                let close = close_popover(m);
+                return both(close, moved_in_tray(m, has_moved));
+            }
+            has_moved
+        }
+        TrayMsg::DragStarted(name) => {
+            let mut tray = m.tray.borrow_mut();
+            tray.dragged = Some(name);
+            tray.chosen = None;
+            return Cmd::None;
+        }
+        TrayMsg::Over(target) => {
+            m.tray.borrow_mut().over = Some(target);
+            return Cmd::None;
+        }
+        TrayMsg::Left => {
+            m.tray.borrow_mut().over = None;
+            return Cmd::None;
+        }
+        TrayMsg::Dropped(name) => {
+            let mut tray = m.tray.borrow_mut();
+            let target = tray.over.take();
+            // Text from elsewhere is no icon.
+            let is_it = tray.dragged.as_ref() == Some(&name);
+            is_it && target.is_some_and(|target| tray.put(&name, &target))
+        }
+        TrayMsg::DragEnded => {
+            let mut tray = m.tray.borrow_mut();
+            (tray.dragged, tray.over) = (None, None);
+            drop(tray);
+            return sync_tray(m);
+        }
+        TrayMsg::Focused(name) => {
+            m.tray.borrow_mut().focused = Some(name);
+            return Cmd::None;
+        }
+        TrayMsg::Go(columns, rows) => {
+            let to = tray_view::beside(&m.tray.borrow(), columns, rows);
+            return to.map_or(Cmd::None, |name| tray_view::focus(&name));
+        }
+        TrayMsg::Step(step) => {
+            let mut tray = m.tray.borrow_mut();
+            let name = tray.focused.clone().unwrap_or_default();
+            // Only what is behind the arrow can have the keyboard here.
+            tray.side(&name) == Some(Side::Behind) && tray.step(&name, step)
+        }
+    };
+    moved_in_tray(m, has_moved)
+}
+
+/// The user has moved an icon, if it is another place.
+fn moved_in_tray(m: &mut PanelModel, has_moved: bool) -> Cmd<Msg> {
+    if !has_moved {
+        return Cmd::None;
+    }
+    if let Some(store) = &m.tray_store {
+        store.save(m.tray.borrow().places.clone());
+    }
+    let sync = sync_tray(m);
+    // What has the keyboard may have gone to the bar, which has none.
+    let focus = if is_open(m, Opener::More) && m.open_popover.is_some() {
+        let tray = m.tray.borrow();
+        let has = tray.focused.as_deref();
+        let has = has.filter(|name| tray.side(name) == Some(Side::Behind));
+        let to = has.map(str::to_string);
+        to.or_else(|| tray_view::beside(&tray, 0, 0))
+    } else {
+        None
+    };
+    both(
+        sync,
+        focus.map_or(Cmd::None, |name| tray_view::focus(&name)),
+    )
 }
 
 fn open_clipboard(m: &mut PanelModel) -> Cmd<Msg> {
@@ -745,8 +978,19 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             }
             again
         }
+        Msg::System(news) => {
+            m.tray.borrow_mut().apply(Arc::unwrap_or_clone(news));
+            sync_tray(m)
+        }
+        Msg::TrayPlaces(places) => {
+            m.tray.borrow_mut().place(places);
+            sync_tray(m)
+        }
+        Msg::Tray(msg) => update_tray(m, msg),
         Msg::IconsResolved(found) => {
             m.icons.take(&found);
+            let has_all = tray_view::ICONS.into_iter().all(|icon| m.icons.has(icon));
+            m.tray.borrow_mut().has_images = has_all;
             sync_switcher(m)
         }
         Msg::SurfaceWidth(w) => {
@@ -814,7 +1058,14 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::WindowPressed(id) => {
             // The menu and the popups have the keyboard, and close with this press. The click
             // gives it back to the window then.
-            let openers = [Opener::Start, Opener::Clip, Opener::Workspaces];
+            let openers = [
+                Opener::Start,
+                Opener::Clip,
+                Opener::Workspaces,
+                Opener::More,
+                Opener::TrayIcon,
+                Opener::TrayMenu,
+            ];
             let is_active =
                 !openers.into_iter().any(|it| is_open(m, it)) && window_is_active(m, id);
             m.pressed_window = Some(PressedWindow { id, is_active });
@@ -925,7 +1176,15 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                     let resize = sync_switcher(m);
                     both(resize, Cmd::FocusId(m.switcher.first_focus()))
                 }
-                _ => Cmd::FocusId(CLIP_SEARCH.to_owned()),
+                Opener::Clip | Opener::Start => Cmd::FocusId(CLIP_SEARCH.to_owned()),
+                Opener::More => {
+                    let focused = m.tray.borrow().focused.clone();
+                    let focus = focused.map_or(Cmd::None, |name| tray_view::focus(&name));
+                    // It may be another size by now.
+                    both(sync_tray(m), focus)
+                }
+                Opener::TrayMenu => Cmd::FocusId("tray_put_behind".to_owned()),
+                Opener::TrayIcon => sync_tray(m),
             }
         }
         Msg::PopoverFailed => {
@@ -1001,6 +1260,13 @@ pub fn view(m: &PanelModel) -> View<Msg> {
     // apart across the bar. Contract §3.3's order within the group is
     // indicators, clock, clip.
     let mut end = vec![end_spacer()];
+    let tray = m.tray.borrow();
+    end.push(tray_view::in_bar(
+        &tray,
+        open_in_tray(m),
+        m.bar_height.get(),
+        Msg::Tray,
+    ));
     if let Some(indicator) = ime_indicator(m) {
         end.push(indicator);
     }
@@ -1218,6 +1484,14 @@ fn shown_pins(m: &PanelModel) -> impl Iterator<Item = &TaskbarPin> {
     })
 }
 
+/// How much of the bar the notification area takes.
+fn tray_width(m: &PanelModel) -> i32 {
+    let tray = m.tray.borrow();
+    let icons = i32::try_from(tray.shown(Side::Bar).len()).unwrap_or(i32::MAX);
+    let arrow = i32::from(tray.has_arrow()) * tray_view::ARROW_WIDTH;
+    icons.saturating_mul(tray_view::ICON_WIDTH) + arrow
+}
+
 /// Share the row out: whole titles while they all fit, then an equal cut,
 /// then icons alone. An estimate from cell counts, since `view` cannot
 /// measure text; [`TITLE_CELL_PX`] errs towards cutting.
@@ -1239,6 +1513,7 @@ fn label_fit(m: &PanelModel) -> LabelFit {
     let room = m
         .bar_width
         .saturating_sub(BAR_RESERVED_PX)
+        .saturating_sub(tray_width(m))
         .saturating_sub(workspaces);
     if widths.iter().fold(0i32, |sum, w| sum.saturating_add(*w)) <= room {
         return LabelFit::Whole;
@@ -1601,6 +1876,7 @@ pub fn write_popup_report(path: &Path, lines: &[String], last: &mut Vec<String>)
 pub fn frame_hook(
     clip_rect: Rc<Cell<Option<Rect>>>,
     workspaces_rect: Rc<Cell<Option<Rect>>>,
+    tray_rect: Rc<Cell<Option<Rect>>>,
     open_popover: Rc<Cell<Option<PopupKey>>>,
     popup_report: Option<PathBuf>,
     width_tx: InboxSender<Msg>,
@@ -1613,6 +1889,7 @@ pub fn frame_hook(
     move |w: &Window| {
         clip_rect.set(border_box_of("clip", |id| w.allocation(id)));
         workspaces_rect.set(border_box_of("workspaces", |id| w.allocation(id)));
+        tray_rect.set(border_box_of(tray_view::GROUP, |id| w.allocation(id)));
         if let Some(path) = popup_report.as_ref() {
             let lines = open_popover
                 .get()
@@ -2446,7 +2723,7 @@ mod tests {
         );
         assert_eq!(
             end_ids(&v),
-            vec![None, Some("clip")],
+            vec![None, Some("tray"), Some("clip")],
             "the right group is the spacer, then the indicators/clock and clip (no indicator and no clock before the first tick)"
         );
     }
@@ -2484,7 +2761,7 @@ mod tests {
         );
         assert_eq!(
             end_ids(&v),
-            vec![None, Some("touch"), Some("clip")],
+            vec![None, Some("tray"), Some("touch"), Some("clip")],
             "the indicator sits in the right group, ahead of clip"
         );
         let classes = match by_id(&v, "touch")
@@ -3531,7 +3808,7 @@ mod tests {
         );
         assert_eq!(
             end_ids(&v),
-            vec![None, Some("clip")],
+            vec![None, Some("tray"), Some("clip")],
             "and the right group is the spacer and clip while no indicator shows"
         );
     }
@@ -3555,7 +3832,7 @@ mod tests {
         );
         assert_eq!(
             end_ids(&v),
-            vec![None, Some("clip")],
+            vec![None, Some("tray"), Some("clip")],
             "an inactive IME leaves the right group as the spacer and clip"
         );
     }
@@ -3584,7 +3861,7 @@ mod tests {
         );
         assert_eq!(
             end_ids(&v),
-            vec![None, Some("inhibit"), Some("clip")],
+            vec![None, Some("tray"), Some("inhibit"), Some("clip")],
             "the badge sits in the right group, ahead of clip"
         );
     }
@@ -3625,7 +3902,7 @@ mod tests {
         );
         assert_eq!(
             end_ids(&v),
-            vec![None, Some("layout"), Some("clip")],
+            vec![None, Some("tray"), Some("layout"), Some("clip")],
             "the label sits in the right group, ahead of clip"
         );
     }
@@ -3660,7 +3937,7 @@ mod tests {
         );
         assert_eq!(
             end_ids(&v),
-            vec![None, Some("ime"), Some("clip")],
+            vec![None, Some("tray"), Some("ime"), Some("clip")],
             "the IME indicator sits in the right group, ahead of clip"
         );
     }
@@ -4155,7 +4432,7 @@ mod tests {
         let view = super::view(&model);
         assert_eq!(
             end_ids(&view),
-            vec![None, Some("clock"), Some("clip")],
+            vec![None, Some("tray"), Some("clock"), Some("clip")],
             "the clock sits in the end group, ahead of clip"
         );
         assert!(

@@ -54,6 +54,120 @@
     font-variant-numeric: tabular-nums;
 }
 
+/* The notification area (`tray_view.rs`). Its icons are all as wide, which is
+   `tray_view::ICON_WIDTH`: what is popped up over one is placed by that. */
+#bar button.tray-icon,
+#tray_behind button.tray-icon {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    color: @text;
+    margin: 0;
+    min-height: 0;
+    outline: none;
+    padding: 0;
+}
+
+#bar button.tray-icon:hover,
+#tray_behind button.tray-icon:hover {
+    background-color: @control_hover_bg;
+}
+
+#bar button.tray-icon:active,
+#bar button.tray-icon.active,
+#tray_behind button.tray-icon:active,
+#tray_behind button.tray-icon.active {
+    background-color: @control_active_bg;
+}
+
+#tray_behind button.tray-icon:focus-visible {
+    outline: 2px solid @text;
+    outline-offset: -2px;
+}
+
+/* While an icon is dragged: where it was, and on which side of another it goes. */
+#bar button.tray-icon.dragged,
+#tray_behind button.tray-icon.dragged {
+    background-color: @control_bg;
+    color: @text_dim;
+}
+
+#bar button.tray-icon.drop-before,
+#tray_behind button.tray-icon.drop-before {
+    box-shadow: inset 3px 0 @accent;
+}
+
+#bar button.tray-icon.drop-after,
+#tray_behind button.tray-icon.drop-after {
+    box-shadow: inset -3px 0 @accent;
+}
+
+#tray_behind,
+#tray_menu,
+#tray_popup {
+    background-color: @raised_bg;
+    border: 1px solid @line;
+    color: @text;
+}
+
+/* These are `tray_view::AROUND`, `FOOT` and `MENU`. */
+#tray_behind {
+    padding: 8px;
+}
+
+#tray_behind .line {
+    background-color: @line;
+}
+
+#tray_behind .dim {
+    color: @text_dim;
+    font-size: 12px;
+}
+
+#tray_menu {
+    padding: 4px;
+}
+
+#tray_menu button,
+#tray_behind button#tray_keep {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    color: @text;
+    margin: 0;
+    min-height: 36px;
+    outline: none;
+    padding: 0 12px;
+}
+
+#tray_menu button:hover,
+#tray_behind button#tray_keep {
+    background-color: @control_bg;
+}
+
+#tray_behind button#tray_keep:hover {
+    background-color: @control_hover_bg;
+}
+
+#tray_menu button:focus-visible,
+#tray_behind button#tray_keep:focus-visible {
+    outline: 2px solid @text;
+    outline-offset: -2px;
+}
+
+#tray_popup {
+    padding: 16px;
+}
+
+#tray_popup .title {
+    font-size: 18px;
+    font-weight: normal;
+}
+
 /* The workspaces' popup (`switcher.rs`). A tile is a miniature of the screens over the
    workspace's name. Its sizes are part of `switcher::TILE_FRAME` and `switcher::AROUND`. */
 #switcher {

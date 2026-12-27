@@ -374,6 +374,9 @@ impl Panel {
                     let _ = icons_tx.send(Msg::IconsResolved(found));
                 }));
                 panel::sync_icons(&mut model);
+            } else {
+                // Words, as nothing would draw them.
+                model.tray.borrow_mut().has_images = false;
             }
             // The exact `App::on_frame` hook the binary installs, from the one
             // shared factory (`panel::frame_hook`, M5 finding #3) so this path
@@ -384,6 +387,7 @@ impl Panel {
             // popover's own probe lines, and the surface-width message.
             let clip_rect = model.clip_rect.clone();
             let workspaces_rect = model.switcher.button.clone();
+            let tray_rect = model.tray_rect.clone();
             let open_popover = model.open_popover_cell.clone();
             let bar_width = model.bar_width;
             let bar_height = model.bar_height.clone();
@@ -402,6 +406,7 @@ impl Panel {
                 .on_frame(panel::frame_hook(
                     clip_rect,
                     workspaces_rect,
+                    tray_rect,
                     open_popover,
                     Some(popup_report),
                     width_tx,
@@ -875,6 +880,17 @@ impl Panel {
         let (w, h) = self.output;
         self.pointer
             .motion_absolute(f64::from(x), f64::from(y), w, h);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
+    /// Press or release a button where the pointer is, after the time that takes to get there.
+    pub fn button(&mut self, button: u32, is_pressed: bool) {
+        for _ in 0..24 {
+            std::thread::sleep(Duration::from_millis(25));
+            self.pointer.pump();
+        }
+        self.pointer.button(button, is_pressed);
         self.pointer.frame();
         self.pointer.pump();
     }

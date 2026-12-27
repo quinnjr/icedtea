@@ -1,0 +1,712 @@
+//! The notification area: which icons there are, where each of them is, and how they are moved.
+//!
+//! An icon goes by its name, here and in the settings ([`Places`]). It is shown while there is
+//! something behind it: a battery, a sound server. The place of one that is not shown stays.
+//! What it looks like is for [`crate::tray_view`].
+
+use std::collections::BTreeMap;
+
+use icedtea_contract::system::{
+    AudioState, BluetoothState, BrightnessState, Charge, ConnectionKind, Link, NetworkState,
+    PowerState, Reach,
+};
+use icedtea_registry_schema::tray::Places;
+
+/// What the system daemon says, each at a time.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SystemUpdate {
+    Audio(AudioState),
+    Network(NetworkState),
+    Bluetooth(BluetoothState),
+    Power(PowerState),
+    Brightness(BrightnessState),
+    /// It is not there, and nothing is known.
+    Gone,
+}
+
+/// What is known of the devices.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct System {
+    pub audio: AudioState,
+    pub network: NetworkState,
+    pub bluetooth: BluetoothState,
+    pub power: PowerState,
+    pub brightness: BrightnessState,
+}
+
+/// Either place that an icon can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Bar,
+    /// Behind the arrow.
+    Behind,
+}
+
+/// Where an icon is dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Before(String),
+    After(String),
+    End(Side),
+}
+
+/// A move by the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Back,
+    Forth,
+    Across,
+}
+
+/// What an icon shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Icon {
+    /// In the icon theme.
+    pub image: String,
+    /// Its tooltip and accessible name.
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tray {
+    pub places: Places,
+    pub system: System,
+    /// Those that there are now.
+    icons: BTreeMap<String, Icon>,
+    /// The one that is dragged.
+    pub dragged: Option<String>,
+    /// Where that would go now.
+    pub over: Option<Target>,
+    /// The one behind the arrow that the right button chose.
+    pub chosen: Option<String>,
+    /// The one that has the keyboard, or had it last.
+    pub focused: Option<String>,
+    /// Whether the icon theme has what is needed.
+    pub has_images: bool,
+}
+
+impl Default for Tray {
+    fn default() -> Self {
+        Tray {
+            places: Places::default(),
+            system: System::default(),
+            icons: BTreeMap::new(),
+            dragged: None,
+            over: None,
+            chosen: None,
+            focused: None,
+            has_images: true,
+        }
+    }
+}
+
+impl Tray {
+    pub fn apply(&mut self, update: SystemUpdate) {
+        match update {
+            SystemUpdate::Audio(state) => self.system.audio = state,
+            SystemUpdate::Network(state) => self.system.network = state,
+            SystemUpdate::Bluetooth(state) => self.system.bluetooth = state,
+            SystemUpdate::Power(state) => self.system.power = state,
+            SystemUpdate::Brightness(state) => self.system.brightness = state,
+            SystemUpdate::Gone => self.system = System::default(),
+        }
+        let system = &self.system;
+        let all = [
+            ("network", network_icon(&system.network)),
+            ("sound", sound_icon(&system.audio)),
+            ("battery", battery_icon(&system.power)),
+            ("bluetooth", bluetooth_icon(&system.bluetooth)),
+        ];
+        for (name, icon) in all {
+            match icon {
+                Some(icon) => {
+                    self.icons.insert(name.to_string(), icon);
+                }
+                None => {
+                    self.icons.remove(name);
+                }
+            }
+        }
+        self.forget_what_went();
+    }
+
+    /// The settings have changed.
+    pub fn place(&mut self, places: Places) {
+        self.places = places;
+        self.forget_what_went();
+    }
+
+    fn forget_what_went(&mut self) {
+        let is_there = |name: &String| self.icons.contains_key(name);
+        self.dragged = self.dragged.take().filter(is_there);
+        if self.dragged.is_none() {
+            self.over = None;
+        }
+        let chosen = self.chosen.take();
+        self.chosen = chosen.filter(|name| self.side(name) == Some(Side::Behind));
+    }
+
+    #[must_use]
+    pub fn icon(&self, name: &str) -> Option<&Icon> {
+        self.icons.get(name)
+    }
+
+    /// The icons that are shown at `side`, in their order. One that nobody has placed yet is
+    /// behind the arrow, at the end.
+    #[must_use]
+    pub fn shown(&self, side: Side) -> Vec<(&str, &Icon)> {
+        let there = |name: &String| self.icons.get_key_value(name);
+        let placed = match side {
+            Side::Bar => &self.places.bar,
+            Side::Behind => &self.places.behind,
+        };
+        let mut shown: Vec<_> = placed.iter().filter_map(there).collect();
+        if side == Side::Behind {
+            shown.extend(self.icons.iter().filter(|(name, _)| !self.is_placed(name)));
+        }
+        shown
+            .into_iter()
+            .map(|(name, icon)| (name.as_str(), icon))
+            .collect()
+    }
+
+    fn is_placed(&self, name: &str) -> bool {
+        let mut placed = self.places.bar.iter().chain(&self.places.behind);
+        placed.any(|other| other == name)
+    }
+
+    /// Where the icon is, if there is one.
+    #[must_use]
+    pub fn side(&self, name: &str) -> Option<Side> {
+        self.icons.contains_key(name).then(|| {
+            if self.places.bar.iter().any(|other| other == name) {
+                Side::Bar
+            } else {
+                Side::Behind
+            }
+        })
+    }
+
+    /// Whether the arrow is there: for what is behind it, or for what is to go there.
+    #[must_use]
+    pub fn has_arrow(&self) -> bool {
+        self.dragged.is_some() || !self.shown(Side::Behind).is_empty()
+    }
+
+    /// Put an icon elsewhere. Whether it was: then the places are to be saved.
+    pub fn put(&mut self, name: &str, target: &Target) -> bool {
+        if !self.icons.contains_key(name) {
+            return false;
+        }
+        let mut places = self.places.clone();
+        // Those that nobody has placed are so from now on, or this one could not go beside them.
+        let unplaced = self.icons.keys().filter(|name| !self.is_placed(name));
+        places.behind.extend(unplaced.cloned());
+        places.bar.retain(|other| other != name);
+        places.behind.retain(|other| other != name);
+        let place = match target {
+            Target::End(Side::Bar) => Some((&mut places.bar, usize::MAX)),
+            Target::End(Side::Behind) => Some((&mut places.behind, usize::MAX)),
+            Target::Before(other) | Target::After(other) => {
+                let after = usize::from(matches!(target, Target::After(_)));
+                [&mut places.bar, &mut places.behind]
+                    .into_iter()
+                    .find_map(|list| {
+                        let at = list.iter().position(|it| it == other)?;
+                        Some((list, at + after))
+                    })
+            }
+        };
+        // It is beside itself, or beside one that has gone.
+        let Some((list, at)) = place else {
+            return false;
+        };
+        list.insert(at.min(list.len()), name.to_string());
+        let places = Places::from_lists(places.bar, places.behind);
+        let is_other = places != self.places;
+        self.place(places);
+        is_other
+    }
+
+    /// Put an icon one further among those that are shown, or to the end of the other side.
+    pub fn step(&mut self, name: &str, step: Step) -> bool {
+        let Some(side) = self.side(name) else {
+            return false;
+        };
+        let shown = self.shown(side);
+        let at = shown.iter().position(|(other, _)| *other == name);
+        let beside = |at: Option<usize>| Some(shown.get(at?)?.0.to_string());
+        let target = match step {
+            Step::Back => beside(at.and_then(|at| at.checked_sub(1))).map(Target::Before),
+            Step::Forth => beside(at.map(|at| at + 1)).map(Target::After),
+            Step::Across => Some(Target::End(match side {
+                Side::Bar => Side::Behind,
+                Side::Behind => Side::Bar,
+            })),
+        };
+        target.is_some_and(|target| self.put(name, &target))
+    }
+}
+
+fn icon(image: impl Into<String>, name: impl Into<String>) -> Option<Icon> {
+    Some(Icon {
+        image: image.into(),
+        name: name.into(),
+    })
+}
+
+/// The symbolic icon for a Wi-Fi signal of so many percent.
+#[must_use]
+pub fn signal_image(strength: u32) -> &'static str {
+    match strength {
+        80.. => "network-wireless-signal-excellent-symbolic",
+        55..80 => "network-wireless-signal-good-symbolic",
+        30..55 => "network-wireless-signal-ok-symbolic",
+        5..30 => "network-wireless-signal-weak-symbolic",
+        _ => "network-wireless-signal-none-symbolic",
+    }
+}
+
+fn network_icon(state: &NetworkState) -> Option<Icon> {
+    if !state.available {
+        return None;
+    }
+    let mut connections = state.connections.iter();
+    let primary = connections.find(|it| it.uuid == state.primary && !it.uuid.is_empty());
+    let on = primary.filter(|it| it.link == Link::On);
+    let wifi = state.networks.iter().find(|it| it.link == Link::On);
+    let name = on.map(|it| crate::panel::clamp_label(&it.name));
+    let about = |name: Option<String>| match (state.reach, name) {
+        (Reach::Connecting, _) => "Network: connecting".to_string(),
+        (Reach::Limited, Some(name)) => format!("Network: {name}, no internet"),
+        (Reach::Portal, Some(name)) => format!("Network: {name}, sign in needed"),
+        (_, Some(name)) => format!("Network: {name}"),
+        (_, None) => "Network: not connected".to_string(),
+    };
+    let is_wired = on.is_some_and(|it| it.kind == ConnectionKind::Wired);
+    let image = match (state.reach, wifi) {
+        (Reach::Connecting, _) if state.has_wifi && state.wifi_enabled => {
+            "network-wireless-acquiring-symbolic"
+        }
+        (Reach::Connecting, _) => "network-wired-acquiring-symbolic",
+        (Reach::Limited, _) if is_wired => "network-wired-no-route-symbolic",
+        _ if is_wired => "network-wired-symbolic",
+        (Reach::Limited, Some(_)) => "network-wireless-no-route-symbolic",
+        (_, Some(wifi)) => signal_image(wifi.strength),
+        _ if on.is_some() => "network-wired-symbolic",
+        _ if state.has_wifi => "network-wireless-offline-symbolic",
+        _ => "network-wired-disconnected-symbolic",
+    };
+    icon(image, about(name))
+}
+
+fn sound_icon(state: &AudioState) -> Option<Icon> {
+    let output = state.outputs.iter().find(|it| it.is_default);
+    let output = output
+        .or(state.outputs.first())
+        .filter(|_| state.available)?;
+    if output.muted {
+        return icon("audio-volume-muted-symbolic", "Sound: muted");
+    }
+    let image = match output.volume {
+        0 => "audio-volume-muted-symbolic",
+        1..34 => "audio-volume-low-symbolic",
+        34..67 => "audio-volume-medium-symbolic",
+        _ => "audio-volume-high-symbolic",
+    };
+    icon(image, format!("Sound: {} %", output.volume))
+}
+
+fn battery_icon(state: &PowerState) -> Option<Icon> {
+    if !state.available || !state.has_battery {
+        return None;
+    }
+    let percent = state.percentage.min(100);
+    let level = percent / 10 * 10;
+    let image = match state.charge {
+        Charge::Full => "battery-level-100-charged-symbolic".to_string(),
+        Charge::Charging if level == 100 => "battery-level-100-charged-symbolic".to_string(),
+        Charge::Charging => format!("battery-level-{level}-charging-symbolic"),
+        _ => format!("battery-level-{level}-symbolic"),
+    };
+    let more = match state.charge {
+        Charge::Charging => ", charging",
+        Charge::Full => ", full",
+        _ if state.warning != icedtea_contract::system::BatteryWarning::None => ", low",
+        _ => "",
+    };
+    icon(image, format!("Battery: {percent} %{more}"))
+}
+
+fn bluetooth_icon(state: &BluetoothState) -> Option<Icon> {
+    if !state.available || !state.has_adapter {
+        return None;
+    }
+    if !state.powered {
+        return icon("bluetooth-disabled-symbolic", "Bluetooth: off");
+    }
+    let connected: Vec<_> = state.devices.iter().filter(|it| it.connected).collect();
+    match connected.as_slice() {
+        [] => icon(
+            "bluetooth-active-symbolic",
+            "Bluetooth: no device connected",
+        ),
+        [one] => icon(
+            "bluetooth-active-symbolic",
+            format!("Bluetooth: {}", crate::panel::clamp_label(&one.name)),
+        ),
+        more => icon(
+            "bluetooth-active-symbolic",
+            format!("Bluetooth: {} devices connected", more.len()),
+        ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use icedtea_contract::system::{
+        AudioDevice, BatteryWarning, BluetoothDevice, Connection, WifiNetwork,
+    };
+
+    /// A laptop with all that there is an icon for.
+    pub(crate) fn laptop() -> System {
+        System {
+            audio: AudioState {
+                available: true,
+                outputs: vec![AudioDevice {
+                    name: "out".into(),
+                    volume: 45,
+                    is_default: true,
+                    ..AudioDevice::default()
+                }],
+                ..AudioState::default()
+            },
+            network: NetworkState {
+                available: true,
+                enabled: true,
+                reach: Reach::Online,
+                primary: "1".into(),
+                has_wifi: true,
+                wifi_enabled: true,
+                networks: vec![WifiNetwork {
+                    name: "Home".into(),
+                    strength: 82,
+                    uuid: "1".into(),
+                    link: Link::On,
+                    ..WifiNetwork::default()
+                }],
+                connections: vec![Connection {
+                    uuid: "1".into(),
+                    name: "Home".into(),
+                    kind: ConnectionKind::Wifi,
+                    link: Link::On,
+                }],
+                ..NetworkState::default()
+            },
+            bluetooth: BluetoothState {
+                available: true,
+                has_adapter: true,
+                powered: true,
+                ..BluetoothState::default()
+            },
+            power: PowerState {
+                available: true,
+                on_battery: true,
+                has_battery: true,
+                percentage: 82,
+                charge: Charge::Discharging,
+                ..PowerState::default()
+            },
+            brightness: BrightnessState::default(),
+        }
+    }
+
+    pub(crate) fn updates(system: System) -> [SystemUpdate; 5] {
+        [
+            SystemUpdate::Audio(system.audio),
+            SystemUpdate::Network(system.network),
+            SystemUpdate::Bluetooth(system.bluetooth),
+            SystemUpdate::Power(system.power),
+            SystemUpdate::Brightness(system.brightness),
+        ]
+    }
+
+    pub(crate) fn tray() -> Tray {
+        let mut tray = Tray::default();
+        for update in updates(laptop()) {
+            tray.apply(update);
+        }
+        tray
+    }
+
+    fn names(tray: &Tray, side: Side) -> Vec<&str> {
+        tray.shown(side).into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// An icon is shown for as long as there is what it stands for, and comes back to its place.
+    // Mutation checks: show all that are placed; drop the place of one that is not shown.
+    #[test]
+    fn an_icon_that_goes_comes_back_to_its_place() {
+        let mut tray = tray();
+        assert_eq!(names(&tray, Side::Bar), ["network", "sound", "battery"]);
+        assert_eq!(names(&tray, Side::Behind), ["bluetooth"]);
+        tray.apply(SystemUpdate::Audio(AudioState::default()));
+        tray.apply(SystemUpdate::Bluetooth(BluetoothState::default()));
+        assert_eq!(names(&tray, Side::Bar), ["network", "battery"]);
+        assert!(!tray.has_arrow());
+        // It goes before the battery, and so after the sound.
+        assert!(tray.put("network", &Target::Before("battery".into())));
+        for update in updates(laptop()) {
+            tray.apply(update);
+        }
+        assert_eq!(names(&tray, Side::Bar), ["sound", "network", "battery"]);
+        assert_eq!(names(&tray, Side::Behind), ["bluetooth"]);
+        tray.apply(SystemUpdate::Gone);
+        assert_eq!(names(&tray, Side::Bar), [""; 0]);
+        assert!(!tray.has_arrow());
+        assert_eq!(tray.places.bar, ["sound", "network", "battery"]);
+    }
+
+    /// To every place there is, and nowhere if it is there already.
+    // Mutation checks: insert after instead of before; tell of a move when there was none.
+    #[test]
+    fn an_icon_goes_where_it_is_dropped() {
+        let before = |name: &str| Target::Before(name.to_string());
+        let after = |name: &str| Target::After(name.to_string());
+        for (name, target, bar, behind) in [
+            (
+                "battery",
+                before("network"),
+                vec!["battery", "network", "sound"],
+                vec!["bluetooth"],
+            ),
+            (
+                "network",
+                after("sound"),
+                vec!["sound", "network", "battery"],
+                vec!["bluetooth"],
+            ),
+            (
+                "sound",
+                before("bluetooth"),
+                vec!["network", "battery"],
+                vec!["sound", "bluetooth"],
+            ),
+            (
+                "sound",
+                Target::End(Side::Behind),
+                vec!["network", "battery"],
+                vec!["bluetooth", "sound"],
+            ),
+            (
+                "bluetooth",
+                Target::End(Side::Bar),
+                vec!["network", "sound", "battery", "bluetooth"],
+                vec![],
+            ),
+            (
+                "bluetooth",
+                after("network"),
+                vec!["network", "bluetooth", "sound", "battery"],
+                vec![],
+            ),
+        ] {
+            let mut tray = tray();
+            assert!(tray.put(name, &target), "{name} {target:?}");
+            assert_eq!(names(&tray, Side::Bar), bar, "{name} {target:?}");
+            assert_eq!(names(&tray, Side::Behind), behind, "{name} {target:?}");
+            assert!(!tray.put(name, &target), "{name} is there");
+        }
+        let mut tray = tray();
+        for (name, target) in [
+            ("sound", before("sound")),
+            ("sound", after("network")),
+            ("sound", before("app:none")),
+            ("app:none", before("sound")),
+            ("battery", Target::End(Side::Bar)),
+        ] {
+            assert!(!tray.put(name, &target), "{name} {target:?}");
+        }
+        assert_eq!(tray.places, Places::default());
+    }
+
+    // Mutation check: step over what is hidden as over what is shown.
+    #[test]
+    fn an_icon_steps_over_those_that_are_shown() {
+        let mut tray = tray();
+        tray.apply(SystemUpdate::Audio(AudioState::default()));
+        assert!(!tray.step("network", Step::Back));
+        assert!(tray.step("network", Step::Forth));
+        assert_eq!(names(&tray, Side::Bar), ["battery", "network"]);
+        assert!(!tray.step("network", Step::Forth));
+        assert!(tray.step("network", Step::Back));
+        assert!(tray.step("network", Step::Across));
+        assert_eq!(names(&tray, Side::Behind), ["bluetooth", "network"]);
+        assert!(tray.step("network", Step::Across));
+        assert_eq!(names(&tray, Side::Bar), ["battery", "network"]);
+        assert!(!tray.step("sound", Step::Across), "it is not shown");
+    }
+
+    /// The arrow is something to drop on while there is nothing behind it.
+    // Mutation check: leave the drag out of it.
+    #[test]
+    fn a_drag_has_an_arrow_to_drop_on() {
+        let mut tray = tray();
+        tray.apply(SystemUpdate::Bluetooth(BluetoothState::default()));
+        assert!(!tray.has_arrow());
+        tray.dragged = Some("sound".to_string());
+        assert!(tray.has_arrow());
+        // What is dragged may go.
+        tray.apply(SystemUpdate::Audio(AudioState::default()));
+        assert!(!tray.has_arrow());
+    }
+
+    fn told(update: SystemUpdate, name: &str) -> (String, String) {
+        let mut tray = tray();
+        tray.apply(update);
+        let icon = tray.icon(name).expect("an icon");
+        (icon.image.clone(), icon.name.clone())
+    }
+
+    #[test]
+    fn an_icon_tells_the_state() {
+        let system = laptop();
+        let expect = |update: SystemUpdate, name: &str, image: &str, text: &str| {
+            let expected = (format!("{image}-symbolic"), text.to_string());
+            assert_eq!(told(update, name), expected);
+        };
+        let network = |change: fn(&mut NetworkState)| {
+            let mut state = system.network.clone();
+            change(&mut state);
+            SystemUpdate::Network(state)
+        };
+        let excellent = "network-wireless-signal-excellent";
+        expect(network(|_| ()), "network", excellent, "Network: Home");
+        expect(
+            network(|it| it.networks[0].strength = 20),
+            "network",
+            "network-wireless-signal-weak",
+            "Network: Home",
+        );
+        expect(
+            network(|it| it.reach = Reach::Limited),
+            "network",
+            "network-wireless-no-route",
+            "Network: Home, no internet",
+        );
+        expect(
+            network(|it| it.reach = Reach::Connecting),
+            "network",
+            "network-wireless-acquiring",
+            "Network: connecting",
+        );
+        expect(
+            network(|it| {
+                it.reach = Reach::Offline;
+                it.primary.clear();
+                it.networks.clear();
+            }),
+            "network",
+            "network-wireless-offline",
+            "Network: not connected",
+        );
+        expect(
+            network(|it| it.connections[0].kind = ConnectionKind::Wired),
+            "network",
+            "network-wired",
+            "Network: Home",
+        );
+
+        let sound = |volume: u32, muted: bool| {
+            let mut state = system.audio.clone();
+            state.outputs[0].volume = volume;
+            state.outputs[0].muted = muted;
+            SystemUpdate::Audio(state)
+        };
+        expect(
+            sound(45, false),
+            "sound",
+            "audio-volume-medium",
+            "Sound: 45 %",
+        );
+        expect(
+            sound(100, false),
+            "sound",
+            "audio-volume-high",
+            "Sound: 100 %",
+        );
+        expect(
+            sound(45, true),
+            "sound",
+            "audio-volume-muted",
+            "Sound: muted",
+        );
+
+        let battery = |percentage: u32, charge: Charge, warning: BatteryWarning| {
+            SystemUpdate::Power(PowerState {
+                percentage,
+                charge,
+                warning,
+                ..system.power.clone()
+            })
+        };
+        let none = BatteryWarning::None;
+        expect(
+            battery(82, Charge::Discharging, none),
+            "battery",
+            "battery-level-80",
+            "Battery: 82 %",
+        );
+        expect(
+            battery(7, Charge::Discharging, BatteryWarning::Low),
+            "battery",
+            "battery-level-0",
+            "Battery: 7 %, low",
+        );
+        expect(
+            battery(55, Charge::Charging, none),
+            "battery",
+            "battery-level-50-charging",
+            "Battery: 55 %, charging",
+        );
+        expect(
+            battery(100, Charge::Full, none),
+            "battery",
+            "battery-level-100-charged",
+            "Battery: 100 %, full",
+        );
+
+        let bluetooth = |powered: bool, connected: usize| {
+            let device = |n: usize| BluetoothDevice {
+                name: format!("Mouse {n}"),
+                connected: true,
+                ..BluetoothDevice::default()
+            };
+            SystemUpdate::Bluetooth(BluetoothState {
+                powered,
+                devices: (0..connected).map(device).collect(),
+                ..system.bluetooth.clone()
+            })
+        };
+        let active = "bluetooth-active";
+        expect(
+            bluetooth(false, 0),
+            "bluetooth",
+            "bluetooth-disabled",
+            "Bluetooth: off",
+        );
+        expect(
+            bluetooth(true, 1),
+            "bluetooth",
+            active,
+            "Bluetooth: Mouse 0",
+        );
+        expect(
+            bluetooth(true, 2),
+            "bluetooth",
+            active,
+            "Bluetooth: 2 devices connected",
+        );
+    }
+}

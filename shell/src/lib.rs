@@ -15,7 +15,11 @@ pub mod notif_view;
 pub mod panel;
 pub mod style;
 pub mod switcher;
+pub mod system_client;
 pub mod taskbar;
+pub mod tray;
+pub mod tray_store;
+pub mod tray_view;
 mod watch;
 
 /// Say why `what`, a surface with a loop of its own, is no more. After a logout the

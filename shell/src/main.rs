@@ -20,7 +20,9 @@ use icedtea_shell::notif_icons;
 use icedtea_shell::notif_view;
 use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
+use icedtea_shell::system_client;
 use icedtea_shell::taskbar::CompositorUpdate;
+use icedtea_shell::tray_store::TrayStore;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::AppError;
 use icedtea_ui::view::{App, Inbox, InboxSender};
@@ -322,8 +324,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = icons_tx.send(Msg::IconsResolved(found));
     }));
     panel::sync_icons(&mut model);
+    let places_tx = tx.clone();
+    model.tray_store = Some(TrayStore::new(
+        icedtea_registry_schema::connect,
+        move |places| places_tx.send(Msg::TrayPlaces(places)).is_ok(),
+    ));
+    system_client::follow(Bus::Session, {
+        let tx = tx.clone();
+        move |news| tx.send(Msg::System(Arc::new(news))).is_ok()
+    });
     let clip_rect = model.clip_rect.clone();
     let workspaces_rect = model.switcher.button.clone();
+    let tray_rect = model.tray_rect.clone();
     let open_popover = model.open_popover_cell.clone();
     let bar_width = model.bar_width;
     let bar_height = model.bar_height.clone();
@@ -343,6 +355,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .on_frame(panel::frame_hook(
             clip_rect,
             workspaces_rect,
+            tray_rect,
             open_popover,
             popup_report,
             width_tx,
