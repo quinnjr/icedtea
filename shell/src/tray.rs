@@ -4,13 +4,16 @@
 //! something behind it: a battery, a sound server. The place of one that is not shown stays.
 //! What it looks like is for [`crate::tray_view`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use icedtea_contract::system::{
-    AudioState, BluetoothState, BrightnessState, Charge, ConnectionKind, Link, NetworkState,
-    PowerState, Reach,
+    AudioDevice, AudioState, BluetoothState, BrightnessState, Charge, ConnectionKind, Link,
+    NetworkState, PairingRequest, PowerState, Reach,
 };
 use icedtea_registry_schema::tray::Places;
+
+use crate::system_client::{Outcome, Setting};
+use crate::tray_popup::Open;
 
 /// What the system daemon says, each at a time.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +25,12 @@ pub enum SystemUpdate {
     Brightness(BrightnessState),
     /// It is not there, and nothing is known.
     Gone,
+    /// Setting this to that has ended so.
+    Set(Setting, u32, Outcome),
+    /// What was begun for this row of a pop-up has ended so.
+    Done(String, Outcome),
+    /// A device that is being paired asks something.
+    Question(PairingRequest),
 }
 
 /// What is known of the devices.
@@ -32,6 +41,43 @@ pub struct System {
     pub bluetooth: BluetoothState,
     pub power: PowerState,
     pub brightness: BrightnessState,
+}
+
+impl System {
+    /// The loudspeaker or microphone in use.
+    #[must_use]
+    pub fn in_use(devices: &[AudioDevice]) -> Option<&AudioDevice> {
+        let in_use = devices.iter().find(|it| it.is_default);
+        in_use.or(devices.first())
+    }
+
+    fn value(&self, setting: Setting) -> u32 {
+        let output = System::in_use(&self.audio.outputs);
+        let input = System::in_use(&self.audio.inputs);
+        let stream = |index| self.audio.streams.iter().find(|it| it.index == index);
+        let value = match setting {
+            Setting::Output => output.map(|it| it.volume),
+            Setting::Input => input.map(|it| it.volume),
+            Setting::Stream(index) => stream(index).map(|it| it.volume),
+            Setting::OutputMuted => output.map(|it| it.muted.into()),
+            Setting::InputMuted => input.map(|it| it.muted.into()),
+            Setting::StreamMuted(index) => stream(index).map(|it| it.muted.into()),
+            Setting::Brightness => Some(self.brightness.percent),
+            Setting::Wifi => Some(self.network.wifi_enabled.into()),
+            Setting::Bluetooth => Some(self.bluetooth.powered.into()),
+            Setting::Search => Some(self.bluetooth.discovering.into()),
+        };
+        value.unwrap_or(0)
+    }
+}
+
+/// What the user has set. It is shown from then on, or a slider would jump back to each value
+/// that the devices had on the way.
+#[derive(Clone, Debug)]
+struct Wish {
+    value: u32,
+    /// The daemon has done it: its next state counts.
+    is_done: bool,
 }
 
 /// Either place that an icon can have.
@@ -83,6 +129,11 @@ pub struct Tray {
     pub focused: Option<String>,
     /// Whether the icon theme has what is needed.
     pub has_images: bool,
+    wishes: BTreeMap<Setting, Wish>,
+    /// The rows of pop-ups for which something is under way.
+    pub busy: BTreeSet<String>,
+    /// What there is only while a pop-up of an icon is open.
+    pub open: Open,
 }
 
 impl Default for Tray {
@@ -96,24 +147,104 @@ impl Default for Tray {
             chosen: None,
             focused: None,
             has_images: true,
+            wishes: BTreeMap::new(),
+            busy: BTreeSet::new(),
+            open: Open::default(),
         }
     }
 }
 
 impl Tray {
-    pub fn apply(&mut self, update: SystemUpdate) {
-        match update {
-            SystemUpdate::Audio(state) => self.system.audio = state,
-            SystemUpdate::Network(state) => self.system.network = state,
-            SystemUpdate::Bluetooth(state) => self.system.bluetooth = state,
-            SystemUpdate::Power(state) => self.system.power = state,
-            SystemUpdate::Brightness(state) => self.system.brightness = state,
-            SystemUpdate::Gone => self.system = System::default(),
+    /// The same icons at the same places, of which none is dragged, chosen or has the keyboard.
+    #[must_use]
+    pub fn for_another_surface(&self) -> Tray {
+        Tray {
+            places: self.places.clone(),
+            system: self.system.clone(),
+            icons: self.icons.clone(),
+            has_images: self.has_images,
+            wishes: self.wishes.clone(),
+            busy: self.busy.clone(),
+            ..Tray::default()
         }
+    }
+
+    pub fn apply(&mut self, update: SystemUpdate) {
+        let is_of: fn(Setting) -> bool = match update {
+            SystemUpdate::Audio(state) => {
+                self.system.audio = state;
+                |it| !matches!(it, Setting::Brightness) && !is_radio(it)
+            }
+            SystemUpdate::Network(state) => {
+                self.system.network = state;
+                |it| it == Setting::Wifi
+            }
+            SystemUpdate::Bluetooth(state) => {
+                self.system.bluetooth = state;
+                |it| is_radio(it) && it != Setting::Wifi
+            }
+            SystemUpdate::Power(state) => {
+                self.system.power = state;
+                |_| false
+            }
+            SystemUpdate::Brightness(state) => {
+                self.system.brightness = state;
+                |it| it == Setting::Brightness
+            }
+            SystemUpdate::Gone => {
+                self.system = System::default();
+                self.wishes.clear();
+                |_| false
+            }
+            SystemUpdate::Set(setting, value, outcome) => {
+                // Not one that was wished before what is wished now.
+                if let Some(wish) = self.wishes.get_mut(&setting)
+                    && wish.value == value
+                {
+                    wish.is_done = true;
+                    if outcome.is_err() {
+                        self.wishes.remove(&setting);
+                    }
+                }
+                |_| false
+            }
+            SystemUpdate::Done(row, _) => {
+                self.busy.remove(&row);
+                |_| false
+            }
+            SystemUpdate::Question(_) => |_| false,
+        };
+        self.wishes
+            .retain(|setting, wish| !(wish.is_done && is_of(*setting)));
+        self.look();
+        self.forget_what_went();
+    }
+
+    /// The value as it is, or as it will be.
+    #[must_use]
+    pub fn value(&self, setting: Setting) -> u32 {
+        let wish = self.wishes.get(&setting);
+        wish.map_or_else(|| self.system.value(setting), |wish| wish.value)
+    }
+
+    #[must_use]
+    pub fn is_on(&self, setting: Setting) -> bool {
+        self.value(setting) != 0
+    }
+
+    /// The user wants this, and it is being done.
+    pub fn wish(&mut self, setting: Setting, value: u32) {
+        let is_done = false;
+        self.wishes.insert(setting, Wish { value, is_done });
+        self.look();
+    }
+
+    /// Have the icons show what is.
+    fn look(&mut self) {
         let system = &self.system;
         let all = [
             ("network", network_icon(&system.network)),
-            ("sound", sound_icon(&system.audio)),
+            ("sound", self.sound_icon()),
             ("battery", battery_icon(&system.power)),
             ("bluetooth", bluetooth_icon(&system.bluetooth)),
         ];
@@ -127,7 +258,16 @@ impl Tray {
                 }
             }
         }
-        self.forget_what_went();
+    }
+
+    fn sound_icon(&self) -> Option<Icon> {
+        let audio = &self.system.audio;
+        System::in_use(&audio.outputs).filter(|_| audio.available)?;
+        let volume = self.value(Setting::Output);
+        if self.is_on(Setting::OutputMuted) {
+            return icon(sound_image(0), "Sound: muted");
+        }
+        icon(sound_image(volume), format!("Sound: {volume} %"))
     }
 
     /// The settings have changed.
@@ -300,21 +440,20 @@ fn network_icon(state: &NetworkState) -> Option<Icon> {
     icon(image, about(name))
 }
 
-fn sound_icon(state: &AudioState) -> Option<Icon> {
-    let output = state.outputs.iter().find(|it| it.is_default);
-    let output = output
-        .or(state.outputs.first())
-        .filter(|_| state.available)?;
-    if output.muted {
-        return icon("audio-volume-muted-symbolic", "Sound: muted");
-    }
-    let image = match output.volume {
+fn is_radio(setting: Setting) -> bool {
+    use Setting::{Bluetooth, Search, Wifi};
+    matches!(setting, Wifi | Bluetooth | Search)
+}
+
+/// The symbolic icon for a volume.
+#[must_use]
+pub fn sound_image(volume: u32) -> &'static str {
+    match volume {
         0 => "audio-volume-muted-symbolic",
         1..34 => "audio-volume-low-symbolic",
         34..67 => "audio-volume-medium-symbolic",
         _ => "audio-volume-high-symbolic",
-    };
-    icon(image, format!("Sound: {} %", output.volume))
+    }
 }
 
 fn battery_icon(state: &PowerState) -> Option<Icon> {

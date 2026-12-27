@@ -34,8 +34,11 @@ use crate::compositor_client::CompositorCommands;
 use crate::launcher::TaskbarPin;
 use crate::launcher_view::{in_full, row_text, text_cells};
 use crate::switcher::{Switcher, name_of};
+use crate::system_client::{NoSystem, SystemCommands};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 use crate::tray::{Side, SystemUpdate, Target, Tray};
+use crate::tray_keys::{Keys, KeysMsg};
+use crate::tray_popup;
 use crate::tray_store::TrayStore;
 use crate::tray_view::{self, TrayMsg};
 
@@ -149,6 +152,8 @@ pub enum Opener {
     TrayIcon,
     /// That, for its menu.
     TrayMenu,
+    /// The surface that has the notification area for the keyboard.
+    TrayKeys,
 }
 
 /// A popup that was asked for, and of which it is not known yet whether it opened. No other is
@@ -283,9 +288,26 @@ pub struct PanelModel {
     pub tray_rect: Rc<Cell<Option<Rect>>>,
     /// Has the places of the icons stored.
     pub tray_store: Option<TrayStore>,
+    /// The surface that has it for the keyboard.
+    pub tray_keys: Keys,
+    /// Has the devices do what the user wants.
+    pub commands: Arc<dyn SystemCommands>,
 }
 
+/// Widgets by their names, and where each one is once it is laid out.
+pub type Boxes = [(&'static str, Rc<Cell<Option<Rect>>>); 3];
+
 impl PanelModel {
+    /// Where a frame has to say that these widgets are.
+    #[must_use]
+    pub fn boxes(&self) -> Boxes {
+        [
+            ("clip", Rc::clone(&self.clip_rect)),
+            ("workspaces", Rc::clone(&self.switcher.button)),
+            (tray_view::GROUP, Rc::clone(&self.tray_rect)),
+        ]
+    }
+
     #[must_use]
     pub fn new(wm: Rc<dyn CompositorCommands>, clip: Rc<dyn ClipCommands>) -> PanelModel {
         PanelModel {
@@ -329,6 +351,8 @@ impl PanelModel {
             tray_icon: String::new(),
             tray_rect: Rc::default(),
             tray_store: None,
+            tray_keys: Keys::default(),
+            commands: Arc::new(NoSystem),
         }
     }
 }
@@ -448,6 +472,12 @@ pub enum Msg {
     /// The settings have the icons of the notification area there.
     TrayPlaces(Places),
     Tray(TrayMsg),
+    /// The surface for the keyboard is on screen, by the number it was opened with.
+    TrayKeysShown(u64),
+    /// It has gone.
+    TrayKeysClosed(u64),
+    /// The user has put the icons there with it.
+    TrayKeysMoved(Places),
 
     /// The workspaces button was clicked: open its popup, or close it.
     WorkspacesClicked,
@@ -582,6 +612,7 @@ impl ClipCommands for Offline {
 fn is_open(m: &PanelModel, what: Opener) -> bool {
     match what {
         Opener::Start => m.launcher_open,
+        Opener::TrayKeys => m.tray_keys.is_open(),
         // From the click on: it waits for the layout first.
         Opener::Workspaces => m.switcher.is_open(),
         _ => {
@@ -603,23 +634,28 @@ fn close_popover(m: &mut PanelModel) -> Cmd<Msg> {
     m.open_popover.take().map_or(Cmd::None, Cmd::ClosePopup)
 }
 
-/// Close the menu and the popup, but for what is `kept`, which may have yet to open.
+/// Close the menu, the notification area for the keyboard and the popup, but for what is `kept`,
+/// which may have yet to open.
 ///
-/// The menu stays for a popup that is to come, until that is there: see [`Msg::PopoverOpened`].
+/// The menu stays, as the area does, for a popup that is to come, until that is there: see [`Msg::PopoverOpened`].
 /// It had the keyboard, and as it goes a window gets that. The compositor takes the user to be in
 /// that window then, and lets the bar open no popup that takes the keyboard. A menu that is not on
 /// screen yet has to go now, though: it would come over the popup, and close it.
 fn close_others(m: &mut PanelModel, kept: Option<Opener>) -> Cmd<Msg> {
-    let goes = match kept {
-        None => true,
-        Some(Opener::Start) => false,
-        Some(_) => !m.launcher_shown,
+    let goes = |which, is_shown: bool| match kept {
+        Some(kept) if kept == which => false,
+        None | Some(Opener::Start | Opener::TrayKeys) => true,
+        Some(_) => !is_shown,
     };
-    if m.launcher_open && goes {
+    if m.launcher_open && goes(Opener::Start, m.launcher_shown) {
         toggle_launcher(m);
     }
+    if m.tray_keys.is_open() && goes(Opener::TrayKeys, m.tray_keys.is_shown()) {
+        m.tray_keys.close();
+    }
+    let is_surface = |what| matches!(what, Opener::Start | Opener::TrayKeys);
     match kept {
-        Some(kept) if kept != Opener::Start && is_open(m, kept) => Cmd::None,
+        Some(kept) if !is_surface(kept) && is_open(m, kept) => Cmd::None,
         _ => close_popover(m),
     }
 }
@@ -635,8 +671,8 @@ fn open_popover(m: &mut PanelModel, what: Opener) -> Cmd<Msg> {
         Opener::Clip => open_clipboard(m),
         Opener::Workspaces => open_switcher(m),
         Opener::More | Opener::TrayIcon | Opener::TrayMenu => open_tray(m, what),
-        // The menu is a surface of its own.
-        Opener::Start => return Cmd::None,
+        // These are surfaces of their own.
+        Opener::Start | Opener::TrayKeys => return Cmd::None,
     };
     m.opening.asked = true;
     open
@@ -723,13 +759,13 @@ fn open_tray(m: &mut PanelModel, what: Opener) -> Cmd<Msg> {
     let size = match what {
         Opener::More => tray_view::behind_size(&tray),
         Opener::TrayMenu => tray_view::menu_size(),
-        _ => tray_view::popup_size(&tray, &icon),
+        _ => tray_popup::size(&tray, &icon),
     };
     let shared = m.tray.clone();
     let view: Rc<dyn Fn() -> View<Msg>> = match what {
         Opener::More => Rc::new(move || tray_view::behind(&shared.borrow(), Msg::Tray)),
         Opener::TrayMenu => Rc::new(move || tray_view::menu(&icon, Msg::Tray)),
-        _ => Rc::new(move || tray_view::popup(&shared.borrow(), &icon, Msg::Tray)),
+        _ => Rc::new(move || tray_popup::view(&shared.borrow(), &icon, Msg::Tray)),
     };
     Cmd::OpenPopup {
         anchor: PopupAnchorPoint::Rect(anchor),
@@ -750,7 +786,7 @@ fn sync_tray(m: &mut PanelModel) -> Cmd<Msg> {
             }
             Opener::TrayIcon => {
                 let is_there = tray.icon(&m.tray_icon).is_some();
-                (is_there, Some(tray_view::popup_size(&tray, &m.tray_icon)))
+                (is_there, Some(tray_popup::size(&tray, &m.tray_icon)))
             }
             Opener::TrayMenu => (tray.side(&m.tray_icon) == Some(Side::Bar), None),
             _ => return Cmd::None,
@@ -819,43 +855,22 @@ fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
             }
         }
         TrayMsg::MenuHere => {
-            let mut tray = m.tray.borrow_mut();
-            tray.chosen = tray.focused.clone();
-            return Cmd::None;
+            let focused = m.tray.borrow().focused.clone();
+            let Some(name) = focused else {
+                return Cmd::None;
+            };
+            return update_tray(m, TrayMsg::Menu(name));
         }
         TrayMsg::Move(name, side) => {
             let has_moved = m.tray.borrow_mut().put(&name, &Target::End(side));
-            if m.popover == Opener::TrayMenu {
+            if matches!(m.popover, Opener::TrayMenu | Opener::TrayIcon) {
                 let close = close_popover(m);
                 return both(close, moved_in_tray(m, has_moved));
             }
             has_moved
         }
-        TrayMsg::DragStarted(name) => {
-            let mut tray = m.tray.borrow_mut();
-            tray.dragged = Some(name);
-            tray.chosen = None;
-            return Cmd::None;
-        }
-        TrayMsg::Over(target) => {
-            m.tray.borrow_mut().over = Some(target);
-            return Cmd::None;
-        }
-        TrayMsg::Left => {
-            m.tray.borrow_mut().over = None;
-            return Cmd::None;
-        }
-        TrayMsg::Dropped(name) => {
-            let mut tray = m.tray.borrow_mut();
-            let target = tray.over.take();
-            // Text from elsewhere is no icon.
-            let is_it = tray.dragged.as_ref() == Some(&name);
-            is_it && target.is_some_and(|target| tray.put(&name, &target))
-        }
         TrayMsg::DragEnded => {
-            let mut tray = m.tray.borrow_mut();
-            (tray.dragged, tray.over) = (None, None);
-            drop(tray);
+            tray_view::drag(&mut m.tray.borrow_mut(), msg);
             return sync_tray(m);
         }
         TrayMsg::Focused(name) => {
@@ -872,8 +887,46 @@ fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
             // Only what is behind the arrow can have the keyboard here.
             tray.side(&name) == Some(Side::Behind) && tray.step(&name, step)
         }
+        TrayMsg::Wheel(notches) => {
+            tray_popup::wheel(&mut m.tray.borrow_mut(), notches, &*m.commands);
+            return Cmd::None;
+        }
+        TrayMsg::Mute => {
+            tray_popup::toggle_mute(&mut m.tray.borrow_mut(), &*m.commands);
+            return Cmd::None;
+        }
+        TrayMsg::Popup(msg) => {
+            let focus = tray_popup::update(&mut m.tray.borrow_mut(), msg, &*m.commands);
+            return both(sync_tray(m), focus_on(focus));
+        }
+        msg => tray_view::drag(&mut m.tray.borrow_mut(), msg),
     };
     moved_in_tray(m, has_moved)
+}
+
+fn focus_on(id: Option<&'static str>) -> Cmd<Msg> {
+    id.map_or(Cmd::None, |id| Cmd::FocusId(id.to_string()))
+}
+
+fn save_tray(m: &PanelModel, places: Places) {
+    if let Some(store) = &m.tray_store {
+        store.save(places);
+    }
+}
+
+/// The shortcut for the notification area: open its surface for the keyboard, or close that.
+fn toggle_tray_keys(m: &mut PanelModel, event: u64) -> Cmd<Msg> {
+    if m.tray_keys.is_open() {
+        m.tray_keys.close();
+        return answer_shortcut(m, event, false);
+    }
+    let close = close_others(m, Some(Opener::TrayKeys));
+    let comes = m.tray_keys.open(&m.tray.borrow(), event);
+    if comes {
+        close
+    } else {
+        both(close, answer_shortcut(m, event, false))
+    }
 }
 
 /// The user has moved an icon, if it is another place.
@@ -881,9 +934,9 @@ fn moved_in_tray(m: &mut PanelModel, has_moved: bool) -> Cmd<Msg> {
     if !has_moved {
         return Cmd::None;
     }
-    if let Some(store) = &m.tray_store {
-        store.save(m.tray.borrow().places.clone());
-    }
+    let places = m.tray.borrow().places.clone();
+    m.tray_keys.tell(KeysMsg::Places(places.clone()));
+    save_tray(m, places);
     let sync = sync_tray(m);
     // What has the keyboard may have gone to the bar, which has none.
     let focus = if is_open(m, Opener::More) && m.open_popover.is_some() {
@@ -935,6 +988,15 @@ fn open_clipboard(m: &mut PanelModel) -> Cmd<Msg> {
 /// Fold one message. Never blocks and never calls D-Bus: every outbound
 /// command leaves as a `Cmd::Task`, which the loop runs after the fold.
 pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
+    let cmd = take(m, msg);
+    // Whatever closed it: a popup's search, question and passphrase end with it.
+    let is_shown = is_open(m, Opener::TrayIcon);
+    let shown = is_shown.then_some(m.tray_icon.as_str());
+    tray_popup::show(&mut m.tray.borrow_mut(), shown, &*m.commands);
+    cmd
+}
+
+fn take(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
     match msg {
         Msg::Compositor(u) => {
             // The taskbar fold drops the indicator bits, so read them here
@@ -955,7 +1017,15 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 CompositorUpdate::Locked => again = close_others(m, None),
                 // And so the menu does once anything else is pressed: see also
                 // `Msg::BarPressed`. A popup closes without us then.
-                CompositorUpdate::PressedOutside if m.launcher_open => toggle_launcher(m),
+                CompositorUpdate::PressedOutside => {
+                    if m.launcher_open {
+                        toggle_launcher(m);
+                    }
+                    if m.tray_keys.is_open() {
+                        m.tray_keys.close();
+                    }
+                }
+                CompositorUpdate::TrayRequested(event) => return toggle_tray_keys(m, event),
                 // As a click on Start, which is on the bar.
                 CompositorUpdate::StartMenuRequested(event) => {
                     let close = close_others(m, Some(Opener::Start));
@@ -979,11 +1049,31 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             again
         }
         Msg::System(news) => {
-            m.tray.borrow_mut().apply(Arc::unwrap_or_clone(news));
-            sync_tray(m)
+            m.tray_keys.tell(KeysMsg::System(news.clone()));
+            let news = Arc::unwrap_or_clone(news);
+            // What asks while the other surface is there is for that.
+            if matches!(news, SystemUpdate::Question(_)) && m.tray_keys.is_shown() {
+                return Cmd::None;
+            }
+            let focus = tray_popup::news(&mut m.tray.borrow_mut(), news, &*m.commands);
+            both(sync_tray(m), focus_on(focus))
         }
         Msg::TrayPlaces(places) => {
+            m.tray_keys.tell(KeysMsg::Places(places.clone()));
             m.tray.borrow_mut().place(places);
+            sync_tray(m)
+        }
+        Msg::TrayKeysShown(number) => match m.tray_keys.shown(number) {
+            Some(event) => answer_shortcut(m, event, true),
+            None => Cmd::None,
+        },
+        Msg::TrayKeysClosed(number) => {
+            let unanswered = m.tray_keys.closed(number, &m.tray.borrow());
+            unanswered.map_or(Cmd::None, |event| answer_shortcut(m, event, false))
+        }
+        Msg::TrayKeysMoved(places) => {
+            m.tray.borrow_mut().place(places.clone());
+            save_tray(m, places);
             sync_tray(m)
         }
         Msg::Tray(msg) => update_tray(m, msg),
@@ -1047,7 +1137,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::SwitcherDigit(n) => match m.switcher.nth(n.saturating_sub(1)) {
-            Some(id) => update(m, Msg::WorkspaceClicked(id)),
+            Some(id) => take(m, Msg::WorkspaceClicked(id)),
             None => Cmd::None,
         },
         Msg::WorkspaceClicked(id) => {
@@ -1065,6 +1155,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 Opener::More,
                 Opener::TrayIcon,
                 Opener::TrayMenu,
+                Opener::TrayKeys,
             ];
             let is_active =
                 !openers.into_iter().any(|it| is_open(m, it)) && window_is_active(m, id);
@@ -1170,21 +1261,26 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             if m.launcher_open {
                 toggle_launcher(m);
             }
+            if m.tray_keys.is_open() {
+                m.tray_keys.close();
+            }
             // The popover has the keyboard: typing searches from the start.
             match m.popover {
                 Opener::Workspaces => {
                     let resize = sync_switcher(m);
                     both(resize, Cmd::FocusId(m.switcher.first_focus()))
                 }
-                Opener::Clip | Opener::Start => Cmd::FocusId(CLIP_SEARCH.to_owned()),
+                Opener::Clip | Opener::Start | Opener::TrayKeys => {
+                    Cmd::FocusId(CLIP_SEARCH.to_owned())
+                }
                 Opener::More => {
                     let focused = m.tray.borrow().focused.clone();
                     let focus = focused.map_or(Cmd::None, |name| tray_view::focus(&name));
                     // It may be another size by now.
                     both(sync_tray(m), focus)
                 }
-                Opener::TrayMenu => Cmd::FocusId("tray_put_behind".to_owned()),
-                Opener::TrayIcon => sync_tray(m),
+                Opener::TrayMenu => Cmd::FocusId(tray_view::move_id(Side::Bar).to_owned()),
+                Opener::TrayIcon => both(sync_tray(m), focus_on(Some(tray_popup::FIRST))),
             }
         }
         Msg::PopoverFailed => {
@@ -1863,7 +1959,7 @@ pub fn write_popup_report(path: &Path, lines: &[String], last: &mut Vec<String>)
 /// so there is a single source of truth for what a frame publishes rather than
 /// two hand-copied closures that drift (M5 finding #3).
 ///
-/// Each frame it: republishes the border boxes of `#clip` and `#workspaces` (the anchors
+/// Each frame it: republishes the border boxes of the widgets in `boxes` (the anchors
 /// `update` reads for `Cmd::OpenPopup`, since it has no `&Window`); when
 /// `popup_report` is set — only a harness sets `$ICEDTEA_PROBE_REPORT` — writes
 /// the open popover's probe lines, deduped against an internally-held `last`;
@@ -1874,9 +1970,7 @@ pub fn write_popup_report(path: &Path, lines: &[String], last: &mut Vec<String>)
 /// `on_frame` has no `&mut PanelModel` (see `PanelModel::bar_width`). It asks the
 /// compositor once for each other `bar_height`, and for as much of the screen's edge.
 pub fn frame_hook(
-    clip_rect: Rc<Cell<Option<Rect>>>,
-    workspaces_rect: Rc<Cell<Option<Rect>>>,
-    tray_rect: Rc<Cell<Option<Rect>>>,
+    boxes: Boxes,
     open_popover: Rc<Cell<Option<PopupKey>>>,
     popup_report: Option<PathBuf>,
     width_tx: InboxSender<Msg>,
@@ -1887,9 +1981,9 @@ pub fn frame_hook(
     let mut last_height = bar_height.get();
     let mut last_popup: Vec<String> = Vec::new();
     move |w: &Window| {
-        clip_rect.set(border_box_of("clip", |id| w.allocation(id)));
-        workspaces_rect.set(border_box_of("workspaces", |id| w.allocation(id)));
-        tray_rect.set(border_box_of(tray_view::GROUP, |id| w.allocation(id)));
+        for (id, cell) in &boxes {
+            cell.set(border_box_of(id, |id| w.allocation(id)));
+        }
         if let Some(path) = popup_report.as_ref() {
             let lines = open_popover
                 .get()

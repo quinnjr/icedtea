@@ -29,6 +29,7 @@ use icedtea_shell::clip_client::ClipCommands;
 use icedtea_shell::compositor_client::CompositorCommands;
 use icedtea_shell::panel::{self, Msg, PanelModel};
 use icedtea_shell::style;
+use icedtea_shell::system_client::{Setting, SystemCommands, Task};
 use icedtea_ui::gallery::Theme;
 use icedtea_ui::icons::desktop::AppIcons;
 use icedtea_ui::icons::helper::{Helper, install};
@@ -115,6 +116,26 @@ impl CompositorCommands for MockWm {
     }
     fn open_settings(&self, page: &str) -> bool {
         self.spawn_app(&format!("settings:{page}"))
+    }
+}
+
+/// What the devices were told to do.
+#[derive(Clone, Default)]
+pub struct MockSystem(pub Arc<Mutex<Vec<String>>>);
+
+impl SystemCommands for MockSystem {
+    fn set(&self, setting: Setting, value: u32) {
+        self.0
+            .lock()
+            .expect("lock")
+            .push(format!("{setting:?} {value}"));
+    }
+
+    fn run(&self, row: &str, task: Task) {
+        self.0
+            .lock()
+            .expect("lock")
+            .push(format!("[{row}] {task:?}"));
     }
 }
 
@@ -252,6 +273,7 @@ impl MockLayout {
 pub struct Panel {
     pub wm: MockWm,
     pub clip: MockClip,
+    pub system: MockSystem,
     pub layout: MockLayout,
     /// How many clicks on the clipboard button the panel has heard of.
     clip_clicks: Arc<AtomicU64>,
@@ -329,6 +351,8 @@ impl Panel {
 
         let wm = MockWm::default();
         let clip = MockClip::default();
+        let system = MockSystem::default();
+        let thread_system = system.clone();
         let (handshake_tx, handshake_rx) = mpsc::channel::<(InboxSender<Msg>, Arc<AtomicU64>)>();
 
         let layout = MockLayout::default();
@@ -365,6 +389,7 @@ impl Panel {
                 Rc::new(thread_wm) as Rc<dyn CompositorCommands>,
                 Rc::new(thread_clip) as Rc<dyn ClipCommands>,
             );
+            model.commands = Arc::new(thread_system);
             model.switcher.ask = Some(Rc::new(move || thread_layout.ask(&layout_tx)));
             // For pictures to look at: with the icons that the environment has.
             if std::env::var_os("ICEDTEA_SHOTS").is_some() {
@@ -385,9 +410,7 @@ impl Panel {
             // panel-owned hook), so the harness still names its path with
             // `with_probe_report`; the hook only publishes the anchor rect, the
             // popover's own probe lines, and the surface-width message.
-            let clip_rect = model.clip_rect.clone();
-            let workspaces_rect = model.switcher.button.clone();
-            let tray_rect = model.tray_rect.clone();
+            let boxes = model.boxes();
             let open_popover = model.open_popover_cell.clone();
             let bar_width = model.bar_width;
             let bar_height = model.bar_height.clone();
@@ -404,9 +427,7 @@ impl Panel {
                 .with_inbox(inbox)
                 .on_popup(panel::popup_message)
                 .on_frame(panel::frame_hook(
-                    clip_rect,
-                    workspaces_rect,
-                    tray_rect,
+                    boxes,
                     open_popover,
                     Some(popup_report),
                     width_tx,
@@ -426,6 +447,7 @@ impl Panel {
         let mut panel = Panel {
             wm,
             clip,
+            system,
             layout,
             clip_clicks,
             tx,

@@ -1,0 +1,280 @@
+//! The pop-ups of the notification area under the harness compositor: what a click, the wheel and
+//! the keyboard have the devices do.
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use icedtea_contract::system::{
+    AudioDevice, AudioState, AudioStream, BluetoothDevice, BluetoothState, BrightnessState, Charge,
+    Connection, ConnectionKind, Link, NetworkState, PairingKind, PairingRequest, Peripheral,
+    PeripheralKind, PowerState, Reach, SystemError, WifiNetwork, WifiSecurity,
+};
+use icedtea_harness::VirtualKeyboardClient;
+use icedtea_shell::panel::Msg;
+use icedtea_shell::tray::SystemUpdate;
+use icedtea_ui::gallery::Theme;
+use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE};
+use support::Panel;
+
+const KEY_ENTER: u32 = 28;
+const KEY_A: u32 = 30;
+
+fn tell(panel: &Panel, news: SystemUpdate) {
+    panel.send(Msg::System(Arc::new(news)));
+}
+
+fn device(name: &str, description: &str, volume: u32, is_default: bool) -> AudioDevice {
+    AudioDevice {
+        name: name.into(),
+        description: description.into(),
+        volume,
+        is_default,
+        ..AudioDevice::default()
+    }
+}
+
+fn wifi(name: &str, security: WifiSecurity, strength: u32, uuid: &str) -> WifiNetwork {
+    WifiNetwork {
+        ssid: name.into(),
+        name: name.into(),
+        security,
+        strength,
+        uuid: uuid.into(),
+        link: Link::Off,
+    }
+}
+
+fn stream(index: u32, app: &str, volume: u32) -> AudioStream {
+    AudioStream {
+        index,
+        app: app.into(),
+        volume,
+        ..AudioStream::default()
+    }
+}
+
+/// Have a laptop with something of everything.
+fn seed(panel: &Panel) {
+    let mut home = wifi("Home", WifiSecurity::Personal, 82, "1");
+    home.link = Link::On;
+    let connection = |uuid: &str, name: &str, kind, link| Connection {
+        uuid: uuid.into(),
+        name: name.into(),
+        kind,
+        link,
+    };
+    let bluetooth = |address: &str, name: &str, icon: &str, paired, connected| BluetoothDevice {
+        address: address.into(),
+        name: name.into(),
+        icon: icon.into(),
+        paired,
+        connected,
+        has_battery: connected,
+        battery: 70,
+    };
+    let news = [
+        SystemUpdate::Audio(AudioState {
+            available: true,
+            outputs: vec![
+                device("speakers", "Speakers", 45, true),
+                device("headset", "Headset", 60, false),
+            ],
+            inputs: vec![device("mic", "Built-in microphone", 80, true)],
+            streams: vec![stream(1, "Firefox", 80), stream(2, "Music", 55)],
+        }),
+        SystemUpdate::Network(NetworkState {
+            available: true,
+            enabled: true,
+            reach: Reach::Online,
+            primary: "1".into(),
+            has_wifi: true,
+            wifi_enabled: true,
+            networks: vec![
+                home,
+                wifi("Cafe on the corner", WifiSecurity::Personal, 55, ""),
+                wifi("Library", WifiSecurity::Open, 35, ""),
+                wifi("Campus", WifiSecurity::Enterprise, 20, ""),
+            ],
+            connections: vec![
+                connection("1", "Home", ConnectionKind::Wifi, Link::On),
+                connection("2", "Wired", ConnectionKind::Wired, Link::Off),
+            ],
+            ..NetworkState::default()
+        }),
+        SystemUpdate::Power(PowerState {
+            available: true,
+            on_battery: true,
+            has_battery: true,
+            percentage: 82,
+            charge: Charge::Discharging,
+            minutes_left: 220,
+            peripherals: vec![Peripheral {
+                name: "Mouse".into(),
+                kind: PeripheralKind::Mouse,
+                percentage: 60,
+                charging: false,
+            }],
+            profiles: ["power-saver", "balanced", "performance"]
+                .map(String::from)
+                .to_vec(),
+            profile: "balanced".into(),
+            ..PowerState::default()
+        }),
+        SystemUpdate::Brightness(BrightnessState {
+            available: true,
+            percent: 70,
+            levels: 100,
+        }),
+        SystemUpdate::Bluetooth(BluetoothState {
+            available: true,
+            has_adapter: true,
+            powered: true,
+            discovering: true,
+            devices: vec![
+                bluetooth("A", "Headset", "audio-headset", true, true),
+                bluetooth("B", "Mouse", "input-mouse", true, false),
+                bluetooth("C", "Phone", "phone", false, false),
+            ],
+        }),
+    ];
+    for news in news {
+        tell(panel, news);
+    }
+    panel.wait_for("alloc tray_icon_battery ");
+    panel.wait_for("alloc tray_more ");
+}
+
+fn told(panel: &Panel) -> Vec<String> {
+    std::mem::take(&mut *panel.system.0.lock().expect("lock"))
+}
+
+fn wait_told(panel: &Panel, expected: &[&str]) {
+    let what = format!("{expected:?}");
+    let mut all = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while all.len() < expected.len() {
+        assert!(std::time::Instant::now() < deadline, "{what}, not {all:?}");
+        std::thread::sleep(Duration::from_millis(20));
+        all.extend(told(panel));
+    }
+    assert_eq!(all, expected);
+}
+
+/// Open the pop-up of an icon in the bar.
+fn open(panel: &mut Panel, name: &str, below: i32) {
+    let (x, y) = panel.point(&format!("tray_icon_{name}"));
+    panel.click(x, y + below);
+    panel.wait_until(|_| !panel.popup_report().is_empty(), "it opens");
+}
+
+/// The pop-up has what has this id.
+fn wait_there(panel: &Panel, id: &str) {
+    panel.wait_for(&format!("popup {id} "));
+}
+
+/// The wheel over the sound's icon changes the volume by 5 % for each notch, and the middle button
+/// has it off. No pop-up opens.
+#[test]
+fn the_wheel_and_the_middle_button_are_for_the_sound() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    seed(&panel);
+    told(&panel);
+    let (x, y) = panel.point("tray_icon_sound");
+    panel.wheel(x, y);
+    wait_told(&panel, &["Output 40"]);
+    panel.wheel(x, y);
+    wait_told(&panel, &["Output 35"]);
+    panel.click_button(x, y, BTN_MIDDLE);
+    wait_told(&panel, &["OutputMuted 1"]);
+    panel.click_button(x, y, BTN_MIDDLE);
+    wait_told(&panel, &["OutputMuted 0"]);
+    let (x, y) = panel.point("tray_icon_battery");
+    panel.wheel(x, y);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(told(&panel).is_empty(), "the battery has no wheel");
+    assert!(panel.popup_report().is_empty());
+}
+
+/// A password is typed and tried, once for each press; what went wrong is said below the network.
+#[test]
+fn a_network_is_joined_with_its_password() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+    seed(&panel);
+    open(&mut panel, "network", 0);
+    wait_told(&panel, &["[] Scan"]);
+    let (x, y) = panel.popup_point("tray_row_1");
+    panel.click(x, y);
+    wait_there(&panel, "tray_passphrase");
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..7 {
+        keyboard.key_press(KEY_A);
+    }
+    keyboard.key_press(KEY_ENTER);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(told(&panel).is_empty(), "too short for a password");
+    keyboard.key_press(KEY_A);
+    std::thread::sleep(Duration::from_millis(200));
+    keyboard.key_press(KEY_ENTER);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let join = loop {
+        assert!(std::time::Instant::now() < deadline, "nothing is joined");
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(join) = told(&panel).pop() {
+            break join;
+        }
+    };
+    assert!(join.contains("Join {") && join.contains("passphrase: Secret"));
+    let row = join[1..].split("] ").next().expect("a row").to_string();
+    let wrong = Err(Some(SystemError::BadPassphrase));
+    tell(&panel, SystemUpdate::Done(row, wrong));
+    wait_there(&panel, "tray_problem");
+    wait_there(&panel, "tray_passphrase");
+}
+
+/// For pictures to look at, with `ICEDTEA_SHOTS`.
+#[test]
+fn the_pop_ups_in_pictures() {
+    let shot = |panel: &mut Panel, name: String| {
+        if let Some(dir) = std::env::var_os("ICEDTEA_SHOTS") {
+            let file = std::path::Path::new(&dir).join(format!("{name}.ppm"));
+            support::write_ppm(&panel.capture_settled(), &file);
+        }
+    };
+    for (theme, mode) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
+        for name in ["network", "sound", "battery", "bluetooth"] {
+            let mut panel = Panel::spawn_at("bottom", theme, 1.0);
+            let below = panel.output().1 as i32 - panel.allocation("bar").3;
+            seed(&panel);
+            if name == "bluetooth" {
+                let (x, y) = panel.point("tray_more");
+                panel.click(x, y + below);
+                wait_there(&panel, "tray_icon_bluetooth");
+                let (x, y) = panel.popup_point("tray_icon_bluetooth");
+                panel.click(x, y + below);
+                wait_there(&panel, "tray_row_2");
+                tell(
+                    &panel,
+                    SystemUpdate::Question(PairingRequest {
+                        id: 1,
+                        address: "C".into(),
+                        name: "Phone".into(),
+                        kind: PairingKind::Compare,
+                        code: "482913".into(),
+                    }),
+                );
+                wait_there(&panel, "tray_question");
+            } else {
+                open(&mut panel, name, below);
+            }
+            if name == "network" {
+                let (x, y) = panel.popup_point("tray_row_1");
+                panel.click_button(x, y + below, BTN_LEFT);
+                wait_there(&panel, "tray_passphrase");
+            }
+            shot(&mut panel, format!("{name}-{mode}"));
+        }
+    }
+}

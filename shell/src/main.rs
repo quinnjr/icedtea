@@ -22,6 +22,7 @@ use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
 use icedtea_shell::system_client;
 use icedtea_shell::taskbar::CompositorUpdate;
+use icedtea_shell::tray_keys;
 use icedtea_shell::tray_store::TrayStore;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::AppError;
@@ -325,17 +326,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }));
     panel::sync_icons(&mut model);
     let places_tx = tx.clone();
+    let system_tx = tx.clone();
+    let client = system_client::follow(Bus::Session, move |news| {
+        system_tx.send(Msg::System(Arc::new(news))).is_ok()
+    });
+    if let Some(client) = client {
+        model.commands = Arc::new(client);
+    }
+    model.tray_keys.start = Some(tray_keys::starter(
+        tx.clone(),
+        position == panel::BarPosition::Top,
+        Arc::clone(&model.commands),
+    ));
     model.tray_store = Some(TrayStore::new(
         icedtea_registry_schema::connect,
         move |places| places_tx.send(Msg::TrayPlaces(places)).is_ok(),
     ));
-    system_client::follow(Bus::Session, {
-        let tx = tx.clone();
-        move |news| tx.send(Msg::System(Arc::new(news))).is_ok()
-    });
-    let clip_rect = model.clip_rect.clone();
-    let workspaces_rect = model.switcher.button.clone();
-    let tray_rect = model.tray_rect.clone();
+    let boxes = model.boxes();
     let open_popover = model.open_popover_cell.clone();
     let bar_width = model.bar_width;
     let bar_height = model.bar_height.clone();
@@ -353,9 +360,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_sheet_from(style::following(style::For::Panel))
         .on_popup(panel::popup_message)
         .on_frame(panel::frame_hook(
-            clip_rect,
-            workspaces_rect,
-            tray_rect,
+            boxes,
             open_popover,
             popup_report,
             width_tx,

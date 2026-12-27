@@ -112,6 +112,8 @@ pub struct BusLink {
 pub struct Line {
     bus: Bus,
     service: Service,
+    /// How long one call may take.
+    patience: Duration,
     sink: Sink,
     peer: Mutex<Option<Peer>>,
 }
@@ -137,9 +139,24 @@ impl BusLink {
         service: Service,
         sink: impl Fn(LinkEvent) -> bool + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        Self::patient(bus, service, CALL_TIMEOUT, sink)
+    }
+
+    /// [`BusLink::new`], whose calls wait for up to `patience` for their reply: for a service of
+    /// which one thing takes that long.
+    ///
+    /// # Errors
+    /// As [`BusLink::new`].
+    pub fn patient(
+        bus: Bus,
+        service: Service,
+        patience: Duration,
+        sink: impl Fn(LinkEvent) -> bool + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let line = Arc::new(Line {
             bus,
             service,
+            patience,
             sink: Box::new(sink),
             peer: Mutex::new(None),
         });
@@ -197,6 +214,17 @@ impl BusLink {
             self.line.tell(LinkEvent::Stale);
         }
         queued
+    }
+
+    /// Do something on a thread of its own, now: what takes long, and must not keep the commands
+    /// waiting.
+    ///
+    /// # Errors
+    /// When that thread cannot be started.
+    pub fn aside(&self, work: impl FnOnce(&Line) + Send + 'static) -> std::io::Result<()> {
+        let line = Arc::clone(&self.line);
+        let thread = std::thread::Builder::new().name("bus-aside".into());
+        thread.spawn(move || work(&line)).map(drop)
     }
 }
 
@@ -276,7 +304,7 @@ impl Line {
             Bus::Session => zbus::connection::Builder::session(),
             Bus::At(address) => zbus::connection::Builder::address(address.as_str()),
         };
-        let conn = icedtea_bus::build_shared(builder.method_timeout(CALL_TIMEOUT)).await?;
+        let conn = icedtea_bus::build_shared(builder.method_timeout(self.patience)).await?;
         // Both before the owner is asked for: whatever changes from here on
         // is heard of.
         let mut heard = futures_util::stream::select(

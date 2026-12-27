@@ -3,19 +3,19 @@
 //!
 //! The views are for whoever holds the [`Tray`]: `wrap` makes its messages their own.
 
-use icedtea_registry_schema::tray::is_ours;
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
-    BoxExt, ImageExt, LabelExt, box_, button, button_from, image_named, label,
+    BoxExt, ButtonExt, ImageExt, LabelExt, box_, button, button_from, image_named, label,
 };
 use icedtea_ui::view::{Cmd, View};
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::layer::BTN_LEFT;
-use icedtea_ui::window::pointer::BTN_RIGHT;
+use icedtea_ui::window::pointer::{BTN_MIDDLE, BTN_RIGHT};
 use xkbcommon::xkb;
 
 use crate::tray::{Icon, Side, Step, Target, Tray};
+use crate::tray_popup::PopupMsg;
 
 /// The arrow's icon.
 pub const ARROW_ICON: &str = "pan-up-symbolic";
@@ -50,6 +50,11 @@ const AROUND: i32 = 9;
 /// Below the icons: a line, and a hint of two lines or a button.
 const FOOT: i32 = 54;
 
+/// So many are in a row of the surface for the keyboard, and it has room for that.
+const KEY_COLUMNS: usize = 8;
+/// Above the icons of each side there: its name.
+const HEAD: i32 = 24;
+
 /// The menu of an icon.
 const MENU: (u32, u32) = (220, 46);
 
@@ -79,6 +84,12 @@ pub enum TrayMsg {
     Step(Step),
     /// The menu of what has the keyboard.
     MenuHere,
+    /// The wheel over the sound's icon, by so many notches up.
+    Wheel(f64),
+    /// The middle button on that.
+    Mute,
+    /// In the pop-up of an icon.
+    Popup(PopupMsg),
 }
 
 /// Makes the messages those of whoever shows the views.
@@ -90,13 +101,12 @@ fn word(name: &str) -> &str {
         "network" => "Net",
         "sound" => "Sound",
         "battery" => "Power",
-        "bluetooth" => "BT",
-        _ => "App",
+        _ => "BT",
     }
 }
 
 fn picture<Msg: Clone + 'static>(tray: &Tray, name: &str, icon: &Icon) -> View<Msg> {
-    if tray.has_images || !is_ours(name) {
+    if tray.has_images {
         image_named(&icon.image).pixel_size(IMAGE)
     } else {
         label(word(name)).valign(Align::Center)
@@ -121,6 +131,7 @@ fn icon_view<Msg: Clone + 'static>(
         }
     };
     let (pressed, released) = (own(), own());
+    let is_sound = name == "sound";
     let mut view = button_from(picture(tray, name, icon))
         .key(name)
         .id(&format!("{ICON_ID}{name}"))
@@ -130,6 +141,7 @@ fn icon_view<Msg: Clone + 'static>(
         .accessible_name(&icon.name)
         .on_pointer_down_with_button(move |_, _, button| match button {
             BTN_LEFT => wrap(TrayMsg::Pressed(pressed.clone())),
+            BTN_MIDDLE if is_sound => wrap(TrayMsg::Mute),
             _ => wrap(TrayMsg::Left),
         })
         .on_pointer_up_with_button(move |_, _, button| match button {
@@ -141,6 +153,9 @@ fn icon_view<Msg: Clone + 'static>(
         .drag_source(name)
         .on_drag_start(wrap(TrayMsg::DragStarted(own())))
         .on_drag_end(move |_| wrap(TrayMsg::DragEnded));
+    if is_sound {
+        view = view.on_wheel(move |notches| wrap(TrayMsg::Wheel(notches)));
+    }
     if tray.dragged.as_deref() == Some(name) {
         return view.class("dragged").cursor("grabbing");
     }
@@ -260,38 +275,85 @@ pub fn behind_size(tray: &Tray) -> (u32, u32) {
     (width.unsigned_abs(), height.unsigned_abs())
 }
 
+/// Icons beside each other, as squares.
+fn cells<Msg: Clone + 'static>(tray: &Tray, row: &[(&str, &Icon)], wrap: Wrap<Msg>) -> View<Msg> {
+    let icons = row.iter().map(|(name, icon)| {
+        let view = icon_view(tray, name, icon, CELL, wrap).height_request(CELL);
+        if tray.chosen.as_deref() == Some(*name) {
+            view.class("active")
+        } else {
+            view
+        }
+    });
+    box_(Orientation::Horizontal, icons).halign(Align::Start)
+}
+
+fn line<Msg: Clone + 'static>() -> View<Msg> {
+    box_(Orientation::Horizontal, Vec::new())
+        .class("line")
+        .height_request(1)
+}
+
+pub const PUT_BEHIND: &str = "Put behind the arrow";
+
+/// The id of the button that moves an icon away from `side`.
+#[must_use]
+pub fn move_id(side: Side) -> &'static str {
+    match side {
+        Side::Bar => "tray_put_behind",
+        Side::Behind => "tray_keep",
+    }
+}
+
+/// What a message of a drag comes to. Whether an icon is elsewhere now.
+pub fn drag(tray: &mut Tray, msg: TrayMsg) -> bool {
+    match msg {
+        TrayMsg::DragStarted(name) => {
+            tray.dragged = Some(name);
+            tray.chosen = None;
+        }
+        TrayMsg::Over(target) => tray.over = Some(target),
+        TrayMsg::Left => tray.over = None,
+        TrayMsg::Dropped(name) => {
+            let target = tray.over.take();
+            // Text from elsewhere is no icon.
+            let is_it = tray.dragged.as_ref() == Some(&name);
+            return is_it && target.is_some_and(|target| tray.put(&name, &target));
+        }
+        TrayMsg::DragEnded => (tray.dragged, tray.over) = (None, None),
+        _ => {}
+    }
+    false
+}
+
+/// What can be done with the icon that was chosen, or else a hint.
+fn foot<Msg: Clone + 'static>(tray: &Tray, hint: &str, wrap: Wrap<Msg>) -> View<Msg> {
+    let chosen = tray.chosen.as_ref();
+    let Some((name, side)) = chosen.and_then(|name| Some((name, tray.side(name)?))) else {
+        return label(hint).wrap(true).class("dim");
+    };
+    let (words, to) = match side {
+        Side::Bar => (PUT_BEHIND, Side::Behind),
+        Side::Behind => ("Keep in the bar", Side::Bar),
+    };
+    button(words)
+        .id(move_id(side))
+        .class("tray-move")
+        .halign(Align::Fill)
+        .on_click(wrap(TrayMsg::Move(name.clone(), to)))
+}
+
 /// The arrow's pop-up.
 pub fn behind<Msg: Clone + 'static>(tray: &Tray, wrap: Wrap<Msg>) -> View<Msg> {
     let shown = tray.shown(Side::Behind);
     let mut parts = Vec::new();
-    for row in shown.chunks(COLUMNS) {
-        let icons = row.iter().map(|(name, icon)| {
-            let view = icon_view(tray, name, icon, CELL, wrap).height_request(CELL);
-            if tray.chosen.as_deref() == Some(*name) {
-                view.class("active")
-            } else {
-                view
-            }
-        });
-        parts.push(box_(Orientation::Horizontal, icons).halign(Align::Start));
-    }
+    parts.extend(shown.chunks(COLUMNS).map(|row| cells(tray, row, wrap)));
     if shown.is_empty() {
         parts.push(box_(Orientation::Horizontal, Vec::new()).height_request(CELL));
     }
-    parts.push(
-        box_(Orientation::Horizontal, Vec::new())
-            .class("line")
-            .height_request(1),
-    );
-    parts.push(match &tray.chosen {
-        Some(name) => button("Keep in the bar")
-            .id("tray_keep")
-            .halign(Align::Fill)
-            .on_click(wrap(TrayMsg::Move(name.clone(), Side::Bar))),
-        None => label("Drag an icon to the bar to keep it there.")
-            .wrap(true)
-            .class("dim"),
-    });
+    parts.push(line());
+    let hint = "Drag an icon to the bar to keep it there.";
+    parts.push(foot(tray, hint, wrap));
     let body = box_(Orientation::Vertical, parts)
         .spacing(6)
         .id("tray_behind")
@@ -325,6 +387,81 @@ fn on_key(key: &KeyEvent) -> Option<TrayMsg> {
     })
 }
 
+/// The surface for the keyboard has two groups, and as many rows as there may come to be when icons
+/// are moved between them.
+#[must_use]
+pub fn keys_size(tray: &Tray) -> (u32, u32) {
+    let all = tray.shown(Side::Bar).len() + tray.shown(Side::Behind).len();
+    let rows = i32::try_from(all.div_ceil(KEY_COLUMNS) + 1).unwrap_or(2);
+    let width = CELL * KEY_COLUMNS as i32 + 2 * AROUND;
+    let height = CELL * rows + 2 * HEAD + FOOT + 2 * AROUND;
+    (width.unsigned_abs(), height.unsigned_abs())
+}
+
+/// All icons, for the keyboard.
+pub fn keys<Msg: Clone + 'static>(
+    tray: &Tray,
+    wrap: Wrap<Msg>,
+    other_key: fn(&KeyEvent) -> Option<Msg>,
+) -> View<Msg> {
+    let mut parts = Vec::new();
+    for (side, name) in [
+        (Side::Bar, "In the bar"),
+        (Side::Behind, "Behind the arrow"),
+    ] {
+        let mut group = vec![
+            label(name)
+                .class("dim")
+                .halign(Align::Start)
+                .height_request(HEAD),
+        ];
+        let shown = tray.shown(side);
+        group.extend(shown.chunks(KEY_COLUMNS).map(|row| cells(tray, row, wrap)));
+        if shown.is_empty() {
+            group.push(box_(Orientation::Horizontal, Vec::new()).height_request(CELL));
+        }
+        let group = box_(Orientation::Vertical, group).key(name);
+        parts.push(takes_drops(group, tray, side, wrap));
+    }
+    parts.push(line());
+    let hint = "Ctrl and an arrow key moves an icon.";
+    parts.push(foot(tray, hint, wrap));
+    box_(Orientation::Vertical, parts)
+        .id("tray_keys")
+        .halign(Align::Fill)
+        .vexpand(true)
+        .on_key(move |key| on_key(key).map(wrap).or_else(|| other_key(key)))
+}
+
+/// Which icon there the keyboard goes to: beside it on its side, or the next row's.
+#[must_use]
+pub fn beside_in_keys(tray: &Tray, columns: i32, rows: i32) -> Option<String> {
+    let sides = [tray.shown(Side::Bar), tray.shown(Side::Behind)];
+    let grid: Vec<Vec<&str>> = sides
+        .iter()
+        .flat_map(|shown| shown.chunks(KEY_COLUMNS))
+        .map(|row| row.iter().map(|(name, _)| *name).collect())
+        .collect();
+    let has = tray.focused.as_deref();
+    let at = grid.iter().enumerate().find_map(|(y, row)| {
+        let x = row.iter().position(|name| Some(*name) == has)?;
+        Some((y, x))
+    });
+    let Some((y, x)) = at else {
+        return Some(grid.first()?.first()?.to_string());
+    };
+    let to = |at: usize, by: i32| at.checked_add_signed(isize::try_from(by).ok()?);
+    if rows == 0 {
+        let shown = sides
+            .iter()
+            .find(|shown| shown.iter().any(|(name, _)| Some(*name) == has))?;
+        let at = shown.iter().position(|(name, _)| Some(*name) == has)?;
+        return Some(shown.get(to(at, columns)?)?.0.to_string());
+    }
+    let row = grid.get(to(y, rows)?)?;
+    Some(row.get(x.min(row.len() - 1))?.to_string())
+}
+
 /// Which icon behind the arrow the keyboard goes to.
 #[must_use]
 pub fn beside(tray: &Tray, columns: i32, rows: i32) -> Option<String> {
@@ -351,39 +488,12 @@ pub fn menu_size() -> (u32, u32) {
 }
 
 pub fn menu<Msg: Clone + 'static>(name: &str, wrap: Wrap<Msg>) -> View<Msg> {
-    let entry = button("Put behind the arrow")
-        .id("tray_put_behind")
+    let entry = button(PUT_BEHIND)
+        .id(move_id(Side::Bar))
         .halign(Align::Fill)
         .on_click(wrap(TrayMsg::Move(name.to_string(), Side::Behind)));
     box_(Orientation::Vertical, [entry])
         .id("tray_menu")
-        .halign(Align::Fill)
-        .vexpand(true)
-}
-
-/// How large the pop-up of an icon is.
-#[must_use]
-pub fn popup_size(_tray: &Tray, _name: &str) -> (u32, u32) {
-    (348, 96)
-}
-
-/// The pop-up of an icon.
-pub fn popup<Msg: Clone + 'static>(tray: &Tray, name: &str, _wrap: Wrap<Msg>) -> View<Msg> {
-    let title = match name {
-        "network" => "Network",
-        "sound" => "Sound",
-        "battery" => "Battery",
-        "bluetooth" => "Bluetooth",
-        other => other,
-    };
-    let state = tray.icon(name).map_or("", |icon| icon.name.as_str());
-    let rows = [
-        label(title).class("title").halign(Align::Start),
-        label(state).halign(Align::Start),
-    ];
-    box_(Orientation::Vertical, rows)
-        .spacing(12)
-        .id("tray_popup")
         .halign(Align::Fill)
         .vexpand(true)
 }

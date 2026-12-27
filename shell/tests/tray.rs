@@ -85,6 +85,13 @@ fn bluetooth(has_adapter: bool) -> BluetoothState {
     }
 }
 
+/// Where this is in the popup, once that is on screen: it is laid out before.
+fn in_popup(panel: &Panel, id: &str) -> (i32, i32) {
+    let _ = panel.popup_point(id);
+    let _ = settled(panel.commits());
+    panel.popup_point(id)
+}
+
 /// The icons in the bar, from the left.
 fn in_bar(panel: &Panel) -> Vec<String> {
     let report = panel.report();
@@ -220,7 +227,7 @@ fn the_right_button_moves_an_icon() {
     seed(&panel);
     let (x, y) = panel.point("tray_icon_sound");
     panel.click_button(x, y, BTN_RIGHT);
-    let (x, y) = panel.popup_point("tray_put_behind");
+    let (x, y) = in_popup(&panel, "tray_put_behind");
     panel.click(x, y);
     wait_for_bar(&panel, &["network", "battery"]);
     panel.wait_until(|_| !is_open(&panel), "the menu closes");
@@ -228,9 +235,9 @@ fn the_right_button_moves_an_icon() {
     let (x, y) = panel.point("tray_more");
     panel.click(x, y);
     wait_for_behind(&panel, &["bluetooth", "sound"]);
-    let (x, y) = panel.popup_point("tray_icon_bluetooth");
+    let (x, y) = in_popup(&panel, "tray_icon_bluetooth");
     panel.click_button(x, y, BTN_RIGHT);
-    let (x, y) = panel.popup_point("tray_keep");
+    let (x, y) = in_popup(&panel, "tray_keep");
     panel.click(x, y);
     wait_for_bar(&panel, &["network", "battery", "bluetooth"]);
     wait_for_behind(&panel, &["sound"]);
@@ -246,7 +253,7 @@ fn the_keyboard_moves_an_icon_behind_the_arrow() {
     seed(&panel);
     let (x, y) = panel.point("tray_icon_sound");
     panel.click_button(x, y, BTN_RIGHT);
-    let (x, y) = panel.popup_point("tray_put_behind");
+    let (x, y) = in_popup(&panel, "tray_put_behind");
     panel.click(x, y);
     wait_for_bar(&panel, &["network", "battery"]);
     let (x, y) = panel.point("tray_more");
@@ -308,7 +315,7 @@ fn the_notification_area_in_pictures() {
         panel.click(x, y + below);
         wait_for_behind(&panel, &["bluetooth"]);
         shot(&mut panel, &format!("more-{mode}"));
-        let (x, y) = panel.popup_point("tray_icon_bluetooth");
+        let (x, y) = in_popup(&panel, "tray_icon_bluetooth");
         panel.click_button(x, y + below, BTN_RIGHT);
         panel.wait_for("popup tray_keep ");
         shot(&mut panel, &format!("keep-{mode}"));

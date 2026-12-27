@@ -74,8 +74,13 @@ title, a switch where there is one, and the rows of the mock-up.
   sentence in its place until the next try: "The password is wrong.", not the name of an error.
 - Nothing to show has a sentence too: "Wi-Fi is off.", "No networks found.". If the service is
   not there, so are none of its icons.
-- A password is in the field and in the call, and nowhere else: not in the model, `Debug`, a log
-  or an error. The field is empty after each try and when the pop-up closes.
+- A password is in the field, in a type of its own that is wiped and never printed
+  (`system_client::Secret`), and in the call. Neither the view nor a log or an error has it. The
+  field is empty after each try and when the pop-up closes.
+- What the user sets (a volume, a switch) is shown at once, and stays until the daemon has done
+  it: a slider does not jump back to where it was on the way. Only the newest value of each is
+  sent, and what failed goes back to what is.
+- Pairing ends with its pop-up, and a question that comes when there is none is answered with no.
 
 ## How it works
 

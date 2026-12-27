@@ -14,6 +14,7 @@ icedtea-ui = { path = "../ui" }
 wayland-protocols-wlr.workspace = true
 xkbcommon.workspace = true
 zbus.workspace = true
+zeroize = "1.9.2"
 async-channel = "2"
 crossbeam-channel.workspace = true
 futures-util = "0.3"
