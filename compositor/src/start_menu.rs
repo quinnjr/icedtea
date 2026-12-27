@@ -177,10 +177,15 @@ impl StartMenu {
 
     /// A key was pressed that the menu gets, now or later.
     fn gets(&mut self, keysym: u32, now: Instant) {
-        use xkb::keysyms::{KEY_Escape, KEY_KP_Enter, KEY_Return};
-        if [KEY_Return, KEY_KP_Enter, KEY_Escape].contains(&keysym) {
+        use xkb::keysyms::{
+            KEY_Escape, KEY_ISO_Enter, KEY_KP_Enter, KEY_KP_Space, KEY_Return, KEY_space,
+        };
+        if [KEY_Return, KEY_KP_Enter, KEY_ISO_Enter, KEY_Escape].contains(&keysym) {
             self.text = None;
             self.is_done = true;
+        } else if [KEY_space, KEY_KP_Space].contains(&keysym) {
+            // It may choose what has the focus, or be one of the search: the next letter tells.
+            self.text = None;
         } else if !self.is_done && !is_a_modifier(keysym) {
             self.text = Some(now);
         }
@@ -563,14 +568,17 @@ mod tests {
 
     /// Only text counts, and not what follows the key or the press that closes the menu. The shell
     /// tells whom it is for after the shortcut.
-    // Mutation checks: count Enter, or a modifier; count what follows Enter, or a press on the menu;
+    // Mutation checks: count Enter, Space, or a modifier; count what follows Enter, or a press on the menu;
     // keep the text for a press outside; break off with an answer outstanding.
     #[test]
     fn a_menu_that_goes_in_the_middle_of_a_word_breaks_that_off() {
-        use xkb::keysyms::{KEY_Escape, KEY_KP_Enter, KEY_Return, KEY_Shift_L, KEY_a};
+        use xkb::keysyms::{
+            KEY_Escape, KEY_ISO_Enter, KEY_KP_Enter, KEY_KP_Space, KEY_Return, KEY_Shift_L, KEY_a,
+            KEY_b, KEY_space,
+        };
         type Does = fn(&mut StartMenu);
         let nothing: Does = |_| {};
-        let cases: [(&str, Does, &[u32], Does, bool); 10] = [
+        let cases: [(&str, Does, &[u32], Does, bool); 14] = [
             ("nothing", nothing, &[], nothing, false),
             ("text", nothing, &[KEY_a], nothing, true),
             ("Shift", nothing, &[KEY_Shift_L], nothing, false),
@@ -581,6 +589,28 @@ mod tests {
                 &[KEY_KP_Enter, KEY_a],
                 nothing,
                 false,
+            ),
+            (
+                "ISO Enter, text",
+                nothing,
+                &[KEY_ISO_Enter, KEY_a],
+                nothing,
+                false,
+            ),
+            ("Space", nothing, &[KEY_a, KEY_space], nothing, false),
+            (
+                "keypad Space",
+                nothing,
+                &[KEY_a, KEY_KP_Space],
+                nothing,
+                false,
+            ),
+            (
+                "Space, text",
+                nothing,
+                &[KEY_a, KEY_space, KEY_b],
+                nothing,
+                true,
             ),
             (
                 "Escape, text",

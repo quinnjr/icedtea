@@ -97,6 +97,7 @@ One new surface in the existing shell process (the panel's own pattern:
     the shell crashes, or closes it for a press outside while its first letters
     are already typed. What follows Enter, Escape or a press on the menu is for
     whatever has the keyboard next, and after the shortcut the shell says so.
+    Space may start a program too, so only a letter after it counts.
   - A click on Start holds nothing. The compositor does not know what a click
     on the bar is for, and a hand on the mouse has yet to get to the keys. The
     shortcut right after such a click, before the menu is there, closes it.
