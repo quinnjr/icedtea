@@ -88,6 +88,12 @@ impl CompositorCommands for MockWm {
             .expect("wm calls")
             .push(("focus".into(), id));
     }
+    fn minimize_window(&self, id: u32) {
+        self.calls
+            .lock()
+            .expect("wm calls")
+            .push(("minimize".into(), id));
+    }
     fn close_window(&self, id: u32) {
         self.calls
             .lock()
