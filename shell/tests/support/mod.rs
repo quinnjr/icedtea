@@ -1089,6 +1089,113 @@ pub fn middle(report: &Path, id: &str) -> Option<(f64, f64)> {
     nodes.find(|(other, _)| other == id).map(|(_, at)| at)
 }
 
+/// What `poll` finds, once it does. The time is for a machine that is busy with much else.
+///
+/// # Panics
+///
+/// If it finds nothing in that time.
+pub fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if let Some(found) = poll() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The Start menu of a real shell that is alone on its compositor, with the pointer that opens it.
+pub struct StartMenu {
+    pointer: std::cell::RefCell<VirtualPointerClient>,
+    screen: std::cell::RefCell<ScreencopyClient>,
+    width: u32,
+    height: u32,
+    /// The middle of the button in the bar.
+    start: (f64, f64),
+    /// What the menu reports.
+    pub report: PathBuf,
+}
+
+impl StartMenu {
+    /// Wait for the bar of the shell that writes `report`.
+    ///
+    /// # Panics
+    ///
+    /// If it does not come.
+    #[must_use]
+    pub fn new(compositor: &Compositor, report: &Path) -> Self {
+        let (width, height) = compositor.output_size();
+        let mut menu = Self {
+            pointer: VirtualPointerClient::spawn(&compositor.socket).into(),
+            screen: ScreencopyClient::spawn(&compositor.socket).into(),
+            width: width as u32,
+            height: height as u32,
+            start: (0.0, 0.0),
+            report: report.with_extension("launchers"),
+        };
+        menu.start = wait_for("Start in its place", || {
+            // It is elsewhere in the bar's first frame.
+            let (x, y) = middle(report, "start").filter(|(x, _)| *x < 100.0)?;
+            // The bar is 40 px high unless the user has it otherwise.
+            let y = f64::from(height) - 40.0 + y;
+            menu.is_covered(1, menu.height - 2).then_some((x, y))
+        });
+        menu
+    }
+
+    /// What is on the screen.
+    pub fn capture(&self) -> CapturedFrame {
+        self.screen.borrow_mut().capture()
+    }
+
+    /// Whether something is on the screen there, which is not the desktop.
+    fn is_covered(&self, x: u32, y: u32) -> bool {
+        let now = self.capture();
+        // Nothing is ever shown there.
+        pixel(&now, x, y) != pixel(&now, self.width - 1, 0)
+    }
+
+    /// Whether the menu is on the screen.
+    pub fn is_open(&self) -> bool {
+        // In its rail, high above the bar: a tooltip of that does not get there.
+        self.is_covered(2, self.height / 2)
+    }
+
+    /// Click with the left button.
+    pub fn click(&self, x: f64, y: f64) {
+        let mut pointer = self.pointer.borrow_mut();
+        pointer.motion_absolute(x, y, self.width, self.height);
+        pointer.frame();
+        for is_down in [true, false] {
+            pointer.button(0x110, is_down);
+            pointer.frame();
+        }
+        pointer.pump();
+    }
+
+    /// Open it with one click on Start, once the last one is gone. A second click would close it,
+    /// however late it comes.
+    ///
+    /// # Panics
+    ///
+    /// If the last one stays, or none comes.
+    pub fn open(&self, step: &str) {
+        // The click would close one that is still there.
+        wait_for(&format!("the last menu to be gone before {step}"), || {
+            (!self.is_open()).then_some(())
+        });
+        let _ = std::fs::remove_file(&self.report);
+        self.click(self.start.0, self.start.1);
+        // It is laid out before it is on the screen, and a click until then is one beside it, which
+        // closes it.
+        wait_for(&format!("the menu with {step}"), || {
+            middle(&self.report, "launcher_power")?;
+            self.is_open().then_some(())
+        });
+    }
+}
+
 /// Write `frame` to `path` as a picture that ImageMagick reads.
 ///
 /// # Panics
