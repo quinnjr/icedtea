@@ -9,7 +9,7 @@ use icedtea_registry_schema::power::NO_ANSWER;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 
-use super::{IS_LOCKED, LockFlow, locks_by_itself};
+use super::{IS_LOCKED, LockFlow};
 use crate::notice::Trouble;
 
 /// How long it may take. One that hangs has not said no, and locks all the same.
@@ -68,13 +68,12 @@ impl LockFlow {
         }
     }
 
-    /// The desktop's own one, if it is to lock by itself and there is all that it needs. Who only
-    /// locks by hand hears of it then, and from then on it is looked at for them as well.
+    /// The desktop's own one, if that is set and there is all that it needs. Whether it matters that
+    /// it does not work is up to the notice: who only locks by hand hears of it then.
     fn own_locker(&self) -> Option<String> {
         let policy = self.policy()?;
         let program = policy.own_locker()?;
-        let matters = locks_by_itself(&policy) || self.notice.has(Trouble::CannotUnlock);
-        (matters && self.can_lock(&policy)).then(|| program.to_string())
+        self.can_lock(&policy).then(|| program.to_string())
     }
 
     /// `None` if it has not said in time.
@@ -246,7 +245,7 @@ mod tests {
     }
 
     /// What the notice says to do ends it: to lock no more by itself, or to repair it.
-    // Mutation checks: keep it; look at one that is not to lock by itself; take no answer for a yes.
+    // Mutation checks: keep it; tell who only locks by hand; take no answer for a yes.
     #[test]
     fn the_notice_goes_with_what_it_advises() {
         let directory = tempfile::tempdir().expect("a directory");
@@ -290,8 +289,7 @@ mod tests {
 
     /// It is started once, and the user hears why it does not lock until that is repaired, also if
     /// they only lock by hand. Of another one the same status says nothing.
-    // Mutation checks: try it again; take any locker for ours; say that it does not lock; look at it
-    // only if it is to lock by itself.
+    // Mutation checks: try it again; take any locker for ours; say that it does not lock.
     #[test]
     fn a_locker_that_could_not_unlock_is_tried_once() {
         let directory = tempfile::tempdir().expect("a directory");
