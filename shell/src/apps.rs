@@ -622,7 +622,7 @@ impl Kept {
             first.is_some_and(|it| it == OLD_BUTTONS) && own.had.as_ref() != first
         });
         let is_sure = own.as_ref().is_some_and(Own::is_sure);
-        if self.told.contains_key(BUTTONS) || is_sure && !is_old {
+        if is_sure && !is_old {
             return Ok(());
         }
         let now = self.program.get(BUTTONS)?;
@@ -648,9 +648,15 @@ impl Kept {
                 now.clone()
             }
             None if now == USUAL_BUTTONS => OUR_BUTTONS.to_owned(),
+            // Theirs from the start. That is on record too, or the usual ones after them would be
+            // taken for untouched.
             None => {
-                self.told.insert(BUTTONS, now);
-                return Ok(());
+                let own = Own {
+                    had: Some(now.clone()),
+                    ours: vec![now],
+                };
+                self.all()?.insert(BUTTONS.to_owned(), own);
+                return self.write();
             }
         };
         self.set_from(BUTTONS, &value, now)
@@ -972,11 +978,12 @@ esac
             self.wait(key, |is| is.trim() == wanted);
         }
 
-        /// Wait until nothing is ours any more.
+        /// Wait until nothing is ours any more but the buttons, which are on record for good.
         fn is_theirs(&self, key: &str, wanted: &str) {
             let begun = Instant::now();
             let kept = || std::fs::read_to_string(self.home.path().join("kept"));
-            while kept().is_ok_and(|kept| !kept.is_empty()) {
+            let is_other = |line: &str| !line.starts_with(BUTTONS);
+            while kept().is_ok_and(|kept| kept.lines().any(is_other)) {
                 assert!(begun.elapsed() < WAIT, "{kept:?}", kept = kept());
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1109,7 +1116,9 @@ esac
                 for _ in 0..2 {
                     give_back("'Own'");
                     // It is there before the call is through, and not once more for the second.
-                    assert_eq!(kept(), "gtk-theme\t'Own'\t'Arc'\t'Own'\n");
+                    let buttons = "button-layout\t'close:'\t'close:'\n";
+                    let theme = "gtk-theme\t'Own'\t'Arc'\t'Own'\n";
+                    assert_eq!(kept(), format!("{buttons}{theme}"));
                 }
                 write("gtk-theme", &format!("{theirs}\n"));
                 give_back(theirs);

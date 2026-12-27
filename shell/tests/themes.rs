@@ -107,6 +107,25 @@ impl Home {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
+    /// Another shell, which is through with all once this is.
+    fn start_again(&self, scheme: ColorScheme) {
+        write(&self.value_of("color-scheme"), "");
+        let apps = apps::Apps::start();
+        let look = |scheme| Look {
+            scheme,
+            ..Look::default()
+        };
+        // It is through with the first once it is told of the next.
+        let other = match scheme {
+            ColorScheme::Dark => ColorScheme::Light,
+            ColorScheme::Light => ColorScheme::Dark,
+        };
+        for scheme in [other, scheme] {
+            apps.tell(&look(scheme), &Themes::default());
+            self.wait_for("color-scheme", &format!("prefer-{}", scheme.name()));
+        }
+    }
 }
 
 // Mutation checks: do not watch the themes; tell of the chosen theme in both modes; set what is
@@ -280,9 +299,9 @@ fn what_was_kept_is_not_lost_for_a_file_that_is_damaged() {
     let first = apps::Apps::start();
     tell(&first, None, ColorScheme::Light);
     is("icon-theme", "'Theirs'");
-    // Nothing is ours any more, which it writes last.
+    // Nothing is ours any more, which it writes last, with the buttons that they have.
     let begun = Instant::now();
-    while std::fs::read(&kept).expect("a file") != b"" {
+    while std::fs::read(&kept).expect("a file") != b"button-layout\t'close:'\t'close:'\n" {
         assert!(begun.elapsed() < WAIT, "it is still kept");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -326,23 +345,7 @@ fn the_buttons_of_other_title_bars_are_set_once() {
     let usual = "'appmenu:close'";
     let buttons = home.value_of("button-layout");
     write(&buttons, &format!("{usual}\n"));
-    let start = |scheme: ColorScheme| {
-        write(&home.value_of("color-scheme"), "");
-        let apps = apps::Apps::start();
-        let look = |scheme| Look {
-            scheme,
-            ..Look::default()
-        };
-        // It is through with the first once it is told of the next.
-        let other = match scheme {
-            ColorScheme::Dark => ColorScheme::Light,
-            ColorScheme::Light => ColorScheme::Dark,
-        };
-        for scheme in [other, scheme] {
-            apps.tell(&look(scheme), &Themes::default());
-            home.wait_for("color-scheme", &format!("prefer-{}", scheme.name()));
-        }
-    };
+    let start = |scheme: ColorScheme| home.start_again(scheme);
     start(ColorScheme::Dark);
     home.wait_for("button-layout", "':minimize,maximize,close'");
     let kept = std::fs::read_to_string(home.at(".local/state/icedtea/gsettings"));
@@ -367,4 +370,30 @@ fn the_buttons_of_other_title_bars_are_set_once() {
     );
     start(ColorScheme::Light);
     home.wait_for("button-layout", "':minimize,maximize,close'");
+}
+
+/// Who had buttons of their own at the first start has chosen the usual ones if those are there
+/// later. Also if theirs were what ours have been once.
+// Mutation checks: keep no record of theirs; keep it without what they had.
+#[test]
+fn the_usual_buttons_after_own_ones_are_chosen() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    private_bus::point_session_bus_at(&bus.address);
+    let home = Home::new();
+    let buttons = home.value_of("button-layout");
+    for own in ["'close:'", "':maximize,close'"] {
+        let _ = std::fs::remove_file(home.at(".local/state/icedtea/gsettings"));
+        for there in [own, own, "'appmenu:close'", "'appmenu:close'"] {
+            write(&buttons, &format!("{there}\n"));
+            home.start_again(ColorScheme::Dark);
+            let now = std::fs::read_to_string(&buttons).expect("a value");
+            assert_eq!(now.trim(), there, "after {own}");
+        }
+    }
+    let asked = std::fs::read_to_string(home.at("bin/gsettings.asked")).expect("it was asked");
+    let asks = asked.matches("button-layout").count();
+    assert_eq!(asks, 2, "once for each: {asked}");
 }
