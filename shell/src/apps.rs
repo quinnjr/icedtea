@@ -326,6 +326,8 @@ const THEME: &str = "gtk-theme";
 const BUTTONS: &str = "button-layout";
 const USUAL_BUTTONS: &str = "'appmenu:close'";
 const OUR_BUTTONS: &str = "':minimize,maximize,close'";
+/// Ours before a window could be minimized.
+const OLD_BUTTONS: &str = "':maximize,close'";
 
 /// Where `key` is.
 fn schema_of(key: &str) -> &'static str {
@@ -610,15 +612,31 @@ impl Kept {
 
     /// Have programs show our buttons in their own title bars, unless the user has chosen others.
     /// Once and for all: who has the usual ones after that wants those. It is not done before a
-    /// call is through, and the first of `ours` is what the next one is for.
+    /// call is through, and the first of `ours` is what the next one is for. Who still has our old
+    /// ones gets the new ones.
     fn set_buttons(&mut self) -> Result<(), String> {
         let own = self.all()?.get(BUTTONS).cloned();
-        if self.told.contains_key(BUTTONS) || own.as_ref().is_some_and(Own::is_sure) {
+        // A user who has chosen just those has them in `had` as well.
+        let is_old = own.as_ref().is_some_and(|own| {
+            let first = own.ours.first();
+            first.is_some_and(|it| it == OLD_BUTTONS) && own.had.as_ref() != first
+        });
+        let is_sure = own.as_ref().is_some_and(Own::is_sure);
+        if self.told.contains_key(BUTTONS) || is_sure && !is_old {
             return Ok(());
         }
         let now = self.program.get(BUTTONS)?;
         let value = match own {
-            Some(own) if own.ours.contains(&now) => own.ours[0].clone(),
+            Some(own) if own.ours.contains(&now) => match is_old {
+                true => OUR_BUTTONS.to_owned(),
+                false => own.ours[0].clone(),
+            },
+            // They have others by now, and keep them, also if they choose the old ones after that.
+            Some(mut own) if is_sure => {
+                own.ours = vec![now];
+                self.all()?.insert(BUTTONS.to_owned(), own);
+                return self.write();
+            }
             // Set by the user since a call that was given up. It is put there once more, after
             // what may still come of that.
             Some(mut own) => {
@@ -830,6 +848,11 @@ mod tests {
     /// Notes what it is asked for, and when, and keeps a value for each key in a file beside it.
     /// What a call does about one of the files `*.stuck` that is there it does until that is gone.
     const FAKE: &str = r#"#!/bin/sh
+case $3 in
+    button-layout) schema=org.gnome.desktop.wm.preferences;;
+    *) schema=org.gnome.desktop.interface;;
+esac
+if [ "$2" != "$schema" ]; then echo "No such key" >&2; exit 1; fi
 if [ "$GSETTINGS_BACKEND" = memory ]; then
     if [ "$3" = button-layout ]; then echo "'appmenu:close'"; else echo "'Usual'"; fi
     exit
@@ -890,7 +913,7 @@ esac
                 std::fs::write(dir.join("gtk.css"), "").expect("a sheet");
             }
             let path = std::env::var("PATH").unwrap_or_default();
-            // SAFETY: each test has a process of its own, and this one no other thread yet.
+            // SAFETY: each test has a process of its own, and this one no other thread now.
             unsafe {
                 std::env::set_var("PATH", format!("{}:{path}", bin.display()));
                 std::env::set_var("HOME", home.path());
@@ -980,6 +1003,12 @@ esac
 
         fn wait_asked(&self, asked: &str, times: usize) {
             self.wait("asked", |all| all.matches(asked).count() >= times);
+        }
+
+        /// Before another one: the variables are for all of the process.
+        fn end(self) {
+            drop(self.tell);
+            self.thread.join().expect("it ended");
         }
 
         fn free(&self, stuck: &str) {
@@ -1285,6 +1314,78 @@ esac
         assert_eq!(fake.count("button-layout"), before);
     }
 
+    /// Who has our old buttons gets the new ones, and nobody else does who has them on record.
+    // Mutation checks: take the old ones for done; set the new ones whatever is there, or over the
+    // user's own; forget what they had; leave the record as it is.
+    #[test]
+    fn old_buttons_of_ours_give_way_to_the_new_ones() {
+        let old = OLD_BUTTONS;
+        let theirs = format!("{old}\t{old}");
+        for (record, now, record_after, after) in [
+            (
+                format!("'Had:'\t{old}"),
+                old,
+                format!("'Had:'\t{OUR_BUTTONS}"),
+                OUR_BUTTONS,
+            ),
+            // It was not sure to have been done.
+            (
+                format!("\t{old}\t{USUAL_BUTTONS}"),
+                old,
+                format!("\t{OUR_BUTTONS}"),
+                OUR_BUTTONS,
+            ),
+            (
+                format!("\t{old}\t{USUAL_BUTTONS}"),
+                USUAL_BUTTONS,
+                format!("\t{OUR_BUTTONS}"),
+                OUR_BUTTONS,
+            ),
+            // It was, and nobody was told.
+            (
+                format!("\t{OUR_BUTTONS}\t{USUAL_BUTTONS}"),
+                OUR_BUTTONS,
+                format!("\t{OUR_BUTTONS}"),
+                OUR_BUTTONS,
+            ),
+            (
+                format!("\t{old}"),
+                USUAL_BUTTONS,
+                format!("\t{USUAL_BUTTONS}"),
+                USUAL_BUTTONS,
+            ),
+            (format!("\t{old}"), "'X:'", "\t'X:'".to_owned(), "'X:'"),
+            (theirs.clone(), old, theirs, old),
+        ] {
+            let fake = Fake::with_buttons(now, "", 5000, NEVER, NEVER);
+            let file = fake.home.path().join("kept");
+            std::fs::write(&file, format!("button-layout\t{record}\n")).expect("a file");
+            fake.wish(ColorScheme::Dark, None, None);
+            // It is through with the first once it is told of the next.
+            fake.wait_asked("prefer-dark", 1);
+            fake.wish(ColorScheme::Light, None, None);
+            fake.wait_asked("prefer-light", 1);
+            let kept = std::fs::read_to_string(&file).expect("a file");
+            assert_eq!(
+                kept,
+                format!("button-layout\t{record_after}\n"),
+                "{record:?}, {now}"
+            );
+            assert_eq!(
+                fake.read("button-layout").trim(),
+                after,
+                "{record:?}, {now}"
+            );
+            let is_set = usize::from(after == OUR_BUTTONS);
+            assert_eq!(
+                fake.count(&sets_buttons(OUR_BUTTONS)),
+                is_set,
+                "{record:?}, {now}"
+            );
+            fake.end();
+        }
+    }
+
     /// Without the schema of the one the other is set all the same, and it is not tried for ever.
     // Mutation checks: leave the buttons after the look has failed; do them first and stop there;
     // go on for ever with what is refused.
@@ -1304,6 +1405,7 @@ esac
             std::thread::sleep(ms(1500));
             assert_eq!(fake.count("prefer-dark"), 4, "{missing}");
             assert_eq!(fake.count(&format!("{there} {wanted}")), 1, "{missing}");
+            fake.end();
         }
     }
 
