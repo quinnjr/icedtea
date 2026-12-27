@@ -187,10 +187,10 @@ fn a_transition_is_painted_to_its_end_and_no_further() {
 fn a_transition_of_no_length_shows_its_end_after_its_delay() {
     let app = Running::start("late");
     let mut seen = app.settled();
-    app.tx.send(Msg::Toggle).expect("the app is running");
-    // The delay runs from when the message was handled, so nothing committed
-    // this late is what it did at once. Without the end there is nothing.
+    // The delay runs from when the message was handled, which is later than this, so
+    // the end is this late as well. Without the end there is nothing.
     let sent = Instant::now();
+    app.tx.send(Msg::Toggle).expect("the app is running");
     let mut last = Duration::ZERO;
     while last < Duration::from_millis(300) {
         assert!(
