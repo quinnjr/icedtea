@@ -702,6 +702,9 @@ pub fn alt_tab_should_end(
     modifier_released_this_event || !mods.contains(watched)
 }
 
+/// For how long the program of an icon that was clicked may have the keyboard for that.
+const TRAY_ACTIVATION_LASTS: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// This compositor's `xdg-activation-v1` focus-steal policy, as a decision
 /// over plain values so it can be table-tested: the decision needs a live
 /// `State` and its toplevel map to reach otherwise, and neither is something
@@ -734,6 +737,9 @@ pub fn alt_tab_should_end(
 /// Everything else is refused -- not dropped: the caller marks the target
 /// with an attention hint instead, so the shell can surface it without the
 /// keyboard moving out from under the user.
+///
+/// Beside this rule there is one for the program whose icon in the notification area the user has
+/// just clicked: see [`State::tray_activated`].
 fn activation_may_steal_focus(
     has_seat: bool,
     target_activatable: bool,
@@ -1278,6 +1284,9 @@ pub struct State {
     /// was gone. It goes back there.
     layer_homes: HashMap<wlr::LayerSurfaceId, String>,
     pub(crate) start_menu: crate::start_menu::StartMenu,
+    /// The process whose icon was clicked in the notification area, and until when it may have the
+    /// keyboard for that.
+    pub(crate) tray_activated: Option<(u32, Instant)>,
     /// The bars that are out of sight under a fullscreen window
     /// ([`State::sync_hidden_bars`]).
     hidden_bars: HashSet<wlr::LayerSurfaceId>,
@@ -1883,6 +1892,7 @@ impl State {
             layers: HashMap::new(),
             layer_homes: HashMap::new(),
             start_menu: Default::default(),
+            tray_activated: None,
             hidden_bars: HashSet::new(),
             inhibitors: HashMap::new(),
             told_inhibited: false,
@@ -6816,6 +6826,7 @@ impl State {
                 event,
                 is_open,
             } => self.start_menu_is(process, event, is_open),
+            DbCommand::TrayActivated { process, of } => self.tray_activated(process, of),
             DbCommand::Close(id) => self.request_close(id),
             DbCommand::Minimize(id, value) => {
                 self.set_minimized_and_reconcile(id, value)?;
@@ -8524,6 +8535,24 @@ impl State {
         }
         self.emit_pending();
         Some(())
+    }
+
+    /// `process` says that the user has clicked the icon of the program that is `of`. A window of
+    /// that one gets the keyboard if it asks for it with a token that names no window, as the shell
+    /// gave it one: once, soon, and before anything else is pressed. It is heard from the shell
+    /// alone.
+    fn tray_activated(&mut self, process: Option<u32>, of: u32) {
+        if self.start_menu.is_shell(process) {
+            let until = Instant::now() + TRAY_ACTIVATION_LASTS;
+            self.tray_activated = (of != 0 && !self.session_locked).then_some((of, until));
+        }
+    }
+
+    /// Whether this window is of the program whose icon was clicked, which counts once.
+    fn takes_tray_activation(&mut self, window: WindowId) -> bool {
+        let of = self.window_manager.get(window).map(|window| window.pid);
+        let taken = self.tray_activated.take_if(|(it, _)| Some(*it) == of);
+        taken.is_some_and(|(_, until)| Instant::now() < until)
     }
 
     /// A client mapped a new toplevel. Creates the model window at a cascade
@@ -11628,6 +11657,7 @@ impl wlr::SeatHandler for State {
             self.leave_lock();
         }
         self.session_locked = locked;
+        self.tray_activated = None;
         self.tapping = None;
         self.grip = None;
         self.drop_grip_shield();
@@ -11773,6 +11803,8 @@ impl wlr::SeatHandler for State {
             );
             return;
         };
+        let is_clicked =
+            token.requesting_toplevel.is_none() && self.takes_tray_activation(target_window);
         let focused = self.focused_id();
         if focused == Some(target_window) {
             return;
@@ -11791,10 +11823,13 @@ impl wlr::SeatHandler for State {
             .window_manager
             .get(target_window)
             .is_some_and(|w| w.mapped && !w.minimized && w.workspace == active_workspace);
-        if activation_may_steal_focus(token.has_seat, target_activatable, requester, focused) {
+        if activation_may_steal_focus(token.has_seat, target_activatable, requester, focused)
+            || (is_clicked && target_activatable)
+        {
             tracing::debug!(
                 ?target_window,
                 ?requester,
+                is_clicked,
                 "honoring xdg-activation focus request"
             );
             if self.window_manager.focus(target_window).is_some() {
@@ -18771,6 +18806,115 @@ mod tests {
             !State::honors_cursor_shape_device(wlr::CursorShapeDevice::TabletTool),
             "a tablet tool must not name the shared seat cursor"
         );
+    }
+
+    /// The program whose icon was clicked may have the keyboard once, and soon, and only that one.
+    // Mutation checks: drop the process, the time, the lock or the press from the rule; take it from
+    // anyone; count it more than once; go by it for a token of another window.
+    #[test]
+    fn a_click_on_an_icon_lets_its_program_come_to_the_front_once() {
+        use wlr::SeatHandler as _;
+        const SHELL: Option<u32> = Some(7);
+        type Then = fn(&mut State);
+        type Case = (
+            &'static str,
+            Option<u32>,
+            u32,
+            Option<wlr::ToplevelId>,
+            Then,
+            bool,
+        );
+        let ask = |state: &mut State, requester| {
+            let token = wlr::ActivationToken {
+                has_seat: false,
+                serial: 0,
+                requesting_toplevel: requester,
+            };
+            state.request_activate(Some(wlr::ToplevelId::dangling_nth_for_test(2)), token);
+        };
+        let own = Some(wlr::ToplevelId::dangling_nth_for_test(2));
+        let cases: [Case; 10] = [
+            ("clicked", SHELL, 2, None, |_| {}, true),
+            ("another program", SHELL, 3, None, |_| {}, false),
+            ("nobody knows whose", SHELL, 0, None, |_| {}, false),
+            ("not from the shell", Some(8), 2, None, |_| {}, false),
+            ("from nobody", None, 2, None, |_| {}, false),
+            ("a token of a window", SHELL, 2, own, |_| {}, false),
+            (
+                "too late",
+                SHELL,
+                2,
+                None,
+                |state| {
+                    let (_, until) = state.tray_activated.as_mut().expect("it was told");
+                    *until -= TRAY_ACTIVATION_LASTS;
+                },
+                false,
+            ),
+            (
+                "after a press",
+                SHELL,
+                2,
+                None,
+                |state| state.pressed_with_start_menu(1.0, 1.0, true),
+                false,
+            ),
+            (
+                "after a touch",
+                SHELL,
+                2,
+                None,
+                |state| state.touched_with_start_menu(),
+                false,
+            ),
+            (
+                "another click",
+                SHELL,
+                2,
+                None,
+                |state| state.tray_activated(SHELL, 3),
+                false,
+            ),
+        ];
+        for (case, from, of, requester, then, is_honored) in cases {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+            let screen = Rectangle {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            };
+            state.create_output(0, screen);
+            let windows = [1, 2].map(|at| {
+                let id = state.window_manager.add_window("a", "A", at, DEFAULT_GEO);
+                let key = crate::wayland::ToplevelKey::for_test(at.into());
+                state.wayland.bind(id, key);
+                id
+            });
+            let [first, second] = windows;
+            state.window_manager.focus(first).expect("there");
+            state.shell_is(SHELL);
+            state.tray_activated(from, of);
+            then(&mut state);
+            ask(&mut state, requester);
+            let expected = if is_honored { second } else { first };
+            assert_eq!(state.focused_id(), Some(expected), "{case}");
+            let window = state.window_manager.get(second).expect("there");
+            assert_eq!(window.attention, !is_honored, "{case}");
+            if is_honored {
+                state.window_manager.focus(first).expect("there");
+                ask(&mut state, None);
+                assert_eq!(state.focused_id(), Some(first), "{case}: once");
+
+                state.tray_activated(from, of);
+                state.session_lock_changed(true);
+                ask(&mut state, None);
+                state.session_lock_changed(false);
+                ask(&mut state, None);
+                assert_eq!(state.focused_id(), Some(first), "{case}: the lock");
+            }
+        }
     }
 
     /// Finding F1 (security): `request_activate` must do nothing at all

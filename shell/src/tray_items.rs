@@ -61,6 +61,8 @@ const LEVELS: usize = 4;
 /// The largest answers that are looked into, in bytes: an icon in each size there is, and a menu.
 const LARGEST_ITEM: usize = 8 << 20;
 const LARGEST_MENU: usize = 1 << 20;
+/// How long a click waits for the compositor.
+const TOKEN: Duration = Duration::from_millis(500);
 /// How long a program has to answer.
 const ANSWER: Duration = Duration::from_secs(2);
 /// What comes within this is read once.
@@ -266,6 +268,7 @@ struct Followed {
     /// Its icon's, from the first answer on.
     name: Option<String>,
     menu: Option<String>,
+    process: u32,
     /// What was told of it.
     told: Option<Item>,
 }
@@ -396,6 +399,7 @@ async fn host(
                         name,
                         item.address.clone(),
                         item.menu.clone(),
+                        item.process,
                         order,
                     );
                     work.push(Box::pin(doing));
@@ -452,6 +456,7 @@ impl Host<'_> {
             address,
             name: None,
             menu: None,
+            process: 0,
             told: None,
         };
         self.items.insert(self.next, item);
@@ -491,6 +496,7 @@ impl Host<'_> {
             return Ok(true);
         };
         (item.name, item.menu) = (Some(name.clone()), read.menu);
+        item.process = read.process;
         if is_new {
             item.address.owner = read.owner;
             let text = item.address.text();
@@ -597,7 +603,8 @@ struct Following {
     address: Address,
     news: MessageStream,
     ends: MessageStream,
-    /// The file name of its program, or nothing.
+    /// Its process, or 0 if the bus does not say, and the file name of that one's program.
+    process: u32,
     program: String,
     /// How many times in a row it did not say what it is.
     failed: u32,
@@ -606,6 +613,7 @@ struct Following {
 /// What an item said.
 struct Read {
     owner: String,
+    process: u32,
     id: String,
     menu: Option<String>,
     item: Item,
@@ -649,7 +657,8 @@ async fn subscribe(conn: Connection, begin: Begin) -> zbus::Result<Following> {
     // It may have gone before that was heard.
     bus.get_name_owner(owner.as_str().try_into()?).await?;
     let process = bus.get_connection_unix_process_id(owner.as_str().try_into()?);
-    let program = process.await.map(program_of).unwrap_or_default();
+    let process = process.await.unwrap_or(0);
+    let program = program_of(process);
     let path = begin.path;
     let address = Address { owner, path };
     Ok(Following {
@@ -657,6 +666,7 @@ async fn subscribe(conn: Connection, begin: Begin) -> zbus::Result<Following> {
         address,
         news,
         ends,
+        process,
         program,
         failed: 0,
     })
@@ -674,7 +684,10 @@ impl Following {
     /// What it says that it is, and whether it had news meanwhile.
     async fn read(&mut self) -> (Option<Read>, bool) {
         let reading = read(&self.conn, &self.address, &self.program);
-        let (read, has_news) = while_heard(&mut self.news, reading).await;
+        let (mut read, has_news) = while_heard(&mut self.news, reading).await;
+        if let Some(read) = &mut read {
+            read.process = self.process;
+        }
         self.failed = match read {
             Some(_) => 0,
             None => self.failed.saturating_add(1),
@@ -804,6 +817,7 @@ fn item(properties: &Properties, owner: &str) -> Read {
     );
     Read {
         owner: owner.to_string(),
+        process: 0,
         id,
         item: Item {
             name: name.unwrap_or_default(),
@@ -874,14 +888,51 @@ fn picture(value: &Variant<'_>) -> Option<Pixels> {
     Pixels::new(width, height, rgba.collect())?.fit(SIDE)
 }
 
+/// The user has clicked the icon of this process. Let the compositor know, which gives it the
+/// keyboard once if it asks for that, and give it the token to ask with.
+async fn may_come_to_front(conn: &Connection, address: &Address, process: u32) {
+    use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH};
+    let (name, path, iface) = (COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, COMPOSITOR_IFACE);
+    if process == 0 {
+        return;
+    }
+    let of = &(process,);
+    let told = conn.call_method(Some(name), path, Some(iface), "TrayActivated", of);
+    if told.await.is_err() {
+        return;
+    }
+    let (done, token) = async_channel::bounded(1);
+    let ask = move || drop(done.try_send(crate::activation::token()));
+    let asked = std::thread::Builder::new().name("tray-token".into());
+    let Some(token) = asked.spawn(ask).ok().map(|_| token) else {
+        return;
+    };
+    let Ok(Some(token)) = token.recv().await else {
+        return;
+    };
+    // Few know this one, and none has to answer it.
+    let call = zbus::Message::method_call(address.path.as_str(), "ProvideXdgActivationToken")
+        .destination(address.owner.as_str())
+        .interface(ITEM)
+        .with_flags(zbus::message::Flags::NO_REPLY_EXPECTED)
+        .build(&(token,));
+    if let Ok(call) = call {
+        let _ = conn.send(&call).await;
+    }
+}
+
 /// Do what the bar wants of an item.
 async fn carry_out(
     conn: Connection,
     name: String,
     address: Address,
     menu: Option<String>,
+    process: u32,
     order: Order,
 ) -> Event {
+    if matches!(order, Order::Activate(..) | Order::Press(_)) {
+        let _ = within(TOKEN, may_come_to_front(&conn, &address, process)).await;
+    }
     let owner = address.owner.as_str();
     let item = Object(&conn, owner, &address.path, ITEM);
     let menu = menu.as_deref().map(|path| Object(&conn, owner, path, MENU));

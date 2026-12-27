@@ -109,6 +109,12 @@ pub enum DbCommand {
         event: u64,
         is_open: bool,
     },
+    /// `process` says that the user has clicked the icon of the program that is `of`. The same goes
+    /// for whom it is heard from.
+    TrayActivated {
+        process: Option<u32>,
+        of: u32,
+    },
     /// Launch one allowlisted app by `.desktop` id (the B1 launcher path).
     /// The compositor resolves `app_id` against its own index copy and
     /// execs the entry's `Exec` via `parse_spawn_argv` + a direct
@@ -848,6 +854,16 @@ impl CompositorInterface {
             process: sender.and_then(|it| caller_credential(it.as_str(), "ProcessID")),
             event,
             is_open,
+        });
+    }
+
+    /// The user has clicked the icon of the program with this process number: see
+    /// `State::tray_activated`. It counts from the process with the shell's name only.
+    fn tray_activated(&self, of: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let sender = header.sender();
+        self.send(DbCommand::TrayActivated {
+            process: sender.and_then(|it| caller_credential(it.as_str(), "ProcessID")),
+            of,
         });
     }
 }

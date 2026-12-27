@@ -167,9 +167,13 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
         }
     }
 
+    pub(crate) fn is_shell(&self, process: Option<u32>) -> bool {
+        process.is_some() && process == self.shell
+    }
+
     /// Anyone on the bus may say so, and the shell may still be at one from before.
     fn answered(&mut self, process: Option<u32>, event: u64, is_open: bool) {
-        let is_shell = process.is_some() && process == self.shell;
+        let is_shell = self.is_shell(process);
         if let Some(asked) = &mut self.asked
             && is_shell
             && asked.event == Some(event)
@@ -457,6 +461,7 @@ impl State {
         let layer = runtime.and_then(|runtime| runtime.layer_surface_at(x, y));
         let is_on_bar = layer.is_some_and(|id| self.start_menu.bars.contains_key(&id));
         self.start_menu_pressed(!is_outside && !is_on_bar);
+        self.tray_activated = None;
         if self.start_menu.closes_for(layer, is_outside) {
             self.start_menu_closes();
         }
@@ -465,6 +470,7 @@ impl State {
     /// A finger is on the screen, and may choose something in the menu.
     pub(crate) fn touched_with_start_menu(&mut self) {
         self.start_menu_pressed(true);
+        self.tray_activated = None;
     }
 
     /// If it may be `on_menu`, that is the one that has the keyboard, or else the start menu.
