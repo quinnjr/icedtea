@@ -160,8 +160,8 @@ clear, covered by a deletion-verified test.
   widget owners as the remaining mechanical work.
 - **Touch drags.** Pointer only. (M4.2 covers touch crate-side; a toolkit
   touch-drag arm is a follow-up, same shape as §5's motion arm.)
-- **Drag icons / drag cursors.** No pixmap follows the pointer. Noted as the first visual follow-up (needs paint-layer work, not
-  input work).
+- **Drag icons / drag cursors.** No pixmap follows the pointer. Noted as the
+  first visual follow-up (needs paint-layer work, not input work).
 - **Popup-grab interaction.** Starting a drag out of an open popup, or
   opening a popup mid-drag, is unspecified v1 (same as GTK's "don't do
   that" — no crash path: the popup grab and the drag slot are independent
