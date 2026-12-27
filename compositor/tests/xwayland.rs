@@ -565,8 +565,8 @@ fn an_x11_window_is_configured_before_it_is_mapped() {
 /// fits is made smaller, behind the lock too. The X server has it so as well. It has its own size
 /// again where there is room, that which it asked for as it opened, or later.
 // Mutation checks: open it as large as it asks; have it follow at the size it has; do not remember
-// what it asked for as it opened; go on with that once it asks for another; tell it nothing while
-// the session is locked.
+// what it asked for as it opened; go on with that once it asks for another; have its first request
+// be a choice, or the second; tell it nothing while the session is locked.
 #[test]
 fn an_x11_window_is_no_larger_than_the_screen() {
     let _x11_guard = x11_test_guard();
@@ -597,8 +597,19 @@ fn an_x11_window_is_no_larger_than_the_screen() {
     let (width, height) = comp.output_size();
     assert_is_all((width, height));
     let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
-    let scale = |scale| {
+    let scale = |scale: f64| {
         OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(scale));
+        // The scale is one of a hundred and twenty parts at most, so this is only nearly right.
+        let wanted = f64::from(width) / scale;
+        let deadline = Instant::now() + map_timeout();
+        while (f64::from(comp.output_size().0) - wanted).abs() > wanted / 50.0 {
+            assert!(
+                Instant::now() < deadline,
+                "{scale}: {:?}",
+                comp.output_size()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     };
     let mut locker = SessionLockClient::spawn(&comp.socket);
     locker.lock();
@@ -619,10 +630,32 @@ fn an_x11_window_is_no_larger_than_the_screen() {
     assert_has((2000, 1500));
     scale(2.0);
     assert_is_all((width / 2, height / 2));
-    let asks = ConfigureWindowAux::new().width(500).height(300);
-    conn.configure_window(win, &asks).expect("ask");
-    conn.flush().expect("flush");
-    assert_has((500, 300));
+    let ask = |(width, height): (i32, i32)| {
+        let size = ConfigureWindowAux::new()
+            .width(width as u32)
+            .height(height as u32);
+        conn.configure_window(win, &size).expect("ask");
+        conn.flush().expect("flush");
+        assert_has((width, height));
+    };
+    // What it makes of the size that it was told is no choice, in one go or in more.
+    let told = (width / 2, height / 2 - bar);
+    for asks in [
+        [(told.0 - 5, told.1 - 7), told],
+        [(told.0 - 5, told.1 - 7), (told.0 - 2, told.1 - 2)],
+        [(2000, 1500), told],
+    ] {
+        asks.into_iter().for_each(ask);
+        scale(0.4);
+        assert_has((2000, 1500));
+        scale(2.0);
+        assert_is_all((width / 2, height / 2));
+    }
+    // It is one later on. To be granted what it asked for gives it no more time.
+    std::thread::sleep(Duration::from_millis(1200));
+    ask((told.0 - 5, told.1 - 7));
+    std::thread::sleep(Duration::from_millis(1200));
+    ask((500, 300));
     scale(1.0);
     comp.settle();
     assert_has((500, 300));

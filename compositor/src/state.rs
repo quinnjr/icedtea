@@ -918,6 +918,8 @@ pub struct State {
     /// What size each window has of its own where it floats, or will. It is from when they were
     /// first placed anew, and until somebody else than [`Self::settle_windows`] sizes them.
     own_sizes: HashMap<WindowId, OwnSize>,
+    /// The scale that each client has last drawn its window for, as far as that is one of ours.
+    drawn_scales: HashMap<WindowId, f64>,
     /// Alt-tab cycling state, driven by `apply_action("cycle:alt_tab")` and
     /// ended by `end_alt_tab` (see its doc for the chosen end condition --
     /// driving this from a real keyboard filter is task 5's job).
@@ -1809,6 +1811,7 @@ impl State {
             gone_outputs: Vec::new(),
             window_outputs: HashMap::new(),
             own_sizes: HashMap::new(),
+            drawn_scales: HashMap::new(),
             alt_tab: input::AltTabMachine::new(),
             drag: input::DragMachine::new(),
             resize: input::ResizeMachine::new(),
@@ -3527,8 +3530,8 @@ impl State {
     /// it is gone. If that is smaller, or the title bar would be out of reach, it is brought in.
     /// It makes room for a panel that takes more of the output, but for what of it was not free
     /// before. One that has less room than it needs gets as small as that, or as its client lets
-    /// it be, and has its own size again as soon as there is room; see [`OwnSize`]. If it was not
-    /// moved meanwhile it is where it was, too. One that is maximized, snapped or fullscreen is
+    /// it be. As soon as there is room it has its own size again, and is where it was if it was not
+    /// moved meanwhile; see [`OwnSize`]. One that is maximized, snapped or fullscreen is
     /// laid out anew, and what it goes back to follows like any other window.
     fn settle_windows(&mut self) {
         let gap = self.config.appearance.snap_gap;
@@ -3775,8 +3778,10 @@ impl State {
             };
             let (size, home) = own.follow(frame, was, room, self.frame_limits(id).min);
             (place.width, place.height) = size;
-            if let Some((x, y)) = home {
-                return Some((on, Rectangle { x, y, ..place }));
+            let home = home.map(|(x, y)| Rectangle { x, y, ..place });
+            // Its title bar may have been on another output, which is gone.
+            if let Some(home) = home.filter(|home| self.is_in_reach(*home)) {
+                return Some((on, home));
             }
         }
         let is_smaller = is.width < was.output.width || is.height < was.output.height;
@@ -3900,6 +3905,7 @@ impl State {
             self.size_limits.remove(&id);
             self.resized.remove(&id);
             self.own_sizes.remove(&id);
+            self.drawn_scales.remove(&id);
             self.title_icons.forget_window(id);
             if self.ssd_hover.is_some_and(|(hid, _)| hid == id) {
                 self.ssd_hover = None;
@@ -3957,9 +3963,10 @@ impl State {
                 self.sync_hidden_bars();
             }
         }
+        let told = self.told_frame(id, geo);
         self.wayland.configure(
             id,
-            content,
+            crate::decoration::content_rect(told, ssd),
             focused && visible,
             maximized,
             fullscreen,
@@ -3982,8 +3989,97 @@ impl State {
             return;
         };
         let ssd = crate::decoration::has_ssd(w.has_own_bar, w.fullscreen);
-        let content = crate::decoration::content_rect(self.shown_geometry(w), ssd);
-        self.wayland.set_size(id, content);
+        let frame = self.shown_geometry(w);
+        let told = self.told_frame(id, frame);
+        self.wayland
+            .set_size(id, crate::decoration::content_rect(told, ssd));
+    }
+
+    /// What the client of window `id`, which is at `frame`, is about to be told of that.
+    ///
+    /// Where the window floats that is the size that we gave it. Its client may have made another
+    /// one of that, and would make yet another of its own one at another scale. An X11 client has
+    /// what it asked for.
+    fn told_frame(&mut self, id: WindowId, frame: Rectangle) -> Rectangle {
+        let is_x11 = self.xwayland_windows.values().any(|it| *it == id);
+        let is_resized = self.resize.window_id() == Some(id);
+        let w = self.window_manager.get(id);
+        let is_placed = w.is_none_or(|w| w.maximized || w.fullscreen);
+        let floats = !is_placed && !is_resized && !self.floating.contains_key(&id);
+        let Some(own) = self.own_sizes.get_mut(&id) else {
+            return frame;
+        };
+        let size = (frame.width, frame.height);
+        let (width, height) = if floats && !is_x11 { own.given() } else { size };
+        own.tell((width, height), Instant::now());
+        Rectangle {
+            width,
+            height,
+            ..frame
+        }
+    }
+
+    /// The client of window `id` has drawn it with `buffer` pixels for a surface of this `size`.
+    /// If that is for another scale than before, it did not choose the size that it has now.
+    fn note_drawn_scale(&mut self, id: WindowId, buffer: (f64, f64), size: (i32, i32)) {
+        if self.resize.window_id() == Some(id) || size.0 <= 0 || size.1 <= 0 {
+            return;
+        }
+        // The size is whole pixels, and so is the buffer.
+        let is_for = |scale: f64| {
+            let is_near =
+                |buffer: f64, size: i32| (buffer - f64::from(size) * scale).abs() <= scale.max(1.0);
+            is_near(buffer.0, size.0) && is_near(buffer.1, size.1)
+        };
+        let was = self.drawn_scales.get(&id).copied();
+        if was.is_some_and(is_for) {
+            return;
+        }
+        // One that knows no fractions draws for the next whole one. And one that shows a film may
+        // have a buffer of any size, whatever the scale.
+        let scales = self.outputs.values().map(|on| on.scale);
+        let mut scales = scales.flat_map(|scale| [scale, scale.ceil()]);
+        let Some(scale) = scales.find(|scale| is_for(*scale)) else {
+            return;
+        };
+        self.drawn_scales.insert(id, scale);
+        let Some(w) = self.window_manager.get(id).filter(|_| was.is_some()) else {
+            return;
+        };
+        if w.maximized || w.fullscreen || self.floating.contains_key(&id) {
+            return;
+        }
+        let frame = w.geometry;
+        let was_on = self.window_outputs.get(&id).copied();
+        let Some((_, room)) = self.output_of(frame, was_on) else {
+            return;
+        };
+        let own = self.own_sizes.entry(id);
+        let own = own.or_insert_with(|| OwnSize::new(frame, room));
+        own.rescale(Instant::now());
+    }
+
+    /// The client of window `id` has it be of this `size`. That is the window's own then, unless
+    /// it is but the client's answer to the one that it was told. `has_drawn` if it acknowledged
+    /// that before: its time to answer begins with the first that it draws then.
+    fn note_client_size(&mut self, id: WindowId, size: (i32, i32), has_drawn: bool) {
+        // What it has while it is snapped says nothing of the size that it goes back to.
+        if self.floating.contains_key(&id) {
+            return;
+        }
+        let window = self.window_manager.get(id);
+        let (Some(w), Some(own)) = (window, self.own_sizes.get_mut(&id)) else {
+            return;
+        };
+        let now = Instant::now();
+        if has_drawn {
+            own.hear(now);
+        }
+        if own.is_outdone_by(size, (w.geometry.width, w.geometry.height), now) {
+            self.own_sizes.remove(&id);
+        } else if !has_drawn {
+            own.grant(size);
+        }
     }
 
     /// Paint (or hide) the title bar of `id`, and nothing else: the client is
@@ -4869,6 +4965,7 @@ impl State {
         self.size_limits.remove(&id);
         self.resized.remove(&id);
         self.own_sizes.remove(&id);
+        self.drawn_scales.remove(&id);
         self.fullscreen_saved_geometry.remove(&id);
         self.floating.remove(&id);
         self.end_stale_grab();
@@ -8424,17 +8521,6 @@ impl State {
 
         let ssd = crate::decoration::has_ssd(w.has_own_bar, false);
         let content = crate::decoration::content_rect(w.geometry, ssd);
-        let is_as_told = (drawn.width, drawn.height) == (content.width, content.height);
-        // What it has while it is snapped says nothing of the size that it goes back to.
-        if !self.floating.contains_key(&window_id)
-            && let Some(own) = self.own_sizes.get_mut(&window_id)
-            && own.is_outdone_by_drawn(!is_as_told)
-        {
-            self.own_sizes.remove(&window_id);
-        }
-        if is_as_told {
-            return;
-        }
         let mut frame = crate::decoration::frame_rect(
             icedtea_contract::Rectangle {
                 width: drawn.width,
@@ -8444,6 +8530,10 @@ impl State {
             ssd,
         );
         let was = w.geometry;
+        self.note_client_size(window_id, (frame.width, frame.height), true);
+        if (drawn.width, drawn.height) == (content.width, content.height) {
+            return;
+        }
         // Not once something else has placed it.
         let resized = resized.filter(|(_, frame)| *frame == was);
         if let Some((edges, _)) = resized {
@@ -10234,6 +10324,9 @@ impl wlr::ToplevelHandler for State {
         if toplevel.configure_pending() || self.window_manager.is_hidden(window_id) {
             return;
         }
+        let buffer = surface.buffer_source_box();
+        let buffer = (buffer.width, buffer.height);
+        self.note_drawn_scale(window_id, buffer, surface.current_size());
         self.adopt_drawn_size(window_id, toplevel.window_geometry());
     }
 
@@ -10825,10 +10918,7 @@ impl wlr::ToplevelHandler for State {
         // drag handle and window buttons) off the top/edge of the output, the
         // same clamp map-time placement applies (review finding #9).
         let frame = self.clamp_frame_onto_output(crate::decoration::frame_rect(content, ssd));
-        let is_as_told = (frame.width, frame.height) == (w.geometry.width, w.geometry.height);
-        if !is_as_told && !self.floating.contains_key(&window_id) {
-            self.own_sizes.remove(&window_id);
-        }
+        self.note_client_size(window_id, (frame.width, frame.height), false);
         if self.window_manager.set_geometry(window_id, frame).is_some() {
             self.sync_window_to_scene(window_id);
             self.emit_pending();
@@ -16784,11 +16874,11 @@ mod tests {
     /// stays on its output, at its place there if that is no smaller, and within reach. One that
     /// is maximized, snapped or fullscreen has the output's measures, and what it goes back to
     /// follows as well. The windows of one that is gone go to the first there is, or wait for it.
-    // Mutation checks: let one be larger than an output that is smaller now, or stay as small
-    // then; have it where it was then, or where that is not free; leave any of the
-    // kinds, or what they go back to, where they are; go by where the outputs are now, or by their
-    // boxes alone; do not bring in those of a smaller output, or those whose title bar is above
-    // all; forget one that is gone while there is none.
+    // Mutation checks: let one that was only moved be where it was moved to; let one be larger
+    // than an output that is smaller now, or stay as small then; have it where it was then, or
+    // where that is not free; leave any of the kinds, or what they go back to, where they are; go
+    // by where the outputs are now, or by their boxes alone; do not bring in those of a smaller
+    // output, or those whose title bar is above all; forget one that is gone while there is none.
     #[test]
     fn windows_follow_their_outputs() {
         #[derive(Clone, Copy, Debug)]
@@ -16951,7 +17041,9 @@ mod tests {
                     assert!(in_reach(&outputs, back), "{case}: {back:?}");
                     let shrinks = to.width < from.width || to.height < from.height;
                     let was_whole = (floating.width, floating.height) == (own.width, own.height);
-                    if was_whole {
+                    let place = |it: Rectangle, on: Rectangle| (it.x - on.x, it.y - on.y);
+                    let was_home = was_whole && place(*floating, from) == place(*home, *home_on);
+                    if was_home {
                         (*home, *home_on) = (*floating, from);
                     }
                     let moved = rect(
@@ -16962,10 +17054,10 @@ mod tests {
                     );
                     let is_whole = (moved.width, moved.height) == (own.width, own.height);
                     let is_free = to.width >= home_on.width && to.height >= home_on.height;
-                    if is_whole && !was_whole && is_free {
-                        let (x, y) = (home.x - home_on.x, home.y - home_on.y);
-                        let home = rect(to.x + x, to.y + y, own.width, own.height);
-                        assert_eq!(back, home, "{case}");
+                    let (x, y) = place(*home, *home_on);
+                    let there = rect(to.x + x, to.y + y, own.width, own.height);
+                    if is_whole && !was_home && is_free && in_reach(&outputs, there) {
+                        assert_eq!(back, there, "{case}");
                     } else if !shrinks && in_reach(&outputs, moved) {
                         assert_eq!(back, moved, "{case}");
                     } else {
@@ -16995,9 +17087,9 @@ mod tests {
     }
 
     /// A window makes room for a panel that gets larger, on each side of the output, by as much as
-    /// it takes and in no other direction, and does not come back. What the panel was over before,
-    /// or what was outside, stays. One that there is no room for any more is as small as there is,
-    /// and is as it was once there is room again.
+    /// it takes and in no other direction. What the panel was over before, or what was outside,
+    /// stays. One that there is no room for any more is as small as there is. All are as they were
+    /// once there is room again.
     /// One that is maximized goes back to a place that is free.
     // Mutation checks: leave out `cleared`; have it go by only one of the sides; move what was
     // covered before as well; let one that has no room go above the panel at the top,
@@ -17061,9 +17153,8 @@ mod tests {
                 grow(&mut state, to);
                 let now = state.window_manager.get(floats).unwrap().geometry;
                 let height = was.height.min(800 - 96);
-                let is_back = height != was.height && to == 28;
                 let is = rect(is.0, is.1, was.width, height);
-                assert_eq!(now, if is_back { was } else { is }, "{case}, {to}");
+                assert_eq!(now, if to == 28 { was } else { is }, "{case}, {to}");
                 assert_eq!(state.floating[&maximized].geometry, now, "{case}, {to}");
                 let all = layout::maximized_geometry(
                     state.outputs[&0].usable,
@@ -17290,6 +17381,7 @@ mod tests {
                 "snapped" => {
                     state.snap(id, SnapZone::Left).unwrap();
                     state.adopt_drawn_size(id, drawn(400, 300));
+                    state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
                     state.adopt_drawn_size(id, drawn(410, 300));
                     state.snap_restore(id).unwrap();
                 }
@@ -17337,6 +17429,193 @@ mod tests {
         assert_eq!(frame_of(&state, id), (100, 60, 600, 700));
     }
 
+    /// A window that fits but had to be moved in is back at its place too, over any number of
+    /// changes, unless it was moved. That may be to where it is.
+    // Mutation checks: take the place before the last change; do not see that it was moved; have
+    // it have no place of its own any more.
+    #[test]
+    fn a_window_that_was_only_moved_in_goes_back_to_its_place() {
+        for (moved, back) in [
+            (None, (598, 58)),
+            (Some((20, 30)), (20, 30)),
+            (Some((20, 200)), (20, 200)),
+        ] {
+            let (mut state, _rx) = state_with_output(1280, 720);
+            let frame = |(x, y)| Rectangle {
+                x,
+                y,
+                width: 640,
+                height: 400,
+            };
+            let place = frame((598, 58));
+            let id = state.window_manager.add_window("a", "A", 1, place);
+            let screen = |state: &mut State, (width, height)| {
+                let output = state.outputs.get_mut(&0).unwrap();
+                (output.geometry.width, output.geometry.height) = (width, height);
+                state.arrange_layers();
+            };
+            state.arrange_layers();
+            for size in [(731, 411), (640, 360)] {
+                screen(&mut state, size);
+            }
+            assert_eq!(frame_of(&state, id), (0, 0, 640, 360));
+            screen(&mut state, (731, 411));
+            if let Some(moved) = moved {
+                state.window_manager.set_geometry(id, frame(moved));
+                screen(&mut state, (700, 405));
+            }
+            for _ in 0..2 {
+                screen(&mut state, (1280, 720));
+                let (x, y, ..) = frame_of(&state, id);
+                assert_eq!((x, y), back, "{moved:?}");
+                screen(&mut state, (1000, 420));
+            }
+        }
+    }
+
+    /// What a client draws for another scale is no choice of its size, whenever that is, and what
+    /// it is told then goes by the size that was its own.
+    // Mutation checks: take it for one; go by a film that has a buffer of any size; take note of
+    // it while it is snapped; start with what it drew.
+    #[test]
+    fn what_is_drawn_for_another_scale_is_no_choice() {
+        let (mut state, id, takes) = state_with_panel();
+        let draw = |state: &mut State, scale: f64, (width, height): (i32, i32)| {
+            let (w, h) = (width, height - crate::decoration::TITLE_BAR_HEIGHT);
+            let pixels = |size: i32| (f64::from(size) * scale).round();
+            state.note_drawn_scale(id, (pixels(w), pixels(h)), (w, h));
+            state.adopt_drawn_size(id, drawn(width, height));
+        };
+        let told = |state: &mut State| {
+            let frame = state.window_manager.get(id).unwrap().geometry;
+            let told = state.told_frame(id, frame);
+            (told.width, told.height)
+        };
+        draw(&mut state, 1.0, (600, 700));
+        assert!(state.own_sizes.is_empty(), "it is the first");
+        state.outputs.get_mut(&0).unwrap().scale = 1.75;
+        for (scale, size) in [(1.75, (597, 690)), (1.0, (590, 680))] {
+            draw(&mut state, scale, size);
+            assert_eq!(told(&mut state), (600, 700), "{scale}");
+            assert_eq!(frame_of(&state, id), (100, 50, size.0, size.1));
+            state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
+            state.outputs.get_mut(&0).unwrap().scale = 1.0;
+        }
+        draw(&mut state, 1.0, (600, 700));
+        takes(&mut state, 200);
+        draw(&mut state, 1.0, (600, 600));
+        state.snap(id, SnapZone::Left).unwrap();
+        state.outputs.get_mut(&0).unwrap().scale = 1.5;
+        draw(&mut state, 1.5, (400, 300));
+        state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
+        // As an X11 client asks for a size.
+        state.note_client_size(id, (390, 300), false);
+        let zone = frame_of(&state, id);
+        assert_eq!(told(&mut state), (zone.2, zone.3), "it is snapped");
+        state.snap_restore(id).unwrap();
+        takes(&mut state, 0);
+        assert_eq!(frame_of(&state, id), (100, 50, 600, 700));
+
+        // A film.
+        state.own_sizes.get_mut(&id).unwrap().hear(Instant::now());
+        state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
+        state.note_drawn_scale(id, (320.0, 200.0), (500, 400));
+        state.adopt_drawn_size(id, drawn(500, 400));
+        assert_eq!(told(&mut state), (500, 400));
+    }
+
+    /// Longer than a client is given to answer.
+    const PAST_ANSWER: std::time::Duration = std::time::Duration::from_millis(2001);
+
+    /// A client may draw more than once until it has the size that it was told, or the one that it
+    /// takes for it, and that is all its answer. It has two seconds for it from when it first drew
+    /// after it was told, however late that was. To draw what it was told, or the same as before,
+    /// is no choice at any time. It is the same behind the lock.
+    // Mutation checks: go by the first that it draws alone; do not note what it is told while the
+    // session is locked; count from when it was told, or from each that it draws; have what it was
+    // told, or has, be a choice later on; have nothing be one.
+    #[test]
+    fn a_client_may_take_more_than_one_frame_to_answer() {
+        let given = (600, 600);
+        for (sizes, is_late, is_locked) in [
+            (vec![(595, 593), given], false),
+            (vec![(595, 593), (598, 598)], false),
+            // The old one once more.
+            (vec![(600, 700), given], false),
+            (vec![(595, 593), given], true),
+            (vec![(595, 593), (595, 593)], true),
+        ]
+        .into_iter()
+        .flat_map(|case| [(case.clone(), false), (case, true)])
+        .map(|((sizes, is_late), is_locked)| (sizes, is_late, is_locked))
+        {
+            let (mut state, id, takes) = state_with_panel();
+            state.session_locked = is_locked;
+            takes(&mut state, 200);
+            state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
+            for (i, (width, height)) in sizes.iter().enumerate() {
+                if i > 0 && is_late {
+                    state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
+                }
+                state.adopt_drawn_size(id, drawn(*width, *height));
+                let is = frame_of(&state, id);
+                assert_eq!((is.2, is.3), (*width, *height), "{sizes:?}");
+            }
+            takes(&mut state, 0);
+            let is = frame_of(&state, id);
+            assert_eq!(
+                (is.2, is.3),
+                (600, 700),
+                "{sizes:?}, {is_late}, {is_locked}"
+            );
+        }
+
+        // It does not go on for as long as it draws.
+        let (mut state, id, takes) = state_with_panel();
+        takes(&mut state, 200);
+        for height in [590, 580, 570] {
+            state.adopt_drawn_size(id, drawn(600, height));
+            if let Some(own) = state.own_sizes.get_mut(&id) {
+                own.wait(PAST_ANSWER / 2);
+            }
+        }
+        state.adopt_drawn_size(id, drawn(600, 560));
+        takes(&mut state, 0);
+        assert_eq!(frame_of(&state, id).3, 560);
+    }
+
+    /// One whose title bar was on the screen above is not back there once that is lost.
+    // Mutation check: have it where it was, in reach or not.
+    #[test]
+    fn a_window_does_not_go_back_to_where_its_title_bar_is_out_of_reach() {
+        let rect = |y, height| Rectangle {
+            x: 0,
+            y,
+            width: 1000,
+            height,
+        };
+        let (mut state, id, _) = state_with_panel();
+        state.create_output(1, rect(800, 800));
+        state.arrange_layers();
+        let across = Rectangle {
+            x: 100,
+            y: 750,
+            width: 600,
+            height: 700,
+        };
+        state.window_manager.set_geometry(id, across);
+        state.own_sizes.clear();
+        state.outputs.get_mut(&1).unwrap().geometry = rect(800, 600);
+        state.arrange_layers();
+        assert_eq!(frame_of(&state, id), (100, 800, 600, 600));
+        let dead = state.outputs.remove(&0).unwrap();
+        state.output_is_gone(&dead);
+        state.arrange_layers();
+        state.outputs.get_mut(&1).unwrap().geometry = rect(0, 800);
+        state.arrange_layers();
+        assert_eq!(frame_of(&state, id), (100, 0, 600, 700));
+    }
+
     /// Once its user or its client has given it another size, that is its own.
     // Mutation checks: leave out any of these; go by the first that the client draws alone.
     #[test]
@@ -17351,6 +17630,10 @@ mod tests {
             let (mut state, id, takes) = state_with_panel();
             takes(&mut state, 200);
             state.adopt_drawn_size(id, drawn(600, 600));
+            if who.starts_with("client") {
+                // The user is believed at once.
+                state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
+            }
             let drag = |state: &mut State, edges, from: (i32, i32), to| {
                 state.begin_resize(id, edges, from).unwrap();
                 state.handle_pointer(PointerEvent::Motion { pointer: to });

@@ -297,12 +297,17 @@ and what the window's client draws there itself.
   screen because its own is lost, a window that no longer fits gets as small as what is left, or
   as its client allows, but not below 160 by 80, and is moved in. One that opens larger than the
   screen does so too. What fits keeps its size.
-- Such a window has the size that it had before again as far as there is room, and also its place
-  if it was not moved meanwhile. It is told so as the screen changes, or as the user puts it down
-  on one with more room. That size is its own until the user or the client gives it another one:
-  by an edge, or by drawing or asking for another size than it was told. What a client draws first
-  after it was told a size is its answer and no choice, as a terminal takes only whole lines.
-  Neither is a move one, nor to be snapped, maximized, fullscreen or minimized.
+- Such a window has the size that it had before again as far as there is room. One that was moved
+  in, made smaller or not, is back at its place if it was not moved since and that is free and in
+  reach. That happens as the screen changes. A window that the user puts down on a screen with
+  more room gets its size back there as well.
+- That size is its own until the user or the client gives it another one: by an edge, or by
+  drawing or asking for another size than it was told. What a client draws or asks for within two
+  seconds of being told a size is its answer and no choice, as a terminal takes only whole lines.
+  Neither is what it draws for another scale, whenever it does, nor a move, nor to be snapped,
+  maximized, fullscreen or minimized. A Wayland client is always told that size, or what there is
+  room for, and never its own last answer: with cells that change with the scale a terminal would
+  get smaller each time.
 - A window that the user has larger than the screen stays so wherever there is as much room as
   there was then.
 

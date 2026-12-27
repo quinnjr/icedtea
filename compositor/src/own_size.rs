@@ -2,6 +2,12 @@
 
 use crate::input::MIN_WINDOW_SIZE;
 use icedtea_contract::Rectangle;
+use std::time::{Duration, Instant};
+
+/// For how long after it was told a size a client may still be making up its mind on it: a
+/// terminal has whole lines, others do not get as small as they are told, and some draw more than
+/// once until they have it. What a client does later it does by itself.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 
 /// `size` made no larger than `room`, but for what it has to be at least: the client's `min`, and
 /// what the user can still take hold of. It is never larger than it was.
@@ -36,7 +42,11 @@ pub struct Room {
 /// The size that a window got from its user or its client, and what the compositor has made of it.
 ///
 /// It has that size wherever there is as much room as where it got it, and is no larger than there
-/// is room anywhere else. So it does not matter what was in between.
+/// is room anywhere else. So it does not matter what was in between. The same goes for its place:
+/// it is back there once what it had to make room for is gone, unless it was moved since.
+///
+/// What its client is told is always worked out from that size, and never from what it made of it
+/// before: a terminal has other cells with each scale, and would lose a line with each change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OwnSize {
     size: (i32, i32),
@@ -45,9 +55,11 @@ pub struct OwnSize {
     room: (i32, i32),
     /// The size that it was given last.
     given: (i32, i32),
-    /// Whether its client has drawn it since. What that draws first is its answer: a terminal has
-    /// whole lines, and others do not get as small as they are told. After that it is a choice.
-    is_answered: bool,
+    /// The size that its client knows of, and since when, if we told it: see [`ANSWERS_WITHIN`].
+    told: (i32, i32),
+    told_at: Option<Instant>,
+    /// Whether it has drawn anything since, for those of which that can be known.
+    is_heard: bool,
     /// The output that it is on, and its place there since it was last given one.
     on: Rectangle,
     at: (i32, i32),
@@ -55,6 +67,8 @@ pub struct OwnSize {
     /// top left of it. `None` once it has been moved since.
     home: Option<Rectangle>,
     home_free: Rectangle,
+    /// Whether it is there now, wherever its output went.
+    is_home: bool,
 }
 
 impl OwnSize {
@@ -64,11 +78,14 @@ impl OwnSize {
             size: size_of(frame),
             room: size_of(room.free),
             given: size_of(frame),
-            is_answered: true,
+            told: size_of(frame),
+            told_at: None,
+            is_heard: true,
             on: room.output,
             at: (frame.x, frame.y),
             home: None,
             home_free: room.free,
+            is_home: false,
         }
     }
 
@@ -79,16 +96,24 @@ impl OwnSize {
             size,
             room: size,
             given: size_of(frame),
-            is_answered: false,
+            told: size,
+            told_at: None,
+            is_heard: true,
             on: frame,
             at: (frame.x, frame.y),
             home: None,
             home_free: frame,
+            is_home: false,
         }
     }
 
     fn is_whole(&self) -> bool {
         self.given == self.size
+    }
+
+    /// The size that its client is told: not the one that it made of that.
+    pub fn given(&self) -> (i32, i32) {
+        self.given
     }
 
     /// The size for this much `room`, for a window that has the size `is`.
@@ -104,7 +129,7 @@ impl OwnSize {
         let given = std::mem::replace(&mut self.given, target);
         // Where it is given what it was given before, what its client made of that stays.
         let along = |is: i32, given: i32, target: i32| if given == target { is } else { target };
-        let size = if given == target {
+        if given == target {
             is
         } else if self.is_whole() {
             target
@@ -113,11 +138,7 @@ impl OwnSize {
                 along(is.0, given.0, target.0),
                 along(is.1, given.1, target.1),
             )
-        };
-        if size != is {
-            self.is_answered = false;
         }
-        size
     }
 
     /// The size of the window at `frame`, which had the room `was` and has the room `is` now. And
@@ -129,15 +150,16 @@ impl OwnSize {
         is: Room,
         min: (i32, i32),
     ) -> ((i32, i32), Option<(i32, i32)>) {
-        let was_whole = self.is_whole();
-        if was_whole {
+        let is_moved = (frame.x, frame.y) != self.at;
+        let was_home = self.is_whole() && (self.is_home || self.home.is_none() || is_moved);
+        if was_home {
             if self.on != was.output {
                 // It was taken to another output.
                 self.room = size_of(was.free);
             }
             self.home = Some(within(frame, was.output));
             self.home_free = within(was.free, was.output);
-        } else if (frame.x, frame.y) != self.at {
+        } else if is_moved {
             self.home = None;
         }
         let size = self.give(size_of(frame), size_of(is.free), min);
@@ -147,7 +169,7 @@ impl OwnSize {
             && free.y <= all.y
             && free.x + free.width >= all.x + all.width
             && free.y + free.height >= all.y + all.height;
-        let is_back = !was_whole && self.is_whole() && is_free;
+        let is_back = !was_home && self.is_whole() && is_free;
         let home = self.home.filter(|_| is_back);
         let home = home.map(|home| (is.output.x + home.x, is.output.y + home.y));
         (size, home)
@@ -157,6 +179,8 @@ impl OwnSize {
     pub fn put(&mut self, at: (i32, i32), on: Rectangle) {
         self.at = at;
         self.on = on;
+        let is_there = |home: Rectangle| (on.x + home.x, on.y + home.y) == at;
+        self.is_home = self.is_whole() && self.home.is_some_and(is_there);
     }
 
     /// The size of the window at `frame`, which the user has just put where there is this much
@@ -177,10 +201,48 @@ impl OwnSize {
         Some(size)
     }
 
-    /// The client has drawn the window, which is of `another` size than it was given or not.
-    /// Returns whether it chose that by itself, and so this is its own size no more.
-    pub fn is_outdone_by_drawn(&mut self, another: bool) -> bool {
-        let was_answered = std::mem::replace(&mut self.is_answered, true);
-        was_answered && another
+    /// The client is told `now` that the window has this `size`.
+    pub fn tell(&mut self, size: (i32, i32), now: Instant) {
+        if size != self.told {
+            self.told = size;
+            self.told_at = Some(now);
+            self.is_heard = false;
+        }
+    }
+
+    /// The client has drawn the window `now`, and acknowledged before that what it was told.
+    pub fn hear(&mut self, now: Instant) {
+        if !self.is_heard {
+            self.is_heard = true;
+            self.told_at = Some(now);
+        }
+    }
+
+    /// The client has drawn the window anew for another scale. It does that when it hears of it,
+    /// be that before it is told a size or, as the window was out of sight, much later. So this is
+    /// no choice, and neither is what it makes then of the size that it is told.
+    pub fn rescale(&mut self, now: Instant) {
+        self.told_at = Some(now);
+        self.is_heard = true;
+    }
+
+    /// The client is told in turn that the window has this `size`, for which it asked. That is
+    /// nothing new to it.
+    pub fn grant(&mut self, size: (i32, i32)) {
+        self.told = size;
+    }
+
+    /// The client has the window, which `had` another size maybe, be of this `size` now. Returns
+    /// whether it chose that by itself, and so this is its own size no more.
+    pub fn is_outdone_by(&self, size: (i32, i32), had: (i32, i32), now: Instant) -> bool {
+        let since = self.told_at.map(|at| now.saturating_duration_since(at));
+        let is_answer = since.is_some_and(|since| since < ANSWERS_WITHIN);
+        !is_answer && size != had && size != self.given
+    }
+
+    /// As if this much time had passed.
+    #[cfg(test)]
+    pub fn wait(&mut self, time: Duration) {
+        self.told_at = self.told_at.and_then(|at| at.checked_sub(time));
     }
 }
