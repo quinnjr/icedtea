@@ -3252,6 +3252,29 @@ fn a_film_that_is_not_on_the_desktop_does_not_keep_the_screen_on() {
     cover.detach();
 }
 
+/// The session asks once and keeps that. It is told when the film goes, and has the whole time
+/// from then on, however long the film ran.
+// Mutation checks: do not tell wlr what is not visible; tell it that nothing is.
+#[test]
+fn the_time_until_idle_begins_when_the_film_is_minimized() {
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_millis(500);
+
+    let comp = Compositor::spawn();
+    let mut film = IdleInhibitClient::spawn(&comp.socket);
+    let id = comp.snapshot().windows[0].id;
+    film.create_inhibitor();
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    idle.notification(TIMEOUT.as_millis() as u32);
+    assert!(!idle.idled_within(800), "the film is shown");
+    let start = Instant::now();
+    comp.send(icedtea_compositor::dbus::DbCommand::Minimize(id, true));
+    assert!(idle.wait_idled(), "never told");
+    let after = start.elapsed();
+    assert!(after >= TIMEOUT, "told after {after:?}");
+}
+
 /// It does not at the lock screen, wherever it is, and after that it is as before.
 #[test]
 fn a_film_keeps_the_screen_on_again_after_the_unlock_if_it_is_shown() {
