@@ -455,8 +455,8 @@ const MISSING: [&str; 2] = [
 const DAMAGED: [&str; 4] = [
     "This session is locked, but there is no lock screen, as the lock command that is set is damaged.",
     "To get out, press Ctrl+Alt+Delete and then Ctrl+Alt+Backspace. That logs you out and closes all apps.",
-    "Then run “registry unset /org/icedtea/power/locker_command”, and set the lock command again.",
-    "To keep unsaved work, do so from another computer instead: the lock screen appears once it is set.",
+    "Then run “registry unset /org/icedtea/power/locker_command”. That is for the desktop's own lock screen.",
+    "To keep unsaved work, do so from another computer instead: the lock screen appears then.",
 ];
 const ASKED: [&str; 4] = [
     "This session is locked. Press Esc to go back to the lock screen.",
