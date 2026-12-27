@@ -231,6 +231,8 @@ pub(crate) struct PopupWindow {
     pub(crate) buffers: crate::shm::BufferPool,
     pub(crate) skia: skia_rs_safe::canvas::Surface,
     pub(crate) dirty: bool,
+    /// What placed it last.
+    pub(crate) positioner: Positioner,
 }
 
 impl PopupWindow {

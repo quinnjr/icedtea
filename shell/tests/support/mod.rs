@@ -12,25 +12,28 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{
-    ClipEntry, ClipKind, Rectangle, Snapshot, WindowId, WindowInfo, WorkspaceInfo,
+    ClipEntry, ClipKind, Rectangle, ScreenLayout, Snapshot, WindowId, WindowInfo, WorkspaceInfo,
 };
 use icedtea_harness::{
     CapturedFrame, Compositor, OutputChange, OutputManagerClient, ScreencopyClient,
     VirtualPointerClient,
 };
+use icedtea_shell::app_icon::{BarIcons, IconWorker};
 use icedtea_shell::clip_client::ClipCommands;
 use icedtea_shell::compositor_client::CompositorCommands;
 use icedtea_shell::panel::{self, Msg, PanelModel};
 use icedtea_shell::style;
 use icedtea_ui::gallery::Theme;
+use icedtea_ui::icons::desktop::AppIcons;
+use icedtea_ui::icons::helper::{Helper, install};
 use icedtea_ui::text::FontDatabase;
-use icedtea_ui::view::{App, Inbox, InboxSender, PopupEvent};
+use icedtea_ui::view::{App, Inbox, InboxSender};
 
 /// How long any wait in this module gives the compositor and the panel, in
 /// seconds.
@@ -225,10 +228,31 @@ pub fn settled_past(commits: &AtomicU64, before: u64) -> u64 {
     settled(commits)
 }
 
+/// What the panel is told of the layout: its compositor is not on a bus here.
+#[derive(Clone, Default)]
+pub struct MockLayout {
+    /// The answer to each question; `None` is that of a compositor that does not know it.
+    pub answer: Arc<Mutex<Option<ScreenLayout>>>,
+    /// Whether the compositor hangs.
+    pub hangs: Arc<AtomicBool>,
+    pub asked: Arc<AtomicU64>,
+}
+
+impl MockLayout {
+    fn ask(&self, tx: &InboxSender<Msg>) {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if !self.hangs.load(Ordering::SeqCst) {
+            let answer = self.answer.lock().expect("the answer").clone();
+            let _ = tx.send(Msg::ScreenLayout(answer));
+        }
+    }
+}
+
 /// One compositor, one running panel, one pointer and one screencopy client.
 pub struct Panel {
     pub wm: MockWm,
     pub clip: MockClip,
+    pub layout: MockLayout,
     /// How many clicks on the clipboard button the panel has heard of.
     clip_clicks: Arc<AtomicU64>,
     tx: InboxSender<Msg>,
@@ -268,6 +292,17 @@ impl Panel {
     /// As [`Self::spawn`] does.
     #[must_use]
     pub fn spawn_scaled(theme: Theme, scale: f64) -> Panel {
+        Self::spawn_at("top", theme, scale)
+    }
+
+    /// [`Self::spawn_scaled`], with the bar at that edge. What the report says of the bar is
+    /// from the bar's corner.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::spawn`] does.
+    #[must_use]
+    pub fn spawn_at(edge: &'static str, theme: Theme, scale: f64) -> Panel {
         let compositor = Compositor::spawn();
         let _ = compositor.output_size();
         if scale != 1.0 {
@@ -296,6 +331,8 @@ impl Panel {
         let clip = MockClip::default();
         let (handshake_tx, handshake_rx) = mpsc::channel::<(InboxSender<Msg>, Arc<AtomicU64>)>();
 
+        let layout = MockLayout::default();
+        let thread_layout = layout.clone();
         let thread_wm = wm.clone();
         let thread_clip = clip.clone();
         let clip_clicks = Arc::<AtomicU64>::default();
@@ -308,8 +345,9 @@ impl Panel {
                 // window coordinates as output coordinates with no offset
                 // arithmetic, which holds only when the surface origin is the
                 // output origin. The bottom-anchored production path is pinned
-                // by `spec_anchors_the_configured_edge_...` instead.
-                panel::spec("top"),
+                // by `spec_anchors_the_configured_edge_...` instead, and by those that ask
+                // for it.
+                panel::spec(edge),
                 style::sheet_for(theme),
                 FontDatabase::new(),
             ) {
@@ -318,13 +356,25 @@ impl Panel {
             };
             let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
             let width_tx = tx.clone();
+            let layout_tx = tx.clone();
+            let icons_tx = tx.clone();
             if handshake_tx.send((tx, window.commits())).is_err() {
                 return;
             }
-            let model = PanelModel::new(
+            let mut model = PanelModel::new(
                 Rc::new(thread_wm) as Rc<dyn CompositorCommands>,
                 Rc::new(thread_clip) as Rc<dyn ClipCommands>,
             );
+            model.switcher.ask = Some(Rc::new(move || thread_layout.ask(&layout_tx)));
+            // For pictures to look at: with the icons that the environment has.
+            if std::env::var_os("ICEDTEA_SHOTS").is_some() {
+                install(Helper::new(env!("CARGO_BIN_EXE_icedtea-shell")));
+                let worker = IconWorker::new(AppIcons::from_env);
+                model.icons = BarIcons::new(worker.client(move |found| {
+                    let _ = icons_tx.send(Msg::IconsResolved(found));
+                }));
+                panel::sync_icons(&mut model);
+            }
             // The exact `App::on_frame` hook the binary installs, from the one
             // shared factory (`panel::frame_hook`, M5 finding #3) so this path
             // cannot drift from `main.rs`'s. The window's own `probe`/`alloc`
@@ -333,6 +383,7 @@ impl Panel {
             // `with_probe_report`; the hook only publishes the anchor rect, the
             // popover's own probe lines, and the surface-width message.
             let clip_rect = model.clip_rect.clone();
+            let workspaces_rect = model.switcher.button.clone();
             let open_popover = model.open_popover_cell.clone();
             let bar_width = model.bar_width;
             let bar_height = model.bar_height.clone();
@@ -347,13 +398,10 @@ impl Panel {
             };
             let _ = App::new(model, update, panel::view)
                 .with_inbox(inbox)
-                .on_popup(|ev| match ev {
-                    PopupEvent::Opened(key) => Some(Msg::PopoverOpened(key)),
-                    PopupEvent::Dismissed(key) => Some(Msg::PopoverDismissed(key)),
-                    _ => None,
-                })
+                .on_popup(panel::popup_message)
                 .on_frame(panel::frame_hook(
                     clip_rect,
+                    workspaces_rect,
                     open_popover,
                     Some(popup_report),
                     width_tx,
@@ -373,6 +421,7 @@ impl Panel {
         let mut panel = Panel {
             wm,
             clip,
+            layout,
             clip_clicks,
             tx,
             commits,

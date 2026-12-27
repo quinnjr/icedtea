@@ -3,7 +3,8 @@
 #[path = "support/x11.rs"]
 mod x11;
 
-use icedtea_contract::{Rectangle, WindowId};
+use icedtea_compositor::dbus::DbCommand;
+use icedtea_contract::{Event, Rectangle, WindowId};
 use icedtea_harness::{
     Compositor, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
     SessionLockClient, TestClient, VirtualPointerClient,
@@ -486,4 +487,71 @@ fn the_pointer_does_not_get_to_an_output_that_is_disabled() {
     OutputPowerClient::spawn(&comp.socket, right).set(true);
     comp.settle();
     assert_eq!(OutputManagerClient::outputs(&comp.socket), outputs);
+}
+
+/// The layout has both outputs, where they are now, and the windows as they are stacked, which
+/// a focus changes.
+// Mutation check: give the first output alone; give the windows by id; tell each time that the
+// outputs are fitted, or never.
+#[test]
+fn the_screen_layout_is_that_of_both_outputs() {
+    let comp = spawn();
+    let first = TestClient::map_toplevel(&comp.socket, "first.app", "First");
+    let second = TestClient::map_toplevel(&comp.socket, "second.app", "Second");
+    comp.settle();
+    let layout = || {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        comp.send(DbCommand::ScreenLayout { reply });
+        let limit = std::time::Duration::from_secs(20);
+        answer.recv_timeout(limit).expect("an answer")
+    };
+    let id = |app: &str| {
+        let windows = comp.snapshot().windows;
+        windows.iter().find(|w| w.app_id == app).expect("gone").id
+    };
+    let (one, two) = (id("first.app"), id("second.app"));
+    let found = layout();
+    let [left, right] = found.screens[..] else {
+        panic!("two outputs: {found:?}");
+    };
+    assert_eq!((left.x + left.width, left.y), (right.x, right.y));
+    assert_eq!(found.stack, [one, two]);
+
+    let told = || {
+        let events = comp.events.try_iter();
+        events
+            .filter(|it| it.event == Event::ScreensChanged)
+            .count()
+    };
+    assert!(told() > 0, "as they came");
+    comp.send(DbCommand::Focus(one));
+    comp.settle();
+    assert_eq!(told(), 0, "they are as they were");
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let last = outputs.iter().max_by_key(|output| output.position.0);
+    let place = OutputChange::Move(right.x, 100);
+    OutputManagerClient::apply(&comp.socket, &last.expect("two").name, place);
+    comp.settle();
+    let found = layout();
+    assert_eq!(found.stack, [two, one]);
+    assert_eq!(found.screens[1].y, 100);
+    assert!(told() > 0, "one has moved");
+    // Everything is fitted anew, to the same screens.
+    OutputManagerClient::apply(
+        &comp.socket,
+        &last.expect("two").name,
+        OutputChange::TurnAround,
+    );
+    comp.settle();
+    assert_eq!(told(), 0, "it is where it was");
+    OutputManagerClient::apply(
+        &comp.socket,
+        &last.expect("two").name,
+        OutputChange::Disable,
+    );
+    comp.settle();
+    assert_eq!(layout().screens, [left], "the other is off");
+    assert!(told() > 0, "one is off");
+    first.detach();
+    second.detach();
 }

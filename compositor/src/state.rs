@@ -1125,6 +1125,8 @@ pub struct State {
     /// Whether an output has another size, for which wlroots may have moved others, since that
     /// was last looked at. See [`State::follow_moved_outputs`].
     outputs_moved: bool,
+    /// What the outputs were at the last [`Event::ScreensChanged`].
+    told_screens: Vec<icedtea_contract::Rectangle>,
     /// When to try again to light an output, if none is on and none could be lit, or to
     /// switch off one that is not to be on, and how long that was waited for.
     relight: Option<(std::time::Instant, std::time::Duration)>,
@@ -1845,6 +1847,7 @@ impl State {
             stand_in: Vec::new(),
             outputs_changed: false,
             outputs_moved: false,
+            told_screens: Vec::new(),
             relight: None,
             reshaped: Vec::new(),
             #[cfg(test)]
@@ -5931,7 +5934,19 @@ impl State {
         self.arrange_layers();
         self.sync_wallpaper_nodes();
         self.sync_scene();
+        let screens = self.screens();
+        if self.told_screens != screens {
+            self.told_screens = screens;
+            self.emit(Event::ScreensChanged);
+        }
         self.emit_pending();
+    }
+
+    /// The outputs that are on, from left to right.
+    fn screens(&self) -> Vec<icedtea_contract::Rectangle> {
+        let mut screens: Vec<_> = self.outputs.values().map(|out| out.geometry).collect();
+        screens.sort_by_key(|at| (at.x, at.y));
+        screens
     }
 
     /// The largest output scale the compositor will honour. Real HiDPI outputs
@@ -6657,6 +6672,11 @@ impl State {
                 self.bring_forward(id);
             }
             DbCommand::ShellIs(process) => self.shell_is(process),
+            DbCommand::StartMenuIs {
+                process,
+                event,
+                is_open,
+            } => self.start_menu_is(process, event, is_open),
             DbCommand::Close(id) => self.request_close(id),
             DbCommand::Minimize(id, value) => {
                 self.set_minimized_and_reconcile(id, value)?;
@@ -6843,6 +6863,13 @@ impl State {
             }
             DbCommand::SessionLocked { reply } => {
                 let _ = reply.send(self.is_locked());
+                return Some(());
+            }
+            DbCommand::ScreenLayout { reply } => {
+                let _ = reply.send(icedtea_contract::ScreenLayout {
+                    screens: self.screens(),
+                    stack: self.window_manager.stacking(),
+                });
                 return Some(());
             }
             DbCommand::LockScreen { reply } => {
@@ -7268,8 +7295,8 @@ impl State {
                 self.toggle_fullscreen(id)?;
             }
             "start_menu" => {
-                self.start_menu_requested();
                 self.emit(Event::StartMenuRequested);
+                self.start_menu_requested(self.window_manager.seq());
             }
             "quit" => self.quitting = true,
             // Task 13 threading requirement (binding, carried over from the
@@ -23026,6 +23053,38 @@ mod tests {
         assert_eq!(state.cursor_pos, Some((12, 34)));
         assert!(state.cursor_visible);
         assert!(!state.pointer_locked_for_focus());
+    }
+
+    /// What a preview of the workspaces is drawn from: the screens from left to right, and the
+    /// windows of every workspace as they are painted, but not those without a picture.
+    // Mutation check: tell of the windows by their last use, or of the unmapped one.
+    #[test]
+    fn the_screen_layout_has_every_workspaces_windows_as_they_are_painted() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let at = |x| icedtea_contract::Rectangle {
+            x,
+            y: 0,
+            width: 100,
+            height: 50,
+        };
+        state.create_output(0, at(100));
+        state.create_output(1, at(0));
+        let ids: Vec<WindowId> = (0..4)
+            .map(|_| state.window_manager.add_window("app", "t", 1, at(0)))
+            .collect();
+        state.window_manager.set_workspace(ids[1], 1);
+        state.window_manager.set_minimized(ids[2], true);
+        state.window_manager.set_mapped(ids[3], false);
+        state.window_manager.raise(ids[0]);
+        state.emit_pending();
+        while rx.try_recv().is_ok() {}
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        state.handle_command(crate::dbus::DbCommand::ScreenLayout { reply });
+        let layout = answer.try_recv().expect("an answer");
+        assert_eq!(layout.screens, [at(0), at(100)]);
+        assert_eq!(layout.stack, [ids[1], ids[2], ids[0]]);
+        assert!(rx.try_recv().is_err(), "nobody else is told");
     }
 
     /// M7: `GetState` carries the input mirrors (cursor + touch) the shell

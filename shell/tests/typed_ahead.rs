@@ -144,7 +144,7 @@ impl Desktop {
 /// menu, and what was typed in between is gone. So it is for a press.
 // Mutation checks: hold nothing; hand over nothing; hand the keys to
 // whoever says it is a menu; hold them for a menu that closes; do not drop them for the second
-// Super, or for a press; have the shell not take its name.
+// Super, or for a press; have the shell not take its name, or not say what it did.
 #[test]
 fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
     let Some(bus) = private_bus::spawn() else {
@@ -261,21 +261,52 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
     assert_eq!(it.wait_started("after Escape"), "abcd");
     it.wait_closed("after Escape");
 
-    // The shortcut again. What comes after it is for the window.
+    // The shortcut again. What comes after it is for the window, once the shell has closed it.
     let before = it.window.keys_pressed().len();
     it.shell.signal(Signal::STOP);
     it.type_keys(&[SUPER, A, B]);
     assert_eq!(it.heard(before), [SUPER], "Super, and again");
     it.type_keys(&[SUPER, C]);
-    assert_eq!(it.heard(before), [SUPER, C], "Super, and again");
     std::thread::sleep(pause);
+    assert_eq!(it.heard(before), [SUPER], "Super, and again");
     it.shell.signal(Signal::CONT);
     std::thread::sleep(Duration::from_secs(1));
     it.wait_closed("Super, and again");
     it.type_keys(&[D]);
     assert_eq!(it.heard(before), [SUPER, C, D], "Super, and again");
 
-    // It is open, so this closes it. Nothing is held for that.
+    // Once more before the shell has done anything. The first two come to nothing.
+    let before = it.window.keys_pressed().len();
+    it.shell.signal(Signal::STOP);
+    it.type_keys(&[SUPER, D, SUPER, D, SUPER]);
+    it.type_keys(&word);
+    it.type_keys(&[ENTER]);
+    it.shell.signal(Signal::CONT);
+    assert_eq!(it.wait_started("three times"), "abcd");
+    it.wait_closed("three times");
+    assert_eq!(it.heard(before), [SUPER], "three times");
+
+    // The next one while the menu goes. Whether the shell has heard of the first by then or not,
+    // it opens another.
+    for delay in [0, 5, 20, 50, 100] {
+        let case = format!("again after {delay} ms");
+        it.type_keys(&[SUPER]);
+        it.wait_open(&case);
+        let before = it.window.keys_pressed().len();
+        it.keyboard.key_press(SUPER);
+        it.keyboard.pump();
+        std::thread::sleep(Duration::from_millis(delay));
+        for key in [&[SUPER], &word[..], &[ENTER]].concat() {
+            it.keyboard.key_press(key);
+        }
+        it.type_keys(&[]);
+        assert_eq!(it.wait_started(&case), "abcd", "{case}");
+        it.wait_closed(&case);
+        let heard = it.heard(before);
+        assert!(heard.iter().all(|key| *key == SUPER), "{case}: {heard:?}");
+    }
+
+    // It is open, so this closes it.
     it.type_keys(&[SUPER]);
     it.wait_open("Super");
     std::thread::sleep(Duration::from_millis(300));

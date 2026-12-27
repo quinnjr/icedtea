@@ -145,7 +145,8 @@ session bus (per-user, started by systemd); the interface is
 - `AltTabState(active, entries, index)` — shell renders the switcher while the
   compositor holds the Alt+Tab key.
 - `StartMenuRequested` — the shortcut for the start menu was used. What is typed
-  after it is held for the menu of whoever has the name `org.icedtea.Shell`.
+  after it is held for the menu of whoever has the name `org.icedtea.Shell`,
+  which answers with `StartMenuIs(seq, is_open)`.
 - `ConfigReloaded(appearance)` — theme colors, bar geometry, fonts.
 
 ### Compositor-side bridge
@@ -361,8 +362,8 @@ scripted DBus signal sequences.
   it is the only way to do that with the mouse. A click on any other button brings
   its window up: from behind others, minimized, or on another workspace, and in full
   screen again if it was. What counts is which window was active as the button was
-  pressed. While the start menu or the clipboard is open none is, so that a click then
-  goes back to the window. A menu of a window's own takes the click to close, as
+  pressed. While the start menu, the clipboard or the workspaces' pop-up is open none is,
+  so that a click then goes back to the window. A menu of a window's own takes the click to close, as
   it does any other outside of it, and the next one counts. Clicks in quick
   succession take turns, for up to a second before the compositor's word on each comes.
   A dialog has a button of its own and stays when its window is minimized, as for

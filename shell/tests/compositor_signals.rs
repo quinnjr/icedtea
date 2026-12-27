@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use icedtea_bus::Connection;
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Rectangle, Snapshot, WindowId,
-    WindowInfo,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Rectangle, ScreenLayout, Snapshot,
+    WindowId, WindowInfo,
 };
 use icedtea_shell::compositor_client;
 use icedtea_shell::taskbar::CompositorUpdate;
@@ -61,6 +61,16 @@ impl Fake {
             cursor_pos: None,
             touch_active: false,
         }
+    }
+    fn screen_layout(&self) -> ScreenLayout {
+        layout()
+    }
+}
+
+fn layout() -> ScreenLayout {
+    ScreenLayout {
+        screens: vec![window(1).geometry],
+        stack: vec![WindowId(7), WindowId(2)],
     }
 }
 
@@ -152,7 +162,7 @@ fn only_the_compositor_says_what_windows_there_are() {
     assert_eq!(state.windows, [window(1)]);
     assert!(matches!(next(), CompositorUpdate::GestureBegan));
     assert!(matches!(next(), CompositorUpdate::PressedOutside));
-    assert!(matches!(next(), CompositorUpdate::StartMenuRequested));
+    assert!(matches!(next(), CompositorUpdate::StartMenuRequested(4)));
     assert!(matches!(next(), CompositorUpdate::Locked));
     assert!(matches!(next(), CompositorUpdate::Opened(it) if it.id == WindowId(2)));
     forge();
@@ -162,6 +172,8 @@ fn only_the_compositor_says_what_windows_there_are() {
     emit(&first, None, "ShortcutsInhibited", &(5u64, false));
     emit(&first, None, "ShortcutsInhibited", &(8u64, true));
     assert!(matches!(next(), CompositorUpdate::ShortcutsInhibited(true)));
+    emit(&first, None, "ScreensChanged", &9u64);
+    assert!(matches!(next(), CompositorUpdate::ScreensChanged));
 
     first.close().expect("it ends");
     let second = compositor(1, 3);
@@ -245,4 +257,38 @@ fn the_shell_ends_with_the_connection_for_its_commands() {
     assert_eq!(ended.status.code(), Some(1), "{ended:?}");
     let said = String::from_utf8_lossy(&ended.stdout);
     assert!(said.contains("it is still there"), "{said}");
+}
+
+/// The answer for the workspaces' popup comes from the compositor, on another thread; one that
+/// does not know the question, or that is not there, is answer enough.
+// Mutation check: ask for another member; drop the reply with an error.
+#[test]
+fn the_layout_is_that_of_the_compositor() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    let ask = || {
+        let (tx, answer) = std::sync::mpsc::channel();
+        compositor_client::ask_layout(connect(&bus.address), move |found| {
+            let _ = tx.send(found);
+        });
+        answer.recv_timeout(LONG).expect("an answer")
+    };
+    assert_eq!(ask(), None, "there is none");
+    let (asked, _asked) = crossbeam_channel::unbounded();
+    let (_let, may_answer) = crossbeam_channel::unbounded();
+    let fake = Fake {
+        seq: 0,
+        window: 1,
+        asked,
+        may_answer,
+    };
+    let _compositor = icedtea_bus::connect(
+        zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at(COMPOSITOR_PATH, fake)
+            .name(COMPOSITOR_BUS_NAME),
+    )
+    .expect("a compositor");
+    assert_eq!(ask(), Some(layout()));
 }
