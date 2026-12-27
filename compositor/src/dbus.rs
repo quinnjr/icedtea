@@ -101,6 +101,13 @@ pub enum DbCommand {
     ScreenLayout {
         reply: Sender<ScreenLayout>,
     },
+    /// `process` says that the start menu is open now, or closed, after the
+    /// [`Event::StartMenuRequested`] of this number.
+    StartMenuIs {
+        process: Option<u32>,
+        event: u64,
+        is_open: bool,
+    },
     /// Launch one allowlisted app by `.desktop` id (the B1 launcher path).
     /// The compositor resolves `app_id` against its own index copy and
     /// execs the entry's `Exec` via `parse_spawn_argv` + a direct
@@ -603,17 +610,17 @@ fn current_uid() -> Option<u32> {
         .and_then(|uid| uid.parse().ok())
 }
 
-/// Resolve one D-Bus sender's UID via
-/// `org.freedesktop.DBus.GetConnectionCredentials`. `None` on any failure
-/// (no bus, unknown name, missing `UnixUserID`) -- callers treat
-/// unresolvable as denied (fail-closed).
+/// One of the numbers that the bus knows of a sender, by its name in the answer
+/// of `org.freedesktop.DBus.GetConnectionCredentials`: `UnixUserID` or
+/// `ProcessID`. `None` on any failure (no bus, unknown sender, no such number)
+/// -- callers treat unresolvable as denied (fail-closed).
 ///
-/// A fresh `Connection` per call, deliberately: issuing the lookup on the
-/// dispatch connection from inside its own method handler risks stalling
-/// that connection's executor, while a short-lived second connection only
-/// ever blocks this handler thread. These calls (`spawn_app`, `quit`) are
-/// rare enough that one extra connection setup each is negligible.
-fn caller_uid(sender: &str) -> Option<u32> {
+/// Not over the connection that the call came in on: to ask there, from inside
+/// its own method handler, risks stalling that connection's executor. The one
+/// that is used is shared ([`bus::connect_shared`]), and only ever blocks this
+/// handler thread. These calls (`spawn_app`, `quit`, `start_menu_is`) are rare
+/// enough that a round trip each is negligible.
+fn caller_credential(sender: &str, name: &str) -> Option<u32> {
     let reply =
         bus::connect_shared(zbus::connection::Builder::session(), bus::PATIENCE).and_then(|conn| {
             conn.call_method(
@@ -631,7 +638,7 @@ fn caller_uid(sender: &str) -> Option<u32> {
         })
         .ok()?;
     let creds: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
-    creds.get("UnixUserID").and_then(|v| u32::try_from(v).ok())
+    creds.get(name).and_then(|v| u32::try_from(v).ok())
 }
 
 /// Fail-closed gate shared by `spawn_app` and `quit`: allow only callers
@@ -646,7 +653,8 @@ fn caller_is_self(header: &zbus::message::Header<'_>) -> bool {
         return false;
     };
     let sender = sender.as_str();
-    let allowed = caller_uid(sender).is_some_and(|uid| sender_uid_allowed(uid, own));
+    let allowed =
+        caller_credential(sender, "UnixUserID").is_some_and(|uid| sender_uid_allowed(uid, own));
     if !allowed {
         tracing::warn!(sender, "denying D-Bus call from foreign-UID sender");
     }
@@ -735,7 +743,7 @@ impl CompositorInterface {
     /// is already a broadcast signal (`dest: None`), so gating only the method
     /// would be inconsistent (and would not hide the signal oracle). The polling
     /// session daemon also calls this every 100ms, so a per-call `caller_uid`
-    /// resolution (a fresh bus connection each time, see [`caller_uid`]) would
+    /// resolution (a round trip to the bus each time, see [`caller_credential`]) would
     /// add a round-trip to every poll. Lock state is a presence/timing oracle
     /// only to peers already in the user's session; treat the session bus as
     /// same-user-trust and do not put anything more sensitive on this interface.
@@ -822,6 +830,22 @@ impl CompositorInterface {
         let (reply, answer) = crossbeam_channel::bounded(1);
         self.send(DbCommand::OpenSettings { page, reply });
         answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+    }
+    /// The shell has done what the `StartMenuRequested` of this number asked for: its menu is on
+    /// screen now, or it has closed it. Whatever was typed since goes there, or to the window. It
+    /// counts from the process with the shell's name only.
+    fn start_menu_is(
+        &self,
+        event: u64,
+        is_open: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) {
+        let sender = header.sender();
+        self.send(DbCommand::StartMenuIs {
+            process: sender.and_then(|it| caller_credential(it.as_str(), "ProcessID")),
+            event,
+            is_open,
+        });
     }
 }
 
@@ -1614,7 +1638,7 @@ pub(crate) mod tests {
 
     /// The sender-credential gate is a plain UID equality: same UID is
     /// allowed, any other UID is not. The D-Bus plumbing around it
-    /// (`caller_uid`'s round trip) is covered by the live tests; this pins
+    /// (`caller_credential`'s round trip) is covered by the live tests; this pins
     /// the policy itself.
     #[test]
     fn sender_uid_gate_allows_only_the_same_uid() {
@@ -1632,7 +1656,10 @@ pub(crate) mod tests {
         // An unresolvable sender denies: no bus name can answer this, with
         // or without a live session bus (no bus: `Connection::session()`
         // fails; live bus: the daemon errors on the unknown name).
-        assert_eq!(caller_uid(":1.icedtea-nonexistent-sender"), None);
+        assert_eq!(
+            caller_credential(":1.icedtea-nonexistent-sender", "UnixUserID"),
+            None
+        );
     }
 
     #[test]

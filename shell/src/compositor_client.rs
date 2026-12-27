@@ -145,7 +145,7 @@ pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::R
                 | CompositorUpdate::SwitchToggled { .. }
                 | CompositorUpdate::Locked
                 | CompositorUpdate::PressedOutside
-                | CompositorUpdate::StartMenuRequested
+                | CompositorUpdate::StartMenuRequested(_)
         );
         if seq <= seen && !is_signal_only {
             continue;
@@ -218,10 +218,10 @@ fn update_of(signal: &zbus::Message) -> Option<(u64, CompositorUpdate)> {
         "GestureBegan" => (body.deserialize().ok()?, CompositorUpdate::GestureBegan),
         "GestureEnded" => (body.deserialize().ok()?, CompositorUpdate::GestureEnded),
         "PressedOutside" => (body.deserialize().ok()?, CompositorUpdate::PressedOutside),
-        "StartMenuRequested" => (
-            body.deserialize().ok()?,
-            CompositorUpdate::StartMenuRequested,
-        ),
+        "StartMenuRequested" => {
+            let seq = body.deserialize().ok()?;
+            (seq, CompositorUpdate::StartMenuRequested(seq))
+        }
         "SwitchToggled" => {
             let (seq, lid_closed) = body.deserialize::<(u64, bool)>().ok()?;
             (seq, CompositorUpdate::SwitchToggled { lid_closed })
@@ -297,6 +297,9 @@ pub trait CompositorCommands {
     /// Launch the settings app on the page of this name, or on none in particular for an empty
     /// one, via the compositor's `OpenSettings`. The answer is as `spawn_app`'s.
     fn open_settings(&self, page: &str) -> bool;
+    /// What came of the [`CompositorUpdate::StartMenuRequested`] of this number: the menu is on
+    /// screen, or it closes. Without a compositor nobody asks.
+    fn start_menu_is(&self, _event: u64, _is_open: bool) {}
 }
 
 /// Issues `org.icedtea.Compositor` commands from the panel's loop thread.
@@ -370,6 +373,15 @@ impl CompositorCommands for CompositorProxy {
             Some(COMPOSITOR_IFACE),
             "SetWorkspace",
             &(id,),
+        );
+    }
+    fn start_menu_is(&self, event: u64, is_open: bool) {
+        let _ = self.conn.call_method(
+            Some(COMPOSITOR_BUS_NAME),
+            COMPOSITOR_PATH,
+            Some(COMPOSITOR_IFACE),
+            "StartMenuIs",
+            &(event, is_open),
         );
     }
     fn spawn_app(&self, app_id: &str) -> bool {

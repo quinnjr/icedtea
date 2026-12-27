@@ -322,8 +322,8 @@ Layout and behaviour follow the Win10 spec; the look changes:
   workspace and close it; the arrows move among the tiles. One workspace spans
   all outputs, so each miniature has all of them. The windows' places are part
   of the state that the shell has; only the outputs and the stacking order are
-  asked for (`ScreenLayout`, contract version 14), as it opens and, while it is open, at most every
-  50 ms after a change, of the outputs too (`ScreensChanged`). It opens after
+  asked for (`ScreenLayout`, contract version 15), as it opens and, while it is open, at
+  most every 50 ms after a change, of the outputs too (`ScreensChanged`). It opens after
   100 ms without an answer, with icons alone.
 - **What is open:** its button is lit (`#bar button.active`): Start, the
   workspaces or the clipboard, one at a time. The menu goes once a popup that

@@ -6651,6 +6651,11 @@ impl State {
                 self.bring_forward(id);
             }
             DbCommand::ShellIs(process) => self.shell_is(process),
+            DbCommand::StartMenuIs {
+                process,
+                event,
+                is_open,
+            } => self.start_menu_is(process, event, is_open),
             DbCommand::Close(id) => self.request_close(id),
             DbCommand::Minimize(id, value) => {
                 self.set_minimized_and_reconcile(id, value)?;
@@ -7269,8 +7274,8 @@ impl State {
                 self.toggle_fullscreen(id)?;
             }
             "start_menu" => {
-                self.start_menu_requested();
                 self.emit(Event::StartMenuRequested);
+                self.start_menu_requested(self.window_manager.seq());
             }
             "quit" => self.quitting = true,
             // Task 13 threading requirement (binding, carried over from the
