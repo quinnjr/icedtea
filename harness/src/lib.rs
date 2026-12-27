@@ -96,6 +96,9 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
+use wayland_protocols_plasma::server_decoration::client::{
+    org_kde_kwin_server_decoration as kde, org_kde_kwin_server_decoration_manager as kde_manager,
+};
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1,
     zwlr_data_control_source_v1,
@@ -367,6 +370,9 @@ impl Compositor {
             runtime
                 .create_xdg_decoration_manager(&display)
                 .expect("zxdg_decoration_manager_v1");
+            runtime
+                .create_server_decoration_manager(&display, wlr::ServerDecorationMode::ServerSide)
+                .expect("org_kde_kwin_server_decoration_manager");
             // Same "harness cannot degrade" tone as the decoration manager
             // just above: a test that maps a layer panel needs the global
             // to actually exist, not just for `lib.rs::run()`'s production
@@ -1095,6 +1101,7 @@ struct ClientState {
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    kde_manager: Option<kde_manager::OrgKdeKwinServerDecorationManager>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     /// Every `mode` this client has been sent on its decoration object, in
     /// arrival order (1 = client-side, 2 = server-side). A `Vec` rather than
@@ -1618,6 +1625,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ClientState {
                 }
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "org_kde_kwin_server_decoration_manager" => {
+                    state.kde_manager = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
@@ -2305,6 +2315,8 @@ delegate_noop!(ClientState: ignore wl_shm::WlShm);
 delegate_noop!(ClientState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(ClientState: ignore wl_buffer::WlBuffer);
 delegate_noop!(ClientState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(ClientState: ignore kde_manager::OrgKdeKwinServerDecorationManager);
+delegate_noop!(ClientState: ignore kde::OrgKdeKwinServerDecoration);
 delegate_noop!(ClientState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(ClientState: ignore wl_output::WlOutput);
 delegate_noop!(ClientState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
@@ -3814,6 +3826,15 @@ impl TestClient {
         self.decoration = Some(new);
     }
 
+    /// Have the object of the KDE protocol, as GTK has. It ends with its `release`.
+    pub fn open_kde_decoration(&mut self) -> kde::OrgKdeKwinServerDecoration {
+        let manager = self.state.kde_manager.as_ref();
+        let manager = manager.expect("the compositor advertises it");
+        let new = manager.create(&self.surface, &self.qh, ());
+        self.pump();
+        new
+    }
+
     /// Change who is to draw the title bar, while the window is there.
     pub fn ask_title_bar(&mut self, ours: Option<bool>) {
         Ask::TitleBar(ours).send(&self.toplevel, self.decoration.as_ref());
@@ -3857,6 +3878,11 @@ impl TestClient {
             self.toplevel.unset_maximized();
         }
         self.conn.flush().expect("flush");
+    }
+
+    pub fn request_minimize(&mut self) {
+        self.toplevel.set_minimized();
+        self.pump();
     }
 
     pub fn request_fullscreen(&mut self, on: bool) {

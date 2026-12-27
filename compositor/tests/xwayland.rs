@@ -1245,6 +1245,66 @@ fn a_fullscreen_x11_window_has_no_buttons_on_it() {
     }
 }
 
+/// An X11 window that says that it needs no title has no title bar of ours, from the start and
+/// when it says so later.
+// Mutation checks: do not read it as it maps; do not hear of it later.
+#[test]
+fn an_x11_window_with_its_own_title_bar_has_none_of_ours() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host; the title bar test cannot run");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = conn.generate_id().expect("a window id");
+    let (root, visual) = (screen.root, screen.root_visual);
+    let class = WindowClass::INPUT_OUTPUT;
+    let depth = COPY_DEPTH_FROM_PARENT;
+    // Without a background there is nothing drawn, and Xwayland does not map it.
+    let white = CreateWindowAux::new().background_pixel(screen.white_pixel);
+    conn.create_window(depth, win, root, 0, 0, 300, 200, 0, class, visual, &white)
+        .expect("create it");
+    let motif = conn.intern_atom(false, b"_MOTIF_WM_HINTS").expect("ask");
+    let motif = motif.reply().expect("an atom").atom;
+    let set = |decorations| {
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            motif,
+            motif,
+            &[2, 0, decorations, 0, 0],
+        )
+        .expect("set the hints");
+        conn.flush().expect("flush");
+    };
+    set(0);
+    conn.map_window(win).expect("map it");
+    conn.flush().expect("flush");
+    let window = poll_for_window(&comp, map_timeout()).expect("a window");
+    let frame = window.geometry;
+    assert_eq!((frame.width, frame.height), (300, 200));
+    for (decorations, height) in [(1, 200 - TITLE_BAR_HEIGHT), (0, 200)] {
+        set(decorations);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            comp.settle();
+            let now = conn.get_geometry(win).expect("ask").reply().expect("it is");
+            if now.height == height {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{decorations}: {}", now.height);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(comp.snapshot().windows[0].geometry, frame);
+    }
+}
+
 /// M2 arm — WM-INITIATED close. `CloseWindow(id)` on a managed X11 window makes
 /// the WM ask the client to close through `close_xwayland_surface`; a client
 /// advertising `WM_DELETE_WINDOW` receives that message (the client-observable
