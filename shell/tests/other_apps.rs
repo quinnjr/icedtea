@@ -53,6 +53,7 @@ fn other_programs_are_told_of_the_mode() {
     unsafe {
         std::env::set_var("PATH", format!("{}:{path}", dir.path().display()));
         std::env::set_var(apps::SETS_GSETTINGS, "1");
+        std::env::set_var("XDG_STATE_HOME", dir.path());
     }
     let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
     let (changes, changed) = crossbeam_channel::unbounded();
@@ -109,6 +110,9 @@ fn other_programs_are_told_of_the_mode() {
     // The buttons of their title bars are ours once and for all.
     let buttons = "org.gnome.desktop.wm.preferences button-layout";
     let buttons = [
+        format!("get {buttons}"),
+        // What there is to go back to, and what there would be by itself.
+        format!("get {buttons}"),
         format!("get {buttons}"),
         format!("set {buttons} ':maximize,close'"),
     ];

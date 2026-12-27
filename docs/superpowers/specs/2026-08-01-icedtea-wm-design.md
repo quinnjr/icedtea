@@ -244,9 +244,15 @@ For a window without our title bar:
   (`wm_capabilities`), so that it has no button or menu that does nothing.
 - GTK shows no more than a button to close by itself. The shell sets
   `org.gnome.desktop.wm.preferences button-layout` to maximize and close, on the
-  right as in ours, unless the user has chosen something else.
+  right as in ours, unless the user has chosen something else. It does so once, and keeps
+  what was there with the other values of the user's; one who goes back to the usual
+  buttons keeps those. As the theme does, it holds in a GNOME session of the same user too.
 - A client that says nothing and draws nothing has no title bar. It is still
-  resized by its edges, snapped by the keyboard and listed in the taskbar.
+  resized by its edges, snapped by the keyboard and listed in the taskbar, but the pointer
+  cannot move it: there is nothing to take it by, and no key that makes all of a window a
+  handle.
+- A press is good for one move or resize, and only if the client was told of it: not one on
+  our title bar or our edges, and not a second one while the window is held.
 
 What this waits for in `wlr` (0.20.43):
 

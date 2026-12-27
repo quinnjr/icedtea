@@ -3764,6 +3764,15 @@ impl TestClient {
         self.queue.roundtrip(&mut self.state).expect("roundtrip");
     }
 
+    /// Have the object to speak of the title bar again, and say nothing by it. Only while the
+    /// window is not mapped.
+    pub fn open_decoration(&mut self) {
+        let manager = self.state.decoration_manager.as_ref();
+        let manager = manager.expect("the compositor advertises it");
+        let new = manager.get_toplevel_decoration(&self.toplevel, &self.qh, ());
+        self.decoration = Some(new);
+    }
+
     /// Change who is to draw the title bar, while the window is there.
     pub fn ask_title_bar(&mut self, ours: Option<bool>) {
         Ask::TitleBar(ours).send(&self.toplevel, self.decoration.as_ref());

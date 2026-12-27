@@ -13,6 +13,7 @@ const TITLE_BAR: i32 = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
 /// Of `xdg_toplevel.state`.
 const TILED: [u32; 4] = [5, 6, 7, 8];
 const SHADOW: i32 = 20;
+const KEY_ESC: u32 = 1;
 
 impl Desk {
     fn map_own(&mut self, app_id: &str, shadow: i32) -> TestClient {
@@ -296,5 +297,106 @@ fn a_client_is_told_what_its_buttons_can_do() {
     client.pump();
     // To maximize and to fill the screen; neither a menu nor to minimize.
     assert_eq!(client.wm_capabilities(), Some(&[2, 3][..]));
+    client.detach();
+}
+
+/// One press is good for a move or a resize, and not for both: what has hold of the window ends
+/// with the release.
+// Mutation checks: take the second request as well, whichever it is.
+#[test]
+fn a_window_is_let_go_of_whatever_its_client_asks_for() {
+    let mut desk = Desk::new();
+    let mut client = desk.map_own("own", 0);
+    let mut wanted = desk.frame("own");
+    for moves_first in [true, false] {
+        let at = (wanted.x + 100, wanted.y + 10);
+        desk.go(at);
+        desk.button(LEFT, true);
+        client.pump();
+        let serial = client.last_pointer_serial().expect("a press");
+        if moves_first {
+            client.request_move(serial);
+            client.request_resize(serial, ResizeEdge::Right);
+            (wanted.x, wanted.y) = (wanted.x + 50, wanted.y + 40);
+        } else {
+            client.request_resize(serial, ResizeEdge::Right);
+            client.request_move(serial);
+            wanted.width += 50;
+        }
+        desk.go((at.0 + 50, at.1 + 40));
+        desk.button(LEFT, false);
+        desk.go((at.0 + 90, at.1 + 90));
+        assert_eq!(desk.frame("own"), wanted, "moves first: {moves_first}");
+        // Whatever is still held would go by the next press.
+        desk.button(LEFT, true);
+        desk.button(LEFT, false);
+        desk.go((at.0 + 10, at.1 + 10));
+        assert_eq!(desk.frame("own"), wanted, "moves first: {moves_first}");
+        client.redraw();
+        desk.settle();
+    }
+    client.detach();
+}
+
+/// A press on our title bar or an edge of ours is none of the client's, which may not ask for
+/// anything by it, not even once the title bar or the edge let the window go.
+// Mutation checks: take the press on the title bar for the client's; take that on an edge for it.
+#[test]
+fn a_client_cannot_move_by_a_press_that_is_ours() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("ours");
+    desk.place("ours", (300, 200));
+    let mut keyboard = desk.comp.keyboard();
+    let was = desk.frame("ours");
+    let inside = (was.x + 100, was.y + 100);
+    let maximize = (was.x + was.width - 50, was.y + 10);
+    for (at, is_maximized) in [
+        ((was.x + 100, was.y + 10), false),
+        ((was.x + was.width + 1, was.y + 150), false),
+        (maximize, true),
+    ] {
+        // It has a serial, as it is told of this one.
+        desk.go(inside);
+        desk.button(LEFT, true);
+        client.pump();
+        let serial = client.last_pointer_serial().expect("a press");
+        desk.button(LEFT, false);
+        desk.go(at);
+        desk.button(LEFT, true);
+        // Escape has the window as it was, with the button still held.
+        keyboard.key_press(KEY_ESC);
+        desk.settle();
+        client.request_move(serial);
+        client.request_resize(serial, ResizeEdge::Left);
+        desk.go((at.0 + 60, at.1 + 60));
+        let now = desk.window("ours");
+        assert_eq!(now.maximized, is_maximized, "{at:?}");
+        if !is_maximized {
+            assert_eq!(now.geometry, was, "{at:?}");
+        }
+        desk.button(LEFT, false);
+    }
+    client.detach();
+}
+
+/// A window that said nothing may come back with the object to speak of its title bar. Then it
+/// leaves that to us, as one that has it from the start; one that said that it has its own still
+/// does.
+// Mutation checks: go by whether there was a window; forget what was said as it unmaps.
+#[test]
+fn a_window_that_comes_back_leaves_its_title_bar_to_us() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("a.app");
+    client.drop_decoration();
+    assert!(desk.has_own_bar(&mut client, "a.app"), "control");
+    client.unmap();
+    client.open_decoration();
+    client.remap();
+    assert!(!desk.has_own_bar(&mut client, "a.app"), "it is ours");
+    client.ask_title_bar(Some(false));
+    assert!(desk.has_own_bar(&mut client, "a.app"));
+    client.unmap();
+    client.remap();
+    assert!(desk.has_own_bar(&mut client, "a.app"), "it said so");
     client.detach();
 }

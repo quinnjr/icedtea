@@ -960,7 +960,9 @@ pub struct State {
     /// request only while a real button-down backs it, never on the
     /// client's claim alone.
     pub pointer_pressed: bool,
-    /// The window that the left button is held on, or a popup of it, and where it was pressed.
+    /// The window whose client was told that the left button is pressed, on it or a popup of it,
+    /// and where that was. Not for our title bar or an edge: the client may ask for nothing by
+    /// what it does not know of.
     pressed_on: Option<(WindowId, (i32, i32))>,
     /// Every button that is held.
     held_buttons: HashSet<u32>,
@@ -1251,12 +1253,12 @@ pub struct State {
     /// so "the seam holds generation N" can only ever mean one exact set of
     /// pixels -- across windows as well as within one.
     next_title_generation: u64,
-    /// Whether each client that has yet to map and spoke of its title bar sees to it itself. It
-    /// says so before its initial commit, when there is no window to note it at.
+    /// Whether each client that speaks of its title bar sees to it itself. It says so before its
+    /// initial commit, when there is no window yet, and need not say it again to map once more.
     ///
-    /// An entry goes when its toplevel gets a window (`new_toplevel`) or dies without
+    /// An entry goes with the object by which it speaks (`note_lost_decoration`) or its toplevel
     /// (`forget_toplevel`).
-    pending_decorations: HashMap<crate::wayland::ToplevelKey, bool>,
+    own_bars: HashMap<crate::wayland::ToplevelKey, bool>,
     /// The toplevels between their initial commit and their mapping, with what
     /// each was last told: the only unmapped ones that may be sent a configure.
     opening: HashMap<crate::wayland::ToplevelKey, Opening>,
@@ -1870,7 +1872,7 @@ impl State {
             title_icons: crate::icons::TitleIcons::from_env(),
             icon_wake_source: None,
             next_title_generation: 0,
-            pending_decorations: HashMap::new(),
+            own_bars: HashMap::new(),
             opening: HashMap::new(),
             layers: HashMap::new(),
             layer_homes: HashMap::new(),
@@ -4025,6 +4027,7 @@ impl State {
         edges: input::ResizeEdges,
         pointer: (i32, i32),
     ) -> Option<()> {
+        self.pressed_on = None;
         self.focus_pressed_window(id)?;
         self.bring_forward(id);
         self.begin_resize(id, edges, pointer)?;
@@ -7879,6 +7882,7 @@ impl State {
         // genuine window-relative offset.
         let action = self.decoration_action_for(id, pointer)?;
         if action != crate::decoration::DecorationAction::None {
+            self.pressed_on = None;
             self.bring_forward(id);
         }
         if action == crate::decoration::DecorationAction::Move {
@@ -8096,6 +8100,16 @@ impl State {
         }
     }
 
+    /// Where the button was pressed by which the client of window `id` may move or resize it, if it
+    /// still is. That and not where the pointer is: a client asks once it is dragged, and it may
+    /// have left the window by then. One press is good for one of the two: whatever has hold of a
+    /// window ends with the release, and a second one would not.
+    fn pressed_for_grab(&self, id: WindowId) -> Option<(i32, i32)> {
+        let is_held = self.drag.window_id().or(self.resize.window_id()).is_some();
+        let (on, pointer) = self.pressed_on?;
+        (self.pointer_pressed && !is_held && on == id).then_some(pointer)
+    }
+
     /// Honors a client move request (`xdg_toplevel.move`): only while the button is held that was
     /// pressed on `id`'s window; begins the existing `DragMachine` grab. A no-op otherwise -- per
     /// `wlr::ToplevelHandler::request_move`'s doc, an interactive move that never starts is legal,
@@ -8108,10 +8122,7 @@ impl State {
             );
             return;
         }
-        // Where it was pressed and not where it is: a client asks once it is dragged, and the
-        // pointer may have left the window by then.
-        let pressed = self.pressed_on.filter(|(on, _)| *on == id);
-        let Some((_, pointer)) = pressed.filter(|_| self.pointer_pressed) else {
+        let Some(pointer) = self.pressed_for_grab(id) else {
             return;
         };
         let w = self.window_manager.get(id).filter(|w| !w.fullscreen);
@@ -8234,10 +8245,7 @@ impl State {
             );
             return;
         }
-        // Where it was pressed and not where it is: a client asks once it is dragged, and the
-        // pointer may have left the window by then.
-        let pressed = self.pressed_on.filter(|(on, _)| *on == id);
-        let Some((_, pointer)) = pressed.filter(|_| self.pointer_pressed) else {
+        let Some(pointer) = self.pressed_for_grab(id) else {
             return;
         };
         let w = self.window_manager.get(id);
@@ -8396,8 +8404,8 @@ impl State {
         self.keep_back_behind_lock(id, previous);
         // What its client said of the title bar before there was a window, and was answered at
         // `initial_commit`. One that said nothing sees to it itself.
-        let has_own_bar = self.pending_decorations.remove(&toplevel).unwrap_or(true);
-        self.window_manager.set_has_own_bar(id, has_own_bar);
+        self.window_manager
+            .set_has_own_bar(id, self.has_own_bar(toplevel));
         // Explicit sync of the new window first (re-review minor 2):
         // `sync_focus_change` also reaches it today, but only because
         // `add_window` autofocuses onto the active workspace.
@@ -8424,22 +8432,14 @@ impl State {
     /// Whether the client of a toplevel, mapped or not, sees to the title bar. That is so also
     /// where it says nothing: one that knows of others' title bars asks for them.
     fn has_own_bar(&self, key: crate::wayland::ToplevelKey) -> bool {
-        let window = self.wayland.window_for(key);
-        match window.and_then(|id| self.window_manager.get(id)) {
-            Some(w) => w.has_own_bar,
-            None => self.pending_decorations.get(&key).copied().unwrap_or(true),
-        }
+        self.own_bars.get(&key).copied().unwrap_or(true)
     }
 
     /// Whether the client sees to the title bar of `key` from now on.
     fn set_has_own_bar(&mut self, key: crate::wayland::ToplevelKey, has_own_bar: bool) {
-        match self.wayland.window_for(key) {
-            Some(window) => {
-                self.window_manager.set_has_own_bar(window, has_own_bar);
-            }
-            None => {
-                self.pending_decorations.insert(key, has_own_bar);
-            }
+        self.own_bars.insert(key, has_own_bar);
+        if let Some(window) = self.wayland.window_for(key) {
+            self.window_manager.set_has_own_bar(window, has_own_bar);
         }
     }
 
@@ -8454,24 +8454,25 @@ impl State {
         self.wayland.set_decoration_mode(key, mode);
     }
 
-    /// Have a client that is to map get our title bar if it has the object to speak of one and did
-    /// not: it leaves that to us. Nobody tells of that.
+    /// Have a client that is to map get our title bar if it has the object to speak of one and
+    /// never did: it leaves that to us. Nobody tells of that.
     fn note_open_decoration(&mut self, key: crate::wayland::ToplevelKey) {
-        let is_silent =
-            self.wayland.window_for(key).is_none() && !self.pending_decorations.contains_key(&key);
-        if is_silent && self.wayland.has_decoration(key) {
+        if !self.own_bars.contains_key(&key) && self.wayland.has_decoration(key) {
             self.set_has_own_bar(key, false);
         }
     }
 
     /// Take the title bar from a client that no longer wants to talk about it, as Qt does for a
-    /// window that becomes frameless. Nobody tells of that. Returns whether it was so.
+    /// window that becomes frameless. Nobody tells of that. Returns whether it had ours.
     fn note_lost_decoration(&mut self, key: crate::wayland::ToplevelKey) -> bool {
-        if self.has_own_bar(key) || self.wayland.has_decoration(key) {
+        if !self.own_bars.contains_key(&key) || self.wayland.has_decoration(key) {
             return false;
         }
+        let had_ours = !self.has_own_bar(key);
         self.set_has_own_bar(key, true);
-        true
+        // What it says from here on is the first word again.
+        self.own_bars.remove(&key);
+        had_ours
     }
 
     /// Stage the size and state `toplevel` will have once `mapped` has run, so
@@ -8558,7 +8559,7 @@ impl State {
         // Before the early return: a toplevel that dies without ever
         // mapping still had a decoration preference parked for it, and
         // nothing else would ever come to collect it.
-        self.pending_decorations.remove(&toplevel);
+        self.own_bars.remove(&toplevel);
         self.opening.remove(&toplevel);
         let Some(id) = self.wayland.window_for(toplevel) else {
             return;
@@ -15422,10 +15423,10 @@ mod tests {
             key.0,
             Some(wlr::DecorationMode::ClientSide),
         );
-        assert_eq!(state.pending_decorations.len(), 1);
+        assert_eq!(state.own_bars.len(), 1);
         state.forget_toplevel(key);
         assert!(
-            state.pending_decorations.is_empty(),
+            state.own_bars.is_empty(),
             "an unmapped toplevel's preference must not leak"
         );
     }
