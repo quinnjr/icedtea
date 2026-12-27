@@ -93,6 +93,20 @@ One new surface in the existing shell process (the panel's own pattern:
     it is for the window again. Shortcuts work meanwhile, and a menu that does
     come has what is typed from then on. That the menu has closed after all
     does not end it, unless the window got what was held.
+  - The same goes for a menu whose surface goes in the middle of a word, as when
+    the shell crashes, or closes it for a press outside while its first letters
+    are already typed. What follows Enter, Escape or a press on the menu is for
+    whatever has the keyboard next, and after the shortcut the shell says so.
+    Space may start a program too, so only a letter after it counts.
+  - Whoever presses Escape and types on has all of that in the window. Escape in
+    the menu always closes it, unless a popup of the menu with a grab is open.
+    So what follows is held until the surface is gone. Right after Enter, Space
+    or a press on the menu such a popup may be on its way, and with an active
+    input method Escape may be for that: nothing is held then. Nor is what is
+    typed after Enter. Before the menu is there the compositor keeps Escape to
+    itself, with an input method as well, and signals `StartMenuDismissed`, which
+    the shell answers with `StartMenuIs` as it does the shortcut. A second Escape
+    right after the first goes nowhere, and a later one is for the window.
   - A click on Start holds nothing. The compositor does not know what a click
     on the bar is for, and a hand on the mouse has yet to get to the keys. The
     shortcut right after such a click, before the menu is there, closes it.

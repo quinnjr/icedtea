@@ -147,6 +147,8 @@ session bus (per-user, started by systemd); the interface is
 - `StartMenuRequested` — the shortcut for the start menu was used. What is typed
   after it is held for the menu of whoever has the name `org.icedtea.Shell`,
   which answers with `StartMenuIs(seq, is_open)`.
+- `StartMenuDismissed` — Escape was pressed after that, before the menu was
+  there. It is answered in the same way.
 - `ConfigReloaded(appearance)` — theme colors, bar geometry, fonts.
 
 ### Compositor-side bridge
