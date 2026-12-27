@@ -865,6 +865,67 @@ fn an_x11_window_that_opens_behind_the_lock_takes_no_focus() {
     assert_eq!(focused, [before]);
 }
 
+/// An X11 window that is unmapped and mapped again is the one in use, as one that opens: on top,
+/// with the keyboard, on the workspace the user is on, and with one entry in the taskbar.
+// Mutation check: do not raise in `show_opened`; do not remove the window as it is unmapped.
+#[test]
+fn an_x11_window_that_is_shown_again_is_the_one_in_use() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let again = map_managed_x11(&conn, &screen, 400, 300);
+    wait_for_x11_input_focus(&conn, again);
+    let other = map_managed_x11(&conn, &screen, 400, 300);
+    wait_for_x11_input_focus(&conn, other);
+    assert!(poll_stack_above(
+        &conn,
+        screen.root,
+        other,
+        again,
+        map_timeout()
+    ));
+
+    for (workspace, minimized) in [(0, false), (0, true), (1, false)] {
+        let what = format!("workspace {workspace}, minimized {minimized}");
+        if minimized {
+            let windows = comp.snapshot().windows;
+            let focused = windows.iter().find(|w| w.focused).expect("no focus").id;
+            comp.send(DbCommand::Minimize(focused, true));
+        }
+        conn.unmap_window(again).expect("unmap");
+        conn.flush().expect("flush");
+        let is_gone = poll_until(&comp, map_timeout(), |s| s.windows.len() == 1);
+        assert!(is_gone, "{what}: it has an entry while it is hidden");
+        comp.send(DbCommand::SetWorkspace(workspace));
+        conn.map_window(again).expect("map");
+        conn.flush().expect("flush");
+        let is_back = poll_until(&comp, map_timeout(), |s| s.windows.len() == 2);
+        assert!(is_back, "{what}");
+        wait_for_x11_input_focus(&conn, again);
+        assert!(poll_stack_above(
+            &conn,
+            screen.root,
+            again,
+            other,
+            map_timeout()
+        ));
+        let snapshot = comp.snapshot();
+        let focused: Vec<_> = snapshot.windows.iter().filter(|w| w.focused).collect();
+        assert_eq!(focused.len(), 1, "{what}");
+        assert_eq!(focused[0].workspace, workspace, "{what}");
+        assert!(!focused[0].minimized, "{what}");
+    }
+}
+
 /// M2 arm — RESTACK on raise. Two managed X11 windows; the second maps on top
 /// of the first, then focusing the first raises it above the second. Proven off
 /// the *X server's own stacking order* (`query_tree`), which the xwm keeps in

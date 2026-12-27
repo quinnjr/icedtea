@@ -4791,10 +4791,7 @@ impl State {
             .add_window(&app_id, &title, pid, geometry);
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
-        self.raise(window_id);
-        self.keep_back_behind_lock(window_id, previous);
-        self.sync_window_to_scene(window_id);
-        self.sync_focus_change(previous);
+        self.show_opened(window_id, previous);
         // What the client asked for before it was mapped, in `mapped`'s order.
         if requested.maximized {
             self.set_maximized_target(window_id, true);
@@ -8399,19 +8396,40 @@ impl State {
         let previous = self.focused_id();
         let id = self.window_manager.add_window(app_id, title, pid, geometry);
         self.wayland.bind(id, toplevel);
-        // It has its place since it was created, below those that were since.
-        self.raise(id);
-        self.keep_back_behind_lock(id, previous);
         // What its client said of the title bar before there was a window, and was answered at
         // `initial_commit`. One that said nothing sees to it itself.
         self.window_manager
             .set_has_own_bar(id, self.has_own_bar(toplevel));
+        self.show_opened(id, previous);
+        self.emit_pending();
+    }
+
+    /// Show window `id`, which has the focus as it has just opened, above all others, and give it
+    /// the keyboard. `previous` had the focus before.
+    fn show_opened(&mut self, id: WindowId, previous: Option<WindowId>) {
+        // It has its place since it was created, below those that were since.
+        self.raise(id);
+        self.keep_back_behind_lock(id, previous);
         // Explicit sync of the new window first (re-review minor 2):
         // `sync_focus_change` also reaches it today, but only because
-        // `add_window` autofocuses onto the active workspace.
+        // it was focused on the active workspace.
         self.sync_window_to_scene(id);
         self.sync_focus_change(previous);
-        self.emit_pending();
+    }
+
+    /// Show window `id` again, which its client had hidden, as one that opens: where the user is,
+    /// on top, and with the keyboard. One that was minimized as it was hidden no longer is. Its
+    /// size and place are still its own.
+    fn open_again(&mut self, id: WindowId) {
+        let previous = self.focused_id();
+        self.window_manager.set_mapped(id, true);
+        let active = self.window_manager.active_workspace();
+        let window = self.window_manager.get(id);
+        if window.is_some_and(|w| w.workspace != active) {
+            self.window_manager.set_workspace(id, active);
+        }
+        self.window_manager.focus(id);
+        self.show_opened(id, previous);
     }
 
     /// Window `id`, which has just opened on top, takes neither the keyboard nor the place on
@@ -9741,14 +9759,9 @@ impl wlr::ToplevelHandler for State {
         self.note_open_decoration(key);
         self.note_lost_decoration(key);
         if let Some(window_id) = self.wayland.window_for(key) {
-            // Remapped after an unmap: the model row survived, so this is a
-            // visibility change rather than a new window. Task 14: the
-            // model itself now tracks that state, so flip it back before
-            // syncing -- otherwise `is_visible`/`alt_tab_entries` would keep
-            // treating a window the client just remapped as still absent.
+            // Remapped after an unmap: the model row survived.
             tracing::info!(?id, ?window_id, "toplevel remapped");
-            self.window_manager.set_mapped(window_id, true);
-            self.sync_window_to_scene(window_id);
+            self.open_again(window_id);
             let was = self.window_manager.get(window_id).map(|w| w.geometry);
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
             let is = self.window_manager.get(window_id).map(|w| w.geometry);
@@ -10369,10 +10382,8 @@ impl wlr::ToplevelHandler for State {
         }
         if let Some(&window_id) = self.xwayland_windows.get(&sid) {
             // Remapped after an unmap while the row survived (an X11 window can
-            // unmap and map again keeping its id). Treat it as a visibility
-            // change, matching the xdg `mapped` remap arm.
-            self.window_manager.set_mapped(window_id, true);
-            self.sync_window_to_scene(window_id);
+            // unmap and map again keeping its id), as in the xdg `mapped`.
+            self.open_again(window_id);
             self.emit_pending();
             return;
         }

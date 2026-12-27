@@ -1542,6 +1542,94 @@ fn an_unmapping_client_releases_focus_and_alt_tab() {
     second.detach();
 }
 
+/// A window that is hidden and shown again is the one in use, as one that opens: also if it is
+/// the only one, if the user is on another workspace by then, or if it was minimized as it went.
+// Mutation checks: leave it on its workspace; leave it minimized; do not focus it.
+#[test]
+fn a_window_that_is_shown_again_has_the_keyboard_where_the_user_is() {
+    use icedtea_compositor::dbus::DbCommand;
+
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut client = TestClient::map_toplevel(&comp.socket, "again", "again");
+    assert!(client.wait_until(TestClient::toplevel_has_keyboard));
+    let id = comp.snapshot().windows[0].id;
+    let was = comp.snapshot().windows[0].geometry;
+    for (minimized, workspace) in [(false, 0), (true, 0), (false, 1), (true, 0)] {
+        let what = format!("minimized {minimized}, workspace {workspace}");
+        if minimized {
+            comp.send(DbCommand::Minimize(id, true));
+        }
+        comp.settle();
+        client.pump();
+        client.unmap();
+        assert!(client.wait_until(|c| !c.toplevel_has_keyboard()), "{what}");
+        comp.send(DbCommand::SetWorkspace(workspace));
+        client.remap();
+        assert!(
+            client.wait_until(TestClient::toplevel_has_keyboard),
+            "{what}"
+        );
+        assert!(client.states().contains(&4), "{what}: not activated");
+        let snapshot = comp.snapshot();
+        assert_eq!(snapshot.windows.len(), 1, "{what}");
+        let window = &snapshot.windows[0];
+        assert_eq!(window.id, id, "{what}: another entry in the taskbar");
+        assert!(window.focused && !window.minimized, "{what}");
+        assert_eq!(snapshot.active_workspace, workspace, "{what}");
+        assert_eq!(window.workspace, workspace, "{what}");
+        assert_eq!(window.geometry, was, "{what}");
+    }
+    client.detach();
+}
+
+/// It is above the others, also where the focus does not raise, and SUPER+Tab goes to the one used
+/// before it came back.
+// Mutation checks: do not raise it; do not focus it.
+#[test]
+fn a_window_that_is_shown_again_is_on_top_and_the_last_one_used() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_TAB: u32 = 15;
+
+    let mut config = icedtea_registry_schema::default_config();
+    config.behavior.raise_on_focus = false;
+    let comp = Compositor::spawn_configured(config);
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut again = TestClient::map_toplevel(&comp.socket, "again", "again");
+    let mut others = ["b", "c"].map(|it| TestClient::map_toplevel(&comp.socket, it, it));
+    comp.settle();
+    again.pump();
+    again.unmap();
+    comp.settle();
+    let (width, height) = comp.output_size();
+    // On all three.
+    let at = comp.snapshot().windows.into_iter().map(|w| w.geometry);
+    let (x, y) = at.fold((0, 0), |(x, y), g| (x.max(g.x + 50), y.max(g.y + 50)));
+    let (x, y) = (f64::from(x), f64::from(y));
+    let (width, height) = (width as u32, height as u32);
+    pointer.motion_absolute(x, y, width, height);
+    assert!(others[1].wait_until(|c| c.pointer_enters() == 1), "control");
+    again.remap();
+    pointer.motion_absolute(x + 1.0, y, width, height);
+    assert!(again.wait_until(|c| c.pointer_enters() == 1), "not on top");
+
+    for expected in ["c", "again"] {
+        vk.key_down(KEY_LEFTMETA);
+        vk.key_press(KEY_TAB);
+        vk.key_up(KEY_LEFTMETA);
+        vk.pump();
+        let windows = comp.snapshot().windows;
+        let focused = windows.iter().filter(|w| w.focused);
+        let focused: Vec<&str> = focused.map(|w| w.title.as_str()).collect();
+        assert_eq!(focused, [expected]);
+    }
+    again.detach();
+    for other in others {
+        other.detach();
+    }
+}
+
 /// The windows of a workspace that is left are not focused any more for the bar.
 // Mutation check: tell of the focused window of each workspace.
 #[test]
