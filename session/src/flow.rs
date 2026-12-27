@@ -423,7 +423,7 @@ pub struct LockFlow {
     wm: SharedWm,
     /// `None` until it could be read, which is not the same as having no locker.
     /// Or why it is not known.
-    policy: Mutex<Result<Policy, Trouble>>,
+    policy: Mutex<Result<Policy, Unknown>>,
     poll_interval: Duration,
     budget: Duration,
     /// What the user is to know of. It changes along with the policy, under its lock.
@@ -529,7 +529,7 @@ impl LockFlow {
         Self {
             logind,
             wm,
-            policy: Mutex::new(policy.map(undamaged).ok_or(Trouble::NoPolicy)),
+            policy: Mutex::new(policy.map(undamaged).ok_or_else(Unknown::default)),
             poll_interval,
             budget,
             notice,
@@ -585,7 +585,10 @@ impl LockFlow {
     /// As [`Self::set_policy`], for one of which some settings may be damaged.
     pub fn follow(&self, policy: Policy) {
         let trouble = self.trouble_with(&policy);
-        self.replace_policy(Ok(policy), trouble);
+        if self.replace_policy(Ok(policy), trouble) {
+            // Whoever asked has heard nothing yet.
+            self.cannot_lock(false);
+        }
         self.bell.retry_now();
     }
 
@@ -605,10 +608,43 @@ impl LockFlow {
     /// The policy is not known any more, for this reason. What is to be locked is, once
     /// there is one again.
     pub fn forget_policy(&self, why: Trouble) {
-        self.replace_policy(Err(why), Some(why));
+        self.replace_policy(Err(Unknown::Told(why)), Some(why));
     }
 
-    fn replace_policy(&self, policy: Result<Policy, Trouble>, trouble: Option<Trouble>) {
+    /// The policy is being read for the first time, which may take so long before the user is
+    /// told that nobody knows how to lock. A lock that is asked for meanwhile waits.
+    pub fn expect_policy(&self, limit: Duration) {
+        let until = world::now() + limit;
+        self.first_read(|first| first.until = Some(until));
+    }
+
+    /// The policy could not be read, and that is tried again. If none was known before, whoever
+    /// asks for a lock is told, or has asked already.
+    pub fn policy_failed(&self) {
+        self.first_read(|first| first.has_failed = true);
+    }
+
+    /// See to the first read of the policy, if it is under way, after this `change` to it.
+    /// Returns how long it may still take.
+    fn first_read(&self, change: impl FnOnce(&mut FirstRead)) -> Option<Duration> {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let Err(Unknown::Pending(first)) = &mut *policy else {
+            return None;
+        };
+        change(first);
+        let left = first
+            .until
+            .map(|until| until.saturating_duration_since(world::now()));
+        if left == Some(Duration::ZERO) || (first.has_failed && first.is_wanted) {
+            *policy = Err(Unknown::Told(Trouble::NoPolicy));
+            self.notice.begin(Trouble::NoPolicy, false);
+            return None;
+        }
+        left
+    }
+
+    /// Returns whether a lock was asked for that has waited for it.
+    fn replace_policy(&self, policy: Result<Policy, Unknown>, trouble: Option<Trouble>) -> bool {
         let locks = policy.as_ref().ok().map(|policy| &policy.power);
         let locks = locks.map(|power| Locks::of(power, self.can_lock(power)));
         let mut now = self.policy.lock().unwrap_or_else(|e| e.into_inner());
@@ -622,18 +658,25 @@ impl LockFlow {
             | Trouble::SleptUnlocked => !has_same_locker,
             _ => false,
         });
+        matches!(before, Err(Unknown::Pending(first)) if first.is_wanted)
     }
 
     /// Tell the user if there is nothing to lock with: once, or each time that they ask.
     /// Returns whether that is final. If not, there is a locker by now, or it is not
-    /// known, and what is to be locked has to be asked for again.
+    /// known, and what is to be locked has to be asked for again. While it is read for the
+    /// first time, there is nothing to tell yet.
     pub fn cannot_lock(&self, was_asked: bool) -> bool {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let (why, is_final) = match &*policy {
             Ok(policy) if self.can_lock(&policy.power) => return false,
             Ok(policy) if policy.power.locker_command.is_some() => (Trouble::NoService, true),
             Ok(_) => (Trouble::NoLocker, true),
-            Err(why) => (*why, false),
+            Err(Unknown::Told(why)) => (*why, false),
+            Err(Unknown::Pending(_)) => {
+                drop(policy);
+                self.first_read(|first| first.is_wanted |= was_asked);
+                return false;
+            }
         };
         self.notice.begin(why, was_asked);
         drop(policy);
@@ -1396,7 +1439,9 @@ impl LockFlow {
             return Some(Duration::ZERO);
         }
         // Until it is known what to start: setting it rings the bell.
-        let policy = policy?;
+        let Some(policy) = policy else {
+            return self.first_read(|_| {});
+        };
         keeper.go_by(policy.locker_command.as_deref());
         keeper.runs(&command);
         if screen == LockScreen::Locked(LockScreenState::Shown) {
@@ -1876,6 +1921,31 @@ fn undamaged(power: Power) -> Policy {
     }
 }
 
+/// Why there is no policy.
+#[derive(Debug)]
+enum Unknown {
+    /// It is being read for the first time.
+    Pending(FirstRead),
+    /// The user is told of this.
+    Told(Trouble),
+}
+
+impl Default for Unknown {
+    fn default() -> Self {
+        Self::Pending(FirstRead::default())
+    }
+}
+
+#[derive(Debug, Default)]
+struct FirstRead {
+    /// When it has taken too long.
+    until: Option<Instant>,
+    /// It is tried again.
+    has_failed: bool,
+    /// A lock was asked for that waits for it.
+    is_wanted: bool,
+}
+
 /// Whether the session is to be locked without anyone asking for it.
 fn locks_by_itself(power: &Power) -> bool {
     power.lock_before_sleep || power.lock_idle_timeout_ms.is_some()
@@ -1883,12 +1953,16 @@ fn locks_by_itself(power: &Power) -> bool {
 
 /// Whether the policy names the same locker as `before`. One that was not read yet did
 /// not name another.
-fn is_same_locker(before: &Result<Policy, Trouble>, now: &Result<Policy, Trouble>) -> bool {
-    let locker = |policy: &Result<Policy, Trouble>| {
+fn is_same_locker(before: &Result<Policy, Unknown>, now: &Result<Policy, Unknown>) -> bool {
+    let locker = |policy: &Result<Policy, Unknown>| {
         let policy = policy.as_ref().ok();
         policy.map(|policy| policy.power.locker_command.clone())
     };
-    matches!(before, Err(Trouble::NoPolicy)) || locker(before) == locker(now)
+    let was_unread = matches!(
+        before,
+        Err(Unknown::Pending(_) | Unknown::Told(Trouble::NoPolicy))
+    );
+    was_unread || locker(before) == locker(now)
 }
 
 /// Holds up the suspend with this id. Dropping it, also when its worker panics, lets go.
@@ -3890,7 +3964,7 @@ mod tests {
     fn each_state_of_the_settings_does_what_the_user_is_told() {
         use Comes::{Later, Lock, Nothing};
         use Stored::{Damaged, Off, Set};
-        use Trouble::{LockerDamaged, LockerRemembered, NoLocker, NoPolicy, PolicyDamaged};
+        use Trouble::{LockerDamaged, LockerRemembered, NoLocker, PolicyDamaged};
         const ANY: &[Stored] = &[Set, Off, Damaged];
         let both = "Until then it locks when idle and before sleep.";
         struct Row {
@@ -3988,10 +4062,8 @@ mod tests {
                     Some((LockerDamaged, "It is damaged.")),
                 )
             },
-            Row {
-                later: [&[], &[NoPolicy], &[NoPolicy]],
-                ..unknown(None, None)
-            },
+            // While it is read. What comes of that is in `a_lock_waits_for_the_first_read`.
+            unknown(None, None),
         ];
         let mut seen = std::collections::HashSet::new();
         for row in rows {
@@ -4026,6 +4098,162 @@ mod tests {
         }
         // 3 to the 3rd, those with a damaged locker once more, and the one unread.
         assert_eq!(seen.len(), 27 + 9 + 1);
+    }
+
+    /// How the first read of the settings goes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Read {
+        Works,
+        FailsBefore,
+        Fails,
+        Hangs,
+    }
+
+    /// It is asked for by hand, or before sleep, while they are read. The lock comes with them in
+    /// any case, and the user hears of them only if something is wrong.
+    // Mutation checks: tell at once; tell of no failure, or only of one after the request; do not
+    // wake up at the limit; tell again; forget the request; let go of the suspend at once.
+    #[test]
+    fn a_lock_waits_for_the_first_read() {
+        const LIMIT: Duration = Duration::from_millis(800);
+        for read in [Read::Works, Read::FailsBefore, Read::Fails, Read::Hangs] {
+            for is_suspend in [false, true] {
+                let what = format!("{read:?}, before sleep: {is_suspend}");
+                let logind = Arc::new(RecordingLogind::new("/session"));
+                let wm = Arc::new(LockableWm::default());
+                let mut flow = LockFlow::without_policy(logind.clone(), wm.clone());
+                // It waits for longer than any of this takes.
+                flow.budget = Duration::from_secs(60);
+                flow.poll_interval = Duration::from_millis(5);
+                flow.arm();
+                let told = Arc::<Mutex<Vec<Option<Trouble>>>>::default();
+                let sink = Arc::clone(&told);
+                flow.tell_user_with(Box::new(move |told| {
+                    sink.lock().unwrap().push(told.map(|told| told.trouble));
+                }));
+                let news = || told.lock().unwrap().clone();
+                let flow = Arc::new(flow);
+                let echo = Arc::downgrade(&flow);
+                logind.set_lock_echo(move || {
+                    if let Some(flow) = echo.upgrade() {
+                        flow.on_lock();
+                    }
+                });
+                let limit = match read {
+                    Read::Hangs => LIMIT,
+                    _ => Duration::from_secs(60),
+                };
+                let started = Instant::now();
+                flow.expect_policy(limit);
+                flow.keep_locked().expect("the keeper");
+                if read == Read::FailsBefore {
+                    flow.policy_failed();
+                    assert_eq!(news(), [], "{what}: nobody has asked");
+                }
+                match is_suspend {
+                    true => flow.on_prepare_for_sleep(true),
+                    false => flow.on_lock(),
+                }
+                let is_wanted = || flow.bell.is_lock_wanted();
+                assert!(wait_until(is_wanted, Duration::from_secs(5)), "{what}");
+                if read == Read::Fails {
+                    assert_eq!(news(), [], "{what}");
+                    flow.policy_failed();
+                }
+                let expected = match read {
+                    Read::Works => vec![],
+                    _ => vec![Some(Trouble::NoPolicy)],
+                };
+                let is_told = || news() == expected;
+                assert!(wait_until(is_told, Duration::from_secs(5)), "{what}");
+                if read == Read::Hangs {
+                    assert!(
+                        started.elapsed() >= LIMIT,
+                        "{what}: {:?}",
+                        started.elapsed()
+                    );
+                }
+                // Not again, however often it fails.
+                if read != Read::Works {
+                    flow.policy_failed();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(news(), expected, "{what}");
+                assert!(!flow.locker_running(), "{what}");
+                let holds = flow
+                    .state()
+                    .suspend
+                    .as_ref()
+                    .map(|it| it.inhibitor.is_some());
+                assert_eq!(holds, is_suspend.then_some(true), "{what}");
+                assert_eq!(logind.live_inhibitors(), 2, "{what}");
+
+                flow.set_policy(Power {
+                    locker_command: Some("exec sleep 30".to_string()),
+                    ..Power::default()
+                });
+                let runs = || flow.locker_running();
+                assert!(wait_until(runs, Duration::from_secs(5)), "{what}");
+                let expected = match read {
+                    Read::Works => vec![],
+                    _ => vec![Some(Trouble::NoPolicy), None],
+                };
+                assert_eq!(news(), expected, "{what}");
+                wm.0.store(true, Ordering::SeqCst);
+                if is_suspend {
+                    assert!(is_let_go(&flow), "{what}");
+                }
+                flow.end_locker(flow.running(), "the test is over");
+                wm.0.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// There turns out to be no locker, and no compositor says whether one is needed.
+    // Mutation check: leave it to the keeper.
+    #[test]
+    fn a_lock_that_waited_in_vain_is_told_of() {
+        for idle in [None, Some(1)] {
+            let logind = Arc::new(RecordingLogind::new("/session"));
+            let flow = LockFlow::without_policy(logind, Arc::new(UnreachableWm));
+            let told = Arc::<Mutex<Vec<Trouble>>>::default();
+            let sink = Arc::clone(&told);
+            flow.tell_user_with(Box::new(move |told| {
+                sink.lock().unwrap().extend(told.map(|told| told.trouble));
+            }));
+            flow.on_lock();
+            assert_eq!(*told.lock().unwrap(), []);
+            flow.set_policy(Power {
+                locker_command: None,
+                lock_idle_timeout_ms: idle,
+                ..Power::default()
+            });
+            flow.keep(&mut Keeper::asked());
+            assert_eq!(*told.lock().unwrap(), [Trouble::NoLocker], "{idle:?}");
+        }
+    }
+
+    /// The settings do not come in time for the suspend, which nobody holds up for longer.
+    // Mutation check: do not tell.
+    #[test]
+    fn a_suspend_waits_for_the_first_read_only_as_long_as_for_a_lock() {
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let mut flow = LockFlow::without_policy(logind, Arc::new(LockableWm::default()));
+        flow.budget = Duration::from_millis(300);
+        flow.poll_interval = Duration::from_millis(5);
+        flow.arm();
+        let told = Arc::<Mutex<Vec<Trouble>>>::default();
+        let sink = Arc::clone(&told);
+        flow.tell_user_with(Box::new(move |told| {
+            sink.lock().unwrap().extend(told.map(|told| told.trouble));
+        }));
+        flow.expect_policy(Duration::from_secs(60));
+        let started = Instant::now();
+        flow.on_prepare_for_sleep(true);
+        assert!(is_let_go(&flow));
+        assert!(started.elapsed() >= flow.budget, "{:?}", started.elapsed());
+        flow.on_prepare_for_sleep(false);
+        assert_eq!(*told.lock().unwrap(), [Trouble::SleptUnlocked]);
     }
 
     /// The locker comes, goes or is not known any more at the very moment that a lock is

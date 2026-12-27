@@ -516,6 +516,8 @@ fn a_lock_waits_for_the_policy_and_the_user_is_told() {
             session.wm.set(LOCKED);
         } else {
             flow.on_lock();
+            assert_eq!(*told.lock().unwrap(), [], "they are being read");
+            flow.policy_failed();
             assert_eq!(*told.lock().unwrap(), [Trouble::NoPolicy]);
         }
         std::thread::sleep(Duration::from_secs(1));
