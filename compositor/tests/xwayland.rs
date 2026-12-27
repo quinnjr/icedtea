@@ -926,6 +926,50 @@ fn an_x11_window_that_is_shown_again_is_the_one_in_use() {
     }
 }
 
+/// An X11 window is told of as closed once, whether it is unmapped before it is destroyed or not.
+// Mutation check: tell of nothing in `remove_window`.
+#[test]
+fn an_x11_window_is_closed_once() {
+    use icedtea_contract::Event as Told;
+
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    for hides in [false, true] {
+        let window = map_managed_x11(&conn, &screen, 400, 300);
+        let id = poll_for_window(&comp, map_timeout()).expect("no window").id;
+        if hides {
+            conn.unmap_window(window).expect("unmap");
+            conn.flush().expect("flush");
+            assert!(poll_until(&comp, map_timeout(), |s| s.windows.is_empty()));
+        }
+        conn.destroy_window(window).expect("destroy");
+        conn.flush().expect("flush");
+        assert!(poll_until(&comp, map_timeout(), |s| s.windows.is_empty()));
+        comp.settle();
+        let next = TestClient::map_toplevel(&comp.socket, "next.app", "next");
+        let closed = std::cell::Cell::new(0);
+        comp.wait_event(|e| {
+            if matches!(e, Told::WindowClosed(it) if *it == id) {
+                closed.set(closed.get() + 1);
+            }
+            matches!(e, Told::WindowOpened(it) if it.title == "next")
+        });
+        assert_eq!(closed.get(), 1, "hides: {hides}");
+        next.detach();
+        assert!(poll_until(&comp, map_timeout(), |s| s.windows.is_empty()));
+    }
+}
+
 /// M2 arm — RESTACK on raise. Two managed X11 windows; the second maps on top
 /// of the first, then focusing the first raises it above the second. Proven off
 /// the *X server's own stacking order* (`query_tree`), which the xwm keeps in

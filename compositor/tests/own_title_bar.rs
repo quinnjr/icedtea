@@ -454,3 +454,37 @@ fn a_window_that_hides_while_it_is_dragged_is_let_go_of() {
         other.detach();
     }
 }
+
+/// One that was maximized until it was dragged is where it floated before.
+// Mutation check: do not let go of it first in `discard_state`.
+#[test]
+fn a_maximized_window_that_hides_while_it_is_dragged_is_not_maximized_again() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("a.app");
+    let was = desk.frame("a.app");
+    let id = desk.id("a.app");
+    desk.send(DbCommand::Maximize(id, true));
+    client.redraw();
+    let at = desk.frame("a.app");
+    let at = (at.x + 100, at.y + 10);
+    desk.go(at);
+    desk.button(LEFT, true);
+    desk.go((at.0 + 50, at.1 + 50));
+    assert!(
+        !desk.window("a.app").maximized,
+        "control: it is dragged off"
+    );
+    client.redraw();
+    desk.settle();
+    client.pump();
+    client.unmap();
+    desk.settle();
+    client.commit();
+    desk.settle();
+    client.redraw();
+    desk.go((at.0 + 90, at.1 + 80));
+    desk.button(LEFT, false);
+    let is = desk.window("a.app");
+    assert_eq!((is.geometry, is.maximized), (was, false));
+    client.detach();
+}

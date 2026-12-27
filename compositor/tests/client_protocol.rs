@@ -1087,35 +1087,156 @@ fn a_client_that_changes_its_title_bar_before_it_maps_opens_at_the_right_size() 
     }
 }
 
-/// A window that was unmapped comes back as it stands by then, whether that
-/// was decided before or after it went, from its first frame.
+/// A window that was maximized, fullscreen or snapped as it was hidden is none of it when it is
+/// shown again, unless its client asks for it anew, and is configured so from the first time. It
+/// goes back to where it floated before.
 ///
-/// Mutation check: stage the placeholder for these too in `stage_opening`.
+/// Mutation checks: do not discard either as it hides; stage the placeholder in `stage_opening`,
+/// or leave the edges or the focus as they were there.
 #[test]
-fn a_window_that_maps_again_is_configured_as_it_stands() {
+fn a_window_that_maps_again_is_only_what_its_client_asks_for() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFT: u32 = 105;
+    /// Activated, and tiled on any side.
+    const OTHERS: [u32; 5] = [4, 5, 6, 7, 8];
+
     let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
     let mut client = TestClient::map_toplevel(&comp.socket, "again.app", "again");
-    client.request_maximize(true);
-    let output = (1264, 676);
-    assert!(client.wait_until(|c| c.last_configure() == Some(output)));
+    let floating = stands(&comp).0;
+    let settle = |client: &mut TestClient| {
+        comp.settle();
+        client.pump();
+    };
+    for before in ["maximized", "fullscreen", "both", "snapped"] {
+        for (maximize, fullscreen) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("{before}, then {maximize} {fullscreen}");
+            match before {
+                "maximized" => client.request_maximize(true),
+                "fullscreen" => client.request_fullscreen(true),
+                "both" => {
+                    client.request_maximize(true);
+                    client.request_fullscreen(true);
+                }
+                _ => {
+                    vk.key_down(KEY_LEFTMETA);
+                    vk.key_press(KEY_LEFT);
+                    vk.key_up(KEY_LEFTMETA);
+                    vk.pump();
+                }
+            }
+            settle(&mut client);
+            assert_ne!(stands(&comp).0, floating, "{what}: control");
+            client.redraw();
+            settle(&mut client);
+            client.unmap();
+            if maximize {
+                client.request_maximize(true);
+            }
+            if fullscreen {
+                client.request_fullscreen(true);
+            }
+            comp.settle();
+            let count = client.configure_count();
+            client.commit();
+            assert!(client.wait_until(|c| c.configure_count() > count), "{what}");
+            let size = match (maximize, fullscreen) {
+                (_, true) => (1280, 720),
+                (true, false) => (1264, 676),
+                (false, false) => NORMAL_CONTENT,
+            };
+            assert_eq!(client.last_configure(), Some(size), "{what}");
+            let told = |client: &TestClient| {
+                let is = |state| client.states().contains(&state);
+                (is(MAXIMIZED), is(FULLSCREEN))
+            };
+            assert_eq!(told(&client), (maximize, fullscreen), "{what}");
+            let others = client.states().iter().filter(|it| OTHERS.contains(it));
+            assert_eq!(others.count(), 0, "{what}: {:?}", client.states());
+            client.redraw();
+            settle(&mut client);
+            assert_eq!(client.last_configure(), Some(size), "{what}");
+            assert_eq!(told(&client), (maximize, fullscreen), "{what}");
+            let (geometry, is_maximized, is_fullscreen) = stands(&comp);
+            assert_eq!(
+                (is_maximized, is_fullscreen),
+                (maximize, fullscreen),
+                "{what}"
+            );
+            if !maximize && !fullscreen {
+                assert_eq!(geometry, floating, "{what}");
+            }
+            client.request_fullscreen(false);
+            client.request_maximize(false);
+            settle(&mut client);
+            client.redraw();
+            settle(&mut client);
+            assert_eq!(stands(&comp), (floating, false, false), "{what}");
+        }
+    }
+    client.detach();
+}
+
+/// Behind the lock as well, where a window that is there may not cover the desktop.
+// Mutation checks: refuse it to a hidden one; allow it to one that is shown.
+#[test]
+fn a_window_that_maps_again_behind_the_lock_is_what_its_client_asks_for() {
     for fullscreen in [false, true] {
+        let comp = Compositor::spawn();
+        let mut client = TestClient::map_toplevel(&comp.socket, "again.app", "again");
+        client.request_maximize(true);
+        comp.settle();
+        let mut locker = SessionLockClient::spawn(&comp.socket);
+        locker.lock();
+        assert!(locker.wait_locked(), "the session never locked");
+        client.request_fullscreen(true);
+        comp.settle();
+        let (_, maximized, is_fullscreen) = stands(&comp);
+        assert_eq!((maximized, is_fullscreen), (true, false), "it is shown");
+        client.pump();
         client.unmap();
         client.request_fullscreen(fullscreen);
         comp.settle();
-        let before = client.sizes().len();
         client.remap();
         comp.settle();
-        client.pump();
-        let size = if fullscreen { (1280, 720) } else { output };
-        let since = &client.sizes()[before..];
-        assert!(
-            !since.is_empty() && since.iter().all(|s| *s == size),
-            "{since:?}"
-        );
-        assert!(client.states().contains(&MAXIMIZED));
-        assert_eq!(stands(&comp).2, fullscreen);
+        let (_, maximized, is_fullscreen) = stands(&comp);
+        assert_eq!((maximized, is_fullscreen), (false, fullscreen));
+        client.detach();
     }
-    client.detach();
+}
+
+/// A window is told of as closed once: as it closes, or as it hides and not again as it goes for
+/// good.
+// Mutation check: tell of it in `remove_window` whatever it was.
+#[test]
+fn a_window_is_closed_once() {
+    for hides in [false, true] {
+        let comp = Compositor::spawn();
+        let mut client = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+        let id = comp.snapshot().windows[0].id;
+        let closed = std::cell::Cell::new(0);
+        let counted = |title: &str| {
+            let next = TestClient::map_toplevel(&comp.socket, "next.app", title);
+            comp.wait_event(|e| {
+                if matches!(e, Event::WindowClosed(it) if *it == id) {
+                    closed.set(closed.get() + 1);
+                }
+                matches!(e, Event::WindowOpened(it) if it.title == title)
+            });
+            next.detach();
+            closed.take()
+        };
+        if hides {
+            comp.settle();
+            client.pump();
+            client.unmap();
+            comp.settle();
+            assert_eq!(counted("hidden"), 1);
+        }
+        client.detach();
+        comp.settle();
+        assert_eq!(counted("gone"), if hides { 0 } else { 1 }, "hides: {hides}");
+    }
 }
 
 /// Task 10: xdg-shell requires the compositor to answer every

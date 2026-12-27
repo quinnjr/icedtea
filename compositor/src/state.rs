@@ -5180,6 +5180,25 @@ impl State {
         }
     }
 
+    /// Have window `id`, which its client has just hidden, be where it last floated: xdg-shell
+    /// discards with an unmap what it was besides, and wlroots what its client asked for. What that
+    /// asks for from here on counts for when it is shown again.
+    fn discard_state(&mut self, id: WindowId) {
+        // First of all, as a window that is dragged goes back to what it was before.
+        self.let_go_of(id);
+        self.window_manager.set_fullscreen(id, false);
+        if let Some(below) = self.fullscreen_saved_geometry.remove(&id) {
+            self.window_manager.set_geometry(id, below);
+        }
+        self.float(id);
+    }
+
+    /// Whether a client may not have its window `id` cover the desktop now: behind the lock, where
+    /// nobody sees who does. One that is yet to be shown again may, as a new one.
+    fn may_not_cover(&self, id: WindowId) -> bool {
+        self.session_locked && !self.window_manager.is_hidden(id)
+    }
+
     /// Apply a client-requested maximize/unmaximize for `toplevel`, reporting
     /// whether the model actually changed -- i.e. whether
     /// `sync_window_to_scene` will have sent the client a configure of its
@@ -5188,8 +5207,7 @@ impl State {
     /// answer with a bare configure instead, so the request is never left
     /// unanswered.
     ///
-    /// Refused behind the lock, where nobody sees who covers the desktop. The
-    /// way back is not.
+    /// Refused where [`Self::may_not_cover`] says so. The way back is not.
     ///
     /// Wired to `ToplevelHandler::request_maximize`.
     pub fn reconcile_maximized(
@@ -5204,7 +5222,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.maximized != target);
-        let changes = changes && !(target && self.session_locked);
+        let changes = changes && !(target && self.may_not_cover(id));
         changes && self.set_maximized_target(id, target).is_some()
     }
 
@@ -5223,7 +5241,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.fullscreen != target);
-        let changes = changes && !(target && self.session_locked);
+        let changes = changes && !(target && self.may_not_cover(id));
         changes && self.set_fullscreen_target(id, target).is_some()
     }
 
@@ -8529,7 +8547,8 @@ impl State {
     /// Stage the size and state `toplevel` will have once `mapped` has run, so
     /// that the client's very first buffer is already the right one instead of
     /// being resized a frame later. That is what it asked for if it was never
-    /// mapped, and its window's if it was.
+    /// mapped, and its window's if it was: where that last floated, or what it
+    /// has asked for since it hid.
     ///
     /// The size is that of the content, not of the frame.
     fn stage_opening(&mut self, toplevel: &wlr::Toplevel<'_>) {
@@ -8572,6 +8591,9 @@ impl State {
         if let Some(runtime) = self.wayland.runtime() {
             runtime.set_toplevel_maximized(toplevel.id(), maximized);
             runtime.set_toplevel_fullscreen(toplevel.id(), fullscreen);
+            // wlroots still has these from before it was hidden.
+            runtime.set_toplevel_activated(toplevel.id(), false);
+            runtime.set_toplevel_tiled(toplevel.id(), wlr::Edges::default());
         }
         self.opening.insert(key, opening);
     }
@@ -9877,6 +9899,7 @@ impl wlr::ToplevelHandler for State {
         // covered too; when no successor exists it clears the pointer,
         // matching `remove_window`.
         self.window_manager.release_focus(window);
+        self.discard_state(window);
         self.sync_focus_change(previous);
         self.leave_out_of_cycling(window);
         self.emit_pending();

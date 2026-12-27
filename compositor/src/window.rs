@@ -168,7 +168,11 @@ impl WindowManager {
         // Prune from focus MRU to prevent unbounded growth.
         self.focus_mru.retain(|&wid| wid != id);
         self.stack.retain(|&wid| wid != id);
-        self.emit(Event::WindowClosed(id));
+        // It is closed for all others since it was hidden, and wlroots has every window unmap
+        // before it is destroyed.
+        if window.mapped {
+            self.emit(Event::WindowClosed(id));
+        }
         Some(window)
     }
 
