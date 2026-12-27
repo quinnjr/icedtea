@@ -98,7 +98,7 @@ pub enum DbCommand {
     /// Which process the shell is, if there is one.
     ShellIs(Option<u32>),
     /// `process` says that the start menu is open now, or closed, after the
-    /// [`Event::StartMenuRequested`] of this number.
+    /// [`Event::StartMenuRequested`] or [`Event::StartMenuDismissed`] of this number.
     StartMenuIs {
         process: Option<u32>,
         event: u64,
@@ -466,6 +466,7 @@ pub fn event_signal_name(event: &Event) -> &'static str {
         Event::ShortcutsInhibited(_) => "ShortcutsInhibited",
         Event::PressedOutside => "PressedOutside",
         Event::StartMenuRequested => "StartMenuRequested",
+        Event::StartMenuDismissed => "StartMenuDismissed",
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this arm).
         // A future variant must add an explicit arm here *and* in `emit_event`
         // below. Warn loudly if one is ever missed: `UnknownEvent` is a
@@ -821,9 +822,9 @@ impl CompositorInterface {
         self.send(DbCommand::OpenSettings { page, reply });
         answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
     }
-    /// The shell has done what the `StartMenuRequested` of this number asked for: its menu is on
-    /// screen now, or it has closed it. Whatever was typed since goes there, or to the window. It
-    /// counts from the process with the shell's name only.
+    /// The shell has done what the `StartMenuRequested` or `StartMenuDismissed` of this number
+    /// asked for: its menu is on screen now, or it is closed. Whatever was typed since goes there,
+    /// or to the window. It counts from the process with the shell's name only.
     fn start_menu_is(
         &self,
         event: u64,
@@ -872,6 +873,7 @@ impl CompositorInterface {
 ///   ShortcutsInhibited (tb)
 ///   PressedOutside t
 ///   StartMenuRequested t
+///   StartMenuDismissed t
 /// (M7: the gesture signals carry no payload beyond `seq` -- the phase is the
 /// member name itself, since the full-fidelity gesture data already reached
 /// clients through the crate's token path and never belonged on this feed. A
@@ -932,7 +934,10 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
         Event::GestureBegan => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
-        Event::GestureEnded | Event::PressedOutside | Event::StartMenuRequested => {
+        Event::GestureEnded
+        | Event::PressedOutside
+        | Event::StartMenuRequested
+        | Event::StartMenuDismissed => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
         Event::SwitchToggled { lid_closed } => conn.emit_signal(
@@ -1232,6 +1237,7 @@ pub(crate) mod tests {
         Event::ShortcutsInhibited(false),
         Event::PressedOutside,
         Event::StartMenuRequested,
+        Event::StartMenuDismissed,
     ];
 
     /// Pins the wire contract the shell's `CompositorProxy::spawn_app`
