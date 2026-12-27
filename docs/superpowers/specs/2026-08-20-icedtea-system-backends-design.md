@@ -32,15 +32,15 @@ behind it is required.
 4. **`GetState()` and `Changed(State)`, always the whole state**, the same names in
    each interface. A client subscribes, reads once, and takes each signal for what
    is. `GetState` answers from the last published state and waits for nobody.
-5. **One thread.** All futures run on it with `async-io`, the reactor that zbus has
-   already; zbus runs without its own executor thread.
+5. **One thread for all that the domains do.** Their futures run on it with
+   `async-io`. The two connections have a thread each (`icedtea-bus`), which only
+   reads, writes, and hands a call to its domain's queue.
 6. **It runs as the user.** Polkit lets the active local session do the common
    things. There is no polkit agent here (roadmap A8): what needs one is `Refused`.
 7. **Nothing is polled, and nothing is sent while nothing has changed.** A first
    change is told at once, those right after it together, at most ten times a
    second. A timer runs only while something is under way. An idle desktop costs no
-   wake-up. The buses' sockets are opened by ourselves, since zbus would do it on a
-   thread that wakes twice a second from then on.
+   wake-up, on any thread; `system/tests/daemon.rs` counts them.
 8. **What comes from outside is not trusted.** Names, lists, numbers and messages
    have limits, in what is kept and in what is passed on. Signals count only from
    the owner of the service's name.
@@ -129,8 +129,9 @@ codec, and nothing that came later is needed.
 - Networks with a login (802.1X) are shown, and so is WEP; to set one up is
   `NotSupported`. If it was saved elsewhere, it can be joined.
 - **A passphrase** is in no state, log, `Debug` output or error. NetworkManager's
-  words are left out of an error where the call had one. zbus, which can log whole
-  messages, is held to warnings by a filter of its own, which no `RUST_LOG` undoes.
+  words are left out of an error where the call had one. zbus can log whole
+  messages, so a filter of its own, which no `RUST_LOG` undoes, holds everything but
+  our own crates to warnings.
 - `ConnectHiddenWifi(ssid, passphrase)`, for a network that doesn't tell its name:
   each device calls it by that name for up to 15 s, and when it answers, it is seen how
   it is secured, and it is joined as any other, with `hidden` set. With a passphrase it

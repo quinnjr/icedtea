@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use icedtea_contract::system::{AUDIO_IFACE, AudioState};
-use icedtea_system::client::audio::AudioProxyBlocking;
+use support::client::Audio;
 use support::{changes, wait, world};
 
 struct Program(Child);
@@ -98,7 +98,7 @@ fn a_real_server_is_followed_and_told() {
     };
     let _core = run("core.conf");
     let client = world.start();
-    let audio = AudioProxyBlocking::new(&client).unwrap();
+    let audio = Audio::new(&client).unwrap();
     // PipeWire alone is no sound server for us, and the log says what is missing.
     wait("the hint", || {
         world

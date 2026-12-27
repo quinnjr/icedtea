@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_channel::Sender;
 use icedtea_contract::system::{PairingKind, SystemError};
+use zbus::ObjectPath;
 use zbus::message::Header;
-use zbus::zvariant::ObjectPath;
 use zbus::{DBusError, interface};
 
 use crate::fail::{Fail, fail};

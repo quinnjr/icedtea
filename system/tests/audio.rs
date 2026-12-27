@@ -6,13 +6,13 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use icedtea_contract::system::{AUDIO_IFACE, AudioState, SystemError};
-use icedtea_system::client::audio::AudioProxyBlocking;
 use pulseaudio::protocol::{Command, SubscriptionEventFacility as Facility};
+use support::client::Audio;
 use support::sound::{Sound, volume};
 use support::{changes, error, wait, world};
 use zbus::message::Type;
 
-fn state(audio: &AudioProxyBlocking<'_>, when: impl Fn(&AudioState) -> bool) -> AudioState {
+fn state(audio: &Audio, when: impl Fn(&AudioState) -> bool) -> AudioState {
     wait("a state", || {
         Some(audio.get_state().unwrap()).filter(|state| when(state))
     })
@@ -24,7 +24,7 @@ fn what_there_is_and_what_can_be_set() {
     let sound = Sound::room();
     sound.listen(&world.socket());
     let client = world.start();
-    let audio = AudioProxyBlocking::new(&client).unwrap();
+    let audio = Audio::new(&client).unwrap();
     let now = state(&audio, |s| s.available);
     let names = |s: &AudioState| -> Vec<String> {
         s.outputs.iter().map(|o| o.description.clone()).collect()
@@ -85,7 +85,7 @@ fn a_storm_of_events_is_told_a_few_times_and_no_change_never() {
     let sound = Sound::room();
     sound.listen(&world.socket());
     let client = world.start();
-    let audio = AudioProxyBlocking::new(&client).unwrap();
+    let audio = Audio::new(&client).unwrap();
     state(&audio, |s| s.available);
     let told = changes::<AudioState>(&client, AUDIO_IFACE);
     std::thread::sleep(Duration::from_millis(300));
@@ -128,9 +128,9 @@ fn a_dragged_slider_ends_where_it_was_let_go() {
     sound.room.lock().unwrap().takes = Duration::from_millis(300);
     sound.listen(&world.socket());
     let client = world.start();
-    let audio = AudioProxyBlocking::new(&client).unwrap();
+    let audio = Audio::new(&client).unwrap();
     state(&audio, |s| s.available);
-    let mut answers = zbus::blocking::MessageIterator::from(&client);
+    let mut answers = icedtea_bus::MessageIterator::from(&client);
     let mut calls: HashSet<_> = (1..=25)
         .map(|percent| {
             // In the order of the slider, without a wait for the answers.
@@ -138,11 +138,8 @@ fn a_dragged_slider_ends_where_it_was_let_go() {
                 icedtea_contract::system::SYSTEM_PATH,
                 "SetOutputVolume",
             )
-            .unwrap()
             .destination("org.icedtea.System")
-            .unwrap()
             .interface(AUDIO_IFACE)
-            .unwrap()
             .build(&("", percent * 2_u32))
             .unwrap();
             client.send(&call).unwrap();
@@ -178,7 +175,7 @@ fn a_dragged_slider_ends_where_it_was_let_go() {
 fn a_server_may_come_and_go_and_hang() {
     let Some(mut world) = world() else { return };
     let client = world.start();
-    let audio = AudioProxyBlocking::new(&client).unwrap();
+    let audio = Audio::new(&client).unwrap();
     assert!(!audio.get_state().unwrap().available);
     assert_eq!(
         error(audio.set_output_mute("", true)),

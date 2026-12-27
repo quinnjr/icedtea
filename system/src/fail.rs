@@ -30,7 +30,7 @@ impl std::error::Error for Fail {}
 
 impl zbus::DBusError for Fail {
     fn create_reply(&self, call: &Header<'_>) -> zbus::Result<Message> {
-        Message::error(call, self.error.name())?.build(&(self.text.as_str(),))
+        Message::error(call, self.error.name()).build(&(self.text.as_str(),))
     }
 
     fn name(&self) -> ErrorName<'_> {
@@ -45,7 +45,7 @@ impl zbus::DBusError for Fail {
 /// What an upstream's refusal means. `secret`: the call had one in it, so its
 /// words are left out.
 pub fn from_upstream(err: &zbus::Error, secret: bool) -> Fail {
-    let zbus::Error::MethodError(name, text, _) = err else {
+    let Some((name, text)) = icedtea_bus::answered(err) else {
         return fail(SystemError::Failed, "the call failed");
     };
     let name = name.as_str();
@@ -88,7 +88,7 @@ mod tests {
     #[test]
     fn what_a_refusal_means() {
         let of = |name: &'static str| {
-            let msg = Message::method_call("/", "M").unwrap().build(&()).unwrap();
+            let msg = Message::method_call("/", "M").build(&()).unwrap();
             let name = ErrorName::from_static_str_unchecked(name).into();
             from_upstream(&zbus::Error::MethodError(name, None, msg), false).error
         };
@@ -103,5 +103,18 @@ mod tests {
             SystemError::Busy
         );
         assert_eq!(of("org.example.Whatever"), SystemError::Failed);
+    }
+
+    /// Mutation check: look at `MethodError` alone.
+    #[test]
+    fn a_refusal_that_zbus_knows_means_the_same() {
+        let refusal = |secret| {
+            let err = zbus::fdo::Error::AccessDenied("not hunter2".to_owned());
+            from_upstream(&zbus::Error::from(err), secret)
+        };
+        assert_eq!(refusal(false).error, SystemError::Refused);
+        assert!(refusal(false).text.contains("hunter2"));
+        assert_eq!(refusal(true).error, SystemError::Refused);
+        assert!(!refusal(true).text.contains("hunter2"));
     }
 }

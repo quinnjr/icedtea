@@ -8,9 +8,9 @@ use std::time::Duration;
 use icedtea_contract::system::{
     BatteryWarning, Charge, POWER_IFACE, PeripheralKind, PowerState, SystemError,
 };
-use icedtea_system::client::power::PowerProxyBlocking;
+use support::client::Power;
 use support::{Mock, Reply, changes, error, wait, world};
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 const UPOWER: &str = "org.freedesktop.UPower";
 const UPOWER_PATH: &str = "/org/freedesktop/UPower";
@@ -49,7 +49,11 @@ fn upower(address: &str) -> Mock {
     mock
 }
 
-fn peripheral(model: &'static str, kind: u32, percent: f64) -> [(&'static str, Value<'static>); 6] {
+fn peripheral(
+    model: &'static str,
+    kind: u32,
+    percent: f64,
+) -> [(&'static str, Variant<'static>); 6] {
     [
         ("Type", kind.into()),
         ("PowerSupply", false.into()),
@@ -64,16 +68,16 @@ fn profiles(address: &str, name: &'static str, path: &str, active: &'static str)
     let mock = Mock::new(address, name, |_, _, member, _| {
         Reply::Error("org.freedesktop.DBus.Error.UnknownMethod", member.into())
     });
-    let all: Vec<HashMap<&str, Value<'_>>> = ["power-saver", "balanced"]
+    let all: Vec<HashMap<&str, Variant<'_>>> = ["power-saver", "balanced"]
         .iter()
-        .map(|name| HashMap::from([("Profile", Value::from(*name)), ("Driver", "none".into())]))
+        .map(|name| HashMap::from([("Profile", Variant::from(*name)), ("Driver", "none".into())]))
         .collect();
     let of = [("ActiveProfile", active.into()), ("Profiles", all.into())];
     mock.put(path, name, &of);
     mock
 }
 
-fn state(power: &PowerProxyBlocking<'_>, when: impl Fn(&PowerState) -> bool) -> PowerState {
+fn state(power: &Power, when: impl Fn(&PowerState) -> bool) -> PowerState {
     wait("a state", || {
         Some(power.get_state().unwrap()).filter(|state| when(state))
     })
@@ -84,7 +88,7 @@ fn a_battery_a_mouse_and_a_headset() {
     let Some(mut world) = world() else { return };
     let upower = upower(world.system());
     let client = world.start();
-    let power = PowerProxyBlocking::new(&client).unwrap();
+    let power = Power::new(&client).unwrap();
     // Without the service, and then with it.
     assert!(!power.get_state().unwrap().available);
     upower.appear();
@@ -125,12 +129,12 @@ fn a_battery_a_mouse_and_a_headset() {
     upower.appear();
     state(&power, |s| s.available);
     // A device that goes.
-    let gone = zbus::zvariant::ObjectPath::try_from(MOUSE).unwrap();
+    let gone = zbus::ObjectPath::try_from(MOUSE).unwrap();
     upower.emit(UPOWER_PATH, UPOWER, "DeviceRemoved", &(gone,));
     state(&power, |s| s.peripherals.is_empty());
     // One that comes is asked for, with the rest.
     upower.put(HEADSET, DEVICE, &peripheral("A headset", 17, 30.0));
-    let new = zbus::zvariant::ObjectPath::try_from(HEADSET).unwrap();
+    let new = zbus::ObjectPath::try_from(HEADSET).unwrap();
     upower.emit(UPOWER_PATH, UPOWER, "DeviceAdded", &(new,));
     state(&power, |s| {
         s.peripherals
@@ -151,7 +155,7 @@ fn the_profiles_go_by_a_new_name_and_an_old_one() {
     );
     old.appear();
     let client = world.start();
-    let power = PowerProxyBlocking::new(&client).unwrap();
+    let power = Power::new(&client).unwrap();
     let now = state(&power, |s| !s.profiles.is_empty());
     assert_eq!(now.profiles, ["power-saver", "balanced"]);
     assert_eq!(now.profile, "power-saver");
@@ -192,7 +196,7 @@ fn an_upstream_that_hangs_holds_nobody_up() {
     );
     profiles.appear();
     let client = world.start();
-    let power = PowerProxyBlocking::new(&client).unwrap();
+    let power = Power::new(&client).unwrap();
     let now = state(&power, |s| s.profile == "balanced");
     assert!(!now.available);
     hangs.wait_for("EnumerateDevices");

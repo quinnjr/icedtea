@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::future::join4;
-use zbus::Connection;
+use zbus::connection::Builder;
 
 use crate::bluetooth::Times;
-use crate::service::{Doors, ServeError, connect, run as work, serve};
+use crate::service::{Doors, ServeError, serve};
 use crate::task::{next_pause, or, within};
 use crate::{audio, bluetooth, brightness, network, power};
 
@@ -43,31 +43,15 @@ impl Default for Options {
 /// Run until the session bus is gone.
 pub async fn run(options: Options) -> Result<(), ServeError> {
     let (session, doors) = serve(options.owner).await?;
-    or(
-        work(&session),
-        or(
-            async {
-                closed(&session).await;
-                Ok(())
-            },
-            async {
-                futures_util::future::join(
-                    Box::pin(audio::run(&doors.audio)),
-                    Box::pin(system(&doors, &options)),
-                )
-                .await;
-                Ok(())
-            },
-        ),
-    )
-    .await
-}
-
-/// Wait until a connection has ended.
-async fn closed(conn: &Connection) {
-    use futures_util::StreamExt as _;
-    let mut messages = zbus::MessageStream::from(conn);
-    while let Some(Ok(_)) = messages.next().await {}
+    or(session.closed(), async {
+        futures_util::future::join(
+            Box::pin(audio::run(&doors.audio)),
+            Box::pin(system(&doors, &options)),
+        )
+        .await;
+    })
+    .await;
+    Ok(())
 }
 
 async fn system(doors: &Doors, options: &Options) {
@@ -83,9 +67,7 @@ async fn system(doors: &Doors, options: &Options) {
         .await;
     };
     loop {
-        let connected = within(CONNECT, async {
-            connect(zbus::Address::system()).await?.build().await
-        });
+        let connected = within(CONNECT, icedtea_bus::build(Builder::system()));
         let conn = or(connected, async {
             closed_doors().await;
             None
@@ -96,23 +78,20 @@ async fn system(doors: &Doors, options: &Options) {
         match conn {
             Ok(conn) => {
                 pause = Duration::ZERO;
-                or(
-                    work(&conn),
-                    or(closed(&conn), async {
-                        // Boxed, as they are large.
-                        join4(
-                            Box::pin(network::run(&conn, &doors.network)),
-                            Box::pin(bluetooth::run(&conn, &doors.bluetooth, options.times)),
-                            Box::pin(power::run(&conn, &doors.power)),
-                            Box::pin(brightness::run(
-                                &conn,
-                                &doors.brightness,
-                                &options.backlights,
-                            )),
-                        )
-                        .await;
-                    }),
-                )
+                or(conn.closed(), async {
+                    // Boxed, as they are large.
+                    join4(
+                        Box::pin(network::run(&conn, &doors.network)),
+                        Box::pin(bluetooth::run(&conn, &doors.bluetooth, options.times)),
+                        Box::pin(power::run(&conn, &doors.power)),
+                        Box::pin(brightness::run(
+                            &conn,
+                            &doors.brightness,
+                            &options.backlights,
+                        )),
+                    )
+                    .await;
+                })
                 .await;
                 tracing::warn!("the system bus is gone");
             }

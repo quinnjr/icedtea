@@ -1,6 +1,6 @@
 //! The daemon as its clients see it, for programs that have a connection of
 //! their own. (The shell's `BusLink` keeps one up, and goes by the names in the
-//! contract.) Every proxy has a blocking twin.
+//! contract.) A thread that waits calls them with `icedtea_bus::block_on`.
 //!
 //! Subscribe to the change, then read `get_state`, then take each signal for what
 //! is; when the owner of the name changes, start over. What came is to be held

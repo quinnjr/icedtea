@@ -1,7 +1,7 @@
 //! A mock of BlueZ that asks about each device that is paired.
 
 use crate::support::{Mock, Reply, Stage, path};
-use zbus::zvariant::ObjectPath;
+use zbus::ObjectPath;
 
 pub const ADAPTER: &str = "org.bluez.Adapter1";
 pub const DEVICE: &str = "org.bluez.Device1";
@@ -14,7 +14,7 @@ const HEADSET: &str = "/org/bluez/hci0/dev_AA_00_00_00_00_03";
 const NAMELESS: &str = "/org/bluez/hci0/dev_AA_00_00_00_00_04";
 
 /// Call the agent that a daemon has.
-pub fn call_agent<B: serde::Serialize + zbus::zvariant::DynamicType>(
+pub fn call_agent<B: serde::Serialize + zbus::DynamicType>(
     bluez: &Stage,
     daemon: &str,
     member: &str,
@@ -54,12 +54,12 @@ pub fn bluez(address: &str) -> Mock {
                     let _ = match answer {
                         Ok(()) => {
                             bluez.set(&at, DEVICE, &[("Paired", true.into())]);
-                            bluez.conn.reply(&header, &())
+                            bluez.reply(&header, &())
                         }
-                        Err(_) => bluez.conn.reply_error(
+                        Err(_) => bluez.refuse(
                             &header,
                             "org.bluez.Error.AuthenticationRejected",
-                            &("Authentication Rejected",),
+                            "Authentication Rejected",
                         ),
                     };
                 });
@@ -91,7 +91,7 @@ pub fn bluez(address: &str) -> Mock {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     bluez.at_work.lock().unwrap().remove(&at);
-                    let _ = bluez.conn.reply(&call.header(), &());
+                    let _ = bluez.reply(&call.header(), &());
                 });
                 Reply::Hang
             }
@@ -127,6 +127,6 @@ pub fn bluez(address: &str) -> Mock {
     bluez
 }
 
-fn own(body: (zbus::zvariant::OwnedObjectPath,)) -> (ObjectPath<'static>,) {
+fn own(body: (zbus::OwnedObjectPath,)) -> (ObjectPath<'static>,) {
     (body.0.into_inner(),)
 }

@@ -8,8 +8,7 @@ use futures_util::future::join;
 use icedtea_contract::system::{
     BatteryWarning, Charge, Peripheral, PeripheralKind, PowerState, SystemError, readable,
 };
-use zbus::Connection;
-use zbus::zvariant::Value;
+use zbus::{Connection, Variant};
 
 use crate::daemon::PACE;
 use crate::fail::fail;
@@ -174,9 +173,9 @@ fn batteries(mirror: &Mirror) -> PowerState {
 /// The profiles there are, and the one that is on.
 fn profiles(mirror: &Mirror, path: &str, iface: &str) -> (Vec<String>, String) {
     let mut names = Vec::new();
-    if let Some(Value::Array(all)) = mirror.get::<&Value<'_>>(path, iface, "Profiles") {
+    if let Some(Variant::Array(all)) = mirror.get::<&Variant<'_>>(path, iface, "Profiles") {
         for profile in all.iter() {
-            let Value::Dict(profile) = profile else {
+            let Variant::Dict(profile) = profile else {
                 continue;
             };
             if let Ok(Some(name)) = profile.get::<&str, &str>(&"Profile") {
@@ -229,7 +228,7 @@ pub async fn run(conn: &Connection, door: &Door<PowerState, Command>) {
                 Err(fail(SystemError::NotFound, "there is no such profile"))
             }
             Some((service, path, iface)) => {
-                let value = Value::from(profile.as_str());
+                let value = Variant::from(profile.as_str());
                 service.set(path, iface, "ActiveProfile", value).await
             }
         };

@@ -11,9 +11,10 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 fn main() {
     let wanted = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // It can log whole messages, and there are passphrases in some. A directive
-    // would give way to a more exact one in `RUST_LOG`; this doesn't.
-    let quiet = filter_fn(|of| !of.target().starts_with("zbus") || *of.level() <= Level::WARN);
+    // zbus can log whole messages, and there are passphrases in some; and it has its
+    // sockets and its runtime from others, which log too. A directive would give way
+    // to a more exact one in `RUST_LOG`; this doesn't.
+    let quiet = filter_fn(|of| of.target().starts_with("icedtea") || *of.level() <= Level::WARN);
     let log = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_filter(wanted.and(quiet));

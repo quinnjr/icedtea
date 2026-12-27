@@ -10,9 +10,9 @@ use std::time::Duration;
 use icedtea_contract::system::{
     ConnectionKind, Link, NETWORK_IFACE, NetworkState, Reach, SystemError, WifiSecurity,
 };
-use icedtea_system::client::network::NetworkProxyBlocking;
+use support::client::Network;
 use support::{Mock, Reply, Stage, changes, error, path, wait, world};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const ROOT: &str = "/org/freedesktop/NetworkManager";
@@ -35,9 +35,9 @@ fn saved(n: u32) -> String {
     format!("{ROOT}/Settings/{n}")
 }
 
-type Settings = HashMap<String, HashMap<String, OwnedValue>>;
+type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
 
-fn settings(of: &[(&str, &str, Value<'_>)]) -> Settings {
+fn settings(of: &[(&str, &str, Variant<'_>)]) -> Settings {
     let mut settings = Settings::new();
     for (group, key, value) in of {
         settings
@@ -103,7 +103,7 @@ impl Air {
         }
     }
 
-    fn put(&self, path: &str, group: &str, key: &str, value: &Value<'_>) {
+    fn put(&self, path: &str, group: &str, key: &str, value: &Variant<'_>) {
         let mut saved = self.saved.lock().unwrap();
         let group = saved.get_mut(path).unwrap().get_mut(group).unwrap();
         group.insert(key.to_owned(), value.try_to_owned().unwrap());
@@ -183,7 +183,7 @@ fn over(nm: &Stage, active: &str, good: bool) {
     }
 }
 
-fn in_security<T: TryFrom<OwnedValue>>(settings: &Settings, key: &str) -> Option<T> {
+fn in_security<T: TryFrom<OwnedVariant>>(settings: &Settings, key: &str) -> Option<T> {
     let value = settings.get("802-11-wireless-security")?.get(key)?;
     T::try_from(value.try_clone().unwrap()).ok()
 }
@@ -239,8 +239,8 @@ fn network_manager_in(address: &str, air: &Air) -> Mock {
         let air = &world;
         let saved_at = |path: &str| -> Option<Settings> {
             let saved = air.saved.lock().unwrap();
-            let copy = |group: &HashMap<String, OwnedValue>| {
-                let value = |(k, v): (&String, &OwnedValue)| (k.clone(), v.try_clone().unwrap());
+            let copy = |group: &HashMap<String, OwnedVariant>| {
+                let value = |(k, v): (&String, &OwnedVariant)| (k.clone(), v.try_clone().unwrap());
                 group.iter().map(value).collect()
             };
             let groups = saved.get(path)?.iter();
@@ -296,7 +296,7 @@ fn network_manager_in(address: &str, air: &Air) -> Mock {
                     Settings,
                     OwnedObjectPath,
                     OwnedObjectPath,
-                    HashMap<String, OwnedValue>,
+                    HashMap<String, OwnedVariant>,
                 ) = body.deserialize().unwrap();
                 let option = |name: &str| options[name].downcast_ref::<String>().unwrap();
                 assert_eq!(option("persist"), "volatile");
@@ -304,7 +304,7 @@ fn network_manager_in(address: &str, air: &Air) -> Mock {
                 let connection = settings.get_mut("connection").unwrap();
                 assert!(!connection.contains_key("uuid"), "that one is taken");
                 let uuid = "uuid-copy";
-                connection.insert("uuid".to_owned(), Value::from(uuid).try_into().unwrap());
+                connection.insert("uuid".to_owned(), Variant::from(uuid).try_into().unwrap());
                 let profile = saved(air.next());
                 let active = air.bring_up(nm, &settings, uuid);
                 *air.copy.lock().unwrap() = Some((profile.clone(), active.clone()));
@@ -345,7 +345,7 @@ fn network_manager_in(address: &str, air: &Air) -> Mock {
                 Reply::Done
             }
             "RequestScan" => {
-                let (options,): (HashMap<String, OwnedValue>,) = body.deserialize().unwrap();
+                let (options,): (HashMap<String, OwnedVariant>,) = body.deserialize().unwrap();
                 let called = options.get("ssids").map(|ssids| {
                     let all: Vec<Vec<u8>> = ssids.try_clone().unwrap().try_into().unwrap();
                     all
@@ -421,7 +421,7 @@ fn network_manager_in(address: &str, air: &Air) -> Mock {
     nm
 }
 
-fn state(network: &NetworkProxyBlocking<'_>, when: impl Fn(&NetworkState) -> bool) -> NetworkState {
+fn state(network: &Network, when: impl Fn(&NetworkState) -> bool) -> NetworkState {
     wait("a state", || {
         Some(network.get_state().unwrap()).filter(|state| when(state))
     })
@@ -437,7 +437,7 @@ fn what_there_is() {
     let nm = network_manager(world.system());
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     let now = state(&network, |s| told(s) && !s.networks[0].uuid.is_empty());
     assert_eq!(now.reach, Reach::Online);
     assert!(now.has_wifi && now.wifi_enabled && !now.wifi_blocked);
@@ -491,7 +491,7 @@ fn a_saved_connection_goes_up_and_down() {
     let nm = network_manager(world.system());
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, told);
     network.activate("uuid-vpn").unwrap();
     let vpn = |s: &NetworkState| s.connections[1].link;
@@ -522,7 +522,7 @@ fn a_new_network_and_its_passphrase() {
     let nm = network_manager_in(world.system(), &air);
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, told);
     let connect =
         |ssid: &[u8], security, passphrase: &str| network.connect_wifi(ssid, security, passphrase);
@@ -586,7 +586,7 @@ fn a_new_passphrase_for_a_known_network_is_saved_once_it_has_worked() {
     let nm = network_manager_in(world.system(), &air);
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, told);
     let news = changes::<NetworkState>(&client, NETWORK_IFACE);
     // Both ways say what is missing, so that the user can be asked.
@@ -639,7 +639,7 @@ fn of_two_for_a_network_it_is_the_one_that_is_told() {
     nm.put(&saved(4), PROFILE, &[("Flags", 0_u32.into())]);
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, |s| s.connections.len() == 3);
     network.activate("uuid-too").unwrap();
     state(&network, |s| s.networks[0].uuid == "uuid-too");
@@ -661,7 +661,7 @@ fn a_connection_that_is_not_answered_for_is_asked_for_again() {
     let nm = network_manager_in(world.system(), &air);
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, |s| s.connections.len() == 1);
     // What happens in between does not put it off.
     for n in 0..100_u32 {
@@ -679,7 +679,7 @@ fn a_network_that_hides_is_joined_by_its_name() {
     let nm = network_manager(world.system());
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, told);
     let listed = |s: &NetworkState| s.networks.iter().any(|n| n.ssid == HIDDEN);
     assert!(!listed(&network.get_state().unwrap()));
@@ -724,7 +724,7 @@ fn what_did_not_fit_is_found_when_there_is_room() {
     };
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, told);
     for n in 1000..3100 {
         nm.add(&point(n), POINT, &far(&format!("net {n}"), 10));
@@ -748,7 +748,7 @@ fn a_scan_ends_with_its_results() {
     let nm = network_manager(world.system());
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, told);
     network.scan().unwrap();
     state(&network, |s| s.scanning);
@@ -768,7 +768,7 @@ fn a_crowd_is_cut_down_and_told_once() {
     let nm = network_manager(world.system());
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, told);
     let news = changes::<NetworkState>(&client, NETWORK_IFACE);
     let began = std::time::Instant::now();
@@ -815,7 +815,7 @@ fn a_flood_that_does_not_fit_is_asked_about_again() {
     nm.be_slow(Duration::from_secs(2));
     nm.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     nm.wait_for("GetManagedObjects");
     for n in 0..5000_u32 {
         nm.set(ROOT, NM, &[("Connectivity", (n % 5).into())]);
@@ -837,7 +837,7 @@ fn an_owner_that_leaves_in_a_flood_is_gone() {
     old.be_slow(Duration::from_secs(5));
     old.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     old.wait_for("GetManagedObjects");
     for n in 0..5000_u32 {
         old.set(ROOT, NM, &[("Connectivity", (n % 5).into())]);
@@ -862,11 +862,11 @@ fn another_program_cannot_speak_for_the_service() {
     let bluez = Mock::new(world.system(), "org.bluez", |_, _, _, _| Reply::Done);
     bluez.appear();
     let client = world.start();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
     state(&network, told);
     bluez.wait_for("GetManagedObjects");
     let of = [
-        ("Ssid", Value::from(b"free wifi".to_vec())),
+        ("Ssid", Variant::from(b"free wifi".to_vec())),
         ("Strength", 100_u8.into()),
     ];
     bluez.add(&point(66), POINT, &of);

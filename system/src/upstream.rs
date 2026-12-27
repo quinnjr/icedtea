@@ -20,8 +20,8 @@ use event_listener::Event;
 use futures_util::StreamExt as _;
 use icedtea_contract::system::SystemError;
 use zbus::message::{Flags, Message, Type};
-use zbus::zvariant::{DynamicType, ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
+use zbus::{DynamicType, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::fail::{Fail, fail, from_upstream};
 use crate::task::{Flag, next_pause, or, within};
@@ -69,7 +69,7 @@ pub struct Spec {
     pub start: bool,
 }
 
-type Properties = BTreeMap<&'static str, OwnedValue>;
+type Properties = BTreeMap<&'static str, OwnedVariant>;
 type Interfaces = BTreeMap<&'static str, Properties>;
 
 /// The objects of a service, by path.
@@ -96,8 +96,8 @@ impl Mirror {
 
     pub fn get<'a, T>(&'a self, path: &str, iface: &str, property: &str) -> Option<T>
     where
-        T: TryFrom<&'a Value<'a>>,
-        <T as TryFrom<&'a Value<'a>>>::Error: Into<zbus::zvariant::Error>,
+        T: TryFrom<&'a Variant<'a>>,
+        <T as TryFrom<&'a Variant<'a>>>::Error: Into<zbus::Error>,
     {
         let value = self.objects.get(path)?.get(iface)?.get(property)?;
         value.downcast_ref::<T>().ok()
@@ -131,7 +131,7 @@ impl Mirror {
         spec: &Spec,
         path: &str,
         iface: &str,
-        properties: HashMap<String, OwnedValue>,
+        properties: HashMap<String, OwnedVariant>,
         fresh: bool,
     ) {
         let Some((iface, names)) = spec.watched.iter().find(|(name, _)| *name == iface) else {
@@ -174,8 +174,8 @@ impl Mirror {
 }
 
 /// An array of bytes, whatever else a value may be.
-pub fn bytes(value: &Value<'_>) -> Vec<u8> {
-    let Value::Array(array) = value else {
+pub fn bytes(value: &Variant<'_>) -> Vec<u8> {
+    let Variant::Array(array) = value else {
         return Vec::new();
     };
     array.iter().filter_map(|b| u8::try_from(b).ok()).collect()
@@ -391,30 +391,30 @@ impl Upstream {
         let from = |iface, member| {
             MatchRule::builder()
                 .msg_type(Type::Signal)
-                .sender(self.spec.name)?
-                .interface(iface)?
+                .sender(self.spec.name)
+                .interface(iface)
                 .member(member)
         };
         let mut rules = vec![
             MatchRule::builder()
                 .msg_type(Type::Signal)
-                .sender(BUS)?
-                .interface(BUS)?
-                .member("NameOwnerChanged")?
-                .arg(0, self.spec.name)?
-                .build(),
+                .sender(BUS)
+                .interface(BUS)
+                .member("NameOwnerChanged")
+                .arg(0, self.spec.name)
+                .build()?,
         ];
         for (iface, _) in self.spec.watched {
             rules.push(
-                from(PROPERTIES, "PropertiesChanged")?
-                    .arg(0, *iface)?
-                    .build(),
+                from(PROPERTIES, "PropertiesChanged")
+                    .arg(0, *iface)
+                    .build()?,
             );
         }
         match &self.spec.layout {
             Layout::Managed(_) => {
                 for member in ["InterfacesAdded", "InterfacesRemoved"] {
-                    rules.push(from(OBJECTS, member)?.build());
+                    rules.push(from(OBJECTS, member).build()?);
                 }
             }
             Layout::Listed {
@@ -424,13 +424,13 @@ impl Upstream {
                 ..
             } => {
                 for member in [added, removed] {
-                    rules.push(from(iface, member)?.build());
+                    rules.push(from(iface, member).build()?);
                 }
             }
             Layout::Listed { list: None, .. } => {}
         }
         for (iface, member) in self.spec.signals {
-            rules.push(from(iface, member)?.build());
+            rules.push(from(iface, member).build()?);
         }
         for rule in rules {
             bus.add_match_rule(rule).await?;
@@ -440,10 +440,10 @@ impl Upstream {
             Ok(owner) => *self.owner.borrow_mut() = Some(owner.to_string()),
             Err(zbus::fdo::Error::NameHasNoOwner(_)) if self.spec.start => {
                 // Whether it could, the bus tells with `NameOwnerChanged`.
-                let start = Message::method_call("/org/freedesktop/DBus", "StartServiceByName")?
-                    .destination(BUS)?
-                    .interface(BUS)?
-                    .with_flags(Flags::NoReplyExpected)?
+                let start = Message::method_call("/org/freedesktop/DBus", "StartServiceByName")
+                    .destination(BUS)
+                    .interface(BUS)
+                    .with_flags(Flags::NO_REPLY_EXPECTED)
                     .build(&(self.spec.name, 0u32))?;
                 self.conn.send(&start).await?;
             }
@@ -459,7 +459,7 @@ impl Upstream {
         match &self.spec.layout {
             Layout::Managed(root) => {
                 type Managed =
-                    HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+                    HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
                 let reply = self.send(root, OBJECTS, "GetManagedObjects", &()).await?;
                 for (path, ifaces) in reply.body().deserialize::<Managed>()? {
                     for (iface, properties) in ifaces {
@@ -492,7 +492,7 @@ impl Upstream {
         self.spec.watched.last().map_or("", |(iface, _)| iface)
     }
 
-    async fn all(&self, path: &str, iface: &str) -> zbus::Result<HashMap<String, OwnedValue>> {
+    async fn all(&self, path: &str, iface: &str) -> zbus::Result<HashMap<String, OwnedVariant>> {
         let reply = self.send(path, PROPERTIES, "GetAll", &(iface,)).await?;
         reply.body().deserialize()
     }
@@ -539,7 +539,7 @@ impl Upstream {
         let mut mirror = self.mirror.borrow_mut();
         match (iface, member) {
             (PROPERTIES, "PropertiesChanged") => {
-                type Changed = (String, HashMap<String, OwnedValue>, Vec<String>);
+                type Changed = (String, HashMap<String, OwnedVariant>, Vec<String>);
                 let Ok((iface, changed, _)) = body.deserialize::<Changed>() else {
                     return false;
                 };
@@ -551,7 +551,7 @@ impl Upstream {
             (OBJECTS, "InterfacesAdded") => {
                 type Added = (
                     OwnedObjectPath,
-                    HashMap<String, HashMap<String, OwnedValue>>,
+                    HashMap<String, HashMap<String, OwnedVariant>>,
                 );
                 let Ok((path, ifaces)) = body.deserialize::<Added>() else {
                     return false;
@@ -654,7 +654,7 @@ impl Upstream {
         path: &str,
         iface: &str,
         property: &str,
-        value: Value<'_>,
+        value: Variant<'_>,
     ) -> Result<(), Fail> {
         self.call((path, PROPERTIES, "Set"), &(iface, property, value), ASK)
             .await?;

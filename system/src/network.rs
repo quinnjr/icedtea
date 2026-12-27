@@ -15,8 +15,7 @@ use icedtea_contract::system::{
     Connection as Saved, ConnectionKind, Link, MAX_SSID, NetworkState, Reach, SystemError,
     WifiNetwork, WifiSecurity, readable,
 };
-use zbus::Connection;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::daemon::PACE;
 use crate::fail::{Fail, fail};
@@ -102,7 +101,7 @@ struct Profile {
     security: WifiSecurity,
 }
 
-type Settings = HashMap<String, HashMap<String, OwnedValue>>;
+type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
 type Profiles = BTreeMap<String, Profile>;
 
 /// Read one. `None` for one that is not the user's to choose: the loopback
@@ -550,7 +549,7 @@ impl Network<'_> {
             },
             Command::SetWifi(on) => {
                 self.nm
-                    .set(ROOT, MANAGER, "WirelessEnabled", Value::from(*on))
+                    .set(ROOT, MANAGER, "WirelessEnabled", Variant::from(*on))
                     .await
             }
             // Whatever the state says: it may be about to change.
@@ -758,7 +757,7 @@ impl Network<'_> {
         type Added = (
             OwnedObjectPath,
             OwnedObjectPath,
-            HashMap<String, OwnedValue>,
+            HashMap<String, OwnedVariant>,
         );
         let (_, active, _): Added = reply.body().deserialize().map_err(|_| garbled())?;
         let saved = async {
@@ -813,7 +812,7 @@ impl Network<'_> {
         let found = within(SCAN, async {
             loop {
                 for device in &devices {
-                    let options = Dict::from([("ssids", Value::from(vec![ssid.to_vec()]))]);
+                    let options = Dict::from([("ssids", Variant::from(vec![ssid.to_vec()]))]);
                     let scan = (device.as_str(), WIRELESS, "RequestScan");
                     // It says no while it scans, and it does scan then.
                     let _ = self.nm.call(scan, &(options,), ASK).await;
@@ -846,7 +845,7 @@ impl Network<'_> {
         if let Some(mine) = self.for_this_user().await {
             connection.insert("permissions", mine);
         }
-        let mut wireless = Dict::from([("ssid", Value::from(ssid.to_vec()))]);
+        let mut wireless = Dict::from([("ssid", Variant::from(ssid.to_vec()))]);
         if hidden {
             wireless.insert("hidden", true.into());
         }
@@ -883,12 +882,12 @@ impl Network<'_> {
 
     /// Who may use a new connection, unless it is for all: this user alone, which
     /// needs no administrator.
-    async fn for_this_user(&self) -> Option<Value<'static>> {
+    async fn for_this_user(&self) -> Option<Variant<'static>> {
         if self.may_share().await {
             return None;
         }
         let user = std::env::var("USER").ok()?;
-        Some(Value::from(vec![format!("user:{user}:")]))
+        Some(Variant::from(vec![format!("user:{user}:")]))
     }
 
     /// Whether this user may save a connection for all users.
@@ -918,7 +917,7 @@ impl Network<'_> {
             .until(CONNECT, |mirror| {
                 let there = mirror.has(active, ACTIVE);
                 seen |= there;
-                if let Some(on) = mirror.get::<&Value<'_>>(active, ACTIVE, "Devices") {
+                if let Some(on) = mirror.get::<&Variant<'_>>(active, ACTIVE, "Devices") {
                     devices.extend(paths(on));
                 }
                 match mirror.get::<u32>(active, ACTIVE, "State") {
@@ -975,7 +974,7 @@ fn seen<'a>(mirror: &'a Mirror, ssid: &'a [u8]) -> impl Iterator<Item = (&'a str
         .paths(WIRELESS)
         .flat_map(|device| {
             let points: Vec<String> = mirror
-                .get::<&Value<'_>>(device, WIRELESS, "AccessPoints")
+                .get::<&Variant<'_>>(device, WIRELESS, "AccessPoints")
                 .map(paths)
                 .unwrap_or_default();
             points.into_iter().map(move |point| (device, point))
@@ -1018,7 +1017,7 @@ struct Keys<'a> {
 
 impl Keys<'_> {
     fn put(&self, settings: &mut Settings) -> Result<(), Fail> {
-        let owned = |value: &Value<'_>| value.try_to_owned().map_err(|_| garbled());
+        let owned = |value: &Variant<'_>| value.try_to_owned().map_err(|_| garbled());
         if self.hidden {
             let wireless = settings.entry("802-11-wireless".to_owned()).or_default();
             wireless.insert("hidden".to_owned(), owned(&true.into())?);
@@ -1057,13 +1056,13 @@ fn garbled() -> Fail {
 }
 
 /// An array of object paths.
-fn paths(value: &Value<'_>) -> Vec<String> {
-    let Value::Array(array) = value else {
+fn paths(value: &Variant<'_>) -> Vec<String> {
+    let Variant::Array(array) = value else {
         return Vec::new();
     };
     let mut all = BTreeSet::new();
     for path in array.iter() {
-        if let Value::ObjectPath(path) = path {
+        if let Variant::ObjectPath(path) = path {
             all.insert(path.to_string());
         }
     }

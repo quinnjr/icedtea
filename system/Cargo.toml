@@ -2,9 +2,11 @@
 name = "icedtea-system"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+icedtea-bus = { path = "../bus" }
 icedtea-contract = { path = "../contract" }
 async-channel = "2.5"
 async-io = "2.7"

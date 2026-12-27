@@ -8,13 +8,10 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::future::Future;
-use std::os::linux::net::SocketAddrExt as _;
-use std::os::unix::net::{SocketAddr, UnixStream};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
-use async_io::Async;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use icedtea_contract::system::{
@@ -22,8 +19,6 @@ use icedtea_contract::system::{
     BrightnessState, COMMAND_LASTS, NETWORK_IFACE, NetworkState, POWER_IFACE, PowerState,
     SYSTEM_BUS_NAME, SYSTEM_PATH, SystemError, WifiSecurity,
 };
-use zbus::address::Address;
-use zbus::address::transport::{Transport, UnixSocket};
 use zbus::connection::Builder;
 use zbus::message::Header;
 use zbus::{Connection, interface};
@@ -144,7 +139,7 @@ pub struct Door<T, C> {
 
 impl<T, C> Door<T, C>
 where
-    T: Bound + Clone + Default + PartialEq + zbus::zvariant::Type + serde::Serialize,
+    T: Bound + Clone + Default + PartialEq + zbus::Type + serde::Serialize,
 {
     fn new(iface: &'static str, owner: u32) -> (Self, Outside<T, C>) {
         let (sender, commands) = async_channel::bounded(MAX_COMMANDS);
@@ -621,33 +616,9 @@ impl From<zbus::Error> for ServeError {
     }
 }
 
-/// A connection to a bus, which does nothing unless its executor is run.
-///
-/// The socket is opened here, as zbus would do that on a thread of the `blocking`
-/// crate, which since 1.7 never ends and wakes up twice a second.
-pub async fn connect(address: zbus::Result<Address>) -> zbus::Result<Builder<'static>> {
-    let address = address?;
-    let stream = match address.transport() {
-        Transport::Unix(unix) => match unix.path() {
-            UnixSocket::File(path) => Some(Async::<UnixStream>::connect(path).await?.into_inner()?),
-            UnixSocket::Abstract(name) => {
-                let name = SocketAddr::from_abstract_name(name.as_encoded_bytes())?;
-                Some(UnixStream::connect_addr(&name)?)
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    let builder = match stream {
-        Some(stream) => Builder::async_io_unix_stream(stream),
-        None => Builder::address(address)?,
-    };
-    Ok(builder.internal_executor(false))
-}
-
 /// Serve on the session bus. Nothing here waits for an upstream: until one has
-/// said anything, its domain is not available. The connection does nothing
-/// unless its executor is run.
+/// said anything, its domain is not available. The calls are answered on the
+/// connection's own thread.
 pub async fn serve(owner: u32) -> Result<(Connection, Doors), ServeError> {
     let (audio, audio_side) = Door::new(AUDIO_IFACE, owner);
     let (network, network_side) = Door::new(NETWORK_IFACE, owner);
@@ -655,15 +626,13 @@ pub async fn serve(owner: u32) -> Result<(Connection, Doors), ServeError> {
     let (power, power_side) = Door::new(POWER_IFACE, owner);
     let (brightness, brightness_side) = Door::new(BRIGHTNESS_IFACE, owner);
     // `serve_at`, so that no call is lost that comes right after the name.
-    let session = connect(Address::session())
-        .await?
-        .serve_at(SYSTEM_PATH, Audio(audio_side))?
-        .serve_at(SYSTEM_PATH, Network(network_side))?
-        .serve_at(SYSTEM_PATH, Bluetooth(bluetooth_side))?
-        .serve_at(SYSTEM_PATH, Power(power_side))?
-        .serve_at(SYSTEM_PATH, Brightness(brightness_side))?
-        .build()
-        .await?;
+    let session = Builder::session()
+        .serve_at(SYSTEM_PATH, Audio(audio_side))
+        .serve_at(SYSTEM_PATH, Network(network_side))
+        .serve_at(SYSTEM_PATH, Bluetooth(bluetooth_side))
+        .serve_at(SYSTEM_PATH, Power(power_side))
+        .serve_at(SYSTEM_PATH, Brightness(brightness_side));
+    let session = icedtea_bus::build(session).await?;
     let doors = Doors {
         audio,
         network,
@@ -676,19 +645,14 @@ pub async fn serve(owner: u32) -> Result<(Connection, Doors), ServeError> {
     let _ = doors.bluetooth.session.set(session.clone());
     let _ = doors.power.session.set(session.clone());
     let _ = doors.brightness.session.set(session.clone());
-    let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
-    let claim = session.request_name_with_flags(SYSTEM_BUS_NAME, flags);
-    match or(claim, run(&session)).await {
+    let flags = zbus::fdo::RequestNameFlags::DO_NOT_QUEUE;
+    match session
+        .request_name_with_flags(SYSTEM_BUS_NAME, flags)
+        .await
+    {
         Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => Ok((session, doors)),
         Ok(_) | Err(zbus::Error::NameTaken) => Err(ServeError::NameTaken),
         Err(err) => Err(ServeError::Bus(err)),
-    }
-}
-
-/// Do a connection's own work, on this thread. Never done.
-pub async fn run<T>(conn: &Connection) -> T {
-    loop {
-        conn.executor().tick().await;
     }
 }
 
@@ -697,12 +661,12 @@ pub async fn left(session: &Connection, client: &str) {
     let gone = async {
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
-            .sender("org.freedesktop.DBus")?
-            .interface("org.freedesktop.DBus")?
-            .member("NameOwnerChanged")?
-            .arg(0, client)?
-            .arg(2, "")?
-            .build();
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .arg(0, client)
+            .arg(2, "")
+            .build()?;
         let mut watch = zbus::MessageStream::for_match_rule(rule, session, None).await?;
         // It may have been gone before the watch was on.
         let bus = zbus::fdo::DBusProxy::new(session).await?;
@@ -718,7 +682,7 @@ pub async fn left(session: &Connection, client: &str) {
 }
 
 /// The properties of a dictionary call, by name.
-pub type Dict<'a> = HashMap<&'a str, zbus::zvariant::Value<'a>>;
+pub type Dict<'a> = HashMap<&'a str, zbus::Variant<'a>>;
 
 #[cfg(test)]
 mod tests {

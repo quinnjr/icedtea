@@ -12,8 +12,7 @@ use icedtea_contract::system::{
     BLUETOOTH_IFACE, BluetoothDevice, BluetoothState, DISCOVERY_LASTS, PAIRING_ANSWER_WITHIN,
     PairingRequest, SYSTEM_PATH, SystemError, readable,
 };
-use zbus::Connection;
-use zbus::zvariant::{ObjectPath, Value};
+use zbus::{Connection, ObjectPath, Variant};
 
 use crate::daemon::PACE;
 use crate::fail::{Fail, fail};
@@ -217,10 +216,10 @@ impl Search {
         let body = msg.body();
         let over = match member {
             "PropertiesChanged" => {
-                type Changed<'a> = (&'a str, HashMap<&'a str, Value<'a>>, Vec<&'a str>);
+                type Changed<'a> = (&'a str, HashMap<&'a str, Variant<'a>>, Vec<&'a str>);
                 body.deserialize::<Changed<'_>>()
                     .is_ok_and(|(iface, new, _)| {
-                        iface == ADAPTER && new.get("Powered") == Some(&Value::Bool(false))
+                        iface == ADAPTER && new.get("Powered") == Some(&Variant::Bool(false))
                     })
             }
             "InterfacesRemoved" => body
@@ -382,7 +381,7 @@ impl Bluetooth<'_> {
         };
         let mut done = Ok(());
         for path in adapters {
-            let value = Value::from(on);
+            let value = Variant::from(on);
             // One that can't be is no reason to leave the others.
             done = done.and(self.bluez.set(&path, ADAPTER, "Powered", value).await);
         }
@@ -527,7 +526,7 @@ impl Bluetooth<'_> {
         done?;
         // So that it can connect by itself from now on, as the user expects.
         self.bluez
-            .set(&path, DEVICE, "Trusted", Value::from(true))
+            .set(&path, DEVICE, "Trusted", Variant::from(true))
             .await?;
         ask.answer(Ok(()));
         // Most connect with this. The pairing holds if this one doesn't.

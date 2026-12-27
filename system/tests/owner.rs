@@ -4,11 +4,8 @@
 mod support;
 
 use icedtea_contract::system::{SystemError, WifiSecurity};
-use icedtea_system::client::{
-    audio::AudioProxyBlocking, bluetooth::BluetoothProxyBlocking,
-    brightness::BrightnessProxyBlocking, network::NetworkProxyBlocking, power::PowerProxyBlocking,
-};
 use icedtea_system::daemon::Options;
+use support::client::{Audio, Bluetooth, Brightness, Network, Power};
 use support::{error, world};
 
 /// Mutation check: don't ask who it is.
@@ -18,11 +15,11 @@ fn another_user_can_look_and_do_nothing() {
     let mut options = Options::default();
     options.owner += 1;
     let client = support::run_here(&world, options);
-    let audio = AudioProxyBlocking::new(&client).unwrap();
-    let network = NetworkProxyBlocking::new(&client).unwrap();
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
-    let power = PowerProxyBlocking::new(&client).unwrap();
-    let brightness = BrightnessProxyBlocking::new(&client).unwrap();
+    let audio = Audio::new(&client).unwrap();
+    let network = Network::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
+    let power = Power::new(&client).unwrap();
+    let brightness = Brightness::new(&client).unwrap();
     let answers = [
         audio.set_output_volume("", 1),
         audio.set_output_mute("", true),

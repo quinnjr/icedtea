@@ -4,21 +4,23 @@
 
 #![allow(dead_code)]
 
+pub mod client;
 #[path = "../../../session/tests/support/mod.rs"]
 pub mod private_bus;
 pub mod sound;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use icedtea_bus::{Connection, MessageIterator, answered, block_on};
 use icedtea_contract::system::{SYSTEM_BUS_NAME, SYSTEM_PATH, SystemError};
-use zbus::blocking::{Connection, MessageIterator};
-use zbus::message::{Message, Type};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::message::{Header, Message, Type};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 #[allow(unused_imports)]
 pub(crate) use private_bus::{PrivateBus, SKIP_MARKER, spawn};
@@ -79,10 +81,10 @@ impl World {
     }
 
     pub fn wait_for_name(&self, client: &Connection) {
-        let bus = zbus::blocking::fdo::DBusProxy::new(client).unwrap();
+        let bus = block_on(zbus::fdo::DBusProxy::new(client.inner())).unwrap();
         wait("its name", || {
             let name = SYSTEM_BUS_NAME.try_into().unwrap();
-            bus.name_has_owner(name).unwrap().then_some(())
+            block_on(bus.name_has_owner(name)).unwrap().then_some(())
         });
     }
 
@@ -114,9 +116,7 @@ impl Drop for World {
 }
 
 pub fn connect(address: &str) -> Connection {
-    zbus::blocking::connection::Builder::address(address)
-        .and_then(|builder| builder.build())
-        .unwrap()
+    icedtea_bus::connect(zbus::connection::Builder::address(address)).unwrap()
 }
 
 /// Run the daemon in this process, on the buses of a world. For a file with one
@@ -151,7 +151,7 @@ pub fn wait<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
 /// The states that a domain publishes, from now on.
 pub fn changes<T>(client: &Connection, iface: &'static str) -> mpsc::Receiver<T>
 where
-    T: serde::de::DeserializeOwned + zbus::zvariant::Type + Send + 'static,
+    T: serde::de::DeserializeOwned + zbus::Type + Send + 'static,
 {
     signals(client, iface, "Changed")
 }
@@ -162,18 +162,16 @@ pub fn signals<T>(
     member: &'static str,
 ) -> mpsc::Receiver<T>
 where
-    T: serde::de::DeserializeOwned + zbus::zvariant::Type + Send + 'static,
+    T: serde::de::DeserializeOwned + zbus::Type + Send + 'static,
 {
     let rule = zbus::MatchRule::builder()
         .msg_type(Type::Signal)
         .path(SYSTEM_PATH)
-        .unwrap()
         .interface(iface)
-        .unwrap()
         .member(member)
-        .unwrap()
-        .build();
-    let messages = MessageIterator::for_match_rule(rule, client, Some(1024)).unwrap();
+        .build()
+        .unwrap();
+    let messages = MessageIterator::for_match_rule(rule, client, NonZeroUsize::new(1024)).unwrap();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         for message in messages.flatten() {
@@ -187,25 +185,22 @@ where
 
 /// The contract's error in a refusal.
 pub fn error<T: std::fmt::Debug>(answer: zbus::Result<T>) -> SystemError {
-    match answer {
-        Err(zbus::Error::MethodError(name, _, _)) => {
-            SystemError::from_name(&name).unwrap_or_else(|| panic!("{name}"))
-        }
-        other => panic!("{other:?}"),
-    }
+    let err = answer.expect_err("a refusal");
+    let (name, _) = answered(&err).unwrap_or_else(|| panic!("{err:?}"));
+    SystemError::from_name(&name).unwrap_or_else(|| panic!("{name}"))
 }
 
-type Properties = BTreeMap<String, OwnedValue>;
+type Properties = BTreeMap<String, OwnedVariant>;
 type Interfaces = BTreeMap<String, Properties>;
 
-pub fn properties(of: &[(&str, Value<'_>)]) -> Properties {
+pub fn properties(of: &[(&str, Variant<'_>)]) -> Properties {
     of.iter()
         .map(|(name, value)| ((*name).to_owned(), value.try_to_owned().unwrap()))
         .collect()
 }
 
-pub fn path(path: &str) -> Value<'_> {
-    Value::from(ObjectPath::try_from(path).unwrap())
+pub fn path(path: &str) -> Variant<'_> {
+    Variant::from(ObjectPath::try_from(path).unwrap())
 }
 
 /// What a mock says to a call that its tree doesn't answer.
@@ -218,7 +213,7 @@ pub enum Reply {
     /// And a dictionary with nothing in it.
     TwoAnd(String, String),
     Names(HashMap<String, String>),
-    Settings(HashMap<String, HashMap<String, OwnedValue>>),
+    Settings(HashMap<String, HashMap<String, OwnedVariant>>),
     Error(&'static str, String),
     /// Never.
     Hang,
@@ -298,12 +293,22 @@ impl Mock {
 }
 
 impl Stage {
+    pub fn reply<B>(&self, call: &Header<'_>, body: &B) -> zbus::Result<()>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+    {
+        block_on(self.conn.inner().reply(call, body))
+    }
+
+    pub fn refuse(&self, call: &Header<'_>, name: &str, text: &str) -> zbus::Result<()> {
+        block_on(self.conn.inner().reply_error(call, name, &(text,)))
+    }
+
     fn answer(&self, call: &Message, script: &Script) {
         let header = call.header();
         let path = header.path().unwrap().as_str().to_owned();
         let member = header.member().unwrap().as_str().to_owned();
         let body = call.body();
-        let conn = &self.conn;
         let sent = match member.as_str() {
             "GetManagedObjects" => {
                 let objects = self.objects.lock().unwrap();
@@ -314,64 +319,63 @@ impl Stage {
                 let slow = *self.slow.lock().unwrap();
                 if !slow.is_zero() {
                     // What it was when it was asked.
-                    let reply = Message::method_return(&header).unwrap();
-                    let reply = reply.build(&(all,)).unwrap();
-                    let conn = conn.clone();
+                    let reply = Message::method_return(&header).build(&(all,)).unwrap();
+                    let conn = self.conn.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(slow);
                         let _ = conn.send(&reply);
                     });
                     return;
                 }
-                conn.reply(&header, &(all,))
+                self.reply(&header, &(all,))
             }
             "GetAll" => {
                 let iface: String = body.deserialize().unwrap();
                 let objects = self.objects.lock().unwrap();
                 match objects.get(&path).and_then(|i| i.get(&iface)) {
-                    Some(properties) => conn.reply(&header, &(properties,)),
-                    None => conn.reply_error(
+                    Some(properties) => self.reply(&header, &(properties,)),
+                    None => self.refuse(
                         &header,
                         "org.freedesktop.DBus.Error.UnknownObject",
-                        &("no such object",),
+                        "no such object",
                     ),
                 }
             }
             "Set" => {
-                let (iface, name, value): (String, String, OwnedValue) =
+                let (iface, name, value): (String, String, OwnedVariant) =
                     body.deserialize().unwrap();
-                conn.reply(&header, &()).unwrap();
+                self.reply(&header, &()).unwrap();
                 self.set(&path, &iface, &[(&name, value.into())]);
                 return;
             }
             _ => match script(self, &path, &member, call) {
-                Reply::Done => conn.reply(&header, &()),
-                Reply::Path(path) => conn.reply(&header, &(ObjectPath::try_from(path).unwrap(),)),
+                Reply::Done => self.reply(&header, &()),
+                Reply::Path(path) => self.reply(&header, &(ObjectPath::try_from(path).unwrap(),)),
                 Reply::Paths(paths) => {
                     let paths: Vec<OwnedObjectPath> = paths
                         .iter()
                         .map(|p| p.as_str().try_into().unwrap())
                         .collect();
-                    conn.reply(&header, &(paths,))
+                    self.reply(&header, &(paths,))
                 }
-                Reply::Two(a, b) => conn.reply(
+                Reply::Two(a, b) => self.reply(
                     &header,
                     &(
                         ObjectPath::try_from(a).unwrap(),
                         ObjectPath::try_from(b).unwrap(),
                     ),
                 ),
-                Reply::TwoAnd(a, b) => conn.reply(
+                Reply::TwoAnd(a, b) => self.reply(
                     &header,
                     &(
                         ObjectPath::try_from(a).unwrap(),
                         ObjectPath::try_from(b).unwrap(),
-                        HashMap::<String, OwnedValue>::new(),
+                        HashMap::<String, OwnedVariant>::new(),
                     ),
                 ),
-                Reply::Names(names) => conn.reply(&header, &(names,)),
-                Reply::Settings(settings) => conn.reply(&header, &(settings,)),
-                Reply::Error(name, text) => conn.reply_error(&header, name, &(text,)),
+                Reply::Names(names) => self.reply(&header, &(names,)),
+                Reply::Settings(settings) => self.reply(&header, &(settings,)),
+                Reply::Error(name, text) => self.refuse(&header, name, &text),
                 Reply::Hang => return,
             },
         };
@@ -387,7 +391,7 @@ impl Stage {
         self.objects.lock().unwrap().contains_key(path)
     }
 
-    pub fn get(&self, path: &str, iface: &str, name: &str) -> Option<OwnedValue> {
+    pub fn get(&self, path: &str, iface: &str, name: &str) -> Option<OwnedVariant> {
         let objects = self.objects.lock().unwrap();
         let value = objects.get(path)?.get(iface)?.get(name)?;
         Some(value.try_clone().unwrap())
@@ -399,21 +403,21 @@ impl Stage {
     }
 
     /// Put an object there without a word.
-    pub fn put(&self, path: &str, iface: &str, of: &[(&str, Value<'_>)]) {
+    pub fn put(&self, path: &str, iface: &str, of: &[(&str, Variant<'_>)]) {
         let mut objects = self.objects.lock().unwrap();
         let ifaces = objects.entry(path.to_owned()).or_default();
         ifaces.insert(iface.to_owned(), properties(of));
     }
 
     /// Change a property without a word.
-    pub fn put_value(&self, path: &str, iface: &str, name: &str, value: Value<'_>) {
+    pub fn put_value(&self, path: &str, iface: &str, name: &str, value: Variant<'_>) {
         let mut objects = self.objects.lock().unwrap();
         let kept = objects.get_mut(path).unwrap().get_mut(iface).unwrap();
         kept.insert(name.to_owned(), value.try_to_owned().unwrap());
     }
 
     /// Give an object that is there another interface.
-    pub fn put_more(&self, path: &str, iface: &str, of: BTreeMap<String, OwnedValue>) {
+    pub fn put_more(&self, path: &str, iface: &str, of: BTreeMap<String, OwnedVariant>) {
         let mut objects = self.objects.lock().unwrap();
         objects
             .entry(path.to_owned())
@@ -422,7 +426,7 @@ impl Stage {
     }
 
     /// Put an object there and tell, as an object manager does.
-    pub fn add(&self, path: &str, iface: &str, of: &[(&str, Value<'_>)]) {
+    pub fn add(&self, path: &str, iface: &str, of: &[(&str, Variant<'_>)]) {
         self.put(path, iface, of);
         let added = BTreeMap::from([(iface.to_owned(), properties(of))]);
         let body = (ObjectPath::try_from(path).unwrap(), added);
@@ -438,12 +442,12 @@ impl Stage {
         self.manager("InterfacesRemoved", &body);
     }
 
-    fn manager<B: serde::Serialize + zbus::zvariant::DynamicType>(&self, member: &str, body: &B) {
+    fn manager<B: serde::Serialize + zbus::DynamicType>(&self, member: &str, body: &B) {
         // The subscription is not for a path.
         self.emit("/", "org.freedesktop.DBus.ObjectManager", member, body);
     }
 
-    pub fn emit<B: serde::Serialize + zbus::zvariant::DynamicType>(
+    pub fn emit<B: serde::Serialize + zbus::DynamicType>(
         &self,
         path: &str,
         iface: &str,
@@ -456,11 +460,11 @@ impl Stage {
     }
 
     /// Change properties, and tell.
-    pub fn set(&self, path: &str, iface: &str, of: &[(&str, Value<'_>)]) {
+    pub fn set(&self, path: &str, iface: &str, of: &[(&str, Variant<'_>)]) {
         let new = properties(of);
         if new
             .get("Powered")
-            .is_some_and(|on| **on == Value::Bool(false))
+            .is_some_and(|on| **on == Variant::Bool(false))
         {
             self.at_work.lock().unwrap().remove(path);
         }

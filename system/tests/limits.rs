@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use bluez::{DEVICE, KEYBOARD, bluez};
 use icedtea_contract::system::{BLUETOOTH_IFACE, PairingRequest, SystemError};
 use icedtea_system::bluetooth::Times;
-use icedtea_system::client::bluetooth::BluetoothProxyBlocking;
 use icedtea_system::daemon::Options;
+use support::client::Bluetooth;
 use support::{error, signals, wait, world};
 
 /// Mutation check: no limit for either; or a yes without an answer.
@@ -29,7 +29,7 @@ fn a_search_and_a_question_end_by_themselves() {
         ..Options::default()
     };
     let client = support::run_here(&world, options);
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
     wait("BlueZ", || {
         bluetooth.get_state().unwrap().available.then_some(())
     });

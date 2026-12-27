@@ -34,7 +34,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use zvariant::Type;
+use zbus::Type;
 
 pub const SYSTEM_BUS_NAME: &str = "org.icedtea.System";
 pub const SYSTEM_PATH: &str = "/org/icedtea/System";
@@ -531,7 +531,7 @@ mod tests {
     /// The shell and the daemon are two programs: a change here is one to both.
     #[test]
     fn wire_signatures_are_locked() {
-        let sig = |s: &zvariant::Signature| s.to_string();
+        let sig = |s: &zbus::Signature| s.to_string();
         assert_eq!(sig(AudioState::SIGNATURE), "(ba(sssubb)a(sssubb)a(usssub))");
         assert_eq!(sig(NetworkState::SIGNATURE), "(bbusbbbba(aysuusu)a(ssuu))");
         assert_eq!(sig(BluetoothState::SIGNATURE), "(bbbba(sssbbbu))");

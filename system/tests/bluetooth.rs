@@ -10,17 +10,14 @@ use bluez::{ADAPTER, DEVICE, HCI, KEYBOARD, PHONE, bluez, call_agent};
 use icedtea_contract::system::{
     BLUETOOTH_IFACE, BluetoothState, PairingKind, PairingRequest, SystemError,
 };
-use icedtea_system::client::bluetooth::BluetoothProxyBlocking;
+use support::client::Bluetooth;
 use support::{error, signals, wait, world};
-use zbus::zvariant::ObjectPath;
+use zbus::ObjectPath;
 
 const KEYBOARD_ADDRESS: &str = "AA:00:00:00:00:01";
 const PHONE_ADDRESS: &str = "AA:00:00:00:00:02";
 
-fn state(
-    bluetooth: &BluetoothProxyBlocking<'_>,
-    when: impl Fn(&BluetoothState) -> bool,
-) -> BluetoothState {
+fn state(bluetooth: &Bluetooth, when: impl Fn(&BluetoothState) -> bool) -> BluetoothState {
     wait("a state", || {
         Some(bluetooth.get_state().unwrap()).filter(|state| when(state))
     })
@@ -32,7 +29,7 @@ fn what_there_is_and_a_search() {
     let bluez = bluez(world.system());
     bluez.appear();
     let client = world.start();
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
     let now = state(&bluetooth, |s| s.available);
     assert!(now.has_adapter && now.powered && !now.discovering);
     assert_eq!(now.devices.len(), 1, "only what is paired: {now:?}");
@@ -50,7 +47,7 @@ fn what_there_is_and_a_search() {
     );
     // Another client's search, which ends when the client does.
     let other = world.client();
-    let others = BluetoothProxyBlocking::new(&other).unwrap();
+    let others = Bluetooth::new(&other).unwrap();
     others.start_discovery().unwrap();
     bluetooth.stop_discovery().unwrap();
     std::thread::sleep(Duration::from_millis(200));
@@ -81,7 +78,7 @@ fn a_search_ends_with_bluez() {
     let bluez = bluez(world.system());
     bluez.appear();
     let client = world.start();
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
     state(&bluetooth, |s| s.available);
     bluetooth.start_discovery().unwrap();
     state(&bluetooth, |s| s.discovering);
@@ -102,7 +99,7 @@ fn a_search_ends_with_the_power() {
     let bluez = bluez(world.system());
     bluez.appear();
     let client = world.start();
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
     state(&bluetooth, |s| s.available);
     bluetooth.start_discovery().unwrap();
     state(&bluetooth, |s| s.discovering);
@@ -137,15 +134,12 @@ fn a_search_that_begins_as_the_last_one_ends_is_one() {
     let bluez = bluez(world.system());
     bluez.appear();
     let client = world.start();
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
     state(&bluetooth, |s| s.available);
     bluetooth.start_discovery().unwrap();
     let call = zbus::message::Message::method_call("/org/icedtea/System", "StopDiscovery")
-        .unwrap()
         .destination("org.icedtea.System")
-        .unwrap()
         .interface(BLUETOOTH_IFACE)
-        .unwrap()
         .build(&())
         .unwrap();
     client.send(&call).unwrap();
@@ -173,7 +167,7 @@ fn there_may_be_two_adapters() {
     bluez.put(HCI1, ADAPTER, &[("Powered", true.into())]);
     bluez.appear();
     let client = world.start();
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
     state(&bluetooth, |s| s.powered);
     bluetooth.start_discovery().unwrap();
     // From now on, it would be the first.
@@ -198,12 +192,12 @@ fn a_device_is_paired_by_the_user_and_nobody_else() {
     let bluez = bluez(world.system());
     bluez.appear();
     let client = world.start();
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
     state(&bluetooth, |s| s.available);
     let asked = signals::<PairingRequest>(&client, BLUETOOTH_IFACE, "PairingRequest");
     let stranger = world.client();
     let overheard = signals::<PairingRequest>(&stranger, BLUETOOTH_IFACE, "PairingRequest");
-    let strangers = BluetoothProxyBlocking::new(&stranger).unwrap();
+    let strangers = Bluetooth::new(&stranger).unwrap();
 
     // Before anybody pairs, nobody is let in.
     let keyboard = ObjectPath::try_from(KEYBOARD).unwrap();
@@ -275,7 +269,7 @@ fn a_no_a_wrong_code_and_a_client_that_leaves_are_all_a_no() {
     let bluez = bluez(world.system());
     bluez.appear();
     let client = world.start();
-    let bluetooth = BluetoothProxyBlocking::new(&client).unwrap();
+    let bluetooth = Bluetooth::new(&client).unwrap();
     state(&bluetooth, |s| s.available);
     let asked = signals::<PairingRequest>(&client, BLUETOOTH_IFACE, "PairingRequest");
     let next = || asked.recv_timeout(support::LONG).unwrap();
@@ -315,11 +309,8 @@ fn a_no_a_wrong_code_and_a_client_that_leaves_are_all_a_no() {
     let other = world.client();
     let heard = signals::<PairingRequest>(&other, BLUETOOTH_IFACE, "PairingRequest");
     let call = zbus::message::Message::method_call("/org/icedtea/System", "Pair")
-        .unwrap()
         .destination("org.icedtea.System")
-        .unwrap()
         .interface(BLUETOOTH_IFACE)
-        .unwrap()
         .build(&(KEYBOARD_ADDRESS,))
         .unwrap();
     let agents = bluez.called("UnregisterAgent").len();

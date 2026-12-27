@@ -7,8 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use icedtea_contract::system::{BRIGHTNESS_IFACE, BrightnessState, SystemError};
-use icedtea_system::client::brightness::BrightnessProxyBlocking;
 use icedtea_system::daemon::Options;
+use support::client::Brightness;
 use support::{Mock, Reply, changes, error, wait, world};
 
 fn light(at: &Path, name: &str, kind: &str, max: u32) {
@@ -59,7 +59,7 @@ fn the_light_is_told_and_set() {
         ..Options::default()
     };
     let client = support::run_here(&world, options);
-    let brightness = BrightnessProxyBlocking::new(&client).unwrap();
+    let brightness = Brightness::new(&client).unwrap();
     // Without logind it can't be set, and so it is not shown.
     assert_eq!(brightness.get_state().unwrap(), BrightnessState::default());
     assert_eq!(
