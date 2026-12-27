@@ -460,7 +460,8 @@ pub(super) fn lay_out_surfaces<Msg: Clone + 'static>(
     let reason = std::mem::take(&mut rt.touched);
     rt.tree().lay_out(look, size, reason)?;
     if rehover(rt, look.fonts, look.icons, clipboard, look.clock) {
-        rt.tree().lay_out(look, size, true)?;
+        let reason = std::mem::take(&mut rt.touched);
+        rt.tree().lay_out(look, size, reason)?;
     }
     for popup in &mut rt.popups {
         let reason = std::mem::take(&mut popup.touched);

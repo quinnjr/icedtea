@@ -98,6 +98,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for BoxC {
         matches!(ev, Event::Key(_))
     }
 
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         // Reconciliation (Task 8 fix-round, recorded as P3-D9): matches
         // `GenericC::on_event`'s own `Event::Key` arm. `Kind::Box` (this

@@ -2591,8 +2591,8 @@ fn rehover<Msg: Clone + 'static>(
         enter(rt, new);
     }
     for (node, ev) in pending {
-        rt.touched = true;
         let path = path_to(&rt.instances, &node);
+        rt.touched |= !is_passing(rt, &path, &ev);
         let mut cx = Dispatch {
             styles: &rt.styles,
             tree: &rt.layout,
@@ -2608,6 +2608,22 @@ fn rehover<Msg: Clone + 'static>(
         rt.queue.extend(produced);
     }
     true
+}
+
+/// Whether `event` is the pointer that passes over the widgets of `path`, and the nodes of all of
+/// them say what that does.
+fn is_passing<Msg: Clone + 'static>(rt: &Runtime<Msg>, path: &[Node], event: &Event) -> bool {
+    let is_pointer = matches!(
+        event,
+        Event::PointerEnter { .. } | Event::PointerMotion { .. } | Event::PointerLeave
+    );
+    let mut widgets = path
+        .iter()
+        .filter_map(|node| instance_for(&rt.instances, node));
+    is_pointer
+        && rt.painting != Painting::All
+        && rt.grab.target().is_none()
+        && !widgets.any(|widget| widget.controller.follows_pointer())
 }
 
 /// Turn one `InputEvent` into controller events and return the messages.
@@ -3016,6 +3032,7 @@ fn route_surface<Msg: Clone + 'static>(
             Event::Key(key) if !key.pressed || key.keysym.is_modifier_key()
         );
         let path = path_to(&rt.instances, &node);
+        let is_quiet = is_quiet || is_passing(rt, &path, &ev);
         let mut cx = Dispatch {
             styles: &rt.styles,
             tree: &rt.layout,

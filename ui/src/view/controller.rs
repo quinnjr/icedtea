@@ -323,6 +323,15 @@ pub trait Controller<Msg>: std::any::Any {
         false
     }
 
+    /// Whether the pointer, as it comes, moves and goes with no button held, can have this widget
+    /// show what its nodes do not say: in what it paints, or in how large it is. If not, a
+    /// movement that leaves the nodes as they are costs no frame.
+    ///
+    /// The default is `true`, which is never wrong.
+    fn follows_pointer(&self) -> bool {
+        true
+    }
+
     /// Extra painting inside the node's own effect layer, after M2's box
     /// painting and before children. `true` if anything was drawn.
     fn paint(
@@ -812,6 +821,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
             };
             self.say(node, cx);
         }
+    }
+
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {

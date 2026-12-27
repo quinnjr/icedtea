@@ -417,7 +417,7 @@ fn a_frame_is_the_same_as_one_made_from_nothing() {
     }
 }
 
-/// What `last` costs after `steps`, in an app of five rows in a button beside a page: how many styles are
+/// What `last` costs after `steps`, in an app of five rows and an expander in a button, beside a page: how many styles are
 /// resolved, and how often the window is painted.
 fn costs(
     extra: &str,
@@ -435,7 +435,11 @@ fn costs(
         let view = |(): &()| {
             let rows = (0..5).map(|row| button(&format!("row {row}")).class("row"));
             let page = (0..20).map(|line| label(&format!("line {line}")));
-            let side = button_from(box_(Orientation::Vertical, rows)).valign(Align::Start);
+            let side = [
+                box_(Orientation::Vertical, rows),
+                expander("more", label("inside")),
+            ];
+            let side = button_from(box_(Orientation::Vertical, side)).valign(Align::Start);
             let page = box_(Orientation::Vertical, page).class("page");
             box_(Orientation::Horizontal, [side, page])
         };
@@ -486,4 +490,42 @@ fn a_pointer_that_goes_to_the_next_row_restyles_no_more_than_the_rows() {
     let (styles, paints) = costs(hover, on_the_second_row, || pointer_at(75.0));
     // Four rows, each with its label.
     assert_eq!((styles, paints), (8, 1));
+}
+
+/// A pointer that moves on what it is on already changes nothing, so nothing is made anew.
+// Mutation check: have `is_passing` say no, or a button that it follows the pointer.
+#[test]
+fn a_pointer_that_moves_within_a_row_costs_nothing() {
+    let hover = ".row:hover { background-color: #00f; }";
+    assert_eq!(costs(hover, on_the_second_row, || pointer_at(50.0)), (0, 0));
+}
+
+/// It can change what a widget draws by itself, or what is dragged.
+// Mutation check: have `is_passing` not ask the widgets, or not whether a button is held.
+#[test]
+fn a_pointer_that_moves_on_any_other_widget_or_with_a_button_held_repaints() {
+    let paints = |steps: &dyn Fn() -> Vec<ScriptStep<()>>, y| costs("", steps, || pointer_at(y)).1;
+    let settled = |first: ScriptStep<()>| {
+        let settle = (0..3).map(|_| ScriptStep::Advance(Duration::ZERO));
+        let steps = on_the_second_row().into_iter().chain([first]);
+        steps.chain(settle).collect::<Vec<_>>()
+    };
+    let press = || {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: crate::window::pointer::BTN_LEFT,
+            pressed: true,
+            serial: 0,
+            time_ms: 0,
+        })
+    };
+    assert_eq!(
+        paints(&|| settled(pointer_at(160.0)), 165.0),
+        1,
+        "an expander"
+    );
+    assert_eq!(
+        paints(&|| settled(press()), 50.0),
+        1,
+        "a button that is held"
+    );
 }
