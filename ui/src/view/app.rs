@@ -5983,6 +5983,31 @@ mod tests {
         assert!(!node.states().contains(PseudoStates::ACTIVE));
     }
 
+    /// The user went to another app and came back.
+    // Mutation check: have either event leave the ring.
+    #[test]
+    fn the_ring_goes_and_comes_with_the_keyboard() {
+        let (sheet, mut fonts, mut icons, clock, _env, root, instances) = tree();
+        let mut rt = runtime(root, instances);
+        let mut clipboard = crate::window::selection::Clipboard::offscreen();
+        let enter = InputEvent::KeyboardEnter {
+            serial: 1,
+            target: SurfaceTarget::Window,
+        };
+        for (event, shown) in [(InputEvent::KeyboardLeave, false), (enter, true)] {
+            route(
+                &mut rt,
+                &event,
+                &sheet,
+                &mut fonts,
+                &mut icons,
+                &mut clipboard,
+                &clock,
+            );
+            assert_eq!(rt.focus.focus_visible(), shown, "{event:?}");
+        }
+    }
+
     /// A link is opened by a press and a release on it, not by a release that
     /// happens to end there.
     ///
