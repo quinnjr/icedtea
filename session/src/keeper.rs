@@ -27,8 +27,8 @@ pub const RECONNECT_POLL: Duration = Duration::from_secs(1);
 /// compositor does not tell when it goes or breaks then: with the same signal it says that
 /// the desktop is off every display.
 const SHOWN_POLL: Duration = Duration::from_secs(5);
-/// How often to from then on. The compositor tells, and another compositor is asked as it
-/// comes. This is for what is lost all the same: without a lock screen nobody gets in.
+/// How often to look from then on. The compositor tells, and another compositor is asked as
+/// it comes. This is for what is lost all the same: without a lock screen nobody gets in.
 const COVERED_POLL: Duration = Duration::from_secs(60);
 /// A lock screen that lasted this long did start.
 pub(crate) const STARTED: Duration = Duration::from_secs(10);

@@ -2171,6 +2171,10 @@ fn locker_waiter(exit: &LockerExit) {
 mod model;
 
 #[cfg(test)]
+#[path = "../tests/support/alone.rs"]
+mod alone;
+
+#[cfg(test)]
 mod tests {
     use std::io;
     use std::os::fd::OwnedFd;
@@ -2179,6 +2183,7 @@ mod tests {
 
     use zbus::OwnedObjectPath;
 
+    use super::alone::is_alone;
     use super::*;
     use crate::logind::{
         INHIBIT_DELAY_MAX, INHIBIT_MARGIN, InhibitMode, LOGIND_CALL_TIMEOUT, LogindCall,
@@ -5036,6 +5041,9 @@ mod tests {
     /// being ended, the signals for that would go to whoever has its pid by then.
     #[test]
     fn a_locker_that_is_being_ended_is_not_reaped_by_the_keeper() {
+        if !is_alone("flow::tests::a_locker_that_is_being_ended_is_not_reaped_by_the_keeper") {
+            return;
+        }
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
         type End = fn(&LockFlow);
         let ends: [End; 2] = [LockFlow::on_unlock, |flow| {
