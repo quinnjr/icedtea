@@ -530,7 +530,8 @@ pub struct LayoutTree {
     /// old tree was last synced at), which would make `is_synced` wrongly
     /// report the new, never-mirrored tree as already synced.
     synced_generation: Option<(u64, u64)>,
-    env: ResolveEnv,
+    /// What each node has until it is given a style: one for all of them, as it is 14 KiB.
+    initial: Rc<ComputedStyle>,
     /// Whether the root's width is capped at the available width (see
     /// [`LayoutTree::set_root_width_capped`]). Off by default.
     root_width_capped: bool,
@@ -555,7 +556,7 @@ impl LayoutTree {
             layers: HashMap::new(),
             surface: (None, None),
             synced_generation: None,
-            env: ResolveEnv::default(),
+            initial: ComputedStyle::initial(&ResolveEnv::default()),
             root_width_capped: false,
         }
     }
@@ -627,7 +628,7 @@ impl LayoutTree {
             None => {
                 let ctx = NodeCtx {
                     node: node.clone(),
-                    style: ComputedStyle::initial(&self.env),
+                    style: Rc::clone(&self.initial),
                     container: Container::default(),
                     child: None,
                     measure: None,
@@ -1100,16 +1101,45 @@ impl LayoutTree {
         container: Container,
         env: &ResolveEnv,
     ) {
+        self.share_style(node, &Rc::new(style.clone()), container, env);
+    }
+
+    /// The same without a copy, which is 14 KiB for each node: for a caller that keeps the
+    /// style as well.
+    pub fn share_style(
+        &mut self,
+        node: &Node,
+        style: &Rc<ComputedStyle>,
+        container: Container,
+        env: &ResolveEnv,
+    ) {
         let Some(&id) = self.ids.get(&node.opaque()) else {
             tracing::debug!(node = %node.name(), "set_style on an unsynced node");
             return;
         };
         if let Some(ctx) = self.tree.get_node_context_mut(id) {
-            ctx.style = Rc::new(style.clone());
+            ctx.style = Rc::clone(style);
             ctx.container = container;
             ctx.env = *env;
         }
         self.write_taffy_style(id);
+    }
+
+    /// Let go of the styles, each of which is given anew before the next layout. While the nodes
+    /// are restyled there would be all the old ones besides the new ones.
+    pub(crate) fn drop_styles(&mut self) {
+        for &id in self.ids.values() {
+            if let Some(ctx) = self.tree.get_node_context_mut(id) {
+                ctx.style = Rc::clone(&self.initial);
+            }
+        }
+    }
+
+    /// The style `node` is laid out by.
+    #[cfg(test)]
+    pub(crate) fn style_of(&self, node: &Node) -> Option<&Rc<ComputedStyle>> {
+        let id = self.ids.get(&node.opaque())?;
+        self.tree.get_node_context(*id).map(|ctx| &ctx.style)
     }
 
     /// Set the container without re-running the cascade.

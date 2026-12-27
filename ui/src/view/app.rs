@@ -1705,6 +1705,7 @@ fn restyle_and_layout<Msg: Clone + 'static>(
     size: (u32, u32),
 ) -> Result<usize, LayoutError> {
     let now = clock.now();
+    tree.drop_styles();
     let restyled = restyle_tree(root, sheet, env, styles, anims, now);
     let mut measure = ControllerMeasure {
         instances,
@@ -3551,16 +3552,14 @@ fn write_probe_report(
         );
         return;
     };
-    let _ = writeln!(file, "frame {frame}");
-    for line in lines {
-        let _ = writeln!(file, "{line}");
-    }
+    // In one piece: a test that reads along would take a half for the whole.
+    let batch = format!("frame {frame}\n{}\n", lines.join("\n"));
     // The dedup cache is committed only once the lines are really on disk: it
     // used to be updated before the fallible open, so a report that could not
     // be opened (a directory removed under it, a full disk) silently dropped
     // that state forever — the next differing batch was compared against
     // lines nobody ever wrote.
-    if file.flush().is_ok() {
+    if file.write_all(batch.as_bytes()).is_ok() {
         last.clear();
         last.extend_from_slice(lines);
         *frame += 1;

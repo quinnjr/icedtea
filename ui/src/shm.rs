@@ -44,6 +44,22 @@ pub fn skia_rgba_to_shm_argb(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// How much of a picture is converted at a time, in bytes. Whole pixels.
+const PIECE: usize = 64 * 1024;
+
+/// Write Skia's `pixels` to the beginning of `file` as `Argb8888`.
+fn write_as_argb(file: &File, pixels: &[u8]) -> io::Result<()> {
+    let mut piece = vec![0; PIECE.min(pixels.len())];
+    let mut at = 0;
+    for part in pixels.chunks(PIECE) {
+        let piece = &mut piece[..part.len()];
+        skia_rgba_to_shm_argb(part, piece);
+        file.write_all_at(piece, at)?;
+        at += part.len() as u64;
+    }
+    Ok(())
+}
+
 /// Which [`BufferPool`] slot a `wl_buffer` belongs to.
 ///
 /// This is the `wl_buffer`'s dispatch user data, so a `wl_buffer.release`
@@ -179,7 +195,6 @@ pub struct ShmBuffer {
     buffer: wl_buffer::WlBuffer,
     width: i32,
     height: i32,
-    scratch: Vec<u8>,
 }
 
 impl ShmBuffer {
@@ -223,7 +238,6 @@ impl ShmBuffer {
             buffer,
             width,
             height,
-            scratch: vec![0u8; len],
         })
     }
 
@@ -243,14 +257,16 @@ impl ShmBuffer {
     ///
     /// Writes through the file rather than an mmap: the pool is `MAP_SHARED`
     /// on the compositor side, so a `pwrite` at offset 0 is visible there,
-    /// and this keeps the whole path in safe Rust.
+    /// and this keeps the whole path in safe Rust. It goes in pieces: a second
+    /// copy of the picture would stay with each buffer.
     ///
     /// # Errors
     ///
     /// Returns the `pwrite` error if the backing memfd cannot be written.
     pub fn upload(&mut self, surface: &Surface) -> io::Result<()> {
-        skia_rgba_to_shm_argb(surface.pixels(), &mut self.scratch);
-        self.file.write_all_at(&self.scratch, 0)
+        let len = self.width as usize * self.height as usize * 4;
+        let pixels = surface.pixels();
+        write_as_argb(&self.file, &pixels[..len.min(pixels.len())])
     }
 }
 
@@ -410,7 +426,8 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::{
-        POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS, Slot, SlotPool, pixel_rgb, skia_rgba_to_shm_argb,
+        PIECE, POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS, Slot, SlotPool, pixel_rgb,
+        skia_rgba_to_shm_argb, write_as_argb,
     };
     use skia_rs_safe::canvas::Surface;
     use skia_rs_safe::core::{Color, Rect};
@@ -454,6 +471,19 @@ mod tests {
         for pixel in dst.as_chunks::<4>().0 {
             assert_eq!(*pixel, [0xE4, 0x84, 0x35, 0xFF]);
         }
+    }
+
+    /// A picture larger than a piece is whole, and each pixel is where it belongs.
+    // Mutation checks: write each piece to the beginning; leave the last one, a short one, out.
+    #[test]
+    fn a_picture_is_written_in_pieces() {
+        let count = (PIECE * 2 + PIECE / 2) / 4;
+        let pixels: Vec<u8> = (0..count as u32).flat_map(u32::to_le_bytes).collect();
+        let mut whole = vec![0; pixels.len()];
+        skia_rgba_to_shm_argb(&pixels, &mut whole);
+        let file = tempfile::NamedTempFile::new().expect("a file");
+        write_as_argb(file.as_file(), &pixels).expect("written");
+        assert!(std::fs::read(file.path()).expect("read") == whole);
     }
 
     #[test]

@@ -161,7 +161,7 @@ pub fn restyle(
         } else {
             crate::layout::Container::default()
         };
-        tree.set_style(&node, &computed, container, env);
+        tree.share_style(&node, &computed, container, env);
         styles.insert(node_addr(&node), std::rc::Rc::clone(&computed));
         for child in node.children() {
             stack.push((child, Some(std::rc::Rc::clone(&computed))));
