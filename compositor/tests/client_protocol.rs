@@ -1510,8 +1510,8 @@ fn csd_is_negotiated_for_a_client_that_draws_its_own() {
 
 /// Task 14: a client that unmaps (attaches a null buffer and commits, not a
 /// destroy) releases focus and alt-tab candidacy exactly the way
-/// `ToplevelHandler::unmapped` now does against the model, and the row
-/// survives -- this is `Wayland::keyboard_focus`/`configure` going out to a
+/// `ToplevelHandler::unmapped` now does against the model, and is closed for
+/// all others -- this is `Wayland::keyboard_focus`/`configure` going out to a
 /// *real* second client, which a synthetic `ToplevelKey` cannot exercise.
 #[test]
 fn an_unmapping_client_releases_focus_and_alt_tab() {
@@ -1525,17 +1525,11 @@ fn an_unmapping_client_releases_focus_and_alt_tab() {
         first.wait_until(|c| c.states().contains(&4)), // 4 == activated
         "focus must return to the surviving client"
     );
+    comp.wait_event(|e| matches!(e, Event::WindowClosed(_)));
     let snap = comp.snapshot();
     assert!(
-        snap.windows.iter().any(|w| w.title == "goes"),
-        "row survives the unmap"
-    );
-
-    // Task 9: the unmap's `WindowUpdated` must carry `mapped: Some(false)`
-    // so a D-Bus subscriber can observe the transition without polling
-    // `GetState`.
-    comp.wait_event(
-        |e| matches!(e, Event::WindowUpdated { update, .. } if update.mapped == Some(false)),
+        snap.windows.iter().all(|w| w.title == "stays"),
+        "it is listed while it is hidden"
     );
 
     first.detach();
@@ -1627,6 +1621,148 @@ fn a_window_that_is_shown_again_is_on_top_and_the_last_one_used() {
     again.detach();
     for other in others {
         other.detach();
+    }
+}
+
+/// A window that is hidden is closed for all others until it is shown again, and calls for it
+/// that are late do nothing. A minimized one is in the list all along.
+// Mutation checks: leave it in the snapshot; tell of what it does meanwhile; let the calls through;
+// tell that it is open before it is where the user is.
+#[test]
+fn a_hidden_window_is_closed_for_all_others() {
+    use icedtea_compositor::dbus::DbCommand;
+
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_toplevel(&comp.socket, "again", "again");
+    let other = TestClient::map_toplevel(&comp.socket, "other", "other");
+    let listed = || -> Vec<String> {
+        let windows = comp.snapshot().windows.into_iter();
+        windows.map(|w| w.title).collect()
+    };
+    let windows = comp.snapshot().windows;
+    let id_of = |title: &str| windows.iter().find(|w| w.title == title).expect(title).id;
+    let id = id_of("again");
+    comp.send(DbCommand::Minimize(id_of("other"), true));
+    comp.send(DbCommand::Minimize(id, true));
+    comp.settle();
+    assert_eq!(listed(), ["again", "other"], "minimized");
+
+    client.pump();
+    client.unmap();
+    comp.wait_event(|e| matches!(e, Event::WindowClosed(closed) if *closed == id));
+    client.set_title("later");
+    for command in [
+        DbCommand::Focus(id),
+        DbCommand::Minimize(id, false),
+        DbCommand::Maximize(id, true),
+        DbCommand::Fullscreen(id, true),
+        DbCommand::MoveToWorkspace(id, 2),
+        DbCommand::Close(id),
+    ] {
+        comp.send(command);
+    }
+    comp.settle();
+    assert_eq!(listed(), ["other"]);
+    assert_eq!(comp.snapshot().active_workspace, 0, "nobody is taken there");
+    comp.send(DbCommand::SetWorkspace(1));
+
+    client.remap();
+    let told = comp.wait_event(|e| {
+        let is_of_it = matches!(e, Event::WindowUpdated { id: of, .. } if *of == id);
+        assert!(!is_of_it, "told of while it was hidden: {e:?}");
+        matches!(e, Event::WindowOpened(_))
+    });
+    let Event::WindowOpened(info) = told else {
+        unreachable!()
+    };
+    assert_eq!((info.id, info.title.as_str()), (id, "later"));
+    assert_eq!((info.workspace, info.minimized), (1, false));
+    assert!(!info.maximized && !info.fullscreen);
+    assert!(!client.closed(), "it was asked to close");
+    assert_eq!(listed(), ["later", "other"]);
+    client.detach();
+    other.detach();
+}
+
+/// A window that has drawn nothing yet is in no list, nor is one that starts to come back.
+// Mutation check: add it to the model as it is created.
+#[test]
+fn a_window_that_has_drawn_nothing_is_in_no_list() {
+    let comp = Compositor::spawn();
+    let mut client = TestClient::open_toplevel(&comp.socket, "slow", "slow");
+    assert!(client.wait_until(|c| c.configure_count() > 0));
+    comp.settle();
+    assert_eq!(comp.snapshot().windows, []);
+    client.map();
+    comp.settle();
+    assert_eq!(comp.snapshot().windows.len(), 1);
+    client.pump();
+    client.unmap();
+    let before = client.configure_count();
+    client.commit();
+    assert!(client.wait_until(|c| c.configure_count() > before));
+    comp.settle();
+    assert_eq!(comp.snapshot().windows, []);
+    client.map();
+    comp.settle();
+    assert_eq!(comp.snapshot().windows.len(), 1);
+    client.detach();
+}
+
+/// SUPER+Tab, held, has no step to a window that hides or goes meanwhile, and goes on from the one
+/// that has the focus then.
+// Mutation checks: leave it in the session, as it hides or as it goes; leave the step where it was.
+#[test]
+fn super_tab_goes_on_without_a_window_that_hides() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_TAB: u32 = 15;
+
+    for hides in [true, false] {
+        // The last one used first: d, c, b, a.
+        for (gone, expected) in [("c", ["d", "b", "a"]), ("b", ["a", "d", "c"])] {
+            let what = format!("{gone}, hides: {hides}");
+            let comp = Compositor::spawn();
+            let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+            let names = ["a", "b", "c", "d"];
+            let mut windows: Vec<(&str, TestClient)> = names
+                .map(|it| (it, TestClient::map_toplevel(&comp.socket, it, it)))
+                .into();
+            let focused = || -> Vec<String> {
+                let windows = comp.snapshot().windows.into_iter();
+                windows.filter(|w| w.focused).map(|w| w.title).collect()
+            };
+            vk.key_down(KEY_LEFTMETA);
+            vk.key_press(KEY_TAB);
+            vk.pump();
+            assert_eq!(focused(), ["c"], "{what}");
+            comp.settle();
+            let at = windows.iter().position(|(it, _)| *it == gone).expect(gone);
+            let (_, mut client) = windows.remove(at);
+            client.pump();
+            let hidden = if hides {
+                client.unmap();
+                Some(client)
+            } else {
+                client.detach();
+                None
+            };
+            comp.settle();
+            // It had the focus, and that is back at the one before.
+            let mut steps = expected.into_iter();
+            if gone == "c" {
+                assert_eq!(focused(), steps.next().as_slice(), "{what}");
+            }
+            for expected in steps {
+                vk.key_press(KEY_TAB);
+                vk.pump();
+                assert_eq!(focused(), [expected], "{what}");
+            }
+            vk.key_up(KEY_LEFTMETA);
+            vk.pump();
+            for client in windows.into_iter().map(|(_, it)| it).chain(hidden) {
+                client.detach();
+            }
+        }
     }
 }
 

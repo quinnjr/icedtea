@@ -1761,9 +1761,11 @@ fn nothing_configures_an_unmapped_window() {
             .reactive(true),
     );
     a.unmap();
-    comp.wait_event(
-        |e| matches!(e, Event::WindowUpdated { update, .. } if update.mapped == Some(false)),
-    );
+    // The calls for it are of no use by now. Its client's still are.
+    a.request_maximize(true);
+    a.request_fullscreen(true);
+    a.request_fullscreen(false);
+    comp.wait_event(|e| matches!(e, Event::WindowClosed(closed) if *closed == id));
     for command in [
         DbCommand::Maximize(id, true),
         DbCommand::Fullscreen(id, true),
@@ -1777,14 +1779,14 @@ fn nothing_configures_an_unmapped_window() {
         let what = format!("{command:?}");
         comp.send(command);
         comp.settle();
-        assert_eq!(comp.snapshot().windows.len(), 1, "after {what}");
+        assert_eq!(comp.snapshot().windows, [], "after {what}");
     }
     let mut locker = SessionLockClient::spawn(&comp.socket);
     locker.lock();
     assert!(locker.wait_locked(), "the session is not locked");
     locker.unlock();
     comp.settle();
-    assert_eq!(comp.snapshot().windows.len(), 1, "after an unlock");
+    assert_eq!(comp.snapshot().windows, [], "after an unlock");
     a.detach();
 }
 

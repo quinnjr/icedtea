@@ -4720,6 +4720,21 @@ impl State {
         // already out of the model by this point, so there is nothing left
         // to sync on the losing end.
         self.sync_focus_change(None);
+        self.leave_out_of_cycling(id);
+    }
+
+    /// Have an alt-tab session that is under way go on without window `id`, which is gone or
+    /// hidden: there is no step to it.
+    fn leave_out_of_cycling(&mut self, id: WindowId) {
+        let focused = self.focused_id();
+        if !self.alt_tab.is_active() || !self.alt_tab.leave_out(id, focused) {
+            return;
+        }
+        self.emit(Event::AltTabState(AltTabState {
+            active: true,
+            entries: self.alt_tab.entries().to_vec(),
+            index: self.alt_tab.index(),
+        }));
     }
 
     /// Remove the managed X11 (Xwayland) window backing surface `id`, if any.
@@ -6629,6 +6644,18 @@ impl State {
 
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
         use crate::dbus::DbCommand;
+        // A window that is hidden is closed for all others. This one was named before that was
+        // known there.
+        if let DbCommand::Focus(id)
+        | DbCommand::Close(id)
+        | DbCommand::Minimize(id, _)
+        | DbCommand::Maximize(id, _)
+        | DbCommand::Fullscreen(id, _)
+        | DbCommand::MoveToWorkspace(id, _) = cmd
+            && self.window_manager.is_hidden(id)
+        {
+            return None;
+        }
         match cmd {
             DbCommand::Focus(id) => {
                 let previous = self.focused_id();
@@ -8422,12 +8449,11 @@ impl State {
     /// size and place are still its own.
     fn open_again(&mut self, id: WindowId) {
         let previous = self.focused_id();
-        self.window_manager.set_mapped(id, true);
+        // Before the others are told of it.
         let active = self.window_manager.active_workspace();
-        let window = self.window_manager.get(id);
-        if window.is_some_and(|w| w.workspace != active) {
-            self.window_manager.set_workspace(id, active);
-        }
+        self.window_manager.set_workspace(id, active);
+        self.window_manager.set_minimized(id, false);
+        self.window_manager.set_mapped(id, true);
         self.window_manager.focus(id);
         self.show_opened(id, previous);
     }
@@ -9852,6 +9878,7 @@ impl wlr::ToplevelHandler for State {
         // matching `remove_window`.
         self.window_manager.release_focus(window);
         self.sync_focus_change(previous);
+        self.leave_out_of_cycling(window);
         self.emit_pending();
     }
 
@@ -13435,6 +13462,32 @@ mod tests {
             rx.try_recv().is_err(),
             "no session was active, nothing should be emitted"
         );
+    }
+
+    /// An alt-tab session has no step to a window that goes meanwhile, and one with no window left
+    /// ends as any other. An X11 window that is hidden goes as well.
+    // Mutation check: do not leave it out in `forget_window`.
+    #[test]
+    fn an_alt_tab_session_goes_on_without_a_window_that_is_gone() {
+        let (mut state, rx) = state_with_output(1000, 800);
+        let [a, b, c] =
+            ["a", "b", "c"].map(|it| state.window_manager.add_window(it, it, 1, DEFAULT_GEO));
+        state.apply_action("cycle:alt_tab").unwrap();
+        assert_eq!(state.focused_id(), Some(b));
+        state.forget_window(a);
+        state.apply_action("cycle:alt_tab").unwrap();
+        assert_eq!(state.focused_id(), Some(c));
+        for id in [b, c] {
+            state.forget_window(id);
+        }
+        state.apply_action("cycle:alt_tab").unwrap();
+        state.end_alt_tab();
+        let told = rx.try_iter().filter_map(|e| match e.event {
+            Event::AltTabState(told) => Some((told.active, told.entries)),
+            _ => None,
+        });
+        assert_eq!(told.last(), Some((false, vec![])));
+        assert!(!state.alt_tab.is_active());
     }
 
     /// Important #2: `saved_geometry` used to be a single map shared by
