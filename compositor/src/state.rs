@@ -2808,6 +2808,8 @@ impl State {
         let mut out_of_place = Vec::new();
         for popup in self.popup_chain(root) {
             if !self.wayland.popup_is_reactive(popup) {
+                // Its client may have moved it: that applies once it has committed it.
+                self.refresh_popup_geometry(popup);
                 if self.is_menu_out_of_place(popup) {
                     out_of_place.push(popup);
                 }
