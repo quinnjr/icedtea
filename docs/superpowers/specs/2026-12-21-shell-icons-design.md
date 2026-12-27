@@ -332,7 +332,8 @@ Layout and behaviour follow the Win10 spec; the look changes:
 - **Focus ring:** only a surface that has the keyboard shows one. An arrow with nowhere to
   go leaves it.
 - **What is open:** its button is lit (`#bar button.active`): Start, the
-  workspaces or the clipboard, one at a time. The menu goes once a popup that
+  workspaces or the clipboard, one at a time. Both popups stay on the
+  screen when its scale or size changes. The menu goes once a popup that
   was clicked is there, or has failed to open. The indicators that are on are lit
   too.
 - **Clipboard:** `edit-paste-symbolic` in place of `clip`, which it says where

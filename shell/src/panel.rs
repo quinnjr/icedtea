@@ -169,6 +169,9 @@ pub struct PanelModel {
     /// app-initiated ones included — and nothing else writes either, so the
     /// two never disagree (the hook uses it to know which popup to report).
     pub open_popover_cell: Rc<Cell<Option<PopupKey>>>,
+    /// The popup that was dismissed last, known here ahead of its
+    /// [`Msg::PopoverDismissed`]: see [`popup_hook`].
+    pub dismissed_popover: Rc<Cell<Option<PopupKey>>>,
     /// Kept behind the traits so the tests can pass mocks (spec D8). `Rc`, not
     /// `Arc`: they never cross a thread — `update` runs on the loop thread and
     /// so does `Cmd::Task`.
@@ -272,6 +275,7 @@ impl PanelModel {
             opening: Opening::default(),
             switcher: Switcher::default(),
             open_popover_cell: Rc::new(Cell::new(None)),
+            dismissed_popover: Rc::default(),
             wm,
             clip,
             bar_height: Rc::new(Cell::new(BAR_HEIGHT)),
@@ -561,6 +565,28 @@ fn both(first: Cmd<Msg>, second: Cmd<Msg>) -> Cmd<Msg> {
     }
 }
 
+/// The `App::on_popup` hook the panel installs: [`popup_message`], and `dismissed` has what was
+/// dismissed at once. The compositor refuses a popup when another app had input since the click.
+/// It is gone again then before the message that it opened is handled.
+pub fn popup_hook(
+    dismissed: Rc<Cell<Option<PopupKey>>>,
+) -> impl Fn(PopupEvent) -> Option<Msg> + 'static {
+    move |event| {
+        if let PopupEvent::Dismissed(key) = event {
+            dismissed.set(Some(key));
+        }
+        popup_message(event)
+    }
+}
+
+/// `focus`, if the popup that it is in is there.
+fn in_popover(m: &PanelModel, focus: Cmd<Msg>) -> Cmd<Msg> {
+    match m.open_popover {
+        Some(key) if m.dismissed_popover.get() != Some(key) => focus,
+        _ => Cmd::None,
+    }
+}
+
 /// What the panel does about a popup of its own.
 #[must_use]
 pub fn popup_message(event: PopupEvent) -> Option<Msg> {
@@ -580,7 +606,8 @@ fn sync_switcher(m: &mut PanelModel) -> Cmd<Msg> {
     // While it is on its way it is as large as it was asked for.
     let key = m.open_popover.filter(|_| m.popover == Opener::Workspaces);
     let resize = key.and_then(|key| Some(Cmd::ResizePopup(key, m.switcher.resized()?)));
-    both(resize.unwrap_or(Cmd::None), focus)
+    // Once it is there it gets the focus anyway: see `Msg::PopoverOpened`.
+    both(resize.unwrap_or(Cmd::None), in_popover(m, focus))
 }
 
 /// Open the workspaces' popup, or have it wait for the compositor to tell of them: a shell that
@@ -593,6 +620,15 @@ fn show_switcher(m: &mut PanelModel) -> Cmd<Msg> {
     open_popover(m, Opener::Workspaces)
 }
 
+/// Where a popup of the bar is: at its button, and moved back onto the screen when that gets
+/// smaller, as at a larger scale. (A menu stays where it is under the pointer.)
+fn on_screen(anchor: Rect, size: (u32, u32)) -> Positioner {
+    Positioner {
+        reactive: true,
+        ..Positioner::menu(anchor, size)
+    }
+}
+
 /// Open the workspaces' popup with what is known.
 fn open_switcher(m: &mut PanelModel) -> Cmd<Msg> {
     let bar = (m.bar_width, m.bar_height.get());
@@ -602,7 +638,7 @@ fn open_switcher(m: &mut PanelModel) -> Cmd<Msg> {
     let anchor = rect.unwrap_or_else(|| Rect::new(60.0, 0.0, 1.0, BAR_HEIGHT as f32));
     Cmd::OpenPopup {
         anchor: PopupAnchorPoint::Rect(anchor),
-        positioner: Positioner::menu(anchor, size),
+        positioner: on_screen(anchor, size),
         view,
     }
 }
@@ -633,7 +669,7 @@ fn open_clipboard(m: &mut PanelModel) -> Cmd<Msg> {
     let query = m.clip_query_cell.clone();
     Cmd::OpenPopup {
         anchor: PopupAnchorPoint::Rect(anchor),
-        positioner: Positioner::menu(anchor, POPOVER_SIZE),
+        positioner: on_screen(anchor, POPOVER_SIZE),
         view: Rc::new(move || popover_rows(&history.borrow(), &query.borrow())),
     }
 }
@@ -841,9 +877,10 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             match m.popover {
                 Opener::Workspaces => {
                     let resize = sync_switcher(m);
-                    both(resize, Cmd::FocusId(m.switcher.first_focus()))
+                    let focus = Cmd::FocusId(m.switcher.first_focus());
+                    both(resize, in_popover(m, focus))
                 }
-                _ => Cmd::FocusId(CLIP_SEARCH.to_owned()),
+                _ => in_popover(m, Cmd::FocusId(CLIP_SEARCH.to_owned())),
             }
         }
         Msg::PopoverFailed => {
@@ -2792,6 +2829,52 @@ mod tests {
         assert!(is_active(&m, "workspaces") && !is_active(&m, "clip"));
         let _ = update(&mut m, opened(3));
         assert_eq!(m.open_popover, Some(PopupKey::from_raw(3)));
+    }
+
+    /// Nothing is asked to have the focus in a popup that has yet to come, or that is gone.
+    // Mutation check: ask as it opens, whatever became of it; ask before it is there; have the
+    // hook not say what was dismissed.
+    #[test]
+    fn the_focus_goes_to_a_popup_that_is_there() {
+        fn focused(cmd: &Cmd<Msg>) -> Vec<&str> {
+            match cmd {
+                Cmd::Batch(all) => all.iter().flat_map(focused).collect(),
+                Cmd::FocusId(id) => vec![id],
+                _ => Vec::new(),
+            }
+        }
+        let one = |id| {
+            let name = String::new();
+            let list = CompositorUpdate::WorkspaceList(vec![WorkspaceInfo { id, name }]);
+            Msg::Compositor(Arc::new(list))
+        };
+        for (click, first) in [
+            (Msg::ClipButtonClicked, CLIP_SEARCH),
+            (Msg::WorkspacesClicked, "ws_7"),
+        ] {
+            for is_refused in [false, true] {
+                let (mut m, _, _) = asking();
+                let hook = popup_hook(Rc::clone(&m.dismissed_popover));
+                let _ = update(&mut m, click.clone());
+                if first != CLIP_SEARCH {
+                    let _ = update(&mut m, Msg::SwitcherDue(1));
+                }
+                // The one that would have the focus goes, before it does.
+                let _ = update(&mut m, one(7));
+                let _ = m.switcher.paused();
+                assert!(focused(&update(&mut m, Msg::SwitcherStale)).is_empty());
+                let key = PopupKey::from_raw(3);
+                let opened = hook(PopupEvent::Opened(key)).expect("told");
+                let gone = is_refused.then(|| hook(PopupEvent::Dismissed(key)));
+                let cmd = update(&mut m, opened);
+                let want: &[&str] = if is_refused { &[] } else { &[first] };
+                assert_eq!(focused(&cmd), want, "refused: {is_refused}");
+                if let Some(gone) = gone {
+                    let _ = update(&mut m, gone.expect("told"));
+                    assert_eq!(m.open_popover, None);
+                }
+            }
+        }
     }
 
     /// The workspaces still wait for their layout as the popup before them does not open.

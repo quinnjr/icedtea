@@ -379,6 +379,7 @@ impl Panel {
             let clip_rect = model.clip_rect.clone();
             let workspaces_rect = model.switcher.button.clone();
             let open_popover = model.open_popover_cell.clone();
+            let dismissed = model.dismissed_popover.clone();
             let bar_width = model.bar_width;
             let bar_height = model.bar_height.clone();
             // The popover's own probe lines go beside the probe report (which
@@ -392,7 +393,7 @@ impl Panel {
             };
             let _ = App::new(model, update, panel::view)
                 .with_inbox(inbox)
-                .on_popup(panel::popup_message)
+                .on_popup(panel::popup_hook(dismissed))
                 .on_frame(panel::frame_hook(
                     clip_rect,
                     workspaces_rect,

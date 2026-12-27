@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use icedtea_contract::WorkspaceInfo;
-use icedtea_harness::{TestClient, VirtualKeyboardClient};
+use icedtea_harness::{OutputChange, OutputManagerClient, TestClient, VirtualKeyboardClient};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::panel::{self, Msg};
 use icedtea_shell::taskbar::CompositorUpdate;
@@ -1008,4 +1008,34 @@ fn an_idle_panel_stops_committing() {
             "an idle {theme:?} panel committed again"
         );
     }
+}
+
+/// The screen has less room at a larger scale: what is open at its edge moves back onto it.
+// Mutation check: have it placed as a menu is.
+#[test]
+fn the_open_clipboard_stays_on_the_screen_at_a_larger_scale() {
+    let mut panel = Panel::spawn_scaled(Theme::Dark, 1.25);
+    panel.open_clipboard("clip_search");
+    let half = f64::from(panel::POPOVER_SIZE.0) / 2.0;
+    let right = |lines: &[String]| {
+        let line = lines
+            .iter()
+            .rev()
+            .find(|l| l.starts_with("popup clip_search "));
+        let x = line.and_then(|l| l.split_whitespace().nth(2)?.parse::<f64>().ok());
+        x.map(|x| x + half)
+    };
+    let width = f64::from(panel.output().0);
+    panel.wait_until(
+        |lines| right(lines).is_some_and(|x| (x - width).abs() <= 1.0),
+        "it is at the edge",
+    );
+    let socket = &panel.compositor.socket;
+    let output = OutputManagerClient::outputs(socket).remove(0);
+    OutputManagerClient::apply(socket, &output.name, OutputChange::Scale(1.5));
+    let width = (width * 1.25 / 1.5).floor();
+    panel.wait_until(
+        |lines| right(lines).is_some_and(|x| (x - width).abs() <= 1.0),
+        "it is at the edge that there is now",
+    );
 }
