@@ -4502,6 +4502,54 @@ mod tests {
         );
     }
 
+    /// A buffer that comes back is given all that has changed since it was written, and that is
+    /// more than what the paint is for that takes it.
+    // Mutation check: have a buffer lack only what the last frame has changed.
+    #[test]
+    fn a_buffer_coming_back_is_given_what_was_painted_without_it() {
+        use crate::damage::Damage;
+        let (_compositor, mut window) = live_window();
+        let part = |index: usize| {
+            let mut damage = Damage::default();
+            let (x, y) = (index % 8 * 8, index / 8 * 8);
+            damage.add_rect(
+                crate::layout::Rect::new(x as f32, y as f32, 5.0, 5.0),
+                (64, 48),
+            );
+            damage
+        };
+        let paint = |window: &mut super::Window, damage: &Damage, shade: u8| {
+            let fill = |surface: &mut skia_rs_safe::canvas::Surface, damage: &Damage| {
+                let size = (surface.width(), surface.height());
+                for part in damage.parts(size) {
+                    for y in part.top..part.bottom {
+                        surface.pixels_mut()[part.row(y, size.0)].fill(shade);
+                    }
+                }
+            };
+            window.paint_damage_with(damage, fill).expect("paint")
+        };
+        // Without a pump in between no buffer comes back. The first of them has least of it.
+        let mut count = 0;
+        while paint(&mut window, &part(count), 100 + count as u8) {
+            count += 1;
+            assert!(count <= crate::shm::POOL_MAX_BUFFERS, "never held");
+        }
+        assert!(count > 1, "there is only one");
+        let mut owed = part(count);
+        for more in 1..=count {
+            owed.add(&part(count + more));
+            while !paint(&mut window, &owed, 200 + more as u8) {
+                wait_for_repaint_due(&mut window, "one more");
+            }
+            owed = Damage::default();
+            let (picture, buffer) = window.painted(None).expect("it was painted");
+            let mut want = vec![0; picture.pixels().len()];
+            crate::shm::skia_rgba_to_shm_argb(picture.pixels(), &mut want);
+            assert!(buffer.expect("its memory") == want, "at paint {more}");
+        }
+    }
+
     // A popup cannot be painted before its first configure, and no event says
     // that it has come.
     // Mutation check: leave `repaint_due` alone in the `xdg_surface` dispatch.
