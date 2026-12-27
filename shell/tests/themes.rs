@@ -338,13 +338,13 @@ fn the_buttons_of_other_title_bars_are_set_once() {
         }
     };
     start(ColorScheme::Dark);
-    home.wait_for("button-layout", "':maximize,close'");
+    home.wait_for("button-layout", "':minimize,maximize,close'");
     let kept = std::fs::read_to_string(home.at(".local/state/icedtea/gsettings"));
     let kept = kept.expect("it is kept");
-    let wanted = format!("button-layout\t{usual}\t':maximize,close'\n");
+    let wanted = format!("button-layout\t{usual}\t':minimize,maximize,close'\n");
     assert_eq!(kept, wanted);
     let asked = std::fs::read_to_string(home.at("bin/gsettings.asked")).expect("it was asked");
-    let set = "set org.gnome.desktop.wm.preferences button-layout ':maximize,close'";
+    let set = "set org.gnome.desktop.wm.preferences button-layout ':minimize,maximize,close'";
     assert!(asked.lines().any(|line| line == set), "{asked}");
 
     start(ColorScheme::Light);
@@ -357,8 +357,8 @@ fn the_buttons_of_other_title_bars_are_set_once() {
     let file = home.at(".local/state/icedtea/gsettings");
     write(
         &file,
-        &format!("button-layout\t\t':maximize,close'\t{usual}\n"),
+        &format!("button-layout\t\t':minimize,maximize,close'\t{usual}\n"),
     );
     start(ColorScheme::Light);
-    home.wait_for("button-layout", "':maximize,close'");
+    home.wait_for("button-layout", "':minimize,maximize,close'");
 }

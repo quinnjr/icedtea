@@ -160,6 +160,11 @@ pub fn run() -> wlr::Result<()> {
     if let Err(err) = runtime.create_xdg_decoration_manager(&display) {
         tracing::error!(%err, "xdg-decoration negotiation is unavailable");
     }
+    // The same for GTK, which knows no other.
+    let ours = wlr::ServerDecorationMode::ServerSide;
+    if let Err(err) = runtime.create_server_decoration_manager(&display, ours) {
+        tracing::error!(%err, "GTK programs draw their own title bars");
+    }
     // Same non-fatal tone as the decoration manager just above: without
     // this global, panels/bars simply cannot bind `zwlr_layer_shell_v1` and
     // the desktop runs with no shell chrome, which is degraded, not dead.

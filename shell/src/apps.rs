@@ -275,11 +275,10 @@ fn keep_gsettings(told: &Receiver<Told>) {
 const SCHEMA: &str = "org.gnome.desktop.interface";
 const THEME: &str = "gtk-theme";
 /// Which buttons a program has that draws its own title bar: by itself no more than one to close.
-/// As in our own they are on the right. One to minimize would do nothing: the compositor does not
-/// hear of it.
+/// As in our own they are on the right.
 const BUTTONS: &str = "button-layout";
 const USUAL_BUTTONS: &str = "'appmenu:close'";
-const OUR_BUTTONS: &str = "':maximize,close'";
+const OUR_BUTTONS: &str = "':minimize,maximize,close'";
 
 /// Where `key` is.
 fn schema_of(key: &str) -> &'static str {

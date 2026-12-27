@@ -295,8 +295,8 @@ fn a_client_is_told_what_its_buttons_can_do() {
     let mut desk = Desk::new();
     let mut client = desk.map_own("own", 0);
     client.pump();
-    // To maximize and to fill the screen; neither a menu nor to minimize.
-    assert_eq!(client.wm_capabilities(), Some(&[2, 3][..]));
+    // All but a menu.
+    assert_eq!(client.wm_capabilities(), Some(&[2, 3, 4][..]));
     client.detach();
 }
 
@@ -398,5 +398,52 @@ fn a_window_that_comes_back_leaves_its_title_bar_to_us() {
     client.unmap();
     client.remap();
     assert!(desk.has_own_bar(&mut client, "a.app"), "it said so");
+    client.detach();
+}
+
+/// GTK knows the KDE protocol alone. Where a client speaks both, xdg-decoration counts.
+// Mutation checks: do not hear of it; let it win over xdg-decoration; do not go by it again once
+// that is gone.
+#[test]
+fn a_gtk_window_leaves_its_title_bar_to_us() {
+    const CLIENT: u32 = 1;
+    const SERVER: u32 = 2;
+    let mut desk = Desk::new();
+    let mut client = desk.map_own("own", 0);
+    assert!(desk.has_own_bar(&mut client, "own"), "control");
+    let kde = client.open_kde_decoration();
+    assert!(!desk.has_own_bar(&mut client, "own"), "the default");
+    for (mode, is_own) in [(CLIENT, true), (SERVER, false)] {
+        kde.request_mode(mode);
+        client.pump();
+        assert_eq!(desk.has_own_bar(&mut client, "own"), is_own, "{mode}");
+    }
+    kde.release();
+    client.pump();
+    assert!(desk.has_own_bar(&mut client, "own"), "it said no more");
+
+    let mut both = desk.map("both");
+    let kde = both.open_kde_decoration();
+    kde.request_mode(CLIENT);
+    both.pump();
+    assert!(!desk.has_own_bar(&mut both, "both"));
+    both.drop_decoration();
+    assert!(desk.has_own_bar(&mut both, "both"), "by the other one");
+    for client in [client, both] {
+        client.detach();
+    }
+}
+
+/// The button to minimize in a client's own title bar does so.
+#[test]
+fn a_client_minimizes_itself() {
+    let mut desk = Desk::new();
+    let mut client = desk.map_own("own", 0);
+    client.request_minimize();
+    desk.settle();
+    assert!(desk.window("own").minimized);
+    let id = desk.id("own");
+    desk.send(DbCommand::Focus(id));
+    assert!(!desk.window("own").minimized);
     client.detach();
 }

@@ -1256,7 +1256,7 @@ pub struct State {
     /// Whether each client that speaks of its title bar sees to it itself. It says so before its
     /// initial commit, when there is no window yet, and need not say it again to map once more.
     ///
-    /// An entry goes with the object by which it speaks (`note_lost_decoration`) or its toplevel
+    /// An entry goes with the object by which it speaks (`decoration_destroyed`) or its toplevel
     /// (`forget_toplevel`).
     own_bars: HashMap<crate::wayland::ToplevelKey, bool>,
     /// The toplevels between their initial commit and their mapping, with what
@@ -4773,9 +4773,9 @@ impl State {
             (PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1)
         };
         // Decorations are decided the same way `sync_window_to_scene` will for
-        // this window (a fresh row has no client-decoration request yet, and a
-        // just-mapped window is not fullscreen).
-        let ssd = crate::decoration::has_ssd(false, false);
+        // this window (a just-mapped window is not fullscreen).
+        let has_own_bar = !surface.decorations().title;
+        let ssd = crate::decoration::has_ssd(has_own_bar, false);
         let content = Rectangle {
             x: 0,
             y: 0,
@@ -4791,6 +4791,7 @@ impl State {
             .add_window(&app_id, &title, pid, geometry);
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
+        self.window_manager.set_has_own_bar(window_id, has_own_bar);
         self.raise(window_id);
         self.keep_back_behind_lock(window_id, previous);
         self.sync_window_to_scene(window_id);
@@ -8430,16 +8431,25 @@ impl State {
     }
 
     /// Whether the client of a toplevel, mapped or not, sees to the title bar. That is so also
-    /// where it says nothing: one that knows of others' title bars asks for them.
+    /// where it says nothing: one that knows of others' title bars asks for them. One that speaks
+    /// both protocols goes by xdg-decoration, where it does as it is told.
     fn has_own_bar(&self, key: crate::wayland::ToplevelKey) -> bool {
-        self.own_bars.get(&key).copied().unwrap_or(true)
+        let said = self.own_bars.get(&key).copied();
+        said.unwrap_or_else(|| !self.wayland.has_our_bar_by_kde(key))
     }
 
-    /// Whether the client sees to the title bar of `key` from now on.
-    fn set_has_own_bar(&mut self, key: crate::wayland::ToplevelKey, has_own_bar: bool) {
-        self.own_bars.insert(key, has_own_bar);
+    /// The client of `key` has said something of its title bar, or no longer does.
+    fn bar_may_have_changed(&mut self, key: crate::wayland::ToplevelKey) {
+        // Its first frame has a title bar over it, or none, by this.
+        if let Some(opening) = self.opening.get(&key) {
+            self.stage_opening_size(key, opening);
+        }
+        // The band may have to appear or vanish, and the client's content rect changes with it.
         if let Some(window) = self.wayland.window_for(key) {
-            self.window_manager.set_has_own_bar(window, has_own_bar);
+            self.window_manager
+                .set_has_own_bar(window, self.has_own_bar(key));
+            self.sync_window_to_scene(window);
+            self.emit_pending();
         }
     }
 
@@ -8452,27 +8462,6 @@ impl State {
             wlr::DecorationMode::ServerSide
         };
         self.wayland.set_decoration_mode(key, mode);
-    }
-
-    /// Have a client that is to map get our title bar if it has the object to speak of one and
-    /// never did: it leaves that to us. Nobody tells of that.
-    fn note_open_decoration(&mut self, key: crate::wayland::ToplevelKey) {
-        if !self.own_bars.contains_key(&key) && self.wayland.has_decoration(key) {
-            self.set_has_own_bar(key, false);
-        }
-    }
-
-    /// Take the title bar from a client that no longer wants to talk about it, as Qt does for a
-    /// window that becomes frameless. Nobody tells of that. Returns whether it had ours.
-    fn note_lost_decoration(&mut self, key: crate::wayland::ToplevelKey) -> bool {
-        if !self.own_bars.contains_key(&key) || self.wayland.has_decoration(key) {
-            return false;
-        }
-        let had_ours = !self.has_own_bar(key);
-        self.set_has_own_bar(key, true);
-        // What it says from here on is the first word again.
-        self.own_bars.remove(&key);
-        had_ours
     }
 
     /// Stage the size and state `toplevel` will have once `mapped` has run, so
@@ -9716,12 +9705,11 @@ impl wlr::ToplevelHandler for State {
         // xdg-shell requires a configure here; `stage_opening` has what is in
         // it.
         let key = crate::wayland::ToplevelKey::new(toplevel.id());
-        self.note_open_decoration(key);
-        self.note_lost_decoration(key);
         self.answer_decoration(key);
         if let Some(runtime) = self.wayland.runtime() {
-            // What a client can ask for in its own title bar. Of the rest we do not hear.
-            let can = wlr::WmCapabilities::MAXIMIZE | wlr::WmCapabilities::FULLSCREEN;
+            // What a client can ask for in its own title bar. A window menu we have not.
+            use wlr::WmCapabilities as Can;
+            let can = Can::MAXIMIZE | Can::FULLSCREEN | Can::MINIMIZE;
             runtime.set_toplevel_wm_capabilities(toplevel.id(), can);
         }
         self.stage_opening(toplevel);
@@ -9731,8 +9719,6 @@ impl wlr::ToplevelHandler for State {
         let id = toplevel.id();
         let key = crate::wayland::ToplevelKey::new(id);
         self.opening.remove(&key);
-        self.note_open_decoration(key);
-        self.note_lost_decoration(key);
         if let Some(window_id) = self.wayland.window_for(key) {
             // Remapped after an unmap: the model row survived, so this is a
             // visibility change rather than a new window. Task 14: the
@@ -9922,10 +9908,6 @@ impl wlr::ToplevelHandler for State {
             return;
         };
         self.note_size_limits(window_id, toplevel.state());
-        if self.note_lost_decoration(key) {
-            self.sync_window_to_scene(window_id);
-            self.emit_pending();
-        }
         if toplevel.configure_pending() {
             return;
         }
@@ -9959,20 +9941,43 @@ impl wlr::ToplevelHandler for State {
         preference: Option<wlr::DecorationMode>,
     ) {
         let key = crate::wayland::ToplevelKey::new(id);
-        let window = self.wayland.window_for(key);
-        self.set_has_own_bar(key, preference == Some(wlr::DecorationMode::ClientSide));
+        let has_own_bar = preference == Some(wlr::DecorationMode::ClientSide);
+        self.own_bars.insert(key, has_own_bar);
         self.answer_decoration(key);
-        // Its first frame has a title bar over it, or none, by this answer.
-        if let Some(opening) = self.opening.get(&key) {
-            self.stage_opening_size(key, opening);
-        }
+        self.bar_may_have_changed(key);
+    }
 
-        // The band may have to appear or vanish, and the client's content
-        // rect changes with it. A window that isn't in the model yet has
-        // nothing to sync -- its first sync comes with `mapped`.
-        if let Some(window) = window {
-            self.sync_window_to_scene(window);
-            self.emit_pending();
+    /// It leaves the title bar to us until it says otherwise.
+    fn decoration_created(&mut self, id: wlr::ToplevelId) {
+        let key = crate::wayland::ToplevelKey::new(id);
+        self.own_bars.insert(key, false);
+        self.bar_may_have_changed(key);
+    }
+
+    /// As Qt does for a window that becomes frameless.
+    fn decoration_destroyed(&mut self, id: wlr::ToplevelId) {
+        let key = crate::wayland::ToplevelKey::new(id);
+        self.own_bars.remove(&key);
+        self.bar_may_have_changed(key);
+    }
+
+    fn server_decoration_changed(
+        &mut self,
+        id: wlr::ToplevelId,
+        _: Option<wlr::ServerDecorationMode>,
+    ) {
+        self.bar_may_have_changed(crate::wayland::ToplevelKey::new(id));
+    }
+
+    fn request_minimize(&mut self, id: wlr::ToplevelId) {
+        let key = crate::wayland::ToplevelKey::new(id);
+        // It hands the focus to another window.
+        if let Some(window) = self
+            .wayland
+            .window_for(key)
+            .filter(|_| !self.session_locked)
+        {
+            self.set_minimized_and_reconcile(window, true);
         }
     }
 
@@ -10399,6 +10404,18 @@ impl wlr::ToplevelHandler for State {
         };
         let title = surface.title().unwrap_or_default();
         if self.window_manager.set_title(window_id, title).is_some() {
+            self.sync_window_to_scene(window_id);
+            self.emit_pending();
+        }
+    }
+
+    fn xwayland_decorations_changed(&mut self, surface: &wlr::XwaylandSurface<'_>) {
+        let Some(&window_id) = self.xwayland_windows.get(&surface.id()) else {
+            return;
+        };
+        let has_own_bar = !surface.decorations().title;
+        let changed = self.window_manager.set_has_own_bar(window_id, has_own_bar);
+        if changed.is_some() {
             self.sync_window_to_scene(window_id);
             self.emit_pending();
         }
