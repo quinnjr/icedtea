@@ -5,6 +5,7 @@
 
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ const BROKEN: LockScreen = LockScreen::Locked(LockScreenState::Broken);
 struct FakeWm {
     screen: Mutex<LockScreen>,
     display: Mutex<String>,
+    /// Whether a display still shows the desktop.
+    is_open: AtomicBool,
     /// How long it takes to answer.
     delay: Mutex<Duration>,
     /// How often it was locked, if it tells.
@@ -39,7 +42,7 @@ impl FakeWm {
 
 impl WmClient for FakeWm {
     fn is_locked(&self) -> bool {
-        self.lock_state() == LockState::Locked
+        !self.is_open.load(Ordering::SeqCst) && self.lock_state() == LockState::Locked
     }
 
     fn lock_state(&self) -> LockState {
@@ -96,6 +99,7 @@ impl Session {
         let wm = Arc::new(FakeWm {
             screen: Mutex::new(screen),
             display: Mutex::new("wayland-1".to_string()),
+            is_open: AtomicBool::default(),
             delay: Mutex::default(),
             count: Mutex::default(),
             locker_display: Mutex::default(),
@@ -280,6 +284,25 @@ fn a_restarted_session_daemon_starts_a_locker_unless_there_is_one() {
     session.wm.set(LOCKED);
     session.flow.on_session_lock_changed(true);
     session.wait_for_lockers(1);
+}
+
+/// The compositor does not tell that a lock screen went before every display has shown the lock.
+// Mutation checks: take it for told; look as often once it is told.
+#[test]
+fn a_lock_screen_is_looked_after_while_a_display_shows_the_desktop() {
+    let told = Session::new(SHOWN, "exec sleep 60");
+    let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
+    session.wm.is_open.store(true, Ordering::SeqCst);
+    session.wm.set(SHOWN);
+    session.flow.on_session_lock_changed(true);
+    std::thread::sleep(Duration::from_millis(500));
+    for session in [&told, &session] {
+        assert_eq!(session.lockers().len(), 0);
+        session.wm.set(LOCKED);
+    }
+    session.wait_for_lockers(1);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(told.lockers().len(), 0);
 }
 
 #[test]

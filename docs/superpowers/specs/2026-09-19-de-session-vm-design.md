@@ -172,8 +172,9 @@ two questions with one owner each. The compositor alone knows both, and answers
 with `LockScreen()`; everyone else asks it, each time, and remembers nothing.
 `SessionLockChanged(true)` says that it is time to ask: when the session is locked,
 when its lock screen is declared broken, when it has been gone for a second, and when
-none works 4 s later. So a lock screen that is up is not asked about, but once a minute
-in case a signal was lost.
+none works 4 s later. It also says that the desktop is off every display, so none is sent
+before that. Until then (`IsLocked`) the daemon asks about a lock screen that is up every
+5 s, and from then on once a minute, in case a signal was lost.
 
 | State | Is it when | Decided by | What happens |
 |---|---|---|---|

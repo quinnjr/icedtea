@@ -23,10 +23,13 @@ use crate::world;
 
 /// How often to look for a compositor that is being restarted.
 pub const RECONNECT_POLL: Duration = Duration::from_secs(1);
-/// How often to look after a lock screen. The compositor tells when it goes or breaks, and
-/// another compositor is asked as it comes. This is for what is lost all the same: without a
-/// lock screen nobody gets in.
-const SHOWN_POLL: Duration = Duration::from_secs(60);
+/// How often to look after a lock screen while a display may still show the desktop. The
+/// compositor does not tell when it goes or breaks then: with the same signal it says that
+/// the desktop is off every display.
+const SHOWN_POLL: Duration = Duration::from_secs(5);
+/// How often to from then on. The compositor tells, and another compositor is asked as it
+/// comes. This is for what is lost all the same: without a lock screen nobody gets in.
+const COVERED_POLL: Duration = Duration::from_secs(60);
 /// A lock screen that lasted this long did start.
 pub(crate) const STARTED: Duration = Duration::from_secs(10);
 /// A locker that ended sooner has failed. Later the user may have ended it, who came
@@ -329,6 +332,8 @@ pub struct Keeper {
     /// Whether the state matters while the compositor cannot be asked: it was
     /// locked when last seen, or was not seen yet.
     may_be_locked: bool,
+    /// See [`Self::covers`].
+    is_covered: bool,
     /// The `locker_command` that `attempts` are of.
     locker: Option<String>,
     /// How many more attempts there are to lock a session that is not, one of which is
@@ -373,6 +378,7 @@ impl Default for Keeper {
     fn default() -> Self {
         Self {
             may_be_locked: true,
+            is_covered: false,
             locker: None,
             attempts: 0,
             request: 0,
@@ -609,6 +615,12 @@ impl Keeper {
         Next::Spawn
     }
 
+    /// Whether the desktop is off every display, as the compositor said after the screen that
+    /// [`Self::next`] is to go by.
+    pub fn covers(&mut self, is_covered: bool) {
+        self.is_covered = is_covered;
+    }
+
     /// Decide. `running` is whether a locker of ours is.
     pub fn next(&mut self, screen: LockScreen, running: bool, now: Instant) -> Next {
         let before = self.seen.replace(screen);
@@ -642,7 +654,10 @@ impl Keeper {
             LockScreenState::Shown => {
                 self.foreign = false;
                 self.patience = PATIENCE;
-                Next::Wait(Some(SHOWN_POLL))
+                Next::Wait(Some(match self.is_covered {
+                    true => COVERED_POLL,
+                    false => SHOWN_POLL,
+                }))
             }
             LockScreenState::Broken if !self.ended => {
                 // At once, unless the last one was no better.
@@ -1351,6 +1366,17 @@ mod tests {
             keeper.next(LockScreen::Unlocked, false, later),
             Next::Wait(None)
         );
+    }
+
+    // Mutation checks: wait for as long either way; keep what was so before.
+    #[test]
+    fn a_lock_screen_is_looked_after_until_the_compositor_tells_of_it() {
+        let mut keeper = Keeper::default();
+        let now = Instant::now();
+        for (is_covered, poll) in [(false, 5), (true, 60), (false, 5)] {
+            keeper.covers(is_covered);
+            assert_eq!(keeper.next(SHOWN, true, now), wait(poll), "{is_covered}");
+        }
     }
 
     /// `swaylock -f` leaves the foreground once it has locked.

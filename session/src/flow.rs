@@ -47,7 +47,7 @@ use crate::policy::{self, Decision, LockReason};
 use crate::service::{SharedLogind, SharedWm};
 use crate::wm_client::{LockCount, LockScreen, LockState, WmClient};
 use crate::world;
-use icedtea_contract::Expiry;
+use icedtea_contract::{Expiry, LockScreenState};
 
 /// How often the bounded pre-sleep wait re-checks `IsLocked()`.
 pub const SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -1399,6 +1399,9 @@ impl LockFlow {
         let policy = policy?;
         keeper.go_by(policy.locker_command.as_deref());
         keeper.runs(&command);
+        if screen == LockScreen::Locked(LockScreenState::Shown) {
+            keeper.covers(self.wm.is_locked());
+        }
         let in_background =
             !running && left_early && !adopted.is_empty() && screen == LockScreen::Unlocked;
         match keeper.next(screen, running || in_background, world::now()) {
