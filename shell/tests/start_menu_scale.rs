@@ -33,7 +33,7 @@ impl Drop for Killed {
 
 /// The box of the node in the last frame of a report: its left, top, width and height.
 fn node(report: &Path, id: &str) -> Option<[f64; 4]> {
-    let report = std::fs::read_to_string(report).ok()?;
+    let report = icedtea_ui::report::read(report).ok()?;
     let start = report.rfind("frame ")?;
     let line = report[start..].lines().find_map(|line| {
         let place = line.strip_prefix("alloc ")?.strip_prefix(id)?;

@@ -436,7 +436,7 @@ fn escape_closes_the_palette() {
     keyboard.key_press(KEY_ESC);
     keyboard.pump();
     wait_for("msg ColorPickerClosed");
-    let said = || std::fs::read_to_string(report.path()).expect("the report");
+    let said = || icedtea_ui::report::read(report.path()).expect("the report");
     assert!(!said().contains("Picked"), "{}", said());
 
     const KEY_ENTER: u32 = 28;
