@@ -444,6 +444,9 @@ impl Drop for RuntimeDirSwap {
 /// so. The session daemon has a new one up well within that, if there is to be
 /// one.
 const NOTICE_DELAY: Duration = Duration::from_secs(4);
+/// How long a lock screen may be gone before whoever starts them is told. A locker may have
+/// another at once.
+const GONE_DELAY: Duration = Duration::from_secs(1);
 /// How long the notice stays that the user asked for. Nobody may be there any
 /// more, and the next one is not to find it.
 const ASKED_FOR: Duration = Duration::from_secs(30);
@@ -528,6 +531,8 @@ pub(crate) struct LockScreen {
     timer: Option<(OwnedFd, wlr::SourceId)>,
     /// When it is too long without a working lock screen.
     missing_at: Option<Instant>,
+    /// When it is told that there is none any more.
+    gone_at: Option<Instant>,
     /// When the notice goes that the user asked for.
     asked_until: Option<Instant>,
     notice: Notice,
@@ -566,7 +571,12 @@ impl LockScreen {
         let Some((timer, _)) = &self.timer else {
             return;
         };
-        let due = [self.missing_at, self.unreported_at, self.asked_until];
+        let due = [
+            self.missing_at,
+            self.gone_at,
+            self.unreported_at,
+            self.asked_until,
+        ];
         let due = due.into_iter().flatten();
         // Zero would disarm it.
         let delay = due.min().map_or(Duration::ZERO, |at| {
@@ -666,6 +676,7 @@ impl State {
         self.lock_screen.asked = false;
         self.lock_screen.broken = false;
         self.lock_screen.missing_at = None;
+        self.lock_screen.gone_at = None;
         self.lock_screen.unreported_at = None;
         self.lock_screen.late = false;
         self.lock_screen.unreported = false;
@@ -798,6 +809,7 @@ impl State {
             return;
         }
         self.lock_screen.surfaces.insert(id);
+        self.lock_screen.gone_at = None;
         // It came out on top.
         self.remove_notice_nodes();
         self.place_lock_notice();
@@ -816,6 +828,7 @@ impl State {
             // The locker went, or every output did.
             self.lock_screen.asked = false;
             self.lock_screen.broken = false;
+            self.lock_screen.gone_at = Some(Instant::now() + GONE_DELAY);
             self.expect_lock_screen();
         }
     }
@@ -873,6 +886,10 @@ impl State {
         if is_due(self.lock_screen.asked_until) {
             self.dismiss_notice();
         }
+        if is_due(self.lock_screen.gone_at) {
+            self.lock_screen.gone_at = None;
+            self.have_lock_screen_looked_at();
+        }
         if is_due(self.lock_screen.missing_at) {
             self.lock_screen.missing_at = None;
             self.miss_lock_screen();
@@ -895,6 +912,8 @@ impl State {
             return;
         }
         tracing::error!("the session is locked, and no lock screen is working");
+        // It may have gone along with the last output, when none was missed.
+        self.have_lock_screen_looked_at();
         if self.lock_screen.notice != Notice::Asked {
             self.set_notice(self.standing_notice());
         }
@@ -1218,6 +1237,8 @@ mod tests {
                 assert_eq!(told(), 1);
                 state.break_lock_screen();
                 assert_eq!(told(), 1, "and now it is looked at at once");
+                state.miss_lock_screen();
+                assert_eq!(told(), 1, "and again when there is still none");
             },
         );
     }

@@ -172,6 +172,11 @@ process shows the desktop, or leaves the user without a way on.
 *States.* Whether the session is locked, and what its lock screen is doing, are
 two questions with one owner each. The compositor alone knows both, and answers
 with `LockScreen()`; everyone else asks it, each time, and remembers nothing.
+`SessionLockChanged(true)` says that it is time to ask: when the session is locked,
+when its lock screen is declared broken, when it has been gone for a second, and when
+none works 4 s later. It also says that the desktop is off every display, so none is sent
+before that. Until then (`IsLocked`) the daemon asks about a lock screen that is up every
+5 s, and from then on once a minute, in case a signal was lost.
 
 | State | Is it when | Decided by | What happens |
 |---|---|---|---|
@@ -423,6 +428,9 @@ that but the person in front of it. So what the user can do does not depend on i
   It is on the screen once the shell draws notifications (B3); until then only
   the notification daemon has it.
 - If logind does not take `Session.Lock`, the daemon locks without it.
+- A lock that is asked for while the settings are read for the first time waits for them,
+  and comes as soon as they are there. Whoever asked `org.icedtea.Session` hears after 2 s
+  that it has not locked, and a suspend waits as long as for any lock.
 - A lock that is asked for while the daemon starts is kept until the daemon is ready:
   it listens to logind, or has at least asked the bus for that, before it has its name. One that comes by `loginctl` while no
   daemon runs is lost, as logind keeps none.
@@ -483,7 +491,7 @@ ask for a lock that does not come.
 | none | none | no | – | – | – | the same, when they ask |
 | none | none | damaged | – | – | – | what to reset; until then it does not lock by itself. The one above before sleep and when they ask |
 | damaged, not known | | | once it is known, by the timeout from before, if any | the compositor locks | once it is known | what to unset, and that it is damaged |
-| not read yet | | | – | the compositor locks | once it is known, if there is one | that the settings cannot be read, after 10 s or when they ask |
+| not read yet | | | – | the compositor locks | once it is known, if there is one | nothing while they are read, and that the settings cannot be read once that has taken 10 s, or once it has failed and they ask |
 
 A lock that is wanted ends in one of three ways, also if the settings change at that
 moment: it locks, it is tried again, or the user is told. It is dropped only if the user

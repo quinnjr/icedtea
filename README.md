@@ -16,6 +16,7 @@ wrapper over wlroots 0.20.
 | `icedtea-notifications` | Notification daemon serving `org.freedesktop.Notifications` + an `org.icedtea.Notifications` query/DND surface. |
 | `icedtea-session` | logind/seat daemon serving `org.icedtea.Session`: lock/suspend/hibernate/poweroff/reboot, idle→lock, and sleep + power-key inhibitors. |
 | `icedtea-locker` | The lock screen: an `ext-session-lock-v1` client that checks the password with PAM. Each distribution's `/etc/pam.d/icedtea-locker` is in `locker/pam`. |
+| `icedtea-system` | Sound, network, Bluetooth, power and brightness for the taskbar and the settings app, over `org.icedtea.System`. |
 | `icedtea-settings` | Settings & multi-monitor display-manager app. |
 | `icedtea-shell` | Shell surfaces (taskbar) driving the compositor over D-Bus. |
 | `icedtea-ui` | Pure-Rust, GTK4-theme-compatible widget toolkit shared by settings and shell: CSS engine, layout, widgets, reactive view layer (no GTK). |
@@ -53,6 +54,23 @@ Fedora), which makes Documents, Music and the user's other folders at the login,
 in the user's language. Without it the session makes them with English names.
 If it is installed later, `xdg-user-dirs-update --force` makes those of the
 language, and leaves the English ones and what is in them where they are.
+
+### Services it works with
+
+`icedtea-system` talks to these. None is required: without one, its part of the
+desktop says that it is not available, and it is there as soon as the service is.
+
+| For | Service | Arch | Debian | Fedora |
+|-----|---------|------|--------|--------|
+| Sound | PipeWire with its PulseAudio server and WirePlumber | `pipewire-pulse`, `wireplumber` | `pipewire-pulse`, `wireplumber` | `pipewire-pulseaudio`, `wireplumber` |
+| Network, VPN | NetworkManager 1.42 or later | `networkmanager` | `network-manager` | `NetworkManager` |
+| Bluetooth | BlueZ 5.66 or later | `bluez` | `bluez` | `bluez` |
+| Batteries | UPower | `upower` | `upower` | `upower` |
+| Power profiles | power-profiles-daemon, or tuned in its place | `power-profiles-daemon` | `power-profiles-daemon` | `tuned-ppd` |
+
+Bluetooth headsets need `libspa-0.2-bluetooth` besides on Debian. On Arch,
+`NetworkManager.service` and `bluetooth.service` have to be enabled. The old
+PulseAudio daemon may work, but is not supported.
 
 ### Running in a window
 

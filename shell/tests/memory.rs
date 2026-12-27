@@ -2,12 +2,12 @@
 
 use std::path::Path;
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use icedtea_harness::{Compositor, VirtualKeyboardClient, VirtualPointerClient};
+use icedtea_harness::{Compositor, VirtualKeyboardClient};
 
 mod support;
-use support::{TempDir, middle};
+use support::{StartMenu, TempDir, wait_for};
 
 /// It ends with the test.
 struct Killed(Child);
@@ -16,18 +16,6 @@ impl Drop for Killed {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
-    }
-}
-
-/// The time is for a machine that is busy with much else.
-fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        if let Some(found) = poll() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -101,16 +89,8 @@ fn what_the_menu_took_is_given_back() {
         .spawn()
         .expect("the shell");
     let shell = Killed(shell);
-    let mut pointer = VirtualPointerClient::spawn(&compositor.socket);
     let mut keyboard = VirtualKeyboardClient::spawn(&compositor.socket);
-    let (width, height) = compositor.output_size();
-    wait_for("the bar", || middle(&report, "start"));
-    let bar = 40.0;
-    let menu = report.with_extension("launchers");
-    let frames = || {
-        let report = std::fs::read_to_string(&menu).unwrap_or_default();
-        report.matches("frame ").count()
-    };
+    let menu = StartMenu::new(&compositor, &report);
     let show = |when: &str| {
         let (all, arenas, count) = memory(shell.0.id());
         eprintln!("{when}: {all:.1} MiB, of these {arenas:.1} in {count} arenas");
@@ -118,48 +98,31 @@ fn what_the_menu_took_is_given_back() {
     std::thread::sleep(Duration::from_secs(2));
     show("at the start");
     let (at_start, ..) = memory(shell.0.id());
+    let mut taken = 0.0;
     for round in 1..=rounds.unwrap_or(4) {
-        let before = frames();
-        wait_for("the menu", || {
-            let start = middle(&report, "start")?;
-            let y = f64::from(height) - bar + start.1;
-            pointer.motion_absolute(start.0, y, width as u32, height as u32);
-            pointer.frame();
-            pointer.button(0x110, true);
-            pointer.frame();
-            pointer.button(0x110, false);
-            pointer.frame();
-            pointer.pump();
-            // A second click would close it.
-            let is_open = (0..3000).any(|_| {
-                std::thread::sleep(Duration::from_millis(1));
-                frames() > before
-            });
-            is_open.then_some(())
-        });
+        menu.open(&format!("round {round}"));
         // S, O, M, E and a few steps.
         for key in [31, 24, 50, 18, 108, 108, 108] {
             keyboard.key_press(key);
             keyboard.pump();
             std::thread::sleep(Duration::from_millis(30));
         }
-        for _ in 0..2 {
+        // While it is open: what it leaves may be given back at any time after.
+        taken = memory(shell.0.id()).0 - at_start;
+        // The first one only clears the search.
+        wait_for("the menu to close", || {
             keyboard.key_press(ESCAPE);
             keyboard.pump();
             std::thread::sleep(Duration::from_millis(100));
-        }
+            (!menu.is_open()).then_some(())
+        });
         if [1, 2, 3, 5, 10, 20, 30].contains(&round) || round % 20 == 0 {
             show(&format!("after {round}"));
         }
     }
-    let taken = || memory(shell.0.id()).0 - at_start;
-    assert!(taken() > 25.0, "the menu is to take much: {:.1}", taken());
+    assert!(taken > 25.0, "the menu is to take much: {taken:.1}");
     wait_for("the memory to be given back", || {
-        // Under load the menu may get the keyboard only after the keys, and still be open.
-        keyboard.key_press(ESCAPE);
-        keyboard.pump();
-        std::thread::sleep(Duration::from_millis(500));
-        (taken() < 15.0).then_some(())
+        (memory(shell.0.id()).0 - at_start < 15.0).then_some(())
     });
     show("a while later");
 }

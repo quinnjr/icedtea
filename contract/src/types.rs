@@ -94,6 +94,8 @@ pub struct WindowUpdate {
     pub minimized: Option<bool>,
     pub fullscreen: Option<bool>,
     pub focused: Option<bool>,
+    /// Never set by now: a window that its client hides is told of as closed, and as opened when it
+    /// is shown again, with the same id.
     pub mapped: Option<bool>,
     pub attention: Option<bool>,
 }

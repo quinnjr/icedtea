@@ -65,17 +65,6 @@ impl<Msg> Tip<Msg> {
         self.open.take().map(|open| open.key)
     }
 
-    /// [`hide`](Self::hide) on a press, a key or a scroll.
-    pub(super) fn on_input(&mut self, event: &InputEvent) -> Option<PopupKey> {
-        match event {
-            InputEvent::PointerButton { .. }
-            | InputEvent::Scroll(_)
-            | InputEvent::Key(_)
-            | InputEvent::TouchDown { .. } => self.hide(),
-            _ => None,
-        }
-    }
-
     /// The pointer is now on `target`. Returns the surface to close.
     fn track(&mut self, target: Option<(Node, Rc<str>)>, now: Duration) -> Option<PopupKey> {
         let (same_node, same_text) = match (&self.target, &target) {
@@ -135,6 +124,15 @@ fn hovered<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<(Node, Rc<str>, Re
         (SurfaceTarget::Popup(key), Some(top)) if top.key == key => (&top.instances, &top.layout),
         _ => return None,
     };
+    tipped(rt, instances, layout)
+}
+
+/// [`hovered`], on the surface that has these.
+fn tipped<Msg: Clone + 'static>(
+    rt: &Runtime<Msg>,
+    instances: &[Instance<Msg>],
+    layout: &LayoutTree,
+) -> Option<(Node, Rc<str>, Rect)> {
     let path = path_to(instances, rt.hovered.as_ref()?);
     path.iter().rev().find_map(|node| {
         let instance = instance_for(instances, node)?;
@@ -145,9 +143,52 @@ fn hovered<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<(Node, Rc<str>, Re
     })
 }
 
+/// Whether the pointer is on the window while a popup is open. No tooltip shows
+/// then, and a widget of the window that the pointer was on before is not
+/// forgotten: when the popup closes, the pointer has not come to it anew.
+fn is_beneath<Msg>(rt: &Runtime<Msg>) -> bool {
+    rt.pointer_target == SurfaceTarget::Window && !rt.popups.is_empty()
+}
+
+/// [`Tip::hide`] on a press, a key or a scroll.
+///
+/// It may come together with the pointer, before [`follow`] has seen where that
+/// is: the tooltip of the widget is put away all the same.
+pub(super) fn on_input<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    event: &InputEvent,
+    now: Duration,
+) -> Option<PopupKey> {
+    if !matches!(
+        event,
+        InputEvent::PointerButton { .. }
+            | InputEvent::Scroll(_)
+            | InputEvent::Key(_)
+            | InputEvent::TouchDown { .. }
+    ) {
+        return None;
+    }
+    let is_press = matches!(event, InputEvent::PointerButton { .. });
+    let found = if rt.grab.target().is_some() {
+        None
+    } else if !is_beneath(rt) {
+        Some(hovered(rt))
+    } else if is_press {
+        // One beside the popup is on what is there.
+        Some(tipped(rt, &rt.instances, &rt.layout))
+    } else {
+        None
+    };
+    let closed = found.and_then(|found| {
+        let target = found.map(|(node, text, _)| (node, text));
+        rt.tip.track(target, now)
+    });
+    closed.or(rt.tip.hide())
+}
+
 /// Follow the pointer, after the layout it is on is up to date. Returns the
 /// surface to close, and the tooltip to open.
-fn follow<Msg: Clone + 'static>(
+pub(super) fn follow<Msg: Clone + 'static>(
     rt: &mut Runtime<Msg>,
     now: Duration,
 ) -> (Option<PopupKey>, Option<(Rect, Rc<str>)>) {
@@ -155,6 +196,16 @@ fn follow<Msg: Clone + 'static>(
     // is held does not bring it back.
     if rt.grab.target().is_some() {
         return (None, None);
+    }
+    if is_beneath(rt) {
+        // One in the popup is left, and one that was removed is gone.
+        let is_there = |(node, _): &(Node, Rc<str>)| rt.root.is_ancestor_of(node);
+        let closed = if rt.tip.target.as_ref().is_some_and(is_there) {
+            rt.tip.hide()
+        } else {
+            rt.tip.track(None, now)
+        };
+        return (closed, None);
     }
     let found = hovered(rt);
     let target = found

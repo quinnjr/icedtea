@@ -30,8 +30,9 @@ pub fn specs() -> Vec<KeySpec> {
         spec_nullable(
             GTK,
             Tag::Str,
-            "GTK theme by the name of its directory, or null for Adwaita in the mode of the \
-             desktop. One with a dark variant has that in the dark mode.",
+            "GTK theme by the name of its directory, or null for the one there is, \
+             which is Adwaita if no other is set for GNOME. Adwaita, and one with a dark variant, \
+             goes with the mode of the desktop.",
         ),
         spec_nullable(
             ICONS,

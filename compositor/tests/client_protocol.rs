@@ -9,13 +9,13 @@
 //! here because a client actually mapped a surface, and the compositor
 //! actually ran the `mapped` path against a live toplevel.
 
-use icedtea_contract::{Event, Rectangle};
+use icedtea_contract::{Event, Rectangle, WindowInfo};
 
 use icedtea_harness::{
-    Ask, Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleNotifyClient,
-    InputMethodClient, PointerClient, PointerConstraintsClient, SessionLockClient,
-    ShortcutsInhibitClient, TestClient, TextInputClient, TouchClient, VirtualKeyboardClient,
-    VirtualPointerClient,
+    Ask, Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleInhibitHelper,
+    IdleNotifyClient, InputMethodClient, PointerClient, PointerConstraintsClient,
+    SessionLockClient, ShortcutsInhibitClient, TestClient, TextInputClient, TouchClient,
+    VirtualKeyboardClient, VirtualPointerClient,
 };
 
 /// A data-control client's set (no serial) reaches a focused wl_data_device
@@ -1087,35 +1087,174 @@ fn a_client_that_changes_its_title_bar_before_it_maps_opens_at_the_right_size() 
     }
 }
 
-/// A window that was unmapped comes back as it stands by then, whether that
-/// was decided before or after it went, from its first frame.
+/// A window that was maximized, fullscreen or snapped as it was hidden is none of it when it is
+/// shown again, unless its client asks for it anew, and is configured so from the first time. It
+/// goes back to where it floated before.
 ///
-/// Mutation check: stage the placeholder for these too in `stage_opening`.
+/// Mutation checks: do not discard either as it hides; stage the placeholder in `stage_opening`,
+/// or leave the edges or the focus as they were there.
 #[test]
-fn a_window_that_maps_again_is_configured_as_it_stands() {
+fn a_window_that_maps_again_is_only_what_its_client_asks_for() {
+    maps_again_as_asked(None);
+}
+
+/// Also if it says itself what of it is the window, as one with a shadow does: wlroots still has
+/// that of the last frame as the window hides, and tells of a commit then.
+// Mutation check: adopt the size in `surface_committed` whether it is hidden or not.
+#[test]
+fn a_window_with_a_shadow_that_maps_again_is_only_what_its_client_asks_for() {
+    maps_again_as_asked(Some(20));
+}
+
+/// For a window with our title bar, or with its own and a shadow this wide.
+fn maps_again_as_asked(shadow: Option<i32>) {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFT: u32 = 105;
+    /// Activated, and tiled on any side.
+    const OTHERS: [u32; 5] = [4, 5, 6, 7, 8];
+
     let comp = Compositor::spawn();
-    let mut client = TestClient::map_toplevel(&comp.socket, "again.app", "again");
-    client.request_maximize(true);
-    let output = (1264, 676);
-    assert!(client.wait_until(|c| c.last_configure() == Some(output)));
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let (app, title) = ("again.app", "again");
+    let mut client = match shadow {
+        None => TestClient::map_toplevel(&comp.socket, app, title),
+        Some(shadow) => TestClient::map_toplevel_with_own_bar(&comp.socket, app, title, shadow),
+    };
+    let bar = if shadow.is_some() { 28 } else { 0 };
+    let floating = stands(&comp).0;
+    let settle = |client: &mut TestClient| {
+        comp.settle();
+        client.pump();
+    };
+    for before in ["maximized", "fullscreen", "both", "snapped"] {
+        for (maximize, fullscreen) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("{before}, then {maximize} {fullscreen}");
+            match before {
+                "maximized" => client.request_maximize(true),
+                "fullscreen" => client.request_fullscreen(true),
+                "both" => {
+                    client.request_maximize(true);
+                    client.request_fullscreen(true);
+                }
+                _ => {
+                    vk.key_down(KEY_LEFTMETA);
+                    vk.key_press(KEY_LEFT);
+                    vk.key_up(KEY_LEFTMETA);
+                    vk.pump();
+                }
+            }
+            settle(&mut client);
+            assert_ne!(stands(&comp).0, floating, "{what}: control");
+            client.redraw();
+            settle(&mut client);
+            client.unmap();
+            if maximize {
+                client.request_maximize(true);
+            }
+            if fullscreen {
+                client.request_fullscreen(true);
+            }
+            comp.settle();
+            let count = client.configure_count();
+            client.commit();
+            assert!(client.wait_until(|c| c.configure_count() > count), "{what}");
+            let size = match (maximize, fullscreen) {
+                (_, true) => (1280, 720),
+                (true, false) => (1264, 676 + bar),
+                (false, false) => (NORMAL_CONTENT.0, NORMAL_CONTENT.1 + bar),
+            };
+            assert_eq!(client.last_configure(), Some(size), "{what}");
+            let told = |client: &TestClient| {
+                let is = |state| client.states().contains(&state);
+                (is(MAXIMIZED), is(FULLSCREEN))
+            };
+            assert_eq!(told(&client), (maximize, fullscreen), "{what}");
+            let others = client.states().iter().filter(|it| OTHERS.contains(it));
+            assert_eq!(others.count(), 0, "{what}: {:?}", client.states());
+            client.redraw();
+            settle(&mut client);
+            assert_eq!(client.last_configure(), Some(size), "{what}");
+            assert_eq!(told(&client), (maximize, fullscreen), "{what}");
+            let (geometry, is_maximized, is_fullscreen) = stands(&comp);
+            assert_eq!(
+                (is_maximized, is_fullscreen),
+                (maximize, fullscreen),
+                "{what}"
+            );
+            if !maximize && !fullscreen {
+                assert_eq!(geometry, floating, "{what}");
+            }
+            client.request_fullscreen(false);
+            client.request_maximize(false);
+            settle(&mut client);
+            client.redraw();
+            settle(&mut client);
+            assert_eq!(stands(&comp), (floating, false, false), "{what}");
+        }
+    }
+    client.detach();
+}
+
+/// Behind the lock as well, where a window that is there may not cover the desktop.
+// Mutation checks: refuse it to a hidden one; allow it to one that is shown.
+#[test]
+fn a_window_that_maps_again_behind_the_lock_is_what_its_client_asks_for() {
     for fullscreen in [false, true] {
+        let comp = Compositor::spawn();
+        let mut client = TestClient::map_toplevel(&comp.socket, "again.app", "again");
+        client.request_maximize(true);
+        comp.settle();
+        let mut locker = SessionLockClient::spawn(&comp.socket);
+        locker.lock();
+        assert!(locker.wait_locked(), "the session never locked");
+        client.request_fullscreen(true);
+        comp.settle();
+        let (_, maximized, is_fullscreen) = stands(&comp);
+        assert_eq!((maximized, is_fullscreen), (true, false), "it is shown");
+        client.pump();
         client.unmap();
         client.request_fullscreen(fullscreen);
         comp.settle();
-        let before = client.sizes().len();
         client.remap();
         comp.settle();
-        client.pump();
-        let size = if fullscreen { (1280, 720) } else { output };
-        let since = &client.sizes()[before..];
-        assert!(
-            !since.is_empty() && since.iter().all(|s| *s == size),
-            "{since:?}"
-        );
-        assert!(client.states().contains(&MAXIMIZED));
-        assert_eq!(stands(&comp).2, fullscreen);
+        let (_, maximized, is_fullscreen) = stands(&comp);
+        assert_eq!((maximized, is_fullscreen), (false, fullscreen));
+        client.detach();
     }
-    client.detach();
+}
+
+/// A window is told of as closed once: as it closes, or as it hides and not again as it goes for
+/// good.
+// Mutation check: tell of it in `remove_window` whatever it was.
+#[test]
+fn a_window_is_closed_once() {
+    for hides in [false, true] {
+        let comp = Compositor::spawn();
+        let mut client = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+        let id = comp.snapshot().windows[0].id;
+        let closed = std::cell::Cell::new(0);
+        let counted = |title: &str| {
+            let next = TestClient::map_toplevel(&comp.socket, "next.app", title);
+            comp.wait_event(|e| {
+                if matches!(e, Event::WindowClosed(it) if *it == id) {
+                    closed.set(closed.get() + 1);
+                }
+                matches!(e, Event::WindowOpened(it) if it.title == title)
+            });
+            next.detach();
+            closed.take()
+        };
+        if hides {
+            comp.settle();
+            client.pump();
+            client.unmap();
+            comp.settle();
+            assert_eq!(counted("hidden"), 1);
+        }
+        client.detach();
+        comp.settle();
+        assert_eq!(counted("gone"), if hides { 0 } else { 1 }, "hides: {hides}");
+    }
 }
 
 /// Task 10: xdg-shell requires the compositor to answer every
@@ -1510,8 +1649,8 @@ fn csd_is_negotiated_for_a_client_that_draws_its_own() {
 
 /// Task 14: a client that unmaps (attaches a null buffer and commits, not a
 /// destroy) releases focus and alt-tab candidacy exactly the way
-/// `ToplevelHandler::unmapped` now does against the model, and the row
-/// survives -- this is `Wayland::keyboard_focus`/`configure` going out to a
+/// `ToplevelHandler::unmapped` now does against the model, and is closed for
+/// all others -- this is `Wayland::keyboard_focus`/`configure` going out to a
 /// *real* second client, which a synthetic `ToplevelKey` cannot exercise.
 #[test]
 fn an_unmapping_client_releases_focus_and_alt_tab() {
@@ -1525,21 +1664,245 @@ fn an_unmapping_client_releases_focus_and_alt_tab() {
         first.wait_until(|c| c.states().contains(&4)), // 4 == activated
         "focus must return to the surviving client"
     );
+    comp.wait_event(|e| matches!(e, Event::WindowClosed(_)));
     let snap = comp.snapshot();
     assert!(
-        snap.windows.iter().any(|w| w.title == "goes"),
-        "row survives the unmap"
-    );
-
-    // Task 9: the unmap's `WindowUpdated` must carry `mapped: Some(false)`
-    // so a D-Bus subscriber can observe the transition without polling
-    // `GetState`.
-    comp.wait_event(
-        |e| matches!(e, Event::WindowUpdated { update, .. } if update.mapped == Some(false)),
+        snap.windows.iter().all(|w| w.title == "stays"),
+        "it is listed while it is hidden"
     );
 
     first.detach();
     second.detach();
+}
+
+/// A window that is hidden and shown again is the one in use, as one that opens: also if it is
+/// the only one, if the user is on another workspace by then, or if it was minimized as it went.
+// Mutation checks: leave it on its workspace; leave it minimized; do not focus it.
+#[test]
+fn a_window_that_is_shown_again_has_the_keyboard_where_the_user_is() {
+    use icedtea_compositor::dbus::DbCommand;
+
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut client = TestClient::map_toplevel(&comp.socket, "again", "again");
+    assert!(client.wait_until(TestClient::toplevel_has_keyboard));
+    let id = comp.snapshot().windows[0].id;
+    let was = comp.snapshot().windows[0].geometry;
+    for (minimized, workspace) in [(false, 0), (true, 0), (false, 1), (true, 0)] {
+        let what = format!("minimized {minimized}, workspace {workspace}");
+        if minimized {
+            comp.send(DbCommand::Minimize(id, true));
+        }
+        comp.settle();
+        client.pump();
+        client.unmap();
+        assert!(client.wait_until(|c| !c.toplevel_has_keyboard()), "{what}");
+        comp.send(DbCommand::SetWorkspace(workspace));
+        client.remap();
+        assert!(
+            client.wait_until(TestClient::toplevel_has_keyboard),
+            "{what}"
+        );
+        assert!(client.states().contains(&4), "{what}: not activated");
+        let snapshot = comp.snapshot();
+        assert_eq!(snapshot.windows.len(), 1, "{what}");
+        let window = &snapshot.windows[0];
+        assert_eq!(window.id, id, "{what}: another entry in the taskbar");
+        assert!(window.focused && !window.minimized, "{what}");
+        assert_eq!(snapshot.active_workspace, workspace, "{what}");
+        assert_eq!(window.workspace, workspace, "{what}");
+        assert_eq!(window.geometry, was, "{what}");
+    }
+    client.detach();
+}
+
+/// It is above the others, also where the focus does not raise, and SUPER+Tab goes to the one used
+/// before it came back.
+// Mutation checks: do not raise it; do not focus it.
+#[test]
+fn a_window_that_is_shown_again_is_on_top_and_the_last_one_used() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_TAB: u32 = 15;
+
+    let mut config = icedtea_registry_schema::default_config();
+    config.behavior.raise_on_focus = false;
+    let comp = Compositor::spawn_configured(config);
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut again = TestClient::map_toplevel(&comp.socket, "again", "again");
+    let mut others = ["b", "c"].map(|it| TestClient::map_toplevel(&comp.socket, it, it));
+    comp.settle();
+    again.pump();
+    again.unmap();
+    comp.settle();
+    let (width, height) = comp.output_size();
+    // On all three.
+    let at = comp.snapshot().windows.into_iter().map(|w| w.geometry);
+    let (x, y) = at.fold((0, 0), |(x, y), g| (x.max(g.x + 50), y.max(g.y + 50)));
+    let (x, y) = (f64::from(x), f64::from(y));
+    let (width, height) = (width as u32, height as u32);
+    pointer.motion_absolute(x, y, width, height);
+    assert!(others[1].wait_until(|c| c.pointer_enters() == 1), "control");
+    again.remap();
+    pointer.motion_absolute(x + 1.0, y, width, height);
+    assert!(again.wait_until(|c| c.pointer_enters() == 1), "not on top");
+
+    for expected in ["c", "again"] {
+        vk.key_down(KEY_LEFTMETA);
+        vk.key_press(KEY_TAB);
+        vk.key_up(KEY_LEFTMETA);
+        vk.pump();
+        let windows = comp.snapshot().windows;
+        let focused = windows.iter().filter(|w| w.focused);
+        let focused: Vec<&str> = focused.map(|w| w.title.as_str()).collect();
+        assert_eq!(focused, [expected]);
+    }
+    again.detach();
+    for other in others {
+        other.detach();
+    }
+}
+
+/// A window that is hidden is closed for all others until it is shown again, and calls for it
+/// that are late do nothing. A minimized one is in the list all along.
+// Mutation checks: leave it in the snapshot; tell of what it does meanwhile; let the calls through;
+// tell that it is open before it is where the user is.
+#[test]
+fn a_hidden_window_is_closed_for_all_others() {
+    use icedtea_compositor::dbus::DbCommand;
+
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_toplevel(&comp.socket, "again", "again");
+    let other = TestClient::map_toplevel(&comp.socket, "other", "other");
+    let listed = || -> Vec<String> {
+        let windows = comp.snapshot().windows.into_iter();
+        windows.map(|w| w.title).collect()
+    };
+    let windows = comp.snapshot().windows;
+    let id_of = |title: &str| windows.iter().find(|w| w.title == title).expect(title).id;
+    let id = id_of("again");
+    comp.send(DbCommand::Minimize(id_of("other"), true));
+    comp.send(DbCommand::Minimize(id, true));
+    comp.settle();
+    assert_eq!(listed(), ["again", "other"], "minimized");
+
+    client.pump();
+    client.unmap();
+    comp.wait_event(|e| matches!(e, Event::WindowClosed(closed) if *closed == id));
+    client.set_title("later");
+    for command in [
+        DbCommand::Focus(id),
+        DbCommand::Minimize(id, false),
+        DbCommand::Maximize(id, true),
+        DbCommand::Fullscreen(id, true),
+        DbCommand::MoveToWorkspace(id, 2),
+        DbCommand::Close(id),
+    ] {
+        comp.send(command);
+    }
+    comp.settle();
+    assert_eq!(listed(), ["other"]);
+    assert_eq!(comp.snapshot().active_workspace, 0, "nobody is taken there");
+    comp.send(DbCommand::SetWorkspace(1));
+
+    client.remap();
+    let told = comp.wait_event(|e| {
+        let is_of_it = matches!(e, Event::WindowUpdated { id: of, .. } if *of == id);
+        assert!(!is_of_it, "told of while it was hidden: {e:?}");
+        matches!(e, Event::WindowOpened(_))
+    });
+    let Event::WindowOpened(info) = told else {
+        unreachable!()
+    };
+    assert_eq!((info.id, info.title.as_str()), (id, "later"));
+    assert_eq!((info.workspace, info.minimized), (1, false));
+    assert!(!info.maximized && !info.fullscreen);
+    assert!(!client.closed(), "it was asked to close");
+    assert_eq!(listed(), ["later", "other"]);
+    client.detach();
+    other.detach();
+}
+
+/// A window that has drawn nothing yet is in no list, nor is one that starts to come back.
+// Mutation check: add it to the model as it is created.
+#[test]
+fn a_window_that_has_drawn_nothing_is_in_no_list() {
+    let comp = Compositor::spawn();
+    let mut client = TestClient::open_toplevel(&comp.socket, "slow", "slow");
+    assert!(client.wait_until(|c| c.configure_count() > 0));
+    comp.settle();
+    assert_eq!(comp.snapshot().windows, []);
+    client.map();
+    comp.settle();
+    assert_eq!(comp.snapshot().windows.len(), 1);
+    client.pump();
+    client.unmap();
+    let before = client.configure_count();
+    client.commit();
+    assert!(client.wait_until(|c| c.configure_count() > before));
+    comp.settle();
+    assert_eq!(comp.snapshot().windows, []);
+    client.map();
+    comp.settle();
+    assert_eq!(comp.snapshot().windows.len(), 1);
+    client.detach();
+}
+
+/// SUPER+Tab, held, has no step to a window that hides or goes meanwhile, and goes on from the one
+/// that has the focus then.
+// Mutation checks: leave it in the session, as it hides or as it goes; leave the step where it was.
+#[test]
+fn super_tab_goes_on_without_a_window_that_hides() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_TAB: u32 = 15;
+
+    for hides in [true, false] {
+        // The last one used first: d, c, b, a.
+        for (gone, expected) in [("c", ["d", "b", "a"]), ("b", ["a", "d", "c"])] {
+            let what = format!("{gone}, hides: {hides}");
+            let comp = Compositor::spawn();
+            let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+            let names = ["a", "b", "c", "d"];
+            let mut windows: Vec<(&str, TestClient)> = names
+                .map(|it| (it, TestClient::map_toplevel(&comp.socket, it, it)))
+                .into();
+            let focused = || -> Vec<String> {
+                let windows = comp.snapshot().windows.into_iter();
+                windows.filter(|w| w.focused).map(|w| w.title).collect()
+            };
+            vk.key_down(KEY_LEFTMETA);
+            vk.key_press(KEY_TAB);
+            vk.pump();
+            assert_eq!(focused(), ["c"], "{what}");
+            comp.settle();
+            let at = windows.iter().position(|(it, _)| *it == gone).expect(gone);
+            let (_, mut client) = windows.remove(at);
+            client.pump();
+            let hidden = if hides {
+                client.unmap();
+                Some(client)
+            } else {
+                client.detach();
+                None
+            };
+            comp.settle();
+            // It had the focus, and that is back at the one before.
+            let mut steps = expected.into_iter();
+            if gone == "c" {
+                assert_eq!(focused(), steps.next().as_slice(), "{what}");
+            }
+            for expected in steps {
+                vk.key_press(KEY_TAB);
+                vk.pump();
+                assert_eq!(focused(), [expected], "{what}");
+            }
+            vk.key_up(KEY_LEFTMETA);
+            vk.pump();
+            for client in windows.into_iter().map(|(_, it)| it).chain(hidden) {
+                client.detach();
+            }
+        }
+    }
 }
 
 /// The windows of a workspace that is left are not focused any more for the bar.
@@ -2832,6 +3195,150 @@ fn idle_inhibit_suppresses_idle_until_destroyed() {
         idle.wait_idled(),
         "idle did not resume after inhibitor destroyed"
     );
+}
+
+/// Whether something keeps the session from being idle.
+fn is_kept_on(idle: &mut IdleNotifyClient) -> bool {
+    idle.notification(50);
+    !idle.idled_within(300)
+}
+
+/// A film keeps the screen on while its window is on the desktop, whatever is in front of it,
+/// and not while it is minimized, hidden by its client or on another workspace.
+// Mutation checks: do not tell wlr what is not visible; tell it that nothing is.
+#[test]
+fn a_film_that_is_not_on_the_desktop_does_not_keep_the_screen_on() {
+    use icedtea_compositor::dbus::DbCommand;
+
+    let comp = Compositor::spawn();
+    let mut film = IdleInhibitClient::spawn(&comp.socket);
+    let id = comp.snapshot().windows[0].id;
+    film.create_inhibitor();
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    assert!(is_kept_on(&mut idle), "shown");
+    let changes = [
+        (DbCommand::Minimize(id, true), false),
+        (DbCommand::Minimize(id, false), true),
+        (DbCommand::SetWorkspace(1), false),
+        (DbCommand::SetWorkspace(0), true),
+        // Which goes there with it.
+        (DbCommand::MoveToWorkspace(id, 1), true),
+        (DbCommand::SetWorkspace(0), false),
+        (DbCommand::SetWorkspace(1), true),
+    ];
+    for (n, (change, is_on)) in changes.into_iter().enumerate() {
+        comp.send(change);
+        comp.settle();
+        assert_eq!(is_kept_on(&mut idle), is_on, "change {n}");
+    }
+
+    film.window().pump();
+    film.window().unmap();
+    comp.settle();
+    assert!(!is_kept_on(&mut idle), "hidden by its client");
+    film.window().remap();
+    comp.settle();
+    assert!(is_kept_on(&mut idle), "shown again");
+
+    let mut cover = TestClient::map_toplevel(&comp.socket, "cover", "cover");
+    cover.request_fullscreen(true);
+    comp.settle();
+    cover.pump();
+    cover.redraw();
+    comp.settle();
+    let covers = |it: &WindowInfo| it.fullscreen && it.focused;
+    assert!(comp.snapshot().windows.iter().any(covers), "the control");
+    assert!(is_kept_on(&mut idle), "covered");
+    cover.detach();
+}
+
+/// The session asks once and keeps that. It is told when the film goes, and has the whole time
+/// from then on, however long the film ran.
+// Mutation checks: do not tell wlr what is not visible; tell it that nothing is.
+#[test]
+fn the_time_until_idle_begins_when_the_film_is_minimized() {
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_millis(500);
+
+    let comp = Compositor::spawn();
+    let mut film = IdleInhibitClient::spawn(&comp.socket);
+    let id = comp.snapshot().windows[0].id;
+    film.create_inhibitor();
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    idle.notification(TIMEOUT.as_millis() as u32);
+    assert!(!idle.idled_within(800), "the film is shown");
+    let start = Instant::now();
+    comp.send(icedtea_compositor::dbus::DbCommand::Minimize(id, true));
+    assert!(idle.wait_idled(), "never told");
+    let after = start.elapsed();
+    assert!(after >= TIMEOUT, "told after {after:?}");
+}
+
+/// It does not at the lock screen, wherever it is, and after that it is as before.
+#[test]
+fn a_film_keeps_the_screen_on_again_after_the_unlock_if_it_is_shown() {
+    use icedtea_compositor::dbus::DbCommand;
+
+    for minimized in [false, true] {
+        let comp = Compositor::spawn();
+        let mut film = IdleInhibitClient::spawn(&comp.socket);
+        let id = comp.snapshot().windows[0].id;
+        film.create_inhibitor();
+        comp.send(DbCommand::Minimize(id, minimized));
+        comp.settle();
+        let mut idle = IdleNotifyClient::spawn(&comp.socket);
+        assert_eq!(is_kept_on(&mut idle), !minimized);
+        let mut locker = SessionLockClient::spawn(&comp.socket);
+        locker.lock();
+        assert!(locker.wait_locked(), "the session never locked");
+        comp.settle();
+        assert!(!is_kept_on(&mut idle), "locked, minimized {minimized}");
+        locker.unlock();
+        comp.settle();
+        assert_eq!(is_kept_on(&mut idle), !minimized, "unlocked");
+    }
+}
+
+/// A program without a window that the user started for just that does, but for the lock screen.
+#[test]
+fn a_helper_without_a_window_keeps_the_screen_on() {
+    let comp = Compositor::spawn();
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    assert!(!is_kept_on(&mut idle), "the control");
+    let helper = IdleInhibitHelper::spawn(&comp.socket);
+    assert!(is_kept_on(&mut idle), "it runs");
+    comp.send(icedtea_compositor::dbus::DbCommand::SetWorkspace(1));
+    comp.settle();
+    assert!(is_kept_on(&mut idle), "on another workspace");
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session never locked");
+    comp.settle();
+    assert!(!is_kept_on(&mut idle), "locked");
+    locker.unlock();
+    comp.settle();
+    assert!(is_kept_on(&mut idle), "unlocked");
+    helper.quit();
+    comp.settle();
+    assert!(!is_kept_on(&mut idle), "it ended");
+}
+
+/// As a panel with a button for it does, on every workspace.
+#[test]
+fn a_panel_keeps_the_screen_on_while_it_is_there() {
+    let comp = Compositor::spawn();
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 30);
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    assert!(!is_kept_on(&mut idle), "the control");
+    panel.inhibit_idle();
+    assert!(is_kept_on(&mut idle), "shown");
+    comp.send(icedtea_compositor::dbus::DbCommand::SetWorkspace(1));
+    comp.settle();
+    assert!(is_kept_on(&mut idle), "on another workspace");
+    panel.unmap();
+    comp.settle();
+    assert!(!is_kept_on(&mut idle), "hidden");
 }
 
 /// M4.5 Criterion 2: a locked pointer freezes the cursor and the client

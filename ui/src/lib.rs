@@ -18,6 +18,7 @@ pub mod icons;
 pub mod layout;
 pub mod legible;
 pub mod paint;
+pub mod report;
 pub mod shm;
 pub mod text;
 pub mod text_input;

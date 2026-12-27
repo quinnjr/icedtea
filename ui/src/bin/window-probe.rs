@@ -10,7 +10,6 @@
 //! - `ICEDTEA_PROBE_MODE` -- `entry` (default) or `menu`.
 //! - `ICEDTEA_PROBE_REPORT` -- the report file to append to.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use icedtea_ui::app::{ThemeSource, compile_theme};
@@ -27,14 +26,7 @@ fn report(line: &str) {
     let Ok(path) = std::env::var("ICEDTEA_PROBE_REPORT") else {
         return;
     };
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
-    }
+    let _ = icedtea_ui::report::append(path.as_ref(), &format!("{line}\n"));
 }
 
 fn main() {

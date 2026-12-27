@@ -241,8 +241,8 @@ pub struct PopupEntry {
     /// The chain's bottom, resolved once at record time. Never re-derived:
     /// the host may die before this popup does.
     pub root: PopupRoot,
-    /// The model output index the root sits on, or `NO_OUTPUT` when the
-    /// root had no output at record time -- exactly [`LayerEntry::output`]'s
+    /// The model output index the root was on as the popup opened, or
+    /// `NO_OUTPUT` when it had none then -- exactly [`LayerEntry::output`]'s
     /// convention, and every reader treats a miss the same way.
     pub output: u32,
     /// This popup's position in a total, stable creation order across every
@@ -261,6 +261,8 @@ pub struct PopupEntry {
     /// `Wayland::popup_geometry`'s doc for why that is the right reading for
     /// `popup_at_point`.
     pub geometry: Rectangle,
+    /// What it was last placed by: see `State::popup_surroundings`.
+    pub placed_within: Option<(Rectangle, Option<Rectangle>)>,
 }
 
 /// How little of an output at `place` a window at `frame` has, to compare outputs by. The least is
@@ -1258,7 +1260,7 @@ pub struct State {
     /// Whether each client that speaks of its title bar sees to it itself. It says so before its
     /// initial commit, when there is no window yet, and need not say it again to map once more.
     ///
-    /// An entry goes with the object by which it speaks (`note_lost_decoration`) or its toplevel
+    /// An entry goes with the object by which it speaks (`decoration_destroyed`) or its toplevel
     /// (`forget_toplevel`).
     own_bars: HashMap<crate::wayland::ToplevelKey, bool>,
     /// The toplevels between their initial commit and their mapping, with what
@@ -2491,6 +2493,7 @@ impl State {
                 // False until `popup_mapped`, exactly as `LayerEntry::mapped`
                 // is: a popup with no buffer yet is not on screen and must not
                 // answer `popup_at_point`.
+                placed_within: None,
                 mapped: false,
                 geometry: Rectangle {
                     x: 0,
@@ -2663,14 +2666,17 @@ impl State {
     /// The box itself is the root's output `usable` rect
     /// ([`OutputSurface::usable`]) -- the same working area tiling and
     /// maximize read, so a panel's menu is clamped exactly where a window
-    /// would be -- translated by minus the root's surface origin.
+    /// would be -- translated by minus the root's surface origin. It is the
+    /// output that the root is on now: a window may have gone to another one
+    /// since the popup opened.
     ///
     /// `None` if the popup is unknown, or its root or that root's output is
     /// gone (including the `NO_OUTPUT` sentinel, which never resolves).
     pub fn popup_constraint_box(&self, popup: crate::wayland::PopupKey) -> Option<Rectangle> {
         let entry = self.popups.get(&popup)?;
         let (origin_x, origin_y) = self.root_surface_origin(entry.root)?;
-        let usable = self.outputs.get(&entry.output)?.usable;
+        let output = self.popup_output_of_root(entry.root);
+        let usable = self.outputs.get(&output)?.usable;
         Some(Rectangle {
             x: usable.x.saturating_sub(origin_x),
             y: usable.y.saturating_sub(origin_y),
@@ -2750,7 +2756,25 @@ impl State {
                 ?popup,
                 "popup not configured yet -- not initialized, or already gone"
             );
+            return;
         }
+        let within = self.popup_surroundings(popup);
+        if let Some(entry) = self.popups.get_mut(&popup) {
+            entry.placed_within = within;
+        }
+    }
+
+    /// What decides where `popup` is, but for its own positioner: the box it has to fit in, and
+    /// where the popup is that it hangs on, if it does on one.
+    fn popup_surroundings(
+        &self,
+        popup: crate::wayland::PopupKey,
+    ) -> Option<(Rectangle, Option<Rectangle>)> {
+        let host = match self.popups.get(&popup)?.host {
+            PopupHost::Popup(parent) => self.popups.get(&parent).map(|entry| entry.geometry),
+            PopupHost::Window(_) | PopupHost::Layer(_) => None,
+        };
+        Some((self.popup_constraint_box(popup)?, host))
     }
 
     /// Re-read where `popup` actually is and store it. See
@@ -2774,15 +2798,59 @@ impl State {
     /// leaving changes every output's usable area, which is the constraint
     /// box itself). Non-reactive popups are left alone: the client did not
     /// ask to be re-placed, and re-placing one would move a menu out from
-    /// under the pointer.
+    /// under the pointer. So are those for which nothing is another than when they were placed:
+    /// a panel commits with each tick of its clock, and its client would paint a popup anew for
+    /// every configure.
+    ///
+    /// A menu that is not reactive and has no room any more where it is closes: it would be off
+    /// the screen, with the keyboard.
     pub fn reconstrain_popups(&mut self, root: PopupRoot) {
+        let mut out_of_place = Vec::new();
         for popup in self.popup_chain(root) {
             if !self.wayland.popup_is_reactive(popup) {
+                // Its client may have moved it: that applies once it has committed it.
+                self.refresh_popup_geometry(popup);
+                if self.is_menu_out_of_place(popup) {
+                    out_of_place.push(popup);
+                }
                 continue;
             }
-            self.configure_popup_now(popup);
+            let within = self.popup_surroundings(popup);
+            let placed = self
+                .popups
+                .get(&popup)
+                .and_then(|entry| entry.placed_within);
+            if within.is_none() || within != placed {
+                self.configure_popup_now(popup);
+            }
             self.refresh_popup_geometry(popup);
         }
+        // Not in the loop, as one takes along those that hang on it.
+        for popup in out_of_place {
+            self.popups_dismissed += self.wayland.dismiss_popup(popup);
+        }
+    }
+
+    /// Whether `popup` is an open menu that does not fit where it is, for a reason that came up
+    /// since it was placed. One that its client opened partly off the screen is not.
+    fn is_menu_out_of_place(&self, popup: crate::wayland::PopupKey) -> bool {
+        let (Some(entry), Some(within)) = (self.popups.get(&popup), self.popup_surroundings(popup))
+        else {
+            return false;
+        };
+        let is_menu = entry.mapped && entry.grabbing;
+        is_menu
+            && entry.placed_within != Some(within)
+            && !Self::rect_is_within(entry.geometry, within.0)
+    }
+
+    /// Whether all of `rect` is in `room`. Saturating, as a client decides on `rect`: see
+    /// [`Self::rect_contains_saturating`].
+    fn rect_is_within(rect: Rectangle, room: Rectangle) -> bool {
+        rect.x >= room.x
+            && rect.y >= room.y
+            && rect.x.saturating_add(rect.width) <= room.x.saturating_add(room.width)
+            && rect.y.saturating_add(rect.height) <= room.y.saturating_add(room.height)
     }
 
     /// Give the keyboard to the topmost popup that asked for it, if there is
@@ -3013,13 +3081,31 @@ impl State {
             if visible {
                 continue;
             }
-            // Shallow-first over the chain: the first call takes the whole
-            // subtree under it, and the rest are misses. Iterating the chain
-            // rather than dismissing only its head is what covers a root with
-            // more than one chain hanging off it.
-            for popup in self.popup_chain(root) {
+            self.dismiss_popups_of(root);
+        }
+    }
+
+    /// Close the menus of a window that is on another output now than as they opened: they were
+    /// placed for that one, may be off the screen here, and would keep the keyboard. A popup
+    /// without a grab is no such trouble, and is its client's business.
+    fn dismiss_menus_left_behind(&mut self, id: WindowId) {
+        let on = self.popup_output_of_root(PopupRoot::Window(id));
+        for popup in self.popup_chain(PopupRoot::Window(id)) {
+            let entry = self.popups.get(&popup);
+            if entry.is_some_and(|entry| entry.grabbing && entry.output != on) {
                 self.popups_dismissed += self.wayland.dismiss_popup(popup);
             }
+        }
+    }
+
+    /// Close every popup under `root`, as for a click outside.
+    fn dismiss_popups_of(&mut self, root: PopupRoot) {
+        // Shallow-first over the chain: the first call takes the whole
+        // subtree under it, and the rest are misses. Iterating the chain
+        // rather than dismissing only its head is what covers a root with
+        // more than one chain hanging off it.
+        for popup in self.popup_chain(root) {
+            self.popups_dismissed += self.wayland.dismiss_popup(popup);
         }
     }
 
@@ -3286,6 +3372,12 @@ impl State {
             if home.is_some() {
                 self.layer_homes.remove(id);
             }
+            // They were placed for the output that it leaves, and what they hang on is
+            // somewhere else now. While there is no output to go to, nobody could see them, and
+            // one with a grab would keep the keyboard.
+            if home.is_none() || home != self.layers.get(id).map(|entry| entry.output) {
+                self.dismiss_popups_of(PopupRoot::Layer(*id));
+            }
             let survivor = home.or(hit).or_else(|| self.outputs.keys().min().copied());
             let Some(survivor) = survivor else {
                 continue;
@@ -3486,6 +3578,9 @@ impl State {
         self.gone_outputs.clear();
         for output in self.outputs.values_mut() {
             output.settled = Some((output.geometry, output.usable, gap));
+        }
+        for id in before.into_keys() {
+            self.dismiss_menus_left_behind(id);
         }
         self.emit_pending();
     }
@@ -4723,6 +4818,21 @@ impl State {
         // already out of the model by this point, so there is nothing left
         // to sync on the losing end.
         self.sync_focus_change(None);
+        self.leave_out_of_cycling(id);
+    }
+
+    /// Have an alt-tab session that is under way go on without window `id`, which is gone or
+    /// hidden: there is no step to it.
+    fn leave_out_of_cycling(&mut self, id: WindowId) {
+        let focused = self.focused_id();
+        if !self.alt_tab.is_active() || !self.alt_tab.leave_out(id, focused) {
+            return;
+        }
+        self.emit(Event::AltTabState(AltTabState {
+            active: true,
+            entries: self.alt_tab.entries().to_vec(),
+            index: self.alt_tab.index(),
+        }));
     }
 
     /// Remove the managed X11 (Xwayland) window backing surface `id`, if any.
@@ -4776,9 +4886,9 @@ impl State {
             (PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1)
         };
         // Decorations are decided the same way `sync_window_to_scene` will for
-        // this window (a fresh row has no client-decoration request yet, and a
-        // just-mapped window is not fullscreen).
-        let ssd = crate::decoration::has_ssd(false, false);
+        // this window (a just-mapped window is not fullscreen).
+        let has_own_bar = !surface.decorations().title;
+        let ssd = crate::decoration::has_ssd(has_own_bar, false);
         let content = Rectangle {
             x: 0,
             y: 0,
@@ -4794,10 +4904,8 @@ impl State {
             .add_window(&app_id, &title, pid, geometry);
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
-        self.raise(window_id);
-        self.keep_back_behind_lock(window_id, previous);
-        self.sync_window_to_scene(window_id);
-        self.sync_focus_change(previous);
+        self.window_manager.set_has_own_bar(window_id, has_own_bar);
+        self.show_opened(window_id, previous);
         // What the client asked for before it was mapped, in `mapped`'s order.
         if requested.maximized {
             self.set_maximized_target(window_id, true);
@@ -5171,6 +5279,25 @@ impl State {
         }
     }
 
+    /// Have window `id`, which its client has just hidden, be where it last floated: xdg-shell
+    /// discards with an unmap what it was besides, and wlroots what its client asked for. What that
+    /// asks for from here on counts for when it is shown again.
+    fn discard_state(&mut self, id: WindowId) {
+        // First of all, as a window that is dragged goes back to what it was before.
+        self.let_go_of(id);
+        self.window_manager.set_fullscreen(id, false);
+        if let Some(below) = self.fullscreen_saved_geometry.remove(&id) {
+            self.window_manager.set_geometry(id, below);
+        }
+        self.float(id);
+    }
+
+    /// Whether a client may not have its window `id` cover the desktop now: behind the lock, where
+    /// nobody sees who does. One that is yet to be shown again may, as a new one.
+    fn may_not_cover(&self, id: WindowId) -> bool {
+        self.session_locked && !self.window_manager.is_hidden(id)
+    }
+
     /// Apply a client-requested maximize/unmaximize for `toplevel`, reporting
     /// whether the model actually changed -- i.e. whether
     /// `sync_window_to_scene` will have sent the client a configure of its
@@ -5179,8 +5306,7 @@ impl State {
     /// answer with a bare configure instead, so the request is never left
     /// unanswered.
     ///
-    /// Refused behind the lock, where nobody sees who covers the desktop. The
-    /// way back is not.
+    /// Refused where [`Self::may_not_cover`] says so. The way back is not.
     ///
     /// Wired to `ToplevelHandler::request_maximize`.
     pub fn reconcile_maximized(
@@ -5195,7 +5321,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.maximized != target);
-        let changes = changes && !(target && self.session_locked);
+        let changes = changes && !(target && self.may_not_cover(id));
         changes && self.set_maximized_target(id, target).is_some()
     }
 
@@ -5214,7 +5340,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.fullscreen != target);
-        let changes = changes && !(target && self.session_locked);
+        let changes = changes && !(target && self.may_not_cover(id));
         changes && self.set_fullscreen_target(id, target).is_some()
     }
 
@@ -6647,6 +6773,18 @@ impl State {
 
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
         use crate::dbus::DbCommand;
+        // A window that is hidden is closed for all others. This one was named before that was
+        // known there.
+        if let DbCommand::Focus(id)
+        | DbCommand::Close(id)
+        | DbCommand::Minimize(id, _)
+        | DbCommand::Maximize(id, _)
+        | DbCommand::Fullscreen(id, _)
+        | DbCommand::MoveToWorkspace(id, _) = cmd
+            && self.window_manager.is_hidden(id)
+        {
+            return None;
+        }
         match cmd {
             DbCommand::Focus(id) => {
                 let previous = self.focused_id();
@@ -8426,19 +8564,39 @@ impl State {
         let previous = self.focused_id();
         let id = self.window_manager.add_window(app_id, title, pid, geometry);
         self.wayland.bind(id, toplevel);
-        // It has its place since it was created, below those that were since.
-        self.raise(id);
-        self.keep_back_behind_lock(id, previous);
         // What its client said of the title bar before there was a window, and was answered at
         // `initial_commit`. One that said nothing sees to it itself.
         self.window_manager
             .set_has_own_bar(id, self.has_own_bar(toplevel));
+        self.show_opened(id, previous);
+        self.emit_pending();
+    }
+
+    /// Show window `id`, which has the focus as it has just opened, above all others, and give it
+    /// the keyboard. `previous` had the focus before.
+    fn show_opened(&mut self, id: WindowId, previous: Option<WindowId>) {
+        // It has its place since it was created, below those that were since.
+        self.raise(id);
+        self.keep_back_behind_lock(id, previous);
         // Explicit sync of the new window first (re-review minor 2):
         // `sync_focus_change` also reaches it today, but only because
-        // `add_window` autofocuses onto the active workspace.
+        // it was focused on the active workspace.
         self.sync_window_to_scene(id);
         self.sync_focus_change(previous);
-        self.emit_pending();
+    }
+
+    /// Show window `id` again, which its client had hidden, as one that opens: where the user is,
+    /// on top, and with the keyboard. One that was minimized as it was hidden no longer is. Its
+    /// size and place are still its own.
+    fn open_again(&mut self, id: WindowId) {
+        let previous = self.focused_id();
+        // Before the others are told of it.
+        let active = self.window_manager.active_workspace();
+        self.window_manager.set_workspace(id, active);
+        self.window_manager.set_minimized(id, false);
+        self.window_manager.set_mapped(id, true);
+        self.window_manager.focus(id);
+        self.show_opened(id, previous);
     }
 
     /// Window `id`, which has just opened on top, takes neither the keyboard nor the place on
@@ -8457,62 +8615,44 @@ impl State {
     }
 
     /// Whether the client of a toplevel, mapped or not, sees to the title bar. That is so also
-    /// where it says nothing: one that knows of others' title bars asks for them.
+    /// where it says nothing: one that knows of others' title bars asks for them. One that speaks
+    /// both protocols goes by xdg-decoration, where it does as it is told.
     fn has_own_bar(&self, key: crate::wayland::ToplevelKey) -> bool {
-        self.own_bars.get(&key).copied().unwrap_or(true)
+        let said = self.own_bars.get(&key).copied();
+        said.unwrap_or_else(|| !self.wayland.has_our_bar_by_kde(key))
     }
 
-    /// Whether the client sees to the title bar of `key` from now on.
-    fn set_has_own_bar(&mut self, key: crate::wayland::ToplevelKey, has_own_bar: bool) {
-        self.own_bars.insert(key, has_own_bar);
+    /// The client of `key` has said something of its title bar, or no longer does.
+    fn bar_may_have_changed(&mut self, key: crate::wayland::ToplevelKey) {
+        // Its first frame has a title bar over it, or none, by this.
+        if let Some(opening) = self.opening.get(&key) {
+            self.stage_opening_size(key, opening);
+        }
+        // The band may have to appear or vanish, and the client's content rect changes with it.
         if let Some(window) = self.wayland.window_for(key) {
-            self.window_manager.set_has_own_bar(window, has_own_bar);
+            self.window_manager
+                .set_has_own_bar(window, self.has_own_bar(key));
+            self.sync_window_to_scene(window);
+            self.emit_pending();
         }
     }
 
     /// Tell the client of `key` who sees to the title bar, if it asked. Not that nobody does while
     /// it is fullscreen: it is not told again when it no longer is.
     fn answer_decoration(&self, key: crate::wayland::ToplevelKey) {
-        self.wayland
-            .set_decoration_mode(key, self.decoration_answer(key));
-    }
-
-    /// What [`Self::answer_decoration`] tells the client of `key`.
-    fn decoration_answer(&self, key: crate::wayland::ToplevelKey) -> wlr::DecorationMode {
-        if self.has_own_bar(key) {
+        let mode = if self.has_own_bar(key) {
             wlr::DecorationMode::ClientSide
         } else {
             wlr::DecorationMode::ServerSide
-        }
-    }
-
-    /// Have a client that is to map get our title bar if it has the object to speak of one and
-    /// never did: it leaves that to us. Nobody tells of that.
-    fn note_open_decoration(&mut self, key: crate::wayland::ToplevelKey) {
-        let ours = wlr::DecorationMode::ServerSide;
-        if !self.own_bars.contains_key(&key) && self.wayland.has_decoration(key, ours) {
-            self.set_has_own_bar(key, false);
-        }
-    }
-
-    /// Take the title bar from a client that no longer wants to talk about it, as Qt does for a
-    /// window that becomes frameless. Nobody tells of that. Returns whether it had ours.
-    fn note_lost_decoration(&mut self, key: crate::wayland::ToplevelKey) -> bool {
-        let answer = self.decoration_answer(key);
-        if !self.own_bars.contains_key(&key) || self.wayland.has_decoration(key, answer) {
-            return false;
-        }
-        let had_ours = !self.has_own_bar(key);
-        self.set_has_own_bar(key, true);
-        // What it says from here on is the first word again.
-        self.own_bars.remove(&key);
-        had_ours
+        };
+        self.wayland.set_decoration_mode(key, mode);
     }
 
     /// Stage the size and state `toplevel` will have once `mapped` has run, so
     /// that the client's very first buffer is already the right one instead of
     /// being resized a frame later. That is what it asked for if it was never
-    /// mapped, and its window's if it was.
+    /// mapped, and its window's if it was: where that last floated, or what it
+    /// has asked for since it hid.
     ///
     /// The size is that of the content, not of the frame.
     fn stage_opening(&mut self, toplevel: &wlr::Toplevel<'_>) {
@@ -8555,6 +8695,9 @@ impl State {
         if let Some(runtime) = self.wayland.runtime() {
             runtime.set_toplevel_maximized(toplevel.id(), maximized);
             runtime.set_toplevel_fullscreen(toplevel.id(), fullscreen);
+            // wlroots still has these from before it was hidden.
+            runtime.set_toplevel_activated(toplevel.id(), false);
+            runtime.set_toplevel_tiled(toplevel.id(), wlr::Edges::default());
         }
         self.opening.insert(key, opening);
     }
@@ -8758,6 +8901,9 @@ impl State {
 
     /// Have the compositor library's handle, once boot has one, and make it what is chosen.
     pub fn use_runtime(&mut self, runtime: wlr::Runtime) {
+        // Or a film keeps the screen on in a window that nobody can see. Which windows those
+        // are is told where they are shown and hidden.
+        runtime.set_idle_inhibit_by_visibility(true);
         self.wayland.attach(runtime);
         self.show_chosen_pointer();
     }
@@ -9750,12 +9896,11 @@ impl wlr::ToplevelHandler for State {
         // xdg-shell requires a configure here; `stage_opening` has what is in
         // it.
         let key = crate::wayland::ToplevelKey::new(toplevel.id());
-        self.note_open_decoration(key);
-        self.note_lost_decoration(key);
         self.answer_decoration(key);
         if let Some(runtime) = self.wayland.runtime() {
-            // What a client can ask for in its own title bar. Of the rest we do not hear.
-            let can = wlr::WmCapabilities::MAXIMIZE | wlr::WmCapabilities::FULLSCREEN;
+            // What a client can ask for in its own title bar. A window menu we have not.
+            use wlr::WmCapabilities as Can;
+            let can = Can::MAXIMIZE | Can::FULLSCREEN | Can::MINIMIZE;
             runtime.set_toplevel_wm_capabilities(toplevel.id(), can);
         }
         self.stage_opening(toplevel);
@@ -9765,17 +9910,10 @@ impl wlr::ToplevelHandler for State {
         let id = toplevel.id();
         let key = crate::wayland::ToplevelKey::new(id);
         self.opening.remove(&key);
-        self.note_open_decoration(key);
-        self.note_lost_decoration(key);
         if let Some(window_id) = self.wayland.window_for(key) {
-            // Remapped after an unmap: the model row survived, so this is a
-            // visibility change rather than a new window. Task 14: the
-            // model itself now tracks that state, so flip it back before
-            // syncing -- otherwise `is_visible`/`alt_tab_entries` would keep
-            // treating a window the client just remapped as still absent.
+            // Remapped after an unmap: the model row survived.
             tracing::info!(?id, ?window_id, "toplevel remapped");
-            self.window_manager.set_mapped(window_id, true);
-            self.sync_window_to_scene(window_id);
+            self.open_again(window_id);
             let was = self.window_manager.get(window_id).map(|w| w.geometry);
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
             let is = self.window_manager.get(window_id).map(|w| w.geometry);
@@ -9865,7 +10003,9 @@ impl wlr::ToplevelHandler for State {
         // covered too; when no successor exists it clears the pointer,
         // matching `remove_window`.
         self.window_manager.release_focus(window);
+        self.discard_state(window);
         self.sync_focus_change(previous);
+        self.leave_out_of_cycling(window);
         self.emit_pending();
     }
 
@@ -9956,11 +10096,9 @@ impl wlr::ToplevelHandler for State {
             return;
         };
         self.note_size_limits(window_id, toplevel.state());
-        if self.note_lost_decoration(key) {
-            self.sync_window_to_scene(window_id);
-            self.emit_pending();
-        }
-        if toplevel.configure_pending() {
+        // The commit that hides a window comes with the size of the frame before it, and what it
+        // was then is discarded by now. `mapped` adopts the next one.
+        if toplevel.configure_pending() || self.window_manager.is_hidden(window_id) {
             return;
         }
         self.adopt_drawn_size(window_id, toplevel.window_geometry());
@@ -9993,20 +10131,43 @@ impl wlr::ToplevelHandler for State {
         preference: Option<wlr::DecorationMode>,
     ) {
         let key = crate::wayland::ToplevelKey::new(id);
-        let window = self.wayland.window_for(key);
-        self.set_has_own_bar(key, preference == Some(wlr::DecorationMode::ClientSide));
+        let has_own_bar = preference == Some(wlr::DecorationMode::ClientSide);
+        self.own_bars.insert(key, has_own_bar);
         self.answer_decoration(key);
-        // Its first frame has a title bar over it, or none, by this answer.
-        if let Some(opening) = self.opening.get(&key) {
-            self.stage_opening_size(key, opening);
-        }
+        self.bar_may_have_changed(key);
+    }
 
-        // The band may have to appear or vanish, and the client's content
-        // rect changes with it. A window that isn't in the model yet has
-        // nothing to sync -- its first sync comes with `mapped`.
-        if let Some(window) = window {
-            self.sync_window_to_scene(window);
-            self.emit_pending();
+    /// It leaves the title bar to us until it says otherwise.
+    fn decoration_created(&mut self, id: wlr::ToplevelId) {
+        let key = crate::wayland::ToplevelKey::new(id);
+        self.own_bars.insert(key, false);
+        self.bar_may_have_changed(key);
+    }
+
+    /// As Qt does for a window that becomes frameless.
+    fn decoration_destroyed(&mut self, id: wlr::ToplevelId) {
+        let key = crate::wayland::ToplevelKey::new(id);
+        self.own_bars.remove(&key);
+        self.bar_may_have_changed(key);
+    }
+
+    fn server_decoration_changed(
+        &mut self,
+        id: wlr::ToplevelId,
+        _: Option<wlr::ServerDecorationMode>,
+    ) {
+        self.bar_may_have_changed(crate::wayland::ToplevelKey::new(id));
+    }
+
+    fn request_minimize(&mut self, id: wlr::ToplevelId) {
+        let key = crate::wayland::ToplevelKey::new(id);
+        // It hands the focus to another window.
+        if let Some(window) = self
+            .wayland
+            .window_for(key)
+            .filter(|_| !self.session_locked)
+        {
+            self.set_minimized_and_reconcile(window, true);
         }
     }
 
@@ -10398,10 +10559,8 @@ impl wlr::ToplevelHandler for State {
         }
         if let Some(&window_id) = self.xwayland_windows.get(&sid) {
             // Remapped after an unmap while the row survived (an X11 window can
-            // unmap and map again keeping its id). Treat it as a visibility
-            // change, matching the xdg `mapped` remap arm.
-            self.window_manager.set_mapped(window_id, true);
-            self.sync_window_to_scene(window_id);
+            // unmap and map again keeping its id), as in the xdg `mapped`.
+            self.open_again(window_id);
             self.emit_pending();
             return;
         }
@@ -10435,6 +10594,18 @@ impl wlr::ToplevelHandler for State {
         };
         let title = surface.title().unwrap_or_default();
         if self.window_manager.set_title(window_id, title).is_some() {
+            self.sync_window_to_scene(window_id);
+            self.emit_pending();
+        }
+    }
+
+    fn xwayland_decorations_changed(&mut self, surface: &wlr::XwaylandSurface<'_>) {
+        let Some(&window_id) = self.xwayland_windows.get(&surface.id()) else {
+            return;
+        };
+        let has_own_bar = !surface.decorations().title;
+        let changed = self.window_manager.set_has_own_bar(window_id, has_own_bar);
+        if changed.is_some() {
             self.sync_window_to_scene(window_id);
             self.emit_pending();
         }
@@ -13454,6 +13625,32 @@ mod tests {
             rx.try_recv().is_err(),
             "no session was active, nothing should be emitted"
         );
+    }
+
+    /// An alt-tab session has no step to a window that goes meanwhile, and one with no window left
+    /// ends as any other. An X11 window that is hidden goes as well.
+    // Mutation check: do not leave it out in `forget_window`.
+    #[test]
+    fn an_alt_tab_session_goes_on_without_a_window_that_is_gone() {
+        let (mut state, rx) = state_with_output(1000, 800);
+        let [a, b, c] =
+            ["a", "b", "c"].map(|it| state.window_manager.add_window(it, it, 1, DEFAULT_GEO));
+        state.apply_action("cycle:alt_tab").unwrap();
+        assert_eq!(state.focused_id(), Some(b));
+        state.forget_window(a);
+        state.apply_action("cycle:alt_tab").unwrap();
+        assert_eq!(state.focused_id(), Some(c));
+        for id in [b, c] {
+            state.forget_window(id);
+        }
+        state.apply_action("cycle:alt_tab").unwrap();
+        state.end_alt_tab();
+        let told = rx.try_iter().filter_map(|e| match e.event {
+            Event::AltTabState(told) => Some((told.active, told.entries)),
+            _ => None,
+        });
+        assert_eq!(told.last(), Some((false, vec![])));
+        assert!(!state.alt_tab.is_active());
     }
 
     /// Important #2: `saved_geometry` used to be a single map shared by
@@ -17359,6 +17556,28 @@ mod tests {
             rx.try_recv().is_err(),
             "an unchanged maximize target must not re-emit"
         );
+    }
+
+    /// A popup is in the room that it has if none of its four edges is outside, and what a client
+    /// says of its size does not overflow.
+    // Mutation check: leave out any of the four, or add without saturating.
+    #[test]
+    fn a_popup_is_within_its_room_with_all_four_edges() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        let is_within = |it| State::rect_is_within(it, rect(-10, -20, 100, 80));
+        assert!(is_within(rect(-10, -20, 100, 80)));
+        assert!(is_within(rect(0, 0, 10, 10)));
+        assert!(!is_within(rect(-11, 0, 10, 10)));
+        assert!(!is_within(rect(0, -21, 10, 10)));
+        assert!(!is_within(rect(81, 0, 10, 10)));
+        assert!(!is_within(rect(0, 51, 10, 10)));
+        assert!(!is_within(rect(1, 1, i32::MAX, i32::MAX)));
+        assert!(!is_within(rect(i32::MIN, i32::MIN, i32::MIN, i32::MIN)));
     }
 
     /// J1: `arrange_layers` re-homes each maximized window through its own

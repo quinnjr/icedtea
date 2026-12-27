@@ -203,7 +203,7 @@ impl Stack {
     }
 
     fn report(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.report)
+        icedtea_ui::report::read(&self.report)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
