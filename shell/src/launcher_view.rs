@@ -44,6 +44,7 @@ use icedtea_ui::icons::entry::{self, desktop_paths, fingerprint, try_exec_resolv
 use crate::app_icon::{IconClient, IconWorker, Resolved, app_image, badge};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::menu_store::{Loaded, MenuStore, Saving};
+use crate::launcher::opener::{Opener, Unseen};
 use crate::launcher::provider::SETTINGS_PAGES;
 use crate::launcher::user_dirs::{
     CLICK_ANSWER, Folder, FolderReader, FoldersProvider, Places, why_gone,
@@ -278,6 +279,8 @@ pub enum LauncherMsg {
     IconsResolved(Resolved),
     /// The user's folders, if they are others than the last time.
     FoldersRead(Vec<Folder>),
+    /// Something that a menu had opened, this one or one before it, was not.
+    OpenFailed(Unseen),
     /// The files to search.
     FilesRead(std::sync::Arc<FilesProvider>),
     /// What the registry has of the menu, which took too long to wait for.
@@ -598,59 +601,10 @@ fn xdg_open_program() -> &'static str {
         .unwrap_or(XDG_OPEN_NAME)
 }
 
-/// Open one file with the desktop's registered handler via the local
-/// `xdg-open` dispatcher — the same local-helper pattern the power row uses
-/// for `icedtea-session`. The program is resolved once
-/// ([`xdg_open_program`]), so a `PATH` mutated between menu load and click
-/// cannot redirect the open; the child is reaped on a detached thread so a
-/// long-lived handler never zombies and never blocks the launcher loop. A
-/// non-zero exit is logged with the path ([`open_exit_result`]) — it cannot
-/// become a status line without a channel back into the model, which this
-/// fire-and-forget seam does not have. The compositor `SpawnApp` path takes
-/// an app id and no argv, so it cannot carry a file path; this deliberately
-/// does **not** extend that D-Bus interface with argv.
-fn xdg_open(path: &str) -> std::io::Result<()> {
-    open_detached(xdg_open_program(), path)
-}
-
-/// Spawn `program path`, refusing an empty or `-`-leading path before any
-/// spawn (either would read as an option). No `--`: `xdg-open` rejects it. The child is reaped off-thread; split from [`xdg_open`] so tests
-/// can drive a stub program hermetically.
-fn open_detached(program: &str, path: &str) -> std::io::Result<()> {
-    if path.is_empty() || path.starts_with('-') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to open a path that starts with '-': {path:?}"),
-        ));
-    }
-    let child = std::process::Command::new(program).arg(path).spawn()?;
-    let path = path.to_string();
-    let _ = std::thread::Builder::new()
-        .name("xdg-open-reaper".into())
-        .spawn(move || {
-            let mut child = child;
-            match child.wait() {
-                Ok(status) => {
-                    if let Err(detail) = open_exit_result(status, &path) {
-                        tracing::warn!(path = %path, %detail, "xdg-open reported a failure");
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(path = %path, %err, "xdg-open could not be reaped");
-                }
-            }
-        });
-    Ok(())
-}
-
-/// Map one reaped `xdg-open` exit to success/failure for the log. Split out
-/// so a real non-zero exit is testable without the detached thread.
-fn open_exit_result(status: std::process::ExitStatus, path: &str) -> Result<(), String> {
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("xdg-open exited with {status} opening {path}"))
-    }
+/// Opens one file or folder with the desktop's program for it. The compositor's `SpawnApp` takes an
+/// app id and no path, so `xdg-open` does it.
+fn xdg_open(opener: Opener) -> FileOpener {
+    Rc::new(move |path| opener.open(xdg_open_program(), path))
 }
 
 /// Which pane a row belongs to. One app may have a row in each, and the focus and the
@@ -719,7 +673,7 @@ impl LauncherModel {
             asked: Vec::new(),
             saving: Saving::default(),
             refused: None,
-            file_open: Rc::new(xdg_open),
+            file_open: xdg_open(Opener::default()),
             on_persist: None,
             waits_for_pins: false,
             opened: Rc::default(),
@@ -1413,6 +1367,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         | LauncherMsg::IconsResolved(_)
         | LauncherMsg::FoldersRead(_)
         | LauncherMsg::FilesRead(_)
+        | LauncherMsg::OpenFailed(_)
         | LauncherMsg::ConfigCame(_)
         | LauncherMsg::Saving(_)
         | LauncherMsg::StoreChanged(_)
@@ -1638,6 +1593,15 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             Cmd::None
         }
         LauncherMsg::FoldersRead(folders) => m.news(|m| m.folders = folders),
+        LauncherMsg::OpenFailed(failure) => {
+            // One that closes shows nothing, and leaves it for a notification.
+            if m.open
+                && let Some(line) = failure.show()
+            {
+                m.status = Some(line);
+            }
+            Cmd::None
+        }
         LauncherMsg::FilesRead(files) => m.news(|m| m.files = Some(files)),
         LauncherMsg::PinToTaskbar(id) => {
             m.taskbar_pins.pin(&id);
@@ -2682,7 +2646,7 @@ const WIDE_ROW_CHARS: usize = 48;
 
 /// Characters of a settings or file result's title, and of the subtitle
 /// beside it.
-const RESULT_TITLE_CHARS: usize = 32;
+pub(crate) const RESULT_TITLE_CHARS: usize = 32;
 const RESULT_SUBTITLE_CHARS: usize = 28;
 
 /// Characters of a name each unit of a tile's width shows.
@@ -3250,6 +3214,7 @@ pub fn supervise(
         store: MenuStore::new(icedtea_registry_schema::connect_in_time, tell_bar),
         power: PowerLine::default(),
         folders: FolderReader::new(Places::from_env()),
+        opener: Opener::default(),
     };
     // A reopen that arrives while the old menu is still tearing down (an
     // `Open` during shutdown) cannot spawn yet — the slot is held — so the
@@ -3315,6 +3280,7 @@ struct Shared {
     store: MenuStore,
     power: PowerLine,
     folders: FolderReader,
+    opener: Opener,
 }
 
 /// Spawn one launcher surface into `running`: the `supervise` loop's spawn
@@ -3435,6 +3401,7 @@ fn run_surface(
         store,
         power,
         folders,
+        opener,
     } = shared;
     let notify = {
         let panel_tx = panel_tx.clone();
@@ -3466,6 +3433,7 @@ fn run_surface(
     }));
     // Not waited for: they may be on a disk that hangs. The files to search come the same way.
     (model.folders, model.files) = folders.open(inbox.sender());
+    model.file_open = xdg_open(opener.clone());
     model.on_close = Some(notify.clone());
     // Write-back for the next open: pins reach the launcher keys as they are made,
     // and what was launched on every close, on the thread of the store: the menu goes at once.
@@ -3507,6 +3475,7 @@ fn run_surface(
     let menu_pending = Rc::clone(&model.menu_pending);
     let frame_tx = inbox.sender();
     let look_tx = inbox.sender();
+    opener.menu_opened(inbox.sender());
     let _listening = crate::style::on_change(move || drop(look_tx.send(LauncherMsg::LookChanged)));
     let mut on_frame = menu_frame_hook(menu_open, menu_pending, menu_boxes, frame_tx);
     let mut is_shown = false;
@@ -3538,6 +3507,8 @@ fn run_surface(
     if let Err(err) = app.run(window) {
         crate::note_end("the launcher", &err);
     }
+    // Before the next one opens.
+    opener.menu_closed();
     store.look_again();
     // Completion first: the supervisor may open the next menu off this,
     // and it must never see a stale slot. Then the panel notification.
@@ -4984,43 +4955,6 @@ mod tests {
             "a missing binary is an io failure, never a panic"
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The real file-open seam, hermetically: `-`-leading and empty paths are
-    /// refused before any spawn, a missing program is a spawn failure (no
-    /// panic), and `/bin/true`/`/bin/false` pin the reaped-exit mapping the
-    /// detached reaper logs. This is the `xdg-open` path with the program
-    /// stubbed, never a real browser.
-    #[test]
-    fn open_detached_refuses_option_like_paths_and_maps_exit_status() {
-        for bad in ["-rf", "--", ""] {
-            let err = open_detached("/bin/true", bad).expect_err("refused before spawning");
-            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
-        }
-        assert!(
-            open_detached("/bin/true", "/tmp/report.txt").is_ok(),
-            "a real spawn succeeds"
-        );
-        assert!(
-            open_detached("/nonexistent-xdg-open-icedtea", "/tmp/report.txt").is_err(),
-            "a missing program is a spawn failure, never a panic"
-        );
-        // The reaped status is what the detached reaper logs.
-        let ok = std::process::Command::new("/bin/true")
-            .status()
-            .expect("/bin/true runs");
-        assert!(
-            open_exit_result(ok, "/tmp/report.txt").is_ok(),
-            "exit 0 is success"
-        );
-        let failed = std::process::Command::new("/bin/false")
-            .status()
-            .expect("/bin/false runs");
-        let detail = open_exit_result(failed, "/tmp/report.txt").expect_err("exit 1 is a failure");
-        assert!(
-            detail.contains("report.txt"),
-            "the failed open names the path: {detail}"
-        );
     }
 
     /// Each pin is stored as it is made: the session may end with the menu still open. What was
@@ -6918,7 +6852,7 @@ mod tests {
     fn a_missing_opener_is_named_and_not_the_folder() {
         let (mut m, _) = seeded();
         m.open = true;
-        m.file_open = Rc::new(|path| open_detached("/nonexistent/xdg-open", path));
+        m.file_open = Rc::new(|path| Opener::default().open("/nonexistent/xdg-open", path));
         let dir = std::env::temp_dir().display().to_string();
         let _ = m.open_file(&dir);
         let status = m.status.clone().expect("a status line");
@@ -6927,6 +6861,23 @@ mod tests {
             "{status}"
         );
         assert!(!status.contains(&dir), "{status}");
+    }
+
+    /// `xdg-open` says only after a while that there is no program for it.
+    // Mutation check: take it in a menu that closes.
+    #[test]
+    fn what_was_not_opened_is_said_in_the_menu_that_is_open() {
+        let (mut m, _) = seeded();
+        let failure = Unseen::of_folder();
+        let _ = update(&mut m, LauncherMsg::OpenFailed(failure.clone()));
+        assert_eq!(m.status, None, "it is not open");
+        m.open = true;
+        m.logout_armed.set(true);
+        let done = update(&mut m, LauncherMsg::OpenFailed(failure.clone()));
+        assert!(matches!(done, Cmd::None), "it stays open");
+        assert_eq!(m.status.as_deref(), Some("Could not open Music."));
+        assert!(m.logout_armed.get(), "the user did nothing");
+        assert_eq!(failure.show(), None, "once");
     }
 
     fn folder(dir: UserDir, path: &std::path::Path) -> Folder {
@@ -7428,36 +7379,6 @@ mod tests {
         assert_eq!(row_text("A–B’s “C”", 9), "A–B’s “C”");
         assert_eq!(row_text("日本語", 6), "日本語");
         assert_eq!(row_text("日本語版", 6), "日本\u{2026}");
-    }
-
-    /// `xdg-open` exits with a syntax error on any option it does not know,
-    /// `--` included, so the path must be its only argument.
-    #[test]
-    fn the_opener_gets_the_path_and_nothing_else() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = std::env::temp_dir().join(format!("icedtea-opener-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let (stub, out) = (dir.join("open"), dir.join("args"));
-        std::fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\necho \"$@\" > {0}.part && mv {0}.part {0}\n",
-                out.display()
-            ),
-        )
-        .expect("stub");
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        open_detached(stub.to_str().expect("utf-8"), "/home/user").expect("spawns");
-        let mut args = None;
-        for _ in 0..200 {
-            args = std::fs::read_to_string(&out).ok();
-            if args.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        std::fs::remove_dir_all(&dir).expect("cleanup");
-        assert_eq!(args.as_deref(), Some("/home/user\n"));
     }
 
     /// The debounced copy of an edit arrives up to 150 ms after it.
