@@ -721,21 +721,19 @@ fn follow_policy(flow: Arc<LockFlow>, idle: idle::IdleLock) -> std::io::Result<(
     if let Err(err) = flow.watch_locker() {
         tracing::error!(%err, "nobody checks whether the lock screen works");
     }
+    flow.expect_policy(POLICY_BUDGET);
     let connect = icedtea_registry_schema::connect_in_time;
-    power::follow(None, connect, go_by(flow, set_timeout, Instant::now()))?;
+    power::follow(None, connect, go_by(flow, set_timeout))?;
     Ok(())
 }
 
-/// What does so with what was read of it, since `started`.
+/// What does so with what was read of it.
 fn go_by(
     flow: Arc<LockFlow>,
     set_timeout: impl Fn(Option<u64>),
-    started: Instant,
 ) -> impl FnMut(Result<Policy, RegistryError>) {
-    let mut is_known = false;
     move |policy| match policy {
         Ok(policy) => {
-            is_known = true;
             let locker = policy.power.locker_command.as_deref().unwrap_or("(none)");
             tracing::info!(locker, "read the power policy");
             if !policy.damaged.is_empty() {
@@ -749,15 +747,12 @@ fn go_by(
         // does not help, so the user hears of it at once.
         Err(err) if power::is_damage(&err) => {
             tracing::error!(%err, "the locker_command is damaged; trying again");
-            is_known = true;
             flow.forget_policy(Trouble::LockerDamaged);
         }
         // What was known before still holds.
         Err(err) => {
-            tracing::error!(%err, is_known, "cannot read the power policy; trying again");
-            if !is_known && started.elapsed() >= POLICY_BUDGET {
-                flow.cannot_lock(false);
-            }
+            tracing::error!(%err, "cannot read the power policy; trying again");
+            flow.policy_failed();
         }
     }
 }
@@ -830,7 +825,7 @@ mod tests {
     use icedtea_session::notice::Trouble;
     use icedtea_session::wm_client::RecordingWm;
 
-    use super::{POLICY_BUDGET, ask_for_name, go_by, parse_subcommand};
+    use super::{ask_for_name, go_by, parse_subcommand};
 
     /// Nothing locks along with another daemon only because the bus is slow, but a bus that
     /// never says does not keep everything from locking.
@@ -884,8 +879,9 @@ mod tests {
         flow.tell_user_with(Box::new(move |told| {
             sink.lock().unwrap().push(told.map(|told| told.trouble));
         }));
-        let started = Instant::now() - POLICY_BUDGET;
-        let mut hear = go_by(flow, |_| {}, started);
+        flow.on_lock();
+        assert_eq!(*told.lock().unwrap(), []);
+        let mut hear = go_by(flow, |_| {});
         let policy = |locker: Option<&str>, idle, damaged: &[&'static str]| {
             Ok(Policy {
                 power: Power {
