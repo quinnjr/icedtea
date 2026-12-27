@@ -5,11 +5,12 @@ mod support;
 mod without_bus;
 
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use icedtea_contract::system::SYSTEM_BUS_NAME;
 use support::client::Network;
 use support::{private_bus, wait, world};
+use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 fn daemon(world: &support::World) -> Command {
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_icedtea-system"));
@@ -37,6 +38,23 @@ fn a_second_one_leaves_without_a_failure() {
     let _client = world.start();
     let status = daemon(&world).status().unwrap();
     assert!(status.success(), "{status}");
+}
+
+/// Mutation check: allow a replacement.
+#[test]
+fn nobody_takes_its_name() {
+    let Some(mut world) = world() else { return };
+    let client = world.start();
+    let flags = RequestNameFlags::REPLACE_EXISTING | RequestNameFlags::DO_NOT_QUEUE;
+    let answer = client.request_name_with_flags(SYSTEM_BUS_NAME, flags);
+    assert!(
+        matches!(
+            answer,
+            Ok(RequestNameReply::Exists) | Err(zbus::Error::NameTaken)
+        ),
+        "{answer:?}"
+    );
+    assert!(world.daemon().try_wait().unwrap().is_none());
 }
 
 /// Mutation check: end with the system bus, or don't look for it again.
@@ -121,11 +139,18 @@ fn it_does_not_wake_while_nothing_happens() {
     network.get_state().unwrap();
     // It asks the system bus for the services first, which takes as long as it takes.
     let process = world.daemon().id();
-    let quiet = |_| {
-        let before = sleeps(process);
-        assert!(before > 0);
-        std::thread::sleep(Duration::from_secs(3));
-        sleeps(process) == before
-    };
-    assert!((0..5).any(quiet));
+    let began = Instant::now();
+    let (mut count, mut last, mut woke) = (sleeps(process), Duration::ZERO, Vec::new());
+    assert!(count > 0);
+    // After 10 s it sees whether there is a sound server by then, and its first questions
+    // would be too late by now.
+    while began.elapsed() - last < Duration::from_secs(10) {
+        assert!(began.elapsed() < Duration::from_secs(40), "{woke:?}");
+        std::thread::sleep(Duration::from_millis(100));
+        let now = sleeps(process);
+        if now != count {
+            (count, last) = (now, began.elapsed());
+            woke.push(last);
+        }
+    }
 }
