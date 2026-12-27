@@ -7,7 +7,8 @@
 //! They may be a password by mistake, or anything else, so it has to be the menu that gets them:
 //! a surface that says it is one, of the process that has [`SHELL_BUS_NAME`], and of nobody in a
 //! sandbox. The bus gives a name to one connection at a time and tells the process that connected,
-//! and a sandbox may not take it. While nobody has it, no key is held.
+//! and a sandbox may not take it. While nobody has it, no key is held for a menu that is
+//! to come.
 //!
 //! If the menu is late, what was held is lost, and so is the rest of what is being typed: the
 //! window would have the end of a word, and Enter after it. See [`StartMenu::typed`]. So it is if
@@ -162,16 +163,17 @@ impl StartMenu {
     }
 
     /// Whom the keys are for, once that is known and it can have them. A menu that has closed is
-    /// waited for: it has the keyboard until it is gone.
-    fn settles(&mut self) -> Option<For> {
+    /// waited for: it has the keyboard until it is gone. One that a shell before this left is not,
+    /// unless it `has_keyboard` now: this shell will not close it.
+    fn settles(&mut self, has_keyboard: bool) -> Option<For> {
         let asked = self.asked?;
+        let is_of_shell = self.surface_of == self.shell;
         let goes_to = if asked.is_open? {
             For::Menu {
-                // Not the one that a shell before this left.
-                id: self.surface.filter(|_| self.surface_of == self.shell)?,
+                id: self.surface.filter(|_| is_of_shell)?,
                 has_keyboard: self.has_keyboard?,
             }
-        } else if self.surface.is_none() {
+        } else if self.surface.is_none() || !(is_of_shell || has_keyboard) {
             For::Window(asked.window)
         } else {
             return None;
@@ -465,7 +467,8 @@ impl State {
 
     /// If it is known by now whom they are for.
     fn send_keys_typed_ahead(&mut self) {
-        let Some(goes_to) = self.start_menu.settles() else {
+        let has_keyboard = self.start_menu_has_keyboard();
+        let Some(goes_to) = self.start_menu.settles(has_keyboard) else {
             return;
         };
         let target = match goes_to {
@@ -585,31 +588,31 @@ mod tests {
         assert!(menu.ask(2, window));
         menu.came(id);
         menu.is_on_screen(id, true);
-        assert_eq!(menu.settles(), None, "it may be the one before");
+        assert_eq!(menu.settles(true), None, "it may be the one before");
         for (process, event) in [(None, 2), (Some(2), 2), (Some(1), 1)] {
             menu.answered(process, event, true);
-            assert_eq!(menu.settles(), None, "{process:?} {event}");
+            assert_eq!(menu.settles(true), None, "{process:?} {event}");
         }
         menu.answered(Some(1), 2, true);
-        assert_eq!(menu.settles(), to_menu);
-        assert_eq!(menu.settles(), None, "once");
+        assert_eq!(menu.settles(true), to_menu);
+        assert_eq!(menu.settles(true), None, "once");
 
         assert!(
             menu.ask(3, window),
             "it is there, and may be on its way out"
         );
         menu.answered(Some(1), 3, false);
-        assert_eq!(menu.settles(), None, "it has the keyboard still");
+        assert_eq!(menu.settles(true), None, "it has the keyboard still");
         menu.went(id);
-        assert_eq!(menu.settles(), Some(For::Window(window)));
+        assert_eq!(menu.settles(true), Some(For::Window(window)));
 
         assert!(menu.ask(4, window));
         menu.answered(Some(1), 4, true);
-        assert_eq!(menu.settles(), None, "the bus was faster");
+        assert_eq!(menu.settles(true), None, "the bus was faster");
         menu.came(id);
-        assert_eq!(menu.settles(), None, "it is not on screen");
+        assert_eq!(menu.settles(true), None, "it is not on screen");
         menu.is_on_screen(id, true);
-        assert_eq!(menu.settles(), to_menu);
+        assert_eq!(menu.settles(true), to_menu);
 
         type Ends = fn(&mut StartMenu);
         let ends: [Ends; 2] = [StartMenu::close, |menu| menu.shell_is(Some(2))];
@@ -618,7 +621,7 @@ mod tests {
             end(&mut menu);
             menu.went(id);
             menu.answered(menu.shell, 5, false);
-            assert_eq!(menu.settles(), None);
+            assert_eq!(menu.settles(true), None);
         }
     }
 
@@ -662,7 +665,8 @@ mod tests {
     }
 
     /// A menu is known until it goes, and gets nothing of what the next shell is asked for.
-    // Mutation checks: forget it with the name; take it for that of the next shell.
+    // Mutation checks: forget it with the name; take it for that of the next shell; wait for it to
+    // go though it has no keyboard, or do not though it has; do not wait for the shell's own.
     #[test]
     fn a_menu_outlasts_the_name_of_its_shell() {
         let id = LayerSurfaceId::dangling_for_test();
@@ -676,13 +680,19 @@ mod tests {
         }
         assert!(menu.ask(1, None));
         menu.answered(Some(2), 1, true);
-        assert_eq!(menu.settles(), None, "it is of the shell before");
+        assert_eq!(menu.settles(true), None, "it is of the shell before");
+        menu.answered(Some(2), 1, false);
+        assert_eq!(menu.settles(true), None, "it has the keyboard");
+        assert_eq!(menu.settles(false), Some(For::Window(None)));
 
         // As when that lost the bus for a moment.
         menu.shell_is(Some(1));
         assert!(menu.ask(2, None));
         menu.answered(Some(1), 2, true);
-        assert!(matches!(menu.settles(), Some(For::Menu { .. })));
+        assert!(matches!(menu.settles(true), Some(For::Menu { .. })));
+        assert!(menu.ask(3, None));
+        menu.answered(Some(1), 3, false);
+        assert_eq!(menu.settles(false), None, "the shell closes its own");
     }
 
     /// Only text counts, and not what follows the key or the press that closes the menu. The shell

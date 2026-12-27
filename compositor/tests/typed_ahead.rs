@@ -419,7 +419,8 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
 /// The menu had the beginning of a word and the window gets nothing of the rest, until a pause. So
 /// it is not for a menu that the user has closed: what follows is for the window then.
 // Mutation checks: lose nothing; lose it whatever the surface was, or was closed by;
-// forget the menu when the shell's name goes, or have it lose what is typed then.
+// forget the menu when the shell's name goes, or have it lose what is typed then;
+// wait for the menu of the shell before though it has no keyboard, or do not though it has.
 fn when_the_menu_goes_while_typing(registry: &Registry) {
     // Shorter than what the compositor sees as a pause.
     const PAUSE: Duration = Duration::from_millis(500);
@@ -630,6 +631,34 @@ fn when_the_menu_goes_while_typing(registry: &Registry) {
         !is_steady || heard.is_empty(),
         "the shell is gone: {heard:?}"
     );
+
+    // The next shell says that its menu is closed, and that of the one before is there yet. The
+    // window has its keys at once, or when that is gone if it has the keyboard.
+    let next = std::process::id() + 1;
+    for has_keyboard in [false, true] {
+        it.compositor
+            .send(DbCommand::ShellIs(Some(std::process::id())));
+        let old = if has_keyboard {
+            it.map(LAUNCHER_NAMESPACE, false)
+        } else {
+            LayerPanelClient::map_without_keyboard(&it.compositor.socket, LAUNCHER_NAMESPACE)
+        };
+        it.compositor.send(DbCommand::ShellIs(Some(next)));
+        it.heard();
+        it.type_keys(&[SUPER, A]);
+        it.compositor.send(DbCommand::StartMenuIs {
+            process: Some(next),
+            event: it.asked(),
+            is_open: false,
+        });
+        it.compositor.settle();
+        let at_once: &[u32] = if has_keyboard { &[] } else { &[SUPER, A] };
+        assert_eq!(it.heard(), at_once, "the next shell, {has_keyboard}");
+        it.unmap(old);
+        let after: &[u32] = if has_keyboard { &[A] } else { &[] };
+        assert_eq!(it.heard(), after, "the next shell, {has_keyboard}");
+    }
+
     // The next to ask for the name gets it.
     shell.release_name(SHELL_BUS_NAME).expect("the name");
 }
