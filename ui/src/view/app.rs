@@ -1691,6 +1691,7 @@ fn restyle_and_layout<Msg: Clone + 'static>(
     size: (u32, u32),
 ) -> Result<(), LayoutError> {
     let now = clock.now();
+    tree.drop_styles();
     restyle_tree(root, sheet, env, styles, anims, now);
     let mut measure = ControllerMeasure {
         instances,
