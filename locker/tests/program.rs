@@ -20,6 +20,7 @@ use icedtea_harness::{
 };
 use icedtea_locker::{LOCKED, Setup};
 use icedtea_registry::Value;
+use icedtea_registry_schema::power::CANNOT_UNLOCK;
 use libtest_mimic::{Arguments, Trial};
 use rustix::process::{Resource, Rlimit, setrlimit};
 use rustix::thread::{
@@ -124,6 +125,10 @@ fn main() -> ExitCode {
         test(
             "a_locked_session_stays_so_without_pams_file",
             a_locked_session_stays_so_without_pams_file,
+        ),
+        test(
+            "a_locked_account_does_not_make_a_password_wrong",
+            a_locked_account_does_not_make_a_password_wrong,
         ),
         test("no_fault_of_a_try_unlocks", no_fault_of_a_try_unlocks),
         test("a_further_question_is_asked", a_further_question_is_asked),
@@ -691,9 +696,9 @@ fn nobody_locks_what_nobody_can_unlock() {
     let check = |set: fn(&mut Command)| {
         let mut command = session.command("locker");
         set(command.arg("--check").stderr(Stdio::null()));
-        status_of(&mut command).success()
+        status_of(&mut command).code()
     };
-    assert!(check(|_| {}), "control");
+    assert_eq!(check(|_| {}), Some(0), "control");
     std::fs::remove_file(session.service()).expect("remove");
     for text in [
         None,
@@ -703,9 +708,11 @@ fn nobody_locks_what_nobody_can_unlock() {
         if let Some(text) = text {
             session.set_service(text);
         }
-        assert!(!check(|_| {}), "{text:?}");
+        // The daemon goes by it.
+        let cannot = Some(i32::from(CANNOT_UNLOCK));
+        assert_eq!(check(|_| {}), cannot, "{text:?}");
         let (status, said) = session.locker("locker", false).end();
-        assert_eq!(status.code(), Some(1), "{said}");
+        assert_eq!(status.code(), cannot, "{said}");
         assert!(said.contains("not locked"), "{said}");
         assert!(!session.is_locked());
     }
@@ -718,6 +725,42 @@ fn nobody_locks_what_nobody_can_unlock() {
     std::fs::remove_file(session.service()).expect("remove");
     session.set_service(&password_is(session.directory.path(), "ab1"));
     user.gets_in(&session, locker);
+}
+
+/// `pam_faillock`, in a stack like Arch's, says no to the right one as well.
+// Mutation check: go by its status alone.
+fn a_locked_account_does_not_make_a_password_wrong() {
+    let session = Session::new();
+    let (_compositor, socket) = session.compositor(1);
+    let counts = session.path("counts");
+    std::fs::create_dir(&counts).expect("a directory");
+    let faillock = |action: &str| {
+        let counts = counts.display();
+        format!(
+            "pam_faillock.so {action} dir={counts} deny=1 unlock_time=600 even_deny_root root_unlock_time=600\n"
+        )
+    };
+    let password = password_is(session.directory.path(), "ab1");
+    let check = password.lines().next().expect("a line");
+    let check = check.replace(
+        "[success=done default=ignore]",
+        "[success=2 default=ignore]",
+    );
+    session.set_service(&format!(
+        "auth required {}{check}\nauth optional {}auth requisite pam_deny.so\nauth required {}account required pam_permit.so\n",
+        faillock("preauth"),
+        faillock("authfail"),
+        faillock("authsucc"),
+    ));
+    let mut user = User::new(&socket);
+    let _locker = session.locker("locker", false);
+    session.wait_until_shown();
+    user.types("ab2\n");
+    user.sees("that it was wrong", WRONG);
+    user.types("ab1\n");
+    wait_for("the second", || (session.given().len() == 2).then_some(()));
+    user.sees("that it was not checked", NOT_CHECKED);
+    assert!(session.is_locked());
 }
 
 /// Whoever can take the file away has no way in, and is let in by the password once it is back.

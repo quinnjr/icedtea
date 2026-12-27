@@ -149,7 +149,8 @@ impl Panel {
             Some(Notice::Stuck) => {
                 say("The password cannot be checked any more. Press Ctrl+Alt+Delete to log out.");
             }
-            None => {}
+            // PAM's own lines are below.
+            Some(Notice::Barred) | None => {}
         }
         match flow.wait() {
             Wait::None => {}
@@ -176,7 +177,9 @@ impl Panel {
             hint,
             is_wrong: matches!(
                 flow.notice(),
-                Some(Notice::Wrong | Notice::Failed | Notice::Full | Notice::Stuck)
+                Some(
+                    Notice::Wrong | Notice::Failed | Notice::Barred | Notice::Full | Notice::Stuck
+                )
             ),
             lines,
         }

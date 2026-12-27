@@ -63,7 +63,7 @@ impl View {
             _ if flow.prompt().is_some() => Tone::Asked,
             _ if flow.is_busy() => Tone::Busy,
             Some(Notice::Wrong | Notice::Full) => Tone::Wrong,
-            Some(Notice::Failed | Notice::Stuck) => Tone::Failed,
+            Some(Notice::Failed | Notice::Barred | Notice::Stuck) => Tone::Failed,
             Some(Notice::TypeIt | Notice::TypeAgain) | None => Tone::Ready,
         };
         Self {

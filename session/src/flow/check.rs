@@ -15,6 +15,8 @@ use crate::notice::Trouble;
 const PATIENCE: Duration = Duration::from_secs(10);
 /// And how long to be gone, once it is killed.
 const KILL_GRACE: Duration = Duration::from_secs(1);
+/// What is over once it could.
+const BROKEN: [Trouble; 2] = [Trouble::LockerBroken, Trouble::CannotUnlock];
 /// How long after it could not unlock it is looked at again. Nobody tells when that is repaired.
 const AGAIN: Duration = Duration::from_secs(30);
 
@@ -40,9 +42,7 @@ impl LockFlow {
     }
 
     fn wait_for_check(&self, again: Duration) {
-        let is_broken = [Trouble::NoService, Trouble::LockerBroken]
-            .into_iter()
-            .any(|trouble| self.notice.has(trouble));
+        let is_broken = self.notice.has(Trouble::NoService) || self.is_known_broken();
         let due = self.is_check_due.lock().unwrap_or_else(|e| e.into_inner());
         let mut due = if is_broken {
             let waited = self.check_bell.wait_timeout_while(due, again, |due| !*due);
@@ -54,6 +54,11 @@ impl LockFlow {
         *due = false;
     }
 
+    /// Whether it has said that it could not unlock.
+    fn is_known_broken(&self) -> bool {
+        BROKEN.into_iter().any(|trouble| self.notice.has(trouble))
+    }
+
     fn check_now(&self, patience: Duration) {
         self.look_for_service();
         if let Some(program) = self.own_locker() {
@@ -63,11 +68,12 @@ impl LockFlow {
     }
 
     /// The desktop's own one, if it is to lock by itself and there is all that it needs. Who only
-    /// locks by hand hears of it then.
+    /// locks by hand hears of it then, and from then on it is looked at for them as well.
     fn own_locker(&self) -> Option<String> {
         let policy = self.policy()?;
         let program = policy.own_locker()?;
-        (locks_by_itself(&policy) && self.can_lock(&policy)).then(|| program.to_string())
+        let matters = locks_by_itself(&policy) || self.notice.has(Trouble::CannotUnlock);
+        (matters && self.can_lock(&policy)).then(|| program.to_string())
     }
 
     fn says_that_it_works(&self, program: &str, patience: Duration) -> bool {
@@ -76,7 +82,7 @@ impl LockFlow {
         shell.arg("-c").arg(format!("exec {program} --check"));
         shell.stdin(Stdio::null());
         // It has said why.
-        if self.notice.has(Trouble::LockerBroken) {
+        if self.is_known_broken() {
             shell.stderr(Stdio::null());
         }
         shell.env_remove("WAYLAND_SOCKET").env_remove(IS_LOCKED);
@@ -115,7 +121,7 @@ impl LockFlow {
             .as_ref()
             .is_ok_and(|policy| policy.power.own_locker() == Some(program));
         if works {
-            self.notice.end(|trouble| trouble == Trouble::LockerBroken);
+            self.notice.end(|trouble| BROKEN.contains(&trouble));
         } else if is_it && self.notice.begin(Trouble::LockerBroken, false) {
             tracing::error!(program, "the lock screen could not unlock this session");
         }
@@ -137,8 +143,10 @@ mod tests {
     use std::sync::Mutex;
 
     use icedtea_registry_schema::Power;
+    use icedtea_registry_schema::power::CANNOT_UNLOCK;
 
     use super::*;
+    use crate::keeper::Keeper;
     use crate::logind::RecordingLogind;
     use crate::wm_client::RecordingWm;
 
@@ -242,13 +250,59 @@ mod tests {
             assert_eq!(now(), None, "it does not come back");
         }
         // A lock that was asked for and does not come is told of all the same.
-        assert!(flow.does_not_lock(policy(None, false)));
+        assert!(flow.does_not_lock(policy(None, false), false));
         assert_eq!(now(), Some(Trouble::NotLocking));
         flow.notice.end(|_| true);
 
         flow.set_policy(policy(None, true));
         flow.check_now(PATIENCE);
         assert_eq!(now(), Some(Trouble::LockerBroken));
+        std::fs::write(&program, "#!/bin/sh\n").expect("write");
+        flow.check_now(PATIENCE);
+        assert_eq!(now(), None, "it is repaired");
+    }
+
+    /// It is started once, and the user hears why it does not lock until that is repaired, also if
+    /// they only lock by hand. Of another one the same status says nothing.
+    // Mutation checks: try it again; take any locker for ours; say that it does not lock; look at it
+    // only if it is to lock by itself.
+    #[test]
+    fn a_locker_that_could_not_unlock_is_tried_once() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let tries = directory.path().join("tries");
+        let script = format!("echo >> {}\nexit {CANNOT_UNLOCK}", tries.display());
+        let script = format!("[ \"$1\" = \"\" ] || exit 1\n{script}");
+        let (flow, told) = flow(directory.path(), &script);
+        let now = || *told.lock().unwrap();
+        let program = directory.path().join("icedtea-locker");
+        let other = directory.path().join("other");
+        std::fs::copy(&program, &other).expect("copy");
+        for (program, trouble) in [(&other, None), (&program, Some(Trouble::CannotUnlock))] {
+            let _ = std::fs::remove_file(&tries);
+            flow.set_policy(Power {
+                locker_command: Some(program.display().to_string()),
+                lock_before_sleep: false,
+                ..Power::default()
+            });
+            let mut keeper = Keeper::default();
+            flow.on_lock();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            // Until it has ended, and the keeper has seen to that.
+            loop {
+                let is_over = !flow.locker_running() && flow.state().ended.is_none();
+                keeper.wait(&flow.bell, Some(Duration::from_millis(10)));
+                flow.look(&mut keeper);
+                if is_over {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "it does not end");
+            }
+            assert_eq!(now(), trouble, "{program:?}");
+            assert_eq!(std::fs::read(&tries).expect("tries").len(), 1);
+            assert_eq!(flow.bell.is_lock_wanted(), trouble.is_none());
+        }
+        flow.check_now(PATIENCE);
+        assert_eq!(now(), Some(Trouble::CannotUnlock));
         std::fs::write(&program, "#!/bin/sh\n").expect("write");
         flow.check_now(PATIENCE);
         assert_eq!(now(), None, "it is repaired");
@@ -300,7 +354,11 @@ mod tests {
             })
         };
         assert!(waits(short), "nothing is wrong");
-        for trouble in [Trouble::NoService, Trouble::LockerBroken] {
+        for trouble in [
+            Trouble::NoService,
+            Trouble::LockerBroken,
+            Trouble::CannotUnlock,
+        ] {
             flow.notice.begin(trouble, false);
             assert!(!waits(short), "{trouble:?}");
             assert!(waits(long), "{trouble:?}: it does not go on and on");

@@ -41,7 +41,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use icedtea_registry_schema::power::PAM_DIRECTORIES;
+use icedtea_registry_schema::power::{CANNOT_UNLOCK, PAM_DIRECTORIES};
 
 /// Says that the session is locked already, so that there is nothing to lose.
 pub const LOCKED: &str = "ICEDTEA_LOCKED";
@@ -149,12 +149,12 @@ pub fn run(setup: &Setup) -> u8 {
         sys::keep_variables(|name| setup.is_for_us(name));
     }
     if !arguments.is_empty() {
-        return u8::from(!can_unlock(setup));
+        return can_unlock(setup).err().unwrap_or(0);
     }
     let is_locked = std::env::var_os(LOCKED).is_some_and(|value| value == "1");
-    if !is_locked && !can_unlock(setup) {
+    if !is_locked && let Err(status) = can_unlock(setup) {
         say!("not locked, as nobody could unlock it");
-        return 1;
+        return status;
     }
     sys::alarm(screen::TURN);
     let starts = starts::Starts::count(is_locked);
@@ -168,17 +168,18 @@ pub fn run(setup: &Setup) -> u8 {
 }
 
 /// Whether PAM could say yes to anyone, as far as that is known without a password. One that does
-/// not answer in time is no reason to stay open.
-fn can_unlock(setup: &Setup) -> bool {
+/// not answer in time is no reason to stay open. An error is the status to exit with.
+fn can_unlock(setup: &Setup) -> Result<(), u8> {
     match attempt::check(setup, CHECK_TAKES) {
-        Ok(Some(can)) => can,
+        Ok(Some(true)) => Ok(()),
+        Ok(Some(false)) => Err(CANNOT_UNLOCK),
         Ok(None) => {
             say!("PAM takes long to start");
-            true
+            Ok(())
         }
         Err(err) => {
             say!("cannot start --ask: {err}");
-            false
+            Err(1)
         }
     }
 }

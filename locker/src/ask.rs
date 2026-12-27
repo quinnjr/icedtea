@@ -18,11 +18,18 @@ pub const CHECK: &str = "--check";
 /// module has started, and that does not end with it, goes on, as it would after a login.
 const AFTERWARDS: u32 = 2;
 
+/// How `pam_faillock` begins to say that the account is locked. It asks for the password all the same
+/// and then says no as to a wrong one, so there is nothing else to tell it by. PAM speaks English
+/// here, as nobody has called `setlocale`.
+const BARRED: &str = "The account is locked due to ";
+
 /// Whoever is asked, at the other end of the socket.
 struct Locker {
     socket: OwnedFd,
     /// Whether PAM has asked for anything.
     was_asked: Cell<bool>,
+    /// Whether it has said that the account is locked.
+    is_barred: Cell<bool>,
 }
 
 impl Talk for &Locker {
@@ -35,6 +42,9 @@ impl Talk for &Locker {
     }
 
     fn tell(&mut self, is_error: bool, text: String) -> Option<()> {
+        if text.starts_with(BARRED) {
+            self.is_barred.set(true);
+        }
         self.say(&match is_error {
             true => Said::Error(text),
             false => Said::Info(text),
@@ -65,6 +75,7 @@ pub fn run(setup: &Setup, arguments: &[OsString]) -> u8 {
     let locker = Locker {
         socket,
         was_asked: Cell::new(false),
+        is_barred: Cell::new(false),
     };
     if locker.say(&Said::Ready).is_none() {
         return 1;
@@ -100,6 +111,7 @@ fn ask(setup: &Setup, locker: &Locker) -> Result<(), No> {
                 note(format_args!("{err}"));
             }
             return Err(match pam::is_refusal(status) {
+                true if locker.is_barred.get() => No::Barred,
                 true => No::Wrong,
                 false => No::Failed,
             });

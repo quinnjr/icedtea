@@ -22,12 +22,15 @@ const YES: u8 = 6;
 const WRONG: u8 = 7;
 const FAILED: u8 = 8;
 const ANSWER: u8 = 9;
+const BARRED: u8 = 10;
 
 /// Why PAM did not say yes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum No {
     /// Of the password, or who gave it.
     Wrong,
+    /// The account is locked for now, as PAM has said. Of the password nothing is known.
+    Barred,
     /// It could not be checked.
     Failed,
 }
@@ -71,6 +74,7 @@ impl Said {
             Self::Error(text) => (ERROR, text.as_str()),
             Self::Yes => (YES, ""),
             Self::No(No::Wrong) => (WRONG, ""),
+            Self::No(No::Barred) => (BARRED, ""),
             Self::No(No::Failed) => (FAILED, ""),
         };
         send(
@@ -98,6 +102,7 @@ impl Said {
             READY => Some(Self::Ready),
             YES => Some(Self::Yes),
             WRONG => Some(Self::No(No::Wrong)),
+            BARRED => Some(Self::No(No::Barred)),
             FAILED => Some(Self::No(No::Failed)),
             _ => None,
         }
@@ -183,6 +188,7 @@ mod tests {
             Said::Error(text),
             Said::Yes,
             Said::No(No::Wrong),
+            Said::No(No::Barred),
             Said::No(No::Failed),
         ] {
             said.send(&here).expect("send");

@@ -51,7 +51,16 @@ struct Exit {
     /// The `locker_command` that it was started with.
     command: Option<String>,
     lived: Duration,
-    unlocked: bool,
+    end: End,
+}
+
+/// How one ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Unlocked,
+    Failed,
+    /// It has not locked, as it could not unlock again. The next would do the same.
+    CannotUnlock,
 }
 
 /// What happened since the last look.
@@ -241,19 +250,19 @@ impl Bell {
         self.ring(|news| news.unlocked = Some(generation));
     }
 
-    /// The locker ended after `lived`, and did or did not unlock.
+    /// The locker ended after `lived`, like this.
     pub fn locker_exited(
         &self,
         generation: u64,
         command: Option<String>,
         lived: Duration,
-        unlocked: bool,
+        end: End,
     ) {
         self.ring(|news| {
             let last = news.exited.as_ref();
             // One that was replaced may end after the one that took its place.
             if last.is_some_and(|last| last.generation > generation) {
-                if unlocked {
+                if end == End::Unlocked {
                     news.unlocked = news.unlocked.max(Some(generation));
                 }
                 return;
@@ -262,7 +271,7 @@ impl Bell {
                 generation,
                 command,
                 lived,
-                unlocked,
+                end,
             });
         });
     }
@@ -332,6 +341,8 @@ pub struct Keeper {
     is_user_back: bool,
     /// Whether the last locker failed by itself, and not because the user came back.
     has_failed: bool,
+    /// Whether it has said that it could not unlock.
+    cannot_unlock: bool,
     /// Whether the locker that runs was started with another command than `locker`.
     is_other: bool,
     /// The locker that is for the last request: started by it or since, or about to lock then.
@@ -367,6 +378,7 @@ impl Default for Keeper {
             is_idle: false,
             is_user_back: false,
             has_failed: false,
+            cannot_unlock: false,
             is_other: false,
             requested: None,
             unlocked: None,
@@ -406,6 +418,7 @@ impl Keeper {
             // It does not take the place of a lock that is still insisted on.
             self.is_idle = !news.insisted && (self.attempts == 0 || self.is_idle);
             self.has_failed = false;
+            self.cannot_unlock = false;
             // The one that runs is no attempt of the locker that is set since.
             let is_new = locker.is_some() && !news.is_running;
             if is_new {
@@ -429,7 +442,7 @@ impl Keeper {
             }
         }
         let exited = news.exited.as_ref();
-        let has_unlocked = exited.filter(|exit| exit.unlocked);
+        let has_unlocked = exited.filter(|exit| exit.end == End::Unlocked);
         let has_unlocked = has_unlocked.map(|exit| exit.generation);
         for unlocked in news.unlocked.into_iter().chain(has_unlocked) {
             self.unlocked = Some(unlocked);
@@ -457,8 +470,11 @@ impl Keeper {
 
     /// See when to start the next locker after this one.
     fn count(&mut self, exit: &Exit, now: Instant) {
-        if exit.unlocked {
+        if exit.end == End::Unlocked {
             // There is no more to it.
+        } else if exit.end == End::CannotUnlock && exit.command == self.locker {
+            self.failed(now);
+            self.cannot_unlock = true;
         } else if exit.lived >= STARTED && !(self.is_idle && self.attempts > 0) {
             self.retry();
         } else if exit.command == self.locker {
@@ -519,6 +535,7 @@ impl Keeper {
             0
         };
         self.has_failed = false;
+        self.cannot_unlock = false;
         self.retry();
     }
 
@@ -540,6 +557,11 @@ impl Keeper {
     /// The request for the lock that is or was tried last (see [`Bell::requests`]).
     pub fn request(&self) -> u64 {
         self.request
+    }
+
+    /// Whether that was given up on as the locker could not unlock.
+    pub fn cannot_unlock(&self) -> bool {
+        self.cannot_unlock
     }
 
     /// There is nothing to lock with.
@@ -659,6 +681,11 @@ impl Keeper {
             self.has_failed = next == Next::End && !self.is_other;
             return next;
         }
+        if self.cannot_unlock {
+            self.attempts = 0;
+            tracing::error!("the locker could not unlock the session, so it does not lock it");
+            return Next::GiveUp;
+        }
         if self.is_idle && self.is_user_back {
             self.attempts = 0;
             if self.has_failed {
@@ -741,11 +768,51 @@ mod tests {
                 generation: 1,
                 command: keeper.locker.clone(),
                 lived,
-                unlocked: false,
+                end: End::Failed,
             }),
             ..News::default()
         };
         keeper.hear(&news, now);
+    }
+
+    /// Neither is it tried again, nor waited for.
+    // Mutation checks: go on; keep it for the next lock, or for another locker.
+    #[test]
+    fn a_locker_that_could_not_unlock_is_given_up_on_at_once() {
+        let now = Instant::now();
+        let news = |generation, command: &str| News {
+            exited: Some(Exit {
+                generation,
+                command: Some(command.to_string()),
+                lived: Duration::ZERO,
+                end: End::CannotUnlock,
+            }),
+            ..News::default()
+        };
+        for is_idle in [false, true] {
+            let mut keeper = Keeper::default();
+            keeper.go_by(Some("mine"));
+            let asked = |locker| News {
+                insisted: !is_idle,
+                ..request(Some(locker))
+            };
+            keeper.hear(&asked(1), now);
+            keeper.hear(&news(1, "mine"), now);
+            assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::GiveUp);
+            assert!(keeper.cannot_unlock());
+            assert_eq!(
+                keeper.next(LockScreen::Unlocked, false, now),
+                Next::Wait(None)
+            );
+            // It may be repaired by now.
+            keeper.hear(&asked(2), now);
+            assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::Spawn);
+            keeper.hear(&news(2, "mine"), now);
+            keeper.go_by(Some("other"));
+            assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::Spawn);
+            keeper.hear(&news(3, "mine"), now);
+            assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::Spawn);
+        }
     }
 
     /// Whoever asks for a lock tells of it only once the locker runs, and that may have failed
@@ -825,7 +892,7 @@ mod tests {
         let now = Instant::now();
         let bell = Bell::default();
         let mut keeper = Keeper::asked();
-        bell.locker_exited(1, None, Duration::ZERO, false);
+        bell.locker_exited(1, None, Duration::ZERO, End::Failed);
         bell.retry_now();
         keeper.wait(&bell, Some(Duration::ZERO));
         let next = keeper.next(LockScreen::Unlocked, false, now);
@@ -846,11 +913,11 @@ mod tests {
             let bell = Bell::default();
             let mut keeper = Keeper::default();
             bell.lock_requested(Some(2), false);
-            bell.locker_exited(2, None, Duration::ZERO, false);
+            bell.locker_exited(2, None, Duration::ZERO, End::Failed);
             if is_heard_between {
                 keeper.wait(&bell, Some(Duration::ZERO));
             }
-            bell.locker_exited(1, None, STARTED, false);
+            bell.locker_exited(1, None, STARTED, End::Failed);
             keeper.wait(&bell, Some(Duration::ZERO));
             let next = keeper.next(LockScreen::Unlocked, false, now);
             assert!(matches!(next, Next::Wait(Some(_))), "{is_heard_between}");
@@ -858,8 +925,8 @@ mod tests {
         let bell = Bell::default();
         let mut keeper = Keeper::default();
         bell.lock_requested(Some(1), false);
-        bell.locker_exited(2, None, Duration::ZERO, false);
-        bell.locker_exited(1, None, STARTED, true);
+        bell.locker_exited(2, None, Duration::ZERO, End::Failed);
+        bell.locker_exited(1, None, STARTED, End::Unlocked);
         keeper.wait(&bell, Some(Duration::ZERO));
         assert_eq!(keeper.attempts, 0, "that lock was there");
     }
@@ -893,7 +960,7 @@ mod tests {
                 generation: 1,
                 command: None,
                 lived: Duration::ZERO,
-                unlocked: true,
+                end: End::Unlocked,
             }),
             ..News::default()
         };
@@ -915,7 +982,7 @@ mod tests {
             let bell = Bell::default();
             bell.locked(bell.requests());
             bell.lock_requested(request, false);
-            bell.locker_exited(1, None, STARTED, true);
+            bell.locker_exited(1, None, STARTED, End::Unlocked);
             let mut keeper = Keeper::default();
             keeper.wait(&bell, None);
             let now = Instant::now();
@@ -1166,7 +1233,7 @@ mod tests {
                             generation: 1,
                             command: old,
                             lived: Duration::ZERO,
-                            unlocked: false,
+                            end: End::Failed,
                         }),
                         ..News::default()
                     };
@@ -1224,7 +1291,7 @@ mod tests {
                     generation: 1,
                     command: old,
                     lived: Duration::ZERO,
-                    unlocked: false,
+                    end: End::Failed,
                 }),
                 ..News::default()
             };
@@ -1273,7 +1340,7 @@ mod tests {
                 generation: 1,
                 command: None,
                 lived: Duration::ZERO,
-                unlocked: true,
+                end: End::Unlocked,
             }),
             ..request(Some(1))
         };

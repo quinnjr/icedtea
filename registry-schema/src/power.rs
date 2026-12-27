@@ -21,6 +21,9 @@ const ROOT: &str = "/org/icedtea/power";
 
 /// The program that is the desktop's own lock screen, and the name of its service of PAM.
 pub const OWN_LOCKER: &str = "icedtea-locker";
+/// Its status when it has not locked, as PAM could not say yes to anyone. Another try would end the
+/// same.
+pub const CANNOT_UNLOCK: u8 = 3;
 /// Where PAM has the services of programs: those that the administrator has written, and those of
 /// the packages.
 pub const PAM_DIRECTORIES: [&str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"];
@@ -262,14 +265,19 @@ impl Default for Power {
     }
 }
 
+/// The program that this `locker_command` starts, if that is the desktop's own.
+pub fn own_locker(command: &str) -> Option<&str> {
+    let program = command.split_whitespace().next()?;
+    let is_own = Path::new(program)
+        .file_name()
+        .is_some_and(|it| it == OWN_LOCKER);
+    is_own.then_some(program)
+}
+
 impl Power {
     /// The program of the locker, if that is the desktop's own.
     pub fn own_locker(&self) -> Option<&str> {
-        let program = self.locker_command.as_deref()?.split_whitespace().next()?;
-        let is_own = Path::new(program)
-            .file_name()
-            .is_some_and(|it| it == OWN_LOCKER);
-        is_own.then_some(program)
+        own_locker(self.locker_command.as_deref()?)
     }
 
     /// Whether there is a locker that an open session may be locked with. The desktop's own is none

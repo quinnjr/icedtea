@@ -132,8 +132,9 @@ with `default-features = false, features = ["fontconfig"]`: no a11y, no bus, no 
    libpam itself does not say what is wrong: it starts with a line that has an error or an
    `include` that is not there, and then says no to everyone, as it does without the file
    (by `other`). A *module* that is missing does not show before the first try.
-   If any of it fails, it exits with an error and does not lock, and the daemon tells the
-   user. It waits for the check for 1 s at most, and then locks: a disk that is slow is no
+   If any of it fails, it exits with 3 (`power::CANNOT_UNLOCK`) and does not lock. The daemon
+   goes by that: it does not try again, tells the user at once that this computer is not locked,
+   and names the file. If only `--ask` cannot be started, it is 1, and tried again. It waits for the check for 1 s at most, and then locks: a disk that is slow is no
    reason to stay open. If the session *is* locked already, which the daemon says in
    `ICEDTEA_LOCKED=1`, it checks nothing, locks, and shows what is wrong at the first try.
 2. `ext_session_lock_manager_v1.lock`, a surface for each output, one plain frame each.
@@ -256,6 +257,11 @@ answer goes to the journal only: on Fedora it is the account part that sets the 
 `pam_faillock` back. Without it, wrong tries of different unlocks would add up, and lock the
 account.
 
+`pam_unix(icedtea-locker:account): setuid failed: Operation not permitted` in the journal at each
+unlock is harmless: `pam_unix` becomes root before it starts `unix_chkpwd`, for programs that are
+setuid, and goes on without if it is not, as here (Linux-PAM 1.7 notes it as a debug message).
+`unix_chkpwd` is setuid itself. swaylock has no such line, as it never asks for the account.
+
 It comes *after* the `Yes`, so that a directory service that does not answer keeps nobody
 out. The locker is gone by then. So before it sends `Yes`, `--ask` takes itself out of the
 locker's process group (`setpgid`) and its `PR_SET_PDEATHSIG` back, and sets `alarm(2)`: it
@@ -269,6 +275,7 @@ finish: after an unlock it ends the group of the locker alone.
 | PAM | Shown |
 |---|---|
 | `AUTH_ERR`, `USER_UNKNOWN`, `PERM_DENIED`, `MAXTRIES` | "That password is not right. Try again." and what PAM said |
+| the same, once `pam_faillock` has said that the account is locked | that alone. The field looks as for one that was not checked, also in the plain version. It asks for the password all the same and says no with `AUTH_ERR`, to the right one too, and only its text tells it apart. It is in English, as `--ask` sets no locale |
 | any other, a no before PAM has asked for the password that was typed, or `--ask` ended without an answer | "The password could not be checked." It is not called wrong. The journal has PAM's code, never its text, and after a no without a question what is wrong with the service's file: without it PAM goes by `other`, which says no to everyone |
 | nothing for 10 s after an answer | "Still checking. Press Esc to cancel." Esc cancels from then on, and before that clears what is typed for the next |
 | a prompt is open, or no answer was given yet (a finger is waited for) | Esc cancels at once |
@@ -400,10 +407,9 @@ switch to. Two people at one computer log out, or use another VT.
   `icedtea-locker --check` (step 1), and tells the user *then* that this session cannot be
   locked and why, and not when they close the lid. If the file is there and has an error,
   the compositor still locks before sleep, so the notice says what follows and what helps:
-  that this computer could not be unlocked after a sleep, and how to reinstall the lock screen or
-  turn off locking before sleep. A check that takes more than 10 s has not said no.
+  to repair the lock screen or its file, or to turn off locking before sleep to get in after one. A check that takes more than 10 s has not said no.
   Who is locked neither before sleep nor when idle is not told at the start, but when they ask for
-  a lock. While one of the two notices stands, the daemon looks again every 30 s, so that it goes
+  a lock. While one of these notices stands, the daemon looks again every 30 s, so that it goes
   once that is repaired. Otherwise it does not wake up for this.
 
 ## What the compositor has to change

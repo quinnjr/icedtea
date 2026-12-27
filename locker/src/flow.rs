@@ -68,6 +68,8 @@ pub enum Notice {
     Failed,
     /// PAM asks for a password, and there was none.
     TypeIt,
+    /// PAM has said that the account is locked for now, and that is all there is to say.
+    Barred,
     /// The machine slept before the answer came.
     TypeAgain,
     /// It is as long as it can be.
@@ -441,6 +443,7 @@ impl Flow {
                 let was_ignored = !was_answered && !self.given.is_empty();
                 self.end(asker);
                 self.notice = Some(match no {
+                    No::Barred => Notice::Barred,
                     No::Failed => Notice::Failed,
                     // Whoever says no without a look at the password says so to any: PAM without
                     // the file of its service, for one.
@@ -899,6 +902,19 @@ mod tests {
         let mut test = Test::answered("x");
         assert_eq!(test.ends(), Outcome::Locked);
         assert_eq!(test.flow.notice(), Some(Notice::Failed));
+    }
+
+    /// It says the same to the right one, so nobody is told that theirs is wrong.
+    // Mutation check: take it for a wrong one.
+    #[test]
+    fn while_the_account_is_locked_only_that_is_said() {
+        let mut test = Test::answered("x");
+        test.say(Said::Info("locked".to_string()));
+        test.say(Said::No(No::Barred));
+        let said = (test.flow.notice(), test.flow.wrong());
+        assert_eq!(said, (Some(Notice::Barred), 0));
+        assert_eq!(test.flow.lines(), ["locked"]);
+        assert!(!test.flow.is_busy() && test.is_stopped());
     }
 
     /// PAM without the file of its service asks nothing and says no to everyone.

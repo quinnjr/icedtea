@@ -76,6 +76,8 @@ pub enum Trouble {
     NotLocking,
     /// The desktop's own locker says that it could not unlock.
     LockerBroken,
+    /// It said so when it was to lock.
+    CannotUnlock,
     /// The settings that would name the locker cannot be read.
     NoPolicy,
     /// The setting that would name it is damaged.
@@ -88,13 +90,14 @@ pub enum Trouble {
 
 impl Trouble {
     /// All there are, in their order.
-    pub const ALL: [Trouble; 10] = [
+    pub const ALL: [Trouble; 11] = [
         Self::PolicyDamaged,
         Self::LockerRemembered,
         Self::NameTaken,
         Self::SleptUnlocked,
         Self::NotLocking,
         Self::LockerBroken,
+        Self::CannotUnlock,
         Self::NoPolicy,
         Self::LockerDamaged,
         Self::NoService,
@@ -111,7 +114,11 @@ impl Trouble {
             | Self::LockerDamaged
             | Self::LockerRemembered
             | Self::PolicyDamaged => true,
-            Self::NotLocking | Self::LockerBroken | Self::SleptUnlocked | Self::NameTaken => false,
+            Self::NotLocking
+            | Self::LockerBroken
+            | Self::CannotUnlock
+            | Self::SleptUnlocked
+            | Self::NameTaken => false,
         }
     }
 
@@ -157,10 +164,13 @@ impl Trouble {
             }
             // The compositor locks before sleep all the same.
             Self::LockerBroken if locks.before_sleep => {
-                "Reinstall icedtea-locker, or run “registry set /org/icedtea/power/lock_before_sleep false”: you could not unlock after a sleep."
+                "Repair icedtea-locker or its file in /etc/pam.d, or run “registry set /org/icedtea/power/lock_before_sleep false” to get in after a sleep."
             }
             Self::LockerBroken => {
-                "Reinstall icedtea-locker and its file in /etc/pam.d. It could not check your password, so it does not lock."
+                "Repair icedtea-locker or its file in /etc/pam.d. It could not check your password, so it does not lock."
+            }
+            Self::CannotUnlock => {
+                "Repair /etc/pam.d/icedtea-locker or what it includes. The lock screen could not check your password, so it did not lock."
             }
             Self::SleptUnlocked => {
                 "This computer may have gone to sleep before its screen was locked."
@@ -679,6 +689,7 @@ mod tests {
                 Trouble::NoPolicy
                 | Trouble::NoService
                 | Trouble::LockerBroken
+                | Trouble::CannotUnlock
                 | Trouble::SleptUnlocked
                 | Trouble::NameTaken => &[],
             };
