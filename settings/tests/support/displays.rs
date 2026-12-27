@@ -388,7 +388,7 @@ impl SettingsDriver {
     }
 
     /// Every line the settings process has reported so far.
-    fn lines(&self) -> Vec<String> {
+    pub fn lines(&self) -> Vec<String> {
         std::fs::read_to_string(&self.report)
             .unwrap_or_default()
             .lines()

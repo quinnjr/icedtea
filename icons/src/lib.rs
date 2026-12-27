@@ -35,6 +35,7 @@ pub mod installed;
 pub mod lookup;
 mod picture;
 pub mod render;
+mod resource;
 pub mod symbolic;
 pub mod theme;
 

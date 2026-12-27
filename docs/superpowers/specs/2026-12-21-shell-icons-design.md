@@ -418,7 +418,11 @@ order reversed. The B3 review loop is not interrupted for it.
   in Settings (9). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
   told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when
   the look is another one, and whenever the shell gets to the bus, on threads of their own: nothing of ours
-  waits for them, and a `gsettings` that does not end is ended. The portal
+  waits for them, and a `gsettings` that does not end is ended, as the
+  service behind it may be long at writing to the disk. That may still be served
+  later. The shell tries again, after 1 s and then twice as long each time up to
+  5 min, at once if there is news, and not at all once it is done. What is refused,
+  as without `gsettings`, is left there until there is news. The portal
   finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
   gives to the user manager for as long as the session is there, and it starts
   only within `graphical-session.target`, which `icedtea-session.target` binds.
@@ -466,7 +470,25 @@ then nothing of it is touched, and all is as in 7.
   These dirs are not trusted. A name has no slash, no dot in front and no
   control characters; of names, themes and bytes so many are read and no more;
   what is no file is not opened, so a pipe holds up nothing. Settings looks on a
-  thread of its own, one look at a time, whenever the page is opened.
+  thread of its own, one look at a time, whenever the page is opened. Until it
+  is first known what there is the lists are off and the page says that it is
+  looking: rows that change under the pointer lost the first click. That is for
+  4 s at most, or until the look fails, as a disk may never answer: then they
+  are on with "Default" and what is chosen, and the page says that the rest is
+  not known. The pictures come after the lists and have their room before.
+- **Adwaita** is in each list as well, as whoever has another one in GNOME's
+  settings could not have it otherwise: "Default" gives back what is set there.
+  For icons and the pointer it has to be installed, and counts though its
+  `index.theme` hides it. GTK has its own without a file. It goes with the mode
+  and is not to be had in light only, which GTK 4 would not follow.
+- **The picture** of a GTK theme is painted from the colours that its sheet and
+  what that imports define, 16 sheets and 2 MiB at most. Many a sheet, as Arc's,
+  is nothing but an import from `gtk.gresource`, which `icons/src/resource.rs`
+  reads: no more than a table of offsets, each of them checked, in safe code,
+  and zlib with an end to what it may give. Paths of more than 1 KiB and tables
+  of more than 4096 entries are refused, as both are the theme's and the search
+  takes a step for each letter and entry. That needs no helper. Where there
+  are no such colours it says "No preview".
 - **Where the pointers are.** libXcursor, libwayland-cursor and wlroots each
   have a list of their own, without `$XDG_DATA_DIRS`. So the compositor sets
   `XCURSOR_PATH` at its start, for itself and what it starts: the dirs of the
