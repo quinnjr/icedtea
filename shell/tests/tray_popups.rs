@@ -414,6 +414,10 @@ fn the_pop_ups_in_pictures() {
                 let (x, y) = panel.popup_point("tray_icon_bluetooth");
                 panel.click(x, y + below);
                 wait_there(&panel, "tray_row_2");
+                let (x, y) = panel.popup_point("tray_row_1");
+                panel.click_button(x, y + below, BTN_RIGHT);
+                wait_there(&panel, "tray_more_of_row");
+                shot(&mut panel, format!("remove-{mode}"));
                 tell(
                     &panel,
                     SystemUpdate::Question(PairingRequest {
@@ -434,6 +438,16 @@ fn the_pop_ups_in_pictures() {
                 wait_there(&panel, "tray_passphrase");
             }
             shot(&mut panel, format!("{name}-{mode}"));
+            if name == "network" {
+                let (x, y) = panel.popup_point("tray_row_0");
+                panel.click_button(x, y + below, BTN_RIGHT);
+                wait_there(&panel, "tray_more_of_row");
+                shot(&mut panel, format!("forget-{mode}"));
+                let (x, y) = panel.popup_point("tray_row_4");
+                panel.click_button(x, y + below, BTN_LEFT);
+                wait_there(&panel, "tray_ssid");
+                shot(&mut panel, format!("hidden-{mode}"));
+            }
         }
     }
 }
