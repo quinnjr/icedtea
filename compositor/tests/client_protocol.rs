@@ -9,7 +9,7 @@
 //! here because a client actually mapped a surface, and the compositor
 //! actually ran the `mapped` path against a live toplevel.
 
-use icedtea_contract::{Event, Rectangle};
+use icedtea_contract::{Event, Rectangle, WindowInfo};
 
 use icedtea_harness::{
     Ask, Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleNotifyClient,
@@ -3195,6 +3195,103 @@ fn idle_inhibit_suppresses_idle_until_destroyed() {
         idle.wait_idled(),
         "idle did not resume after inhibitor destroyed"
     );
+}
+
+/// Whether something keeps the session from being idle.
+fn is_kept_on(idle: &mut IdleNotifyClient) -> bool {
+    idle.notification(50);
+    !idle.idled_within(300)
+}
+
+/// A film keeps the screen on while its window is on the desktop, whatever is in front of it,
+/// and not while it is minimized, hidden by its client or on another workspace.
+// Mutation checks: do not tell wlr what is not visible; tell it that nothing is.
+#[test]
+fn a_film_that_is_not_on_the_desktop_does_not_keep_the_screen_on() {
+    use icedtea_compositor::dbus::DbCommand;
+
+    let comp = Compositor::spawn();
+    let mut film = IdleInhibitClient::spawn(&comp.socket);
+    let id = comp.snapshot().windows[0].id;
+    film.create_inhibitor();
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    assert!(is_kept_on(&mut idle), "shown");
+    let changes = [
+        (DbCommand::Minimize(id, true), false),
+        (DbCommand::Minimize(id, false), true),
+        (DbCommand::SetWorkspace(1), false),
+        (DbCommand::SetWorkspace(0), true),
+        // Which goes there with it.
+        (DbCommand::MoveToWorkspace(id, 1), true),
+        (DbCommand::SetWorkspace(0), false),
+        (DbCommand::SetWorkspace(1), true),
+    ];
+    for (n, (change, is_on)) in changes.into_iter().enumerate() {
+        comp.send(change);
+        comp.settle();
+        assert_eq!(is_kept_on(&mut idle), is_on, "change {n}");
+    }
+
+    film.window().pump();
+    film.window().unmap();
+    comp.settle();
+    assert!(!is_kept_on(&mut idle), "hidden by its client");
+    film.window().remap();
+    comp.settle();
+    assert!(is_kept_on(&mut idle), "shown again");
+
+    let mut cover = TestClient::map_toplevel(&comp.socket, "cover", "cover");
+    cover.request_fullscreen(true);
+    comp.settle();
+    cover.pump();
+    cover.redraw();
+    comp.settle();
+    let covers = |it: &WindowInfo| it.fullscreen && it.focused;
+    assert!(comp.snapshot().windows.iter().any(covers), "the control");
+    assert!(is_kept_on(&mut idle), "covered");
+    cover.detach();
+}
+
+/// It does not at the lock screen, wherever it is, and after that it is as before.
+#[test]
+fn a_film_keeps_the_screen_on_again_after_the_unlock_if_it_is_shown() {
+    use icedtea_compositor::dbus::DbCommand;
+
+    for minimized in [false, true] {
+        let comp = Compositor::spawn();
+        let mut film = IdleInhibitClient::spawn(&comp.socket);
+        let id = comp.snapshot().windows[0].id;
+        film.create_inhibitor();
+        comp.send(DbCommand::Minimize(id, minimized));
+        comp.settle();
+        let mut idle = IdleNotifyClient::spawn(&comp.socket);
+        assert_eq!(is_kept_on(&mut idle), !minimized);
+        let mut locker = SessionLockClient::spawn(&comp.socket);
+        locker.lock();
+        assert!(locker.wait_locked(), "the session never locked");
+        comp.settle();
+        assert!(!is_kept_on(&mut idle), "locked, minimized {minimized}");
+        locker.unlock();
+        comp.settle();
+        assert_eq!(is_kept_on(&mut idle), !minimized, "unlocked");
+    }
+}
+
+/// As a panel with a button for it does, on every workspace.
+#[test]
+fn a_panel_keeps_the_screen_on_while_it_is_there() {
+    let comp = Compositor::spawn();
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 30);
+    let mut idle = IdleNotifyClient::spawn(&comp.socket);
+    assert!(!is_kept_on(&mut idle), "the control");
+    panel.inhibit_idle();
+    assert!(is_kept_on(&mut idle), "shown");
+    comp.send(icedtea_compositor::dbus::DbCommand::SetWorkspace(1));
+    comp.settle();
+    assert!(is_kept_on(&mut idle), "on another workspace");
+    panel.unmap();
+    comp.settle();
+    assert!(!is_kept_on(&mut idle), "hidden");
 }
 
 /// M4.5 Criterion 2: a locked pointer freezes the cursor and the client
