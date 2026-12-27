@@ -1536,6 +1536,19 @@ struct ClientState {
 }
 
 impl ClientState {
+    /// An idle inhibitor for this surface.
+    fn inhibit_idle(
+        &self,
+        surface: &wl_surface::WlSurface,
+        qh: &QueueHandle<ClientState>,
+    ) -> zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1 {
+        let manager = self.idle_inhibit_manager.as_ref();
+        let manager = manager.expect("no zwp_idle_inhibit_manager_v1");
+        manager.create_inhibitor(surface, qh, ())
+    }
+}
+
+impl ClientState {
     /// Grow `popup_geometries`/`popup_acked` so `depth` is addressable.
     fn ensure_popup_depth(&mut self, depth: usize) {
         if self.popup_geometries.len() <= depth {
@@ -4894,6 +4907,12 @@ pub struct LayerPanelClient {
 }
 
 impl LayerPanelClient {
+    /// Keep the session from being idle, for as long as this client is there.
+    pub fn inhibit_idle(&mut self) {
+        self.state.inhibit_idle(&self.surface, &self.qh);
+        self.pump();
+    }
+
     /// Connect, bind `zwlr_layer_shell_v1`, and map a top-anchored panel
     /// reserving `exclusive` pixels: `set_anchor(TOP | LEFT | RIGHT)`,
     /// `set_exclusive_zone(exclusive)`, `set_size(0, exclusive as u32)`,
@@ -6601,67 +6620,64 @@ impl IdleNotifyClient {
     }
 }
 
-/// A `zwp_idle_inhibit_manager_v1` client -- creates an idle inhibitor on a
-/// surface of its own and can destroy it again. M4.4 criterion 5's driver.
-/// The inhibited-or-not state it controls is process-wide (any live
-/// inhibitor gates every notifier's idle timer, per
-/// `Runtime::refresh_idle_inhibited`), so the inhibiting surface need not be
-/// mapped, focused, or otherwise visible -- a bare `wl_surface` suffices.
+/// A client with a window that keeps the session from being idle, as one that plays a film.
 pub struct IdleInhibitClient {
-    conn: Connection,
-    queue: EventQueue<ClientState>,
-    qh: QueueHandle<ClientState>,
-    state: ClientState,
-    surface: wl_surface::WlSurface,
+    client: TestClient,
     inhibitor: Option<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>,
 }
 
 impl IdleInhibitClient {
-    /// Connect, bind, and create the surface `create_inhibitor` will attach
-    /// an inhibitor to. Panics if the compositor did not advertise
-    /// `zwp_idle_inhibit_manager_v1`.
+    /// Connect and map the window, without an inhibitor.
     pub fn spawn(socket: &str) -> IdleInhibitClient {
-        let (conn, queue, qh, state) = connect_and_bind(socket);
-        assert!(
-            state.idle_inhibit_manager.is_some(),
-            "compositor did not advertise zwp_idle_inhibit_manager_v1"
-        );
-        let compositor = state.compositor.clone().expect("no wl_compositor");
-        let surface = compositor.create_surface(&qh, ());
         IdleInhibitClient {
-            conn,
-            queue,
-            qh,
-            state,
-            surface,
+            client: TestClient::map_toplevel(socket, "harness.film", "film"),
             inhibitor: None,
         }
     }
 
-    /// Create an inhibitor on this client's surface. Panics if one is
-    /// already active -- callers destroy before creating another.
-    pub fn create_inhibitor(&mut self) {
-        assert!(self.inhibitor.is_none(), "an inhibitor is already active");
-        let manager = self
-            .state
-            .idle_inhibit_manager
-            .clone()
-            .expect("no zwp_idle_inhibit_manager_v1");
-        let inhibitor = manager.create_inhibitor(&self.surface, &self.qh, ());
-        self.inhibitor = Some(inhibitor);
-        self.conn.flush().expect("flush create_inhibitor");
-        let _ = self.queue.roundtrip(&mut self.state);
+    pub fn window(&mut self) -> &mut TestClient {
+        &mut self.client
     }
 
-    /// Destroy the active inhibitor. Panics if none is active.
+    /// Panics if there is one already.
+    pub fn create_inhibitor(&mut self) {
+        assert!(self.inhibitor.is_none(), "an inhibitor is already active");
+        let client = &mut self.client;
+        self.inhibitor = Some(client.state.inhibit_idle(&client.surface, &client.qh));
+        client.pump();
+    }
+
+    /// Panics if there is none.
     pub fn destroy_inhibitor(&mut self) {
-        let inhibitor = self
-            .inhibitor
-            .take()
-            .expect("no active inhibitor to destroy");
-        inhibitor.destroy();
-        self.conn.flush().expect("flush destroy_inhibitor");
-        let _ = self.queue.roundtrip(&mut self.state);
+        let inhibitor = self.inhibitor.take();
+        inhibitor.expect("no active inhibitor to destroy").destroy();
+        self.client.pump();
+    }
+}
+
+/// A program that has no window and keeps the session from being idle for as long as it runs. Its
+/// inhibitor is on a surface that is nothing.
+pub struct IdleInhibitHelper {
+    conn: Connection,
+    _surface: wl_surface::WlSurface,
+}
+
+impl IdleInhibitHelper {
+    pub fn spawn(socket: &str) -> IdleInhibitHelper {
+        let (conn, mut queue, qh, mut state) = connect_and_bind(socket);
+        let compositor = state.compositor.as_ref().expect("no wl_compositor");
+        let surface = compositor.create_surface(&qh, ());
+        state.inhibit_idle(&surface, &qh);
+        let _ = queue.roundtrip(&mut state);
+        IdleInhibitHelper {
+            conn,
+            _surface: surface,
+        }
+    }
+
+    /// End it, by which its connection closes.
+    pub fn quit(self) {
+        self.conn.flush().expect("flush");
     }
 }
 

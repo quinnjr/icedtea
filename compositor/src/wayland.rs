@@ -200,6 +200,8 @@ impl WindowBackend for XdgBackend {
 
     fn set_visible(&self, rt: &wlr::Runtime, visible: bool) {
         rt.set_toplevel_visible(self.toplevel.0, visible);
+        // A film that is not on the screen does not keep it on. One that is covered does.
+        rt.set_toplevel_idle_inhibit(self.toplevel.0, visible);
     }
 
     fn set_minimized(&mut self, _rt: &wlr::Runtime, _minimized: bool) {
