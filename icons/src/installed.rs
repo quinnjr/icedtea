@@ -11,6 +11,7 @@ use std::io::{Read as _, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
+use crate::resource::MAX_PATH;
 use crate::theme::{IconEnv, IconTheme, ThemeIndex};
 
 /// The most names looked at in one dir, and the most themes of a kind.
@@ -464,6 +465,9 @@ impl Sheets {
         };
         self.room -= own.len().min(self.room);
         for import in own.split("@import").skip(1) {
+            if self.left == 0 {
+                break;
+            }
             let import = import.split(';').next().unwrap_or_default();
             if let Some(import) = sheet.import(import) {
                 self.add(&import, text);
@@ -489,12 +493,15 @@ impl Sheets {
 }
 
 impl Sheet {
-    /// What `import` means in this one: `url("…")` or `"…"`.
+    /// What `import` means in this one: `url("…")` or `"…"`. No path is longer than [`MAX_PATH`].
     fn import(&self, import: &str) -> Option<Sheet> {
         let import = import.trim();
         let url = import.strip_prefix("url(");
         let url = url.map_or(Some(import), |url| url.strip_suffix(')'))?;
         let url = url.trim().trim_matches(['"', '\'']);
+        if url.len() > MAX_PATH {
+            return None;
+        }
         if let Some(path) = url.strip_prefix("resource://") {
             return Some(Sheet::Resource(path.into()));
         }
@@ -944,6 +951,11 @@ mod tests {
         let resource: &[u8] = include_bytes!("../tests/fixtures/gtk.gresource");
         let of = |name| home.dirs().colours(name).map(|colours| colours.background);
         let import = |url: &str| format!("@import url({url});\n");
+        let names_all = |colour: &str| {
+            let names = ["bg", "fg", "base", "selected_bg"];
+            let all = names.map(|it| format!("@define-color theme_{it}_color {colour};"));
+            all.concat()
+        };
 
         home.write(".themes/Packed/gtk-3.0/gtk.gresource", resource);
         let sheet = import("\"resource:///org/example/theme/gtk.css\"");
@@ -962,6 +974,20 @@ mod tests {
         let around = import("gtk.css").repeat(100);
         home.write(".themes/Around/gtk-3.0/gtk.css", around);
         assert_eq!(of("Around"), None);
+        // One that is there, by a way that is too long.
+        home.write(".themes/Long/gtk-3.0/a.css", names_all("#010101"));
+        let at = |dots: usize| import(&format!("{}a.css", "./".repeat(dots)));
+        home.write(".themes/Long/gtk-3.0/gtk.css", at(10));
+        assert_eq!(of("Long"), Some([1; 3]));
+        home.write(".themes/Long/gtk-3.0/gtk.css", at(MAX_PATH / 2));
+        assert_eq!(of("Long"), None);
+        // No more than so many sheets are read, and what comes after is not looked at either.
+        let many = import("gone.css").repeat(MAX_SHEETS - 2);
+        home.write(".themes/Long/gtk-3.0/gtk.css", format!("{many}{}", at(0)));
+        assert_eq!(of("Long"), Some([1; 3]));
+        let many = import("gone.css").repeat(MAX_SHEETS - 1);
+        home.write(".themes/Long/gtk-3.0/gtk.css", format!("{many}{}", at(0)));
+        assert_eq!(of("Long"), None);
         for url in ["", "http://example.org/gtk.css", "resource://", "gone.css"] {
             home.write(".themes/None/gtk-3.0/gtk.css", import(url));
             assert_eq!(of("None"), None, "{url}");

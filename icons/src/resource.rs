@@ -19,6 +19,11 @@ const TYPE: &[u8] = b"\0(uuay)";
 /// The bit in `flags` of what is compressed.
 const COMPRESSED: u32 = 1;
 
+/// The longest path that is looked for, in bytes, and the most entries of a table. For each entry
+/// it may take a step for each letter. Themes have some hundred entries.
+pub(crate) const MAX_PATH: usize = 1024;
+const MAX_ENTRIES: usize = 4096;
+
 /// How long an entry of the table is.
 const ENTRY: usize = 24;
 
@@ -35,7 +40,7 @@ fn pointed_at<'a>(all: &'a [u8], bytes: &[u8], at: usize) -> Option<&'a [u8]> {
 
 /// The file at `path` in `resource`, if it is no longer than `most`.
 pub(crate) fn file(resource: &[u8], path: &str, most: usize) -> Option<Vec<u8>> {
-    if !resource.starts_with(SIGNATURE) {
+    if !resource.starts_with(SIGNATURE) || path.len() > MAX_PATH {
         return None;
     }
     let table = pointed_at(resource, resource, 16)?;
@@ -47,6 +52,9 @@ pub(crate) fn file(resource: &[u8], path: &str, most: usize) -> Option<Vec<u8>> 
         .checked_mul(4)?
         .checked_add(8)?;
     let (entries, _) = table.get(before..)?.as_chunks::<ENTRY>();
+    if entries.len() > MAX_ENTRIES {
+        return None;
+    }
     let entry = entries
         .iter()
         .find(|entry| entry[14] == b'v' && is_at(resource, entries, entry, path))?;
@@ -158,5 +166,37 @@ mod tests {
         bytes[root + 4..][..4].copy_from_slice(&1_u32.to_le_bytes());
         bytes[root + 12] = 0;
         look(&bytes);
+    }
+
+    /// A table in which each of so many entries is its own parent, and has the one letter that the
+    /// path is made of.
+    fn circles(entries: usize) -> Vec<u8> {
+        let end = 24 + 8 + entries * ENTRY;
+        let mut bytes = SIGNATURE.to_vec();
+        let numbers = [0, 0, 24, end as u32, 0, 0];
+        bytes.extend(numbers.iter().flat_map(|it| it.to_le_bytes()));
+        for own in 0..entries as u32 {
+            for number in [0, own, end as u32] {
+                bytes.extend(number.to_le_bytes());
+            }
+            bytes.extend([1, 0, b'v', 0]);
+            bytes.extend([0; 8]);
+        }
+        bytes.push(b'a');
+        bytes
+    }
+
+    /// The path is the theme's as well: neither it nor the table may be so long that this takes
+    /// minutes.
+    // Mutation checks: leave out either limit; go around for ever.
+    #[test]
+    fn neither_a_long_path_nor_a_long_table_takes_long() {
+        let begun = std::time::Instant::now();
+        let long = "a".repeat(2 << 20);
+        assert_eq!(file(&circles(300_000), &long, 100), None);
+        assert_eq!(file(&circles(MAX_ENTRIES), &long, 100), None);
+        assert_eq!(file(&circles(300_000), &long[..MAX_PATH], 100), None);
+        assert_eq!(file(&circles(MAX_ENTRIES), &long[..MAX_PATH], 100), None);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5));
     }
 }
