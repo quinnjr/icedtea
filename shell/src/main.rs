@@ -6,6 +6,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use icedtea_contract::SHELL_BUS_NAME;
 use icedtea_registry_schema::Config;
 use icedtea_registry_schema::loading::{in_background, until_it_works};
 use icedtea_shell::app_icon::{BarIcons, IconWorker};
@@ -245,6 +246,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (comp_tx, comp_rx) = async_channel::unbounded::<CompositorUpdate>();
             let _comp_forward = forward(comp_rx, tx.clone(), |u| Msg::Compositor(Arc::new(u)));
             compositor_client::spawn(comp_tx);
+            // It goes with the connection, and the shell with that.
+            if let Err(err) = proxy.connection().request_name(SHELL_BUS_NAME) {
+                tracing::warn!(%err, "the start menu will miss what is typed before it is there");
+            }
             compositor_client::end_with(proxy.connection(), "the compositor");
             Rc::new(proxy)
         }

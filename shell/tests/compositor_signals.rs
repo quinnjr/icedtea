@@ -152,7 +152,7 @@ fn only_the_compositor_says_what_windows_there_are() {
     assert_eq!(state.windows, [window(1)]);
     assert!(matches!(next(), CompositorUpdate::GestureBegan));
     assert!(matches!(next(), CompositorUpdate::PressedOutside));
-    assert!(matches!(next(), CompositorUpdate::StartMenuRequested));
+    assert!(matches!(next(), CompositorUpdate::StartMenuRequested(4)));
     assert!(matches!(next(), CompositorUpdate::Locked));
     assert!(matches!(next(), CompositorUpdate::Opened(it) if it.id == WindowId(2)));
     forge();

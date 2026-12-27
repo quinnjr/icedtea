@@ -144,7 +144,9 @@ session bus (per-user, started by systemd); the interface is
 - `WorkspaceList(workspaces)` — rename/add/remove.
 - `AltTabState(active, entries, index)` — shell renders the switcher while the
   compositor holds the Alt+Tab key.
-- `StartMenuRequested` — the shortcut for the start menu was used.
+- `StartMenuRequested` — the shortcut for the start menu was used. What is typed
+  after it is held for the menu of whoever has the name `org.icedtea.Shell`,
+  which answers with `StartMenuIs(seq, is_open)`.
 - `ConfigReloaded(appearance)` — theme colors, bar geometry, fonts.
 
 ### Compositor-side bridge

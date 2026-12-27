@@ -988,6 +988,13 @@ impl Compositor {
         self.by_way_of_the_lockers(VirtualPointerClient::spawn)
     }
 
+    /// [`LayerPanelClient::map_for`] of a client with a security context, as an app in a
+    /// sandbox has. Those are not told of the layer shell, but the lockers are.
+    #[must_use]
+    pub fn panel_in_a_context(&self, namespace: &str) -> LayerPanelClient {
+        self.by_way_of_the_lockers(|socket| LayerPanelClient::map_for(socket, namespace))
+    }
+
     fn by_way_of_the_lockers<T>(&self, spawn: impl FnOnce(&str) -> T) -> T {
         let common = runtime_dir().join(&self.socket);
         // Whoever is connected stays so once it is closed.
@@ -1159,6 +1166,8 @@ struct ClientState {
     /// an actual key press/release delivered to this client, which is exactly
     /// what M4.4's lock-isolation test needs to observe.
     key_events: u32,
+    /// The keys that were pressed, in order.
+    keys_pressed: Vec<u32>,
     /// How many `wl_keyboard.keymap` events have arrived.
     keymaps: u32,
     /// How many `wl_keyboard.modifiers` events have arrived.
@@ -2181,9 +2190,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
                 state.keyboard_focus = Some(surface);
             }
             wl_keyboard::Event::Leave { .. } => state.keyboard_focus = None,
-            wl_keyboard::Event::Key { serial, .. } => {
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: key_state,
+                ..
+            } => {
                 state.last_serial = Some(serial);
                 state.key_events = state.key_events.saturating_add(1);
+                if key_state == WEnum::Value(wl_keyboard::KeyState::Pressed) {
+                    state.keys_pressed.push(key);
+                }
             }
             _ => {}
         }
@@ -2958,28 +2975,21 @@ pub struct TestClient {
 /// same registry roundtrip, and a second implementation of it would be one
 /// more place for the "twice: globals, then binds settle" comment below to
 /// drift out of sync with reality.
-fn connect_and_bind(
-    socket: &str,
-) -> (
+type Bound = (
     Connection,
     EventQueue<ClientState>,
     QueueHandle<ClientState>,
     ClientState,
-) {
+);
+
+fn connect_and_bind(socket: &str) -> Bound {
     let path = runtime_dir().join(socket);
     let stream = UnixStream::connect(&path)
         .unwrap_or_else(|e| panic!("connecting to {}: {e}", path.display()));
     bind(stream)
 }
 
-fn bind(
-    stream: UnixStream,
-) -> (
-    Connection,
-    EventQueue<ClientState>,
-    QueueHandle<ClientState>,
-    ClientState,
-) {
+fn bind(stream: UnixStream) -> Bound {
     let conn = Connection::from_socket(stream).expect("wayland connection");
 
     let mut queue = conn.new_event_queue::<ClientState>();
@@ -4671,6 +4681,11 @@ impl TestClient {
         self.state.key_events
     }
 
+    /// The keys that were pressed for this client, in order.
+    pub fn keys_pressed(&self) -> &[u32] {
+        &self.state.keys_pressed
+    }
+
     /// Whether this client's toplevel, rather than a popup of it or another
     /// client, has the keyboard.
     pub fn toplevel_has_keyboard(&self) -> bool {
@@ -4796,8 +4811,26 @@ impl LayerPanelClient {
         exclusive: i32,
         size: (u32, u32),
     ) -> LayerPanelClient {
-        let (conn, mut queue, qh, mut state) = connect_and_bind(socket);
+        LayerPanelClient::spawn_on(
+            connect_and_bind(socket),
+            "harness-panel",
+            zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            layer,
+            anchor,
+            exclusive,
+            size,
+        )
+    }
 
+    fn spawn_on(
+        (conn, mut queue, qh, mut state): Bound,
+        namespace: &str,
+        keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
+        layer: zwlr_layer_shell_v1::Layer,
+        anchor: zwlr_layer_surface_v1::Anchor,
+        exclusive: i32,
+        size: (u32, u32),
+    ) -> LayerPanelClient {
         let compositor = state
             .compositor
             .clone()
@@ -4812,17 +4845,12 @@ impl LayerPanelClient {
             .expect("compositor did not advertise zwlr_layer_shell_v1");
 
         let surface = compositor.create_surface(&qh, ());
-        let layer_surface = layer_shell.get_layer_surface(
-            &surface,
-            None,
-            layer,
-            "harness-panel".to_string(),
-            &qh,
-            (),
-        );
+        let layer_surface =
+            layer_shell.get_layer_surface(&surface, None, layer, namespace.to_string(), &qh, ());
         layer_surface.set_anchor(anchor);
         layer_surface.set_exclusive_zone(exclusive);
         layer_surface.set_size(size.0, size.1);
+        layer_surface.set_keyboard_interactivity(keyboard);
         surface.commit();
         conn.flush().expect("flush");
 
@@ -5102,6 +5130,33 @@ impl LayerPanelClient {
         popup.is_some() && self.state.keyboard_focus.as_ref() == popup
     }
 
+    /// Map a surface that says it is for `namespace`, and wants the keyboard.
+    pub fn map_for(socket: &str, namespace: &str) -> LayerPanelClient {
+        LayerPanelClient::spawn_on(
+            connect_and_bind(socket),
+            namespace,
+            zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+            zwlr_layer_shell_v1::Layer::Top,
+            zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Left,
+            0,
+            (200, 200),
+        )
+    }
+
+    /// Map a surface that says it is for `namespace` at the bottom left, 200 by 200, and wants no
+    /// keyboard.
+    pub fn map_without_keyboard(socket: &str, namespace: &str) -> LayerPanelClient {
+        LayerPanelClient::spawn_on(
+            connect_and_bind(socket),
+            namespace,
+            zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            zwlr_layer_shell_v1::Layer::Top,
+            zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Left,
+            0,
+            (200, 200),
+        )
+    }
+
     /// Whether the panel surface itself has the keyboard.
     pub fn panel_has_keyboard(&self) -> bool {
         self.state.keyboard_focus.as_ref() == Some(&self.surface)
@@ -5110,6 +5165,11 @@ impl LayerPanelClient {
     /// How many `wl_keyboard.key` events this client has received, ever.
     pub fn key_events(&self) -> u32 {
         self.state.key_events
+    }
+
+    /// The keys that were pressed for this client, in order.
+    pub fn keys_pressed(&self) -> &[u32] {
+        &self.state.keys_pressed
     }
 
     /// Destroy the panel's popup. No-op if none is open.
