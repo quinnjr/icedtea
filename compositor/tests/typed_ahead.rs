@@ -15,7 +15,7 @@ use icedtea_contract::{
     LAUNCHER_NAMESPACE, SHELL_BUS_NAME,
 };
 use icedtea_harness::{
-    Compositor, LayerPanelClient, SessionLockClient, ShortcutsInhibitClient, TestClient,
+    Compositor, LayerPanelClient, PopupSpec, SessionLockClient, ShortcutsInhibitClient, TestClient,
     VirtualKeyboardClient, VirtualPointerClient,
 };
 use icedtea_registry::{Registry, Store};
@@ -99,7 +99,7 @@ impl Desktop {
         while self.asked.get() == before {
             assert!(Instant::now() < deadline, "nobody asked for the menu");
             for it in self.compositor.events.try_iter() {
-                if it.event == Event::StartMenuRequested {
+                if [Event::StartMenuRequested, Event::StartMenuDismissed].contains(&it.event) {
                     self.asked.set(it.seq);
                 }
             }
@@ -427,6 +427,7 @@ fn when_the_menu_goes_while_typing(registry: &Registry) {
     shell.request_name(SHELL_BUS_NAME).expect("the name");
     let mut it = Desktop::new(registry, Duration::from_secs(10));
     it.wait_for_shell(&shell);
+    let last_event = Cell::new(0);
     let open = |it: &mut Desktop| {
         it.type_keys(&[SUPER]);
         let menu = it.map(LAUNCHER_NAMESPACE, false);
@@ -476,7 +477,10 @@ fn when_the_menu_goes_while_typing(registry: &Registry) {
         it.compositor.settle();
         let heard = it.heard();
         if !is_lost {
-            assert_eq!(heard, [B, ENTER], "{case}");
+            // What follows Escape waits for the menu to go.
+            let early = before.iter().skip_while(|key| **key != ESCAPE).skip(1);
+            let all: Vec<u32> = early.chain(&[B, ENTER]).copied().collect();
+            assert_eq!(heard, all, "{case}");
         } else if is_steady {
             assert_eq!(heard, [0; 0], "{case}");
         }
@@ -484,6 +488,51 @@ fn when_the_menu_goes_while_typing(registry: &Registry) {
         it.type_keys(&[C]);
         assert_eq!(it.heard().last(), Some(&C), "{case}: a pause");
     }
+
+    // Escape closes the menu, and what follows is for the window, but for another Escape right
+    // after it.
+    let mut menu = open(&mut it);
+    let had = menu.keys_pressed().len();
+    it.type_keys(&[C, ESCAPE, ESCAPE, A, B, ESCAPE]);
+    menu.pump();
+    assert_eq!(menu.keys_pressed()[had..], [C, ESCAPE]);
+    assert_eq!(it.heard(), [0; 0], "Escape");
+    it.unmap(menu);
+    assert_eq!(it.heard(), [A, B, ESCAPE], "Escape");
+    it.type_keys(&[ESCAPE, A]);
+    assert_eq!(it.heard(), [ESCAPE, A], "there is no menu");
+
+    // It is on its way yet. The shell closes it, and says so.
+    it.type_keys(&[SUPER, C, ESCAPE, ESCAPE, A]);
+    let is_dismissed = |event: &&Event| **event == Event::StartMenuDismissed;
+    let events: Vec<Event> = it
+        .compositor
+        .events
+        .try_iter()
+        .map(|it| {
+            last_event.set(it.seq);
+            it.event
+        })
+        .collect();
+    assert_eq!(events.iter().filter(is_dismissed).count(), 1, "{events:?}");
+    let mut menu = it.map(LAUNCHER_NAMESPACE, false);
+    it.say(&shell, last_event.get(), false);
+    it.type_keys(&[B]);
+    menu.pump();
+    assert_eq!(menu.keys_pressed(), [0; 0], "Escape before it is there");
+    it.unmap(menu);
+    assert_eq!(it.heard(), [SUPER, A, B], "Escape before it is there");
+
+    // One for a popup of the menu closes that alone.
+    let mut menu = open(&mut it);
+    menu.open_popup(PopupSpec::new(50, 50));
+    let had = menu.keys_pressed().len();
+    it.type_keys(&[ESCAPE, A]);
+    menu.pump();
+    assert_eq!(menu.keys_pressed()[had..], [ESCAPE, A], "a popup");
+    it.unmap(menu);
+    std::thread::sleep(Duration::from_millis(700));
+    it.heard();
 
     // After a pause, and in what is no menu.
     let menu = open(&mut it);

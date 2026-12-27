@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use icedtea_contract::{BAR_NAMESPACE, LAUNCHER_NAMESPACE, SHELL_BUS_NAME, WindowId};
+use icedtea_contract::{BAR_NAMESPACE, Event, LAUNCHER_NAMESPACE, SHELL_BUS_NAME, WindowId};
 use icedtea_registry::bus;
 use wlr::{KeyboardTarget, LayerSurfaceId};
 use xkbcommon::xkb;
@@ -29,7 +29,7 @@ use xkbcommon::xkb;
 use crate::dbus::DbCommand;
 use crate::input::is_a_modifier;
 use crate::sleep::Loop;
-use crate::state::State;
+use crate::state::{PopupRoot, State};
 use crate::wayland::SurfaceKey;
 
 /// How long keys are held for the menu. If it is not there by then, they are dropped: who has
@@ -58,6 +58,8 @@ pub(crate) struct StartMenu {
     /// Whether the user has done with this menu what closes it, by a key or a press. What is typed
     /// from then on is not for it.
     is_done: bool,
+    /// Whether Escape was the last key, and closes a menu that is not gone yet.
+    is_escaped: bool,
     /// The surfaces that say they are the shell's bar, and the process that connected each.
     bars: HashMap<LayerSurfaceId, u32>,
 }
@@ -70,8 +72,9 @@ struct Typing {
 
 #[derive(Debug, Clone, Copy)]
 struct Asked {
-    /// The number of the event that told the shell.
-    event: u64,
+    /// The number of the event that told the shell. There is none for an Escape that the menu had
+    /// itself.
+    event: Option<u64>,
     /// The window that was typed into then.
     window: Option<WindowId>,
     /// Whether the menu is open now, once the shell has said so.
@@ -99,6 +102,7 @@ impl Default for StartMenu {
             typing: None,
             text: None,
             is_done: false,
+            is_escaped: false,
             bars: HashMap::new(),
         }
     }
@@ -110,11 +114,20 @@ impl StartMenu {
     fn ask(&mut self, event: u64, window: Option<WindowId>) -> bool {
         self.typing = None;
         self.asked = self.shell.map(|_| Asked {
-            event,
+            event: Some(event),
             window,
             is_open: None,
         });
         self.asked.is_some()
+    }
+
+    /// The menu gets Escape, which closes it: what follows is for the window once it is gone.
+    fn escapes(&mut self, window: Option<WindowId>) {
+        self.asked = Some(Asked {
+            event: None,
+            window,
+            is_open: Some(false),
+        });
     }
 
     /// Anyone on the bus may say so, and the shell may still be at one from before.
@@ -122,7 +135,7 @@ impl StartMenu {
         let is_shell = process.is_some() && process == self.shell;
         if let Some(asked) = &mut self.asked
             && is_shell
-            && asked.event == event
+            && asked.event == Some(event)
         {
             asked.is_open = Some(is_open);
         }
@@ -195,6 +208,7 @@ impl StartMenu {
     fn pressed(&mut self, is_on_menu: bool) {
         self.text = None;
         self.is_done = is_on_menu;
+        self.is_escaped = false;
     }
 
     /// The menu goes, and had the keyboard. If that is in the middle of a word the rest is lost,
@@ -303,12 +317,55 @@ impl State {
     pub(crate) fn typed_with_start_menu(&mut self, keysym: u32) -> bool {
         let runtime = self.wayland.runtime();
         let is_holding = runtime.is_some_and(wlr::Runtime::is_holding_keys);
+        let is_escape = keysym == xkb::keysyms::KEY_Escape;
+        if is_escape && self.escaped_with_start_menu(is_holding) {
+            return true;
+        }
+        self.start_menu.is_escaped &= is_escape;
+        let runtime = self.wayland.runtime();
+        let is_holding = runtime.is_some_and(wlr::Runtime::is_holding_keys);
         let now = Instant::now();
         let is_lost = self.start_menu.typed(now, is_holding);
         if !is_lost && (is_holding || self.start_menu_has_keyboard()) {
             self.start_menu.gets(keysym, now);
         }
         is_lost
+    }
+
+    /// Escape was pressed. If it closes the menu, on screen or yet to come, what follows is held
+    /// until that is gone, for the window: the menu would have the beginning of a word. Whether
+    /// that is all there is to do with it.
+    fn escaped_with_start_menu(&mut self, is_holding: bool) -> bool {
+        if is_holding {
+            // Once more, to be sure.
+            if self.start_menu.is_escaped {
+                return true;
+            }
+            // The menu would get what follows as well. So the shell closes it.
+            let is_to_come = |asked: Asked| asked.is_open != Some(false);
+            if !self.start_menu.asked.is_some_and(is_to_come) {
+                return false;
+            }
+            self.emit(Event::StartMenuDismissed);
+            self.start_menu_requested(self.window_manager.seq());
+            self.start_menu.is_escaped = true;
+            return true;
+        }
+        // It may be for a popup of the menu, or for what an input method composes.
+        let has_popup = |id| !self.popup_chain(PopupRoot::Layer(id)).is_empty();
+        let is_for_menu =
+            self.start_menu_has_keyboard() && !self.start_menu.surface.is_some_and(has_popup);
+        let window = self.window_manager.focused_window().map(|window| window.id);
+        if let Some(runtime) = self.wayland.runtime()
+            && is_for_menu
+            && !runtime.input_method_active()
+            && runtime.hold_keys(self.start_menu.holds).is_some()
+        {
+            self.start_menu.escapes(window);
+            self.start_menu.holds(Instant::now());
+            self.start_menu.is_escaped = true;
+        }
+        false
     }
 
     /// A button was pressed. The shell closes the menu for a press outside, and for one on the
