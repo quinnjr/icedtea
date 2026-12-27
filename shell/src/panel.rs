@@ -220,6 +220,11 @@ pub struct PanelModel {
     pub launcher_shown: bool,
     /// What the press that is under way was on, see [`Msg::OpenerPressed`].
     pub pressed_opener: Option<Opener>,
+    /// The window whose button was pressed last, see [`Msg::WindowPressed`].
+    pub pressed_window: Option<PressedWindow>,
+    /// Whether that window is active once the compositor has done what was asked of it last. It
+    /// says so only after a while, and another click may come before.
+    pub asked_window: Option<PressedWindow>,
     /// App ids pinned to the taskbar (the launcher's write-back target),
     /// rendered before live windows when they are not running. Each renders
     /// with the app id as its label — the panel has no desktop index to resolve
@@ -264,6 +269,8 @@ impl PanelModel {
             launcher_opened: 0,
             launcher_shown: false,
             pressed_opener: None,
+            pressed_window: None,
+            asked_window: None,
             taskbar_pinned: Vec::new(),
             icons: BarIcons::default(),
         }
@@ -275,6 +282,29 @@ impl PanelModel {
 pub enum Opener {
     Start,
     Clip,
+}
+
+/// A window, and whether it is the active one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressedWindow {
+    pub id: u32,
+    pub is_active: bool,
+}
+
+/// Whether window `id` is the active one, or will be once the last click on the button of a window
+/// has been carried out.
+fn window_is_active(m: &PanelModel, id: u32) -> bool {
+    match m.asked_window {
+        Some(asked) if asked.id == id => asked.is_active,
+        Some(asked) if asked.is_active => false,
+        _ => is_told_active(m, id),
+    }
+}
+
+/// Whether the compositor has said last that window `id` is the active one.
+fn is_told_active(m: &PanelModel, id: u32) -> bool {
+    let mut windows = m.taskbar.windows.iter();
+    windows.any(|it| it.id.0 == id && it.focused)
 }
 
 /// Close the clipboard popover. `Cmd::ClosePopup` sends no `Msg::PopoverDismissed` back (that
@@ -345,9 +375,13 @@ pub enum Msg {
     LookChanged,
 
     WorkspaceClicked(u32),
+    /// A button went down on that of a window. Comes before the [`Self::BarPressed`] of the same
+    /// press, which closes what is open.
+    WindowPressed(u32),
+    /// Minimizes the window that was active as its button was pressed, and brings up any other.
     WindowClicked(u32),
     /// Every pointer release on a window button; `update` acts only on
-    /// `BTN_MIDDLE`. Left releases arrive here too and are ignored — the focus
+    /// `BTN_MIDDLE`. Left releases arrive here too and are ignored — their
     /// path is `WindowClicked`, fired by `EventKind::Click`.
     WindowPointerUp {
         id: u32,
@@ -418,6 +452,9 @@ impl CompositorCommands for Offline {
     fn focus_window(&self, id: u32) {
         tracing::warn!(id, "no session bus; focus_window dropped");
     }
+    fn minimize_window(&self, id: u32) {
+        tracing::warn!(id, "no session bus; minimize_window dropped");
+    }
     fn close_window(&self, id: u32) {
         tracing::warn!(id, "no session bus; close_window dropped");
     }
@@ -483,6 +520,10 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 };
             }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
+            m.asked_window = m.asked_window.filter(|asked| {
+                let window = m.taskbar.windows.iter().find(|it| it.id.0 == asked.id);
+                window.is_some_and(|it| it.focused != asked.is_active)
+            });
             sync_icons(m);
             Cmd::None
         }
@@ -512,9 +553,33 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             let wm = m.wm.clone();
             Cmd::Task(Rc::new(move || wm.set_workspace(id)))
         }
+        Msg::WindowPressed(id) => {
+            // The menu and the popover have the keyboard, and close with this press. The click
+            // gives it back to the window then.
+            let is_active = !m.launcher_open && m.open_popover.is_none() && window_is_active(m, id);
+            m.pressed_window = Some(PressedWindow { id, is_active });
+            Cmd::None
+        }
         Msg::WindowClicked(id) => {
+            // There is no press if it was clicked by other means than the pointer.
+            let pressed = m.pressed_window.take().filter(|it| it.id == id);
+            let was_active = pressed.map_or_else(|| window_is_active(m, id), |it| it.is_active);
+            let asked = PressedWindow {
+                id,
+                is_active: !was_active,
+            };
+            // There is nothing to wait for if it is so already, and no click before this one that
+            // has yet to be carried out.
+            let is_news = m.asked_window.is_some() || is_told_active(m, id) == was_active;
+            m.asked_window = is_news.then_some(asked);
             let wm = m.wm.clone();
-            Cmd::Task(Rc::new(move || wm.focus_window(id)))
+            Cmd::Task(Rc::new(move || {
+                if was_active {
+                    wm.minimize_window(id);
+                } else {
+                    wm.focus_window(id);
+                }
+            }))
         }
         // Middle-click closes. A left release arrives here too and is ignored:
         // focus is `EventKind::Click`'s job, and a node carrying both handlers
@@ -982,6 +1047,7 @@ fn window_button(m: &PanelModel, w: &WindowInfo, fit: LabelFit) -> View<Msg> {
     let mut view = app_button(m, &w.app_id, &label, fit)
         .key(u64::from(id))
         .id(&format!("window_{id}"))
+        .on_pointer_down(move |_, _| Msg::WindowPressed(id))
         .on_click(Msg::WindowClicked(id))
         .on_pointer_up_with_button(move |_, _, button| Msg::WindowPointerUp { id, button });
     if w.focused {
@@ -1347,7 +1413,8 @@ mod tests {
     /// `shell/tests/launcher.rs`, `shell/src/launcher_view.rs`'s unit
     /// tests — threading genuinely differs, so no structural unification).
     /// Each must implement every [`CompositorCommands`] method:
-    /// `focus_window`, `close_window`, `set_workspace`, `spawn_app`, `open_settings`.
+    /// `focus_window`, `minimize_window`, `close_window`, `set_workspace`, `spawn_app`,
+    /// `open_settings`.
     #[derive(Default)]
     pub(crate) struct MockWm {
         pub(crate) calls: RefCell<Vec<(String, u32)>>,
@@ -1357,6 +1424,9 @@ mod tests {
     impl CompositorCommands for MockWm {
         fn focus_window(&self, id: u32) {
             self.calls.borrow_mut().push(("focus".into(), id));
+        }
+        fn minimize_window(&self, id: u32) {
+            self.calls.borrow_mut().push(("minimize".into(), id));
         }
         fn close_window(&self, id: u32) {
             self.calls.borrow_mut().push(("close".into(), id));
@@ -2231,6 +2301,133 @@ mod tests {
         let cmd = update(&mut m, msg);
         run_tasks(cmd);
         assert_eq!(wm.calls.borrow().as_slice(), [("focus".to_string(), 1)]);
+    }
+
+    /// What the compositor says of window `id`.
+    fn told(id: u32, focused: bool) -> Msg {
+        Msg::Compositor(Arc::new(CompositorUpdate::Updated {
+            id,
+            update: icedtea_contract::WindowUpdate {
+                focused: Some(focused),
+                ..Default::default()
+            },
+        }))
+    }
+
+    /// What is asked of the compositor for these, in a bar whose window 1 is active.
+    fn asked_for(messages: Vec<Msg>) -> Vec<(String, u32)> {
+        let (mut m, wm, _) = seeded();
+        for message in [told(2, false), told(1, true)].into_iter().chain(messages) {
+            let cmd = update(&mut m, message);
+            run_tasks(cmd);
+        }
+        wm.calls.take()
+    }
+
+    /// The messages of a press and of its release.
+    fn window_click(id: u32) -> [Msg; 3] {
+        [
+            Msg::WindowPressed(id),
+            Msg::BarPressed,
+            Msg::WindowClicked(id),
+        ]
+    }
+
+    /// The active window is minimized, any other is brought up. Which one is active is what it was
+    /// at the press, and what has the menu or the popover open is not.
+    // Mutation checks: always bring it up; go by the release; go by a press on another button; go
+    // on with a press that was let go of elsewhere; leave out the menu or the popover.
+    #[test]
+    fn a_click_minimizes_the_window_that_was_active_at_the_press() {
+        let popover = || Msg::PopoverOpened(PopupKey::from_raw(3));
+        let press = Msg::WindowPressed;
+        let click = Msg::WindowClicked;
+        for (messages, does, id) in [
+            (window_click(1).to_vec(), "minimize", 1),
+            (window_click(2).to_vec(), "focus", 2),
+            (vec![press(1), told(1, false), click(1)], "minimize", 1),
+            (vec![press(2), told(2, true), click(2)], "focus", 2),
+            (vec![click(1)], "minimize", 1),
+            (vec![press(2), click(1)], "minimize", 1),
+            (
+                [vec![Msg::StartClicked], window_click(1).to_vec()].concat(),
+                "focus",
+                1,
+            ),
+            (
+                [vec![popover()], window_click(1).to_vec()].concat(),
+                "focus",
+                1,
+            ),
+            (
+                [vec![press(2), Msg::BarPressed], window_click(1).to_vec()].concat(),
+                "minimize",
+                1,
+            ),
+        ] {
+            let case = format!("{messages:?}");
+            assert_eq!(asked_for(messages), [(does.to_string(), id)], "{case}");
+        }
+    }
+
+    /// The compositor says only later what came of a click, and the next may be there before.
+    // Mutation checks: go by what it has said; forget it with the first it says; keep it once it is
+    // so; keep it where there was nothing to do; leave it out while a click is yet to be answered;
+    // have two windows active.
+    #[test]
+    fn clicks_that_come_before_the_compositors_word_take_turns() {
+        let clicks = |ids: &[u32]| {
+            ids.iter()
+                .flat_map(|&id| window_click(id))
+                .collect::<Vec<_>>()
+        };
+        let of = |calls: Vec<(String, u32)>| {
+            let calls = calls.iter().map(|(does, id)| format!("{does} {id}"));
+            calls.collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(
+            of(asked_for(clicks(&[1, 1, 1, 1]))),
+            "minimize 1, focus 1, minimize 1, focus 1"
+        );
+        assert_eq!(
+            of(asked_for(clicks(&[2, 1, 1]))),
+            "focus 2, focus 1, minimize 1"
+        );
+        let title = Msg::Compositor(Arc::new(CompositorUpdate::Updated {
+            id: 1,
+            update: icedtea_contract::WindowUpdate {
+                title: Some("new".into()),
+                ..Default::default()
+            },
+        }));
+        assert_eq!(
+            of(asked_for(
+                [clicks(&[1]), vec![title], clicks(&[1])].concat()
+            )),
+            "minimize 1, focus 1"
+        );
+        // What came of the first click is not what came of the second.
+        assert_eq!(
+            of(asked_for(
+                [clicks(&[1, 1]), vec![told(1, false)], clicks(&[1])].concat()
+            )),
+            "minimize 1, focus 1, minimize 1"
+        );
+        // It is as asked, and then the user goes elsewhere and comes back by other means.
+        let there_and_back = vec![told(1, false), told(2, true), told(2, false), told(1, true)];
+        assert_eq!(
+            of(asked_for(
+                [clicks(&[1]), there_and_back, clicks(&[1])].concat()
+            )),
+            "minimize 1, minimize 1"
+        );
+        // It was active all the time, beneath the menu.
+        let menu = vec![Msg::StartClicked];
+        let away = vec![told(1, false), told(2, true)];
+        assert_eq!(
+            of(asked_for([menu, clicks(&[1]), away, clicks(&[1])].concat())),
+            "focus 1, focus 1"
+        );
     }
 
     #[test]

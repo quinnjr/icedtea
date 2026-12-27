@@ -352,10 +352,21 @@ scripted DBus signal sequences.
 ### Surfaces
 
 - Taskbar (bottom, exclusive zone): grouped-by-app_id buttons — icon plus
-  count badge; click focuses the app's most-recently-used window; middle-click
-  closes it; right-click context menu (close / move-to-workspace). Active app
+  count badge; click focuses the app's most-recently-used window, or minimizes
+  the active one, see below; middle-click closes it; right-click context menu (close / move-to-workspace). Active app
   highlighted. System tray (StatusNotifier via zbus) at the right end.
   Workspace pager widget included.
+  A click on the button of the active window minimizes it, as in Windows, and the
+  window that was active before it is so again. For one that draws its own title bar
+  it is the only way to do that with the mouse. A click on any other button brings
+  its window up: from behind others, minimized, or on another workspace, and in full
+  screen again if it was. What counts is which window was active as the button was
+  pressed. While the start menu or the clipboard is open none is, so that a click then
+  goes back to the window. A menu of a window's own takes the click to close, as
+  it does any other outside of it, and the next one counts. Clicks in quick
+  succession take turns, however late the compositor's word on each comes.
+  A dialog has a button of its own and stays when its window is minimized, as for
+  the button on the title bar: `wlr` (0.20.43) does not say whose dialog it is.
 - Start menu: GTK popover anchored to the taskbar — search box, pinned apps,
   full app list (parsed .desktop files), power menu (logout/reboot/shutdown
   via loginctl). The shell spawns launched apps directly. Includes a Settings
