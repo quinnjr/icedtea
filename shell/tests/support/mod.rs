@@ -379,6 +379,7 @@ impl Panel {
             let clip_rect = model.clip_rect.clone();
             let workspaces_rect = model.switcher.button.clone();
             let open_popover = model.open_popover_cell.clone();
+            let dismissed = model.dismissed_popover.clone();
             let bar_width = model.bar_width;
             let bar_height = model.bar_height.clone();
             // The popover's own probe lines go beside the probe report (which
@@ -392,7 +393,7 @@ impl Panel {
             };
             let _ = App::new(model, update, panel::view)
                 .with_inbox(inbox)
-                .on_popup(panel::popup_message)
+                .on_popup(panel::popup_hook(dismissed))
                 .on_frame(panel::frame_hook(
                     clip_rect,
                     workspaces_rect,
@@ -947,6 +948,27 @@ impl Panel {
     #[must_use]
     pub fn background(&self) -> (u8, u8, u8) {
         self.background
+    }
+
+    /// Change the output that the bar is on, and wait until the bar spans what it is then.
+    ///
+    /// # Panics
+    ///
+    /// If it does not within [`timeout()`].
+    pub fn change_output(&mut self, change: OutputChange) {
+        let socket = &self.compositor.socket;
+        let name = OutputManagerClient::outputs(socket).remove(0).name;
+        OutputManagerClient::apply(socket, &name, change);
+        let (width, height) = self.compositor.output_size();
+        self.output = (width as u32, height as u32);
+        self.wait_until(
+            |lines| {
+                let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+                bar.and_then(|l| l.split_whitespace().nth(4)?.parse::<f32>().ok())
+                    .is_some_and(|w| (w - width as f32).abs() <= 2.0)
+            },
+            "the bar spans the output as it is now",
+        );
     }
 
     #[must_use]
