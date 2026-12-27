@@ -14,7 +14,9 @@ pub mod notif_icons;
 pub mod notif_view;
 pub mod panel;
 pub mod style;
+pub mod switcher;
 pub mod taskbar;
+mod watch;
 
 /// Say why `what`, a surface with a loop of its own, is no more. After a logout the
 /// compositor is gone, which is no error.

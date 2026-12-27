@@ -24,12 +24,14 @@
 //! `wp_cursor_shape_v1`, so the `cursor` property maps to a protocol shape
 //! name and no client-side cursor theme is ever loaded.
 
+mod chosen;
 mod color;
 pub mod decode;
 pub mod desktop;
 mod drawn;
 pub mod heap;
 pub mod helper;
+pub mod installed;
 pub mod lookup;
 mod picture;
 pub mod render;
@@ -46,6 +48,7 @@ use skia_rs_safe::svg::{SvgNode, SvgNodeKind};
 use decode::{Bounds, codec_may_decode};
 pub use icedtea_desktop_entry as entry;
 
+pub use chosen::choose_theme;
 pub use color::{GRAPHIC_CONTRAST, Rgba};
 pub use drawn::Look;
 pub use picture::Picture;

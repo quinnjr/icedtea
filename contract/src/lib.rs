@@ -71,6 +71,12 @@ pub const SETTINGS_PAGES: &[SettingsPage] = &[
         ],
     },
     SettingsPage {
+        name: "themes",
+        title: "Themes",
+        icon: "applications-graphics-symbolic",
+        keywords: &["gtk", "icons", "cursor", "pointer", "mouse", "fonts"],
+    },
+    SettingsPage {
         name: "behavior",
         title: "Windows",
         icon: "focus-windows-symbolic",
@@ -150,6 +156,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   `true` once the menu is on screen and `false` once it closes it. Keys are held until then.
 ///   And the `StartMenuDismissed` signal, for Escape before the menu is there, which is answered
 ///   in the same way.
+/// * `15` -- `ScreenLayout()->(a(iiii)au)` (a [`ScreenLayout`]), and the `ScreensChanged` signal.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -157,7 +164,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 14;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 15;
 
 /// What the lock screen of a locked session is doing, as `LockScreen` tells it.
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides

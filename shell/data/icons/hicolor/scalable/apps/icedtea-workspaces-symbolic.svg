@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Four panes: the first filled, the others outlined. -->
+  <path fill="#222222" d="M1 2 H7.5 V7.5 H1 Z"/>
+  <path fill="#222222" fill-rule="evenodd" d="M8.5 2 H15 V7.5 H8.5 Z M9.5 3 V6.5 H14 V3 Z"/>
+  <path fill="#222222" fill-rule="evenodd" d="M1 8.5 H7.5 V14 H1 Z M2 9.5 V13 H6.5 V9.5 Z"/>
+  <path fill="#222222" fill-rule="evenodd" d="M8.5 8.5 H15 V14 H8.5 Z M9.5 9.5 V13 H14 V9.5 Z"/>
+</svg>

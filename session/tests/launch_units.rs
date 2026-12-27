@@ -340,6 +340,7 @@ fn the_wayland_env_publisher_refreshes_on_compositor_restart() {
         unit.contains("ExecStop=") && unit.contains("unset-environment WAYLAND_DISPLAY"),
         "the publisher must clear the stale WAYLAND_DISPLAY on stop"
     );
+    assert!(unit.contains("ExecStop=-/usr/bin/env icedtea-wait cursor-path-end"));
     // systemd does not tell PartOf= units of a direct restart, which is how the
     // compositor recovers from a crash.
     let compositor = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))

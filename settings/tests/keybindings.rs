@@ -60,8 +60,8 @@ const POLL: Duration = Duration::from_millis(40);
 const WINDOW_MAP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `PageId::ALL`'s indices, as `select_page` takes them.
-const PAGE_WORKSPACES: usize = 2;
-const PAGE_KEYBINDINGS: usize = 3;
+const PAGE_WORKSPACES: usize = 3;
+const PAGE_KEYBINDINGS: usize = 4;
 
 /// Kills the settings process when dropped, including on a test panic.
 struct Reaper(Child);

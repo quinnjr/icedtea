@@ -8,15 +8,23 @@
 //! - GNOME's settings: GTK outside of a sandbox. GTK 4 goes by `color-scheme`. GTK 3 only knows
 //!   themes by their names, so with its own one it gets that or its dark version, and with any
 //!   other the user has chosen that.
+//!
+//! In GNOME's settings are also the themes, the pointer and the font that the user has chosen in
+//! ours. What they have not is left as it is there. One that is taken back, or not installed any
+//! more, gives way to what the user had there before: see [`Kept`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{ErrorKind, Write as _};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use icedtea_bus::{Connection, block_on};
 use icedtea_registry_schema::theme::channels;
-use icedtea_registry_schema::{ColorScheme, Palette};
+use icedtea_registry_schema::{ColorScheme, Palette, Themes};
+use icedtea_ui::icons::installed::{ThemeDirs, is_theme_name};
 use zbus::connection::Builder;
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedVariant, Variant};
@@ -103,7 +111,14 @@ impl Portal {
 /// may hold up what the shell itself looks like.
 pub struct Apps {
     portal: Sender<News>,
-    gsettings: Option<Sender<ColorScheme>>,
+    gsettings: Option<Sender<Told>>,
+}
+
+/// What GTK programs are to have.
+#[derive(Clone, Debug, PartialEq)]
+struct Wish {
+    scheme: ColorScheme,
+    themes: Themes,
 }
 
 /// What the portal's thread is woken for.
@@ -120,19 +135,26 @@ impl Apps {
         let closed = portal.clone();
         spawn("look-portal", move || keep_portal(&news, &closed));
         let gsettings = std::env::var_os(SETS_GSETTINGS).map(|_| {
-            let (tx, wishes) = mpsc::channel();
-            spawn("look-gsettings", move || keep_gsettings(&wishes));
+            let (tx, told) = mpsc::channel();
+            spawn("look-gsettings", move || keep_gsettings(&told));
+            let installed = tx.clone();
+            spawn("look-installed", move || {
+                crate::watch::roots(|| installed.send(Told::Installed).is_ok());
+            });
             tx
         });
         Apps { portal, gsettings }
     }
 
-    /// Tell them of `look`, those that ask from now on and those that are running. It does not
-    /// wait for that.
-    pub fn tell(&self, look: &Look) {
+    /// Tell them of `look` and the `themes` that are chosen, those that ask from now on and those
+    /// that are running. It does not wait for that.
+    pub fn tell(&self, look: &Look, themes: &Themes) {
         let _ = self.portal.send(News::Look(look.clone()));
         if let Some(gsettings) = &self.gsettings {
-            let _ = gsettings.send(look.scheme);
+            let _ = gsettings.send(Told::Wish(Wish {
+                scheme: look.scheme,
+                themes: themes.clone(),
+            }));
         }
     }
 }
@@ -215,44 +237,318 @@ fn tell_portal(
     Ok(())
 }
 
-/// Set GNOME's settings to the last of `wishes`, unless they are there.
-fn keep_gsettings(wishes: &Receiver<ColorScheme>) {
+/// What the thread for GNOME's settings is woken for.
+enum Told {
+    Wish(Wish),
+    /// Some theme may have come or gone.
+    Installed,
+}
+
+/// Have GNOME's settings be the last of what is `told`, as far as it is installed.
+fn keep_gsettings(told: &Receiver<Told>) {
+    let mut wish = None;
     let mut is_set = None;
-    while let Ok(wish) = wishes.recv() {
-        let wish = wishes.try_iter().last().unwrap_or(wish);
-        if is_set == Some(wish) {
+    let mut kept = Kept::new(Kept::usual_file());
+    while let Ok(first) = told.recv() {
+        for one in [first].into_iter().chain(told.try_iter()) {
+            if let Told::Wish(one) = one {
+                wish = Some(one);
+            }
+        }
+        let Some(wish) = &wish else {
+            continue;
+        };
+        let wanted = Wanted::of(wish, &ThemeDirs::from_env());
+        if is_set.as_ref() == Some(&wanted) {
             continue;
         }
-        is_set = match set_gsettings(wish) {
-            Ok(()) => Some(wish),
+        is_set = match wanted.set(&mut kept) {
+            Ok(()) => Some(wanted),
             Err(err) => {
-                tracing::warn!(err, "GTK programs do not hear of the mode");
+                tracing::warn!(err, "GTK programs do not hear of all that is chosen");
                 None
             }
         };
     }
 }
 
-/// `gsettings` is part of GLib, and what it writes every GTK program is told of.
-fn set_gsettings(scheme: ColorScheme) -> Result<(), String> {
-    const SCHEMA: &str = "org.gnome.desktop.interface";
-    let (wanted, theme) = match scheme {
-        ColorScheme::Dark => ("prefer-dark", "Adwaita-dark"),
-        ColorScheme::Light => ("prefer-light", "Adwaita"),
-    };
-    gsettings(&["set", SCHEMA, "color-scheme", wanted])?;
-    let had = gsettings(&["get", SCHEMA, "gtk-theme"])?;
-    if matches!(had.trim_matches('\''), "Adwaita" | "Adwaita-dark") {
-        gsettings(&["set", SCHEMA, "gtk-theme", theme])?;
+const SCHEMA: &str = "org.gnome.desktop.interface";
+const THEME: &str = "gtk-theme";
+
+/// What [`SCHEMA`] is to have.
+#[derive(PartialEq)]
+struct Wanted {
+    scheme: ColorScheme,
+    /// The theme for the mode.
+    theme: Option<String>,
+    /// The rest by its keys. As the theme it is as it is read there, and nothing where nothing is
+    /// chosen, or what is not installed.
+    others: [(&'static str, Option<String>); 4],
+}
+
+impl Wanted {
+    fn of(wish: &Wish, dirs: &ThemeDirs) -> Wanted {
+        let Wish { scheme, themes } = wish;
+        let is_dark = *scheme == ColorScheme::Dark;
+        let theme = themes.gtk.as_deref();
+        let theme = theme.and_then(|theme| dirs.in_mode(theme, is_dark));
+        let icons = themes.icons.as_deref();
+        let icons = icons.filter(|name| dirs.icon_theme(name).is_some());
+        let cursor = themes.cursor.as_deref();
+        let cursor = cursor.filter(|name| dirs.cursor_theme(name).is_some());
+        let font = themes.font.as_deref().filter(|font| is_theme_name(font));
+        let font = font.map(|font| quoted(&font_name(font, themes.font_size)));
+        Wanted {
+            scheme: *scheme,
+            theme: theme.map(|theme| quoted(&theme)),
+            others: [
+                ("icon-theme", icons.map(quoted)),
+                ("cursor-theme", cursor.map(quoted)),
+                (
+                    "cursor-size",
+                    themes.cursor_size.map(|size| size.to_string()),
+                ),
+                ("font-name", font),
+            ],
+        }
     }
-    Ok(())
+
+    /// `gsettings` is part of GLib, and what it writes every GTK program is told of.
+    /// What cannot be done holds up nothing else, and the first of that is the error.
+    fn set(&self, kept: &mut Kept) -> Result<(), String> {
+        let (scheme, usual) = match self.scheme {
+            ColorScheme::Dark => ("prefer-dark", "Adwaita-dark"),
+            ColorScheme::Light => ("prefer-light", "Adwaita"),
+        };
+        gsettings(&["set", SCHEMA, "color-scheme", scheme])?;
+        let now = || gsettings(&["get", SCHEMA, THEME]);
+        let mut done = match &self.theme {
+            Some(theme) => kept.set(THEME, theme).or_else(|err| {
+                if is_own_of_gtk(&now()?) {
+                    gsettings(&["set", SCHEMA, THEME, usual])?;
+                }
+                Err(err)
+            }),
+            None => kept.without(THEME).or_else(|_| now()).and_then(|it| {
+                if is_own_of_gtk(&it) {
+                    gsettings(&["set", SCHEMA, THEME, usual])?;
+                    kept.forget(THEME)
+                } else {
+                    kept.give_back(THEME)
+                }
+            }),
+        };
+        for (key, value) in &self.others {
+            done = done.and(match value {
+                Some(value) => kept.set(key, value),
+                None => kept.give_back(key),
+            });
+        }
+        done
+    }
+}
+
+/// Whether the theme `name`, as it is read, is GTK's own, which goes with the mode.
+fn is_own_of_gtk(name: &str) -> bool {
+    matches!(name.trim_matches('\''), "Adwaita" | "Adwaita-dark")
+}
+
+/// What was there before we set a key of [`SCHEMA`].
+#[derive(Debug, Default, PartialEq)]
+struct Own {
+    /// The user's value, if it is another than the key has by itself.
+    had: Option<String>,
+    /// What we set. While that is not sure to have been done it is what we had set as well.
+    ours: Vec<String>,
+}
+
+/// The values that are the user's own, in a file: whoever takes a choice back gets them again,
+/// also if the shell was not there then.
+struct Kept {
+    file: Option<PathBuf>,
+    /// By key. Nothing until the file is read.
+    all: Option<BTreeMap<String, Own>>,
+    /// What was set since the start.
+    told: HashMap<&'static str, String>,
+}
+
+impl Kept {
+    fn new(file: Option<PathBuf>) -> Kept {
+        Kept {
+            file,
+            all: None,
+            told: HashMap::new(),
+        }
+    }
+
+    fn usual_file() -> Option<PathBuf> {
+        let dir = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
+        let state = dir("XDG_STATE_HOME").map(PathBuf::from);
+        let state = state.or_else(|| Some(PathBuf::from(dir("HOME")?).join(".local/state")));
+        Some(state?.join("icedtea/gsettings"))
+    }
+
+    fn all(&mut self) -> Result<&mut BTreeMap<String, Own>, String> {
+        let all = match self.all.take() {
+            Some(all) => all,
+            None => self.read()?,
+        };
+        Ok(self.all.insert(all))
+    }
+
+    /// Each line has a key, what there was, and what is ours, with a tab between: in what
+    /// `gsettings` writes there is neither. As long as there is a file that cannot be read,
+    /// nothing is set that may be in it: the user's own value would be lost.
+    fn read(&self) -> Result<BTreeMap<String, Own>, String> {
+        let Some(file) = &self.file else {
+            return Ok(BTreeMap::new());
+        };
+        let text = match std::fs::read(file) {
+            Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(err) => return Err(format!("{}: {err}", file.display())),
+        };
+        let own = |line: &str| {
+            let mut parts = line.split('\t').map(str::to_owned);
+            let (key, had) = (parts.next()?, parts.next()?);
+            let had = (!had.is_empty()).then_some(had);
+            let ours = parts.collect();
+            Some((key, Own { had, ours }))
+        };
+        Ok(text.lines().filter_map(own).collect())
+    }
+
+    fn write(&mut self) -> Result<(), String> {
+        let file = self.file.clone().ok_or("there is no home to keep it in")?;
+        let line = |(key, own): (&String, &Own)| {
+            let had = own.had.as_deref().unwrap_or_default();
+            format!("{key}\t{had}\t{}\n", own.ours.join("\t"))
+        };
+        let text: String = self.all()?.iter().map(line).collect();
+        let write = || {
+            std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
+            let new = file.with_extension("new");
+            let mut to = File::create(&new)?;
+            to.write_all(text.as_bytes())?;
+            to.sync_all()?;
+            std::fs::rename(new, &file)
+        };
+        write().map_err(|err: std::io::Error| format!("{}: {err}", file.display()))
+    }
+
+    /// Set `key` to `value`, and keep what there was, unless that is ours.
+    fn set(&mut self, key: &'static str, value: &str) -> Result<(), String> {
+        if self.told.get(key).is_some_and(|told| told == value) {
+            return Ok(());
+        }
+        let now = gsettings(&["get", SCHEMA, key])?;
+        let had = match self.all()?.remove(key) {
+            Some(own) if own.ours.contains(&now) => own.had,
+            _ => Some(now.clone()).filter(|now| usual(key).as_ref().ok() != Some(now)),
+        };
+        let ours = vec![value.to_owned(), now.clone()];
+        let own = Own { had, ours };
+        // Not before that is safe: there is nothing else that knows it.
+        self.all()?.insert(key.to_owned(), own);
+        self.write()?;
+        if now != value {
+            gsettings(&["set", SCHEMA, key, value])?;
+        }
+        if let Some(own) = self.all()?.get_mut(key) {
+            own.ours.truncate(1);
+        }
+        self.told.insert(key, value.to_owned());
+        self.write()
+    }
+
+    /// What `key` would be without us.
+    fn without(&mut self, key: &'static str) -> Result<String, String> {
+        let now = gsettings(&["get", SCHEMA, key])?;
+        match self.all()?.get(key) {
+            Some(own) if own.ours.contains(&now) => own.had.clone().map_or_else(|| usual(key), Ok),
+            _ => Ok(now),
+        }
+    }
+
+    /// Have `key` be what it was before us, if it is ours.
+    fn give_back(&mut self, key: &'static str) -> Result<(), String> {
+        let Some(own) = self.all()?.get(key) else {
+            return Ok(());
+        };
+        if own.ours.contains(&gsettings(&["get", SCHEMA, key])?) {
+            match &own.had {
+                Some(had) => gsettings(&["set", SCHEMA, key, had])?,
+                None => gsettings(&["reset", SCHEMA, key])?,
+            };
+        }
+        self.forget(key)
+    }
+
+    fn forget(&mut self, key: &'static str) -> Result<(), String> {
+        self.told.remove(key);
+        match self.all()?.remove(key) {
+            Some(_) => self.write(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What `key` is where nobody has set it.
+fn usual(key: &str) -> Result<String, String> {
+    let mut command = Command::new("gsettings");
+    command.args(["get", SCHEMA, key]);
+    // A store of its own, with nothing in it.
+    said(command.env("GSETTINGS_BACKEND", "memory"))
+}
+
+/// `text` as GVariant writes it. In quotes it is no option either, whatever it begins with.
+fn quoted(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut quoted = String::from(quote);
+    for c in text.chars() {
+        if c == '\\' || c == quote {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push(quote);
+    quoted
+}
+
+/// The font as Pango is told of it. A family that ends in what may be a style is closed off by a
+/// comma, or its last word would be taken for that.
+fn font_name(family: &str, size: u32) -> String {
+    /// Every word that Pango knows of a font, but for hyphens, which it passes over.
+    const STYLES: &str = "normal roman oblique italic \
+        smallcaps allsmallcaps petitecaps allpetitecaps unicase titlecaps \
+        thin ultralight extralight light semilight demilight book regular medium semibold demibold \
+        bold ultrabold extrabold heavy black ultraheavy extraheavy ultrablack extrablack \
+        ultracondensed extracondensed condensed semicondensed \
+        semiexpanded expanded extraexpanded ultraexpanded \
+        notrotated south upsidedown north rotatedleft east rotatedright west";
+    let last = family.rsplit(' ').next().unwrap_or_default();
+    let last = last.to_lowercase().replace('-', "");
+    let is_style = STYLES.split(' ').any(|style| style == last);
+    let end = if is_style || last.parse::<f64>().is_ok() {
+        ","
+    } else {
+        ""
+    };
+    format!("{family}{end} {size}")
 }
 
 /// What `gsettings` says, which has to be done within [`CALL_TIMEOUT`]: it waits for a service.
 fn gsettings(args: &[&str]) -> Result<String, String> {
+    said(Command::new("gsettings").args(args))
+}
+
+fn said(command: &mut Command) -> Result<String, String> {
     const LOOK_AGAIN: Duration = Duration::from_millis(20);
-    let mut command = Command::new("gsettings");
-    command.args(args).stdin(Stdio::null());
+    command.stdin(Stdio::null());
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|err| err.to_string())?;
     let begun = Instant::now();
@@ -272,4 +568,35 @@ fn gsettings(args: &[&str]) -> Result<String, String> {
     };
     let said = String::from_utf8_lossy(&of).trim().to_string();
     if is_well { Ok(said) } else { Err(said) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Mutation checks: leave a quote or a backslash as it is; leave the comma out, or always
+    // have it.
+    #[test]
+    fn a_name_is_told_as_it_is() {
+        for (name, is) in [
+            ("Arc", "'Arc'"),
+            ("-r", "'-r'"),
+            ("Pat's", "\"Pat's\""),
+            (r#"a'b"c"#, r#"'a\'b"c'"#),
+            (r"a\b", r"'a\\b'"),
+        ] {
+            assert_eq!(quoted(name), is);
+        }
+        for (family, is) in [
+            ("Inter", "Inter 11"),
+            ("Noto Sans Black", "Noto Sans Black, 11"),
+            ("Exo SemiBold", "Exo SemiBold, 11"),
+            ("Exo Semi-Expanded", "Exo Semi-Expanded, 11"),
+            ("Old West", "Old West, 11"),
+            ("Old Upside-Down", "Old Upside-Down, 11"),
+            ("Exo 2", "Exo 2, 11"),
+        ] {
+            assert_eq!(font_name(family, 11), is);
+        }
+    }
 }

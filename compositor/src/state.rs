@@ -1122,6 +1122,8 @@ pub struct State {
     /// Whether an output has another size, for which wlroots may have moved others, since that
     /// was last looked at. See [`State::follow_moved_outputs`].
     outputs_moved: bool,
+    /// What the outputs were at the last [`Event::ScreensChanged`].
+    told_screens: Vec<icedtea_contract::Rectangle>,
     /// When to try again to light an output, if none is on and none could be lit, or to
     /// switch off one that is not to be on, and how long that was waited for.
     relight: Option<(std::time::Instant, std::time::Duration)>,
@@ -1615,12 +1617,59 @@ fn is_safe_while_locked(action: &str) -> bool {
     })
 }
 
+/// The cursor theme that is chosen, if that can be the name of one. Of one that is not installed
+/// a program has the usual pointer, by libXcursor.
+fn chosen_cursor(themes: &icedtea_registry_schema::Themes) -> Option<&str> {
+    let cursor = themes.cursor.as_deref();
+    cursor.filter(|cursor| icedtea_icons::installed::is_theme_name(cursor))
+}
+
+/// What X11 programs are told in xrdb's own notation, by `RESOURCE_MANAGER` on the root window:
+/// the dots per inch and the size of the pointer at `scale`, and the theme of that.
+fn x_resources(scale: i32, themes: &icedtea_registry_schema::Themes) -> String {
+    let dpi = 96i32.saturating_mul(scale);
+    let size = themes
+        .cursor_size
+        .unwrap_or(icedtea_registry_schema::themes::DEFAULT_CURSOR_SIZE);
+    let size = i32::try_from(size)
+        .unwrap_or(i32::MAX)
+        .saturating_mul(scale);
+    let theme = chosen_cursor(themes).map(|theme| format!("Xcursor.theme:\t{theme}\n"));
+    let theme = theme.unwrap_or_default();
+    format!("Xft.dpi:\t{dpi}\nXcursor.size:\t{size}\n{theme}")
+}
+
 /// Run `program` on its own.
 ///
 /// `wait` must run for every child or it stays a zombie, and not on the main loop,
 /// which a long-lived app would stall.
-fn spawn_reaped(program: &str, args: &[String]) -> std::io::Result<()> {
-    let mut child = std::process::Command::new(program).args(args).spawn()?;
+///
+/// It has the pointer that is chosen in `themes`: the variables go before all else that a program
+/// may go by. `scale` is that of [`State::primary_output_scale`].
+fn spawn_reaped(
+    program: &str,
+    args: &[String],
+    themes: &icedtea_registry_schema::Themes,
+    scale: i32,
+) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    if let Some(cursor) = chosen_cursor(themes) {
+        command.env("XCURSOR_THEME", cursor);
+    }
+    match themes.cursor_size {
+        // Some programs for Wayland know only this one.
+        Some(size) if scale == 1 => {
+            command.env("XCURSOR_SIZE", size.to_string());
+        }
+        // Under X11 it goes by the scale too, which the X resource has, and under Wayland it
+        // does not: one variable cannot say both.
+        Some(_) => {
+            command.env_remove("XCURSOR_SIZE");
+        }
+        None => {}
+    }
+    let mut child = command.spawn()?;
     let reaper = std::thread::Builder::new()
         .name("spawn-reaper".to_string())
         .spawn(move || {
@@ -1738,6 +1787,7 @@ impl State {
         // Review finding I4: report unusable bindings once, here, instead of
         // from inside the per-key-press lookup.
         input::warn_about_keybindings(&config.keybindings);
+        icedtea_icons::choose_theme(config.themes.icons.as_deref());
 
         Self {
             window_manager: WindowManager::new(workspace_names),
@@ -1801,6 +1851,7 @@ impl State {
             stand_in: Vec::new(),
             outputs_changed: false,
             outputs_moved: false,
+            told_screens: Vec::new(),
             relight: None,
             reshaped: Vec::new(),
             #[cfg(test)]
@@ -5862,7 +5913,19 @@ impl State {
         self.arrange_layers();
         self.sync_wallpaper_nodes();
         self.sync_scene();
+        let screens = self.screens();
+        if self.told_screens != screens {
+            self.told_screens = screens;
+            self.emit(Event::ScreensChanged);
+        }
         self.emit_pending();
+    }
+
+    /// The outputs that are on, from left to right.
+    fn screens(&self) -> Vec<icedtea_contract::Rectangle> {
+        let mut screens: Vec<_> = self.outputs.values().map(|out| out.geometry).collect();
+        screens.sort_by_key(|at| (at.x, at.y));
+        screens
     }
 
     /// The largest output scale the compositor will honour. Real HiDPI outputs
@@ -6367,21 +6430,29 @@ impl State {
         }
     }
 
-    fn export_x11_dpi(display_name: String, scale: i32) {
+    /// Have every program that we start, and wlroots, look for pointers where Settings does, unless
+    /// the session has said where. The services have it from `icedtea-wait`. It is called where
+    /// [`State::publish_xwayland_env`] is, which has the reason why.
+    pub fn publish_pointer_path() {
+        let path = icedtea_icons::theme::IconEnv::from_env().pointer_path();
+        // SAFETY (icedtea unsafe exception (c)): as there.
+        unsafe { std::env::set_var("XCURSOR_PATH", path) };
+    }
+
+    fn export_x11_dpi(display_name: String, scale: i32, themes: &icedtea_registry_schema::Themes) {
         // `scale` arrives already clamped from `primary_output_scale`, but keep
         // the multiply saturating as defense in depth so no future caller can
         // overflow it (review finding #8) — the dev/test profile builds with
         // overflow-checks on, where a plain `96 * scale` would panic in this
         // detached thread and silently drop the DPI publish.
         let scale = scale.max(1);
-        let dpi = 96i32.saturating_mul(scale);
         // The X11 cursor size that scales with the output (review finding #4):
-        // the conventional logical 24 times the integer scale, published as the
+        // the logical one, 24 unless another is chosen, times the integer scale, published as the
         // `Xcursor.size` resource rather than the `XCURSOR_SIZE` env var so it is
         // an X-property write with no getenv/setenv race, and so a session's own
         // `XCURSOR_SIZE` (which outranks the resource in Xcursor's lookup) still
         // wins where it was set.
-        let cursor_size = 24i32.saturating_mul(scale);
+        let value = x_resources(scale, themes);
         // Stamp this export with a dispatch-order generation. `export_x11_dpi` is
         // only ever called from the compositor thread (`xwayland_ready` and the
         // test-only scale command, both on the event loop), so `fetch_add` here
@@ -6429,7 +6500,6 @@ impl State {
             // Both hints scale with the output: `Xft.dpi` for fonts/UI, and
             // `Xcursor.size` so an Xcursor-reading X11 app draws its pointer at
             // the right device size on a HiDPI monitor (review finding #4).
-            let value = format!("Xft.dpi:\t{dpi}\nXcursor.size:\t{cursor_size}\n");
             if let Err(err) = conn.change_property8(
                 PropMode::REPLACE,
                 root,
@@ -6544,7 +6614,8 @@ impl State {
             return false;
         };
         words.extend(args.iter().map(|&arg| arg.to_owned()));
-        match spawn_reaped(&program, &words) {
+        let scale = self.primary_output_scale();
+        match spawn_reaped(&program, &words, &self.config.themes, scale) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
@@ -6773,6 +6844,13 @@ impl State {
                 let _ = reply.send(self.is_locked());
                 return Some(());
             }
+            DbCommand::ScreenLayout { reply } => {
+                let _ = reply.send(icedtea_contract::ScreenLayout {
+                    screens: self.screens(),
+                    stack: self.window_manager.stacking(),
+                });
+                return Some(());
+            }
             DbCommand::LockScreen { reply } => {
                 let _ = reply.send((self.session_locked, self.lock_screen_state()));
                 return Some(());
@@ -6942,7 +7020,7 @@ impl State {
                 // observes the new `Xft.dpi`; a test that raises it before the
                 // first X connection instead has `ready` pick it up.
                 if let Some(display) = self.xwayland_display.clone() {
-                    Self::export_x11_dpi(display, self.primary_output_scale());
+                    Self::export_x11_dpi(display, self.primary_output_scale(), &self.config.themes);
                 }
                 match self.wlr_output_id_for(idx) {
                     // A live output backs this index: defer the ack to
@@ -7271,7 +7349,9 @@ impl State {
                 let cmd = arg?;
                 match self.spawn_argv(&cmd) {
                     Some((program, args)) => {
-                        if let Err(err) = spawn_reaped(&program, &args) {
+                        let scale = self.primary_output_scale();
+                        let themes = &self.config.themes;
+                        if let Err(err) = spawn_reaped(&program, &args, themes, scale) {
                             tracing::warn!(%err, program, "could not run what a key is bound to");
                         }
                     }
@@ -7645,7 +7725,17 @@ impl State {
             self.title_icons.refresh();
             self.button_glyph_cache.clear();
         }
+        icedtea_icons::choose_theme(cfg.themes.icons.as_deref());
+        let pointer = |cfg: &Config| (cfg.themes.cursor.clone(), cfg.themes.cursor_size);
+        let has_other_pointer = pointer(&cfg) != pointer(&self.config);
         self.config = cfg;
+        if has_other_pointer {
+            self.show_chosen_pointer();
+            if let Some(display) = self.xwayland_display.clone() {
+                let scale = self.primary_output_scale();
+                Self::export_x11_dpi(display, scale, &self.config.themes);
+            }
+        }
         events
     }
 
@@ -8618,6 +8708,33 @@ impl State {
     /// handlers from a real locked session and are mutation-verified red.
     pub(crate) fn client_grab_requests_allowed(&self) -> bool {
         !self.session_locked
+    }
+
+    /// Have the compositor library's handle, once boot has one, and make it what is chosen.
+    pub fn use_runtime(&mut self, runtime: wlr::Runtime) {
+        self.wayland.attach(runtime);
+        self.show_chosen_pointer();
+    }
+
+    /// Have our own pointer, which is also that of programs that only name a shape, be the one
+    /// that is chosen, and the usual one if that is not there or is not fit to be used.
+    fn show_chosen_pointer(&self) {
+        use icedtea_registry_schema::themes::DEFAULT_CURSOR_SIZE;
+        let Some(rt) = self.wayland.runtime() else {
+            return;
+        };
+        let themes = &self.config.themes;
+        let size = themes.cursor_size.unwrap_or(DEFAULT_CURSOR_SIZE);
+        let dirs = icedtea_icons::installed::ThemeDirs::from_env();
+        let chosen = chosen_cursor(themes).filter(|name| dirs.can_load_pointer(name));
+        let is_shown = chosen.is_some_and(|name| {
+            let set = rt.set_cursor_theme(Some(name), size);
+            set.inspect_err(|err| tracing::warn!(%err, name, "the chosen pointer is no good"))
+                .is_ok()
+        });
+        if !is_shown && let Err(err) = rt.set_cursor_theme(None, size) {
+            tracing::warn!(%err, "the usual pointer is no good");
+        }
     }
 
     /// Which `cursor-shape-v1` device kinds this compositor honors.
@@ -10280,7 +10397,11 @@ impl wlr::ToplevelHandler for State {
         if let Some(name) = display_name {
             // Publish the X11 HiDPI hint (`Xft.dpi` in the root
             // `RESOURCE_MANAGER`) so X11 toolkits size for the output scale.
-            Self::export_x11_dpi(name.to_owned(), self.primary_output_scale());
+            Self::export_x11_dpi(
+                name.to_owned(),
+                self.primary_output_scale(),
+                &self.config.themes,
+            );
         }
     }
 
@@ -15425,6 +15546,89 @@ mod tests {
             state.title_rasters.is_empty(),
             "a closed window's raster must not outlive it"
         );
+    }
+
+    /// The icons of the title bars are those of the theme that is chosen, from the start on and
+    /// after each change.
+    // Mutation checks: leave it out in `new`, or in `apply_config`.
+    #[test]
+    fn title_bars_have_the_chosen_icon_theme() {
+        let chosen = || icedtea_icons::IconEnv::from_env().chosen;
+        let mut config = default_config();
+        config.themes.icons = Some("One".into());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(config.clone(), tx);
+        assert_eq!(chosen().as_deref(), Some("One"));
+        config.themes.icons = Some("Other".into());
+        state.apply_config(config);
+        assert_eq!(chosen().as_deref(), Some("Other"));
+        state.apply_config(default_config());
+        assert_eq!(chosen(), None);
+    }
+
+    /// X11 programs have the pointer that is chosen, at the scale. No name brings along a line of
+    /// its own.
+    // Mutation checks: leave out the scale, or the theme; take any name.
+    #[test]
+    fn the_pointer_of_x11_programs_is_the_one_that_is_chosen() {
+        use icedtea_registry_schema::Themes;
+        let of = |cursor: Option<&str>, cursor_size| {
+            let cursor = cursor.map(str::to_owned);
+            Themes {
+                cursor,
+                cursor_size,
+                ..Themes::default()
+            }
+        };
+        assert_eq!(
+            x_resources(2, &of(None, None)),
+            "Xft.dpi:\t192\nXcursor.size:\t48\n"
+        );
+        assert_eq!(
+            x_resources(2, &of(Some("Bibata"), Some(32))),
+            "Xft.dpi:\t192\nXcursor.size:\t64\nXcursor.theme:\tBibata\n"
+        );
+        for name in ["a\nXft.dpi: 1", "../a", ""] {
+            let resources = x_resources(1, &of(Some(name), None));
+            assert_eq!(resources, "Xft.dpi:\t96\nXcursor.size:\t24\n");
+        }
+    }
+
+    /// A program that is started has the chosen pointer whatever the compositor's own is.
+    // Mutation checks: leave out either variable; set the theme though none is chosen; tell of the
+    // size at every scale, or leave what the session has at another than 1.
+    #[test]
+    fn a_program_is_started_with_the_chosen_pointer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // SAFETY: a test has a process of its own, and this one no other thread yet.
+        unsafe {
+            std::env::set_var("XCURSOR_THEME", "session");
+            std::env::set_var("XCURSOR_SIZE", "99");
+        }
+        for (cursor, cursor_size, scale, said) in [
+            (None, None, 1, "session 99"),
+            (Some("Bibata"), Some(32), 1, "Bibata 32"),
+            (Some("Bibata"), Some(32), 2, "Bibata none"),
+        ] {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(default_config(), tx);
+            state.config.themes.cursor = cursor.map(str::to_owned);
+            state.config.themes.cursor_size = cursor_size;
+            let file = dir.path().join(format!("{}-{scale}", cursor.is_some()));
+            let script = "echo \"$XCURSOR_THEME ${XCURSOR_SIZE:-none}\" > \"$0\"";
+            let args = ["-c", script, &file.display().to_string()].map(str::to_owned);
+            spawn_reaped("sh", &args, &state.config.themes, scale).expect("it starts");
+            let start = std::time::Instant::now();
+            loop {
+                let is = std::fs::read_to_string(&file).unwrap_or_default();
+                if is.ends_with('\n') {
+                    assert_eq!(is.trim(), said);
+                    break;
+                }
+                assert!(start.elapsed().as_secs() < 20, "it says nothing");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 
     /// M3: the cache key carries the resolved foreground color, so a palette
@@ -22876,6 +23080,38 @@ mod tests {
         assert_eq!(state.cursor_pos, Some((12, 34)));
         assert!(state.cursor_visible);
         assert!(!state.pointer_locked_for_focus());
+    }
+
+    /// What a preview of the workspaces is drawn from: the screens from left to right, and the
+    /// windows of every workspace as they are painted, but not those without a picture.
+    // Mutation check: tell of the windows by their last use, or of the unmapped one.
+    #[test]
+    fn the_screen_layout_has_every_workspaces_windows_as_they_are_painted() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let at = |x| icedtea_contract::Rectangle {
+            x,
+            y: 0,
+            width: 100,
+            height: 50,
+        };
+        state.create_output(0, at(100));
+        state.create_output(1, at(0));
+        let ids: Vec<WindowId> = (0..4)
+            .map(|_| state.window_manager.add_window("app", "t", 1, at(0)))
+            .collect();
+        state.window_manager.set_workspace(ids[1], 1);
+        state.window_manager.set_minimized(ids[2], true);
+        state.window_manager.set_mapped(ids[3], false);
+        state.window_manager.raise(ids[0]);
+        state.emit_pending();
+        while rx.try_recv().is_ok() {}
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        state.handle_command(crate::dbus::DbCommand::ScreenLayout { reply });
+        let layout = answer.try_recv().expect("an answer");
+        assert_eq!(layout.screens, [at(0), at(100)]);
+        assert_eq!(layout.stack, [ids[1], ids[2], ids[0]]);
+        assert!(rx.try_recv().is_err(), "nobody else is told");
     }
 
     /// M7: `GetState` carries the input mirrors (cursor + touch) the shell

@@ -485,11 +485,13 @@ impl Compositor {
             // would never actually advertise touch.
             runtime.enable_test_touch();
 
+            // Before the theme of the pointer is read, and before the handshake as below.
+            icedtea_compositor::state::State::publish_pointer_path();
             // `state` is declared after `display`/`runtime`/`backend` so that
             // ordinary end-of-scope drop order drops it first: `attach` hands
             // it a `Runtime` clone, which must not outlive the `Display`.
             let mut state = icedtea_compositor::state::State::new(config, event_tx);
-            state.wayland.attach(runtime.clone());
+            state.use_runtime(runtime.clone());
             prepare(&mut state);
 
             // Same "harness cannot degrade" tone as the globals above, and
@@ -3343,6 +3345,8 @@ pub struct CapturedFrame {
 /// A `zwlr_screencopy_manager_v1` client that captures the first advertised
 /// `wl_output` into a `wl_shm` buffer and reads the pixels back.
 pub struct ScreencopyClient {
+    /// Whether what is captured has the pointer in it, if the compositor draws that.
+    pub with_cursor: bool,
     conn: Connection,
     queue: EventQueue<ClientState>,
     qh: QueueHandle<ClientState>,
@@ -3379,6 +3383,7 @@ impl ScreencopyClient {
         );
         assert!(state.output.is_some(), "compositor advertised no wl_output");
         ScreencopyClient {
+            with_cursor: false,
             conn,
             queue,
             qh,
@@ -3409,8 +3414,8 @@ impl ScreencopyClient {
         let output = self.state.output.clone().unwrap();
         self.state.screencopy_frame = ScreencopyFrameState::default();
 
-        // overlay_cursor = 0: do not composite the cursor into the capture.
-        let frame = manager.capture_output(0, &output, &self.qh, ());
+        let overlay_cursor = i32::from(self.with_cursor);
+        let frame = manager.capture_output(overlay_cursor, &output, &self.qh, ());
         self.conn.flush().expect("flush capture_output");
 
         // Pump until the `buffer` event lands (geometry/format), bounded.
