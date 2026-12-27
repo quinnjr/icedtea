@@ -98,6 +98,8 @@ impl ComputedStyle {
     /// seeded from `env` so a chain's root inherits the environment.
     #[must_use]
     pub fn initial(env: &ResolveEnv) -> Rc<ComputedStyle> {
+        #[cfg(test)]
+        INITIALS.with(|n| n.set(n.get() + 1));
         let mut values: Box<[Value; N_LONGHANDS]> =
             Box::new(std::array::from_fn(|_| Value::Keyword(Keyword::None)));
         for prop in registry::longhands() {
@@ -650,8 +652,14 @@ impl ComputedStyle {
     ) -> ComputedStyle {
         #[cfg(test)]
         RESOLVES.with(|n| n.set(n.get() + 1));
-        let root = ComputedStyle::initial(env);
-        let parent = parent.unwrap_or(&root);
+        let root;
+        let parent = match parent {
+            Some(parent) => parent,
+            None => {
+                root = ComputedStyle::initial(env);
+                &root
+            }
+        };
         let cascaded = cascade(sheet, node, cx);
 
         let mut values: Box<[Value; N_LONGHANDS]> =
@@ -788,6 +796,8 @@ impl ComputedStyle {
 thread_local! {
     /// How many styles have been resolved, each a whole cascade.
     pub(crate) static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many initial styles have been made, each almost as much work as that.
+    static INITIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One longhand's computed value: the inheritance rule, the wide keywords and
@@ -2582,6 +2592,23 @@ mod review_tests {
     ///
     /// Mutation check: return `true` unconditionally and the `font-stretch`
     /// and unset cases below fail.
+    /// Only a root inherits from the initial style, so only a root has one made.
+    // Mutation check: make one in `resolve` whether there is a parent or not.
+    #[test]
+    fn a_node_with_a_parent_makes_no_initial_style() {
+        let env = ResolveEnv::default();
+        let sheet = CompiledSheet::compile("button { color: #000 }");
+        let node = Node::new("button");
+        let mut cx = MatchCx::new();
+        let mut initials = |parent: Option<&ComputedStyle>| {
+            let before = super::INITIALS.get();
+            let style = ComputedStyle::resolve(&sheet, &node, parent, &env, &mut cx);
+            (style, super::INITIALS.get() - before)
+        };
+        let (root, of_root) = initials(None);
+        assert_eq!((of_root, initials(Some(&root)).1), (1, 0));
+    }
+
     #[test]
     fn is_specified_reports_whether_a_declaration_won() {
         let env = ResolveEnv::default();
