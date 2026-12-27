@@ -119,8 +119,8 @@ pub struct ImageCache {
     /// the only thing a sheet with no path of its own can mean.
     base_dir: PathBuf,
     entries: HashMap<(PathBuf, String), CacheEntry>,
-    /// One that was missed has come.
-    is_late: bool,
+    /// How many have come that were missed first.
+    late: u64,
 }
 
 impl Default for ImageCache {
@@ -136,7 +136,7 @@ impl ImageCache {
         Self {
             base_dir: PathBuf::new(),
             entries: HashMap::new(),
-            is_late: false,
+            late: 0,
         }
     }
 
@@ -179,7 +179,7 @@ impl ImageCache {
     /// test that slept through five seconds to prove a miss expires would be
     /// five seconds of nothing.
     #[cfg(test)]
-    fn expire_misses_for_test(&mut self) {
+    pub(crate) fn expire_misses_for_test(&mut self) {
         for entry in self.entries.values_mut() {
             if let CacheEntry::Missed(at) = entry {
                 *at -= IMAGE_MISS_COOLDOWN;
@@ -187,10 +187,10 @@ impl ImageCache {
         }
     }
 
-    /// Whether one has come since this was asked last that was not there before. All that has it is
-    /// painted without it then.
-    pub(crate) fn has_come(&mut self) -> bool {
-        std::mem::take(&mut self.is_late)
+    /// How many have come that were not there when they were asked for first. A surface that was
+    /// painted when there were fewer may be without one.
+    pub(crate) fn late(&self) -> u64 {
+        self.late
     }
 
     /// The decoded image for `url`, decoding it on first use.
@@ -210,7 +210,7 @@ impl ImageCache {
             });
             let entry = match decoded {
                 Some(image) => {
-                    self.is_late |= was_missed;
+                    self.late += u64::from(was_missed);
                     CacheEntry::Decoded(image)
                 }
                 None => {
@@ -407,7 +407,7 @@ pub fn paint_node_with_children<'cx>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{ImageCache, PaintCx, paint_node};
     use crate::css::cascade::CompiledSheet;
     use crate::css::computed::{ComputedStyle, ResolveEnv};
@@ -603,11 +603,11 @@ mod tests {
         let mut cache = ImageCache::new();
         cache.set_base_dir(dir.path());
         assert!(cache.get("there.png").is_some() && cache.get("late.png").is_none());
-        assert!(!cache.has_come());
+        assert_eq!(cache.late(), 0);
         std::fs::write(dir.path().join("late.png"), RED_3X3_PNG).expect("write");
         cache.expire_misses_for_test();
-        assert!(cache.get("late.png").is_some());
-        assert!(cache.has_come() && !cache.has_come());
+        assert!(cache.get("late.png").is_some() && cache.get("late.png").is_some());
+        assert_eq!(cache.late(), 1);
     }
 
     #[test]
@@ -631,7 +631,7 @@ mod tests {
     }
 
     /// A 3x3 opaque-red PNG, as in `paint::border`'s tests.
-    const RED_3X3_PNG: &[u8] = &[
+    pub(crate) const RED_3X3_PNG: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x08, 0x06, 0x00, 0x00, 0x00, 0x56,
         0x28, 0xb5, 0xbf, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,

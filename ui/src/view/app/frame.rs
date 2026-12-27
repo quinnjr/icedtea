@@ -111,6 +111,8 @@ pub(super) struct Shown {
     pub moving_since: Option<Duration>,
     /// Where what moves by itself was drawn last.
     moving: Damage,
+    /// How many images had come late when all was painted.
+    images: u64,
     /// The picture, of a surface that no window has.
     picture: Option<Surface>,
     /// What a compositor would have of that, to check it.
@@ -153,6 +155,18 @@ fn buffer(size: (u32, u32)) -> Memory {
 }
 
 impl Shown {
+    /// Whether an image has come since all was painted, which may be on more than what has it now.
+    pub(super) fn is_late(&self, images: &ImageCache) -> bool {
+        self.images != images.late()
+    }
+
+    /// Have all painted again if it [is late](Self::is_late).
+    pub(super) fn heed_late(&mut self, images: &ImageCache) {
+        if self.is_late(images) {
+            self.damage = Damage::All;
+        }
+    }
+
     /// It was laid out. If that moved anything, its controllers have yet to see that, and it has
     /// to be painted.
     fn laid_out(&mut self, root: &Node, layout: &LayoutTree) {
@@ -228,6 +242,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         if !(is_new || is_owed || is_forced) {
             if moving_since.is_some() {
                 self.damage_moved(&Restyled::default(), look, moving_since);
+                self.keep_moving(look);
             }
             return Ok(());
         }
@@ -244,6 +259,8 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             self.compute(look, size)?;
             self.shown.laid_out(self.root, self.layout);
         }
+        // Only now is each where it is painted.
+        self.keep_moving(look);
         // What the layout itself did to the nodes, as of a scrollbar, is in it. Without it the
         // picture is the same, and only the next look at it is for nothing.
         self.shown.version = self.root.version();
@@ -291,33 +308,36 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
     /// What was `restyled`, and what has moved by itself `since` then, is painted anew: where it
     /// was drawn, and where it is.
     fn damage_moved(&mut self, restyled: &Restyled, look: &mut Look<'_>, since: Option<Duration>) {
-        let mut damage = Damage::default();
-        for (node, old) in &restyled.nodes {
+        // Asked of all before any is sampled, as `drawn` does with what a node is in: that forgets
+        // what is over.
+        let has_moved =
+            |node: &Node| since.is_some_and(|since| self.anims.has_moved(node, since, look.now));
+        let moved: Vec<Node> = all_nodes(self.root).filter(has_moved).collect();
+        if moved.is_empty() && restyled.nodes.is_empty() {
+            return;
+        }
+        let mut damage = self.shown.moving.clone();
+        let restyled = restyled.nodes.iter();
+        let restyled = restyled.map(|(node, old)| (node, old.as_deref()));
+        for (node, old) in restyled.chain(moved.iter().map(|node| (node, None))) {
             if damage == Damage::All || self.shown.damage == Damage::All {
                 break;
             }
-            damage.add(&self.drawn(node, old.as_deref(), look));
+            damage.add(&self.drawn(node, old, look));
         }
-        let mut has_moved = !restyled.nodes.is_empty();
+        self.shown.damage.add(&damage);
+    }
+
+    /// Keep where all that moves by itself is drawn now, for when it is somewhere else.
+    fn keep_moving(&mut self, look: &mut Look<'_>) {
         let mut moving = Damage::default();
         for node in all_nodes(self.root) {
-            let Some(state) = self.anims.get(&node) else {
-                continue;
-            };
-            let is_active = state.is_active(look.now);
-            if since.is_some_and(|since| self.anims.has_moved(&node, since, look.now)) {
-                has_moved = true;
-                damage.add(&self.drawn(&node, None, look));
-            }
-            if is_active {
+            let state = self.anims.get(&node);
+            if state.is_some_and(|state| state.is_active(look.now)) {
                 moving.add(&self.drawn(&node, None, look));
             }
         }
-        let was_moving = std::mem::replace(&mut self.shown.moving, moving);
-        if has_moved {
-            damage.add(&was_moving);
-        }
-        self.shown.damage.add(&damage);
+        self.shown.moving = moving;
     }
 
     /// Where `node` is drawn, and was with the style `old`. That is anywhere if it is not painted
@@ -376,22 +396,25 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         surface: &mut Surface,
         damage: &Damage,
     ) {
-        let Damage::Parts(parts) = damage else {
-            surface
-                .canvas()
-                .clear(skia_rs_safe::core::Color::TRANSPARENT);
-            self.paint_over(look, images, now, surface, (0.0, 0.0));
-            return;
-        };
-        let width = i32::try_from(self.shown.size.0.max(1)).unwrap_or(i32::MAX);
-        for part in parts {
-            for y in part.top..part.bottom {
-                surface.pixels_mut()[part.row(y, width)].fill(0);
+        match damage {
+            Damage::All => {
+                self.shown.images = images.late();
+                surface
+                    .canvas()
+                    .clear(skia_rs_safe::core::Color::TRANSPARENT);
+                self.paint_over(look, images, now, surface, (0.0, 0.0));
             }
-            self.paint_part(look, images, now, surface, (0.0, 0.0), Some(part.to_rect()));
+            Damage::Parts(parts) => {
+                let width = i32::try_from(self.shown.size.0.max(1)).unwrap_or(i32::MAX);
+                for part in parts {
+                    for y in part.top..part.bottom {
+                        surface.pixels_mut()[part.row(y, width)].fill(0);
+                    }
+                    self.paint_part(look, images, now, surface, (0.0, 0.0), Some(part.to_rect()));
+                }
+            }
         }
-        // It can be on more than that, and only this has it.
-        if images.has_come() {
+        if self.shown.is_late(images) {
             (self.shown.damage, self.shown.owed) = (Damage::All, true);
         }
     }
@@ -469,6 +492,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
                 new_picture(size).ok_or(SurfaceError::Render("offscreen raster surface"))?
             }
         };
+        self.shown.heed_late(images);
         let mut screen = self.shown.screen.take();
         if let Some(screen) = screen.as_mut().filter(|_| !holds) {
             screen.release();
@@ -581,6 +605,10 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         }
         let mut want = new_picture(self.shown.size).expect("as large as the other");
         self.paint(look, images, now, &mut want, &Damage::All);
+        // This has found an image, and a frame with it is owed now.
+        if self.shown.is_late(images) {
+            return Ok(());
+        }
         if picture.pixels() != want.pixels() && has_other_icons() {
             return Ok(());
         }

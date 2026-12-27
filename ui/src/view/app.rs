@@ -453,6 +453,12 @@ pub enum ScriptStep<Msg> {
     /// The window has another size, and its output another scale.
     #[cfg(test)]
     Output((u32, u32), u32),
+    /// Time goes by, with no frame until the next step.
+    #[cfg(test)]
+    Later(Duration),
+    /// Do something with the images, with no frame until the next step.
+    #[cfg(test)]
+    Images(Box<dyn FnOnce(&mut ImageCache)>),
 }
 
 impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
@@ -471,6 +477,10 @@ impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
             ScriptStep::Output(size, scale) => {
                 f.debug_tuple("Output").field(size).field(scale).finish()
             }
+            #[cfg(test)]
+            ScriptStep::Later(d) => f.debug_tuple("Later").field(d).finish(),
+            #[cfg(test)]
+            ScriptStep::Images(_) => f.write_str("Images"),
         }
     }
 }
@@ -899,7 +909,6 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
     }
 }
 
-/// Bridges `Controller::paint` into `paint_tree`.
 /// Where the controller of `node`, whose content box is `content`, draws.
 fn ink<Msg: Clone + 'static>(
     instances: &[Instance<Msg>],
@@ -914,6 +923,7 @@ fn ink<Msg: Clone + 'static>(
     }
 }
 
+/// Bridges `Controller::paint` into `paint_tree`.
 struct ControllerPainter<'a, Msg> {
     instances: &'a mut Vec<Instance<Msg>>,
 }
@@ -1521,6 +1531,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     size = to;
                     icons.set_scale(scale);
                     rt.touch_all();
+                }
+                #[cfg(test)]
+                ScriptStep::Later(delta) => {
+                    let then = u64::try_from((clock.now() + delta).as_millis());
+                    clock.set_ms(then.unwrap_or(u64::MAX));
+                    continue;
+                }
+                #[cfg(test)]
+                ScriptStep::Images(change) => {
+                    change(&mut rt.images);
+                    continue;
                 }
                 ScriptStep::CaptureOf(msg) => {
                     capture = true;
@@ -3930,10 +3951,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 write_probe_report(path, &lines, &mut reported, &mut probe_frame);
             }
 
-            pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
-
             let mut committed = true;
             let mut painted = Vec::new();
+            rt.shown.heed_late(&rt.images);
             if !rt.shown.damage.is_empty() {
                 let damage = std::mem::take(&mut rt.shown.damage);
                 let (mut tree, images) = rt.tree_and_images();
@@ -3941,7 +3961,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     tree.paint(&mut look, images, now, surface, damage);
                 })?;
                 if !is_committed {
-                    rt.shown.damage = damage;
+                    rt.shown.damage.add(&damage);
                 }
                 committed = is_committed;
                 painted.push(SurfaceTarget::Window);
@@ -3952,6 +3972,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             // (contract §10 P6-D39's second limit, closed by P7).
             for popup in &mut rt.popups {
                 let key = popup.key;
+                popup.shown.heed_late(&rt.images);
                 if window.popup_size(key).is_none() || popup.shown.damage.is_empty() {
                     continue;
                 }
@@ -3962,22 +3983,30 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         tree.paint(&mut look, images, now, surface, damage);
                     })?;
                 if !is_committed {
-                    popup.shown.damage = damage;
+                    // A paint that found an image has asked for more.
+                    popup.shown.damage.add(&damage);
                 }
                 committed &= is_committed;
                 painted.push(SurfaceTarget::Popup(key));
             }
 
+            // What a paint has found is owed, too.
+            pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
+
             if look.painting == Painting::Check {
                 let has_other_icons = || window.has_other_icons();
                 let (mut tree, images) = rt.tree_and_images();
-                if let Some((picture, buffer)) = window.painted(None) {
+                // One that is without an image which another has found is painted at the next frame.
+                let shown = window.painted(None);
+                if let Some((picture, buffer)) = shown.filter(|_| !tree.shown.is_late(images)) {
                     let buffer = buffer.map_err(SurfaceError::Shm)?;
                     let shown = (picture, Some(&buffer[..]));
                     tree.check(&mut look, images, now, shown, &has_other_icons)?;
                 }
                 for popup in &mut rt.popups {
-                    let Some((picture, buffer)) = window.painted(Some(popup.key)) else {
+                    let shown = window.painted(Some(popup.key));
+                    let shown = shown.filter(|_| !popup.shown.is_late(&rt.images));
+                    let Some((picture, buffer)) = shown else {
                         continue;
                     };
                     let buffer = buffer.map_err(SurfaceError::Shm)?;
