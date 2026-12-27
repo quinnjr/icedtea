@@ -26,6 +26,7 @@ pub mod power;
 pub mod scan;
 pub mod theme;
 pub mod themes;
+pub mod tray;
 pub mod wallpaper;
 pub mod workspaces;
 
@@ -264,6 +265,7 @@ pub fn first_party_schema() -> Vec<KeySpec> {
     specs.extend(behavior::specs());
     specs.extend(power::specs());
     specs.extend(themes::specs());
+    specs.extend(tray::specs());
     specs.extend(workspaces::specs());
     specs.extend(launcher::specs());
     specs
@@ -782,7 +784,9 @@ mod tests {
         let unusual = fixed_entries(&unusual());
         let usual_height = Value::Uint(28);
         let keys = first_party_schema();
-        for key in &keys {
+        // The icons' places are no part of a `Config`: see `tray`.
+        let of_config = |key: &&KeySpec| !key.path.starts_with(tray::ROOT);
+        for key in keys.iter().filter(of_config) {
             let mut stored = unusual.clone();
             if key.path == appearance::OLD_BAR_HEIGHT {
                 // It only counts without the other.
@@ -839,6 +843,9 @@ mod tests {
         let config = unusual();
         let direct = Registry::direct(store.clone());
         for key in first_party_schema() {
+            if key.path.starts_with(tray::ROOT) {
+                continue;
+            }
             config.save(&direct).unwrap();
             if key.path == appearance::OLD_BAR_HEIGHT {
                 // It is read only without the other.
