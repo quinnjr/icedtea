@@ -9996,7 +9996,9 @@ impl wlr::ToplevelHandler for State {
             self.sync_window_to_scene(window_id);
             self.emit_pending();
         }
-        if toplevel.configure_pending() {
+        // The commit that hides a window comes with the size of the frame before it, and what it
+        // was then is discarded by now. `mapped` adopts the next one.
+        if toplevel.configure_pending() || self.window_manager.is_hidden(window_id) {
             return;
         }
         self.adopt_drawn_size(window_id, toplevel.window_geometry());

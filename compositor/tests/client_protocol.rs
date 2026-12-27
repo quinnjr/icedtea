@@ -1095,6 +1095,19 @@ fn a_client_that_changes_its_title_bar_before_it_maps_opens_at_the_right_size() 
 /// or leave the edges or the focus as they were there.
 #[test]
 fn a_window_that_maps_again_is_only_what_its_client_asks_for() {
+    maps_again_as_asked(None);
+}
+
+/// Also if it says itself what of it is the window, as one with a shadow does: wlroots still has
+/// that of the last frame as the window hides, and tells of a commit then.
+// Mutation check: adopt the size in `surface_committed` whether it is hidden or not.
+#[test]
+fn a_window_with_a_shadow_that_maps_again_is_only_what_its_client_asks_for() {
+    maps_again_as_asked(Some(20));
+}
+
+/// For a window with our title bar, or with its own and a shadow this wide.
+fn maps_again_as_asked(shadow: Option<i32>) {
     const KEY_LEFTMETA: u32 = 125;
     const KEY_LEFT: u32 = 105;
     /// Activated, and tiled on any side.
@@ -1102,7 +1115,12 @@ fn a_window_that_maps_again_is_only_what_its_client_asks_for() {
 
     let comp = Compositor::spawn();
     let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
-    let mut client = TestClient::map_toplevel(&comp.socket, "again.app", "again");
+    let (app, title) = ("again.app", "again");
+    let mut client = match shadow {
+        None => TestClient::map_toplevel(&comp.socket, app, title),
+        Some(shadow) => TestClient::map_toplevel_with_own_bar(&comp.socket, app, title, shadow),
+    };
+    let bar = if shadow.is_some() { 28 } else { 0 };
     let floating = stands(&comp).0;
     let settle = |client: &mut TestClient| {
         comp.settle();
@@ -1142,8 +1160,8 @@ fn a_window_that_maps_again_is_only_what_its_client_asks_for() {
             assert!(client.wait_until(|c| c.configure_count() > count), "{what}");
             let size = match (maximize, fullscreen) {
                 (_, true) => (1280, 720),
-                (true, false) => (1264, 676),
-                (false, false) => NORMAL_CONTENT,
+                (true, false) => (1264, 676 + bar),
+                (false, false) => (NORMAL_CONTENT.0, NORMAL_CONTENT.1 + bar),
             };
             assert_eq!(client.last_configure(), Some(size), "{what}");
             let told = |client: &TestClient| {
