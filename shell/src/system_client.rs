@@ -39,6 +39,9 @@ const IFACES: [&str; 5] = [
 /// The daemon ends what takes longer than [`COMMAND_LASTS`], and says so.
 const PATIENCE: Duration = COMMAND_LASTS.saturating_add(Duration::from_secs(10));
 
+/// A state is only looked up, and the daemon has it at hand.
+const STATE_LASTS: Duration = Duration::from_secs(5);
+
 /// What has a value that the user can set again before the last one is done: then only the newest
 /// counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,13 +74,21 @@ pub enum Task {
         security: WifiSecurity,
         passphrase: Secret,
     },
+    /// Join one that does not tell its name. The passphrase is empty if there is none.
+    JoinHidden {
+        ssid: Vec<u8>,
+        passphrase: Secret,
+    },
     /// A saved connection, by its uuid.
     Activate(String),
     Deactivate(String),
+    Forget(String),
     /// A device, by its address.
     Pair(String),
     Connect(String),
     Disconnect(String),
+    /// Unpair it.
+    Remove(String),
     /// The answer to the question of this number.
     Answer(u64, bool, String),
     CancelPairing,
@@ -270,6 +281,9 @@ fn what(task: &Task) -> &'static str {
         Task::Profile(_) => "profile",
         Task::Scan => "scan",
         Task::Join { .. } => "join",
+        Task::JoinHidden { .. } => "join a hidden one",
+        Task::Forget(_) => "forget",
+        Task::Remove(_) => "remove",
         Task::Activate(_) => "activate",
         Task::Deactivate(_) => "deactivate",
         Task::Pair(_) => "pair",
@@ -296,11 +310,17 @@ fn do_task(line: &Line, task: &Task) -> zbus::Result<Message> {
             let args = (ssid, security, passphrase.expose());
             line.call(NETWORK_IFACE, "ConnectWifi", &args)
         }
+        Task::JoinHidden { ssid, passphrase } => {
+            let args = (ssid, passphrase.expose());
+            line.call(NETWORK_IFACE, "ConnectHiddenWifi", &args)
+        }
         Task::Activate(uuid) => network("Activate", uuid),
+        Task::Forget(uuid) => network("Forget", uuid),
         Task::Deactivate(uuid) => network("Deactivate", uuid),
         Task::Pair(address) => bluetooth("Pair", address),
         Task::Connect(address) => bluetooth("Connect", address),
         Task::Disconnect(address) => bluetooth("Disconnect", address),
+        Task::Remove(address) => bluetooth("Remove", address),
         Task::Answer(id, yes, code) => {
             line.call(BLUETOOTH_IFACE, "AnswerPairing", &(id, yes, code))
         }
@@ -356,18 +376,18 @@ fn read_and_follow(
 
 /// What the daemon says of `iface` now. It may not know that one.
 fn read(link: &BusLink, iface: &str) -> Option<SystemUpdate> {
-    fn state<T: Bound + serde::de::DeserializeOwned + zbus::Type>(
+    fn state<T: Bound + Default + serde::de::DeserializeOwned + zbus::Type>(
         link: &BusLink,
         iface: &str,
         update: fn(T) -> SystemUpdate,
     ) -> Option<SystemUpdate> {
-        match link.read::<_, T>(iface, "GetState", &()) {
-            Ok(state) => Some(bounded(state, update)),
-            Err(err) => {
-                tracing::warn!(%err, iface, "a device's state is not known");
-                None
-            }
-        }
+        let state = link.read_within::<_, T>(STATE_LASTS, iface, "GetState", &());
+        // What was known may be of another daemon, or long past.
+        let state = state.unwrap_or_else(|err| {
+            tracing::warn!(%err, iface, "a device's state is not known");
+            T::default()
+        });
+        Some(bounded(state, update))
     }
     match iface {
         AUDIO_IFACE => state(link, iface, SystemUpdate::Audio),

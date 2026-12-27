@@ -189,8 +189,27 @@ impl BusLink {
         A: serde::Serialize + zbus::DynamicType,
         T: for<'d> serde::Deserialize<'d> + zbus::Type,
     {
+        self.read_within(self.line.patience, iface, member, args)
+    }
+
+    /// [`BusLink::read`], for which the service has at most `limit`.
+    ///
+    /// # Errors
+    /// As [`BusLink::read`].
+    pub fn read_within<A, T>(
+        &self,
+        limit: Duration,
+        iface: &str,
+        member: &str,
+        args: &A,
+    ) -> zbus::Result<T>
+    where
+        A: serde::Serialize + zbus::DynamicType,
+        T: for<'d> serde::Deserialize<'d> + zbus::Type,
+    {
         self.commands.drain();
-        self.line.call(iface, member, args)?.body().deserialize()
+        let answer = self.line.call_within(limit, iface, member, args)?;
+        answer.body().deserialize()
     }
 
     /// Queue `command` and return at once. Commands run one at a time, in
@@ -237,12 +256,29 @@ impl Line {
     where
         A: serde::Serialize + zbus::DynamicType,
     {
+        self.call_within(self.patience, iface, member, args)
+    }
+
+    fn call_within<A>(
+        &self,
+        limit: Duration,
+        iface: &str,
+        member: &str,
+        args: &A,
+    ) -> zbus::Result<Message>
+    where
+        A: serde::Serialize + zbus::DynamicType,
+    {
         let peer = self.peer().clone();
         let Some(Peer { conn, owner }) = peer else {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         };
         let path = self.service.path;
-        conn.call_method(Some(owner.as_str()), path, Some(iface), member, args)
+        let call = conn
+            .inner()
+            .call_method(Some(owner.as_str()), path, Some(iface), member, args);
+        icedtea_bus::within(limit, call)
+            .unwrap_or_else(|| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
     }
 
     /// The peer's slot. Nothing panics with it locked.
