@@ -112,7 +112,8 @@ is inside `view()`.
      (set to `$HOME/`) and exist, under the names that they have on the disk.
      Without that file it is those with the usual English names. They open like
      Files, and a search finds them. If `xdg-open` reports within 10 s that it could not
-     open something (its codes 2, 3 and 4), the menu that is open by then has it as its
+     open something (its codes 2 to 5: it is gone, no
+     program could open it, that program failed, it may not be read), the menu that is open by then has it as its
      status line; most often there is none, as the menu closes at the click, and then it is a
      notification. They are read anew each time the menu opens,
      on threads of their own, as are the files to search: the menu opens with both

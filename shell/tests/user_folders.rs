@@ -227,7 +227,10 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
             let (title, text) = notices.recv_timeout(Duration::from_secs(60)).expect("news");
             let name = wanted.file_name().expect("a name").to_string_lossy();
             assert_eq!(title, format!("Could not open {name}"));
-            assert_eq!(text, "No program that opens folders is installed");
+            assert_eq!(
+                text,
+                "No program could open it; one for folders may not be installed."
+            );
         }
         std::thread::sleep(Duration::from_millis(500));
     }

@@ -2646,7 +2646,7 @@ const WIDE_ROW_CHARS: usize = 48;
 
 /// Characters of a settings or file result's title, and of the subtitle
 /// beside it.
-const RESULT_TITLE_CHARS: usize = 32;
+pub(crate) const RESULT_TITLE_CHARS: usize = 32;
 const RESULT_SUBTITLE_CHARS: usize = 28;
 
 /// Characters of a name each unit of a tile's width shows.
@@ -6875,8 +6875,7 @@ mod tests {
         m.logout_armed.set(true);
         let done = update(&mut m, LauncherMsg::OpenFailed(failure.clone()));
         assert!(matches!(done, Cmd::None), "it stays open");
-        let wanted = "No program that opens folders is installed";
-        assert_eq!(m.status.as_deref(), Some(wanted));
+        assert_eq!(m.status.as_deref(), Some("Could not open Music."));
         assert!(m.logout_armed.get(), "the user did nothing");
         assert_eq!(failure.show(), None, "once");
     }

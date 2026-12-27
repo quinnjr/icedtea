@@ -16,7 +16,7 @@ use icedtea_ui::view::InboxSender;
 use zbus::Variant;
 use zbus::connection::Builder;
 
-use crate::launcher_view::LauncherMsg;
+use crate::launcher_view::{LauncherMsg, RESULT_TITLE_CHARS, row_text};
 
 /// `xdg-open` is as good as the program that it starts, on a desktop that it does not know: it
 /// ends with that, maybe hours later, and may then report an error as well. What ends after this
@@ -37,27 +37,26 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// If `xdg-open` ended with `status` after it `ran` for so long. See its manual for the codes;
-    /// the others are not about what it was to open.
+    /// If `xdg-open` ended with `status` after it `ran` for so long. Its manual has
+    /// the codes up to 4, and 5 is in its source alone: it looks first whether it may read a file.
+    /// The others are not about what it was to open.
     fn of(status: ExitStatus, ran: Duration, path: &str) -> Option<Self> {
         let code = status.code().filter(|_| ran < EARLY)?;
         let path = Path::new(path);
         let name = path.file_name().unwrap_or(path.as_os_str());
         let name = name.to_string_lossy().into_owned();
-        let could_not = |why| (format!("Could not open {name}. {why}"), why);
-        let (line, why) = match code {
-            2 => could_not("It is not there any more."),
-            3 if path.is_dir() => {
-                let why = "No program that opens folders is installed";
-                (why.to_string(), why)
-            }
-            3 => (
-                format!("No program that opens {name} is installed"),
-                "No program for it is installed",
-            ),
-            4 => could_not("The program for it reported an error."),
+        let why = match code {
+            2 => "It is not there any more.",
+            // Also if there is one, and it could not be started.
+            3 if path.is_dir() => "No program could open it; one for folders may not be installed.",
+            3 => "No program could open it; one for this kind of file may not be installed.",
+            4 => "The program for it reported an error.",
+            5 => "You have no permission to read it.",
             _ => return None,
         };
+        // Whatever is in a name, it stays one line, and leaves room for the reason.
+        let short = row_text(&name, RESULT_TITLE_CHARS);
+        let line = format!("Could not open {short}. {why}");
         Some(Self { name, line, why })
     }
 }
@@ -74,11 +73,8 @@ impl Unseen {
 
     #[cfg(test)]
     pub(crate) fn of_folder() -> Self {
-        let (name, why) = (
-            "Music".to_string(),
-            "No program that opens folders is installed",
-        );
-        let line = why.to_string();
+        let (name, why) = ("Music".to_string(), "It is not there any more.");
+        let line = "Could not open Music.".to_string();
         Self(Arc::new(Mutex::new(Some(Failure { name, line, why }))))
     }
 
@@ -269,7 +265,9 @@ mod tests {
     #[test]
     fn only_an_early_failure_of_xdg_open_counts() {
         let dir = tempfile::tempdir().expect("a home");
-        let folder = dir.path().display().to_string();
+        let folder = dir.path().join("Music");
+        std::fs::create_dir(&folder).expect("a folder");
+        let folder = folder.display().to_string();
         let file = dir.path().join("Tom & Ann.odt").display().to_string();
         let soon = EARLY - Duration::from_millis(1);
         let line = |status, ran, path: &str| {
@@ -277,8 +275,23 @@ mod tests {
             failure.map(|failure| failure.line)
         };
         for (code, path, wanted) in [
-            (3, &folder, "No program that opens folders is installed"),
-            (3, &file, "No program that opens Tom & Ann.odt is installed"),
+            (
+                3,
+                &folder,
+                "Could not open Music. No program could open it; one for folders may not be \
+                 installed.",
+            ),
+            (
+                3,
+                &file,
+                "Could not open Tom & Ann.odt. No program could open it; one for this kind of \
+                 file may not be installed.",
+            ),
+            (
+                5,
+                &file,
+                "Could not open Tom & Ann.odt. You have no permission to read it.",
+            ),
             (
                 2,
                 &file,
@@ -303,6 +316,19 @@ mod tests {
         }
     }
 
+    // Mutation check: have the name in the line as it is.
+    #[test]
+    fn any_name_fits_in_the_line() {
+        let name = format!("a\nb{}.odt", "c".repeat(200));
+        let failed = ExitStatus::from_raw(2 << 8);
+        let failure = Failure::of(failed, Duration::ZERO, &format!("/home/me/{name}"));
+        let failure = failure.expect("it counts");
+        let short = format!("ab{}\u{2026}", "c".repeat(RESULT_TITLE_CHARS - 3));
+        let wanted = format!("Could not open {short}. It is not there any more.");
+        assert_eq!(failure.line, wanted);
+        assert_eq!(failure.name, name, "a notification has all of it");
+    }
+
     // Mutation checks: notify in any case; do not tell the menu.
     #[test]
     fn an_open_menu_shows_it_and_nothing_else_does() {
@@ -318,7 +344,7 @@ mod tests {
             other => panic!("{other:?}"),
         });
         let line = unseen.show().expect("news");
-        assert_eq!(line, "No program that opens folders is installed");
+        assert!(line.contains("one for folders may not be"), "{line}");
         opener.menu_closed();
         drop(opener);
         assert!(notices.recv().is_err(), "it was shown");
