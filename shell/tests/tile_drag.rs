@@ -6,15 +6,12 @@ mod support;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-use icedtea_harness::{CapturedFrame, Compositor, ScreencopyClient, VirtualPointerClient};
+use icedtea_harness::{CapturedFrame, Compositor};
 use icedtea_registry_schema::theme::channels;
 use icedtea_registry_schema::{ColorScheme, TileGroup};
 use icedtea_shell::launcher_view::{SURFACE_SIZE, TILE_HEIGHT_PX, TILE_PX};
-use support::{TempDir, middle, pixel, same, write_ppm};
-
-const LEFT: u32 = 0x110;
+use support::{StartMenu, TempDir, middle, pixel, same, wait_for, write_ppm};
 
 /// It ends with the test.
 struct Killed(Child);
@@ -23,17 +20,6 @@ impl Drop for Killed {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
-    }
-}
-
-fn wait_for<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(found) = found() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -107,52 +93,29 @@ fn drag_in(scheme: ColorScheme) {
         .spawn()
         .expect("the shell");
     let _shell = Killed(shell);
-    let mut screen = ScreencopyClient::spawn(&compositor.socket);
-    let mut pointer = VirtualPointerClient::spawn(&compositor.socket);
-    let (width, height) = compositor.output_size();
-    let mut go = |(x, y): (f64, f64), button: Option<bool>| {
-        pointer.motion_absolute(x, y, width as u32, height as u32);
-        pointer.frame();
-        if let Some(is_pressed) = button {
-            pointer.button(LEFT, is_pressed);
-            pointer.frame();
-        }
-        pointer.pump();
-    };
-    let menu = report.with_extension("launchers");
-    let height = f64::from(height);
+    let menu = StartMenu::new(&compositor, &report);
+    let height = f64::from(compositor.output_size().1);
     let bar = f64::from(icedtea_shell::panel::BAR_HEIGHT);
     let top = height - bar - f64::from(SURFACE_SIZE.1);
-    let at = |id: &str| middle(&menu, id).map(|(x, y)| (x, top + y));
-    let desktop = screen.capture();
-    wait_for("the menu", || {
-        let (x, y) = middle(&report, "start")?;
-        go((x, height - bar + y), Some(true));
-        go((x, height - bar + y), Some(false));
-        // A second click would close it.
-        (0..150).find_map(|_| {
-            std::thread::sleep(Duration::from_millis(20));
-            at("tile_app2")
-        })
-    });
-    // It is laid out before it is on the screen.
-    let (from, to, before) = wait_for("the menu on the screen", || {
+    let at = |id: &str| middle(&menu.report, id).map(|(x, y)| (x, top + y));
+    menu.open("the tiles");
+    let (from, to, before) = wait_for("the tiles on the screen", || {
         let (from, to) = (at("tile_app2")?, at("tile_app0")?);
-        let now = screen.capture();
+        let now = menu.capture();
         let is_there = contrast(&now, from) > 100 && contrast(&now, to) > 100;
-        (is_there && now.bytes != desktop.bytes).then(|| (from, to, contrast(&now, from)))
+        is_there.then(|| (from, to, contrast(&now, from)))
     });
     assert!(to.0 < from.0, "{from:?} {to:?}");
-    go(from, Some(true));
+    menu.go(from, Some(true));
     for part in 1..=10 {
         let part = f64::from(part) / 10.0;
         let on = |from: f64, to: f64| from + (to - from) * part;
-        go((on(from.0, to.0), on(from.1, to.1)), None);
+        menu.go((on(from.0, to.0), on(from.1, to.1)), None);
     }
     let [r, g, b] = channels(scheme.token("accent")).expect("a colour");
     let edge = |(x, y): (f64, f64)| (x as u32 - TILE_PX as u32 / 2 + 1, y as u32);
     let during = wait_for("the outline of the other", || {
-        let now = screen.capture();
+        let now = menu.capture();
         let (x, y) = edge(to);
         same(pixel(&now, x, y)?, (r, g, b)).then_some(now)
     });
@@ -164,7 +127,7 @@ fn drag_in(scheme: ColorScheme) {
     assert!(!same(own, (r, g, b)), "{mode}: it is no place to take");
     let dimmed = contrast(&during, from);
     assert!(dimmed * 2 < before, "{mode}: {dimmed} of {before}");
-    go(to, Some(false));
+    menu.go(to, Some(false));
     wait_for("the tile to be at the other's place", || {
         (at("tile_app2")?.0 < at("tile_app0")?.0).then_some(())
     });
