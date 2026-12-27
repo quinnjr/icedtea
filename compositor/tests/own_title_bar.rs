@@ -450,7 +450,7 @@ fn a_client_minimizes_itself() {
 
 /// A window that comes back and says at once who sees to its title bar is told that, and nothing
 /// else before.
-// Mutation checks: answer a new object at once, before it says anything; go by what was said before.
+// Mutation check: keep what was said by an object that is gone.
 #[test]
 fn a_window_that_comes_back_is_told_what_it_asks_for() {
     let mut desk = Desk::new();
@@ -533,4 +533,45 @@ fn a_maximized_window_that_hides_while_it_is_dragged_is_not_maximized_again() {
     let is = desk.window("a.app");
     assert_eq!((is.geometry, is.maximized), (was, false));
     client.detach();
+}
+
+/// What a hidden window says of its title bar by the KDE protocol counts when it is back. That it
+/// was minimized, or asked to be while hidden, does not: it opens as any other.
+// Mutation check: do not have the word of a hidden window.
+#[test]
+fn a_hidden_window_comes_back_with_the_title_bar_it_asked_for_and_not_minimized() {
+    for (mode, is_own) in [(1, true), (2, false)] {
+        let mut desk = Desk::new();
+        let mut client = desk.map_own("own", 0);
+        let other = desk.map("b.app");
+        let kde = client.open_kde_decoration();
+        kde.request_mode(3 - mode);
+        client.pump();
+        assert_eq!(desk.has_own_bar(&mut client, "own"), !is_own, "control");
+        client.unmap();
+        desk.settle();
+        kde.request_mode(mode);
+        client.request_minimize();
+        desk.settle();
+        client.remap();
+        desk.settle();
+        assert_eq!(desk.has_own_bar(&mut client, "own"), is_own, "{mode}");
+        let is = desk.window("own");
+        assert!(
+            !is.minimized && is.focused,
+            "{mode}: asked for while hidden"
+        );
+
+        client.request_minimize();
+        desk.settle();
+        assert!(desk.window("own").minimized && desk.window("b.app").focused);
+        client.unmap();
+        desk.settle();
+        client.remap();
+        desk.settle();
+        let is = desk.window("own");
+        assert!(!is.minimized && is.focused, "{mode}: minimized before");
+        client.detach();
+        other.detach();
+    }
 }
