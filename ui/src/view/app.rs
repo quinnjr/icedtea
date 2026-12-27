@@ -452,6 +452,9 @@ pub enum ScriptStep<Msg> {
     /// Have other icons, as when one comes that was not there yet.
     #[cfg(test)]
     Icons(Box<IconTheme>),
+    /// The window has another size, and its output another scale.
+    #[cfg(test)]
+    Output((u32, u32), u32),
 }
 
 impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
@@ -466,6 +469,10 @@ impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
             ScriptStep::Hold(on) => f.debug_tuple("Hold").field(on).finish(),
             #[cfg(test)]
             ScriptStep::Icons(_) => f.write_str("Icons"),
+            #[cfg(test)]
+            ScriptStep::Output(size, scale) => {
+                f.debug_tuple("Output").field(size).field(scale).finish()
+            }
         }
     }
 }
@@ -1366,7 +1373,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     /// [`AppError::Layout`] if taffy fails.
     pub fn run_offscreen(
         mut self,
-        size: (u32, u32),
+        #[cfg_attr(
+            not(test),
+            expect(unused_mut, reason = "only a test has another size later on")
+        )]
+        mut size: (u32, u32),
         clock: Rc<ManualClock>,
         script: Vec<ScriptStep<Msg>>,
     ) -> Result<Frames, AppError> {
@@ -1479,6 +1490,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 #[cfg(test)]
                 ScriptStep::Icons(theme) => {
                     icons = *theme;
+                    rt.touch_all();
+                }
+                #[cfg(test)]
+                ScriptStep::Output(to, scale) => {
+                    size = to;
+                    icons.set_scale(scale);
                     rt.touch_all();
                 }
                 ScriptStep::CaptureOf(msg) => {

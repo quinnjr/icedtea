@@ -91,6 +91,15 @@ impl Animations {
         !self.last.as_ref().is_some_and(is_same)
     }
 
+    /// Whether the styles are those of the tree of `root` as it is. A layout can change a node
+    /// after that, as one that is told on which side of an overlay it is.
+    pub(crate) fn is_current(&self, root: &Node) -> bool {
+        let now = (root.tree_id(), root.generation());
+        self.last
+            .as_ref()
+            .is_some_and(|last| (last.tree, last.generation) == now)
+    }
+
     /// Have the next restyle be of all nodes.
     pub(crate) fn forget(&mut self) {
         self.last = None;

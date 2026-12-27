@@ -152,6 +152,35 @@ impl Shown {
     }
 }
 
+/// Lay the tree of `root` out on a surface of `size` px, by `styles`, into `layout`.
+fn lay_out_by<Msg: Clone + 'static>(
+    root: &Node,
+    instances: &mut Vec<Instance<Msg>>,
+    containers: &HashMap<NodeAddr, Container>,
+    styles: &StyleMap,
+    layout: &mut LayoutTree,
+    look: &mut Look<'_>,
+    size: (u32, u32),
+) -> Result<(), LayoutError> {
+    let mut measure = ControllerMeasure {
+        instances,
+        sheet: look.sheet,
+        fonts: &mut *look.fonts,
+        icons: &mut *look.icons,
+        clock: look.clock,
+        env: &look.env,
+    };
+    layout_tree(
+        root,
+        styles,
+        containers,
+        layout,
+        &look.env,
+        room(size),
+        &mut measure,
+    )
+}
+
 /// Where every node of the tree of `root` is.
 fn geometry(root: &Node, layout: &LayoutTree) -> Vec<Option<crate::layout::Allocation>> {
     let nodes = root.descendants();
@@ -218,22 +247,14 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
     }
 
     fn compute(&mut self, look: &mut Look<'_>, size: (u32, u32)) -> Result<(), LayoutError> {
-        let mut measure = ControllerMeasure {
-            instances: &mut *self.instances,
-            sheet: look.sheet,
-            fonts: &mut *look.fonts,
-            icons: &mut *look.icons,
-            clock: look.clock,
-            env: &look.env,
-        };
-        layout_tree(
+        lay_out_by(
             self.root,
-            self.styles,
+            self.instances,
             self.containers,
+            self.styles,
             self.layout,
-            &look.env,
-            room(size),
-            &mut measure,
+            look,
+            size,
         )
     }
 
@@ -347,6 +368,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
 
     /// Make the frame from nothing, and panic if that is another than what there is: the styles,
     /// the layout, and, once it was painted, the `picture` and the `buffer` it was copied to.
+    /// Nothing of it is kept, so that what is wrong stays so.
     ///
     /// An icon can come at any time, and be in the one and not yet in the other. The next frame is
     /// for it, so `has_other_icons` is asked before a pixel counts.
@@ -358,7 +380,10 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         (picture, buffer): (&Surface, Option<&[u8]>),
         has_other_icons: &dyn Fn() -> bool,
     ) -> Result<(), LayoutError> {
-        let is_current = self.shown.version == self.root.version();
+        // The layout has changed a node, and a frame that shows it is owed.
+        if !self.anims.is_current(self.root) {
+            return Ok(());
+        }
         let (mut styles, mut anims) = (StyleMap::new(), Animations::new());
         restyle_tree(
             self.root,
@@ -381,24 +406,29 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         }
 
         let is = geometry(self.root, self.layout);
-        let displayed = |root: &Node, layout: &LayoutTree| -> Vec<bool> {
-            let nodes = root.descendants();
+        let displayed = |layout: &LayoutTree| -> Vec<bool> {
+            let nodes = self.root.descendants();
             nodes.map(|node| layout.is_displayed(&node)).collect()
         };
-        let was_displayed = displayed(self.root, self.layout);
-        self.lay_out_all(look, self.shown.size)?;
-        let want = geometry(self.root, self.layout);
+        let mut layout = self.layout.fresh();
+        lay_out_by(
+            self.root,
+            self.instances,
+            self.containers,
+            &styles,
+            &mut layout,
+            look,
+            self.shown.size,
+        )?;
+        let want = geometry(self.root, &layout);
         for ((is, want), node) in is.iter().zip(&want).zip(self.root.descendants()) {
             assert_eq!(is, want, "where {node:?} is");
         }
         assert_eq!(
-            was_displayed,
-            displayed(self.root, self.layout),
+            displayed(self.layout),
+            displayed(&layout),
             "what is displayed"
         );
-        if is_current {
-            self.shown.version = self.root.version();
-        }
 
         if self.shown.unpainted {
             return Ok(());
@@ -471,8 +501,11 @@ pub(super) fn lay_out_surfaces<Msg: Clone + 'static>(
     let reason = std::mem::take(&mut rt.touched);
     rt.tree().lay_out(look, size, reason)?;
     if rehover(rt, look.fonts, look.icons, clipboard, look.clock) {
+        // The controllers have not seen what the first one moved: that is after this frame.
+        let is_owed = rt.shown.owed;
         let reason = std::mem::take(&mut rt.touched);
         rt.tree().lay_out(look, size, reason)?;
+        rt.shown.owed |= is_owed;
     }
     for popup in &mut rt.popups {
         let reason = std::mem::take(&mut popup.touched);

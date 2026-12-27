@@ -2,22 +2,30 @@
 //!
 //! [`Painting::Check`] says so after each step of an app that has a bit of everything, and to
 //! which random things happen. Each seed is printed, and so are its steps; `ICEDTEA_SEED=n` has it
-//! do more of one seed.
+//! do more of one seed, and `n-m` of all from the one to the other.
 
 use super::*;
 use crate::layout::Align;
 use crate::view::builders::{
-    BoxExt as _, OverlayExt, box_, button, expander, label, list_box, list_box_row, overlay,
-    scrolled_window, widget,
+    BoxExt as _, OverlayExt, StackExt as _, box_, button, center_box, expander, frame, label,
+    list_box, list_box_row, overlay, scrolled_window, stack, stack_page, widget,
 };
 use crate::widgets::Orientation;
 use crate::widgets::button::button_from;
+use crate::widgets::check_button::check_button;
+use crate::widgets::drop_down::drop_down;
 use crate::widgets::entry::entry;
 use crate::widgets::headless::Headless;
 use crate::widgets::image::image_named;
+use crate::widgets::label::LabelExt as _;
+use crate::widgets::level_bar::level_bar;
+use crate::widgets::link_button::link_button;
+use crate::widgets::picture::picture;
 use crate::widgets::progress_bar::progress_bar;
+use crate::widgets::separator::separator;
 use crate::widgets::spinner::{SpinnerExt as _, spinner};
 use crate::widgets::text_view::text_view;
+use crate::widgets::toggle_button::toggle_button;
 use crate::window::pointer::{Scroll, ScrollSource};
 
 /// What the bundled sheets do not have, or not in a small window.
@@ -29,7 +37,6 @@ const EXTRA: &str = "\
 .wide { padding: 0 11.5px; }
 .first ~ * { font-style: italic; }
 .row:hover { background-color: alpha(blue, .2); }
-.row:hover label { font-weight: bold; }
 .ring:focus-visible { outline: 3px solid #0a0; outline-offset: 6px; }
 .moved { transform: translate(7px, 3px) rotate(4deg); }
 .faint { opacity: .5; }
@@ -40,10 +47,25 @@ const EXTRA: &str = "\
 .late.on { background-color: #cba; }
 @keyframes beat { from { opacity: .2; } to { opacity: 1; } }
 .beat { animation: beat 400ms linear infinite; }
+.big { font-size: 1.3em; padding: .4em; margin: .2rem; }
+.big label { min-width: 3em; border-left: .3em solid #08c; }
+.row:not(.on):hover label { color: #a0f; }
+.row:nth-child(2n) { background-color: alpha(green, .1); }
+.row:nth-child(3n + 1) label { letter-spacing: 1px; }
+.row:last-child { border-bottom: 2px solid #f80; }
+.row:last-child label { color: #a40; }
+box:empty { min-height: 9px; background-color: #fc0; }
+picture { min-width: 60px; min-height: 50px; }
+.toolbar.osd.bottom { border-radius: 9px; background-color: #446; color: #fff; }
+.toolbar:hover { background-color: #668; }
+.target:drop(active) { background-color: #0c8; }
 ";
 
-const CLASSES: [&str; 9] = [
-    "wide", "first", "moved", "faint", "soft", "on", "beat", "card", "ring",
+/// A pointer on a row changes more than how that is painted.
+const WIDE_HOVER: &str = ".row:hover label { font-weight: bold; }";
+
+const CLASSES: [&str; 10] = [
+    "wide", "first", "moved", "faint", "soft", "on", "beat", "card", "ring", "big",
 ];
 
 const SIZE: (u32, u32) = (420, 360);
@@ -111,6 +133,8 @@ struct Model {
     progress: usize,
     disabled: Option<usize>,
     popups: Vec<PopupKey>,
+    /// Which of the two pages it has.
+    has_others: bool,
 }
 
 fn words(count: usize) -> String {
@@ -154,20 +178,70 @@ fn view(model: &Model) -> View<Msg> {
         ],
     );
     let list = ["one", "two", "three"].map(|it| list_box_row(label(it)));
-    let main = box_(
-        Orientation::Vertical,
-        [
-            with(4, entry(&model.typed)).on_change(|text| Msg::Typed(text.to_owned())),
-            with(5, box_(Orientation::Vertical, rows)),
-            list_box(list),
-            expander("more", label("inside")),
-            widget(Kind::Switch),
-            widget(Kind::Scale),
-            with(6, text_view("some lines\nof text\nto edit")),
-        ],
-    );
+    let main = if model.has_others {
+        others(model, rows, with)
+    } else {
+        box_(
+            Orientation::Vertical,
+            [
+                with(4, entry(&model.typed)).on_change(|text| Msg::Typed(text.to_owned())),
+                with(5, box_(Orientation::Vertical, rows)),
+                list_box(list),
+                expander("more", label("inside")),
+                widget(Kind::Switch),
+                widget(Kind::Scale),
+                with(6, text_view("some lines\nof text\nto edit")),
+            ],
+        )
+    };
     let scroller = scrolled_window(main).hexpand(true).vexpand(true);
     box_(Orientation::Horizontal, [side, scroller]).spacing(4)
+}
+
+/// The widgets that are not on the first page.
+fn others(
+    model: &Model,
+    rows: impl Iterator<Item = View<Msg>>,
+    with: impl Fn(usize, View<Msg>) -> View<Msg>,
+) -> View<Msg> {
+    let link = label("with a <a href=\"https://localhost\">link</a> in it");
+    let pages = [("0", "a page"), ("1", "another page")];
+    let pages = pages.map(|(name, text)| stack_page(name, name, label(text)));
+    let shown = if model.text.is_multiple_of(2) {
+        "0"
+    } else {
+        "1"
+    };
+    let bar = button("on it").class("toolbar").class("osd");
+    let sides = ["start", "middle", "end"].map(|it| button(it).class("row"));
+    let [start, middle, end] = sides;
+    box_(
+        Orientation::Vertical,
+        [
+            with(4, drop_down(&["first", "second", "third"])),
+            with(5, box_(Orientation::Vertical, rows)),
+            center_box(start, middle, end),
+            check_button("to check"),
+            separator(Orientation::Horizontal),
+            with(6, toggle_button("to toggle")),
+            frame(link.markup(true).on_activate_link(|_| Msg::Busy)),
+            level_bar(model.progress as f64 / 10.0),
+            link_button("https://localhost", "a link"),
+            stack(pages).visible_child(shown),
+            overlay(picture(std::path::Path::new("/nonexistent.png"))).overlay(bar.valign(
+                if model.is_busy {
+                    Align::End
+                } else {
+                    Align::Fill
+                },
+            )),
+            button("to drag").drag_source("dragged"),
+            button("to drop on")
+                .class("target")
+                .drop_accept("text/plain")
+                .on_drop(|_| Msg::Progress(7)),
+        ],
+    )
 }
 
 fn popup() -> View<Msg> {
@@ -272,7 +346,7 @@ fn happen(random: &mut Random, steps: &mut Vec<ScriptStep<Msg>>, at: &mut (f64, 
         })
     };
     let mut events = Vec::new();
-    match random.below(24) {
+    match random.below(27) {
         0..=5 => {
             let far = (
                 random.below(SIZE.0 as usize * 4) as f64 / 4.0,
@@ -342,7 +416,26 @@ fn happen(random: &mut Random, steps: &mut Vec<ScriptStep<Msg>>, at: &mut (f64, 
             let theme = IconTheme::with_name_and_roots(name, roots);
             steps.push(ScriptStep::Icons(Box::new(theme)));
         }
-        20 | 21 => {
+        20 => {
+            let side =
+                |side: u32, random: &mut Random| side / 2 + random.below(side as usize) as u32;
+            let size = (side(SIZE.0, random), side(SIZE.1, random));
+            steps.push(ScriptStep::Output(size, 1 + random.below(2) as u32));
+        }
+        21 | 22 => {
+            // Something is dragged, or the text of an entry is.
+            events.push(press(true));
+            for _ in 0..4 {
+                at.1 += random.below(50) as f64 - 12.0;
+                events.push(InputEvent::PointerMotion {
+                    x: at.0,
+                    y: at.1,
+                    time_ms: 0,
+                });
+            }
+            events.push(press(false));
+        }
+        23 | 24 => {
             // Two popups can be open, and one had to close for each other.
             let key = PopupKey::from_raw(random.below(4) as u64);
             *at = (random.below(150) as f64, random.below(190) as f64);
@@ -395,12 +488,17 @@ fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize)
         println!("{index} {step:?}");
     }
 
-    let sheet = |theme: &str| Rc::new(CompiledSheet::compile(&format!("{theme}\n{EXTRA}")));
+    let hover = if seed % 4 < 2 { "" } else { WIDE_HOVER };
+    let sheet = |theme: &str| {
+        let css = format!("{theme}\n{EXTRA}\n{hover}");
+        Rc::new(CompiledSheet::compile(&css))
+    };
     let light = sheet(crate::BUNDLED_ADWAITA_LIGHT);
     let dark = sheet(crate::BUNDLED_ADWAITA_DARK);
     let model = Model {
         rows: (100..109).collect(),
         text: 5,
+        has_others: seed.is_multiple_of(2),
         ..Model::default()
     };
     let mut app = App::new(model, update, view)
@@ -419,10 +517,11 @@ fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize)
 
 /// The seeds, and how many steps of each.
 fn seeds() -> Vec<(u64, usize)> {
-    let seed = std::env::var("ICEDTEA_SEED").ok();
-    match seed.and_then(|it| it.parse().ok()) {
-        Some(seed) => vec![(seed, 400)],
-        None => (1..=6).map(|seed| (seed, 120)).collect(),
+    let some = std::env::var("ICEDTEA_SEED").unwrap_or_default();
+    let (first, last) = some.split_once('-').unwrap_or((&some, &some));
+    match (first.parse::<u64>(), last.parse()) {
+        (Ok(first), Ok(last)) => (first..=last).map(|seed| (seed, 400)).collect(),
+        _ => (1..=8).map(|seed| (seed, 120)).collect(),
     }
 }
 
@@ -599,4 +698,115 @@ fn a_row_of_another_colour_is_not_laid_out() {
     let layouts = |hover: &str| costs(hover, on_the_second_row, || pointer_at(75.0)).1;
     assert_eq!(layouts(".row:hover { background-color: #00f; }"), 0);
     assert_eq!(layouts(".row:hover { padding: 6px; }"), 1);
+}
+
+/// What an app shows after `steps`, and the same one that makes everything anew each time.
+fn last_frames<M: Clone + 'static>(
+    model: M,
+    css: [&str; 2],
+    is_second: fn(&M) -> bool,
+    update: fn(&mut M, M) -> Cmd<M>,
+    view: fn(&M) -> View<M>,
+    steps: impl Fn() -> Vec<ScriptStep<M>>,
+) -> [Vec<u8>; 2] {
+    let sheets = css.map(|css| Rc::new(CompiledSheet::compile(css)));
+    [Painting::Changes, Painting::All].map(|painting| {
+        let sheets = sheets.clone();
+        let mut app = App::new(model.clone(), update, view)
+            .with_sheet_from(move |model| Rc::clone(&sheets[usize::from(is_second(model))]))
+            .with_fonts(FontDatabase::probe_only())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()));
+        app.painting = painting;
+        let steps = steps().into_iter().chain([ScriptStep::Capture]).collect();
+        let shown = app.run_offscreen((200, 120), Rc::new(ManualClock::new()), steps);
+        let mut shown = shown.expect("the offscreen loop runs");
+        shown.frames.pop().expect("the last one")
+    })
+}
+
+fn to<M>(model: &mut M, next: M) -> Cmd<M> {
+    *model = next;
+    Cmd::None
+}
+
+const BARS: &str = "\
+window { background-color: #fff; }
+scrolledwindow { min-width: 90px; }
+button { min-height: 20px; padding: 5px; margin: 0; border: none; }
+scrollbar { background-color: #eee; }
+slider { min-width: 8px; min-height: 8px; background-color: #333; }
+.row:hover { background-color: #00f; }
+";
+
+/// `rows` rows in a scroller, a new one above the others, and the first of them next to it.
+fn rows(rows: &usize) -> View<usize> {
+    let column = |shown| {
+        let rows = (0..*rows).rev().take(shown);
+        let rows = rows.map(|row| button("row").class("row").key(row as u64));
+        box_(Orientation::Vertical, rows)
+    };
+    box_(
+        Orientation::Horizontal,
+        [column(3), scrolled_window(column(*rows))],
+    )
+}
+
+/// As many frames as it takes until nothing is owed.
+fn rest() -> impl Iterator<Item = ScriptStep<usize>> {
+    (0..8).map(|_| ScriptStep::Advance(Duration::ZERO))
+}
+
+/// The slider of a scroller goes where it belongs only at the frame after the one that moved what
+/// it is for. A pointer that finds another row under it in the first has it laid out twice.
+// Mutation check: have `lay_out_surfaces` keep only what the second layout owes.
+#[test]
+fn a_layout_that_is_owed_is_so_after_the_pointer_is_on_something_else() {
+    let steps = || {
+        let on_it = ScriptStep::Event(InputEvent::PointerEnter {
+            x: 50.0,
+            y: 60.0,
+            serial: 0,
+            target: SurfaceTarget::Window,
+        });
+        let more = ScriptStep::Message(10);
+        let once = ScriptStep::Advance(Duration::ZERO);
+        let steps = std::iter::once(on_it).chain(rest());
+        steps.chain([more, once]).collect()
+    };
+    let [is, want] = last_frames(9, [BARS; 2], |_| false, to, rows, steps);
+    assert!(is == want, "the slider is where it was");
+}
+
+/// An overlay tells its child on which side it is as it is laid out, after that was styled.
+// Mutation check: have `Tree::lay_out` owe nothing for a layout that moved nothing.
+#[test]
+fn a_child_of_an_overlay_is_styled_for_its_new_side() {
+    let css = "window { background-color: #fff; } .on { min-height: 40px; background-color: #ccc; }
+               .on.bottom { background-color: #0a0; }";
+    let view = |is_down: &bool| {
+        let side = if *is_down { Align::End } else { Align::Fill };
+        let below = label("below").class("on");
+        overlay(below).overlay(label("on it").class("on").valign(side))
+    };
+    let steps = || vec![ScriptStep::Message(true)];
+    let [is, want] = last_frames(false, [css; 2], |_| false, to, view, steps);
+    assert!(is == want, "it is styled for the old one");
+}
+
+/// The bar of a scroller places its slider by the margins of that, at the frame after another
+/// sheet has come.
+// Mutation check: have `Shown::laid_out` not say that what has moved is to be painted.
+#[test]
+fn a_slider_that_another_sheet_moves_is_painted_there() {
+    let other = format!("{BARS} slider {{ margin-top: 6px; margin-bottom: 6px; }}");
+    // Only up to the frame of the move: the scroller has another one after that.
+    let steps = || {
+        let other = ScriptStep::Message(21);
+        let once = ScriptStep::Advance(Duration::ZERO);
+        rest().chain([other, once]).collect()
+    };
+    let is_second = |rows: &usize| *rows == 21;
+    let view = |_: &usize| rows(&20);
+    let [is, want] = last_frames(20, [BARS, &other], is_second, to, view, steps);
+    assert!(is == want, "the slider is painted where it was");
 }

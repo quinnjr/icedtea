@@ -1267,6 +1267,13 @@ impl LayoutTree {
         self.root_width_capped = on;
     }
 
+    /// An empty tree that lays out as this one does.
+    pub(crate) fn fresh(&self) -> Self {
+        let mut fresh = Self::new();
+        fresh.set_root_width_capped(self.root_width_capped);
+        fresh
+    }
+
     /// The width cap [`LayoutTree::set_root_width_capped`] puts on the
     /// root, for the `available` room there is in it ([`room_inside`]):
     /// `None` when the tree has not opted in.

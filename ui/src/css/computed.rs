@@ -2587,11 +2587,6 @@ mod review_tests {
         }
     }
 
-    /// H1: `is_specified` separates a declared value from the registry
-    /// initial, which a computed value alone cannot do.
-    ///
-    /// Mutation check: return `true` unconditionally and the `font-stretch`
-    /// and unset cases below fail.
     /// Only a root inherits from the initial style, so only a root has one made.
     // Mutation check: make one in `resolve` whether there is a parent or not.
     #[test]
@@ -2609,6 +2604,11 @@ mod review_tests {
         assert_eq!((of_root, initials(Some(&root)).1), (1, 0));
     }
 
+    /// H1: `is_specified` separates a declared value from the registry
+    /// initial, which a computed value alone cannot do.
+    ///
+    /// Mutation check: return `true` unconditionally and the `font-stretch`
+    /// and unset cases below fail.
     #[test]
     fn is_specified_reports_whether_a_declaration_won() {
         let env = ResolveEnv::default();
