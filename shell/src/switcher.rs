@@ -4,7 +4,9 @@
 //! The windows' places are in the taskbar's model already. Where the screens are, and which
 //! window is above which, is asked for as the popup opens, and again as windows change while
 //! it is open: nobody asks or tells while it is closed. The popup does not wait long for the
-//! answer ([`PATIENCE`]); without one its tiles show the programs' icons alone.
+//! answer ([`PATIENCE`]); without one its tiles show the programs' icons alone. Changes come many
+//! at a time, as a window that is snapped is moved, raised and focused: the tiles follow all that
+//! came within [`PAUSE`] at once.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -30,7 +32,7 @@ use crate::taskbar::{CompositorUpdate, TaskbarModel};
 /// How long the popup waits for the layout before it opens without one.
 const PATIENCE: Duration = Duration::from_millis(100);
 
-/// The least time between two questions while it is open.
+/// How long changes are gathered while it is open, and the least time between two questions.
 const PAUSE: Duration = Duration::from_millis(50);
 
 /// The most workspaces that have a tile, screens that are drawn, and windows and icons on
@@ -84,9 +86,14 @@ pub struct Switcher {
     /// Whether someone is asking, and whether to ask again after that.
     asking: bool,
     stale: bool,
+    /// What changed since the last pause is not all told by the updates.
+    wants_layout: bool,
     /// Whether a [`Msg::SwitcherStale`] is on its way.
     pausing: bool,
     layout: Option<ScreenLayout>,
+    /// The size of the popup's surface, and whether that has yet to be told.
+    size: (u32, u32),
+    is_resized: bool,
     /// The id of the workspace whose tile has the keyboard.
     cursor: u32,
     shown: Rc<RefCell<Shown>>,
@@ -98,6 +105,8 @@ enum State {
     Closed,
     /// It opens with the layout, or when that is late.
     Opening,
+    /// It opens once there are workspaces: the shell has just started.
+    Waiting,
     Open,
 }
 
@@ -168,9 +177,19 @@ impl Switcher {
         ])
     }
 
+    /// What it would show is not known yet.
+    pub(crate) fn wait(&mut self) {
+        self.state = State::Waiting;
+    }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.state == State::Waiting
+    }
+
     /// It is closed, or is to be.
     pub(crate) fn close(&mut self) {
         self.state = State::Closed;
+        (self.wants_layout, self.is_resized) = (false, false);
         self.layout = None;
         *self.shown.borrow_mut() = Shown::default();
     }
@@ -197,46 +216,60 @@ impl Switcher {
             self.layout = Some(layout);
         }
         let again = std::mem::take(&mut self.stale);
-        let cmd = if again { self.pause() } else { Cmd::None };
+        let cmd = if again { self.pause(true) } else { Cmd::None };
         (self.state == State::Opening, cmd)
     }
 
-    /// Something of the windows changed that may have moved others above or below.
+    /// Something changed. If that shows, the tiles follow in a while.
     pub(crate) fn changed(&mut self, update: &CompositorUpdate) -> Cmd<Msg> {
-        let matters = match update {
-            // Where it is now is in the update.
+        // Whether it may have moved others above or below.
+        let asks = match update {
             CompositorUpdate::Updated { update, .. } => {
-                WindowUpdate {
+                let mut rest = WindowUpdate {
                     title: None,
-                    geometry: None,
                     attention: None,
                     ..update.clone()
-                } != WindowUpdate::default()
+                };
+                // Where it is now is in the update.
+                let is_moved = rest.geometry.take().is_some();
+                let asks = rest != WindowUpdate::default();
+                if !asks && !is_moved {
+                    return Cmd::None;
+                }
+                asks
             }
+            CompositorUpdate::Closed(_) => false,
             CompositorUpdate::Snapshot(_)
             | CompositorUpdate::Opened(_)
             | CompositorUpdate::WorkspaceSet { .. }
             | CompositorUpdate::WorkspaceList(_)
             | CompositorUpdate::ScreensChanged => true,
-            _ => false,
+            _ => return Cmd::None,
         };
-        if matters { self.pause() } else { Cmd::None }
+        self.pause(asks)
     }
 
-    /// Ask again in a while, if it is open.
-    pub(crate) fn pause(&mut self) -> Cmd<Msg> {
-        if self.state == State::Closed || std::mem::replace(&mut self.pausing, true) {
+    /// Go by what is new in a while, if it is open, and ask for the layout then.
+    pub(crate) fn pause(&mut self, asks: bool) -> Cmd<Msg> {
+        if self.state == State::Closed {
+            return Cmd::None;
+        }
+        self.wants_layout |= asks;
+        if std::mem::replace(&mut self.pausing, true) {
             return Cmd::None;
         }
         Cmd::After(PAUSE, Rc::new(|| Msg::SwitcherStale))
     }
 
-    pub(crate) fn paused(&mut self) -> Cmd<Msg> {
+    /// The while is over. Returns whether the tiles follow now, and not with the answer to the
+    /// question that this asks.
+    pub(crate) fn paused(&mut self) -> (bool, Cmd<Msg>) {
         self.pausing = false;
-        if self.state == State::Closed {
-            return Cmd::None;
+        if self.state == State::Closed || !std::mem::take(&mut self.wants_layout) {
+            return (true, Cmd::None);
         }
-        self.question()
+        let question = self.question();
+        (matches!(question, Cmd::None), question)
     }
 
     /// One question at a time: whoever does not answer is not asked again.
@@ -259,18 +292,25 @@ impl Switcher {
         &mut self,
         taskbar: &TaskbarModel,
         icons: &BarIcons,
-        bar_width: i32,
+        bar: (i32, i32),
     ) -> Cmd<Msg> {
         if self.state != State::Open {
             return Cmd::None;
         }
         let layout = self.layout.as_ref();
         let mut shown = self.shown.borrow_mut();
-        if shown.columns == 0 {
-            (shown.columns, shown.mini) = fit(taskbar.workspaces.len(), layout, bar_width);
+        // The tiles keep their size while it is open, and so does the popup, unless there are
+        // more or fewer of them.
+        let count = taskbar.workspaces.len().min(MAX_TILES);
+        let is_fitted = shown.columns > 0 && shown.tiles.len() == count;
+        if !is_fitted {
+            (shown.columns, shown.mini) = fit(count, layout, bar.0);
         }
-        // The tiles keep their size while it is open, as the popup does.
         shown.tiles = tiles_of(taskbar, icons, layout, shown.mini);
+        if !is_fitted {
+            self.size = size_of(&shown, layout, bar);
+            self.is_resized = true;
+        }
         if shown.tiles.iter().any(|tile| tile.id == self.cursor) {
             return Cmd::None;
         }
@@ -292,10 +332,15 @@ impl Switcher {
         self.state = State::Open;
         self.cursor = taskbar.active_workspace;
         *self.shown.borrow_mut() = Shown::default();
-        let _ = self.sync(taskbar, icons, bar.0);
-        let size = size_of(&self.shown.borrow(), self.layout.as_ref(), bar);
+        let _ = self.sync(taskbar, icons, bar);
+        self.is_resized = false;
         let shown = Rc::clone(&self.shown);
-        (size, Rc::new(move || body(&shown.borrow())))
+        (self.size, Rc::new(move || body(&shown.borrow())))
+    }
+
+    /// The size that the popup has to get, once.
+    pub(crate) fn resized(&mut self) -> Option<(u32, u32)> {
+        std::mem::take(&mut self.is_resized).then_some(self.size)
     }
 
     /// The id of the node that has the keyboard at first.

@@ -323,8 +323,14 @@ Layout and behaviour follow the Win10 spec; the look changes:
   all outputs, so each miniature has all of them. The windows' places are part
   of the state that the shell has; only the outputs and the stacking order are
   asked for (`ScreenLayout`, contract version 15), as it opens and, while it is open, at
-  most every 50 ms after a change, of the outputs too (`ScreensChanged`). It opens after
-  100 ms without an answer, with icons alone.
+  most every 50 ms after a change, of the outputs too (`ScreensChanged`). The tiles follow
+  what changed in that time at once. It opens after 100 ms without an answer, with icons
+  alone. Its size follows the number of workspaces. Clicked before the shell knows of any,
+  it opens once it does; the button has its icon alone until then. A digit typed within
+  about 50 ms of the click still goes to the window that has the keyboard, as the popup has
+  yet to get it.
+- **Focus ring:** only a surface that has the keyboard shows one. An arrow with nowhere to
+  go leaves it.
 - **What is open:** its button is lit (`#bar button.active`): Start, the
   workspaces or the clipboard, one at a time. The menu goes once a popup that
   was clicked is there, or has failed to open. The indicators that are on are lit

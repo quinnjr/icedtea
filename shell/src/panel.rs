@@ -575,7 +575,22 @@ pub fn popup_message(event: PopupEvent) -> Option<Msg> {
 }
 
 fn sync_switcher(m: &mut PanelModel) -> Cmd<Msg> {
-    m.switcher.sync(&m.taskbar, &m.icons, m.bar_width)
+    let bar = (m.bar_width, m.bar_height.get());
+    let focus = m.switcher.sync(&m.taskbar, &m.icons, bar);
+    // While it is on its way it is as large as it was asked for.
+    let key = m.open_popover.filter(|_| m.popover == Opener::Workspaces);
+    let resize = key.and_then(|key| Some(Cmd::ResizePopup(key, m.switcher.resized()?)));
+    both(resize.unwrap_or(Cmd::None), focus)
+}
+
+/// Open the workspaces' popup, or have it wait for the compositor to tell of them: a shell that
+/// has just started would show an empty one.
+fn show_switcher(m: &mut PanelModel) -> Cmd<Msg> {
+    if m.taskbar.workspaces.is_empty() {
+        m.switcher.wait();
+        return Cmd::None;
+    }
+    open_popover(m, Opener::Workspaces)
 }
 
 /// Open the workspaces' popup with what is known.
@@ -663,7 +678,10 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
             sync_icons(m);
-            both(again, sync_switcher(m))
+            if m.switcher.is_waiting() {
+                again = both(again, show_switcher(m));
+            }
+            again
         }
         Msg::IconsResolved(found) => {
             m.icons.take(&found);
@@ -672,7 +690,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::SurfaceWidth(w) => {
             m.bar_width = w;
             // The screens are others.
-            m.switcher.pause()
+            m.switcher.pause(true)
         }
         Msg::BarHeightChanged(height) => {
             m.bar_height.set(height);
@@ -698,7 +716,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::SwitcherDue(number) => {
             if m.switcher.due(number) {
-                open_popover(m, Opener::Workspaces)
+                show_switcher(m)
             } else {
                 Cmd::None
             }
@@ -706,13 +724,17 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::ScreenLayout(layout) => {
             let (waited, again) = m.switcher.answered(layout);
             let show = if waited {
-                open_popover(m, Opener::Workspaces)
+                show_switcher(m)
             } else {
                 sync_switcher(m)
             };
             both(again, show)
         }
-        Msg::SwitcherStale => m.switcher.paused(),
+        Msg::SwitcherStale => {
+            let (follows, question) = m.switcher.paused();
+            let sync = if follows { sync_switcher(m) } else { Cmd::None };
+            both(question, sync)
+        }
         Msg::SwitcherStep(columns, rows) => m.switcher.step(columns, rows),
         Msg::SwitcherFocused(id) => {
             m.switcher.focused(id);
@@ -810,10 +832,13 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 toggle_launcher(m);
             }
             // The popover has the keyboard: typing searches from the start.
-            Cmd::FocusId(match m.popover {
-                Opener::Workspaces => m.switcher.first_focus(),
-                _ => CLIP_SEARCH.to_owned(),
-            })
+            match m.popover {
+                Opener::Workspaces => {
+                    let resize = sync_switcher(m);
+                    both(resize, Cmd::FocusId(m.switcher.first_focus()))
+                }
+                _ => Cmd::FocusId(CLIP_SEARCH.to_owned()),
+            }
         }
         Msg::PopoverFailed => {
             m.opening.asked = false;
@@ -1001,8 +1026,10 @@ fn workspaces(m: &PanelModel) -> View<Msg> {
     if let Some(shown) = &shown {
         parts.push(label(shown).valign(Align::Center));
     }
+    // The shell has just started. It is not wider than it is with a name: it would shrink away
+    // from under the pointer that is about to click it.
     if parts.is_empty() {
-        parts.push(label("Workspaces").valign(Align::Center));
+        parts.push(label("…").valign(Align::Center));
     }
     let view = button_from(box_(Orientation::Horizontal, parts).spacing(6))
         .id("workspaces")
@@ -1012,7 +1039,7 @@ fn workspaces(m: &PanelModel) -> View<Msg> {
         Some(name) => view
             .tooltip(&format!("Workspaces: {name}"))
             .accessible_name(&format!("Workspaces, {name} is active")),
-        None => view.tooltip("Workspaces"),
+        None => view.tooltip("Workspaces").accessible_name("Workspaces"),
     };
     if is_open(m, Opener::Workspaces) {
         view.class("active")
@@ -2596,6 +2623,34 @@ mod tests {
         assert!(popups(&update(&mut m, answer())).is_empty());
     }
 
+    /// The shell has just started, and the compositor has yet to tell it what there is.
+    // Mutation check: open an empty popup; forget the click; open it with each update.
+    #[test]
+    fn a_click_before_the_workspaces_are_known_opens_them_once_they_are() {
+        let (mut m, _, _) = panel();
+        let snapshot = || {
+            let one = WorkspaceInfo {
+                id: 0,
+                name: String::new(),
+            };
+            let all = snapshot(Vec::new(), vec![one]);
+            Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(all)))
+        };
+        let _ = update(&mut m, Msg::WorkspacesClicked);
+        assert!(popups(&update(&mut m, Msg::SwitcherDue(1))).is_empty());
+        assert!(is_active(&m, "workspaces"));
+        assert_eq!(popups(&update(&mut m, snapshot())), ["open"]);
+        assert!(popups(&update(&mut m, snapshot())).is_empty());
+
+        // A second click takes it back.
+        let (mut m, _, _) = panel();
+        let _ = update(&mut m, Msg::WorkspacesClicked);
+        let _ = update(&mut m, Msg::SwitcherDue(1));
+        let _ = update(&mut m, Msg::WorkspacesClicked);
+        assert!(!is_active(&m, "workspaces"));
+        assert!(popups(&update(&mut m, snapshot())).is_empty());
+    }
+
     /// There is one popup at a time, and the Start menu closes either.
     // Mutation check: leave the other one open.
     #[test]
@@ -2660,7 +2715,9 @@ mod tests {
             geometry: Some(place),
             ..Default::default()
         };
-        assert!(!told(&mut m, moves));
+        assert!(told(&mut m, moves), "the tiles follow");
+        step(&mut m, Msg::SwitcherStale);
+        assert_eq!(asked.get(), 1, "without a question");
         let screens = || Msg::Compositor(Arc::new(CompositorUpdate::ScreensChanged));
         assert!(matches!(update(&mut m, screens()), Cmd::After(..)));
         let _ = m.switcher.paused();
@@ -3568,7 +3625,7 @@ mod tests {
             (Opener::Workspaces, Msg::WorkspacesClicked),
         ] {
             for opens in [true, false] {
-                let (mut m, _, _) = panel();
+                let (mut m, _, _) = seeded();
                 let (tx, rx) = crossbeam_channel::unbounded();
                 m.launcher_ctl = Some(tx);
                 let _ = update(&mut m, Msg::StartClicked);

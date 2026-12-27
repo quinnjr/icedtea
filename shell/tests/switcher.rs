@@ -310,6 +310,79 @@ fn the_workspaces_popup_fits_the_screen() {
     shot(&mut panel, "popup-two-screens");
 }
 
+/// Workspaces come and go while it is open: it is as large as they are, each time.
+// Mutation check: keep the size it was opened with; fit the tiles alone.
+#[test]
+fn the_open_popup_grows_and_shrinks_with_the_workspaces() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    let screen = own_screen(&panel);
+    seed(&panel, 3, &[screen]);
+    open(&mut panel);
+    let _ = settled(panel.commits());
+    let first = panel.popup_point("switcher_scroller");
+    for (count, rows) in [(6, 2), (3, 1), (12, 3), (4, 1), (3, 1)] {
+        let list = (0..count).map(|id| WorkspaceInfo {
+            id,
+            name: String::new(),
+        });
+        let list = CompositorUpdate::WorkspaceList(list.collect());
+        let before = settled(panel.commits());
+        panel.send(Msg::Compositor(Arc::new(list)));
+        let _ = settled_past(panel.commits(), before);
+        shot(&mut panel, &format!("resized-to-{count}"));
+        let (_, middle) = panel.popup_point("switcher_scroller");
+        // A row is 158 high with its gap, of which the middle moves by half.
+        assert_eq!(middle - first.1, (rows - 1) * 79, "{count} workspaces");
+        let (_, last) = panel.popup_point(&format!("ws_{}", count - 1));
+        assert!(last < middle * 2 - 28, "the last of {count} is in it");
+    }
+    assert_eq!(panel.popup_point("switcher_scroller"), first);
+}
+
+/// The ring is where the keyboard is: on the tile, also after an arrow that leads nowhere, and
+/// not on the button of the bar once a window has the keyboard back.
+// Mutation check: leave the ring on the button; hide it with the arrow.
+#[test]
+fn the_ring_is_where_the_keyboard_is() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+    let mut editor = TestClient::map_toplevel(&panel.compositor.socket, "editor", "editor");
+    assert!(editor.wait_until(TestClient::toplevel_has_keyboard));
+    let screen = own_screen(&panel);
+    seed(&panel, 2, &[screen]);
+    let (left, top, width, height) = panel.allocation("workspaces");
+    let button = |panel: &mut Panel| {
+        panel.hover(screen.width / 2, screen.height - 20);
+        let _ = settled(panel.commits());
+        let frame = panel.capture_settled();
+        let points = (left..left + width).flat_map(|x| (top..top + height).map(move |y| (x, y)));
+        points
+            .map(|(x, y)| support::pixel(&frame, x as u32, y as u32).expect("on it"))
+            .collect::<Vec<_>>()
+    };
+    let at_rest = button(&mut panel);
+    open(&mut panel);
+    assert!(editor.wait_until(|w| !w.toplevel_has_keyboard()));
+    keyboard.key_press(KEY_RIGHT);
+    let _ = settled(panel.commits());
+    let (x, y) = panel.popup_point("ws_1");
+    let tile = |panel: &mut Panel| {
+        let frame = panel.capture_settled();
+        (x - 110..x + 110)
+            .map(|x| support::pixel(&frame, x as u32, y as u32).expect("on it"))
+            .collect::<Vec<_>>()
+    };
+    let ringed = tile(&mut panel);
+    keyboard.key_press(KEY_RIGHT);
+    let _ = settled(panel.commits());
+    assert_eq!(tile(&mut panel), ringed, "the ring stays at the edge");
+    keyboard.key_press(KEY_ENTER);
+    wait_until_closed(&panel);
+    assert!(editor.wait_until(TestClient::toplevel_has_keyboard));
+    assert!(button(&mut panel) == at_rest, "the button shows a ring");
+    editor.detach();
+}
+
 /// It stands above a bar at the bottom of the screen, and still at its button.
 #[test]
 fn the_workspaces_popup_is_above_a_bar_at_the_bottom() {
