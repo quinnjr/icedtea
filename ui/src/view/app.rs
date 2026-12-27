@@ -672,10 +672,9 @@ pub struct App<M, Msg> {
     active_hook: Option<fn(bool) -> Msg>,
     /// Where Tab goes on from, if not from the focus. See [`App::with_tab_from`].
     tab_hook: Option<fn(&M) -> Option<String>>,
-    /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
-    /// threshold is offered to it and, on [`crate::dnd::SeatDragResult::Accepted`],
-    /// the compositor owns the rest of the drag. `None` (the default, and
-    /// every offscreen run) keeps the drag entirely toolkit-internal.
+    /// The compositor-seat seam (M6 §7), see [`App::with_drag_seat`]. `None` is
+    /// the default: nobody else hears of a drag. With one the app still has it
+    /// too, whatever the seat answers.
     drag_seat: Option<Box<dyn crate::dnd::DragSeat>>,
 }
 
@@ -760,8 +759,8 @@ struct Runtime<Msg> {
     /// common case — no press is tracked and routing is exactly what it was
     /// before M6.
     dnd: Option<ActiveDrag>,
-    /// The compositor-seat seam, from [`App::with_drag_seat`] (or the live
-    /// window's data device under `App::run`). `None` on every offscreen run.
+    /// The compositor-seat seam, from [`App::with_drag_seat`] and nowhere else:
+    /// a window has none of its own.
     seat: Option<Box<dyn crate::dnd::DragSeat>>,
     /// C4 opt-in, copied from [`App::with_autofocus_first`]: whether the
     /// `KeyboardEnter`-when-empty arm below may focus the first widget.
@@ -1135,10 +1134,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     /// Inject the compositor-seat seam (§7 of the M6 DnD design).
     ///
     /// It is offered every drag (the arming serial and the offered payload) at
-    /// the threshold crossing. Without one a drag stays within the app, on its
-    /// window and popups. The seat of a window
-    /// ([`crate::window::Window::take_drag_seat`]) takes the pointer away for
-    /// it, so the app itself gets no drop then.
+    /// the threshold crossing. Without one, as every program of ours is, a drag
+    /// stays within the app, on its window and popups. One that has the
+    /// compositor start a drag (`wl_data_device.start_drag`) has it take the
+    /// pointer away for that, so the app itself gets no drop then.
     #[must_use]
     pub fn with_drag_seat(mut self, seat: Box<dyn crate::dnd::DragSeat>) -> Self {
         self.drag_seat = Some(seat);
@@ -3677,10 +3676,6 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         };
 
         rebuild(&mut self, &mut rt, &sheet, &mut fonts, &mut icons, &clock);
-
-        // Only a seat that was injected is offered the drags. That of the window
-        // would have the compositor take the pointer away for them, and as no
-        // window of ours takes a drop from outside, they would end nowhere.
 
         // M5-D9, P0-D4: lines written by `write_probe_report` only when they
         // differ from what is already here.
