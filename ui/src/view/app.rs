@@ -1134,10 +1134,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
 
     /// Inject the compositor-seat seam (§7 of the M6 DnD design).
     ///
-    /// A windowed run builds the real seat from its live `wl_data_device`; a
-    /// test injects a scripted one to prove the toolkit offers the drag (the
-    /// arming serial and the offered payload) at the threshold crossing.
-    /// `run_offscreen` without this keeps every drag toolkit-internal.
+    /// It is offered every drag (the arming serial and the offered payload) at
+    /// the threshold crossing. Without one a drag stays within the app, on its
+    /// window and popups. The seat of a window
+    /// ([`crate::window::Window::take_drag_seat`]) takes the pointer away for
+    /// it, so the app itself gets no drop then.
     #[must_use]
     pub fn with_drag_seat(mut self, seat: Box<dyn crate::dnd::DragSeat>) -> Self {
         self.drag_seat = Some(seat);
@@ -3677,11 +3678,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
 
         rebuild(&mut self, &mut rt, &sheet, &mut fonts, &mut icons, &clock);
 
-        // §7: a windowed run with no injected seat gets the real one off the
-        // window's data device, so a drag can cross surfaces.
-        if rt.seat.is_none() {
-            rt.seat = window.take_drag_seat();
-        }
+        // Only a seat that was injected is offered the drags. That of the window
+        // would have the compositor take the pointer away for them, and as no
+        // window of ours takes a drop from outside, they would end nowhere.
 
         // M5-D9, P0-D4: lines written by `write_probe_report` only when they
         // differ from what is already here.
