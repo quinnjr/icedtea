@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # `unixexec` addresses are part of the specification, and a session may be given one.
-zbus = { version = "6.8", features = ["unixexec"] }
+zbus = { version = "6.9", features = ["unixexec"] }
 redb = "3"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 xkbcommon = "0.9"
