@@ -121,7 +121,11 @@ impl Sound {
     pub fn listen(&self, path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(path).unwrap();
+        self.accept(UnixListener::bind(path).unwrap());
+    }
+
+    /// See to whoever comes to this socket, and to whoever waits there.
+    pub fn accept(&self, listener: UnixListener) {
         let sound = self.clone();
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
@@ -129,6 +133,13 @@ impl Sound {
                 std::thread::spawn(move || sound.serve(&client));
             }
         });
+    }
+
+    /// See to one client only.
+    pub fn accept_one(&self, listener: &UnixListener) {
+        let (client, _) = listener.accept().unwrap();
+        let sound = self.clone();
+        std::thread::spawn(move || sound.serve(&client));
     }
 
     /// Hang up on everybody.

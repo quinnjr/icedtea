@@ -14,19 +14,27 @@ impl Watch {
         inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok()
     }
 
-    /// What comes and goes in the nearest directory that there is above each path.
-    pub fn above<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+    /// Whether anything new comes to be at `path`, and the end or the coming of
+    /// `other`. For a path all is told that comes to the nearest directory there is above
+    /// it. The runtime directory is that of many, so `other` is watched by itself while
+    /// it is there.
+    pub fn of(path: &Path, other: Option<&Path>) -> Self {
         let watch = || {
             let fd = Self::open()?;
+            let end = WatchFlags::ATTRIB | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF;
             let what = WatchFlags::CREATE
                 | WatchFlags::MOVED_TO
                 | WatchFlags::DELETE_SELF
                 | WatchFlags::MOVE_SELF
                 | WatchFlags::ONLYDIR;
-            for path in paths {
-                path.ancestors()
-                    .skip(1)
-                    .find(|dir| inotify::add_watch(&fd, *dir, what).is_ok())?;
+            let above = |path: &Path| {
+                let mut dirs = path.ancestors().skip(1);
+                dirs.any(|dir| inotify::add_watch(&fd, dir, what).is_ok())
+            };
+            let is_watched = above(path)
+                && other.is_none_or(|it| inotify::add_watch(&fd, it, end).is_ok() || above(it));
+            if !is_watched {
+                return None;
             }
             Async::new(fd).ok()
         };
@@ -41,6 +49,11 @@ impl Watch {
             Async::new(fd).ok()
         };
         Watch(watch())
+    }
+
+    /// Whether it tells anything at all.
+    pub fn works(&self) -> bool {
+        self.0.is_some()
     }
 
     pub async fn change(&self) {

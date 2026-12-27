@@ -12,13 +12,14 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer};
 use icedtea_contract::system::AudioState;
 
 use crate::service::{Ask, Door};
-use crate::task::{next_pause, or, within};
+use crate::task::{or, within};
 use crate::watch::Watch;
 use session::Session;
 
@@ -38,7 +39,7 @@ pub enum Command {
     Default(Target),
 }
 
-/// The longest pause before a server that is not well is tried again, if its
+/// The longest pause before a server that turns us away is tried again, if its
 /// socket is not made anew before.
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 /// A server that was there for this long is well.
@@ -80,23 +81,28 @@ fn identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
     Some((of.dev(), of.ino(), of.ctime(), of.ctime_nsec()))
 }
 
+/// The pause after one more server that turned us away. It grows fast: one that is
+/// only started again is there after the first, or has a new socket.
+fn longer(pause: Duration) -> Duration {
+    (pause * 4).clamp(Duration::from_secs(1), LONGEST_PAUSE)
+}
+
 pub async fn run(door: &Door<AudioState, Command>) {
     let Some(path) = socket() else {
         tracing::warn!("sound is not available: there is no path to a sound server's socket");
         return door.closed().await;
     };
     let core = core();
-    let both = || {
-        [Some(path.as_path()), core.as_deref()]
-            .into_iter()
-            .flatten()
-    };
     let look = || (identity(&path), core.as_deref().and_then(identity));
     let (mut pause, mut last) = (Duration::ZERO, (None, None));
+    // Nobody listens at the socket, by the last try.
+    let mut deserted = false;
     let mut hint = Hint::default();
     loop {
-        // First the watch, then the look: nothing falls between.
-        let watch = Watch::above(both());
+        // First the watch, then the look: nothing falls between. PipeWire's own matters
+        // for a server that is there, and for the hint.
+        let matters = path.exists() || !hint.given;
+        let watch = Watch::of(&path, core.as_deref().filter(|_| matters));
         let now = look();
         tracing::debug!(there = now.0.is_some(), "looked for the sound server");
         if now != last {
@@ -107,15 +113,23 @@ pub async fn run(door: &Door<AudioState, Command>) {
             or(wait, door.closed()).await;
             continue;
         }
+        let renewed = || async {
+            while look() == last {
+                watch.change().await;
+            }
+        };
         if !pause.is_zero() {
             let over = async {
+                // Whoever comes to listen makes a new one.
+                if deserted && watch.works() {
+                    tracing::debug!("nobody listens: waiting for a new socket");
+                    std::future::pending::<()>().await;
+                }
                 Timer::after(pause).await;
                 true
             };
             let another = async {
-                while look() == last {
-                    watch.change().await;
-                }
+                renewed().await;
                 false
             };
             let closed = async {
@@ -126,7 +140,6 @@ pub async fn run(door: &Door<AudioState, Command>) {
                 continue;
             }
         }
-        let began = Instant::now();
         let connected = or(
             async {
                 within(STARTING, Async::<UnixStream>::connect(&path))
@@ -139,20 +152,26 @@ pub async fn run(door: &Door<AudioState, Command>) {
             },
         )
         .await;
+        // It may just be about to listen, but not after a pause.
+        let refused = |err: &std::io::Error| err.kind() == ErrorKind::ConnectionRefused;
+        deserted = !pause.is_zero() && connected.as_ref().is_err_and(refused);
         let why = match connected {
-            Ok(stream) => talk(&stream, door).await,
+            Ok(stream) => {
+                let end = talk(&stream, door, renewed()).await;
+                if end.began.is_some_and(|began| began.elapsed() > WELL) {
+                    pause = Duration::ZERO;
+                }
+                end.why
+            }
             Err(err) => err.to_string(),
         };
-        if began.elapsed() > WELL {
-            pause = Duration::ZERO;
-        }
         // Once, and not with every try.
         if pause.is_zero() {
             tracing::info!(why, "no connection to the sound server");
         } else {
             tracing::debug!(why, ?pause, "still no connection to the sound server");
         }
-        pause = next_pause(pause, LONGEST_PAUSE);
+        pause = longer(pause);
     }
 }
 
@@ -186,12 +205,41 @@ enum Next {
     Writable,
     Asked(Ask<Command>),
     Due,
+    Renewed,
 }
 
-/// Talk with a server until one of the two has had enough. Says why.
-async fn talk(stream: &Async<UnixStream>, door: &Door<AudioState, Command>) -> String {
+/// How it was with a server.
+struct End {
+    why: String,
+    /// When it had told all, if it ever did.
+    began: Option<Instant>,
+}
+
+/// Talk with a server until one of the two has had enough, or, before it has told
+/// anything, until the socket is `renewed`.
+///
+/// Its first word may take as long as it likes. systemd holds the socket also
+/// while the server is stopped: then this waits in the queue, and is seen to as soon
+/// as there is a server again.
+async fn talk(
+    stream: &Async<UnixStream>,
+    door: &Door<AudioState, Command>,
+    renewed: impl Future<Output = ()>,
+) -> End {
+    let mut began = None;
+    let why = converse(stream, door, renewed, &mut began).await;
+    End { why, began }
+}
+
+async fn converse(
+    stream: &Async<UnixStream>,
+    door: &Door<AudioState, Command>,
+    renewed: impl Future<Output = ()>,
+    began: &mut Option<Instant>,
+) -> String {
     let mut session = Session::new();
     let mut chunk = vec![0u8; 16 * 1024];
+    let mut renewed = pin!(renewed);
     loop {
         // What can be written at once, is.
         while !session.outgoing().is_empty() {
@@ -213,13 +261,25 @@ async fn talk(stream: &Async<UnixStream>, door: &Door<AudioState, Command>) -> S
                     stream.writable().await.map(|()| Next::Writable)
                 },
             ),
-            or(async { Ok(Next::Asked(door.next().await)) }, async {
-                match session.due() {
-                    Some(at) => Timer::at(at).await,
-                    None => std::future::pending().await,
-                };
-                Ok(Next::Due)
-            }),
+            or(
+                async { Ok(Next::Asked(door.next().await)) },
+                or(
+                    async {
+                        match session.due() {
+                            Some(at) => Timer::at(at).await,
+                            None => std::future::pending().await,
+                        };
+                        Ok(Next::Due)
+                    },
+                    async {
+                        if began.is_some() {
+                            std::future::pending::<()>().await;
+                        }
+                        renewed.as_mut().await;
+                        Ok(Next::Renewed)
+                    },
+                ),
+            ),
         )
         .await;
         match next {
@@ -237,12 +297,14 @@ async fn talk(stream: &Async<UnixStream>, door: &Door<AudioState, Command>) -> S
             Ok(Next::Writable) => {}
             Ok(Next::Asked(ask)) => session.asked(ask),
             Ok(Next::Due) => {}
+            Ok(Next::Renewed) => return "there is a new socket".to_owned(),
             Err(err) => return err.to_string(),
         }
         if let Err(why) = session.go_on(Instant::now()) {
             return why;
         }
         if let Some(state) = session.news() {
+            began.get_or_insert_with(Instant::now);
             door.publish(state).await;
         }
     }
@@ -252,6 +314,20 @@ async fn talk(stream: &Async<UnixStream>, door: &Door<AudioState, Command>) -> S
 mod tests {
     use super::*;
 
+    /// Mutation check: have the pause grow slower, or for ever.
+    #[test]
+    fn a_server_that_turns_us_away_is_soon_left_alone() {
+        let mut pause = Duration::ZERO;
+        let pauses = std::iter::repeat_with(|| {
+            pause = longer(pause);
+            pause.as_secs()
+        });
+        assert_eq!(
+            pauses.take(7).collect::<Vec<_>>(),
+            [1, 4, 16, 64, 256, 300, 300]
+        );
+    }
+
     #[test]
     fn a_watch_tells_of_a_socket_in_a_directory_that_is_not_there_yet() {
         let dir = tempfile::tempdir().unwrap();
@@ -259,10 +335,10 @@ mod tests {
         let told = |watch: &Watch| {
             async_io::block_on(within(Duration::from_secs(5), watch.change())).is_some()
         };
-        let watch = Watch::above([path.as_path()]);
+        let watch = Watch::of(&path, None);
         std::fs::create_dir(dir.path().join("pulse")).unwrap();
         assert!(told(&watch));
-        let watch = Watch::above([path.as_path()]);
+        let watch = Watch::of(&path, None);
         assert_eq!(identity(&path), None);
         let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
         assert!(told(&watch));
@@ -271,5 +347,28 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let _another = std::os::unix::net::UnixListener::bind(&path).unwrap();
         assert_ne!(identity(&path), first);
+    }
+
+    /// Mutation check: watch the directory of PipeWire's own socket, or not that one.
+    #[test]
+    fn a_watch_tells_of_a_socket_that_goes_and_not_of_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, core) = (dir.path().join("pulse/native"), dir.path().join("core"));
+        std::fs::create_dir(dir.path().join("pulse")).unwrap();
+        let told = |watch: &Watch, within_ms| {
+            let limit = Duration::from_millis(within_ms);
+            async_io::block_on(within(limit, watch.change())).is_some()
+        };
+        let listener = std::os::unix::net::UnixListener::bind(&core).unwrap();
+        let watch = Watch::of(&path, Some(&core));
+        std::fs::write(dir.path().join("neighbour"), "").unwrap();
+        assert!(!told(&watch, 200));
+        // Its server has it open still.
+        std::fs::remove_file(&core).unwrap();
+        assert!(told(&watch, 5000));
+        drop(listener);
+        let watch = Watch::of(&path, Some(&core));
+        let _listener = std::os::unix::net::UnixListener::bind(&core).unwrap();
+        assert!(told(&watch, 5000));
     }
 }

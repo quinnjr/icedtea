@@ -95,9 +95,14 @@ codec, and nothing that came later is needed.
 - The server's events only say that something changed. Then the lists that changed
   are asked for, in one round at a time with a pause after each.
 - It never starts a server. Where systemd holds the socket, to connect wakes it, as
-  for every program that plays a sound. Lost: tried again at once by a new socket
-  (inotify), otherwise with pauses that double up to 5 min. If PipeWire runs without
-  `pipewire-pulse`, the log names the package, once.
+  for every program that plays a sound. If PipeWire runs without `pipewire-pulse`, the
+  log names the package, once.
+- Lost, it is tried again after 1 s, and at once when there is a new socket
+  (inotify). In between nothing wakes us: a socket at which nobody listens is not tried
+  again, as whoever comes to listen makes a new one; and where the server says
+  nothing, because systemd holds the socket of one that is stopped, we stay in the
+  queue until it does. Only a server that turns us away is asked again, after pauses that
+  grow fourfold up to 5 min.
 - Volume is in percent of the protocol's 100 %, by the loudest channel, as
   `pavucontrol`, GNOME and KDE show it. The balance stays. The cap is **150 %**, as
   in GNOME and KDE. Mute is apart from it, so nothing jumps.

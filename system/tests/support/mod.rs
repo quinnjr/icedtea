@@ -96,6 +96,27 @@ impl World {
         std::fs::read_to_string(self.runtime.path().join("log")).unwrap()
     }
 
+    /// Wait until the daemon sleeps, and see that it does so for that long, whatever
+    /// `happens` ten times a second. It has a second thread that takes a moment to
+    /// settle after each wake-up.
+    pub fn is_quiet(&mut self, long: Duration, mut happens: impl FnMut()) {
+        let process = self.daemon().id();
+        let mut watch = |long: Duration| {
+            let (began, before) = (Instant::now(), sleeps(process));
+            while began.elapsed() < long {
+                std::thread::sleep(Duration::from_millis(100));
+                happens();
+                let woke = sleeps(process) - before;
+                if woke > 0 {
+                    return Err((began.elapsed(), woke));
+                }
+            }
+            Ok(())
+        };
+        wait("it to sleep", || watch(Duration::from_millis(900)).ok());
+        assert_eq!(watch(long), Ok(()), "it woke");
+    }
+
     pub fn daemon(&mut self) -> &mut Child {
         self.daemon.as_mut().unwrap()
     }
@@ -113,6 +134,20 @@ impl Drop for World {
             let _ = daemon.wait();
         }
     }
+}
+
+/// How often the threads of a process have gone to sleep.
+pub fn sleeps(process: u32) -> u64 {
+    let threads = std::fs::read_dir(format!("/proc/{process}/task")).unwrap();
+    threads
+        .filter_map(|thread| {
+            let status = std::fs::read_to_string(thread.ok()?.path().join("status")).ok()?;
+            let sleeps = status
+                .lines()
+                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
+            sleeps?.trim().parse::<u64>().ok()
+        })
+        .sum()
 }
 
 pub fn connect(address: &str) -> Connection {
