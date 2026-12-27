@@ -207,11 +207,24 @@ impl Login {
                 .name("org.freedesktop.login1"),
         )
         .expect("a fake logind");
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Whether the desktop's own locker works depends on where this runs.
+        let store = icedtea_registry::Store::open(
+            &dir.path().join("registry.redb"),
+            icedtea_registry_schema::schema(),
+        );
+        store
+            .expect("a store")
+            .set(
+                icedtea_registry_schema::power::LOCKER_COMMAND,
+                &icedtea_registry::Value::Null,
+            )
+            .expect("no locker");
         Some(Self {
             bus,
             conn,
             inhibited,
-            dir: tempfile::tempdir().expect("tempdir"),
+            dir,
         })
     }
 
@@ -660,7 +673,7 @@ fn that_there_is_no_locker_is_told_once() {
     let lock = lock.arg("lock").stderr(Stdio::piped()).output();
     let lock = lock.expect("run it");
     assert_eq!(lock.status.code(), Some(1));
-    let text = "Run “registry set /org/icedtea/power/locker_command";
+    let text = "Run “registry unset /org/icedtea/power/locker_command";
     let answer = String::from_utf8_lossy(&lock.stderr);
     assert!(answer.contains(text), "{answer}");
     let texts = told.1.lock().expect("lock").clone();
@@ -1138,7 +1151,7 @@ fn a_damaged_lock_setting_does_not_switch_the_lock_off() {
         (
             power::LOCKER_COMMAND,
             "This computer is not locked",
-            "then set the lock command again. It is damaged",
+            "or set another. It is damaged",
             "the locker_command is damaged",
         ),
         (

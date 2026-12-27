@@ -208,6 +208,11 @@ impl LockerChild for Locker {
         })
     }
 
+    /// The thread that waits for it runs once it has.
+    fn end(&self) -> Box<dyn FnOnce() -> io::Result<()>> {
+        Box::new(|| Ok(()))
+    }
+
     fn has_ended(&self) -> io::Result<bool> {
         Ok(self.0.load(Ordering::Relaxed) >= DONE)
     }
