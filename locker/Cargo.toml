@@ -1,0 +1,48 @@
+[package]
+name = "icedtea-locker"
+description = "The lock screen of the icedtea desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# `alarm`, `close_range`, `getpwuid` and signal actions, which rustix does not have, and the `calloc`
+# that libpam frees.
+libc = "0.2.192"
+icedtea-registry = { path = "../registry" }
+icedtea-registry-schema = { path = "../registry-schema" }
+# To draw text and shapes, without its windows, its bus or its accessibility tree.
+icedtea-ui = { path = "../ui", default-features = false, features = ["fontconfig"] }
+image.workspace = true
+rustix = { version = "1.1.7", features = [
+    "event",
+    "fs",
+    "mm",
+    "net",
+    "param",
+    "process",
+    "thread",
+    "time",
+] }
+skia-rs-safe = { version = "0.4.0", default-features = false, features = ["std", "text"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+xkbcommon.workspace = true
+zeroize = "1.9.2"
+
+[dev-dependencies]
+crossbeam-channel.workspace = true
+icedtea-bus = { path = "../bus" }
+icedtea-compositor = { path = "../compositor" }
+icedtea-contract = { path = "../contract" }
+icedtea-harness = { path = "../harness" }
+# The tests that need the locker as a program are one themselves, which takes a `main` of its own.
+libtest-mimic = "0.8.2"
+tempfile = "3"
+zbus.workspace = true
+serde.workspace = true
+
+[[test]]
+name = "program"
+harness = false

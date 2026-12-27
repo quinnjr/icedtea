@@ -312,6 +312,29 @@ Layout and behaviour follow the Win10 spec; the look changes:
   Collapsed buttons (when the taskbar is crowded) show the icon alone, with
   the title as tooltip and accessible name; so does a title that is cut. Room
   is counted in text cells, of which a CJK character takes two.
+- **Workspaces:** one button after Start, with four panes
+  (`icedtea-workspaces`, shipped like the logo) and the name of the workspace
+  that is shown, cut at 14 cells; whole in the tooltip and in the accessible
+  name "Workspaces, <name> is active". It opens a popup with a tile for each
+  workspace, in order: a miniature of the screens with the windows where they
+  are, as stacked, each with its app's icon; the minimised ones are small
+  icons beside the name. A click, Enter or the digits 1 to 9 go to a
+  workspace and close it; the arrows move among the tiles. One workspace spans
+  all outputs, so each miniature has all of them. The windows' places are part
+  of the state that the shell has; only the outputs and the stacking order are
+  asked for (`ScreenLayout`, contract version 15), as it opens and, while it is open, at
+  most every 50 ms after a change, of the outputs too (`ScreensChanged`). The tiles follow
+  what changed in that time at once. It opens after 100 ms without an answer, with icons
+  alone. Its size follows the number of workspaces. Clicked before the shell knows of any,
+  it opens once it does; the button has its icon alone until then. A digit typed within
+  about 50 ms of the click still goes to the window that has the keyboard, as the popup has
+  yet to get it.
+- **Focus ring:** only a surface that has the keyboard shows one. An arrow with nowhere to
+  go leaves it.
+- **What is open:** its button is lit (`#bar button.active`): Start, the
+  workspaces or the clipboard, one at a time. The menu goes once a popup that
+  was clicked is there, or has failed to open. The indicators that are on are lit
+  too.
 - **Clipboard:** `edit-paste-symbolic` in place of `clip`, which it says where
   the theme has no such icon.
 - **Tooltips** are drawn by `icedtea-ui`: any widget's `.tooltip()` shows

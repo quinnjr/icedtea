@@ -54,6 +54,9 @@ pub enum Cmd<Msg> {
     },
     /// Dismiss a popup this app opened.
     ClosePopup(PopupKey),
+    /// Have a popup this app opened be of another size, by the rules that placed
+    /// it. It is so once the compositor agrees.
+    ResizePopup(PopupKey, (u32, u32)),
     /// Move the focus.
     Focus(Node),
     /// Move the focus to the widget with this id, in an open popup or in the
@@ -126,6 +129,9 @@ impl<Msg> std::fmt::Debug for Cmd<Msg> {
                 .field("positioner", positioner)
                 .finish_non_exhaustive(),
             Cmd::ClosePopup(key) => f.debug_tuple("ClosePopup").field(key).finish(),
+            Cmd::ResizePopup(key, size) => {
+                f.debug_tuple("ResizePopup").field(key).field(size).finish()
+            }
             Cmd::Focus(node) => write!(f, "Focus({})", node.name()),
             Cmd::FocusId(id) => f.debug_tuple("FocusId").field(id).finish(),
             Cmd::SetTitle(title) => f.debug_tuple("SetTitle").field(title).finish(),
