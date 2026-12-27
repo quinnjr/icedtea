@@ -84,6 +84,9 @@ install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-wait /usr/local/
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-user-dirs /usr/local/bin/icedtea-user-dirs
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-session-start /usr/local/bin/icedtea-session-start
 
+# How the lock screen checks the password. Without this file the desktop does not lock.
+install -m 0644 /home/vagrant/icedtea-wm/locker/pam/arch /etc/pam.d/icedtea-locker
+
 # The wallpapers, where data is looked for (XDG_DATA_DIRS); a package puts them there as well. The
 # one picture of an earlier provisioning goes.
 install -d -m 0755 /usr/share/icedtea/wallpapers

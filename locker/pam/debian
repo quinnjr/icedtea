@@ -1,0 +1,4 @@
+#%PAM-1.0
+# The lock screen of icedtea. It goes to /etc/pam.d/icedtea-locker.
+@include common-auth
+@include common-account
