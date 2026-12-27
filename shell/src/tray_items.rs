@@ -85,6 +85,8 @@ pub enum ItemUpdate {
     /// What came of a click ([`Order::Activate`]). Without the second its program refused it: some
     /// have nothing but a menu, and don't say so before.
     Activated(String, bool),
+    /// Its menu was asked for, and it did not say what is in that.
+    NoMenu(String),
     /// None of them is there any more.
     Gone,
 }
@@ -954,7 +956,12 @@ async fn carry_out(
                     .flatten(),
                 None => None,
             };
-            return Event::Done(Some(ItemUpdate::Menu(name, entries.unwrap_or_default())));
+            return Event::Done(match entries {
+                Some(entries) => Some(ItemUpdate::Menu(name, entries)),
+                None if unfolded == 0 => Some(ItemUpdate::NoMenu(name)),
+                // What is known of it stays.
+                None => None,
+            });
         }
         (Order::Press(id), Some(menu)) => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

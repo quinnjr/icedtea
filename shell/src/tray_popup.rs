@@ -32,6 +32,8 @@ use crate::tray_view::{PUT_BEHIND, TrayMsg, Wrap};
 const WIDTH: i32 = 348;
 const AROUND: i32 = 17;
 const INNER: i32 = WIDTH - 2 * AROUND;
+/// How wide each of two buttons is that share a row, within its padding.
+const HALF: i32 = (INNER - 12) / 2 - 34;
 /// The highest. What is more is scrolled to.
 const MOST: i32 = 560;
 const ROW: i32 = 44;
@@ -58,6 +60,8 @@ const SSID: &str = "tray_ssid";
 pub const FIRST: &str = "tray_first";
 /// The first of what else can be done with a row.
 const MORE: &str = "tray_more_of_row";
+/// Leaves what is in use as it is.
+const KEEP: &str = "tray_keep";
 
 /// What there is while the pop-up of an icon is open, and goes with it.
 #[derive(Clone, Debug, Default)]
@@ -68,6 +72,8 @@ pub struct Open {
     unfolded: Option<String>,
     /// It was unfolded for what else can be done with it: to forget it.
     is_menu: bool,
+    /// It is in use, so the user is asked whether to forget it.
+    is_asked: bool,
     /// The saved network whose password was wrong: it asks for another one.
     refused: Option<String>,
     /// The name of a network that does not tell it.
@@ -93,6 +99,8 @@ pub enum PopupMsg {
     Unfold(String),
     /// Show what else can be done with this row, or no more.
     More(String),
+    /// Ask whether to forget what this row is for.
+    Ask(String),
     Passphrase(Secret),
     Ssid(String),
     /// Join the network of this row, with what was typed.
@@ -143,7 +151,8 @@ pub fn news(
     if let SystemUpdate::Done(row, _) = &update
         && let Some(task) = tray.next.remove(row)
     {
-        // The user wants something else by now, and the row is busy until that is done.
+        // The user wants something else by now, and the row is busy until that is done. If the
+        // last choice failed that is not said: it is no longer wanted.
         commands.run(row, task);
         return None;
     }
@@ -167,6 +176,12 @@ pub fn news(
         SystemUpdate::Item(ItemUpdate::Menu(name, menu)) => {
             if tray.open.name.as_ref() == Some(name) {
                 tray.open.menu = Some(menu.clone());
+            }
+        }
+        SystemUpdate::Item(ItemUpdate::NoMenu(name)) => {
+            if tray.open.name.as_ref() == Some(name) && tray.open.menu.is_none() {
+                tray.open.menu = Some(Vec::new());
+                tray.open.problem = Some((name.clone(), "Its menu does not come."));
             }
         }
         SystemUpdate::Done(row, outcome) => {
@@ -270,6 +285,7 @@ fn sentence(row: &str, err: Option<SystemError>) -> &'static str {
 fn fold(open: &mut Open) {
     open.unfolded = None;
     open.is_menu = false;
+    open.is_asked = false;
     open.ssid = String::new();
     open.passphrase = Secret::default();
     open.entry = open.entry.wrapping_add(1);
@@ -288,7 +304,9 @@ pub fn update(
         }
         PopupMsg::Unfold(row) => {
             let is_shown = tray.open.unfolded.as_ref() == Some(&row);
-            let is_other = !is_shown || (tray.open.is_menu && asks_passphrase(tray, &row));
+            let is_used = network_of(tray, &row).is_some_and(|it| it.link != Link::Off);
+            let has_own = is_used || asks_passphrase(tray, &row);
+            let is_other = !is_shown || (tray.open.is_menu && has_own);
             fold(&mut tray.open);
             tray.open.problem = None;
             if is_other {
@@ -308,6 +326,12 @@ pub fn update(
             if is_other {
                 (tray.open.unfolded, tray.open.is_menu) = (Some(row), true);
                 return Some(MORE);
+            }
+        }
+        PopupMsg::Ask(row) => {
+            if tray.open.is_menu && tray.open.unfolded.as_ref() == Some(&row) {
+                tray.open.is_asked = true;
+                return Some(KEEP);
             }
         }
         PopupMsg::Passphrase(passphrase) => tray.open.passphrase = passphrase,
@@ -655,6 +679,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             .on_click((self.wrap)(TrayMsg::Move(name.to_string(), to)));
         self.add(put, ENTRY);
         let has_menu = self.tray.items.get(name).is_some_and(|item| item.has_menu);
+        self.problem(name);
         match &self.tray.open.menu {
             Some(entries) if !entries.is_empty() => {
                 self.line();
@@ -709,15 +734,34 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
         }
     }
 
-    /// Buttons below a row: what is done, by which words.
-    fn below(&mut self, id: &str, does: Vec<(&str, Task)>) {
-        let buttons = does.into_iter().enumerate().map(|(at, (words, task))| {
-            let does = self.msg(PopupMsg::Do(id.to_string(), task));
-            let button = button(words).hexpand(true).on_click(does);
-            if at == 0 { button.id(MORE) } else { button }
-        });
-        let buttons = row(buttons.collect::<Vec<_>>());
-        self.add(buttons, ROW);
+    /// The button below a row: what it does, by which words.
+    fn below(&mut self, words: &str, does: PopupMsg) {
+        let button = button(words).id(MORE).hexpand(true);
+        self.add(row([button.on_click(self.msg(does))]), ROW);
+    }
+
+    /// To forget what this row is for. One in use is asked about first, as a slip would cost it.
+    fn forget(&mut self, id: &str, words: &str, does: Task, question: Option<&str>) {
+        let does = PopupMsg::Do(id.to_string(), does);
+        let Some(question) = question else {
+            self.below(words, does);
+            return;
+        };
+        // What keeps it comes where this one was, so a double click forgets nothing.
+        if !self.tray.open.is_asked {
+            let ask = self.msg(PopupMsg::Ask(id.to_string()));
+            let ask = button(words).id(MORE).on_click(ask);
+            let rest = box_(Orientation::Horizontal, Vec::new()).hexpand(true);
+            self.add(row([ask.width_request(HALF), rest]), ROW);
+            return;
+        }
+        let question = label(question).id("tray_sure").wrap(true).xalign(0.0);
+        self.add(row([question.hexpand(true)]), 44);
+        let yes = button(words).id(MORE).on_click(self.msg(does));
+        let keep = self.msg(PopupMsg::More(id.to_string()));
+        let keep = button("Keep").id(KEEP).on_click(keep);
+        let both = [keep, yes].map(|button| button.width_request(HALF));
+        self.add(row(both), ROW);
     }
 
     fn network(&mut self) {
@@ -893,12 +937,19 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
         if !is_unfolded || self.tray.busy.contains(&id) {
             return;
         }
-        let forget = ("Forget", Task::Forget(network.uuid.clone()));
-        if network.link != Link::Off {
-            let leave = ("Disconnect", Task::Deactivate(network.uuid.clone()));
-            self.below(&id, vec![leave, forget]);
-        } else if self.tray.open.is_menu && is_saved {
-            self.below(&id, vec![forget]);
+        if self.tray.open.is_menu && is_saved {
+            let name = clamp_label(&network.name);
+            let question = if is_open {
+                format!("Forget {name}? It is in use now.")
+            } else {
+                format!("Forget {name}? It needs its password again.")
+            };
+            let question = (network.link != Link::Off).then_some(question.as_str());
+            let forget = Task::Forget(network.uuid.clone());
+            self.forget(&id, "Forget", forget, question);
+        } else if network.link != Link::Off {
+            let leave = Task::Deactivate(network.uuid.clone());
+            self.below("Disconnect", PopupMsg::Do(id, leave));
         } else if asks_passphrase(self.tray, &id) {
             let length = self.tray.open.passphrase.expose().len();
             self.passphrase_field(PopupMsg::Join(id), length >= MIN_PASSPHRASE);
@@ -1156,7 +1207,11 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
         let does = PopupMsg::Do(id.clone(), task);
         self.choice_with(&id, content, Some(does), device.paired);
         if self.tray.open.unfolded.as_ref() == Some(&id) && !is_busy {
-            self.below(&id, vec![("Remove", Task::Remove(device.address.clone()))]);
+            let name = clamp_label(name);
+            let question = format!("Remove {name}? It has to be paired again.");
+            let question = device.connected.then_some(question.as_str());
+            let remove = Task::Remove(device.address.clone());
+            self.forget(&id, "Remove", remove, question);
         }
         if let Some(question) = question {
             self.question(question);
@@ -1181,7 +1236,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
                 format!("{} ({address})", question.name)
             };
             let who = label(&who).id("tray_who_asks").wrap(true).xalign(0.0);
-            self.add(who.valign(Align::Center), 40);
+            self.add(row([who.hexpand(true)]), 40);
         }
         let (words, yes) = match question.kind {
             PairingKind::Compare => (
@@ -1558,6 +1613,48 @@ pub(crate) mod tests {
         );
         news(&mut tray, SystemUpdate::Audio(laptop().audio), &told);
         assert!(tray.open.unfolded.is_none(), "there is no such device");
+    }
+
+    /// A click on the network in use is for leaving it, and the right button for forgetting it.
+    /// Mutation checks: close what the other has opened; ask at once; go on asking.
+    #[test]
+    fn what_is_in_use_is_left_or_forgotten() {
+        let (mut tray, told, row) = secured();
+        let network = tray.system.network.networks.last_mut().unwrap();
+        (network.uuid, network.link) = ("9".into(), Link::On);
+        let is = |tray: &Tray| {
+            let open = &tray.open;
+            (open.unfolded.is_some(), open.is_menu, open.is_asked)
+        };
+        let more = || PopupMsg::More(row.clone());
+        let ask = || PopupMsg::Ask(row.clone());
+        update(&mut tray, PopupMsg::Unfold(row.clone()), &told);
+        assert_eq!(update(&mut tray, ask(), &told), None);
+        assert_eq!(is(&tray), (true, false, false));
+        assert_eq!(update(&mut tray, more(), &told), Some(MORE));
+        assert_eq!(is(&tray), (true, true, false));
+        assert_eq!(update(&mut tray, ask(), &told), Some(KEEP));
+        assert_eq!(is(&tray), (true, true, true));
+        update(&mut tray, PopupMsg::Unfold(row.clone()), &told);
+        assert_eq!(is(&tray), (true, false, false));
+        for msg in [more(), ask(), more()] {
+            update(&mut tray, msg, &told);
+        }
+        assert_eq!(is(&tray), (false, false, false), "it is kept");
+        assert!(told.all().is_empty());
+    }
+
+    /// Mutation checks: wait for ever; drop the menu that is there.
+    #[test]
+    fn a_menu_that_does_not_come_is_told_of() {
+        let (mut tray, told) = tray();
+        let none = || SystemUpdate::Item(ItemUpdate::NoMenu("app:mail".into()));
+        news(&mut tray, none(), &told);
+        assert!(tray.open.problem.is_none(), "it is not open");
+        tray.open.name = Some("app:mail".into());
+        news(&mut tray, none(), &told);
+        assert!(tray.open.problem.is_some());
+        assert_eq!(tray.open.menu, Some(Vec::new()));
     }
 
     /// Mutation checks: name nobody; name each.

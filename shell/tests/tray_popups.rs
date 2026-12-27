@@ -21,7 +21,6 @@ use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use support::Panel;
 
 const KEY_1: u32 = 2;
-const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
 
@@ -178,6 +177,19 @@ fn wait_there(panel: &Panel, id: &str) {
     panel.wait_for(&format!("popup {id} "));
 }
 
+/// Where it is once the pop-up has its size: at the bottom of the screen all of it moves with that.
+fn settled(panel: &Panel, id: &str) -> (i32, i32) {
+    let mut at = panel.popup_point(id);
+    loop {
+        std::thread::sleep(Duration::from_millis(400));
+        let now = panel.popup_point(id);
+        if now == at {
+            return at;
+        }
+        at = now;
+    }
+}
+
 /// The wheel over the sound's icon changes the volume by 5 % for each notch, and the middle button
 /// has it off. No pop-up opens.
 #[test]
@@ -238,8 +250,10 @@ fn a_network_is_joined_with_its_password() {
     wait_there(&panel, "tray_passphrase");
 }
 
-/// The right button and the Menu key show what else can be done with a network or a device.
-// Mutation checks: show it for one that is not saved; have the keyboard do nothing.
+/// The right button and the Menu key show what else can be done with a network or a device. One
+/// that is in use is asked about, and stays unless the user says so once more.
+// Mutation checks: show it for one that is not saved; have the keyboard do nothing; do not ask; ask
+// about one that is not in use; have the keyboard on what forgets it.
 #[test]
 fn what_is_known_can_be_forgotten() {
     let mut panel = Panel::spawn(Theme::Dark);
@@ -260,10 +274,27 @@ fn what_is_known_can_be_forgotten() {
     let (x, y) = panel.popup_point("tray_row_0");
     panel.click_button(x, y, BTN_RIGHT);
     wait_there(&panel, "tray_more_of_row");
-    // From the first of the two to the second.
     std::thread::sleep(Duration::from_millis(300));
-    keyboard.key_press(KEY_TAB);
     keyboard.key_press(KEY_ENTER);
+    wait_there(&panel, "tray_keep");
+    std::thread::sleep(Duration::from_millis(300));
+    keyboard.key_press(KEY_ENTER);
+    let is_there = |id: &str| panel.popup_report().iter().any(|line| line.contains(id));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while is_there("tray_keep") || is_there("tray_more_of_row") {
+        assert!(std::time::Instant::now() < deadline, "it still asks");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(told(&panel).is_empty(), "it is kept");
+    panel.click_button(x, y, BTN_RIGHT);
+    wait_there(&panel, "tray_more_of_row");
+    let (x, y) = panel.popup_point("tray_more_of_row");
+    panel.click(x, y);
+    wait_there(&panel, "tray_sure");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(panel.popup_point("tray_keep").0, x, "for a double click");
+    let (x, y) = panel.popup_point("tray_more_of_row");
+    panel.click(x, y);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let task = loop {
         assert!(std::time::Instant::now() < deadline, "nothing is forgotten");
@@ -411,13 +442,20 @@ fn the_pop_ups_in_pictures() {
                 let (x, y) = panel.point("tray_more");
                 panel.click(x, y + below);
                 wait_there(&panel, "tray_icon_bluetooth");
-                let (x, y) = panel.popup_point("tray_icon_bluetooth");
+                let (x, y) = settled(&panel, "tray_icon_bluetooth");
                 panel.click(x, y + below);
                 wait_there(&panel, "tray_row_2");
-                let (x, y) = panel.popup_point("tray_row_1");
+                let (x, y) = settled(&panel, "tray_row_1");
                 panel.click_button(x, y + below, BTN_RIGHT);
                 wait_there(&panel, "tray_more_of_row");
                 shot(&mut panel, format!("remove-{mode}"));
+                let (x, y) = settled(&panel, "tray_row_0");
+                panel.click_button(x, y + below, BTN_RIGHT);
+                std::thread::sleep(Duration::from_millis(300));
+                let (x, y) = settled(&panel, "tray_more_of_row");
+                panel.click(x, y + below);
+                wait_there(&panel, "tray_sure");
+                shot(&mut panel, format!("remove-sure-{mode}"));
                 tell(
                     &panel,
                     SystemUpdate::Question(PairingRequest {
@@ -433,17 +471,22 @@ fn the_pop_ups_in_pictures() {
                 open(&mut panel, name, below);
             }
             if name == "network" {
-                let (x, y) = panel.popup_point("tray_row_1");
+                let (x, y) = settled(&panel, "tray_row_1");
                 panel.click_button(x, y + below, BTN_LEFT);
                 wait_there(&panel, "tray_passphrase");
             }
             shot(&mut panel, format!("{name}-{mode}"));
             if name == "network" {
-                let (x, y) = panel.popup_point("tray_row_0");
+                let (x, y) = settled(&panel, "tray_row_0");
                 panel.click_button(x, y + below, BTN_RIGHT);
                 wait_there(&panel, "tray_more_of_row");
                 shot(&mut panel, format!("forget-{mode}"));
-                let (x, y) = panel.popup_point("tray_row_4");
+                let (x, y) = settled(&panel, "tray_more_of_row");
+                panel.click(x, y + below);
+                wait_there(&panel, "tray_sure");
+                shot(&mut panel, format!("forget-sure-{mode}"));
+                std::thread::sleep(Duration::from_millis(300));
+                let (x, y) = settled(&panel, "tray_row_4");
                 panel.click_button(x, y + below, BTN_LEFT);
                 wait_there(&panel, "tray_ssid");
                 shot(&mut panel, format!("hidden-{mode}"));

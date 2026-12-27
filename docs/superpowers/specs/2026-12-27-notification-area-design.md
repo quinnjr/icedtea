@@ -78,7 +78,8 @@ title, a switch where there is one, and the rows of the mock-up.
   If the service is not there, so are none of its icons. One that does not say how things are
   within 5 seconds takes its icon with it, until it does.
 - The right button, or the Menu key, on a saved network has "Forget" below it, and on a paired
-  device "Remove". A network that is connected has "Forget" beside "Disconnect".
+  device "Remove". One that is in use is asked about first, in its place, and "Keep" has the
+  keyboard then, and is where the first button was, so that a double click forgets nothing. A click on a network that is connected has "Disconnect" alone.
 - "Other network…" is the last row, for one that hides its name: that, and a password if it has one.
 - A saved network whose password is wrong asks for another one. What is saved is replaced once
   the new one has worked.
@@ -136,9 +137,12 @@ A later set of commits: the shell is the watcher and host of `StatusNotifierItem
 - A click lets the program come to the front. The shell tells the compositor its process
   (`TrayActivated`, heard from the shell alone) and gives it a token of `xdg-activation`. A window of
   that process gets the keyboard if it asks with a token that names no window: once, within 5
-  seconds, before the next press, never while locked. A program in a sandbox, or one whose window is
-  of another process than its icon, only gets marked as wanting attention, as before. One that shows
-  a hidden window again needs none of this: that has the keyboard as any new window.
+  seconds, before the next key or press, never while locked. A program in a sandbox, or one whose
+  window is of another process than its icon, only gets marked as wanting attention, as before. So
+  does a window of X11, whose way to ask has no such token: it never comes to the front for a click.
+  One that shows a hidden window again needs none of this: that has the keyboard as any new window.
+- What is pressed after the click, but before the compositor has heard of it, does not count: the
+  shell does not have the time of the click at hand. That is a few milliseconds.
 
 Icon names are looked up in the theme; a path or a theme directory that a program names is not
 read. The same rules of placing apply.

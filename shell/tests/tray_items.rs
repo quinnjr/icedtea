@@ -5,7 +5,7 @@
 mod private_bus;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -79,8 +79,10 @@ impl Icon {
     async fn new_title(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
-/// What is in its first menu comes with that being unfolded.
-struct Menu(std::sync::mpsc::Sender<String>, AtomicBool);
+/// What is in its first menu comes with that being unfolded. It says nothing more once `BREAKS` is.
+struct Menu(std::sync::mpsc::Sender<String>, AtomicI32);
+
+const BREAKS: i32 = 77;
 
 type Layout = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
@@ -97,17 +99,28 @@ fn line(id: i32, properties: &[(&str, Variant<'_>)], children: Vec<OwnedVariant>
 #[zbus::interface(name = "com.canonical.dbusmenu")]
 impl Menu {
     fn about_to_show(&self, id: i32) -> bool {
-        self.1.store(id == 3, Ordering::SeqCst);
+        if self.1.load(Ordering::SeqCst) != BREAKS {
+            self.1.store(id, Ordering::SeqCst);
+        }
         false
     }
 
-    fn get_layout(&self, _parent: i32, _depth: i32, _names: Vec<String>) -> (u32, Layout) {
+    fn get_layout(
+        &self,
+        _parent: i32,
+        _depth: i32,
+        _names: Vec<String>,
+    ) -> zbus::fdo::Result<(u32, Layout)> {
+        let unfolded = self.1.load(Ordering::SeqCst);
+        if unfolded == BREAKS {
+            return Err(zbus::fdo::Error::Failed("no".into()));
+        }
         let hidden = line(
             9,
             &[("label", "No".into()), ("visible", false.into())],
             vec![],
         );
-        let label = if self.1.load(Ordering::SeqCst) {
+        let label = if unfolded == 3 {
             "Below, unfolded"
         } else {
             "Below"
@@ -138,7 +151,7 @@ impl Menu {
             ),
         ];
         children.extend(many);
-        (1, (0, HashMap::new(), children))
+        Ok((1, (0, HashMap::new(), children)))
     }
 
     fn event(&self, id: i32, what: &str, _data: Variant<'_>, _time: u32) {
@@ -177,7 +190,7 @@ impl Stage {
     fn program(&self, icons: Vec<Icon>) -> Connection {
         let heard = icons[0].heard.clone();
         let mut builder = zbus::connection::Builder::address(self.address.as_str())
-            .serve_at("/Menu", Menu(heard, AtomicBool::new(false)));
+            .serve_at("/Menu", Menu(heard, AtomicI32::new(0)));
         let count = icons.len();
         for (at, icon) in icons.into_iter().enumerate() {
             builder = builder.serve_at(format!("/Item{at}"), icon);
@@ -306,7 +319,7 @@ fn an_icon_lives_as_long_as_its_program() {
 }
 
 /// The menu is what the program says, held to its limits.
-// Mutation checks: count no entries; show what is hidden.
+// Mutation checks: count no entries; show what is hidden; have an empty one without an answer.
 #[test]
 fn a_menu_is_read_when_it_is_asked_for() {
     let Some(stage) = Stage::new() else {
@@ -345,6 +358,12 @@ fn a_menu_is_read_when_it_is_asked_for() {
     };
     let below = vec![entry(4, "Below, unfolded", true, EntryKind::Plain)];
     assert_eq!(entries[2].kind, EntryKind::Menu(below));
+
+    // Without an answer what is known stays, or there is none.
+    stage.items.order("app:mail", Order::Unfold(BREAKS));
+    stage.nothing_comes();
+    stage.items.order("app:mail", Order::OpenMenu);
+    assert_eq!(stage.next(), ItemUpdate::NoMenu("app:mail".into()));
 }
 
 /// A program that has only a menu says so to a click; one that hangs has it.

@@ -262,7 +262,7 @@ impl Tray {
                 }
             }
             // It is for the pop-up that asked.
-            ItemUpdate::Menu(..) | ItemUpdate::Activated(..) => {}
+            ItemUpdate::Menu(..) | ItemUpdate::NoMenu(_) | ItemUpdate::Activated(..) => {}
         }
     }
 
