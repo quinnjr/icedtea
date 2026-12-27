@@ -3609,7 +3609,37 @@ impl TestClient {
         Self::map_with(socket, app_id, title, Bar::Ours, delta, |_, _| {})
     }
 
+    /// Have a toplevel configured, and leave it at that until [`TestClient::map`].
+    pub fn open_toplevel(socket: &str, app_id: &str, title: &str) -> TestClient {
+        Self::open_with(socket, app_id, title, Bar::Ours, (0, 0), |_, _| {})
+    }
+
+    /// Draw a toplevel that is configured for the first time.
+    pub fn map(&mut self) {
+        let (w, h) = self.mapped_size;
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, w, h);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+        self.queue
+            .roundtrip(&mut self.state)
+            .expect("map roundtrip");
+    }
+
     fn map_with(
+        socket: &str,
+        app_id: &str,
+        title: &str,
+        bar: Bar,
+        delta: (i32, i32),
+        pre_map: impl FnOnce(&mut ClientState, &QueueHandle<ClientState>),
+    ) -> TestClient {
+        let mut client = Self::open_with(socket, app_id, title, bar, delta, pre_map);
+        client.map();
+        client
+    }
+
+    fn open_with(
         socket: &str,
         app_id: &str,
         title: &str,
@@ -3641,12 +3671,6 @@ impl TestClient {
             xdg_surface.set_window_geometry(shadow, shadow, w, h);
         }
         let (shm_file, pool, buffer) = create_shm_buffer(&shm, &qh, w, h);
-
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, w, h);
-        surface.commit();
-        conn.flush().expect("flush");
-        queue.roundtrip(&mut state).expect("map roundtrip");
 
         TestClient {
             decoration,

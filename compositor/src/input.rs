@@ -275,6 +275,15 @@ impl AltTabMachine {
         self.active
     }
 
+    /// Go on without `gone`, from where `focused` is. Returns whether it was one of them.
+    pub fn leave_out(&mut self, gone: WindowId, focused: Option<WindowId>) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|id| *id != gone);
+        let at = self.entries.iter().position(|id| Some(*id) == focused);
+        self.index = at.unwrap_or(self.index.min(self.entries.len().saturating_sub(1)));
+        self.entries.len() != before
+    }
+
     pub fn index(&self) -> usize {
         self.index
     }

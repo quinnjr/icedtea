@@ -1775,6 +1775,35 @@ mod tests {
         assert_eq!(row(&m), is);
     }
 
+    /// A window that its app hides, and shows again by the same id, is told of as closed and
+    /// opened. Its pin is in its place meanwhile, and without a pin it is the last one again.
+    // Mutation check: leave a closed window in the list.
+    #[test]
+    fn a_window_that_hides_has_no_button_until_it_is_back() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = vec!["foot".into()];
+        let of = |id: u32, app: &str| WindowInfo {
+            app_id: app.into(),
+            ..win(id, "A title")
+        };
+        let row = |m: &PanelModel| -> Vec<String> {
+            let buttons = windows(m).children;
+            let ids = buttons.iter().map(|b| b.props.str(PropName::Id));
+            ids.map(|id| id.unwrap_or("").to_owned()).collect()
+        };
+        let mut tell = |update: CompositorUpdate| m.taskbar.apply(update);
+        for window in [of(1, "foot"), of(2, "gimp"), of(3, "gimp")] {
+            tell(CompositorUpdate::Opened(window));
+        }
+        tell(CompositorUpdate::Closed(1));
+        tell(CompositorUpdate::Closed(2));
+        assert_eq!(row(&m), ["pinned_foot", "window_3"]);
+        for window in [of(2, "gimp"), of(1, "foot")] {
+            m.taskbar.apply(CompositorUpdate::Opened(window));
+        }
+        assert_eq!(row(&m), ["window_1", "window_3", "window_2"]);
+    }
+
     /// A pin leaves the row when its app opens a window, perhaps mid-click.
     #[test]
     fn a_pinned_button_keeps_its_identity_when_another_leaves() {
