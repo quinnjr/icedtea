@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use skia_rs_safe::codec::Image;
 
 use super::IconFormat;
+use super::chosen;
 use super::drawn::{self, Icon, Listener, Look, Size};
 use super::entry::AppIcon;
 use super::helper::Piece;
@@ -106,13 +107,22 @@ pub struct IconListing {
     /// Every dir an icon could be added to or removed from, and the file that
     /// has the theme's name, each as it was.
     watched: Vec<(PathBuf, Option<u64>)>,
+    /// How often another theme had been [chosen](crate::choose_theme), if this
+    /// is of the one that is.
+    chosen: Option<u64>,
 }
 
 impl IconListing {
     /// Whether icons were added or removed since, or another theme chosen.
     #[must_use]
     pub fn is_stale(&self) -> bool {
-        self.watched.iter().any(|(path, was)| stamp(path) != *was)
+        self.is_replaced() || self.watched.iter().any(|(path, was)| stamp(path) != *was)
+    }
+
+    /// Whether another theme was [chosen](crate::choose_theme) since, which
+    /// takes no look at the disk.
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.chosen.is_some_and(|times| times != chosen::times())
     }
 }
 
@@ -127,6 +137,8 @@ pub struct IconTheme {
     roots: Vec<PathBuf>,
     // Read through `pixmap_dirs` below, which `lookup::find_pixmap` consumes.
     pixmaps: Vec<PathBuf>,
+    /// The theme that has what this one and its parents do not.
+    backstop: Option<&'static str>,
     chain: Vec<Rc<str>>,
     chain_hash: u64,
     indexes: HashMap<Rc<str>, ThemeIndex>,
@@ -179,6 +191,7 @@ impl IconTheme {
             name,
             roots,
             pixmaps,
+            backstop: None,
             chain: Vec::new(),
             chain_hash: 0,
             indexes: HashMap::new(),
@@ -253,23 +266,44 @@ impl IconTheme {
     fn read_index(&self, theme: &str) -> Option<ThemeIndex> {
         for root in &self.roots {
             let path = root.join(theme).join("index.theme");
-            let Ok(text) = std::fs::read(&path) else {
-                continue;
-            };
             // An index.theme need not be valid UTF-8; a lossy read keeps the
             // ASCII keys intact, which is all the parser looks at.
-            let text = String::from_utf8_lossy(&text);
+            let Some(text) = super::installed::read_text(&path) else {
+                continue;
+            };
             return Some(ThemeIndex::parse(theme, &text));
         }
         None
     }
 
     /// Walk `Inherits=` breadth-first into [`chain`](Self::chain), stopping
-    /// at [`MAX_CHAIN`], never revisiting a theme, and appending `hicolor`.
+    /// at [`MAX_CHAIN`], never revisiting a theme, and appending the backstop
+    /// with its own parents, and `hicolor`.
     fn resolve_chain(&mut self) {
         self.indexes.clear();
         let mut chain: Vec<Rc<str>> = Vec::new();
-        let mut queue: Vec<Rc<str>> = vec![Rc::clone(&self.name)];
+        self.follow(Rc::clone(&self.name), &mut chain);
+        if let Some(backstop) = self.backstop {
+            self.follow(Rc::from(backstop), &mut chain);
+        }
+        if !chain.iter().any(|theme| &**theme == HICOLOR) && chain.len() < MAX_CHAIN {
+            let hicolor: Rc<str> = Rc::from(HICOLOR);
+            if let Some(index) = self.read_index(HICOLOR) {
+                self.indexes.insert(Rc::clone(&hicolor), index);
+            }
+            chain.push(hicolor);
+        }
+        self.chain = chain;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for theme in &self.chain {
+            std::hash::Hash::hash(&**theme, &mut hasher);
+        }
+        self.chain_hash = std::hash::Hasher::finish(&hasher);
+    }
+
+    /// Add `start` to `chain`, and what it inherits from.
+    fn follow(&mut self, start: Rc<str>, chain: &mut Vec<Rc<str>>) {
+        let mut queue: Vec<Rc<str>> = vec![start];
         while let Some(theme) = queue.first().cloned() {
             queue.remove(0);
             if chain.len() >= MAX_CHAIN {
@@ -292,19 +326,6 @@ impl IconTheme {
                 self.indexes.insert(Rc::clone(&theme), index);
             }
         }
-        if !chain.iter().any(|theme| &**theme == HICOLOR) && chain.len() < MAX_CHAIN {
-            let hicolor: Rc<str> = Rc::from(HICOLOR);
-            if let Some(index) = self.read_index(HICOLOR) {
-                self.indexes.insert(Rc::clone(&hicolor), index);
-            }
-            chain.push(hicolor);
-        }
-        self.chain = chain;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for theme in &self.chain {
-            std::hash::Hash::hash(&**theme, &mut hasher);
-        }
-        self.chain_hash = std::hash::Hasher::finish(&hasher);
     }
 
     /// The spec's `FindIcon`: per theme in the chain, try each `Directories`
@@ -327,6 +348,11 @@ impl IconTheme {
     ) -> Option<IconFile> {
         self.find(name, size, scale, symbolic)
             .or_else(|| self.find(super::lookup::MISSING_ICON, size, scale, symbolic))
+    }
+
+    /// The file with the icon `name`, if there is one of its own.
+    pub(crate) fn file_of(&mut self, name: &str, size: u32, scale: u32) -> Option<PathBuf> {
+        self.find(name, size, scale, false).map(|file| file.path)
     }
 
     /// [`lookup`](Self::lookup) without the fallback.
@@ -365,7 +391,8 @@ impl IconTheme {
     pub fn listing(&mut self) -> IconListing {
         if self.helped {
             // As it is now: the user may have chosen another.
-            return IconEnv::from_env().listing();
+            let times = chosen::times();
+            return IconEnv::from_env().listing(times);
         }
         let mut watched = self.roots.clone();
         let mut holders = Vec::new();
@@ -419,7 +446,11 @@ impl IconTheme {
                 Some(path.file_stem()?.to_str()?.into())
             })
             .collect();
-        IconListing { names, watched }
+        IconListing {
+            names,
+            watched,
+            chosen: None,
+        }
     }
 
     /// Empty every memo table.
@@ -909,6 +940,8 @@ pub struct ThemeIndex {
     /// `Directories=` then `ScaledDirectories=`, in declaration order, with
     /// entries that have no group of their own dropped.
     pub dirs: Vec<SubDir>,
+    /// `Hidden=`: it is a part of others, and not for anybody to choose.
+    pub hidden: bool,
 }
 
 /// One `key=value` line, split on the *first* `=` and trimmed.
@@ -1089,6 +1122,7 @@ impl ThemeIndex {
             name: display_name,
             inherits,
             dirs,
+            hidden: get("Hidden").is_some_and(|value| value.eq_ignore_ascii_case("true")),
         }
     }
 }
@@ -1109,7 +1143,24 @@ pub struct IconEnv {
     pub home: Option<String>,
     /// `$XDG_CONFIG_HOME`.
     pub xdg_config_home: Option<String>,
+    /// The theme that was [chosen](crate::choose_theme), which goes before
+    /// that of GTK's file if it is installed.
+    pub chosen: Option<String>,
+    /// `$XCURSOR_PATH`, `:`-separated.
+    pub xcursor_path: Option<String>,
 }
+
+/// Where a program looks for pointers besides the themed roots, if nobody tells it: those of
+/// libXcursor, libwayland-cursor and wlroots together. `~` is what they take for the home.
+const POINTER_DIRS: [&str; 7] = [
+    "~/.icons",
+    "/usr/share/icons",
+    "/usr/share/pixmaps",
+    "~/.cursors",
+    "/usr/share/cursors/xorg-x11",
+    "/usr/X11R6/lib/X11/icons",
+    "~/.local/share/icons",
+];
 
 /// Read `name`, treating an empty value as unset — which is what
 /// `XDG_DATA_DIRS=""` means.
@@ -1118,7 +1169,7 @@ fn env_var(name: &str) -> Option<String> {
 }
 
 impl IconEnv {
-    /// Read the four variables from the process environment.
+    /// Read the variables from the process environment.
     #[must_use]
     pub fn from_env() -> IconEnv {
         IconEnv {
@@ -1126,6 +1177,45 @@ impl IconEnv {
             xdg_data_dirs: env_var("XDG_DATA_DIRS"),
             home: env_var("HOME"),
             xdg_config_home: env_var("XDG_CONFIG_HOME"),
+            chosen: chosen::theme().or_else(|| env_var(chosen::VARIABLE)),
+            xcursor_path: env_var("XCURSOR_PATH"),
+        }
+    }
+
+    /// What `XCURSOR_PATH` has to be for every program to find the pointers that are in the
+    /// [`roots`](Self::roots) as well: the one there is, or else those and [`POINTER_DIRS`].
+    /// `icedtea-wait` says the same to the services.
+    #[must_use]
+    pub fn pointer_path(&self) -> String {
+        if let Some(path) = &self.xcursor_path {
+            return path.clone();
+        }
+        let roots = self.roots().into_iter();
+        let roots = roots.filter_map(|root| root.into_os_string().into_string().ok());
+        let usual = POINTER_DIRS.iter().filter_map(|dir| self.at_home(dir));
+        let usual = usual.filter_map(|dir| dir.into_os_string().into_string().ok());
+        let mut dirs: Vec<String> = Vec::new();
+        for dir in roots.chain(usual) {
+            // One with a colon in it cannot be told of.
+            if !dir.contains(':') && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs.join(":")
+    }
+
+    /// The dirs of the [`pointer_path`](Self::pointer_path).
+    pub(crate) fn pointer_dirs(&self) -> Vec<PathBuf> {
+        let path = self.pointer_path();
+        let dirs = path.split(':').filter(|dir| !dir.is_empty());
+        dirs.filter_map(|dir| self.at_home(dir)).collect()
+    }
+
+    /// `dir` with what a `~` in front stands for.
+    fn at_home(&self, dir: &str) -> Option<PathBuf> {
+        match dir.strip_prefix("~/") {
+            Some(rest) => Some(Path::new(self.home.as_ref()?).join(rest)),
+            None => Some(dir.into()),
         }
     }
 
@@ -1149,7 +1239,7 @@ impl IconEnv {
 
     /// [`IconTheme::listing`] of the theme that is chosen now, which is stale
     /// once another is.
-    fn listing(&self) -> IconListing {
+    fn listing(&self, times: u64) -> IconListing {
         // Before it is read: a change in between then shows.
         let settings = self.settings().map(|file| {
             let was = stamp(&file);
@@ -1157,6 +1247,7 @@ impl IconEnv {
         });
         let mut listing = IconTheme::from_icon_env(self).listing();
         listing.watched.extend(settings);
+        listing.chosen = Some(times);
         listing
     }
 
@@ -1191,8 +1282,15 @@ impl IconEnv {
         vec![PathBuf::from("/usr/share/pixmaps")]
     }
 
-    /// `gtk-icon-theme-name` from `<config>/gtk-4.0/settings.ini`'s
-    /// `[Settings]` group, or `Adwaita`.
+    /// The chosen theme, if it is installed.
+    fn chosen_theme(&self) -> Option<&str> {
+        let name = self.chosen.as_deref()?;
+        let is_there = |root: PathBuf| root.join(name).join("index.theme").is_file();
+        (is_safe_theme_name(name) && self.roots().into_iter().any(is_there)).then_some(name)
+    }
+
+    /// The chosen theme, or else `gtk-icon-theme-name` from
+    /// `<config>/gtk-4.0/settings.ini`'s `[Settings]` group, or `Adwaita`.
     ///
     /// A value that is not a usable directory name is ignored rather than
     /// joined onto a root; [`IconTheme::with_name_roots_and_pixmaps`] would
@@ -1200,6 +1298,9 @@ impl IconEnv {
     /// the setting rather than about the theme.
     #[must_use]
     pub fn theme_name(&self) -> String {
+        if let Some(name) = self.chosen_theme() {
+            return name.to_string();
+        }
         let Some(path) = self.settings() else {
             return DEFAULT_THEME.to_string();
         };
@@ -1226,7 +1327,14 @@ impl IconTheme {
     /// The theme this environment selects, with the spec's roots.
     #[must_use]
     pub fn from_icon_env(env: &IconEnv) -> IconTheme {
-        Self::with_name_roots_and_pixmaps(&env.theme_name(), env.roots(), env.pixmaps())
+        let mut theme =
+            Self::with_name_roots_and_pixmaps(&env.theme_name(), env.roots(), env.pixmaps());
+        // Many themes leave out the symbolic icons that our own programs are made of.
+        if env.chosen.as_deref() == Some(theme.name()) {
+            theme.backstop = Some(DEFAULT_THEME);
+            theme.resolve_chain();
+        }
+        theme
     }
 
     /// The user's theme, drawn by [helpers](super::helper).
@@ -1796,6 +1904,8 @@ Size=16
             xdg_data_dirs: Some("/one:/two".to_string()),
             home: Some("/home/u".to_string()),
             xdg_config_home: None,
+            chosen: None,
+            xcursor_path: None,
         };
         assert_eq!(
             env.roots(),
@@ -1821,6 +1931,8 @@ Size=16
             xdg_data_dirs: None,
             home: Some("/home/u".to_string()),
             xdg_config_home: None,
+            chosen: None,
+            xcursor_path: None,
         };
         assert_eq!(
             env.roots(),
@@ -1876,6 +1988,46 @@ Size=16
         assert_eq!(env.theme_name(), "Adwaita");
     }
 
+    /// The chosen theme goes before that of GTK's file, for as long as it is installed. What it
+    /// lacks is Adwaita's.
+    // Mutation checks: go by the file first; choose what is not there, or what has a slash in
+    // its name; leave out the backstop, or have it for any theme.
+    #[test]
+    fn the_chosen_theme_is_that_of_our_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |path: &str| dir.path().join(path);
+        for name in ["Chosen", "OfFile", "Adwaita"] {
+            let theme = at("icons").join(name);
+            std::fs::create_dir_all(theme.join("a")).expect("mkdir");
+            let index = "[Icon Theme]\nDirectories=a\n[a]\nSize=16\n";
+            std::fs::write(theme.join("index.theme"), index).expect("write");
+        }
+        std::fs::write(at("icons/Adwaita/a/own-symbolic.svg"), "").expect("write");
+        std::fs::write(at("index.theme"), "").expect("write");
+        std::fs::create_dir_all(at("gtk-4.0")).expect("mkdir");
+        let settings = "[Settings]\ngtk-icon-theme-name=OfFile\n";
+        std::fs::write(at("gtk-4.0/settings.ini"), settings).expect("write");
+        let of = |chosen: Option<&str>| {
+            IconTheme::from_icon_env(&IconEnv {
+                xdg_config_home: Some(dir.path().display().to_string()),
+                xdg_data_dirs: Some(dir.path().display().to_string()),
+                chosen: chosen.map(str::to_owned),
+                ..IconEnv::default()
+            })
+        };
+        for (chosen, name, has_own) in [
+            (Some("Chosen"), "Chosen", true),
+            (Some("Gone"), "OfFile", false),
+            (Some(".."), "OfFile", false),
+            (None, "OfFile", false),
+        ] {
+            let mut theme = of(chosen);
+            assert_eq!(theme.name(), name, "{chosen:?}");
+            let own = theme.file_of("own-symbolic", 16, 1);
+            assert_eq!(own.is_some(), has_own, "{chosen:?}");
+        }
+    }
+
     // Mutation check: do not watch the file, or only one that is there.
     #[test]
     fn another_theme_makes_a_listing_stale() {
@@ -1887,13 +2039,13 @@ Size=16
             xdg_data_dirs: Some(dir.path().display().to_string()),
             ..IconEnv::default()
         };
-        let mut listing = env.listing();
+        let mut listing = env.listing(chosen::times());
         for theme in ["One", "Other"] {
             assert!(!listing.is_stale(), "before {theme}");
             let text = format!("[Settings]\ngtk-icon-theme-name={theme}\n");
             std::fs::write(gtk4.join("settings.ini"), text).expect("write");
             assert!(listing.is_stale(), "{theme}");
-            listing = env.listing();
+            listing = env.listing(chosen::times());
         }
     }
 

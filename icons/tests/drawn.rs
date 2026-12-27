@@ -36,6 +36,7 @@ name=${path##*/}
 dir=${path%/*}
 exec 3>/dev/null
 mkdir "$dir/log.$name.$$"
+mkdir "$dir/theme.$ICEDTEA_ICON_THEME.$$"
 [ -e "$dir/ready" ] || case $name in
     slow*) exec sleep 60;;
     killed*) kill -KILL $$;;
@@ -116,6 +117,48 @@ fn paint_until(theme: &mut IconTheme, news: &Receiver<()>, path: &Path, side: i3
         let left = end.saturating_duration_since(Instant::now());
         news.recv_timeout(left).expect("the icon");
     }
+}
+
+/// Once another theme is chosen, whoever shows an icon hears of it, and has it from helpers that
+/// know.
+// Mutation checks: tell nobody; tell of the same one again; do not tell the helper; draw nothing
+// anew; have a listing of the old one be good for the new one.
+#[test]
+fn another_theme_is_drawn_at_once() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("ready"), "").expect("a file");
+    let path = dir.path().join("plain.png");
+    let (mut theme, news) = painter();
+    paint_until(&mut theme, &news, &path, 24);
+    let themes = || {
+        let logs = std::fs::read_dir(dir.path()).expect("a dir").flatten();
+        let names = logs.filter_map(|log| {
+            let name = log.file_name().into_string().ok()?;
+            Some(name.strip_prefix("theme.")?.split_once('.')?.0.to_owned())
+        });
+        let mut all: Vec<String> = names.collect();
+        all.sort();
+        all
+    };
+    assert_eq!(themes(), [""]);
+    while news.try_recv().is_ok() {}
+    let listing = theme.listing();
+    assert!(!listing.is_stale());
+    icedtea_icons::choose_theme(Some("Pretty"));
+    news.recv_timeout(Duration::ZERO).expect("it is told");
+    assert!(listing.is_stale() && !theme.listing().is_stale());
+    // What there was stays until then.
+    assert_eq!(paint(&mut theme, &path, 24, 1), Some(24));
+    let end = Instant::now() + AGES;
+    while themes() != ["", "Pretty"] {
+        assert!(Instant::now() < end, "{:?}", themes());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while news.try_recv().is_ok() {}
+    icedtea_icons::choose_theme(Some("Pretty"));
+    assert!(news.try_recv().is_err(), "that is nothing new");
+    icedtea_icons::choose_theme(None);
 }
 
 /// Whatever becomes of the first helper, no paint waits, and the icon is there

@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, select_biased};
 use icedtea_bus::{Connection, block_on};
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, SeqEvent, Snapshot, WindowId,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, ScreenLayout, SeqEvent, Snapshot, WindowId,
 };
 use icedtea_registry::bus;
 use zbus::OwnedVariant;
@@ -97,6 +97,10 @@ pub enum DbCommand {
     GetState(Sender<Snapshot>),
     /// Which process the shell is, if there is one.
     ShellIs(Option<u32>),
+    /// Where the screens are, and which window is above which.
+    ScreenLayout {
+        reply: Sender<ScreenLayout>,
+    },
     /// `process` says that the start menu is open now, or closed, after the
     /// [`Event::StartMenuRequested`] or [`Event::StartMenuDismissed`] of this number.
     StartMenuIs {
@@ -467,6 +471,7 @@ pub fn event_signal_name(event: &Event) -> &'static str {
         Event::PressedOutside => "PressedOutside",
         Event::StartMenuRequested => "StartMenuRequested",
         Event::StartMenuDismissed => "StartMenuDismissed",
+        Event::ScreensChanged => "ScreensChanged",
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this arm).
         // A future variant must add an explicit arm here *and* in `emit_event`
         // below. Warn loudly if one is ever missed: `UnknownEvent` is a
@@ -701,6 +706,11 @@ impl CompositorInterface {
             touch_active: false,
         })
     }
+    /// What a preview of the workspaces needs besides the state. It is asked for as one is
+    /// opened, and nothing tells of it otherwise.
+    fn screen_layout(&self) -> zbus::fdo::Result<ScreenLayout> {
+        self.ask(|reply| DbCommand::ScreenLayout { reply })
+    }
     /// The wire-contract revision this compositor speaks
     /// ([`icedtea_contract::COMPOSITOR_CONTRACT_VERSION`]), so a client can
     /// name a mismatch instead of only discovering one as a
@@ -874,6 +884,7 @@ impl CompositorInterface {
 ///   PressedOutside t
 ///   StartMenuRequested t
 ///   StartMenuDismissed t
+///   ScreensChanged t
 /// (M7: the gesture signals carry no payload beyond `seq` -- the phase is the
 /// member name itself, since the full-fidelity gesture data already reached
 /// clients through the crate's token path and never belonged on this feed. A
@@ -937,7 +948,8 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
         Event::GestureEnded
         | Event::PressedOutside
         | Event::StartMenuRequested
-        | Event::StartMenuDismissed => {
+        | Event::StartMenuDismissed
+        | Event::ScreensChanged => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
         Event::SwitchToggled { lid_closed } => conn.emit_signal(
@@ -1238,6 +1250,7 @@ pub(crate) mod tests {
         Event::PressedOutside,
         Event::StartMenuRequested,
         Event::StartMenuDismissed,
+        Event::ScreensChanged,
     ];
 
     /// Pins the wire contract the shell's `CompositorProxy::spawn_app`
@@ -1306,6 +1319,30 @@ pub(crate) mod tests {
             }
         });
         iface.quit_until(Expiry::of_now()).expect("it is taken");
+    }
+
+    /// Pins what the shell's `compositor_client::ask_layout` calls.
+    #[test]
+    fn the_layout_is_exposed_as_screen_layout() {
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
+        let (_held, wake) = std::os::unix::net::UnixStream::pair().expect("a wake pair");
+        let iface = CompositorInterface {
+            cmd_tx,
+            wake,
+            reply_budget: Duration::from_millis(1),
+            locker_socket: Default::default(),
+        };
+        let mut xml = String::new();
+        iface.introspect_to_writer(&mut xml, 0);
+        let mut methods = xml.split("<method");
+        let method = methods
+            .find(|method| method.contains("name=\"ScreenLayout\""))
+            .expect("the method");
+        assert!(
+            method.contains("type=\"(a(iiii)au)\" direction=\"out\""),
+            "{method}"
+        );
+        assert!(iface.screen_layout().is_err(), "a loop that hangs");
     }
 
     /// Pins the wire member `icedtea-session logout` calls into: member `Quit`

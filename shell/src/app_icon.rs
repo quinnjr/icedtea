@@ -28,8 +28,11 @@ pub const START_ICON: &str = "icedtea-start-symbolic";
 /// The clipboard button's.
 pub const CLIP_ICON: &str = "edit-paste-symbolic";
 
+/// The workspaces button's (`shell/data/icons/`).
+pub const WORKSPACES_ICON: &str = "icedtea-workspaces-symbolic";
+
 /// The icons of the bar's own buttons, which have a word without.
-const SYMBOLS: [&str; 2] = [START_ICON, CLIP_ICON];
+const SYMBOLS: [&str; 3] = [START_ICON, WORKSPACES_ICON, CLIP_ICON];
 
 /// `icon` at `px`: the generic app icon until it is resolved.
 #[must_use]
@@ -371,6 +374,12 @@ impl BarIcons {
         }
     }
 
+    /// The icon of `app`, once it is resolved.
+    #[must_use]
+    pub fn icon(&self, app: &str) -> Option<&AppIcon> {
+        self.resolved.get(app)
+    }
+
     /// The `px`-sized icon of `app`: the generic one until it is resolved.
     #[must_use]
     pub fn image<Msg: Clone + 'static>(&self, app: &str, px: i32) -> View<Msg> {
@@ -558,10 +567,10 @@ mod tests {
         });
         let mut bar = BarIcons::new(client);
         let has = |bar: &BarIcons| SYMBOLS.map(|symbol| bar.has(symbol));
-        assert_eq!(has(&bar), [true; 2], "taken to be there until then");
+        assert_eq!(has(&bar), [true; 3], "taken to be there until then");
         bar.sync(std::iter::empty(), std::iter::empty());
         bar.take(&answer());
-        assert_eq!(has(&bar), [false; 2]);
+        assert_eq!(has(&bar), [false; 3]);
         bar.sync(std::iter::empty(), std::iter::empty());
         let client = bar.client.as_ref().expect("a client");
         assert!(lock(&client.client.question).is_none(), "once");

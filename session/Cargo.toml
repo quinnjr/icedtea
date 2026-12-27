@@ -22,5 +22,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 crossbeam-channel.workspace = true
 icedtea-harness = { path = "../harness" }
+# Where programs look for pointers, which `icedtea-wait` says as well.
+icedtea-icons = { path = "../icons" }
 icedtea-compositor = { path = "../compositor" }
 tempfile = "3"

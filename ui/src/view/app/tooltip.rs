@@ -249,6 +249,7 @@ fn lay_out<Msg: Clone + 'static>(
         &mut surface.layout,
         surface.size,
     )
+    .map(|_| ())
 }
 
 /// Show and paint the tooltip of the widget under the pointer when it is due,

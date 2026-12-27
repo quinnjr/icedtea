@@ -448,6 +448,22 @@ pub(crate) fn expire() {
     }
 }
 
+/// [`expire`], and have everyone who shows an icon look at once.
+pub(crate) fn expire_and_tell() {
+    expire();
+    let mut told: Vec<Arc<Listener>> = Vec::new();
+    for entry in table().icons.values() {
+        for listener in entry.listeners.iter().filter_map(Weak::upgrade) {
+            if !told.iter().any(|had| Arc::ptr_eq(had, &listener)) {
+                told.push(listener);
+            }
+        }
+    }
+    for listener in told {
+        (listener.0)();
+    }
+}
+
 /// The same for the icons that may be another though no theme changed: those
 /// named by their file, and those that were given up, which get one try.
 pub(crate) fn recheck() {

@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use icedtea_harness::{Compositor, OUTPUTS, OutputChange, OutputManagerClient};
+use icedtea_settings::app::WIDE_PX;
 use support::{Alloc, POLL, REACT, SettingsDriver};
 
 const KEY_ESC: u32 = 1;
@@ -33,9 +34,40 @@ fn open(page: &str, size: (i32, i32), scale: f64, outputs: u32) -> SettingsDrive
             OutputManagerClient::apply(&socket, &output.name, OutputChange::Scale(scale));
         }
     }
-    let driver = SettingsDriver::open_in(compositor, "light", page, None);
+    let mut driver = SettingsDriver::open_in(compositor, "light", page, None);
     driver.wait_shown(page, true);
+    // In an output smaller than it wants to be, the window is made to fit after its first frame.
+    // The page is made for that width in a frame of its own, which may take longer than what
+    // `at_rest` waits.
+    let started = Instant::now();
+    let widest = (f64::from(size.0) / scale) as i32;
+    loop {
+        let (root, sidebar) = (driver.at_rest("root"), driver.alloc("sidebar"));
+        let is_narrow = root.w < WIDE_PX as i32;
+        if root.w <= widest && is_narrow == (sidebar.w < 100) {
+            break;
+        }
+        assert!(started.elapsed() < REACT, "{sidebar:?} in {root:?}");
+    }
+    driver.find_window();
     driver
+}
+
+/// Have the settings find these GTK themes, and no other themes. What it returns has them.
+fn with_themes(names: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory");
+    for name in names {
+        let theme = dir.path().join("themes").join(name).join("gtk-3.0");
+        std::fs::create_dir_all(&theme).expect("a theme");
+        std::fs::write(theme.join("gtk.css"), "").expect("its sheet");
+    }
+    // SAFETY: each test has a process of its own, and there is no other thread yet.
+    unsafe {
+        for key in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XCURSOR_PATH"] {
+            std::env::set_var(key, dir.path());
+        }
+    }
+    dir
 }
 
 /// Scroll until all of the button is in the window, and say where it is then.
@@ -131,7 +163,8 @@ fn assert_all([mut start, mut end]: [Vec<String>; 2], rows: &[&str], what: &str)
 }
 
 /// In an output of `size`. Says which lists were above their buttons.
-fn every_row(size: (i32, i32), scale: f64) -> [bool; 2] {
+fn every_row(size: (i32, i32), scale: f64) -> [bool; 4] {
+    let _themes = with_themes(&["Arc", "Arc-Dark", "Old"]);
     let turns = ["0", "1", "2", "3", "4", "5", "6", "7"];
     [
         (
@@ -145,6 +178,18 @@ fn every_row(size: (i32, i32), scale: f64) -> [bool; 2] {
             "displays_transform",
             "displays.transform",
             &turns,
+        ),
+        (
+            "themes",
+            "themes_gtk",
+            "themes.gtk",
+            &["none", "Arc", "Arc-Dark", "Old"],
+        ),
+        (
+            "themes",
+            "themes_cursor_size",
+            "themes.cursor_size",
+            &["0", "24", "32", "48", "64", "96"],
         ),
     ]
     .map(|(page, id, state, rows)| {

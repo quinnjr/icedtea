@@ -31,8 +31,6 @@ Success is:
 
 - No bundled icedtea icon set beyond the logo (Adwaita symbolic was chosen
   over a custom set and over Papirus).
-- No icon-theme picker in Settings (the toolkit already honours
-  `gtk-icon-theme-name` from `settings.ini`).
 - No live tiles, tile resizing or drag-to-reorder (unchanged from the Win10
   spec).
 - No compositor-side window shadows (only the launcher's own surface draws
@@ -52,8 +50,8 @@ and rect types. `ui` re-exports it under `ui::icons` so no call site changes.
 
 The crate's API:
 
-- `IconTheme::from_env()`: the theme chain from `settings.ini`, then
-  Adwaita, then hicolor.
+- `IconTheme::from_env()`: the chain of the theme chosen in Settings (9) or
+  else of that in `settings.ini`, then Adwaita, then hicolor.
 - `IconTheme::lookup(name, size, scale) -> Option<IconFile>`.
 - `render(&IconFile, size, scale, fg: Option<Rgba>) -> Option<Pixmap>`.
   `fg` recolours symbolic icons and is ignored for full-colour ones.
@@ -248,7 +246,7 @@ file. An icon that is gone is news too, also if its picture was dropped to make
 room.
 
 It compares the desktop entries, the directories of themes, and the
-`settings.ini` that names the theme, whether that is there or not; the worker
+`settings.ini` that names the theme unless one is chosen in Settings (9), whether that is there or not; the worker
 does that itself, as these are the session's own directories, without which
 there is no menu either. An icon file is only ever looked at by a helper: if a
 theme's directory or the choice of theme changed, every icon is, when it is next
@@ -314,6 +312,29 @@ Layout and behaviour follow the Win10 spec; the look changes:
   Collapsed buttons (when the taskbar is crowded) show the icon alone, with
   the title as tooltip and accessible name; so does a title that is cut. Room
   is counted in text cells, of which a CJK character takes two.
+- **Workspaces:** one button after Start, with four panes
+  (`icedtea-workspaces`, shipped like the logo) and the name of the workspace
+  that is shown, cut at 14 cells; whole in the tooltip and in the accessible
+  name "Workspaces, <name> is active". It opens a popup with a tile for each
+  workspace, in order: a miniature of the screens with the windows where they
+  are, as stacked, each with its app's icon; the minimised ones are small
+  icons beside the name. A click, Enter or the digits 1 to 9 go to a
+  workspace and close it; the arrows move among the tiles. One workspace spans
+  all outputs, so each miniature has all of them. The windows' places are part
+  of the state that the shell has; only the outputs and the stacking order are
+  asked for (`ScreenLayout`, contract version 15), as it opens and, while it is open, at
+  most every 50 ms after a change, of the outputs too (`ScreensChanged`). The tiles follow
+  what changed in that time at once. It opens after 100 ms without an answer, with icons
+  alone. Its size follows the number of workspaces. Clicked before the shell knows of any,
+  it opens once it does; the button has its icon alone until then. A digit typed within
+  about 50 ms of the click still goes to the window that has the keyboard, as the popup has
+  yet to get it.
+- **Focus ring:** only a surface that has the keyboard shows one. An arrow with nowhere to
+  go leaves it.
+- **What is open:** its button is lit (`#bar button.active`): Start, the
+  workspaces or the clipboard, one at a time. The menu goes once a popup that
+  was clicked is there, or has failed to open. The indicators that are on are lit
+  too.
 - **Clipboard:** `edit-paste-symbolic` in place of `clip`, which it says where
   the theme has no such icon.
 - **Tooltips** are drawn by `icedtea-ui`: any widget's `.tooltip()` shows
@@ -393,10 +414,10 @@ order reversed. The B3 review loop is not interrupted for it.
   reads no CSS.
 - **Other programs** are told by the shell (`shell/src/apps.rs`): it is the
   Settings backend of the portal (`color-scheme`, `accent-color`), and it sets
-  GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita. GTK 3 has a
-  dark Adwaita only with `gnome-themes-extra`. Not told: Qt 5, and GTK 3 with a
-  theme of the user's choice. They are told when the look is another one, and
-  whenever the shell gets to the bus, on threads of their own: nothing of ours
+  GNOME's `color-scheme`, and `gtk-theme` where that is Adwaita or was chosen
+  in Settings (9). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
+  told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when
+  the look is another one, and whenever the shell gets to the bus, on threads of their own: nothing of ours
   waits for them, and a `gsettings` that does not end is ended. The portal
   finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
   gives to the user manager for as long as the session is there, and it starts
@@ -430,6 +451,65 @@ order reversed. The B3 review loop is not interrupted for it.
 - **The page.** Three pictures to click under "Wallpaper", in the mode that is
   chosen on the page and with that one marked, then the user's own with its path
   and "Choose a picture…". "Remove" is back to waves.
+
+### 9. Themes
+
+The page Themes in Settings, stored under `/org/icedtea/themes`
+(`registry-schema/src/themes.rs`): `gtk`, `icons`, `cursor`, `cursor_size`,
+`font` and `font_size`. Null, the default of all but the last, is no choice:
+then nothing of it is touched, and all is as in 7.
+
+- **What is a theme** (`icons/src/installed.rs`) in `$XDG_DATA_HOME`,
+  `~/.themes` or `~/.icons`, and `$XDG_DATA_DIRS`: for GTK 3 or 4 a
+  `gtk-3.N/gtk.css` or `gtk-4.N/gtk.css`, for icons an `index.theme` with dirs
+  that is not hidden, for the pointer `cursors/left_ptr` or `cursors/default`.
+  These dirs are not trusted. A name has no slash, no dot in front and no
+  control characters; of names, themes and bytes so many are read and no more;
+  what is no file is not opened, so a pipe holds up nothing. Settings looks on a
+  thread of its own, one look at a time, whenever the page is opened.
+- **Where the pointers are.** libXcursor, libwayland-cursor and wlroots each
+  have a list of their own, without `$XDG_DATA_DIRS`. So the compositor sets
+  `XCURSOR_PATH` at its start, for itself and what it starts: the dirs of the
+  icons, then those of all three (`IconEnv::pointer_path`). `icedtea-wait
+  wayland-env` says the same to the user manager, for the services and what the
+  bus starts through it, until the session ends. One that the session has set
+  stays. Settings lists what is in that path.
+- **Light and dark.** `Arc-Dark` belongs to `Arc`, and to `Arc-Light`: the name
+  with `dark` in it, wherever between the hyphens, that is otherwise the same.
+  Who chooses the light one has the other in the dark mode, if it is for the
+  same versions of GTK. Who chooses the dark one has it in both.
+- **Reach.** The shell sets `gtk-theme`, `icon-theme`, `cursor-theme`,
+  `cursor-size` and `font-name` of `org.gnome.desktop.interface`, which GTK 3
+  and 4 follow at once under Wayland. libadwaita ignores `gtk-theme`. Only
+  `~/.config/gtk-4.0/gtk.css` changes it, which is the user's and is left
+  alone. What the user had set there by themselves is kept in
+  `$XDG_STATE_HOME/icedtea/gsettings` before the first change, with what we set,
+  and is put back when the choice is taken back, also if the shell was not there
+  then. Where there was nothing, the key is reset. X11 programs would need an XSETTINGS manager, which there is none of.
+  Flatpak programs hear of the names from the portal, by GTK's backend, but see
+  only themes that are Flatpaks as well (`org.gtk.Gtk3theme.*`); the page says
+  so if there are such programs and the theme is not among those, and names the
+  one that is wanted, which in the dark mode is the dark one.
+- **Icons.** The shell, Settings and the title bars take the chosen theme
+  (`choose_theme`), before that of `settings.ini`, and tell their helpers by a
+  variable. What a chosen theme lacks comes from Adwaita, as many have no
+  symbolic icons.
+- **The pointer.** X11 programs read it from `RESOURCE_MANAGER` when they are
+  started, and those that the compositor starts have `XCURSOR_THEME` as well.
+  With a size chosen they have `XCURSOR_SIZE` too, which is all that GLFW, SDL 2
+  and Qt 5 know under Wayland, if the scale is 1. At a larger one they do not,
+  as X11 programs need it times the scale and would take it before the resource:
+  those three then have 24, and the page says that some do.
+  The compositor's own pointer, also that of programs that name a shape
+  (`wp_cursor_shape_v1`), changes at once (`Runtime::set_cursor_theme`). wlroots
+  opens every file of a theme on the main thread, so one with a pipe in it is
+  not given to it. Without a choice it is the theme `default` at 24.
+- **Uninstalled.** A chosen theme that is not there is as good as none, and
+  stays chosen. GTK programs have it again soon after it is installed: the shell
+  watches the dirs (`shell/src/watch.rs`, inotify, so nothing wakes it
+  otherwise) and looks a few times more within the minute after, as the files of
+  a theme come after its dir. For our own pointer and that of X11 programs it is
+  the next change or login. In GNOME's settings only a value that is ours is taken back.
 
 ## Testing
 

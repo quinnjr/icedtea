@@ -25,6 +25,7 @@ pub mod loading;
 pub mod power;
 pub mod scan;
 pub mod theme;
+pub mod themes;
 pub mod wallpaper;
 pub mod workspaces;
 
@@ -41,6 +42,7 @@ pub use keys::{MODIFIER_TOKENS, key_name_to_keysym, keysym_to_key_name};
 pub use launcher::{LauncherConfig, TileGroup, default_tile_size};
 pub use power::Power;
 pub use theme::ColorScheme;
+pub use themes::Themes;
 pub use wallpaper::WallpaperSet;
 
 /// The whole settings surface in one value, with the same field names the old
@@ -53,6 +55,8 @@ pub struct Config {
     pub launcher: LauncherConfig,
     pub behavior: Behavior,
     pub power: Power,
+    #[serde(default)]
+    pub themes: Themes,
     pub workspace_names: Vec<String>,
     pub displays: Vec<DisplayConfig>,
 }
@@ -79,6 +83,7 @@ impl Default for Config {
                 terminal: behavior::DEFAULT_TERMINAL.into(),
             },
             power: Power::default(),
+            themes: Themes::default(),
             workspace_names: vec!["1".into(), "2".into(), "3".into(), "4".into()],
             displays: Vec::new(),
         }
@@ -146,6 +151,7 @@ impl Config {
             launcher: LauncherConfig::load(reg).map_err(|e| e.to_string())?,
             behavior: Behavior::load(reg).map_err(|e| e.to_string())?,
             power: Power::load(reg).map_err(|e| e.to_string())?,
+            themes: Themes::load(reg).map_err(|e| e.to_string())?,
             workspace_names: workspaces::load(reg).map_err(|e| e.to_string())?,
             displays: DisplayConfig::load_all(reg).map_err(|e| e.to_string())?,
         })
@@ -240,6 +246,7 @@ impl Config {
         let mut entries = self.appearance.entries();
         entries.extend(self.behavior.entries());
         entries.extend(self.power.entries());
+        entries.extend(self.themes.entries());
         entries.push((
             workspaces::NAMES.to_string(),
             Value::StrList(self.workspace_names.clone()),
@@ -256,6 +263,7 @@ pub fn first_party_schema() -> Vec<KeySpec> {
     specs.extend(appearance::specs());
     specs.extend(behavior::specs());
     specs.extend(power::specs());
+    specs.extend(themes::specs());
     specs.extend(workspaces::specs());
     specs.extend(launcher::specs());
     specs
@@ -732,6 +740,14 @@ mod tests {
             lock_idle_timeout_ms: Some(9),
             lock_before_sleep: !config.power.lock_before_sleep,
         };
+        config.themes = Themes {
+            gtk: Some("Arc".into()),
+            icons: Some("Papirus".into()),
+            cursor: Some("Bibata".into()),
+            cursor_size: Some(48),
+            font: Some("Inter".into()),
+            font_size: 13,
+        };
         config.workspace_names = vec!["one".into()];
         config.launcher.pinned = vec!["a".into()];
         config.launcher.taskbar_pinned = vec!["b".into()];
@@ -748,6 +764,7 @@ mod tests {
         let mut entries = config.appearance.entries();
         entries.extend(config.behavior.entries());
         entries.extend(config.power.entries());
+        entries.extend(config.themes.entries());
         entries.extend(config.launcher.entries());
         entries.push((
             workspaces::NAMES.to_string(),
