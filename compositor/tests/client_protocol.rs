@@ -1605,6 +1605,58 @@ fn a_large_window_opens_on_the_output() {
     larger.detach();
 }
 
+/// A window that no longer fits on its output, which has another scale now, is told to be as small
+/// as that, but not smaller than its client lets it be. It stays so as there is more room again.
+// Mutation checks: have it follow at the size it has; pass over its least size.
+#[test]
+fn a_window_gets_as_small_as_its_output() {
+    use icedtea_harness::{OutputChange, OutputManagerClient};
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let mut fits = TestClient::map_toplevel(&comp.socket, "fits", "fits");
+    fits.draw((300, 200));
+    let mut large = TestClient::map_toplevel_drawn(&comp.socket, "large", "large", (260, 180));
+    let mut stiff = TestClient::map_toplevel_drawn(&comp.socket, "stiff", "stiff", (260, 180));
+    stiff.set_size_limits((800, 100), (0, 0));
+    comp.settle();
+    let frame = |app: &str| {
+        let snapshot = comp.snapshot();
+        let window = snapshot.windows.iter().find(|w| w.app_id == app);
+        let frame = window.expect("a window").geometry;
+        (frame.x, frame.y, frame.width, frame.height)
+    };
+    let bar = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+    let fits_before = frame("fits");
+    assert_eq!((frame("large").2, frame("stiff").2), (900, 900));
+
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    let scale = |scale| {
+        OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(scale));
+        comp.settle();
+    };
+    scale(2.0);
+    let (width, height) = (width / 2, height / 2);
+    for (client, app, width) in [(&mut large, "large", width), (&mut stiff, "stiff", 800)] {
+        let content = (width, height - bar);
+        assert!(
+            client.wait_until(|c| c.last_configure() == Some(content)),
+            "{app}: {:?}",
+            client.last_configure()
+        );
+        client.redraw();
+    }
+    comp.settle();
+    let is = [frame("large"), frame("stiff"), frame("fits")];
+    assert_eq!(is[0], (0, 0, width, height));
+    assert_eq!(is[1], (0, 0, 800, height));
+    assert_eq!((is[2].2, is[2].3), (fits_before.2, fits_before.3));
+    scale(1.0);
+    assert_eq!([frame("large"), frame("stiff"), frame("fits")], is);
+    fits.detach();
+    large.detach();
+    stiff.detach();
+}
+
 /// So does a window that comes back larger. One that is no larger stays where the user has put
 /// it, over the edge too.
 // Mutation checks: leave it as it is; bring in any that comes back.

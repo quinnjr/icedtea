@@ -297,6 +297,10 @@ and what the window's client draws there itself.
   has answered the resize or something else has placed the window. The title bar
   does not leave the screen for that.
 - A touch on an edge does nothing yet: `wlr` does not say where a touch was.
+- As its screen gets smaller, by another mode or scale, or by a panel, a window that no longer
+  fits gets as small as what is left, or as its client allows, and is moved in. One that opens
+  larger than the screen does so too. What fits keeps its size. When there is more room again,
+  no window gets larger by itself.
 
 Shortcuts act on the press of their key. A modifier that has an action of its
 own (Super opens the start menu) acts on its release, and only if nothing else

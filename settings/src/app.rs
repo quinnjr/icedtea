@@ -3942,6 +3942,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// In the smallest window the bar is there with all of its buttons, and what of a page has no
+    /// room above it scrolls.
+    // Mutation checks: have the pages be as high as they would; keep the text of the bar from
+    // scrolling.
+    #[test]
+    fn the_bar_is_in_the_smallest_window() {
+        for page in PageId::ALL {
+            let (mut m, _dir, _workers) = model();
+            m.page = page;
+            m.is_narrow = true;
+            edit_display(&mut m);
+            m.status = "This is a rather long text for what went wrong. ".repeat(30);
+            let probe = probe_in(m, super::MIN_SIZE);
+            let [pages, footer] = ["pages", "footer"].map(|id| box_of(&probe, id));
+            let buttons = ["revert", "apply"].map(|id| box_of(&probe, id));
+            let height = super::MIN_SIZE.1 as f32;
+            assert!(pages.height >= 100.0, "{page:?}: {pages:?}");
+            assert!(pages.bottom() <= footer.y, "{page:?}: {pages:?} {footer:?}");
+            for it in [footer].iter().chain(&buttons) {
+                assert!(it.height > 0.0 && it.bottom() <= height, "{page:?}: {it:?}");
+            }
+        }
+    }
+
     /// The frame every page hangs off. The bar is there for as long as there is something to say,
     /// and its buttons for as long as there is something that they are for: a change of a display
     /// counts as well, and there is one pair for all.

@@ -24,8 +24,8 @@ mod x11;
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_contract::WindowId;
 use icedtea_harness::{
-    Compositor, DataControlClient, SessionLockClient, TestClient, VirtualPointerClient,
-    advertised_globals,
+    Compositor, DataControlClient, OutputChange, OutputManagerClient, SessionLockClient,
+    TestClient, VirtualPointerClient, advertised_globals,
 };
 use x11::*;
 use x11rb::connection::Connection;
@@ -559,6 +559,43 @@ fn an_x11_window_is_configured_before_it_is_mapped() {
     );
     let wait = Duration::from_secs(10);
     assert!(poll_x_geometry(&conn, win, wait, |g| (g.width, g.height) == (484, 316)));
+}
+
+/// An X11 window that opens larger than the screen is as large as that, and one that no longer
+/// fits is made smaller. The X server has it so as well.
+// Mutation checks: open it as large as it asks; have it follow at the size it has.
+#[test]
+fn an_x11_window_is_no_larger_than_the_screen() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = map_managed_x11(&conn, &screen, 2000, 1500);
+    poll_for_window(&comp, map_timeout()).expect("no window");
+    let bar = i32::from(TITLE_BAR_HEIGHT);
+    let assert_is_all = |(width, height): (i32, i32)| {
+        let is = |it: &x11rb::protocol::xproto::GetGeometryReply| {
+            (i32::from(it.width), i32::from(it.height)) == (width, height - bar)
+        };
+        let is_told = poll_x_geometry(&conn, win, map_timeout(), is);
+        let frame = comp.snapshot().windows[0].geometry;
+        assert!(is_told, "{width}x{height}: {frame:?}");
+        assert_eq!((frame.x, frame.y), (0, 0));
+        assert_eq!((frame.width, frame.height), (width, height));
+    };
+    let (width, height) = comp.output_size();
+    assert_is_all((width, height));
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(2.0));
+    assert_is_all((width / 2, height / 2));
 }
 
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM
