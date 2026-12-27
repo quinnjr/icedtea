@@ -6778,6 +6778,10 @@ impl State {
                 let _ = reply.send(());
                 return Some(());
             }
+            DbCommand::Sleeping(takes) => {
+                self.expect_sleep(takes);
+                return Some(());
+            }
             DbCommand::LockerDamaged(is_damaged) => {
                 self.set_locker_damaged(is_damaged);
                 return Some(());
@@ -9009,7 +9013,7 @@ impl wlr::OutputHandler for State {
             }
         }
         // It would show what is not to be seen. It is asked for again once locked.
-        if self.lock_is_missing() {
+        if self.lock_screen.boot_lock_is_missing() {
             return;
         }
         let Some(runtime) = self.wayland.runtime() else {
@@ -11278,6 +11282,19 @@ impl wlr::SeatHandler for State {
             tracing::warn!(pid = ?request.pid(), ?asker, "refusing to let a client lock");
         }
         may
+    }
+
+    /// The session daemon starts another locker then, as after one that died.
+    fn session_unlock_requested(&mut self) -> bool {
+        let may = !self.sleep_is_near();
+        if !may {
+            tracing::warn!("not unlocking: the machine is about to sleep");
+        }
+        may
+    }
+
+    fn virtual_input_while_locked(&mut self, input: &wlr::VirtualInput) -> bool {
+        crate::lock::may_type(input)
     }
 
     fn session_lock_presented(&mut self, presented: bool) {

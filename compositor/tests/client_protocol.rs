@@ -1223,14 +1223,14 @@ fn a_window_that_is_dragged_goes_along_with_the_pointer() {
     assert!(client.wait_until(|c| c.decoration_mode() == Some(2)));
     comp.settle();
     let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vp = comp.pointer();
     let (ow, oh) = comp.output_size();
     let mut point = |x: i32, y: i32| {
         vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
         vp.frame();
         comp.settle();
     };
-    let mut press = VirtualPointerClient::spawn(&comp.socket);
+    let mut press = comp.pointer();
     let mut button = |is_down| {
         press.button(GRAB_BTN_LEFT, is_down);
         press.frame();
@@ -2633,7 +2633,7 @@ fn screencopy_reflects_a_mapped_toplevel() {
 #[test]
 fn session_lock_locks_isolates_input_and_unlocks() {
     let comp = Compositor::spawn();
-    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut vk = comp.keyboard();
     // A normal toplevel, focused before the lock.
     let mut app = TestClient::map_toplevel(&comp.socket, "app", "app");
     assert!(
@@ -2726,7 +2726,7 @@ fn session_lock_locks_isolates_input_and_unlocks() {
 #[test]
 fn a_dead_locker_leaves_the_session_locked() {
     let comp = Compositor::spawn();
-    let mut _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut _vk = comp.keyboard();
     let mut app = TestClient::map_toplevel(&comp.socket, "app", "app");
     assert!(app.wait_until(|c| c.has_input_serial()));
 
@@ -5495,8 +5495,8 @@ fn the_super_key_alone_asks_for_the_start_menu() {
     const KEY_A: u32 = 30;
     const KEY_2: u32 = 3;
     let comp = Compositor::spawn();
-    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vk = comp.keyboard();
+    let mut vp = comp.pointer();
     let mut client = TestClient::map_decorated_toplevel(&comp.socket, "a.app", "a");
     assert!(client.wait_until(|c| c.has_input_serial()));
     let asked = || {
