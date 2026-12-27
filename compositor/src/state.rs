@@ -241,8 +241,8 @@ pub struct PopupEntry {
     /// The chain's bottom, resolved once at record time. Never re-derived:
     /// the host may die before this popup does.
     pub root: PopupRoot,
-    /// The model output index the root sits on, or `NO_OUTPUT` when the
-    /// root had no output at record time -- exactly [`LayerEntry::output`]'s
+    /// The model output index the root was on as the popup opened, or
+    /// `NO_OUTPUT` when it had none then -- exactly [`LayerEntry::output`]'s
     /// convention, and every reader treats a miss the same way.
     pub output: u32,
     /// This popup's position in a total, stable creation order across every
@@ -261,6 +261,8 @@ pub struct PopupEntry {
     /// `Wayland::popup_geometry`'s doc for why that is the right reading for
     /// `popup_at_point`.
     pub geometry: Rectangle,
+    /// What it was last placed by: see `State::popup_surroundings`.
+    pub placed_within: Option<(Rectangle, Option<Rectangle>)>,
 }
 
 /// How little of an output at `place` a window at `frame` has, to compare outputs by. The least is
@@ -2491,6 +2493,7 @@ impl State {
                 // False until `popup_mapped`, exactly as `LayerEntry::mapped`
                 // is: a popup with no buffer yet is not on screen and must not
                 // answer `popup_at_point`.
+                placed_within: None,
                 mapped: false,
                 geometry: Rectangle {
                     x: 0,
@@ -2663,14 +2666,17 @@ impl State {
     /// The box itself is the root's output `usable` rect
     /// ([`OutputSurface::usable`]) -- the same working area tiling and
     /// maximize read, so a panel's menu is clamped exactly where a window
-    /// would be -- translated by minus the root's surface origin.
+    /// would be -- translated by minus the root's surface origin. It is the
+    /// output that the root is on now: a window may have gone to another one
+    /// since the popup opened.
     ///
     /// `None` if the popup is unknown, or its root or that root's output is
     /// gone (including the `NO_OUTPUT` sentinel, which never resolves).
     pub fn popup_constraint_box(&self, popup: crate::wayland::PopupKey) -> Option<Rectangle> {
         let entry = self.popups.get(&popup)?;
         let (origin_x, origin_y) = self.root_surface_origin(entry.root)?;
-        let usable = self.outputs.get(&entry.output)?.usable;
+        let output = self.popup_output_of_root(entry.root);
+        let usable = self.outputs.get(&output)?.usable;
         Some(Rectangle {
             x: usable.x.saturating_sub(origin_x),
             y: usable.y.saturating_sub(origin_y),
@@ -2750,7 +2756,25 @@ impl State {
                 ?popup,
                 "popup not configured yet -- not initialized, or already gone"
             );
+            return;
         }
+        let within = self.popup_surroundings(popup);
+        if let Some(entry) = self.popups.get_mut(&popup) {
+            entry.placed_within = within;
+        }
+    }
+
+    /// What decides where `popup` is, but for its own positioner: the box it has to fit in, and
+    /// where the popup is that it hangs on, if it does on one.
+    fn popup_surroundings(
+        &self,
+        popup: crate::wayland::PopupKey,
+    ) -> Option<(Rectangle, Option<Rectangle>)> {
+        let host = match self.popups.get(&popup)?.host {
+            PopupHost::Popup(parent) => self.popups.get(&parent).map(|entry| entry.geometry),
+            PopupHost::Window(_) | PopupHost::Layer(_) => None,
+        };
+        Some((self.popup_constraint_box(popup)?, host))
     }
 
     /// Re-read where `popup` actually is and store it. See
@@ -2774,15 +2798,59 @@ impl State {
     /// leaving changes every output's usable area, which is the constraint
     /// box itself). Non-reactive popups are left alone: the client did not
     /// ask to be re-placed, and re-placing one would move a menu out from
-    /// under the pointer.
+    /// under the pointer. So are those for which nothing is another than when they were placed:
+    /// a panel commits with each tick of its clock, and its client would paint a popup anew for
+    /// every configure.
+    ///
+    /// A menu that is not reactive and has no room any more where it is closes: it would be off
+    /// the screen, with the keyboard.
     pub fn reconstrain_popups(&mut self, root: PopupRoot) {
+        let mut out_of_place = Vec::new();
         for popup in self.popup_chain(root) {
             if !self.wayland.popup_is_reactive(popup) {
+                // Its client may have moved it: that applies once it has committed it.
+                self.refresh_popup_geometry(popup);
+                if self.is_menu_out_of_place(popup) {
+                    out_of_place.push(popup);
+                }
                 continue;
             }
-            self.configure_popup_now(popup);
+            let within = self.popup_surroundings(popup);
+            let placed = self
+                .popups
+                .get(&popup)
+                .and_then(|entry| entry.placed_within);
+            if within.is_none() || within != placed {
+                self.configure_popup_now(popup);
+            }
             self.refresh_popup_geometry(popup);
         }
+        // Not in the loop, as one takes along those that hang on it.
+        for popup in out_of_place {
+            self.popups_dismissed += self.wayland.dismiss_popup(popup);
+        }
+    }
+
+    /// Whether `popup` is an open menu that does not fit where it is, for a reason that came up
+    /// since it was placed. One that its client opened partly off the screen is not.
+    fn is_menu_out_of_place(&self, popup: crate::wayland::PopupKey) -> bool {
+        let (Some(entry), Some(within)) = (self.popups.get(&popup), self.popup_surroundings(popup))
+        else {
+            return false;
+        };
+        let is_menu = entry.mapped && entry.grabbing;
+        is_menu
+            && entry.placed_within != Some(within)
+            && !Self::rect_is_within(entry.geometry, within.0)
+    }
+
+    /// Whether all of `rect` is in `room`. Saturating, as a client decides on `rect`: see
+    /// [`Self::rect_contains_saturating`].
+    fn rect_is_within(rect: Rectangle, room: Rectangle) -> bool {
+        rect.x >= room.x
+            && rect.y >= room.y
+            && rect.x.saturating_add(rect.width) <= room.x.saturating_add(room.width)
+            && rect.y.saturating_add(rect.height) <= room.y.saturating_add(room.height)
     }
 
     /// Give the keyboard to the topmost popup that asked for it, if there is
@@ -3013,13 +3081,31 @@ impl State {
             if visible {
                 continue;
             }
-            // Shallow-first over the chain: the first call takes the whole
-            // subtree under it, and the rest are misses. Iterating the chain
-            // rather than dismissing only its head is what covers a root with
-            // more than one chain hanging off it.
-            for popup in self.popup_chain(root) {
+            self.dismiss_popups_of(root);
+        }
+    }
+
+    /// Close the menus of a window that is on another output now than as they opened: they were
+    /// placed for that one, may be off the screen here, and would keep the keyboard. A popup
+    /// without a grab is no such trouble, and is its client's business.
+    fn dismiss_menus_left_behind(&mut self, id: WindowId) {
+        let on = self.popup_output_of_root(PopupRoot::Window(id));
+        for popup in self.popup_chain(PopupRoot::Window(id)) {
+            let entry = self.popups.get(&popup);
+            if entry.is_some_and(|entry| entry.grabbing && entry.output != on) {
                 self.popups_dismissed += self.wayland.dismiss_popup(popup);
             }
+        }
+    }
+
+    /// Close every popup under `root`, as for a click outside.
+    fn dismiss_popups_of(&mut self, root: PopupRoot) {
+        // Shallow-first over the chain: the first call takes the whole
+        // subtree under it, and the rest are misses. Iterating the chain
+        // rather than dismissing only its head is what covers a root with
+        // more than one chain hanging off it.
+        for popup in self.popup_chain(root) {
+            self.popups_dismissed += self.wayland.dismiss_popup(popup);
         }
     }
 
@@ -3286,6 +3372,12 @@ impl State {
             if home.is_some() {
                 self.layer_homes.remove(id);
             }
+            // They were placed for the output that it leaves, and what they hang on is
+            // somewhere else now. While there is no output to go to, nobody could see them, and
+            // one with a grab would keep the keyboard.
+            if home.is_none() || home != self.layers.get(id).map(|entry| entry.output) {
+                self.dismiss_popups_of(PopupRoot::Layer(*id));
+            }
             let survivor = home.or(hit).or_else(|| self.outputs.keys().min().copied());
             let Some(survivor) = survivor else {
                 continue;
@@ -3486,6 +3578,9 @@ impl State {
         self.gone_outputs.clear();
         for output in self.outputs.values_mut() {
             output.settled = Some((output.geometry, output.usable, gap));
+        }
+        for id in before.into_keys() {
+            self.dismiss_menus_left_behind(id);
         }
         self.emit_pending();
     }
@@ -17451,6 +17546,28 @@ mod tests {
             rx.try_recv().is_err(),
             "an unchanged maximize target must not re-emit"
         );
+    }
+
+    /// A popup is in the room that it has if none of its four edges is outside, and what a client
+    /// says of its size does not overflow.
+    // Mutation check: leave out any of the four, or add without saturating.
+    #[test]
+    fn a_popup_is_within_its_room_with_all_four_edges() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        let is_within = |it| State::rect_is_within(it, rect(-10, -20, 100, 80));
+        assert!(is_within(rect(-10, -20, 100, 80)));
+        assert!(is_within(rect(0, 0, 10, 10)));
+        assert!(!is_within(rect(-11, 0, 10, 10)));
+        assert!(!is_within(rect(0, -21, 10, 10)));
+        assert!(!is_within(rect(81, 0, 10, 10)));
+        assert!(!is_within(rect(0, 51, 10, 10)));
+        assert!(!is_within(rect(1, 1, i32::MAX, i32::MAX)));
+        assert!(!is_within(rect(i32::MIN, i32::MIN, i32::MIN, i32::MIN)));
     }
 
     /// J1: `arrange_layers` re-homes each maximized window through its own
