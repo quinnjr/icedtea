@@ -205,7 +205,7 @@ fn what_is_typed_before_the_menu_is_there_is_for_its_search() {
         started,
     };
     it.wait("the bar", |_| {
-        std::fs::read_to_string(&report).is_ok_and(|it| it.contains("alloc bar "))
+        icedtea_ui::report::read(&report).is_ok_and(|it| it.contains("alloc bar "))
     });
     it.wait("the keyboard", |it| it.window.toplevel_has_keyboard());
     it.wait_held();

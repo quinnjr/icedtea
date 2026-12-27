@@ -1512,7 +1512,7 @@ pub fn popup_report_lines(w: &Window, key: PopupKey) -> Vec<String> {
         .collect()
 }
 
-/// Truncate-write the open popover's probe lines to `path`, deduped against
+/// Write the open popover's probe lines to `path` in place of the last ones, deduped against
 /// `last` so a settled popover rewrites nothing.
 ///
 /// A dedicated file, *not* `$ICEDTEA_PROBE_REPORT`. That report is append-only
@@ -1520,7 +1520,7 @@ pub fn popup_report_lines(w: &Window, key: PopupKey) -> Vec<String> {
 /// can grep a coordinate out of any past frame), and an append-only file
 /// cannot express "these rows are gone": once `popup history_open_10` is on
 /// disk it stays, so a whole-file scan could never see a dismissal or a
-/// replacement. The popover's *current* rows are truncate-written here
+/// replacement. The popover's *current* rows replace the last ones here
 /// instead — empty file when closed — which is exactly the current-state
 /// semantics the gate's dismissal and replacement steps read (T15
 /// reconciliation of the brief's single-file design).
@@ -1533,7 +1533,7 @@ pub fn write_popup_report(path: &Path, lines: &[String], last: &mut Vec<String>)
     } else {
         lines.join("\n") + "\n"
     };
-    match std::fs::write(path, body) {
+    match icedtea_ui::report::replace(path, &body) {
         Ok(()) => {
             last.clear();
             last.extend_from_slice(lines);

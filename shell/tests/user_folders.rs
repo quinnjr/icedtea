@@ -1,17 +1,16 @@
 //! The user's folders in the Start menu of the real shell.
 
-use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use icedtea_harness::{Compositor, ScreencopyClient, VirtualPointerClient};
+use icedtea_harness::Compositor;
 
 #[path = "../../session/tests/support/mod.rs"]
 mod private_bus;
 mod support;
-use support::{TempDir, middle, nodes, pixel, write_ppm};
+use support::{StartMenu, TempDir, middle, nodes, wait_for, write_ppm};
 
 /// Hears what the user is notified of: the title and the text.
 struct Notified(std::sync::mpsc::Sender<(String, String)>);
@@ -42,17 +41,6 @@ impl Drop for Killed {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
-    }
-}
-
-fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(found) = poll() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -127,46 +115,13 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
         .spawn()
         .expect("the shell");
     let _shell = Killed(shell);
-    let pointer = RefCell::new(VirtualPointerClient::spawn(&compositor.socket));
-    let screen = RefCell::new(ScreencopyClient::spawn(&compositor.socket));
-    let (width, height) = compositor.output_size();
-    let (width, height) = (width as u32, height as u32);
-    let click = |x: f64, y: f64| {
-        let mut pointer = pointer.borrow_mut();
-        pointer.motion_absolute(x, y, width, height);
-        pointer.frame();
-        for is_down in [true, false] {
-            pointer.button(0x110, is_down);
-            pointer.frame();
-        }
-        pointer.pump();
-    };
-    let menu = report.with_extension("launchers");
+    let start_menu = StartMenu::new(&compositor, &report);
+    let click = |x, y| start_menu.click(x, y);
+    let open_menu = |step| start_menu.open(step);
+    let menu = start_menu.report.clone();
     // The menu is at the left, above the bar, with its shadow's room at the top.
     let surface = f64::from(icedtea_shell::launcher_view::SURFACE_SIZE.1);
-    let bar = f64::from(height) - surface - 28.0;
-    let open_menu = |step: &str| {
-        let _ = std::fs::remove_file(&menu);
-        let desktop = screen.borrow_mut().capture();
-        wait_for(&format!("the menu with {step}"), || {
-            // It is elsewhere in the bar's first frame.
-            let (x, y) = middle(&report, "start")?;
-            click(x, f64::from(height) - 40.0 + y);
-            // A second click would close it.
-            (0..3000)
-                .any(|_| {
-                    std::thread::sleep(Duration::from_millis(1));
-                    middle(&menu, "launcher_power").is_some()
-                })
-                .then_some(())
-        });
-        // It is laid out before it is on the screen, and a click until then would close it.
-        wait_for("the menu on the screen", || {
-            let y = (bar + middle(&menu, "launcher_power")?.1) as u32;
-            let now = screen.borrow_mut().capture();
-            (pixel(&desktop, 2, y) != pixel(&now, 2, y)).then_some(())
-        });
-    };
+    let bar = f64::from(compositor.output_size().1) - surface - 28.0;
     // The rail's buttons but for Power, which is the last: with it they are all there.
     let in_rail = || {
         let mut nodes = nodes(&menu);
@@ -204,7 +159,7 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
         if let Some(dir) = std::env::var_os("ICEDTEA_PICTURES") {
             std::thread::sleep(Duration::from_secs(2));
             write_ppm(
-                &screen.borrow_mut().capture(),
+                &start_menu.capture(),
                 &Path::new(&dir).join(format!("{step}.ppm")),
             );
         }
@@ -232,7 +187,6 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
                 "No program could open it; one for folders may not be installed."
             );
         }
-        std::thread::sleep(Duration::from_millis(500));
     }
 
     // By the time that it is known another menu is open, which says so itself.
@@ -241,7 +195,6 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
     let (x, y) = middle(&menu, "launcher_rail_files").expect("in the rail");
     click(x, bar + y);
     wait_for("Files to open", || path("opened").exists().then_some(()));
-    std::thread::sleep(Duration::from_millis(500));
     open_menu("another menu");
     assert!(middle(&menu, "launcher_status").is_none(), "not yet");
     std::fs::remove_file(path("holds")).expect("removed");
