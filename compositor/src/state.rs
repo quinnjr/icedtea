@@ -241,8 +241,8 @@ pub struct PopupEntry {
     /// The chain's bottom, resolved once at record time. Never re-derived:
     /// the host may die before this popup does.
     pub root: PopupRoot,
-    /// The model output index the root sits on, or `NO_OUTPUT` when the
-    /// root had no output at record time -- exactly [`LayerEntry::output`]'s
+    /// The model output index the root was on as the popup opened, or
+    /// `NO_OUTPUT` when it had none then -- exactly [`LayerEntry::output`]'s
     /// convention, and every reader treats a miss the same way.
     pub output: u32,
     /// This popup's position in a total, stable creation order across every
@@ -2666,14 +2666,17 @@ impl State {
     /// The box itself is the root's output `usable` rect
     /// ([`OutputSurface::usable`]) -- the same working area tiling and
     /// maximize read, so a panel's menu is clamped exactly where a window
-    /// would be -- translated by minus the root's surface origin.
+    /// would be -- translated by minus the root's surface origin. It is the
+    /// output that the root is on now: a window may have gone to another one
+    /// since the popup opened.
     ///
     /// `None` if the popup is unknown, or its root or that root's output is
     /// gone (including the `NO_OUTPUT` sentinel, which never resolves).
     pub fn popup_constraint_box(&self, popup: crate::wayland::PopupKey) -> Option<Rectangle> {
         let entry = self.popups.get(&popup)?;
         let (origin_x, origin_y) = self.root_surface_origin(entry.root)?;
-        let usable = self.outputs.get(&entry.output)?.usable;
+        let output = self.popup_output_of_root(entry.root);
+        let usable = self.outputs.get(&output)?.usable;
         Some(Rectangle {
             x: usable.x.saturating_sub(origin_x),
             y: usable.y.saturating_sub(origin_y),
@@ -3044,6 +3047,18 @@ impl State {
                 continue;
             }
             self.dismiss_popups_of(root);
+        }
+    }
+
+    /// Close the menus of a window that is on the output `on` now, and was on another as they
+    /// opened: they were placed for that one, may be off the screen here, and would keep the
+    /// keyboard. A popup without a grab is no such trouble, and is its client's business.
+    fn dismiss_menus_left_behind(&mut self, id: WindowId, on: u32) {
+        for popup in self.popup_chain(PopupRoot::Window(id)) {
+            let entry = self.popups.get(&popup);
+            if entry.is_some_and(|entry| entry.grabbing && entry.output != on) {
+                self.popups_dismissed += self.wayland.dismiss_popup(popup);
+            }
         }
     }
 
@@ -3521,6 +3536,9 @@ impl State {
             if self.window_manager.get(id).map(|w| w.geometry) != Some(shown) {
                 self.sync_window_to_scene(id);
             }
+        }
+        for (&id, &on) in &window_outputs {
+            self.dismiss_menus_left_behind(id, on);
         }
         self.window_outputs = window_outputs;
         self.move_x11_popups(&before);
