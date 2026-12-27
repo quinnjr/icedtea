@@ -151,5 +151,12 @@ mod tests {
                 }
             }
         }
+        // The entry of the first slash has no name any more, and is in itself.
+        let mut bytes = THEME.to_vec();
+        let root = 24 + 8 + 7 * 4 + ENTRY;
+        assert_eq!(number(&bytes, root + 4), Some(u32::MAX));
+        bytes[root + 4..][..4].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[root + 12] = 0;
+        look(&bytes);
     }
 }
