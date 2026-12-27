@@ -811,7 +811,9 @@ esac
             if !stuck.is_empty() {
                 std::fs::write(file(stuck), "").expect("a file");
             }
-            let thread = std::thread::spawn(move || keep_gsettings(&told, Some(kept), limits));
+            let thread = std::thread::Builder::new().name("keeps".into());
+            let thread = thread.spawn(move || keep_gsettings(&told, Some(kept), limits));
+            let thread = thread.expect("a thread");
             Fake { home, tell, thread }
         }
 
@@ -857,6 +859,17 @@ esac
             self.is(key, wanted);
         }
 
+        /// How often its thread has gone to sleep.
+        fn sleeps(&self) -> String {
+            let threads = std::fs::read_dir("/proc/self/task").expect("the threads");
+            let of = |name: &str, dir: &std::path::Path| std::fs::read_to_string(dir.join(name));
+            let mut threads = threads.flatten().map(|it| it.path());
+            let own = threads.find(|it| of("comm", it).is_ok_and(|name| name == "keeps\n"));
+            let status = of("status", &own.expect("its thread")).expect("its status");
+            let count = status.lines().find(|it| it.starts_with("voluntary_ctxt"));
+            count.expect("a count").to_owned()
+        }
+
         /// How often it was `asked` that.
         fn count(&self, asked: &str) -> usize {
             self.read("asked").matches(asked).count()
@@ -881,9 +894,9 @@ esac
         assert!(fake.count("prefer-dark") >= 2);
         // All that is still to come of it.
         std::thread::sleep(Duration::from_millis(500));
-        let asked = fake.read("asked");
+        let before = (fake.read("asked"), fake.sleeps());
         std::thread::sleep(pause * 10);
-        assert_eq!(fake.read("asked"), asked);
+        assert_eq!((fake.read("asked"), fake.sleeps()), before);
     }
 
     // Mutation checks: do not have the pause grow; have it grow for ever; do not look whether
@@ -972,6 +985,19 @@ esac
         fake.wish(ColorScheme::Dark, None, None);
         fake.is_theirs("gtk-theme", "'Own'");
 
+        // Another one is given up, and comes late, after the one before is chosen again.
+        fake.wish(ColorScheme::Light, Some("Arc"), None);
+        fake.is("gtk-theme", "'Arc'");
+        std::fs::write(fake.file("theme.stuck"), "").expect("a file");
+        let dark = fake.count("gtk-theme 'Arc-Dark'");
+        fake.wish(ColorScheme::Dark, Some("Arc"), None);
+        fake.wait_asked("gtk-theme 'Arc-Dark'", dark + 1);
+        fake.free("theme.stuck");
+        let arc = "set org.gnome.desktop.interface gtk-theme 'Arc'\n";
+        let before = fake.count(arc);
+        fake.wish(ColorScheme::Light, Some("Arc"), None);
+        fake.wait_asked(arc, before + 1);
+
         // To take it back fails, and then it is chosen again: it is told once more.
         fake.wish(ColorScheme::Light, Some("Arc"), None);
         fake.is("gtk-theme", "'Arc'");
@@ -981,7 +1007,6 @@ esac
         fake.wish(ColorScheme::Light, None, None);
         fake.wait_asked(own, before + 1);
         fake.free("theme.stuck");
-        let arc = "set org.gnome.desktop.interface gtk-theme 'Arc'\n";
         let before = fake.count(arc);
         fake.wish(ColorScheme::Light, Some("Arc"), None);
         fake.wait_asked(arc, before + 1);
