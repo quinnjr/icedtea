@@ -145,26 +145,31 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
     // The menu is at the left, above the bar, with its shadow's room at the top.
     let surface = f64::from(icedtea_shell::launcher_view::SURFACE_SIZE.1);
     let bar = f64::from(height) - surface - 28.0;
+    // Whether something is on the screen there, which is not the desktop.
+    let is_covered = |x: u32, y: u32| {
+        let now = screen.borrow_mut().capture();
+        // Nothing is ever shown there.
+        pixel(&now, x, y) != pixel(&now, width - 1, 0)
+    };
+    // In the menu's rail, high above the bar: a tooltip of that does not get there.
+    let in_menu = (2, height / 2);
+    let start = wait_for("Start in its place", || {
+        // It is elsewhere in the bar's first frame.
+        let (x, y) = middle(&report, "start").filter(|(x, _)| *x < 100.0)?;
+        is_covered(1, height - 2).then_some((x, f64::from(height) - 40.0 + y))
+    });
     let open_menu = |step: &str| {
-        let _ = std::fs::remove_file(&menu);
-        let desktop = screen.borrow_mut().capture();
-        wait_for(&format!("the menu with {step}"), || {
-            // It is elsewhere in the bar's first frame.
-            let (x, y) = middle(&report, "start")?;
-            click(x, f64::from(height) - 40.0 + y);
-            // A second click would close it.
-            (0..3000)
-                .any(|_| {
-                    std::thread::sleep(Duration::from_millis(1));
-                    middle(&menu, "launcher_power").is_some()
-                })
-                .then_some(())
+        // The click would close one that is still there.
+        wait_for("the last menu to be gone", || {
+            (!is_covered(in_menu.0, in_menu.1)).then_some(())
         });
-        // It is laid out before it is on the screen, and a click until then would close it.
-        wait_for("the menu on the screen", || {
-            let y = (bar + middle(&menu, "launcher_power")?.1) as u32;
-            let now = screen.borrow_mut().capture();
-            (pixel(&desktop, 2, y) != pixel(&now, 2, y)).then_some(())
+        let _ = std::fs::remove_file(&menu);
+        click(start.0, start.1);
+        // It is laid out before it is on the screen, and a click until then is one beside it, which
+        // closes it.
+        wait_for(&format!("the menu with {step}"), || {
+            middle(&menu, "launcher_power")?;
+            is_covered(in_menu.0, in_menu.1).then_some(())
         });
     };
     // The rail's buttons but for Power, which is the last: with it they are all there.
@@ -232,7 +237,6 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
                 "No program could open it; one for folders may not be installed."
             );
         }
-        std::thread::sleep(Duration::from_millis(500));
     }
 
     // By the time that it is known another menu is open, which says so itself.
@@ -241,7 +245,6 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
     let (x, y) = middle(&menu, "launcher_rail_files").expect("in the rail");
     click(x, bar + y);
     wait_for("Files to open", || path("opened").exists().then_some(()));
-    std::thread::sleep(Duration::from_millis(500));
     open_menu("another menu");
     assert!(middle(&menu, "launcher_status").is_none(), "not yet");
     std::fs::remove_file(path("holds")).expect("removed");
