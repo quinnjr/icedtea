@@ -2241,6 +2241,29 @@ impl Window {
         Ok(true)
     }
 
+    /// Whether an icon came that is not painted yet, or is about to.
+    pub(crate) fn has_other_icons(&self) -> bool {
+        let wait = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        let news = self.icon_news.as_ref();
+        news.is_some_and(|(inbox, _)| inbox.is_waiting(wait))
+    }
+
+    /// The picture that was painted last on the window, or on popup `key`, and what is in the
+    /// buffer the compositor has of it, to check them.
+    pub(crate) fn painted(
+        &self,
+        key: Option<PopupKey>,
+    ) -> Option<(&skia_rs_safe::canvas::Surface, std::io::Result<Vec<u8>>)> {
+        let Some(key) = key else {
+            return Some((&self.skia, self.buffers.read_last()));
+        };
+        let popup = self.popups.iter().find(|popup| popup.key == key)?;
+        Some((&popup.skia, popup.buffers.read_last()))
+    }
+
     /// Mark `node`'s tree as needing a repaint.
     ///
     /// Node-level granularity is P4's; M3's window repaints the whole surface,

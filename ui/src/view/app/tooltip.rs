@@ -169,19 +169,10 @@ fn follow<Msg: Clone + 'static>(
     )
 }
 
-/// What building a tree borrows.
-pub(super) struct Theme<'a> {
-    pub(super) sheet: &'a CompiledSheet,
-    pub(super) fonts: &'a mut FontDatabase,
-    pub(super) icons: &'a mut IconTheme,
-    pub(super) clock: &'a Rc<dyn Clock>,
-}
-
 /// The tooltip's tree, as large as its text. The key is the caller's to set.
 fn build<Msg: Clone + 'static>(
     text: &Rc<str>,
-    env: &ResolveEnv,
-    theme: &mut Theme<'_>,
+    look: &mut Look<'_>,
 ) -> Result<PopupSurface<Msg>, LayoutError> {
     let text = Rc::clone(text);
     let view: Rc<dyn Fn() -> View<Msg>> = Rc::new(move || {
@@ -199,13 +190,14 @@ fn build<Msg: Clone + 'static>(
         (0.0, 0.0),
         MAX_SIZE,
         &view,
-        env,
-        theme.sheet,
-        theme.fonts,
-        theme.icons,
-        theme.clock,
+        &look.env,
+        look.sheet,
+        look.fonts,
+        look.icons,
+        look.clock,
     );
-    lay_out(&mut surface, env, theme)?;
+    let size = surface.size;
+    surface.tree().lay_out_all(look, size)?;
     let of = |node: &Node| surface.layout.allocation(node);
     if let (Some(root), Some(text)) = (of(&surface.root), of(&surface.instances[0].node)) {
         #[allow(
@@ -230,42 +222,20 @@ fn build<Msg: Clone + 'static>(
     Ok(surface)
 }
 
-fn lay_out<Msg: Clone + 'static>(
-    surface: &mut PopupSurface<Msg>,
-    env: &ResolveEnv,
-    theme: &mut Theme<'_>,
-) -> Result<(), LayoutError> {
-    restyle_and_layout(
-        &surface.root,
-        &mut surface.instances,
-        theme.sheet,
-        env,
-        theme.fonts,
-        theme.icons,
-        theme.clock,
-        &surface.containers,
-        &mut surface.styles,
-        &mut surface.anims,
-        &mut surface.layout,
-        surface.size,
-    )
-    .map(|_| ())
-}
-
 /// Show and paint the tooltip of the widget under the pointer when it is due,
 /// and close one that no longer applies.
 pub(super) fn update<Msg: Clone + 'static>(
     rt: &mut Runtime<Msg>,
     window: &mut Window,
-    mut theme: Theme<'_>,
+    look: &mut Look<'_>,
 ) -> Result<(), AppError> {
-    let now = theme.clock.now();
+    let now = look.clock.now();
     let (closed, due) = follow(rt, now);
     if let Some(key) = closed {
         window.close_popup(key);
     }
     if let Some((on, text)) = due {
-        let mut surface = build(&text, &rt.env, &mut theme)?;
+        let mut surface = build(&text, look)?;
         // The gap is part of the anchor, not an offset: that one would point
         // the wrong way for a tooltip flipped above its widget. The anchor may
         // not leave the parent surface.
@@ -301,10 +271,10 @@ pub(super) fn update<Msg: Clone + 'static>(
         return Ok(());
     }
     open.size = size;
-    lay_out(open, &rt.env, &mut theme)?;
-    let (env, images) = (&rt.env, &mut rt.images);
-    let painted = window.paint_popup_with(open.key, |surface| {
-        paint_popup(open, (0.0, 0.0), now, env, images, &mut theme, surface);
+    open.tree().lay_out_all(look, size)?;
+    let (key, mut tree) = (open.key, open.tree());
+    let painted = window.paint_popup_with(key, |surface| {
+        tree.paint(look, &mut rt.images, now, surface);
     })?;
     if painted {
         rt.tip.painted = Some(size);
@@ -313,16 +283,16 @@ pub(super) fn update<Msg: Clone + 'static>(
 }
 
 /// [`update`], onto the one surface there is offscreen, whose edges stand in
-/// for the output's.
+/// for the output's. Without a `canvas` it is only put where it belongs.
 pub(super) fn update_offscreen<Msg: Clone + 'static>(
     rt: &mut Runtime<Msg>,
-    canvas: &mut skia_rs_safe::canvas::Surface,
+    canvas: Option<&mut skia_rs_safe::canvas::Surface>,
     size: (u32, u32),
-    mut theme: Theme<'_>,
+    look: &mut Look<'_>,
 ) -> Result<(), AppError> {
-    let now = theme.clock.now();
+    let now = look.clock.now();
     if let (_, Some((on, text))) = follow(rt, now) {
-        let mut surface = build(&text, &rt.env, &mut theme)?;
+        let mut surface = build(&text, look)?;
         let (width, height) = (surface.size.0 as f32, surface.size.1 as f32);
         let x = (on.x + (on.width - width) / 2.0).min(size.0 as f32 - width);
         let below = on.y + on.height + GAP;
@@ -331,46 +301,14 @@ pub(super) fn update_offscreen<Msg: Clone + 'static>(
         surface.origin = (x.max(0.0), y.max(0.0));
         rt.tip.open = Some(surface);
     }
-    let Some(open) = &mut rt.tip.open else {
+    let (Some(open), Some(canvas)) = (&mut rt.tip.open, canvas) else {
         return Ok(());
     };
-    lay_out(open, &rt.env, &mut theme)?;
-    let (origin, env, images) = (open.origin, &rt.env, &mut rt.images);
-    paint_popup(open, origin, now, env, images, &mut theme, canvas);
+    let (origin, size) = (open.origin, open.size);
+    let mut tree = open.tree();
+    tree.lay_out_all(look, size)?;
+    tree.paint_over(look, &mut rt.images, now, canvas, origin);
     Ok(())
-}
-
-fn paint_popup<Msg: Clone + 'static>(
-    popup: &mut PopupSurface<Msg>,
-    origin: (f32, f32),
-    now: Duration,
-    env: &ResolveEnv,
-    images: &mut ImageCache,
-    theme: &mut Theme<'_>,
-    surface: &mut skia_rs_safe::canvas::Surface,
-) {
-    let mut cx = PaintCx {
-        env,
-        colors: &theme.sheet.colors,
-        fonts: theme.fonts,
-        images,
-        icons: theme.icons,
-        text: None,
-    };
-    let mut painter = ControllerPainter {
-        instances: &mut popup.instances,
-    };
-    paint_tree(
-        &mut surface.canvas(),
-        &popup.root,
-        &popup.styles,
-        &popup.layout,
-        &mut popup.anims,
-        now,
-        origin,
-        &mut cx,
-        &mut painter,
-    );
 }
 
 #[cfg(test)]

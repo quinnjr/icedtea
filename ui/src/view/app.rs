@@ -29,7 +29,13 @@ use crate::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use crate::window::selection::Clipboard;
 use crate::window::{InputEvent, SurfaceError, SurfaceTarget};
 
+#[cfg(test)]
+mod comparison;
+mod frame;
 mod tooltip;
+
+pub use frame::Painting;
+use frame::{Look, Shown, lay_out_surfaces};
 
 /// The borrows one dispatch pass needs, minus the per-node ones.
 pub struct Dispatch<'a, Msg> {
@@ -440,6 +446,12 @@ pub enum ScriptStep<Msg> {
     /// Inject a message and keep the very frame it leads to. `Message` and then `Capture` has
     /// the one after that.
     CaptureOf(Msg),
+    /// Have the compositor keep the buffers it has, or give them back.
+    #[cfg(test)]
+    Hold(bool),
+    /// Have other icons, as when one comes that was not there yet.
+    #[cfg(test)]
+    Icons(Box<IconTheme>),
 }
 
 impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
@@ -450,6 +462,10 @@ impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
             ScriptStep::Message(m) => f.debug_tuple("Message").field(m).finish(),
             ScriptStep::Capture => f.write_str("Capture"),
             ScriptStep::CaptureOf(m) => f.debug_tuple("CaptureOf").field(m).finish(),
+            #[cfg(test)]
+            ScriptStep::Hold(on) => f.debug_tuple("Hold").field(on).finish(),
+            #[cfg(test)]
+            ScriptStep::Icons(_) => f.write_str("Icons"),
         }
     }
 }
@@ -677,6 +693,7 @@ pub struct App<M, Msg> {
     /// the compositor owns the rest of the drag. `None` (the default, and
     /// every offscreen run) keeps the drag entirely toolkit-internal.
     drag_seat: Option<Box<dyn crate::dnd::DragSeat>>,
+    painting: Painting,
 }
 
 impl<M: std::fmt::Debug, Msg> std::fmt::Debug for App<M, Msg> {
@@ -743,6 +760,7 @@ struct Runtime<Msg> {
     timers: Vec<(Duration, Rc<dyn Fn() -> Msg>)>,
     images: ImageCache,
     env: ResolveEnv,
+    painting: Painting,
     quit: bool,
     /// The popup surfaces this app has open, in the order they were opened.
     ///
@@ -947,6 +965,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             root_width_capped: false,
             press_dismisses_popups: false,
             drag_seat: None,
+            painting: Painting::from_env(),
         }
     }
 
@@ -1191,6 +1210,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             model,
             view,
             root_width_capped,
+            painting,
             ..
         } = self;
         let env = ResolveEnv::default();
@@ -1218,21 +1238,40 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             },
         );
         containers_of(&instances, &mut containers);
-        restyle_and_layout(
-            &root,
+        let mut shown = Shown::default();
+        let mut lay_out = |instances: &mut Vec<Instance<Msg>>,
+                           styles: &mut StyleMap,
+                           layout: &mut LayoutTree,
+                           fonts: &mut FontDatabase,
+                           icons: &mut IconTheme,
+                           clock: &Rc<dyn Clock>| {
+            let mut look = Look {
+                painting,
+                sheet: &sheet,
+                env,
+                fonts,
+                icons,
+                clock,
+            };
+            let mut tree = frame::Tree {
+                root: &root,
+                instances,
+                containers: &containers,
+                styles,
+                anims: &mut anims,
+                layout,
+                shown: &mut shown,
+            };
+            tree.lay_out_all(&mut look, size)
+        };
+        lay_out(
             &mut instances,
-            &sheet,
-            &env,
+            &mut styles,
+            &mut tree,
             &mut fonts,
             &mut icons,
             &clock,
-            &containers,
-            &mut styles,
-            &mut anims,
-            &mut tree,
-            size,
-        )
-        .map_err(AppError::Layout)?;
+        )?;
         // Settle to a fixpoint, not just one tick. A controller learns its own
         // geometry from the frame it was just laid out in and adjusts in `tick`
         // (`ListViewC::adopt_metrics`, whose pool goes from one placeholder row
@@ -1249,7 +1288,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // terminates.
         const PROBE_MAX_SETTLE_TICKS: usize = 16;
         // Freeze the clock for the settle loop. `tick_all` and
-        // `restyle_and_layout` both advance animations against the clock, but a
+        // the layout both advance animations against the clock, but a
         // *layout* fixpoint must be over tree state alone — a widget whose
         // allocation is a function of time would otherwise never satisfy
         // `now == settled` and we would return an arbitrary animation phase (a
@@ -1287,21 +1326,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 };
                 tick_all(&mut instances, frozen.now(), &mut cx);
             }
-            restyle_and_layout(
-                &root,
+            lay_out(
                 &mut instances,
-                &sheet,
-                &env,
+                &mut styles,
+                &mut tree,
                 &mut fonts,
                 &mut icons,
                 &frozen,
-                &containers,
-                &mut styles,
-                &mut anims,
-                &mut tree,
-                size,
-            )
-            .map_err(AppError::Layout)?;
+            )?;
             let now = snapshot(&root, &tree);
             if now == settled {
                 converged = true;
@@ -1385,6 +1417,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             timers: Vec::new(),
             images: ImageCache::new(),
             env: ResolveEnv::default(),
+            painting: self.painting,
             quit: false,
             popups: Vec::new(),
             tip: tooltip::Tip::default(),
@@ -1397,11 +1430,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             shown: Shown::default(),
         };
 
-        let mut surface = skia_rs_safe::canvas::Surface::new_raster_n32_premul(
-            i32::try_from(size.0).unwrap_or(i32::MAX),
-            i32::try_from(size.1).unwrap_or(i32::MAX),
-        )
-        .ok_or(SurfaceError::Render("offscreen raster surface"))?;
+        // What everything was styled with, and the time it was animated to, at the last frame.
+        let mut shown_sheet = Rc::clone(&sheet);
+        let mut shown_at = clock.now();
+        #[cfg_attr(
+            not(test),
+            expect(unused_mut, reason = "only a test has one that holds")
+        )]
+        let mut holds = false;
         let mut frames = Frames {
             size,
             frames: Vec::new(),
@@ -1414,18 +1450,22 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         rebuild(
             &mut self, &mut rt, &sheet, &mut fonts, &mut icons, &dyn_clock,
         );
-        render_once(
-            &mut rt,
-            &sheet,
-            &mut fonts,
-            &mut icons,
-            &dyn_clock,
-            size,
-            &mut surface,
-            self.probe_report
-                .as_deref()
-                .map(|path| (path, &mut probe_reported, &mut probe_frame)),
-        )?;
+        let mut look = Look {
+            painting: rt.painting,
+            sheet: &sheet,
+            env: rt.env,
+            fonts: &mut fonts,
+            icons: &mut icons,
+            clock: &dyn_clock,
+        };
+        rt.tree().lay_out(&mut look, size, true)?;
+        // M5-D9, P0-D4: `run_offscreen` never hands its window over, but its
+        // laid-out tree still lives only in this `Runtime` -- the same reason
+        // `run` publishes from inside its own loop.
+        if let Some(path) = self.probe_report.as_deref() {
+            let lines = probe_report_lines(&rt);
+            write_probe_report(path, &lines, &mut probe_reported, &mut probe_frame);
+        }
 
         for step in script {
             // The same drain, at the same point: an ingress test needs no
@@ -1434,6 +1474,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let mut capture = false;
             match step {
                 ScriptStep::Capture => capture = true,
+                #[cfg(test)]
+                ScriptStep::Hold(on) => holds = on,
+                #[cfg(test)]
+                ScriptStep::Icons(theme) => {
+                    icons = *theme;
+                    rt.touch_all();
+                }
                 ScriptStep::CaptureOf(msg) => {
                     capture = true;
                     rt.queue.push_back(msg);
@@ -1505,7 +1552,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     // Offscreen there is no compositor to ask for a popup
                     // surface, but the command's *payload* is a view like any
                     // other: it is built into its own retained tree here and
-                    // composited over the window in `render_popups`, so a
+                    // composited over the window below, so a
                     // pixel test can see what a menu actually paints.
                     Cmd::OpenPopup {
                         anchor,
@@ -1553,48 +1600,49 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 &dyn_clock,
             );
             rt.queue.extend(moved);
-            render_once(
-                &mut rt,
-                &sheet,
-                &mut fonts,
-                &mut icons,
-                &dyn_clock,
-                size,
-                &mut surface,
-                self.probe_report
-                    .as_deref()
-                    .map(|path| (path, &mut probe_reported, &mut probe_frame)),
-            )?;
-            if rehover(&mut rt, &mut fonts, &mut icons, &mut clipboard, &dyn_clock) {
-                render_once(
-                    &mut rt,
-                    &sheet,
-                    &mut fonts,
-                    &mut icons,
-                    &dyn_clock,
-                    size,
-                    &mut surface,
-                    None,
-                )?;
+            let now = clock.now();
+            let moved = std::mem::replace(&mut shown_at, now);
+            rt.touch_moved(moved, now);
+            if !Rc::ptr_eq(&shown_sheet, &sheet) {
+                shown_sheet = Rc::clone(&sheet);
+                rt.touch_all();
             }
-            render_popups(
-                &mut rt,
-                &sheet,
-                &mut fonts,
-                &mut icons,
-                &dyn_clock,
-                &mut surface,
-            )?;
-            let theme = tooltip::Theme {
+            let mut look = Look {
+                painting: rt.painting,
                 sheet: &sheet,
+                env: rt.env,
                 fonts: &mut fonts,
                 icons: &mut icons,
                 clock: &dyn_clock,
             };
-            tooltip::update_offscreen(&mut rt, &mut surface, size, theme)?;
+            lay_out_surfaces(&mut rt, &mut look, &mut clipboard, size)?;
+            if let Some(path) = self.probe_report.as_deref() {
+                let lines = probe_report_lines(&rt);
+                write_probe_report(path, &lines, &mut probe_reported, &mut probe_frame);
+            }
 
-            if capture {
-                frames.frames.push(read_rgba(&surface, size));
+            let (mut tree, images) = rt.tree_and_images();
+            tree.draw(&mut look, images, now, holds)?;
+            let mut surface = match tree.picture().filter(|_| capture) {
+                Some(picture) => Some(frame::copy(picture, size)?),
+                None => None,
+            };
+            // Offscreen a popup is painted over the window the way the
+            // compositor stacks the real surfaces.
+            for popup in &mut rt.popups {
+                let origin = popup.origin;
+                let mut tree = popup.tree();
+                if look.painting == Painting::Check {
+                    tree.draw(&mut look, &mut rt.images, now, holds)?;
+                }
+                if let Some(surface) = &mut surface {
+                    tree.paint_over(&mut look, &mut rt.images, now, surface, origin);
+                }
+            }
+            tooltip::update_offscreen(&mut rt, surface.as_mut(), size, &mut look)?;
+
+            if let Some(surface) = &surface {
+                frames.frames.push(read_rgba(surface, size));
             }
             if rt.quit {
                 break;
@@ -1677,120 +1725,6 @@ fn rebuild_popups<Msg: Clone + 'static>(
         );
         containers_of(&popup.instances, &mut popup.containers);
     }
-}
-
-/// Restyle the tree under `root`, then lay it out against `size`. Returns how
-/// many nodes have another style.
-///
-/// Shared by [`render_once`] (called every frame `run`/`run_offscreen` draw)
-/// and [`App::probe`] (called once, with no surface to paint into), so the
-/// two never drift into computing two different trees.
-#[allow(clippy::too_many_arguments, reason = "one call site plus probe's")]
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "a surface is never 2^24 px on a side"
-)]
-fn restyle_and_layout<Msg: Clone + 'static>(
-    root: &Node,
-    instances: &mut Vec<Instance<Msg>>,
-    sheet: &CompiledSheet,
-    env: &ResolveEnv,
-    fonts: &mut FontDatabase,
-    icons: &mut IconTheme,
-    clock: &Rc<dyn Clock>,
-    containers: &HashMap<NodeAddr, Container>,
-    styles: &mut StyleMap,
-    anims: &mut Animations,
-    tree: &mut LayoutTree,
-    size: (u32, u32),
-) -> Result<usize, LayoutError> {
-    let now = clock.now();
-    tree.drop_styles();
-    let restyled = restyle_tree(root, sheet, env, styles, anims, now);
-    let mut measure = ControllerMeasure {
-        instances,
-        sheet,
-        fonts,
-        icons,
-        clock,
-        env,
-    };
-    layout_tree(
-        root,
-        styles,
-        containers,
-        tree,
-        env,
-        (Some(size.0 as f32), Some(size.1 as f32)),
-        &mut measure,
-    )?;
-    Ok(restyled)
-}
-
-/// Restyle, relayout and repaint into `surface`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one call site's worth of loop state plus the offscreen probe report"
-)]
-fn render_once<Msg: Clone + 'static>(
-    rt: &mut Runtime<Msg>,
-    sheet: &CompiledSheet,
-    fonts: &mut FontDatabase,
-    icons: &mut IconTheme,
-    clock: &Rc<dyn Clock>,
-    size: (u32, u32),
-    surface: &mut skia_rs_safe::canvas::Surface,
-    probe: Option<(&std::path::Path, &mut Vec<String>, &mut u64)>,
-) -> Result<(), AppError> {
-    let now = clock.now();
-    restyle_and_layout(
-        &rt.root,
-        &mut rt.instances,
-        sheet,
-        &rt.env,
-        fonts,
-        icons,
-        clock,
-        &rt.containers,
-        &mut rt.styles,
-        &mut rt.anims,
-        &mut rt.layout,
-        size,
-    )?;
-    // M5-D9, P0-D4: `run_offscreen` never hands its window over, but its
-    // laid-out tree still lives only in this `Runtime` -- the same reason
-    // `run` publishes from inside its own loop.
-    if let Some((path, last, frame)) = probe {
-        let lines = probe_report_lines(rt);
-        write_probe_report(path, &lines, last, frame);
-    }
-    surface
-        .canvas()
-        .clear(skia_rs_safe::core::Color::TRANSPARENT);
-    let mut cx = PaintCx {
-        env: &rt.env,
-        colors: &sheet.colors,
-        fonts,
-        images: &mut rt.images,
-        icons,
-        text: None,
-    };
-    let mut painter = ControllerPainter {
-        instances: &mut rt.instances,
-    };
-    let mut canvas = surface.canvas();
-    paint_tree(
-        &mut canvas,
-        &rt.root,
-        &rt.styles,
-        &rt.layout,
-        &mut rt.anims,
-        now,
-        (0.0, 0.0),
-        &mut cx,
-        &mut painter,
-    );
-    Ok(())
 }
 
 /// Build `view`'s tree into a new popup surface and push it onto `rt`.
@@ -2008,70 +1942,6 @@ fn dismiss_popup_on_press<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Opt
 /// Ask the app's popup hook for a message, if it has one.
 fn popup_msg<M, Msg>(app: &App<M, Msg>, ev: PopupEvent) -> Option<Msg> {
     app.popup_hook.as_ref().and_then(|f| f(ev))
-}
-
-/// Restyle, relayout and paint every open popup into `surface`, at its own
-/// origin in the parent's frame space.
-///
-/// Offscreen there is one raster surface, so a popup composites over the
-/// window the way the compositor stacks the real surfaces.
-fn render_popups<Msg: Clone + 'static>(
-    rt: &mut Runtime<Msg>,
-    sheet: &CompiledSheet,
-    fonts: &mut FontDatabase,
-    icons: &mut IconTheme,
-    clock: &Rc<dyn Clock>,
-    surface: &mut skia_rs_safe::canvas::Surface,
-) -> Result<(), AppError> {
-    let now = clock.now();
-    for index in 0..rt.popups.len() {
-        let (width, height) = rt.popups[index].size;
-        let origin = rt.popups[index].origin;
-        {
-            let popup = &mut rt.popups[index];
-            restyle_and_layout(
-                &popup.root,
-                &mut popup.instances,
-                sheet,
-                &rt.env,
-                fonts,
-                icons,
-                clock,
-                &popup.containers,
-                &mut popup.styles,
-                &mut popup.anims,
-                &mut popup.layout,
-                (width, height),
-            )?;
-        }
-        let images = &mut rt.images;
-        let env = &rt.env;
-        let popup = &mut rt.popups[index];
-        let mut cx = PaintCx {
-            env,
-            colors: &sheet.colors,
-            fonts,
-            images,
-            icons,
-            text: None,
-        };
-        let mut painter = ControllerPainter {
-            instances: &mut popup.instances,
-        };
-        let mut canvas = surface.canvas();
-        paint_tree(
-            &mut canvas,
-            &popup.root,
-            &popup.styles,
-            &popup.layout,
-            &mut popup.anims,
-            now,
-            origin,
-            &mut cx,
-            &mut painter,
-        );
-    }
-    Ok(())
 }
 
 /// Announce a focus move as `Event::FocusOut` then `Event::FocusIn`.
@@ -3462,6 +3332,27 @@ fn moving_surface<Msg: Clone + 'static>(rt: &Runtime<Msg>, now: Duration) -> Sur
         })
 }
 
+impl<Msg> Runtime<Msg> {
+    /// What moves by itself has something to show at `now` that was not there at `shown`.
+    fn touch_moved(&mut self, shown: Duration, now: Duration) {
+        let is_due = |anims: &Animations| {
+            animations_due(std::iter::once(anims), shown).is_some_and(|at| at <= now)
+        };
+        self.touched |= is_due(&self.anims);
+        for popup in &mut self.popups {
+            popup.touched |= is_due(&popup.anims);
+        }
+    }
+
+    /// All surfaces have something else to show.
+    fn touch_all(&mut self) {
+        self.touched = true;
+        for popup in &mut self.popups {
+            popup.touched = true;
+        }
+    }
+}
+
 /// When the first of the animations on the app's surfaces has something to show
 /// that was not there at `shown`, the time of the last frame: `shown` itself
 /// for one that was running then.
@@ -3477,49 +3368,6 @@ fn animations_due<'a>(
         .filter_map(|anims| anims.next_deadline(shown))
         .min()
         .map(|wait| shown.saturating_add(wait))
-}
-
-/// What a surface shows, to tell whether it has to be laid out and painted again.
-///
-/// The bar need not be painted for what happens in its popup, nor the popup for
-/// the clock, and neither for a message that changes nothing they show.
-#[derive(Debug, Default)]
-struct Shown {
-    version: (u64, u64, u64),
-    size: (u32, u32),
-    /// Where every node is, to tell whether a frame moved any.
-    geometry: Vec<Option<crate::layout::Allocation>>,
-    /// As [`FramePump::settle`] is for all of them.
-    owed: bool,
-    /// It was laid out since it was painted.
-    unpainted: bool,
-}
-
-impl Shown {
-    /// Whether the surface of `root` has to be laid out for this frame, for a
-    /// `reason` that `root` does not have, or for one that it has.
-    fn is_stale(&mut self, root: &Node, size: (u32, u32), reason: bool) -> bool {
-        let reason = reason || self.version != root.version() || self.size != size;
-        let owed = std::mem::replace(&mut self.owed, reason);
-        (self.version, self.size) = (root.version(), size);
-        self.unpainted |= reason;
-        reason || owed
-    }
-
-    /// It was laid out, with another style for `restyled` nodes. If that moved
-    /// anything, its controllers have yet to see that. A frame that was only
-    /// owed is not painted if it is like the last one.
-    fn laid_out(&mut self, root: &Node, layout: &LayoutTree, restyled: usize) {
-        self.unpainted |= restyled > 0;
-        let nodes = root.descendants();
-        let geometry: Vec<_> = nodes.map(|node| layout.allocation(&node)).collect();
-        if geometry != self.geometry {
-            self.geometry = geometry;
-            (self.owed, self.unpainted) = (true, true);
-        }
-        // What the layout itself did to the nodes, as of a scrollbar, is in it.
-        self.version = root.version();
-    }
 }
 
 /// Append `lines` to `path`, under a `frame <n>` marker, when they differ
@@ -3663,6 +3511,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             timers: Vec::new(),
             images: ImageCache::new(),
             env: ResolveEnv::default(),
+            painting: self.painting,
             quit: false,
             popups: Vec::new(),
             tip: tooltip::Tip::default(),
@@ -3871,13 +3720,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
             // What was moving at the last frame, or has begun to since.
             let moved = std::mem::replace(&mut shown_at, now);
-            let is_due = |anims: &Animations| {
-                animations_due(std::iter::once(anims), moved).is_some_and(|at| at <= now)
-            };
-            rt.touched |= is_due(&rt.anims);
-            for popup in &mut rt.popups {
-                popup.touched |= is_due(&popup.anims);
-            }
+            rt.touch_moved(moved, now);
 
             let ticked = tick_surfaces(
                 &mut rt,
@@ -3996,76 +3839,25 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 rt.queue.extend(moved);
             }
 
-            let is_restyled = !Rc::ptr_eq(&shown_sheet, &sheet);
-            if is_restyled {
+            if !Rc::ptr_eq(&shown_sheet, &sheet) {
                 shown_sheet = Rc::clone(&sheet);
+                rt.touch_all();
             }
-            let (w, h) = window.size();
-            let reason = std::mem::take(&mut rt.touched) || is_restyled || window.is_dirty(None);
-            let is_stale = rt.shown.is_stale(&rt.root, (w, h), reason);
-            if is_stale {
-                let restyled = restyle_and_layout(
-                    &rt.root,
-                    &mut rt.instances,
-                    &sheet,
-                    &rt.env,
-                    &mut fonts,
-                    &mut icons,
-                    &clock,
-                    &rt.containers,
-                    &mut rt.styles,
-                    &mut rt.anims,
-                    &mut rt.layout,
-                    (w, h),
-                )?;
-                rt.shown.laid_out(&rt.root, &rt.layout, restyled);
-            }
-            if rehover(&mut rt, &mut fonts, &mut icons, window.clipboard(), &clock) {
-                let restyled = restyle_and_layout(
-                    &rt.root,
-                    &mut rt.instances,
-                    &sheet,
-                    &rt.env,
-                    &mut fonts,
-                    &mut icons,
-                    &clock,
-                    &rt.containers,
-                    &mut rt.styles,
-                    &mut rt.anims,
-                    &mut rt.layout,
-                    (w, h),
-                )?;
-                rt.shown.unpainted = true;
-                rt.shown.laid_out(&rt.root, &rt.layout, restyled);
-            }
-
+            rt.touched |= window.is_dirty(None);
             for popup in &mut rt.popups {
-                let Some(size) = window.popup_size(popup.key) else {
-                    continue;
-                };
-                popup.size = size;
-                let reason = std::mem::take(&mut popup.touched)
-                    || is_restyled
-                    || window.is_dirty(Some(popup.key));
-                if !popup.shown.is_stale(&popup.root, size, reason) {
-                    continue;
-                }
-                let restyled = restyle_and_layout(
-                    &popup.root,
-                    &mut popup.instances,
-                    &sheet,
-                    &rt.env,
-                    &mut fonts,
-                    &mut icons,
-                    &clock,
-                    &popup.containers,
-                    &mut popup.styles,
-                    &mut popup.anims,
-                    &mut popup.layout,
-                    size,
-                )?;
-                popup.shown.laid_out(&popup.root, &popup.layout, restyled);
+                popup.touched |= window.is_dirty(Some(popup.key));
+                popup.size = window.popup_size(popup.key).unwrap_or(popup.size);
             }
+            let mut look = Look {
+                painting: rt.painting,
+                sheet: &sheet,
+                env: rt.env,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &clock,
+            };
+            let size = window.size();
+            lay_out_surfaces(&mut rt, &mut look, window.clipboard(), size)?;
 
             // Painting can wait until the input has been caught up with, but
             // not for long: a held key may never let that happen.
@@ -4080,41 +3872,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
 
             pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
 
-            let styles = &rt.styles;
-            let layout = &rt.layout;
-            let anims = &mut rt.anims;
-            let images = &mut rt.images;
-            let instances = &mut rt.instances;
-            let root = &rt.root;
-            let env = &rt.env;
-            let fonts_ref = &mut fonts;
-            let icons_ref = &mut icons;
             let mut committed = true;
             let mut painted = Vec::new();
             if rt.shown.unpainted {
-                let is_committed = window.paint_with(|surface| {
-                    let mut cx = PaintCx {
-                        env,
-                        colors: &sheet.colors,
-                        fonts: fonts_ref,
-                        images,
-                        icons: icons_ref,
-                        text: None,
-                    };
-                    let mut painter = ControllerPainter { instances };
-                    let mut canvas = surface.canvas();
-                    paint_tree(
-                        &mut canvas,
-                        root,
-                        styles,
-                        layout,
-                        anims,
-                        now,
-                        (0.0, 0.0),
-                        &mut cx,
-                        &mut painter,
-                    );
-                })?;
+                let (mut tree, images) = rt.tree_and_images();
+                let is_committed =
+                    window.paint_with(|surface| tree.paint(&mut look, images, now, surface))?;
                 rt.shown.unpainted = !is_committed;
                 committed = is_committed;
                 painted.push(SurfaceTarget::Window);
@@ -4123,55 +3886,39 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             // Every open popup is its own surface with its own tree; the
             // window gives one buffer per popup through `paint_popup_with`
             // (contract §10 P6-D39's second limit, closed by P7).
-            for index in 0..rt.popups.len() {
-                let key = rt.popups[index].key;
-                if window.popup_size(key).is_none() || !rt.popups[index].shown.unpainted {
+            for popup in &mut rt.popups {
+                let key = popup.key;
+                if window.popup_size(key).is_none() || !popup.shown.unpainted {
                     continue;
                 }
-                let images = &mut rt.images;
-                let env = &rt.env;
-                let popup = &mut rt.popups[index];
-                let fonts_ref = &mut fonts;
-                let icons_ref = &mut icons;
+                let (mut tree, images) = (popup.tree(), &mut rt.images);
                 let is_committed = window.paint_popup_with(key, |surface| {
-                    let mut cx = PaintCx {
-                        env,
-                        colors: &sheet.colors,
-                        fonts: fonts_ref,
-                        images,
-                        icons: icons_ref,
-                        text: None,
-                    };
-                    let mut painter = ControllerPainter {
-                        instances: &mut popup.instances,
-                    };
-                    let mut canvas = surface.canvas();
-                    paint_tree(
-                        &mut canvas,
-                        &popup.root,
-                        &popup.styles,
-                        &popup.layout,
-                        &mut popup.anims,
-                        now,
-                        // A popup surface's own origin: the compositor placed
-                        // the surface, so the tree starts at its top-left.
-                        (0.0, 0.0),
-                        &mut cx,
-                        &mut painter,
-                    );
+                    tree.paint(&mut look, images, now, surface);
                 })?;
                 popup.shown.unpainted = !is_committed;
                 committed &= is_committed;
                 painted.push(SurfaceTarget::Popup(key));
             }
 
-            let theme = tooltip::Theme {
-                sheet: &sheet,
-                fonts: &mut fonts,
-                icons: &mut icons,
-                clock: &clock,
-            };
-            tooltip::update(&mut rt, &mut window, theme)?;
+            if look.painting == Painting::Check {
+                let has_other_icons = || window.has_other_icons();
+                let (mut tree, images) = rt.tree_and_images();
+                if let Some((picture, buffer)) = window.painted(None) {
+                    let buffer = buffer.map_err(SurfaceError::Shm)?;
+                    let shown = (picture, Some(&buffer[..]));
+                    tree.check(&mut look, images, now, shown, &has_other_icons)?;
+                }
+                for popup in &mut rt.popups {
+                    let Some((picture, buffer)) = window.painted(Some(popup.key)) else {
+                        continue;
+                    };
+                    let buffer = buffer.map_err(SurfaceError::Shm)?;
+                    let (mut tree, images) = (popup.tree(), &mut rt.images);
+                    let shown = (picture, Some(&buffer[..]));
+                    tree.check(&mut look, images, now, shown, &has_other_icons)?;
+                }
+            }
+            tooltip::update(&mut rt, &mut window, &mut look)?;
 
             last_paint = clock.now();
             // The callback of one that was not painted never comes.
@@ -4639,6 +4386,7 @@ mod tests {
             timers: Vec::new(),
             images: ImageCache::new(),
             env: ResolveEnv::default(),
+            painting: Painting::Changes,
             quit: false,
             popups: Vec::new(),
             tip: tooltip::Tip::default(),
@@ -5007,19 +4755,20 @@ mod tests {
         };
         let run = |frames: usize| {
             let before = counts();
-            App::new(Model { n: 0 }, update, view)
+            let mut app = App::new(Model { n: 0 }, update, view)
                 .with_sheet(CompiledSheet::compile(sheet))
                 .with_fonts(crate::text::FontDatabase::probe_only())
                 .with_icons(crate::icons::IconTheme::with_name_and_roots(
                     "hicolor",
                     vec![],
-                ))
-                .run_offscreen(
-                    (200, 400),
-                    Rc::new(crate::anim::ManualClock::new()),
-                    (0..frames).map(|_| ScriptStep::Capture).collect(),
-                )
-                .expect("the offscreen loop runs");
+                ));
+            app.painting = Painting::All;
+            app.run_offscreen(
+                (200, 400),
+                Rc::new(crate::anim::ManualClock::new()),
+                (0..frames).map(|_| ScriptStep::Capture).collect(),
+            )
+            .expect("the offscreen loop runs");
             let after = counts();
             (after.0 - before.0, after.1 - before.1, after.2 - before.2)
         };

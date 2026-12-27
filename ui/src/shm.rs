@@ -188,13 +188,63 @@ pub fn pixel_rgb(
     Some((pixel[order[0]], pixel[order[1]], pixel[order[2]]))
 }
 
-/// A memfd-backed `wl_shm` buffer in `Argb8888`.
-pub struct ShmBuffer {
+/// The memory of a buffer in `Argb8888`, which a compositor can be given.
+pub(crate) struct Memory {
     file: File,
-    pool: wl_shm_pool::WlShmPool,
-    buffer: wl_buffer::WlBuffer,
     width: i32,
     height: i32,
+}
+
+impl Memory {
+    /// Memory for `width` x `height` pixels.
+    pub(crate) fn new(width: i32, height: i32) -> io::Result<Self> {
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::other("shm buffer stride overflows"))?;
+        let len = stride
+            .checked_mul(height)
+            .and_then(|len| u64::try_from(len).ok())
+            .filter(|len| *len > 0)
+            .ok_or_else(|| io::Error::other("shm buffer size is not positive"))?;
+        let fd: OwnedFd =
+            rustix::fs::memfd_create("icedtea-ui-shm", rustix::fs::MemfdFlags::CLOEXEC)?;
+        rustix::fs::ftruncate(&fd, len)?;
+        let file = File::from(fd);
+        Ok(Self {
+            file,
+            width,
+            height,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+
+    /// Copy `surface`'s pixels into it.
+    ///
+    /// Writes through the file rather than an mmap: the pool is `MAP_SHARED`
+    /// on the compositor side, so a `pwrite` is visible there,
+    /// and this keeps the whole path in safe Rust. It goes in pieces: a second
+    /// copy of the picture would stay with each buffer.
+    pub(crate) fn upload(&mut self, surface: &Surface) -> io::Result<()> {
+        let pixels = surface.pixels();
+        write_as_argb(&self.file, &pixels[..self.len().min(pixels.len())])
+    }
+
+    /// What is in it, to check it.
+    pub(crate) fn read(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; self.len()];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        Ok(bytes)
+    }
+}
+
+/// A memfd-backed `wl_shm` buffer in `Argb8888`.
+pub struct ShmBuffer {
+    memory: Memory,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
 }
 
 impl ShmBuffer {
@@ -217,27 +267,15 @@ impl ShmBuffer {
             + Dispatch<wl_buffer::WlBuffer, BufferSlot>
             + 'static,
     {
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| io::Error::other("shm buffer stride overflows"))?;
-        let len = stride
-            .checked_mul(height)
-            .and_then(|len| usize::try_from(len).ok())
-            .filter(|len| *len > 0)
-            .ok_or_else(|| io::Error::other("shm buffer size is not positive"))?;
-        let fd: OwnedFd =
-            rustix::fs::memfd_create("icedtea-ui-shm", rustix::fs::MemfdFlags::CLOEXEC)?;
-        rustix::fs::ftruncate(&fd, len as u64)?;
-        let file = File::from(fd);
-        let pool = shm.create_pool(file.as_fd(), stride * height, qh, ());
+        let memory = Memory::new(width, height)?;
+        let stride = width * 4;
+        let pool = shm.create_pool(memory.file.as_fd(), stride * height, qh, ());
         let buffer =
             pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, slot);
         Ok(Self {
-            file,
+            memory,
             pool,
             buffer,
-            width,
-            height,
         })
     }
 
@@ -250,29 +288,22 @@ impl ShmBuffer {
     /// Buffer dimensions in pixels.
     #[must_use]
     pub fn size(&self) -> (i32, i32) {
-        (self.width, self.height)
+        (self.memory.width, self.memory.height)
     }
 
     /// Copy `surface`'s pixels into this buffer.
-    ///
-    /// Writes through the file rather than an mmap: the pool is `MAP_SHARED`
-    /// on the compositor side, so a `pwrite` at offset 0 is visible there,
-    /// and this keeps the whole path in safe Rust. It goes in pieces: a second
-    /// copy of the picture would stay with each buffer.
     ///
     /// # Errors
     ///
     /// Returns the `pwrite` error if the backing memfd cannot be written.
     pub fn upload(&mut self, surface: &Surface) -> io::Result<()> {
-        let len = self.width as usize * self.height as usize * 4;
-        let pixels = surface.pixels();
-        write_as_argb(&self.file, &pixels[..len.min(pixels.len())])
+        self.memory.upload(surface)
     }
 }
 
 impl Drop for ShmBuffer {
     /// Give the compositor back everything this buffer holds: the
-    /// `wl_buffer`, then its `wl_shm_pool`, then the memfd (dropping `file`
+    /// `wl_buffer`, then its `wl_shm_pool`, then the memfd (dropping `memory`
     /// closes it). Without this a client that reopens its window leaks a
     /// pool and an fd per buffer for the compositor's whole lifetime.
     fn drop(&mut self) {
@@ -292,6 +323,8 @@ pub struct BufferPool {
     slots: SlotPool,
     width: i32,
     height: i32,
+    /// The one that was written last.
+    last: Option<usize>,
 }
 
 impl BufferPool {
@@ -319,6 +352,7 @@ impl BufferPool {
             slots: SlotPool::new(POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS),
             width,
             height,
+            last: None,
         };
         for _ in 0..POOL_INITIAL_BUFFERS {
             let slot = BufferSlot(pool.buffers.len());
@@ -385,7 +419,16 @@ impl BufferPool {
     ///
     /// If `index` was not handed out by [`Self::acquire`].
     pub fn upload(&mut self, index: usize, surface: &Surface) -> io::Result<()> {
+        self.last = Some(index);
         self.buffers[index].upload(surface)
+    }
+
+    /// What is in the buffer that was written last, to check it.
+    pub(crate) fn read_last(&self) -> io::Result<Vec<u8>> {
+        match self.last {
+            Some(index) => self.buffers[index].memory.read(),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Buffer dimensions in pixels.
