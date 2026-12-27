@@ -772,6 +772,10 @@ struct Runtime<Msg> {
     tab_from: Option<String>,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
+    /// A controller of the window heard of something, or had something to do by
+    /// itself: it may show something else now, and its nodes need not say so.
+    touched: bool,
+    shown: Shown,
 }
 
 /// One window's in-flight drag: the position machine plus the nodes.
@@ -810,6 +814,8 @@ struct PopupSurface<Msg> {
     /// again on every fold — an open popover tracks the model exactly as the
     /// window's own tree does.
     view: Rc<dyn Fn() -> View<Msg>>,
+    touched: bool,
+    shown: Shown,
 }
 
 /// Bridges `Controller::measure` into taffy.
@@ -1387,6 +1393,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             autofocus_id: self.autofocus_id.clone(),
             tab_from: None,
             press_dismisses_popups: self.press_dismisses_popups,
+            touched: false,
+            shown: Shown::default(),
         };
 
         let mut surface = skia_rs_safe::canvas::Surface::new_raster_n32_premul(
@@ -1525,6 +1533,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         }
                     }
                     Cmd::ClosePopup(key) => close_popup(&mut rt, key),
+                    Cmd::ResizePopup(key, size) => {
+                        if let Some(popup) = rt.popups.iter_mut().find(|p| p.key == key) {
+                            popup.size = size;
+                        }
+                    }
                     // There is still no surface to title or minimise.
                     other => tracing::debug!(?other, "command has no effect offscreen"),
                 }
@@ -1666,7 +1679,8 @@ fn rebuild_popups<Msg: Clone + 'static>(
     }
 }
 
-/// Restyle the tree under `root`, then lay it out against `size`.
+/// Restyle the tree under `root`, then lay it out against `size`. Returns how
+/// many nodes have another style.
 ///
 /// Shared by [`render_once`] (called every frame `run`/`run_offscreen` draw)
 /// and [`App::probe`] (called once, with no surface to paint into), so the
@@ -1689,9 +1703,9 @@ fn restyle_and_layout<Msg: Clone + 'static>(
     anims: &mut Animations,
     tree: &mut LayoutTree,
     size: (u32, u32),
-) -> Result<(), LayoutError> {
+) -> Result<usize, LayoutError> {
     let now = clock.now();
-    restyle_tree(root, sheet, env, styles, anims, now);
+    let restyled = restyle_tree(root, sheet, env, styles, anims, now);
     let mut measure = ControllerMeasure {
         instances,
         sheet,
@@ -1708,7 +1722,8 @@ fn restyle_and_layout<Msg: Clone + 'static>(
         env,
         (Some(size.0 as f32), Some(size.1 as f32)),
         &mut measure,
-    )
+    )?;
+    Ok(restyled)
 }
 
 /// Restyle, relayout and repaint into `surface`.
@@ -1853,6 +1868,8 @@ fn popup_surface<Msg: Clone + 'static>(
         origin,
         size,
         view: Rc::clone(view),
+        touched: false,
+        shown: Shown::default(),
     };
     // A popup is as large as whoever opened it said. What does not fit has to
     // wrap or be shortened: laid out wider, it is cut off at the surface edge.
@@ -1916,6 +1933,13 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
         }
         if rt.dnd.as_ref().is_some_and(|drag| closing(&drag.source)) {
             rt.dnd = None;
+        }
+        // And the keyboard: who has it next is told so.
+        if let SurfaceTarget::Popup(key) = rt.keyboard_target
+            && rt.popups[index..].iter().any(|p| p.key == key)
+        {
+            rt.keyboard_target = SurfaceTarget::Window;
+            rt.focus.set_away(true);
         }
         rt.popups.truncate(index);
         crate::icons::heap::closed();
@@ -2109,6 +2133,7 @@ fn sync_focus<Msg: Clone + 'static>(
         if let Some(index) = elsewhere {
             swap_popup_tree(rt, index);
         }
+        rt.touched = true;
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -2328,7 +2353,7 @@ fn prune_hidden_focus<Msg: Clone + 'static>(rt: &mut Runtime<Msg>) {
 ///
 /// Called twice around a routing pass, so the popup's tree is what `route_surface`
 /// hit-tests, dispatches into and mutates. Destructured rather than indexed so
-/// the four swaps borrow disjoint fields of `rt`.
+/// the swaps borrow disjoint fields of `rt`.
 fn swap_popup_tree<Msg>(rt: &mut Runtime<Msg>, index: usize) {
     let Runtime {
         root,
@@ -2336,9 +2361,11 @@ fn swap_popup_tree<Msg>(rt: &mut Runtime<Msg>, index: usize) {
         styles,
         layout,
         popups,
+        touched,
         ..
     } = rt;
     let popup = &mut popups[index];
+    std::mem::swap(touched, &mut popup.touched);
     std::mem::swap(root, &mut popup.root);
     std::mem::swap(instances, &mut popup.instances);
     std::mem::swap(styles, &mut popup.styles);
@@ -2355,6 +2382,7 @@ fn tick_surfaces<Msg: Clone + 'static>(
     clock: &Rc<dyn Clock>,
 ) -> Vec<Msg> {
     let mut tick = |rt: &mut Runtime<Msg>| {
+        rt.touched |= next_controller_deadline(&rt.instances, now) == Some(Duration::ZERO);
         let mut cx = Dispatch {
             styles: &rt.styles,
             tree: &rt.layout,
@@ -2436,6 +2464,7 @@ fn route<Msg: Clone + 'static>(
         }
         InputEvent::KeyboardEnter { target, .. } => {
             rt.keyboard_target = *target;
+            rt.focus.set_away(false);
             // Open-time focus landing (B1 launcher): a surface whose focus
             // ring is empty would otherwise swallow every key until the
             // first Tab or click — `route_surface` delivers `Key` only to
@@ -2476,6 +2505,7 @@ fn route<Msg: Clone + 'static>(
         InputEvent::KeyboardLeave => {
             let was = rt.keyboard_target;
             rt.keyboard_target = SurfaceTarget::Window;
+            rt.focus.set_away(true);
             was
         }
         InputEvent::Key(_) => rt.keyboard_target,
@@ -2546,6 +2576,7 @@ fn close_disabled_layers<Msg: Clone + 'static>(
         if !is_insensitive(&node) {
             continue;
         }
+        rt.touched = true;
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -2586,6 +2617,7 @@ fn cancel_disabled_press<Msg: Clone + 'static>(
         if rt.dnd.as_ref().is_some_and(|d| !d.session.is_dragging()) {
             rt.dnd = None;
         }
+        rt.touched = true;
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -2688,6 +2720,7 @@ fn rehover<Msg: Clone + 'static>(
         enter(rt, new);
     }
     for (node, ev) in pending {
+        rt.touched = true;
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -3105,6 +3138,12 @@ fn route_surface<Msg: Clone + 'static>(
 
     let mut out = Vec::new();
     for (node, ev) in pending {
+        // A modifier alone, or a key that was let go, says so to the nodes if it
+        // shows anything. Many of these are of shortcuts of the compositor.
+        let is_quiet = matches!(
+            &ev,
+            Event::Key(key) if !key.pressed || key.keysym.is_modifier_key()
+        );
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -3118,6 +3157,7 @@ fn route_surface<Msg: Clone + 'static>(
             cmds: &mut rt.cmds,
         };
         let (msgs, handled) = deliver_reporting(&mut rt.instances, &path, &ev, &mut cx);
+        rt.touched |= handled || !is_quiet;
         out.extend(msgs);
         // Space and Return press the focused widget, once nothing on the way
         // up had its own use for the key (an entry's text, a list's cursor, a
@@ -3438,12 +3478,47 @@ fn animations_due<'a>(
         .map(|wait| shown.saturating_add(wait))
 }
 
-/// Where every node of every surface is, to tell whether a frame moved any.
-fn geometry<Msg>(rt: &Runtime<Msg>) -> Vec<Option<crate::layout::Allocation>> {
-    std::iter::once((&rt.root, &rt.layout))
-        .chain(rt.popups.iter().map(|popup| (&popup.root, &popup.layout)))
-        .flat_map(|(root, layout)| root.descendants().map(|node| layout.allocation(&node)))
-        .collect()
+/// What a surface shows, to tell whether it has to be laid out and painted again.
+///
+/// The bar need not be painted for what happens in its popup, nor the popup for
+/// the clock, and neither for a message that changes nothing they show.
+#[derive(Debug, Default)]
+struct Shown {
+    version: (u64, u64, u64),
+    size: (u32, u32),
+    /// Where every node is, to tell whether a frame moved any.
+    geometry: Vec<Option<crate::layout::Allocation>>,
+    /// As [`FramePump::settle`] is for all of them.
+    owed: bool,
+    /// It was laid out since it was painted.
+    unpainted: bool,
+}
+
+impl Shown {
+    /// Whether the surface of `root` has to be laid out for this frame, for a
+    /// `reason` that `root` does not have, or for one that it has.
+    fn is_stale(&mut self, root: &Node, size: (u32, u32), reason: bool) -> bool {
+        let reason = reason || self.version != root.version() || self.size != size;
+        let owed = std::mem::replace(&mut self.owed, reason);
+        (self.version, self.size) = (root.version(), size);
+        self.unpainted |= reason;
+        reason || owed
+    }
+
+    /// It was laid out, with another style for `restyled` nodes. If that moved
+    /// anything, its controllers have yet to see that. A frame that was only
+    /// owed is not painted if it is like the last one.
+    fn laid_out(&mut self, root: &Node, layout: &LayoutTree, restyled: usize) {
+        self.unpainted |= restyled > 0;
+        let nodes = root.descendants();
+        let geometry: Vec<_> = nodes.map(|node| layout.allocation(&node)).collect();
+        if geometry != self.geometry {
+            self.geometry = geometry;
+            (self.owed, self.unpainted) = (true, true);
+        }
+        // What the layout itself did to the nodes, as of a scrollbar, is in it.
+        self.version = root.version();
+    }
 }
 
 /// Append `lines` to `path`, under a `frame <n>` marker, when they differ
@@ -3597,6 +3672,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             autofocus_id: self.autofocus_id.clone(),
             tab_from: None,
             press_dismisses_popups: self.press_dismisses_popups,
+            touched: false,
+            shown: Shown::default(),
         };
 
         rebuild(&mut self, &mut rt, &sheet, &mut fonts, &mut icons, &clock);
@@ -3642,7 +3719,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             .extend(self.active_hook.map(|told| told(is_active)));
         let mut pump = FramePump::default();
         pump.changed();
-        let mut shown_geometry = Vec::new();
+        // What everything on screen was styled with.
+        let mut shown_sheet = Rc::clone(&sheet);
         // Input that waits for what came before it: see below.
         let mut backlog: VecDeque<InputEvent> = VecDeque::new();
         // When the last paint was done.
@@ -3792,7 +3870,15 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             if !pump.begin(now) {
                 continue;
             }
-            shown_at = now;
+            // What was moving at the last frame, or has begun to since.
+            let moved = std::mem::replace(&mut shown_at, now);
+            let is_due = |anims: &Animations| {
+                animations_due(std::iter::once(anims), moved).is_some_and(|at| at <= now)
+            };
+            rt.touched |= is_due(&rt.anims);
+            for popup in &mut rt.popups {
+                popup.touched |= is_due(&popup.anims);
+            }
 
             let ticked = tick_surfaces(
                 &mut rt,
@@ -3868,6 +3954,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         close_popup(&mut rt, key);
                         window.close_popup(key);
                     }
+                    Cmd::ResizePopup(key, size) => window.resize_popup(key, size)?,
                     // P0-D7: the only way out of a watch once `run` owns the
                     // window. An id `run` minted for the inbox is not one an
                     // app can name, and an unknown id is a no-op, so this can
@@ -3905,23 +3992,15 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 rt.queue.extend(moved);
             }
 
+            let is_restyled = !Rc::ptr_eq(&shown_sheet, &sheet);
+            if is_restyled {
+                shown_sheet = Rc::clone(&sheet);
+            }
             let (w, h) = window.size();
-            restyle_and_layout(
-                &rt.root,
-                &mut rt.instances,
-                &sheet,
-                &rt.env,
-                &mut fonts,
-                &mut icons,
-                &clock,
-                &rt.containers,
-                &mut rt.styles,
-                &mut rt.anims,
-                &mut rt.layout,
-                (w, h),
-            )?;
-            if rehover(&mut rt, &mut fonts, &mut icons, window.clipboard(), &clock) {
-                restyle_and_layout(
+            let reason = std::mem::take(&mut rt.touched) || is_restyled || window.is_dirty(None);
+            let is_stale = rt.shown.is_stale(&rt.root, (w, h), reason);
+            if is_stale {
+                let restyled = restyle_and_layout(
                     &rt.root,
                     &mut rt.instances,
                     &sheet,
@@ -3935,6 +4014,25 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     &mut rt.layout,
                     (w, h),
                 )?;
+                rt.shown.laid_out(&rt.root, &rt.layout, restyled);
+            }
+            if rehover(&mut rt, &mut fonts, &mut icons, window.clipboard(), &clock) {
+                let restyled = restyle_and_layout(
+                    &rt.root,
+                    &mut rt.instances,
+                    &sheet,
+                    &rt.env,
+                    &mut fonts,
+                    &mut icons,
+                    &clock,
+                    &rt.containers,
+                    &mut rt.styles,
+                    &mut rt.anims,
+                    &mut rt.layout,
+                    (w, h),
+                )?;
+                rt.shown.unpainted = true;
+                rt.shown.laid_out(&rt.root, &rt.layout, restyled);
             }
 
             for popup in &mut rt.popups {
@@ -3942,7 +4040,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     continue;
                 };
                 popup.size = size;
-                restyle_and_layout(
+                let reason = std::mem::take(&mut popup.touched)
+                    || is_restyled
+                    || window.is_dirty(Some(popup.key));
+                if !popup.shown.is_stale(&popup.root, size, reason) {
+                    continue;
+                }
+                let restyled = restyle_and_layout(
                     &popup.root,
                     &mut popup.instances,
                     &sheet,
@@ -3956,6 +4060,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     &mut popup.layout,
                     size,
                 )?;
+                popup.shown.laid_out(&popup.root, &popup.layout, restyled);
             }
 
             // Painting can wait until the input has been caught up with, but
@@ -3969,11 +4074,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 write_probe_report(path, &lines, &mut reported, &mut probe_frame);
             }
 
-            let now_geometry = geometry(&rt);
-            if now_geometry != shown_geometry {
-                shown_geometry = now_geometry;
-                pump.settle = true;
-            }
+            pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
 
             let styles = &rt.styles;
             let layout = &rt.layout;
@@ -3984,36 +4085,43 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let env = &rt.env;
             let fonts_ref = &mut fonts;
             let icons_ref = &mut icons;
-            let mut committed = window.paint_with(|surface| {
-                let mut cx = PaintCx {
-                    env,
-                    colors: &sheet.colors,
-                    fonts: fonts_ref,
-                    images,
-                    icons: icons_ref,
-                    text: None,
-                };
-                let mut painter = ControllerPainter { instances };
-                let mut canvas = surface.canvas();
-                paint_tree(
-                    &mut canvas,
-                    root,
-                    styles,
-                    layout,
-                    anims,
-                    now,
-                    (0.0, 0.0),
-                    &mut cx,
-                    &mut painter,
-                );
-            })?;
+            let mut committed = true;
+            let mut painted = Vec::new();
+            if rt.shown.unpainted {
+                let is_committed = window.paint_with(|surface| {
+                    let mut cx = PaintCx {
+                        env,
+                        colors: &sheet.colors,
+                        fonts: fonts_ref,
+                        images,
+                        icons: icons_ref,
+                        text: None,
+                    };
+                    let mut painter = ControllerPainter { instances };
+                    let mut canvas = surface.canvas();
+                    paint_tree(
+                        &mut canvas,
+                        root,
+                        styles,
+                        layout,
+                        anims,
+                        now,
+                        (0.0, 0.0),
+                        &mut cx,
+                        &mut painter,
+                    );
+                })?;
+                rt.shown.unpainted = !is_committed;
+                committed = is_committed;
+                painted.push(SurfaceTarget::Window);
+            }
 
             // Every open popup is its own surface with its own tree; the
             // window gives one buffer per popup through `paint_popup_with`
             // (contract §10 P6-D39's second limit, closed by P7).
             for index in 0..rt.popups.len() {
                 let key = rt.popups[index].key;
-                if window.popup_size(key).is_none() {
+                if window.popup_size(key).is_none() || !rt.popups[index].shown.unpainted {
                     continue;
                 }
                 let images = &mut rt.images;
@@ -4021,7 +4129,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 let popup = &mut rt.popups[index];
                 let fonts_ref = &mut fonts;
                 let icons_ref = &mut icons;
-                committed &= window.paint_popup_with(key, |surface| {
+                let is_committed = window.paint_popup_with(key, |surface| {
                     let mut cx = PaintCx {
                         env,
                         colors: &sheet.colors,
@@ -4048,6 +4156,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         &mut painter,
                     );
                 })?;
+                popup.shown.unpainted = !is_committed;
+                committed &= is_committed;
+                painted.push(SurfaceTarget::Popup(key));
             }
 
             let theme = tooltip::Theme {
@@ -4059,7 +4170,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             tooltip::update(&mut rt, &mut window, theme)?;
 
             last_paint = clock.now();
-            pump.painted(committed, moving_surface(&rt, now), now);
+            // The callback of one that was not painted never comes.
+            let moving = moving_surface(&rt, now);
+            let paces = painted.iter().find(|target| **target == moving);
+            match paces.or(painted.first()) {
+                Some(target) => pump.painted(committed, *target, now),
+                None => pump.dirty = false,
+            }
 
             if let Some(hook) = self.frame_hook.as_mut() {
                 // `Window::probe_points`/`allocation` read `Window`'s own
@@ -4526,6 +4643,8 @@ mod tests {
             autofocus_id: None,
             tab_from: None,
             press_dismisses_popups: false,
+            touched: false,
+            shown: Shown::default(),
         }
     }
 
@@ -5956,6 +6075,8 @@ mod tests {
             origin: (0.0, 0.0),
             size: (1, 1),
             view: Rc::new(|| crate::view::builders::label("")),
+            touched: false,
+            shown: Shown::default(),
         };
         for (target, closes, inside) in [
             (SurfaceTarget::Popup(PopupKey(2)), 2, false),

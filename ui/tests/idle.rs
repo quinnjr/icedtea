@@ -27,6 +27,7 @@ enum Msg {
     Toggle,
     Open,
     Opened(PopupKey),
+    Nothing,
 }
 
 const SHEET: &str = "\
@@ -78,7 +79,7 @@ impl Running {
                             view: Rc::new(|| button("in a popup")),
                         }
                     }
-                    Msg::Opened(_) => Cmd::None,
+                    Msg::Opened(_) | Msg::Nothing => Cmd::None,
                 },
                 move |on: &bool| -> View<Msg> {
                     let mut classes = vec![class];
@@ -205,6 +206,29 @@ fn an_endless_animation_keeps_the_window_going_at_the_frame_rate() {
     assert!((10..=130).contains(&rate), "{rate} commits in a second");
 }
 
+/// What happens in the window is no reason to paint its popup, and what changes nothing on
+/// either is no reason to paint at all.
+// Mutation check: paint every surface with each frame.
+#[test]
+fn only_the_surface_that_changed_is_painted() {
+    let app = Running::start("plain");
+    let mut commits = app.settled();
+    for in_popup in [false, true] {
+        if in_popup {
+            app.tx.send(Msg::Open).expect("the app is running");
+            commits = app.settled_past(commits);
+        }
+        app.tx.send(Msg::Toggle).expect("the app is running");
+        let after = app.settled_past(commits);
+        // The change, and the layout it left.
+        assert!(after - commits <= 2, "{} commits", after - commits);
+        app.tx.send(Msg::Nothing).expect("the app is running");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(app.commits(), after, "nothing changed");
+        commits = after;
+    }
+}
+
 /// A popup has nothing to be painted into until the compositor configures it,
 /// which happens while its window is asleep.
 #[test]
@@ -213,8 +237,8 @@ fn a_popup_of_an_idle_window_is_painted_once_it_is_configured() {
     let before = app.settled();
     app.tx.send(Msg::Open).expect("the app is running");
     let after = app.settled_past(before);
-    // The window for the message, and the popup.
-    assert!(after > before + 1, "{} commits", after - before);
+    // The popup alone: the message changed nothing in the window.
+    assert!(after - before <= 2, "{} commits", after - before);
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(app.commits(), after, "an idle popup committed again");
 }

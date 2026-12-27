@@ -150,6 +150,8 @@ pub const MAX_FOCUS_DEPTH: usize = 256;
 pub struct FocusRing {
     focus: Option<Node>,
     focus_visible: bool,
+    /// No surface of the app has the keyboard: nothing shows a ring then.
+    is_away: bool,
     default: Option<Node>,
     /// The focus as it was when the current key went down, if one is down.
     key_focus: Option<Option<Node>>,
@@ -162,6 +164,7 @@ impl Default for FocusRing {
         Self {
             focus: None,
             focus_visible: true,
+            is_away: false,
             default: None,
             key_focus: None,
         }
@@ -187,7 +190,7 @@ impl FocusRing {
         }
         if let Some(node) = node {
             node.set_state(PseudoStates::FOCUS, true);
-            node.set_tree_focus_visible(self.focus_visible);
+            node.set_tree_focus_visible(self.focus_visible());
             self.focus = Some(node.clone());
         }
     }
@@ -195,7 +198,13 @@ impl FocusRing {
     /// Whether the focus ring is drawn.
     #[must_use]
     pub fn focus_visible(&self) -> bool {
-        self.focus_visible
+        self.focus_visible && !self.is_away
+    }
+
+    /// The keyboard went to another app, or came back. The ring is as it was then.
+    pub fn set_away(&mut self, is_away: bool) {
+        self.is_away = is_away;
+        self.apply_visible();
     }
 
     /// Feed every key event, pressed and released.
@@ -204,7 +213,9 @@ impl FocusRing {
     /// remembers the focus; the matching release clears the flag only if the
     /// focus did not move while the key was down, and sets it otherwise --
     /// so `Tab` shows the ring and typing a letter hides it. `Alt` alone
-    /// forces it on, which is how a menu mnemonic reveals itself.
+    /// forces it on, which is how a menu mnemonic reveals itself. An arrow that
+    /// has nowhere to go leaves it as it is, where GTK's would hide it: the
+    /// user is still looking for where they are.
     pub fn note_key(&mut self, ev: &KeyEvent) {
         if matches!(ev.keysym, xkb::Keysym::Alt_L | xkb::Keysym::Alt_R) {
             self.focus_visible = true;
@@ -223,7 +234,14 @@ impl FocusRing {
             (Some(a), Some(b)) => !a.ptr_eq(b),
             _ => true,
         };
-        self.focus_visible = moved;
+        let stays = matches!(
+            window_binding(&KeyEvent {
+                pressed: true,
+                ..ev.clone()
+            }),
+            Some(Binding::Move(_))
+        );
+        self.focus_visible = moved || (stays && self.focus_visible);
         self.apply_visible();
     }
 
@@ -248,7 +266,7 @@ impl FocusRing {
     /// Push the policy onto the tree the focus owner belongs to.
     fn apply_visible(&self) {
         if let Some(focus) = &self.focus {
-            focus.set_tree_focus_visible(self.focus_visible);
+            focus.set_tree_focus_visible(self.focus_visible());
         }
     }
 }
@@ -904,6 +922,47 @@ mod tests {
         ring.note_key(&key(xkb::Keysym::Alt_L, Mods::empty(), Mods::empty(), true));
         assert!(ring.focus_visible());
         assert!(second.states().contains(PseudoStates::FOCUS_VISIBLE));
+    }
+
+    /// At the edge, or where there is one widget alone.
+    // Mutation check: have an arrow that moves nothing hide the ring, or show it.
+    #[test]
+    fn an_arrow_with_nowhere_to_go_leaves_the_ring_as_it_is() {
+        let grid = grid();
+        let first = grid.container.children()[0].clone();
+        for (cause, shown) in [(FocusCause::Keyboard, true), (FocusCause::Pointer, false)] {
+            let mut ring = <FocusRing as Default>::default();
+            ring.set_focus(Some(&first), cause);
+            for pressed in [true, false] {
+                ring.note_key(&key(
+                    xkb::Keysym::Left,
+                    Mods::empty(),
+                    Mods::empty(),
+                    pressed,
+                ));
+                assert_eq!(ring.focus_visible(), shown, "{pressed}");
+                let state = first.states().contains(PseudoStates::FOCUS_VISIBLE);
+                assert_eq!(state, shown);
+            }
+        }
+    }
+
+    /// Another app has the keyboard: the focus stays where it is, unseen, also if it moves.
+    // Mutation check: leave the ring there; forget it by the time the keyboard is back.
+    #[test]
+    fn no_ring_is_shown_without_the_keyboard() {
+        let grid = grid();
+        let children = grid.container.children();
+        let visible = |at: usize| children[at].states().contains(PseudoStates::FOCUS_VISIBLE);
+        let mut ring = <FocusRing as Default>::default();
+        ring.set_focus(Some(&children[0]), FocusCause::Keyboard);
+        assert!(visible(0));
+        ring.set_away(true);
+        assert!(!visible(0) && !ring.focus_visible());
+        ring.set_focus(Some(&children[1]), FocusCause::Programmatic);
+        assert!(!visible(1));
+        ring.set_away(false);
+        assert!(visible(1) && ring.focus_visible());
     }
 
     #[test]

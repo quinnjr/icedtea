@@ -196,6 +196,9 @@ static NEXT_TREE_ID: AtomicU64 = AtomicU64::new(1);
 struct TreeToken {
     id: u64,
     generation: Cell<u64>,
+    /// Counts what a widget of this tree was told to show, which its nodes need
+    /// not say: see [`Node::note_look`].
+    looks: Cell<u64>,
     /// GTK's `:focus-visible` policy for this tree (ruling R3).
     ///
     /// `true` by default, which is both GTK's default and what keeps
@@ -211,6 +214,7 @@ impl TreeToken {
         Rc::new(TreeToken {
             id: NEXT_TREE_ID.fetch_add(1, Ordering::Relaxed),
             generation: Cell::new(generation),
+            looks: Cell::new(0),
             focus_visible: Cell::new(true),
         })
     }
@@ -678,6 +682,20 @@ impl Node {
             node.touch();
             current = node.parent();
         }
+    }
+
+    /// The widget of this node was told to show something else, such as a text.
+    /// Neither the styles nor the shape of the tree follow from that.
+    pub(crate) fn note_look(&self) {
+        let tree = self.0.tree.borrow();
+        tree.looks.set(tree.looks.get() + 1);
+    }
+
+    /// What is another whenever anything in this tree was mutated or told to
+    /// show something else.
+    pub(crate) fn version(&self) -> (u64, u64, u64) {
+        let tree = self.0.tree.borrow();
+        (tree.id, tree.generation.get(), tree.looks.get())
     }
 
     /// Bump the tree generation and stamp it onto this node.

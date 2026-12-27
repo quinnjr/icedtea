@@ -1594,6 +1594,7 @@ impl Window {
             Err(err) => return Err(err),
         }
         self.repaint_due = std::mem::take(&mut self.state.repaint_due);
+        self.fold_popup_configures();
         // The repeat timer is ours, not the compositor's: it has to be sampled
         // wherever the pump wakes up, including on a timeout.
         let now = self.clock.now();
@@ -2477,6 +2478,7 @@ impl Window {
             skia: skia_rs_safe::canvas::Surface::new_raster_n32_premul(w, h)
                 .ok_or(SurfaceError::Render("the popup's raster surface"))?,
             dirty: true,
+            positioner,
         });
         Ok(key)
     }
@@ -2557,6 +2559,64 @@ impl Window {
             .map(|p| &mut p.anim)
     }
 
+    /// Fold any `xdg_popup.configure` that arrived since the last call, so that
+    /// a popup is laid out and painted at the size the compositor last granted.
+    fn fold_popup_configures(&mut self) {
+        for (key, position, size) in std::mem::take(&mut self.state.popup_configures) {
+            if let Some(popup) = self.popups.iter_mut().find(|p| p.key == key)
+                && let Some(role) = popup.popup_mut()
+            {
+                role.position = position;
+                role.size = size;
+                popup.dirty = true;
+            }
+        }
+    }
+
+    /// Have the compositor place popup `key` again, with another size and by the
+    /// rules it was opened with. It is of the old size until that answers, and
+    /// for good with one whose `xdg_wm_base` is older than version 3.
+    ///
+    /// # Errors
+    ///
+    /// [`SurfaceError::Protocol`] for no size, [`SurfaceError::Socket`] if the
+    /// flush fails.
+    pub fn resize_popup(&mut self, key: PopupKey, size: (u32, u32)) -> Result<(), SurfaceError> {
+        let Some(popup) = self.popups.iter_mut().find(|p| p.key == key) else {
+            return Ok(());
+        };
+        if popup.positioner.size == size {
+            return Ok(());
+        }
+        let wanted = Positioner {
+            size,
+            ..popup.positioner
+        };
+        wanted.validate()?;
+        popup.positioner = wanted;
+        let Some(role) = popup.popup().map(|popup| popup.xdg_popup.clone()) else {
+            return Ok(());
+        };
+        let Some(wm_base) = self.state.wm_base.as_ref().filter(|_| role.version() >= 3) else {
+            tracing::debug!("this compositor cannot give an open popup another size");
+            return Ok(());
+        };
+        let positioner = wm_base.create_positioner(&self.qh, ());
+        wanted.apply(&positioner);
+        role.reposition(&positioner, 0);
+        positioner.destroy();
+        self.conn.flush().map_err(socket_error)
+    }
+
+    /// Whether the window, or popup `key` of it, has to be painted for a reason
+    /// that its tree does not have: another size or scale, or an icon that came.
+    pub(crate) fn is_dirty(&self, key: Option<PopupKey>) -> bool {
+        match key {
+            None => self.dirty,
+            Some(key) => self.popups.iter().any(|p| p.key == key && p.dirty),
+        }
+    }
+
     /// Paint one popup surface with `f` and commit it.
     ///
     /// The popup equivalent of [`Window::paint_with`], and the seam contract
@@ -2581,17 +2641,7 @@ impl Window {
         f: impl FnOnce(&mut skia_rs_safe::canvas::Surface),
     ) -> Result<bool, SurfaceError> {
         self.drain_releases();
-        // Fold any `xdg_popup.configure` that arrived since the last call, so
-        // the size painted into is the size the compositor last granted.
-        for (configured_key, position, size) in std::mem::take(&mut self.state.popup_configures) {
-            if let Some(popup) = self.popups.iter_mut().find(|p| p.key == configured_key)
-                && let Some(role) = popup.popup_mut()
-            {
-                role.position = position;
-                role.size = size;
-                popup.dirty = true;
-            }
-        }
+        self.fold_popup_configures();
         let configured = self
             .state
             .pending_ack

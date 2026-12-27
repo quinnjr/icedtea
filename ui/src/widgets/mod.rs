@@ -1097,6 +1097,7 @@ pub(crate) fn change_prop<Msg: Clone + 'static>(
     value: Option<&Prop>,
     cx: &mut BuildCx<'_>,
 ) {
+    node.note_look();
     let default = removed::default_prop(kind, name);
     let value = match (value, &default) {
         // A whole number does for any (`Props::float`).
