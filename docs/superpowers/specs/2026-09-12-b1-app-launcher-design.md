@@ -254,7 +254,9 @@ removes the source from its group and inserts it at the target's slot in the
 target's group (cross-group move included; a group left empty is pruned). The
 order round-trips through the existing `LauncherConfig.tile_groups` on the
 next close write-back, exactly like pin/unpin. Dragging arms M6's drag latch,
-so that release is a drop, never a click.
+so that release is a drop, never a click. The tile that is dragged is dimmed, and
+the one whose place it would take is outlined in the accent. The drag stays within
+the menu: it is not offered to other programs.
 
 Tests: `TileStore::reorder` unit tests (within-group, cross-group, no-op) plus
 an integration test that reorders, closes, reloads the saved config, and

@@ -318,6 +318,21 @@ window.launcher-surface {
     background-color: @control_hover_bg;
 }
 
+/* While a tile is dragged: the one whose place it would take, and the tile itself, which
+   is no place to take. */
+#launcher button.launcher-tile.drop-target-active {
+    background-color: @control_hover_bg;
+    border-radius: 0;
+    outline: 2px solid @accent;
+    outline-offset: -2px;
+}
+
+#launcher button.launcher-tile.drag-source {
+    background-color: @raised_bg;
+    opacity: 0.4;
+    outline: none;
+}
+
 /* The top hit and the keyboard selection: the accent outline, not a fill,
    so the selection reads on a tile and a row alike. */
 #launcher button.suggested-action {

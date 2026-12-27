@@ -69,6 +69,7 @@ fn sheet() -> CompiledSheet {
          row { background-color: #ffffff; min-width: 200px; min-height: 24px; }
          button { background-color: #ffffff; min-width: 200px; min-height: 24px; }
          entry { background-color: #ffffff; min-width: 200px; min-height: 24px; }
+         .drag-source { background-color: #00ff00; }
          .drop-target-active { background-color: #ff0000; }",
     )
 }
@@ -247,6 +248,8 @@ impl DragSeat for RecordingSeat {
     }
 }
 
+// Mutation checks: do not set the class of the source at `DragStart`; do not take it away at
+// `DragEnd`.
 #[test]
 fn press_drag_drop_delivers_the_payload_and_highlights_the_target() {
     let (chip, target) = geometry();
@@ -305,6 +308,13 @@ fn press_drag_drop_delivers_the_payload_and_highlights_the_target() {
         Some(rest),
         "the drop-target highlight stuck around after the drop"
     );
+
+    // The source has its own class for as long as it is dragged.
+    let source = |frame: usize| frames.pixel(frame, chip.0 as u32, chip.1 as u32);
+    let (r, g, b, _) = source(1).expect("the source pixel exists");
+    assert!(g > 200 && r < 100 && b < 100, "{:?}", source(1));
+    assert_ne!(source(0), source(1));
+    assert_eq!(source(2), source(0), "it is dragged no more");
 }
 
 #[test]
