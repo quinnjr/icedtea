@@ -4,7 +4,7 @@
 mod binary;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use binary::{Killed, bus, command, wait_for};
 use icedtea_harness::{OutputChange, OutputManagerClient, runtime_dir};
@@ -46,20 +46,28 @@ fn a_wallpaper_that_is_replaced_gives_its_memory_back() {
     let socket = wait_for("the socket", || {
         let names = std::fs::read_dir(runtime_dir()).ok()?;
         let mut names = names.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-        names.find(|name| name.starts_with("wayland-") && !name.ends_with(".lock"))
+        let name = names.find(|name| name.starts_with("wayland-") && !name.ends_with(".lock"))?;
+        // It is there before anyone listens at it.
+        std::os::unix::net::UnixStream::connect(runtime_dir().join(&name)).ok()?;
+        Some(name)
     });
     let output = wait_for("the output", || {
         OutputManagerClient::outputs(&socket).into_iter().next()
     });
     let pid = compositor.0.id();
-    let mut has = 0;
     for (width, height) in [(1600, 900), (1920, 1080), (2240, 1260), (2560, 1440)] {
         OutputManagerClient::apply(&socket, &output.name, OutputChange::Resize(width, height));
         let needs = (width * height * 4 * 2) as u64 / (1024 * 1024);
         wait_for("the wallpaper", || (own_memory(pid) >= needs).then_some(()));
-        // Until what it no longer needs is freed as well.
         std::thread::sleep(Duration::from_secs(1));
-        has = own_memory(pid);
     }
-    assert!((28..42).contains(&has), "{has} MiB");
+    // What it no longer needs is freed after that, on a busy machine a good while after.
+    let mut since = Instant::now();
+    wait_for("the memory to be given back, for a second", || {
+        let has = own_memory(pid);
+        if !(28..42).contains(&has) {
+            since = Instant::now();
+        }
+        (since.elapsed() >= Duration::from_secs(1)).then_some(())
+    });
 }
