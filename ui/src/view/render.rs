@@ -398,13 +398,13 @@ fn write_styles(
                 );
             }
             if root_floor.is_empty() {
-                tree.set_style(node, style, container, env);
+                tree.share_style(node, style, container, env);
             } else {
-                let floored = style.with_overrides(&root_floor).into_owned();
+                let floored = style.with_overrides(&root_floor);
                 tree.set_style(node, &floored, container, env);
             }
         } else {
-            tree.set_style(node, style, container, env);
+            tree.share_style(node, style, container, env);
         }
         for child in children {
             write_styles(&child, styles, containers, tree, env, depth + 1, available);
@@ -761,6 +761,15 @@ mod tests {
         );
         // Allocations are absolute, so a nested node is offset by its parent.
         assert!(label_alloc.border_box.y >= button_alloc.border_box.y);
+        // A style is 14 KiB, and there is one for each node.
+        // Mutation check: call `set_style` below the root.
+        for node in [&button, &label] {
+            let laid_out_by = tree.style_of(node).expect("a style");
+            assert!(Rc::ptr_eq(laid_out_by, &styles[&node_addr(node)]));
+        }
+        // Mutation check: have `drop_styles` do nothing.
+        tree.drop_styles();
+        assert_eq!(Rc::strong_count(&styles[&node_addr(&label)]), 1);
     }
 
     /// The fixture (window > button > label) laid out as a row (a taskbar)
