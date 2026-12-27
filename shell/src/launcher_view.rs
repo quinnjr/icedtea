@@ -258,6 +258,8 @@ pub enum LauncherMsg {
     SearchFocused(bool),
     /// Dismiss the open context menu (Escape).
     ContextMenuDismissed,
+    /// The menu has another size or scale than before.
+    SurfaceChanged,
     /// The frame hook has published the pending menu's window-frame box;
     /// `update` folds this into `Cmd::OpenPopup`. It arrives one frame after
     /// `ContextMenuOpened`, which cannot know the clicked node's allocation
@@ -1518,6 +1520,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             Cmd::None
         }
         LauncherMsg::ContextMenuDismissed => m.close_menu(),
+        // What it is for is somewhere else now, and it was placed on the screen as that was.
+        LauncherMsg::SurfaceChanged => m.close_menu(),
         LauncherMsg::MenuAnchorReady => {
             // The hook published the pending node's box (or an empty map when
             // it is not laid out). Open only for a still-pending menu: an
@@ -1956,13 +1960,19 @@ fn pending_menu_boxes(
 ///
 /// On demand, not every frame: the whole point is to avoid the O(rows x tree)
 /// scan a per-frame republish would cost on the All-apps list.
+///
+/// Any other size, or scale, of the surface than the last is a [`LauncherMsg::SurfaceChanged`].
 pub fn menu_frame_hook(
     menu_open: Rc<Cell<bool>>,
     pending: MenuPending,
     boxes: Rc<RefCell<HashMap<String, Rect>>>,
     tx: InboxSender<LauncherMsg>,
 ) -> impl FnMut(&Window) {
+    let mut last_surface = None;
     move |w: &Window| {
+        if crate::panel::is_another(&mut last_surface, (w.size(), w.scale())) {
+            let _ = tx.send(LauncherMsg::SurfaceChanged);
+        }
         let node = pending.borrow().as_ref().map(|(node, _)| node.clone());
         let published = pending_menu_boxes(menu_open.get(), node.as_deref(), |id| {
             w.allocation(id).map(|alloc| alloc.border_box)
@@ -6208,6 +6218,41 @@ mod tests {
         let cmd = update(&mut m, LauncherMsg::ContextMenuDismissed);
         assert!(matches!(cmd, Cmd::ClosePopup(k) if k == key));
         assert!(m.menu.is_none());
+    }
+
+    /// Also one whose popup has yet to be asked for, or is on its way.
+    // Mutation check: close none.
+    #[test]
+    fn the_context_menu_closes_as_the_surface_changes() {
+        let key = PopupKey::from_raw(4);
+        for steps in 1..=3 {
+            let (mut m, _) = seeded();
+            let cmd = update(&mut m, LauncherMsg::SurfaceChanged);
+            assert!(matches!(cmd, Cmd::None));
+            let mut opening = vec![
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::App { id: "a".into() },
+                    at: (0.0, 0.0),
+                    node: "app_a".into(),
+                },
+                LauncherMsg::MenuAnchorReady,
+                LauncherMsg::MenuPopupOpened(key),
+            ];
+            let late = opening.split_off(steps);
+            for msg in opening {
+                let _ = update(&mut m, msg);
+            }
+            let cmd = update(&mut m, LauncherMsg::SurfaceChanged);
+            let is_closed = matches!(cmd, Cmd::ClosePopup(k) if k == key);
+            assert_eq!(is_closed, steps == 3, "{steps}: {cmd:?}");
+            assert!(m.menu.is_none() && m.menu_key.is_none(), "{steps}");
+            for msg in late {
+                let has_opened = matches!(msg, LauncherMsg::MenuPopupOpened(_));
+                let cmd = update(&mut m, msg);
+                assert!(!matches!(cmd, Cmd::OpenPopup { .. }), "{steps}");
+                assert_eq!(matches!(cmd, Cmd::ClosePopup(_)), has_opened, "{steps}");
+            }
+        }
     }
 
     #[test]

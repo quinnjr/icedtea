@@ -8,11 +8,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use icedtea_contract::{Rectangle, ScreenLayout, WindowId, WindowInfo, WorkspaceInfo};
-use icedtea_harness::{TestClient, VirtualKeyboardClient};
+use icedtea_harness::{OutputChange, TestClient, VirtualKeyboardClient};
+use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::panel::Msg;
 use icedtea_shell::taskbar::CompositorUpdate;
 use icedtea_ui::gallery::Theme;
-use support::{Panel, settled, settled_past, snapshot, win};
+use support::{Panel, clip_entry, settled, settled_past, snapshot, win};
 
 const KEY_ESC: u32 = 1;
 const KEY_3: u32 = 4;
@@ -40,6 +41,14 @@ fn window(id: u32, workspace: u32, geometry: Rectangle) -> WindowInfo {
     }
 }
 
+/// Have `screens` be what whoever asks for the layout is told.
+fn answer(panel: &Panel, screens: &[Rectangle]) {
+    *panel.layout.answer.lock().unwrap() = Some(ScreenLayout {
+        screens: screens.to_vec(),
+        stack: [2, 1, 3, 4, 5, 6, 7, 8].map(WindowId).to_vec(),
+    });
+}
+
 /// `count` workspaces, with some windows on the first ones, and the layout of `screens`.
 fn seed(panel: &Panel, count: u32, screens: &[Rectangle]) {
     let names = ["Main", "Web", "Work", "Music"];
@@ -62,10 +71,7 @@ fn seed(panel: &Panel, count: u32, screens: &[Rectangle]) {
     }
     windows[6].minimized = true;
     windows.retain(|w| w.workspace < count);
-    *panel.layout.answer.lock().unwrap() = Some(ScreenLayout {
-        screens: screens.to_vec(),
-        stack: [2, 1, 3, 4, 5, 6, 7, 8].map(WindowId).to_vec(),
-    });
+    answer(panel, screens);
     let seed = snapshot(windows, workspaces.collect());
     let before = settled(panel.commits());
     panel.send(Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(seed))));
@@ -414,5 +420,112 @@ fn the_workspaces_popup_is_above_a_bar_at_the_bottom() {
             // The dark one is much like the desktop.
             assert!(!support::same(at(left, 6), popup), "off the other edge");
         }
+    }
+}
+
+/// Seed the panel for two screens like its own, with something to paste.
+fn seed_two(panel: &Panel) {
+    seed(panel, 4, &two_screens(panel));
+    let copied = vec![clip_entry(1, "copied")];
+    panel.send(Msg::Clip(Arc::new(ClipUpdate::History(copied))));
+}
+
+fn two_screens(panel: &Panel) -> [Rectangle; 2] {
+    let screen = own_screen(panel);
+    let second = at(screen.width, 0, screen.width, screen.height);
+    [screen, second]
+}
+
+/// Where in the popup what has a name is. The windows in the miniatures have none, and are where
+/// they were seeded.
+fn placed(lines: &[String]) -> Vec<String> {
+    let names = ["root", "switcher", "ws_", "clip", "history"];
+    let is_named = |line: &&String| {
+        let name = line.strip_prefix("popup ");
+        name.is_some_and(|name| names.iter().any(|it| name.starts_with(it)))
+    };
+    lines.iter().filter(is_named).cloned().collect()
+}
+
+/// Open what is at that button of the bar.
+fn open_at(panel: &mut Panel, id: &str) {
+    if id == "clip" {
+        panel.open_clipboard("clip_search");
+    } else {
+        open(panel);
+    }
+}
+
+/// What is open at the bar closes as the output gets another scale, whether the bar has another
+/// width then or not. The window has the keyboard back. What is opened after that is as it is on
+/// an output that was like that from the start.
+// Mutation checks: do not say that the bar has changed; go by the width alone.
+#[test]
+fn the_bars_popups_close_as_the_scale_changes() {
+    let changes = [
+        (1.25, OutputChange::Scale(1.5), 1.5),
+        (1.5, OutputChange::Scale(1.25), 1.25),
+        (1.0, OutputChange::ResizeScaled(2560, 1440, 2.0), 1.0),
+    ];
+    for (before, change, like) in changes {
+        for id in ["clip", "workspaces"] {
+            let mut panel = Panel::spawn_scaled(Theme::Dark, before);
+            let socket = &panel.compositor.socket;
+            let _keyboard = VirtualKeyboardClient::spawn(socket);
+            let mut editor = TestClient::map_toplevel(socket, "editor", "editor");
+            assert!(editor.wait_until(TestClient::toplevel_has_keyboard));
+            seed_two(&panel);
+            open_at(&mut panel, id);
+            assert!(editor.wait_until(|w| !w.toplevel_has_keyboard()));
+            panel.change_output(change);
+            wait_until_closed(&panel);
+            assert!(editor.wait_until(TestClient::toplevel_has_keyboard));
+
+            let mut other = Panel::spawn_scaled(Theme::Dark, like);
+            assert_eq!(panel.output(), other.output(), "{change:?}");
+            seed_two(&other);
+            open_at(&mut other, id);
+            answer(&panel, &two_screens(&panel));
+            open_at(&mut panel, id);
+            let _ = (settled(other.commits()), settled(panel.commits()));
+            let want = placed(&other.report());
+            assert!(want.len() > 1, "{want:?}");
+            panel.wait_until(
+                |lines| placed(lines) == want,
+                &format!("{id} is as for {like} from the start after {change:?}: {want:?}"),
+            );
+            assert!(editor.wait_until(|w| !w.toplevel_has_keyboard()));
+            editor.detach();
+        }
+    }
+}
+
+/// The bar shows something else, and is told of the same screens again: what is open stays.
+// Mutation check: have each frame of the bar be a change of it.
+#[test]
+fn the_bars_popups_stay_as_the_bar_shows_something_else() {
+    for id in ["clip", "workspaces"] {
+        let mut panel = Panel::spawn(Theme::Dark);
+        seed_two(&panel);
+        open_at(&mut panel, id);
+        let _ = settled(panel.commits());
+        let shown = panel.popup_report();
+        assert!(!shown.is_empty());
+        for title in ["One", "Another", "A third"] {
+            let before = settled(panel.commits());
+            let screens = CompositorUpdate::ScreensChanged;
+            panel.send(Msg::Compositor(Arc::new(screens)));
+            panel.send(Msg::Tick);
+            let update = icedtea_contract::WindowUpdate {
+                title: Some(title.to_string()),
+                ..Default::default()
+            };
+            let id = 1;
+            let update = CompositorUpdate::Updated { id, update };
+            panel.send(Msg::Compositor(Arc::new(update)));
+            let _ = settled_past(panel.commits(), before);
+            assert_eq!(panel.popup_report(), shown, "{title}");
+        }
+        assert_eq!(panel.compositor.popups_dismissed(), 0);
     }
 }
