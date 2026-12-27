@@ -10,9 +10,11 @@ Documentation=https://github.com/quinnjr/icedtea
 Requires=icedtea-compositor.service
 Wants=icedtea-registryd.service
 Wants=icedtea-wayland-env.service
+Wants=icedtea-user-dirs.service
 Wants=icedtea-notifications.service
 Wants=icedtea-clipboard.service
 Wants=icedtea-session.service
+Wants=icedtea-system.service
 Wants=icedtea-shell.service
 After=icedtea-compositor.service
 # What there is for any desktop (systemd.special(7)): xdg-desktop-portal does not start without

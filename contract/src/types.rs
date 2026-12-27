@@ -94,8 +94,21 @@ pub struct WindowUpdate {
     pub minimized: Option<bool>,
     pub fullscreen: Option<bool>,
     pub focused: Option<bool>,
+    /// Never set by now: a window that its client hides is told of as closed, and as opened when it
+    /// is shown again, with the same id.
     pub mapped: Option<bool>,
     pub attention: Option<bool>,
+}
+
+/// Where the screens are, and which window is above which: what a miniature of a workspace needs
+/// besides [`WindowInfo`]. A workspace is on all screens at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ScreenLayout {
+    /// The screens that are on, in the coordinates of [`WindowInfo::geometry`].
+    pub screens: Vec<Rectangle>,
+    /// The windows of all workspaces that show something, or would if they were not minimised,
+    /// the topmost last.
+    pub stack: Vec<WindowId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -207,6 +220,7 @@ mod tests {
             Snapshot::SIGNATURE.to_string(),
             "(ta(ussuu(iiii)bbbbb)a(us)ubasbba(ii)b)"
         );
+        assert_eq!(ScreenLayout::SIGNATURE.to_string(), "(a(iiii)au)");
         // `index: usize` marshals as `t` (u64) on 64-bit targets.
         assert_eq!(AltTabState::SIGNATURE.to_string(), "(baut)");
     }

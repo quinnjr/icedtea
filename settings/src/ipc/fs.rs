@@ -95,7 +95,9 @@ fn preview(paths: Vec<String>, tx: InboxSender<Msg>) {
     let failed = (paths.clone(), tx.clone());
     let work = move || {
         for path in paths {
+            let start = std::time::Instant::now();
             let result = crate::wallpaper::preview(std::path::Path::new(&path));
+            tracing::debug!(path = %path, took = ?start.elapsed(), "small picture made");
             let _ = tx.send(Msg::WallpaperPreviewed { path, result });
         }
     };

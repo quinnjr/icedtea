@@ -108,15 +108,17 @@ systemd user unit files, and a small wait helper.
 | `icedtea-compositor.service` | seat + DRM | keeps the lock record in its `RuntimeDirectory=`; `Requires=` by the target, which it ends when it exits for good (see lifecycle); owns `wayland-0` and `org.icedtea.Compositor` |
 | `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, so that it starts before and stops after them, and `Type=simple`, so that none waits until it is ready: one that hangs would keep the screen black. Each client asks until it is there. It gives up after 30 s without `org.icedtea.Registry` |
 | `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor, which restarts it when it recovers from a crash; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness), then restarts the portal backends that have failed or are older than the compositor |
+| `icedtea-user-dirs.service` | home folder | `Wants`; runs `xdg-user-dirs-update`, unless a folder of `user-dirs.dirs` is missing that is in its `user-dirs.defaults` too, which the tool would switch off for good though it may only not be mounted; or without that package makes the user's folders and `user-dirs.dirs` if there is no such file. `Conflicts` with the package's own unit, which `graphical-session-pre.target` pulls in and which would run the tool in any case. `Type=exec` and `Before` the shell, which waits for its start and not for its end; stopped after 30 s |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
 | `icedtea-clipboard.service` | compositor socket, bus | `After`/`Wants` `icedtea-wayland-env`; `ExecStartPre` waits for a bus name where needed |
 | `icedtea-session.service` | bus, `XDG_SESSION_ID`, `org.icedtea.Compositor` | `After`/`Wants` `icedtea-wayland-env` |
 | `icedtea-shell.service` | compositor socket, `org.icedtea.Clipboard` | `After`/`Wants` `icedtea-wayland-env` + clipboard |
-| `icedtea-session.target` | — | `Wants=` the six; the single entry point |
+| `icedtea-session.target` | — | `Wants=` the seven; the single entry point |
 | `icedtea-session-end.service` | — | oneshot, stops the session target; what the compositor starts when it is given up on |
 
-Every service is `Type=simple` (the two oneshots excepted), `Restart=on-failure`
-(the session daemon `Restart=always`), and logs to the journal. Only the compositor
+Every service is `Type=simple` (the two oneshots and the user's folders
+excepted, which run once), `Restart=on-failure` (the session daemon
+`Restart=always`), and logs to the journal. Only the compositor
 has a `StartLimitBurst`. All others are started again after 2 s, for as long as the
 session is there: a bus that is away for a minute would otherwise end them for good. A desktop without a
 compositor is not a degraded session, it is no session, so the target
@@ -170,6 +172,11 @@ process shows the desktop, or leaves the user without a way on.
 *States.* Whether the session is locked, and what its lock screen is doing, are
 two questions with one owner each. The compositor alone knows both, and answers
 with `LockScreen()`; everyone else asks it, each time, and remembers nothing.
+`SessionLockChanged(true)` says that it is time to ask: when the session is locked,
+when its lock screen is declared broken, when it has been gone for a second, and when
+none works 4 s later. It also says that the desktop is off every display, so none is sent
+before that. Until then (`IsLocked`) the daemon asks about a lock screen that is up every
+5 s, and from then on once a minute, in case a signal was lost.
 
 | State | Is it when | Decided by | What happens |
 |---|---|---|---|
@@ -398,7 +405,10 @@ that but the person in front of it. So what the user can do does not depend on i
   locks. A user with neither a locker nor readable settings has to log out then, by
   the notice, and may lose unsaved work. The other choice is to leave the desktop of
   everyone whose registry is down open to whoever opens the lid. Known to have no
-  locker, the session is not locked, as nothing could unlock it.
+  locker, the session is not locked, as nothing could unlock it. The default is the
+  desktop's own, `icedtea-locker`. Without its service of PAM, a file, that one counts as none
+  as long as the session is not locked
+  ([its spec](2026-12-26-icedtea-locker-design.md#settings-and-moving-from-swaylock)).
 - *A damaged lock setting* (one that does not decode, or is of another type) says
   nothing, least of all not to lock. So whoever locks does not read the policy as
   Settings does, where such a key counts as its default. A damaged `locker_command`
@@ -409,7 +419,8 @@ that but the person in front of it. So what the user can do does not depend on i
   know, as it is older, has its default. An old power section that cannot be read is
   imported as a damaged locker and a damaged idle timeout.
 - *If locking is not available*, the user gets a notification that stays: when a
-  lock was asked for and there is no locker, when the policy cannot be read or a
+  lock was asked for and there is no locker, when the desktop's own one could not unlock (which
+  is found out as the session starts), when the policy cannot be read or a
   part of it is damaged, when a locker does not lock, when another program has the daemon's name, and when the
   machine may have slept unlocked. Of several it is the most serious, and the next once that is
   over. One that no notification daemon took is tried again until one does. A text says
@@ -417,6 +428,9 @@ that but the person in front of it. So what the user can do does not depend on i
   It is on the screen once the shell draws notifications (B3); until then only
   the notification daemon has it.
 - If logind does not take `Session.Lock`, the daemon locks without it.
+- A lock that is asked for while the settings are read for the first time waits for them,
+  and comes as soon as they are there. Whoever asked `org.icedtea.Session` hears after 2 s
+  that it has not locked, and a suspend waits as long as for any lock.
 - A lock that is asked for while the daemon starts is kept until the daemon is ready:
   it listens to logind, or has at least asked the bus for that, before it has its name. One that comes by `loginctl` while no
   daemon runs is lost, as logind keeps none.
@@ -477,7 +491,7 @@ ask for a lock that does not come.
 | none | none | no | – | – | – | the same, when they ask |
 | none | none | damaged | – | – | – | what to reset; until then it does not lock by itself. The one above before sleep and when they ask |
 | damaged, not known | | | once it is known, by the timeout from before, if any | the compositor locks | once it is known | what to unset, and that it is damaged |
-| not read yet | | | – | the compositor locks | once it is known, if there is one | that the settings cannot be read, after 10 s or when they ask |
+| not read yet | | | – | the compositor locks | once it is known, if there is one | nothing while they are read, and that the settings cannot be read once that has taken 10 s, or once it has failed and they ask |
 
 A lock that is wanted ends in one of three ways, also if the settings change at that
 moment: it locks, it is tried again, or the user is told. It is dropped only if the user
@@ -651,7 +665,8 @@ and provides wdm's own config (`session/launch/wdm.toml`,
 alongside the entry only because the VM installs from the repo.
 `icedtea-session-start` imports the
 graphical/session variables the user manager needs (`systemctl --user
-import-environment XDG_SESSION_TYPE XDG_SESSION_ID`) and runs
+import-environment XDG_SESSION_TYPE XDG_SESSION_ID`, and `LANG`, `LANGUAGE` and
+`LC_*` as this login has them: those of an earlier one are unset first) and runs
 `systemctl --user start --wait icedtea-session.target`. `--wait` is
 load-bearing: wdm hands the display to the session command and returns to the
 greeter when it exits, so the command must block for the session's lifetime,

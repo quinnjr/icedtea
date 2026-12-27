@@ -40,6 +40,9 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -161,7 +164,7 @@ pub fn restyle(
         } else {
             crate::layout::Container::default()
         };
-        tree.set_style(&node, &computed, container, env);
+        tree.share_style(&node, &computed, container, env);
         styles.insert(node_addr(&node), std::rc::Rc::clone(&computed));
         for child in node.children() {
             stack.push((child, Some(std::rc::Rc::clone(&computed))));
@@ -755,6 +758,8 @@ pub(crate) struct WindowState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    /// Without it a toplevel has no title bar.
+    decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     /// The layer role's shell global.
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     /// The seat `move`/`resize`/`show_window_menu` and the clipboard use.
@@ -869,6 +874,7 @@ impl WindowState {
             compositor: None,
             shm: None,
             wm_base: None,
+            decoration_manager: None,
             layer_shell: None,
             seat: None,
             pointer: None,
@@ -1471,7 +1477,14 @@ impl Window {
                     .ok_or(SurfaceError::MissingGlobal("xdg_wm_base"))?;
                 let xdg_surface = wm_base.get_xdg_surface(&wl_surface, &qh, SurfaceTarget::Window);
                 let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+                // We draw none ourselves, and who does not ask has none.
+                let decoration = state.decoration_manager.as_ref().map(|manager| {
+                    let decoration = manager.get_toplevel_decoration(&xdg_toplevel, &qh, ());
+                    decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+                    decoration
+                });
                 let toplevel = toplevel::Toplevel {
+                    decoration,
                     wl_surface: wl_surface.clone(),
                     xdg_surface,
                     xdg_toplevel,
@@ -1594,6 +1607,7 @@ impl Window {
             Err(err) => return Err(err),
         }
         self.repaint_due = std::mem::take(&mut self.state.repaint_due);
+        self.fold_popup_configures();
         // The repeat timer is ours, not the compositor's: it has to be sampled
         // wherever the pump wakes up, including on a timeout.
         let now = self.clock.now();
@@ -1640,6 +1654,9 @@ impl Window {
                     // gets 16 px icons stretched to 32.
                     self.icons.set_scale(u32::try_from(*factor).unwrap_or(1));
                     self.dirty = true;
+                    for popup in &mut self.popups {
+                        popup.dirty = true;
+                    }
                 }
                 _ => {}
             }
@@ -2477,6 +2494,7 @@ impl Window {
             skia: skia_rs_safe::canvas::Surface::new_raster_n32_premul(w, h)
                 .ok_or(SurfaceError::Render("the popup's raster surface"))?,
             dirty: true,
+            positioner,
         });
         Ok(key)
     }
@@ -2557,6 +2575,64 @@ impl Window {
             .map(|p| &mut p.anim)
     }
 
+    /// Fold any `xdg_popup.configure` that arrived since the last call, so that
+    /// a popup is laid out and painted at the size the compositor last granted.
+    fn fold_popup_configures(&mut self) {
+        for (key, position, size) in std::mem::take(&mut self.state.popup_configures) {
+            if let Some(popup) = self.popups.iter_mut().find(|p| p.key == key)
+                && let Some(role) = popup.popup_mut()
+            {
+                role.position = position;
+                role.size = size;
+                popup.dirty = true;
+            }
+        }
+    }
+
+    /// Have the compositor place popup `key` again, with another size and by the
+    /// rules it was opened with. It is of the old size until that answers, and
+    /// for good with one whose `xdg_wm_base` is older than version 3.
+    ///
+    /// # Errors
+    ///
+    /// [`SurfaceError::Protocol`] for no size, [`SurfaceError::Socket`] if the
+    /// flush fails.
+    pub fn resize_popup(&mut self, key: PopupKey, size: (u32, u32)) -> Result<(), SurfaceError> {
+        let Some(popup) = self.popups.iter_mut().find(|p| p.key == key) else {
+            return Ok(());
+        };
+        if popup.positioner.size == size {
+            return Ok(());
+        }
+        let wanted = Positioner {
+            size,
+            ..popup.positioner
+        };
+        wanted.validate()?;
+        popup.positioner = wanted;
+        let Some(role) = popup.popup().map(|popup| popup.xdg_popup.clone()) else {
+            return Ok(());
+        };
+        let Some(wm_base) = self.state.wm_base.as_ref().filter(|_| role.version() >= 3) else {
+            tracing::debug!("this compositor cannot give an open popup another size");
+            return Ok(());
+        };
+        let positioner = wm_base.create_positioner(&self.qh, ());
+        wanted.apply(&positioner);
+        role.reposition(&positioner, 0);
+        positioner.destroy();
+        self.conn.flush().map_err(socket_error)
+    }
+
+    /// Whether the window, or popup `key` of it, has to be painted for a reason
+    /// that its tree does not have: another size or scale, or an icon that came.
+    pub(crate) fn is_dirty(&self, key: Option<PopupKey>) -> bool {
+        match key {
+            None => self.dirty,
+            Some(key) => self.popups.iter().any(|p| p.key == key && p.dirty),
+        }
+    }
+
     /// Paint one popup surface with `f` and commit it.
     ///
     /// The popup equivalent of [`Window::paint_with`], and the seam contract
@@ -2581,17 +2657,7 @@ impl Window {
         f: impl FnOnce(&mut skia_rs_safe::canvas::Surface),
     ) -> Result<bool, SurfaceError> {
         self.drain_releases();
-        // Fold any `xdg_popup.configure` that arrived since the last call, so
-        // the size painted into is the size the compositor last granted.
-        for (configured_key, position, size) in std::mem::take(&mut self.state.popup_configures) {
-            if let Some(popup) = self.popups.iter_mut().find(|p| p.key == configured_key)
-                && let Some(role) = popup.popup_mut()
-            {
-                role.position = position;
-                role.size = size;
-                popup.dirty = true;
-            }
-        }
+        self.fold_popup_configures();
         let configured = self
             .state
             .pending_ack
@@ -3023,6 +3089,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(6), qh, ())),
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
             "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(5), qh, ())),
+            "zxdg_decoration_manager_v1" => {
+                state.decoration_manager = Some(registry.bind(name, 1, qh, ()));
+            }
             "zwlr_layer_shell_v1" => {
                 state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
             }
@@ -3360,6 +3429,9 @@ pub fn region_rect(rect: &crate::layout::Rect) -> (i32, i32, i32, i32) {
 
 delegate_noop!(WindowState: ignore wl_compositor::WlCompositor);
 delegate_noop!(WindowState: ignore wl_region::WlRegion);
+delegate_noop!(WindowState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+// Nothing is drawn otherwise by the answer.
+delegate_noop!(WindowState: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 delegate_noop!(WindowState: ignore wl_shm::WlShm);
 delegate_noop!(WindowState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WindowState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);

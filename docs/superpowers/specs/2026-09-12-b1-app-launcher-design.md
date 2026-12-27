@@ -54,6 +54,64 @@ One new surface in the existing shell process (the panel's own pattern:
   or touch came in between, so that Super+arrow and the like do not open
   the menu. Like any shortcut it can be changed or removed, and it does
   nothing on a locked screen or while a client inhibits shortcuts.
+- **Typing ahead:** the menu takes a moment to come. What is typed after
+  the shortcut goes to its search all the same, in order, and none of it to
+  the window that still has the keyboard (`compositor/src/start_menu.rs`).
+  - The compositor holds the keys back (`wlr`'s `Runtime::hold_keys`) from
+    the shortcut on, whatever that is set to, and hands them over once the
+    menu's surface has the keyboard and the shell says it is there. Enter and Escape are among them and do
+    what they do in an open menu. If anything else has the keyboard by then,
+    such as an open menu that keeps it, the keys are dropped.
+  - Only the shell's own menu gets them: a layer surface with the namespace
+    `icedtea-launcher`, of the process that has the name `org.icedtea.Shell`
+    on the session bus, without a security context. A namespace alone is
+    what anyone can say. The bus gives the name to one connection and tells
+    the process that connected, and a sandbox may not own it. A
+    program outside of any sandbox could take the name before the shell
+    does; it could also read the keyboard in other ways. While nobody has
+    the name, no key is held.
+  - The shell says what came of each shortcut (`StartMenuIs`, with the number
+    of the event): `true` once the menu that it opened is on screen, `false`
+    when it closes the one that was open. The compositor does not guess: a
+    menu may be on its way in or out, and the shell also closes it for a
+    popover or a press on the bar. Until the answer the keys are held. After
+    `false` they go to the window that was typed into, once the menu's
+    surface is gone, or nowhere if something else has the keyboard by then.
+    Only an answer of the process with the shell's name to the last shortcut
+    counts.
+  - The shortcut again drops what was held, and holds anew. A press of a
+    button outside of the shell's surfaces or on its bar drops it too, as
+    that closes the menu. One on a notification does not.
+  - Nothing is held on a locked screen or while a client inhibits shortcuts,
+    and a lock drops what is held.
+  - The keys are held for 1.5 seconds at most, and dropped after that. In a build
+    without optimisation, on software rendering, the menu took 0.25 seconds to
+    have the keyboard, 0.6 with each core busy already, and 1.3 at worst with four
+    programs to each core. The rest of what is being typed is lost as well, or a
+    window would have the end of a word and Enter after it. That ends with a pause
+    of half a second, and 5 seconds after the shortcut at the latest: from then on
+    it is for the window again. Shortcuts work meanwhile, and a menu that does
+    come has what is typed from then on. That the menu has closed after all
+    does not end it, unless the window got what was held.
+  - The same goes for a menu whose surface goes in the middle of a word, as when
+    the shell crashes, or closes it for a press outside while its first letters
+    are already typed. What follows Enter, Escape or a press on the menu is for
+    whatever has the keyboard next, and after the shortcut the shell says so.
+    Space may start a program too, so only a letter after it counts.
+  - Whoever presses Escape and types on has all of that in the window. Escape in
+    the menu always closes it, unless a popup of the menu with a grab is open.
+    So what follows is held until the surface is gone. Right after Enter, Space
+    or a press on the menu such a popup may be on its way, and with an active
+    input method Escape may be for that: nothing is held then. Nor is what is
+    typed after Enter. Before the menu is there the compositor keeps Escape to
+    itself, with an input method as well, and signals `StartMenuDismissed`, which
+    the shell answers with `StartMenuIs` as it does the shortcut. A second Escape
+    right after the first goes nowhere, and a later one is for the window.
+  - A click on Start holds nothing. The compositor does not know what a click
+    on the bar is for, and a hand on the mouse has yet to get to the keys. The
+    shortcut right after such a click, before the menu is there, closes it.
+  - An input method that was active for the window lets go of the keyboard as
+    the menu gets it. What was held goes to the menu itself then.
 - **Pure core** (`shell/src/launcher/`, no Wayland): the `.desktop`
   index, the fuzzy matcher, and the pin/tile/recency stores. The view
   renders what the core returns; every behavior is unit-testable
@@ -164,8 +222,8 @@ deterministic ranked list. A non-empty search query renders that list in the
 All pane; the pinned rail and tiles stay app-only.
 
 - **Files** (`FilesProvider`): a bounded, read-only index of
-  `$XDG_DESKTOP_DIR` / `$XDG_DOCUMENTS_DIR` / `$XDG_DOWNLOAD_DIR` (falling
-  back to `$HOME/Desktop|Documents|Downloads`) plus
+  the user's Desktop, Documents and Downloads folders (from `user-dirs.dirs`,
+  see the start-menu spec) plus
   `$XDG_DATA_HOME/recently-used.xbel`, parsed by `parse_recent`
   (`href="file://…"` → `%XX`-decoded path, capped). Entries cap at
   `MAX_FILE_RESULTS`, newest-mtime first, which is also the ranking weight.

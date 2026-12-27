@@ -54,9 +54,11 @@ impl Loop {
         Self { commands, wake }
     }
 
-    pub(crate) fn send(&self, command: DbCommand) {
-        let _ = self.commands.send(command);
+    /// Whether it is there still.
+    pub(crate) fn send(&self, command: DbCommand) -> bool {
+        let is_there = self.commands.send(command).is_ok();
         crate::backend::wake(&self.wake);
+        is_there
     }
 
     fn ask<T>(&self, command: impl FnOnce(Sender<T>) -> DbCommand) -> Option<T> {
@@ -366,7 +368,7 @@ fn sleep_takes(delay_max: Duration) -> Duration {
 
 /// Whether to lock before sleep by this policy, `None` if it is not known.
 fn is_wanted(policy: Option<&Power>) -> bool {
-    policy.is_none_or(|power| power.lock_before_sleep && power.locker_command.is_some())
+    policy.is_none_or(|power| power.lock_before_sleep && power.can_lock())
 }
 
 /// Return once the desktop is off every screen, or there is no point in waiting
@@ -879,6 +881,9 @@ mod tests {
         };
         assert!(is_wanted(Some(&locker(Some("swaylock"), true))));
         assert!(!is_wanted(Some(&locker(None, true))));
+        // It depends on where this runs whether that has its service of PAM.
+        let own = Power::default();
+        assert_eq!(is_wanted(Some(&own)), own.can_lock());
         assert!(!is_wanted(Some(&locker(Some("swaylock"), false))));
         let away = Err(RegistryError::Unavailable("away".to_string()));
         assert_eq!(is_locker_damaged(&away), None, "what was known holds");

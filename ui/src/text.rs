@@ -208,7 +208,6 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
         self.order.clear();
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -540,20 +539,17 @@ impl FontDatabase {
         self.faces.len()
     }
 
-    #[cfg(test)]
-    fn shape_cache_len(&self) -> usize {
+    /// How many runs of text it keeps.
+    pub fn shape_cache_len(&self) -> usize {
         self.shapes.len()
     }
 
     /// Drop every cached face, typeface and shaped run.
     ///
-    /// Nothing in M2 calls this: the sheet is compiled once when the window
-    /// opens and never swapped, so there is no reload edge to invalidate on.
-    /// What bounds the caches instead is their capacity
-    /// (`SHAPE_CACHE_CAPACITY`, `FACE_CACHE_CAPACITY`), which holds
-    /// whether or not anything ever signals a reload. This stays as the hook
-    /// a live theme-reload path would call, and as the way a test proves an
-    /// entry really was cached rather than recomputed.
+    /// What bounds them otherwise is their capacity (`SHAPE_CACHE_CAPACITY`,
+    /// `FACE_CACHE_CAPACITY`). The lock screen calls this so that no answer
+    /// that it has shown is kept, and tests to prove that an entry really was
+    /// cached rather than recomputed.
     pub fn clear_caches(&mut self) {
         self.typefaces.clear();
         self.faces.clear();

@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use icedtea_harness::{Compositor, OUTPUTS, OutputChange, OutputManagerClient};
+use icedtea_settings::app::WIDE_PX;
 use support::{Alloc, POLL, REACT, SettingsDriver};
 
 const KEY_ESC: u32 = 1;
@@ -36,7 +37,18 @@ fn open(page: &str, size: (i32, i32), scale: f64, outputs: u32) -> SettingsDrive
     let mut driver = SettingsDriver::open_in(compositor, "light", page, None);
     driver.wait_shown(page, true);
     // In an output smaller than it wants to be, the window is made to fit after its first frame.
-    let _ = driver.at_rest("root");
+    // The page is made for that width in a frame of its own, which may take longer than what
+    // `at_rest` waits.
+    let started = Instant::now();
+    let widest = (f64::from(size.0) / scale) as i32;
+    loop {
+        let (root, sidebar) = (driver.at_rest("root"), driver.alloc("sidebar"));
+        let is_narrow = root.w < WIDE_PX as i32;
+        if root.w <= widest && is_narrow == (sidebar.w < 100) {
+            break;
+        }
+        assert!(started.elapsed() < REACT, "{sidebar:?} in {root:?}");
+    }
     driver.find_window();
     driver
 }

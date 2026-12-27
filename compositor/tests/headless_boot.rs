@@ -483,12 +483,13 @@ fn an_ssd_window_with_no_live_toplevel_never_gets_a_rect() {
     );
     state.wayland.attach(runtime);
 
-    // Default app id ("term") has no CSD request and doesn't match the
-    // `org.gtk*` CSD heuristic, so `decoration::has_ssd` says yes -- exactly
-    // the common case a real terminal or editor hits. Its `ToplevelKey` is
-    // still one of `for_test`'s dangling ids, though, so the rect creation
-    // this would trigger against a real client instead misses cleanly.
+    // The client leaves the title bar to us, so there is to be one. Its `ToplevelKey` is
+    // one of `for_test`'s dangling ids, though, so the rect creation this would trigger
+    // against a real client instead misses cleanly.
     let ssd_key = ToplevelKey::for_test(1);
+    let ours = Some(wlr::DecorationMode::ServerSide);
+    let ssd_id = wlr::ToplevelId::dangling_nth_for_test(1);
+    wlr::ToplevelHandler::request_decoration_mode(&mut state, ssd_id, ours);
     state.new_toplevel(ssd_key, "term", "Terminal", 1);
     assert_eq!(
         state.wayland.ssd_rect_count(),
@@ -496,10 +497,10 @@ fn an_ssd_window_with_no_live_toplevel_never_gets_a_rect() {
         "a dangling toplevel id can never resolve inside add_rect_in_toplevel"
     );
 
-    // `org.gtk`-prefixed app ids are CSD by the same heuristic -- no strip,
-    // no rect, independent of whether the toplevel id resolves at all.
+    // One that says nothing sees to it itself -- no strip, no rect, independent of whether the
+    // toplevel id resolves at all.
     let csd_key = ToplevelKey::for_test(2);
-    state.new_toplevel(csd_key, "org.gtk.MyApp", "GTK App", 2);
+    state.new_toplevel(csd_key, "own.bar", "GTK App", 2);
     assert_eq!(
         state.wayland.ssd_rect_count(),
         0,

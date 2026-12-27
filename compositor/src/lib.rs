@@ -17,6 +17,7 @@ pub mod layout;
 pub mod lock;
 pub mod render;
 mod sleep;
+mod start_menu;
 pub mod state;
 pub mod text;
 pub mod wayland;
@@ -159,6 +160,11 @@ pub fn run() -> wlr::Result<()> {
     if let Err(err) = runtime.create_xdg_decoration_manager(&display) {
         tracing::error!(%err, "xdg-decoration negotiation is unavailable");
     }
+    // The same for GTK, which knows no other.
+    let ours = wlr::ServerDecorationMode::ServerSide;
+    if let Err(err) = runtime.create_server_decoration_manager(&display, ours) {
+        tracing::error!(%err, "GTK programs draw their own title bars");
+    }
     // Same non-fatal tone as the decoration manager just above: without
     // this global, panels/bars simply cannot bind `zwlr_layer_shell_v1` and
     // the desktop runs with no shell chrome, which is degraded, not dead.
@@ -193,7 +199,7 @@ pub fn run() -> wlr::Result<()> {
     if let Err(err) = runtime.create_screencopy_manager(&display) {
         tracing::error!(%err, "screen capture is unavailable");
     }
-    // Secure screen locking (loginctl lock-session, swaylock, etc.).
+    // Secure screen locking (loginctl lock-session, icedtea-locker, swaylock, etc.).
     // Non-fatal: the crate enforces the security invariants internally, so a
     // failure here just means no client can lock this session.
     // Who may is up to `State::may_lock`.

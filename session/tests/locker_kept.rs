@@ -5,6 +5,7 @@
 
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,11 @@ use icedtea_session::logind::{LogindCall, RecordingLogind};
 use icedtea_session::notice::Trouble;
 use icedtea_session::wm_client::{LockCount, LockScreen, LockState, WmClient};
 
+#[path = "support/alone.rs"]
+mod alone;
+
+use alone::is_alone;
+
 const LOCKED: LockScreen = LockScreen::Locked(LockScreenState::Absent);
 const BLANK: LockScreen = LockScreen::Locked(LockScreenState::Blank);
 const SHOWN: LockScreen = LockScreen::Locked(LockScreenState::Shown);
@@ -23,6 +29,10 @@ const BROKEN: LockScreen = LockScreen::Locked(LockScreenState::Broken);
 struct FakeWm {
     screen: Mutex<LockScreen>,
     display: Mutex<String>,
+    /// Whether a display still shows the desktop.
+    is_open: AtomicBool,
+    /// How often the keeper has looked at a lock screen that is up.
+    looks: AtomicU32,
     /// How long it takes to answer.
     delay: Mutex<Duration>,
     /// How often it was locked, if it tells.
@@ -39,7 +49,10 @@ impl FakeWm {
 
 impl WmClient for FakeWm {
     fn is_locked(&self) -> bool {
-        self.lock_state() == LockState::Locked
+        let is_locked =
+            !self.is_open.load(Ordering::SeqCst) && self.lock_state() == LockState::Locked;
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        is_locked
     }
 
     fn lock_state(&self) -> LockState {
@@ -96,6 +109,8 @@ impl Session {
         let wm = Arc::new(FakeWm {
             screen: Mutex::new(screen),
             display: Mutex::new("wayland-1".to_string()),
+            is_open: AtomicBool::default(),
+            looks: AtomicU32::default(),
             delay: Mutex::default(),
             count: Mutex::default(),
             locker_display: Mutex::default(),
@@ -154,6 +169,15 @@ impl Session {
                 return lockers;
             }
             assert!(Instant::now() < deadline, "{count}: only {lockers:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Until the keeper has seen that a lock screen is up.
+    fn wait_for_a_look(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.wm.looks.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "nobody looks");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -221,6 +245,9 @@ fn a_locker_that_hangs_is_replaced() {
 /// It put itself in the background, where nobody waits for it.
 #[test]
 fn a_broken_lock_screen_is_replaced_wherever_its_locker_is() {
+    if !is_alone("a_broken_lock_screen_is_replaced_wherever_its_locker_is") {
+        return;
+    }
     for is_in_background in [false, true] {
         let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
         session.flow.adopt_lockers();
@@ -276,9 +303,29 @@ fn a_restarted_session_daemon_starts_a_locker_unless_there_is_one() {
     session.wait_for_lockers(1);
     let session = Session::new(SHOWN, "exec sleep 60");
     session.no_more_lockers_than(0);
-    // Someone else's, that ends some time.
+    // Someone else's, that ends some time, as the compositor tells.
     session.wm.set(LOCKED);
+    session.flow.on_session_lock_changed(true);
     session.wait_for_lockers(1);
+}
+
+/// The compositor does not tell that a lock screen went before every display has shown the lock.
+// Mutation checks: take it for told; look as often once it is told.
+#[test]
+fn a_lock_screen_is_looked_after_while_a_display_shows_the_desktop() {
+    let told = Session::new(SHOWN, "exec sleep 60");
+    let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
+    session.wm.is_open.store(true, Ordering::SeqCst);
+    session.wm.set(SHOWN);
+    session.flow.on_session_lock_changed(true);
+    for session in [&told, &session] {
+        session.wait_for_a_look();
+        assert_eq!(session.lockers().len(), 0);
+        session.wm.set(LOCKED);
+    }
+    session.wait_for_lockers(1);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(told.lockers().len(), 0);
 }
 
 #[test]
@@ -367,6 +414,9 @@ fn a_locker_that_ends_in_good_order_without_a_lock_has_failed() {
 /// `swaylock &`: the shell is gone at once, and swaylock takes its time.
 #[test]
 fn what_a_locker_left_in_the_background_gets_to_lock() {
+    if !is_alone("what_a_locker_left_in_the_background_gets_to_lock") {
+        return;
+    }
     let session = Session::new(LockScreen::Unlocked, "sleep 4 & exit 0");
     session.flow.adopt_lockers();
     *session.wm.count.lock().unwrap() = Some(3);
@@ -466,6 +516,8 @@ fn a_lock_waits_for_the_policy_and_the_user_is_told() {
             session.wm.set(LOCKED);
         } else {
             flow.on_lock();
+            assert_eq!(*told.lock().unwrap(), [], "they are being read");
+            flow.policy_failed();
             assert_eq!(*told.lock().unwrap(), [Trouble::NoPolicy]);
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -517,6 +569,60 @@ fn a_locker_gets_the_socket_that_the_compositor_has_for_it() {
         let common = session.wm.display.lock().unwrap().clone();
         let expected = own.map_or(common, str::to_string);
         assert_eq!(session.wait_for_lockers(1)[0].0, expected);
+    }
+}
+
+/// Ours locks an open session only if it could unlock it.
+#[test]
+fn a_locker_is_told_whether_the_session_is_locked_already() {
+    for (screen, expected) in [(LockScreen::Unlocked, "-"), (LOCKED, "1")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("lockers");
+        let command = format!(
+            "echo ${{ICEDTEA_LOCKED:--}} $$ >> {}; exec sleep 60",
+            log.display()
+        );
+        let session = Session::with_command(screen, Some(command), dir);
+        *session.wm.count.lock().unwrap() = Some(3);
+        if screen == LockScreen::Unlocked {
+            session.flow.on_lock();
+        }
+        assert_eq!(session.wait_for_lockers(1)[0].0, expected);
+    }
+}
+
+/// PAM is asked about the account after the unlock, so that this keeps nobody out. The locker
+/// is gone by then, or is ended.
+#[test]
+fn what_a_locker_has_left_to_do_after_the_unlock_gets_done() {
+    if !is_alone("what_a_locker_has_left_to_do_after_the_unlock_gets_done") {
+        return;
+    }
+    for ending in ["exit 0", "exec sleep 60"] {
+        let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
+        session.flow.adopt_lockers();
+        *session.wm.count.lock().unwrap() = Some(3);
+        let log = session.dir.path().join("lockers");
+        let done = session.dir.path().join("done");
+        let mut policy = session.policy("");
+        policy.locker_command = Some(format!(
+            "echo wayland-1 $$ >> {log}; until [ -e {log}.unlock ]; do sleep 0.01; done; setsid sh -c 'sleep 2; touch {done}' & {ending}",
+            log = log.display(),
+            done = done.display()
+        ));
+        session.flow.set_policy(policy);
+        session.flow.on_lock();
+        session.wait_for_lockers(1);
+        session.wm.set(SHOWN);
+        *session.wm.count.lock().unwrap() = Some(4);
+        session.flow.on_session_lock_changed(true);
+        std::fs::write(log.with_extension("unlock"), "").expect("write");
+        std::thread::sleep(Duration::from_millis(100));
+        session.wm.set(LockScreen::Unlocked);
+        session.flow.on_session_lock_changed(false);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(done.exists(), "{ending}: it was ended");
+        session.no_more_lockers_than(1);
     }
 }
 

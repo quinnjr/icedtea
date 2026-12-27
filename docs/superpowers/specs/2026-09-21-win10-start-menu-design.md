@@ -100,13 +100,28 @@ is inside `view()`.
    and the panel otherwise reads as a plain list.
 2. **Middle** (`#launcher_body`) — a horizontal pair:
    - **Left rail** (`#launcher_rail`) — a narrow icon column on the far edge,
-     top-aligned: **Files** (`xdg-open` on `$HOME`), **Settings**
-     (`spawn_settings`'s existing path). **Power** is pinned to the rail's
+     bottom-aligned: the user's folders (below), **Files** (`xdg-open` on
+     `$HOME`), **Settings** (`spawn_settings`'s existing path). **Power** is pinned to the rail's
      **bottom** (its own `#launcher_power` block inside the rail column), so
      the power row leaves the panel's bottom edge.
    - **Content** (`#launcher_content`) — one of three views, exclusive, driven
      by `model.mode` (below): the pinned grid + tiles, the A–Z list, or the
      ranked results.
+     The **folders** are Documents, Downloads, Music, Pictures and Videos, as
+     `user-dirs.dirs` of xdg-user-dirs has them: those that are not switched off
+     (set to `$HOME/`) and exist, under the names that they have on the disk.
+     Without that file it is those with the usual English names. They open like
+     Files, and a search finds them. If `xdg-open` reports within 10 s that it could not
+     open something (its codes 2 to 5: it is gone, no
+     program could open it, that program failed, it may not be read), the menu that is open by then has it as its
+     status line; most often there is none, as the menu closes at the click, and then it is a
+     notification. They are read anew each time the menu opens,
+     on threads of their own, as are the files to search: the menu opens with both
+     as they were the last time, and a folder
+     that does not answer within a second (a network disk) is left out until it
+     does. With all of them the rail takes some 420 px of 600. A screen that is too
+     low for the menu cuts off its top (with the bar at the bottom), and then
+     the avatar goes first, and the folders from Documents down.
 3. **Status** (`#launcher_status`) — the existing optional line, unchanged,
    rendered as the last child after the body when `m.status` is `Some`. With
    Power moved into the rail it is the panel's only bottom-edge content, so it

@@ -77,8 +77,9 @@ const KEPT_SUITES: &[(&str, usize)] = &[
     ("src/taskbar.rs", 8),
     ("src/clipboard.rs", 2),
     // B1: 1 -> 2 (Task 4 added `spawn_app_member_...` for the `SpawnApp`
-    // wire member). The logout is `icedtea-session`'s.
-    ("src/compositor_client.rs", 2),
+    // wire member). The logout is `icedtea-session`'s. 2 -> 3: a question for
+    // the screen layout that cannot be asked is answered all the same.
+    ("src/compositor_client.rs", 3),
     ("tests/live_dbus.rs", 1),
 ];
 

@@ -4,8 +4,10 @@
 //! returns, and every behavior is unit-testable without a compositor.
 
 pub mod menu_store;
+pub mod opener;
 pub mod provider;
 pub mod recent;
+pub mod user_dirs;
 
 pub use icedtea_ui::icons::entry::{
     DesktopEntry, Locale, SHOW_IN_ENV, app_dirs as default_dirs, parse_entry, parse_entry_with_id,
@@ -13,7 +15,7 @@ pub use icedtea_ui::icons::entry::{
 };
 pub use provider::{
     AppsProvider, FileEntry, FilesProvider, ProviderKind, SearchProvider, SearchResult,
-    SettingsProvider, default_file_dirs, rank_results,
+    SettingsProvider, default_recent_path, rank_results,
 };
 
 use std::collections::HashMap;

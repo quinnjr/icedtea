@@ -6,6 +6,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use icedtea_contract::SHELL_BUS_NAME;
 use icedtea_registry_schema::Config;
 use icedtea_registry_schema::loading::{in_background, until_it_works};
 use icedtea_shell::app_icon::{BarIcons, IconWorker};
@@ -22,7 +23,7 @@ use icedtea_shell::style;
 use icedtea_shell::taskbar::CompositorUpdate;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::AppError;
-use icedtea_ui::view::{App, Inbox, InboxSender, PopupEvent};
+use icedtea_ui::view::{App, Inbox, InboxSender};
 use icedtea_ui::window::{SurfaceError, Window};
 
 fn main() {
@@ -240,12 +241,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // worker's `process::exit(1)` (finding F7) would then crash-loop the whole
     // panel under systemd `Restart=on-failure`, taking the working clipboard half
     // down with it, instead of degrading gracefully behind `Offline`.
+    let mut ask_layout: Option<Rc<dyn Fn()>> = None;
     let wm: Rc<dyn CompositorCommands> = match CompositorProxy::new() {
         Ok(proxy) => {
             let (comp_tx, comp_rx) = async_channel::unbounded::<CompositorUpdate>();
             let _comp_forward = forward(comp_rx, tx.clone(), |u| Msg::Compositor(Arc::new(u)));
             compositor_client::spawn(comp_tx);
+            // It goes with the connection, and the shell with that.
+            if let Err(err) = proxy.connection().request_name(SHELL_BUS_NAME) {
+                tracing::warn!(%err, "the start menu will miss what is typed before it is there");
+            }
             compositor_client::end_with(proxy.connection(), "the compositor");
+            let (conn, layout_tx) = (proxy.connection(), tx.clone());
+            ask_layout = Some(Rc::new(move || {
+                let tx = layout_tx.clone();
+                compositor_client::ask_layout(conn.clone(), move |layout| {
+                    let _ = tx.send(Msg::ScreenLayout(layout));
+                });
+            }));
             Rc::new(proxy)
         }
         Err(err) => {
@@ -298,6 +311,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // source of truth for what a frame publishes.
     let mut model = PanelModel::new(wm, clip);
     model.bar_height.set(bar_height);
+    model.switcher.ask = ask_layout;
     model.launcher_ctl = Some(launcher_tx);
     // Task 7: the taskbar's pinned prefix starts from the launcher's persisted
     // config; the launcher reports later pin/unpin changes as
@@ -309,6 +323,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }));
     panel::sync_icons(&mut model);
     let clip_rect = model.clip_rect.clone();
+    let workspaces_rect = model.switcher.button.clone();
     let open_popover = model.open_popover_cell.clone();
     let bar_width = model.bar_width;
     let bar_height = model.bar_height.clone();
@@ -324,16 +339,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     App::new(model, panel::update, panel::view)
         .with_inbox(inbox)
         .with_sheet_from(style::following(style::For::Panel))
-        .on_popup(|ev| match ev {
-            PopupEvent::Opened(key) => Some(Msg::PopoverOpened(key)),
-            PopupEvent::Dismissed(key) => Some(Msg::PopoverDismissed(key)),
-            // `PopupEvent` is `#[non_exhaustive]`; a future variant this
-            // shell does not yet know about is simply not turned into a
-            // message.
-            _ => None,
-        })
+        .on_popup(panel::popup_message)
         .on_frame(panel::frame_hook(
             clip_rect,
+            workspaces_rect,
             open_popover,
             popup_report,
             width_tx,
@@ -363,11 +372,11 @@ mod tests {
 
     /// `frame_hook`'s clip-rect publication in isolation from `Window`: the
     /// popover's anchor is the `clip` button's border box, when the window
-    /// can resolve it. (`clip_border_box` now lives in the lib alongside
+    /// can resolve it. (`border_box_of` now lives in the lib alongside
     /// `frame_hook`, its sole non-test caller.)
     #[test]
     fn the_clip_box_is_published_when_the_button_resolves() {
-        let got = icedtea_shell::panel::clip_border_box(|id| match id {
+        let got = icedtea_shell::panel::border_box_of("clip", |id| match id {
             "clip" => Some(alloc(700.0, 0.0, 40.0, 28.0)),
             _ => None,
         });
@@ -379,7 +388,7 @@ mod tests {
     /// default when it is.
     #[test]
     fn the_clip_box_is_none_when_the_button_has_not_resolved() {
-        let got = icedtea_shell::panel::clip_border_box(|_| None);
+        let got = icedtea_shell::panel::border_box_of("clip", |_| None);
         assert_eq!(got, None);
     }
 

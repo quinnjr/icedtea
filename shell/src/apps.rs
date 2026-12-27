@@ -321,8 +321,22 @@ fn keep_gsettings(told: &Receiver<Told>, file: Option<PathBuf>, limits: Limits) 
 
 const SCHEMA: &str = "org.gnome.desktop.interface";
 const THEME: &str = "gtk-theme";
+/// Which buttons a program has that draws its own title bar: by itself no more than one to close.
+/// As in our own they are on the right.
+const BUTTONS: &str = "button-layout";
+const USUAL_BUTTONS: &str = "'appmenu:close'";
+const OUR_BUTTONS: &str = "':minimize,maximize,close'";
 
-/// What [`SCHEMA`] is to have.
+/// Where `key` is.
+fn schema_of(key: &str) -> &'static str {
+    if key == BUTTONS {
+        "org.gnome.desktop.wm.preferences"
+    } else {
+        SCHEMA
+    }
+}
+
+/// What [`SCHEMA`] is to have. The buttons go by nothing that is chosen.
 #[derive(PartialEq)]
 struct Wanted {
     scheme: ColorScheme,
@@ -363,11 +377,16 @@ impl Wanted {
     /// `gsettings` is part of GLib, and what it writes every GTK program is told of.
     /// What cannot be done holds up nothing else, and the first of that is the error.
     fn set(&self, kept: &mut Kept) -> Result<(), String> {
+        kept.program.is_stuck.set(false);
+        // Either schema may be missing without the other.
+        self.set_look(kept).and(kept.set_buttons())
+    }
+
+    fn set_look(&self, kept: &mut Kept) -> Result<(), String> {
         let (scheme, usual) = match self.scheme {
             ColorScheme::Dark => ("prefer-dark", "'Adwaita-dark'"),
             ColorScheme::Light => ("prefer-light", "'Adwaita'"),
         };
-        kept.program.is_stuck.set(false);
         kept.program.run(&["set", SCHEMA, "color-scheme", scheme])?;
         let mut done = match &self.theme {
             Some(theme) => kept.set(THEME, theme).or_else(|err| {
@@ -403,7 +422,7 @@ fn is_own_of_gtk(name: &str) -> bool {
     matches!(name.trim_matches('\''), "Adwaita" | "Adwaita-dark")
 }
 
-/// What was there before we set a key of [`SCHEMA`].
+/// What was there before we set a key.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Own {
     /// The user's value, if it is another than the key has by itself.
@@ -514,6 +533,11 @@ impl Kept {
         }
         self.told.remove(key);
         let now = self.program.get(key)?;
+        self.set_from(key, value, now)
+    }
+
+    /// [`Kept::set`] for a key that is `now` that.
+    fn set_from(&mut self, key: &'static str, value: &str, now: String) -> Result<(), String> {
         let own = self.all()?.remove(key);
         // What was given up before may still come.
         let maybe = own.as_ref().filter(|own| !own.is_sure());
@@ -533,7 +557,7 @@ impl Kept {
         self.write()?;
         // One after the other is served: after this, nothing from before comes any more.
         if now != value || !is_sure {
-            self.program.run(&["set", SCHEMA, key, value])?;
+            self.program.run(&["set", schema_of(key), key, value])?;
         }
         if let Some(own) = self.all()?.get_mut(key) {
             own.ours.truncate(1);
@@ -562,8 +586,8 @@ impl Kept {
             self.write()?;
         }
         let done = match value {
-            Some(value) => self.program.run(&["set", SCHEMA, key, value]),
-            None => self.program.run(&["reset", SCHEMA, key]),
+            Some(value) => self.program.run(&["set", schema_of(key), key, value]),
+            None => self.program.run(&["reset", schema_of(key), key]),
         };
         done.map(drop)
     }
@@ -582,6 +606,38 @@ impl Kept {
         }
         let own = self.all()?.get(key).cloned();
         Ok((now, own))
+    }
+
+    /// Have programs show our buttons in their own title bars, unless the user has chosen others.
+    /// Once and for all: who has the usual ones after that wants those. It is not done before a
+    /// call is through, and the first of `ours` is what the next one is for.
+    fn set_buttons(&mut self) -> Result<(), String> {
+        let own = self.all()?.get(BUTTONS).cloned();
+        if self.told.contains_key(BUTTONS) || own.as_ref().is_some_and(Own::is_sure) {
+            return Ok(());
+        }
+        let now = self.program.get(BUTTONS)?;
+        let value = match own {
+            Some(own) if own.ours.contains(&now) => own.ours[0].clone(),
+            // Set by the user since a call that was given up. It is put there once more, after
+            // what may still come of that.
+            Some(mut own) => {
+                let given_up = own.ours[0].clone();
+                if given_up != USUAL_BUTTONS {
+                    // No call is for those: if they are there again, it is by the user.
+                    own.ours.retain(|one| one != USUAL_BUTTONS);
+                }
+                own.may_be(given_up);
+                self.all()?.insert(BUTTONS.to_owned(), own);
+                now.clone()
+            }
+            None if now == USUAL_BUTTONS => OUR_BUTTONS.to_owned(),
+            None => {
+                self.told.insert(BUTTONS, now);
+                return Ok(());
+            }
+        };
+        self.set_from(BUTTONS, &value, now)
     }
 
     /// What `key` would be without us.
@@ -667,13 +723,13 @@ struct Gsettings {
 
 impl Gsettings {
     fn get(&self, key: &str) -> Result<String, String> {
-        self.run(&["get", SCHEMA, key])
+        self.run(&["get", schema_of(key), key])
     }
 
     /// What `key` is where nobody has set it.
     fn usual(&self, key: &str) -> Result<String, String> {
         let mut command = Command::new("gsettings");
-        command.args(["get", SCHEMA, key]);
+        command.args(["get", schema_of(key), key]);
         // A store of its own, with nothing in it.
         self.said(command.env("GSETTINGS_BACKEND", "memory"))
     }
@@ -775,7 +831,7 @@ mod tests {
     /// What a call does about one of the files `*.stuck` that is there it does until that is gone.
     const FAKE: &str = r#"#!/bin/sh
 if [ "$GSETTINGS_BACKEND" = memory ]; then
-    echo "'Usual'"
+    if [ "$3" = button-layout ]; then echo "'appmenu:close'"; else echo "'Usual'"; fi
     exit
 fi
 echo "$@" >> "$0.asked"
@@ -783,6 +839,8 @@ date +%s%N >> "$0.times"
 if mv "$0.once.stuck" "$0.was" 2> /dev/null; then exec sleep 1000; fi
 if [ -e "$0.all.stuck" ]; then exec sleep 1000; fi
 if [ -e "$0.no.stuck" ]; then echo "No such schema" >&2; exit 1; fi
+if [ -e "$0.$2.stuck" ]; then echo "No such schema" >&2; exit 1; fi
+if [ "$1 $3" = "set button-layout" ] && [ -e "$0.buttons.stuck" ]; then exec sleep 1000; fi
 if [ "$1 $3" = "set gtk-theme" ] && [ -e "$0.theme.stuck" ]; then exec sleep 1000; fi
 case $1 in
     get) cat "$0.$3";;
@@ -806,8 +864,18 @@ esac
     const NEVER: Duration = Duration::from_secs(3600);
 
     impl Fake {
-        /// With the file `stuck` there from the start.
+        /// With the file `stuck` there from the start, and buttons that the user has chosen.
         fn start(stuck: &str, call: u64, pause: Duration, longest: Duration) -> Fake {
+            Fake::with_buttons("'close:'", stuck, call, pause, longest)
+        }
+
+        fn with_buttons(
+            buttons: &str,
+            stuck: &str,
+            call: u64,
+            pause: Duration,
+            longest: Duration,
+        ) -> Fake {
             use std::os::unix::fs::PermissionsExt as _;
             let home = tempfile::tempdir().expect("a directory");
             let at = |path: &str| home.path().join(path);
@@ -842,6 +910,7 @@ esac
             let file = |name: &str| bin.join(format!("gsettings.{name}"));
             std::fs::write(file("gtk-theme"), "'Own'\n").expect("a value");
             std::fs::write(file("font-name"), "'Usual'\n").expect("a value");
+            std::fs::write(file("button-layout"), format!("{buttons}\n")).expect("a value");
             if !stuck.is_empty() {
                 std::fs::write(file(stuck), "").expect("a file");
             }
@@ -1115,6 +1184,127 @@ esac
         fake.wait_asked(arc, before + 1);
         fake.wish(ColorScheme::Light, None, None);
         fake.is_theirs("gtk-theme", "'Own'");
+    }
+
+    const WM: &str = "org.gnome.desktop.wm.preferences";
+
+    fn sets_buttons(buttons: &str) -> String {
+        format!("set {WM} button-layout {buttons}\n")
+    }
+
+    /// The buttons are there by themselves after a call for them that did not end, and are not
+    /// touched any more then, by no choice and by no other start.
+    // Mutation checks: take a call for done that was given up; wait for news after it; set them
+    // each time; give them back with the theme.
+    #[test]
+    fn buttons_that_are_not_set_at_once_are_tried_again() {
+        let pause = Duration::from_millis(200);
+        let fake = Fake::with_buttons(USUAL_BUTTONS, "buttons.stuck", 500, pause, pause);
+        let kept = || std::fs::read_to_string(fake.home.path().join("kept")).unwrap_or_default();
+        fake.wish(ColorScheme::Dark, Some("Arc"), None);
+        fake.wait_asked(&sets_buttons(OUR_BUTTONS), 2);
+        // The rest did not wait for it.
+        assert_eq!(fake.read("gtk-theme"), "'Arc-Dark'\n");
+        let not_sure = format!("button-layout\t\t{OUR_BUTTONS}\t");
+        assert!(kept().starts_with(&not_sure), "{}", kept());
+        fake.free("buttons.stuck");
+        fake.is("button-layout", OUR_BUTTONS);
+        let sure = format!("button-layout\t\t{OUR_BUTTONS}\n");
+        let begun = Instant::now();
+        while !kept().starts_with(&sure) {
+            assert!(begun.elapsed() < WAIT, "{}", kept());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let before = fake.count("button-layout");
+        std::fs::write(fake.file("button-layout"), USUAL_BUTTONS).expect("a value");
+        fake.wish(ColorScheme::Light, None, None);
+        fake.is("gtk-theme", "'Own'");
+        fake.wish(ColorScheme::Dark, None, Some("Inter"));
+        fake.is("font-name", "'Inter 11'");
+        std::thread::sleep(pause * 3);
+        assert_eq!(fake.count("button-layout"), before);
+        assert_eq!(fake.read("button-layout"), USUAL_BUTTONS);
+        assert!(kept().starts_with(&sure), "{}", kept());
+    }
+
+    /// While a call for the buttons is not served, the user chooses some. Those are there in the
+    /// end, whatever comes of that call and however often they change them, and it is done.
+    // Mutation checks: set ours over them; leave theirs without another call; take the usual ones
+    // for untouched after others were seen; forget that it is done.
+    #[test]
+    fn buttons_that_are_chosen_in_between_stay() {
+        let fake = Fake::with_buttons(USUAL_BUTTONS, "buttons.stuck", 500, NEVER, NEVER);
+        let write = |buttons: &str| {
+            std::fs::write(fake.file("button-layout"), format!("{buttons}\n")).expect("a value");
+        };
+        let kept = || std::fs::read_to_string(fake.home.path().join("kept")).unwrap_or_default();
+        let mut scheme = ColorScheme::Light;
+        let mut news = || {
+            scheme = match scheme {
+                ColorScheme::Light => ColorScheme::Dark,
+                ColorScheme::Dark => ColorScheme::Light,
+            };
+            fake.wish(scheme, None, None);
+        };
+        let tries = |buttons: &str, times: usize| fake.wait_asked(&sets_buttons(buttons), times);
+        news();
+        tries(OUR_BUTTONS, 1);
+        write("'X:'");
+        news();
+        tries("'X:'", 1);
+        // Ours come late.
+        write(OUR_BUTTONS);
+        news();
+        tries("'X:'", 2);
+        write(USUAL_BUTTONS);
+        news();
+        tries(USUAL_BUTTONS, 1);
+        write("'X:'");
+        news();
+        tries(USUAL_BUTTONS, 2);
+        write("'Y:'");
+        news();
+        tries("'Y:'", 1);
+        write(OUR_BUTTONS);
+        fake.free("buttons.stuck");
+        news();
+        fake.is("button-layout", "'Y:'");
+        let begun = Instant::now();
+        while !kept().contains("'Y:'\t'Y:'\n") {
+            assert!(begun.elapsed() < WAIT, "{}", kept());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fake.count(&sets_buttons(OUR_BUTTONS)), 1);
+
+        write(USUAL_BUTTONS);
+        let before = fake.count("button-layout");
+        news();
+        fake.wish(ColorScheme::Dark, None, Some("Inter"));
+        fake.is("font-name", "'Inter 11'");
+        assert_eq!(fake.count("button-layout"), before);
+    }
+
+    /// Without the schema of the one the other is set all the same, and it is not tried for ever.
+    // Mutation checks: leave the buttons after the look has failed; do them first and stop there;
+    // go on for ever with what is refused.
+    #[test]
+    fn a_schema_that_is_missing_holds_up_no_other() {
+        let ms = Duration::from_millis;
+        for (missing, there, wanted) in [
+            (WM, "gtk-theme", "'Arc-Dark'"),
+            (SCHEMA, "button-layout", OUR_BUTTONS),
+        ] {
+            let stuck = format!("{missing}.stuck");
+            let fake = Fake::with_buttons(USUAL_BUTTONS, &stuck, 5000, ms(100), ms(400));
+            fake.wish(ColorScheme::Dark, Some("Arc"), None);
+            fake.is(there, wanted);
+            // At once, and after 100, 200 and 400 ms.
+            fake.wait_asked("prefer-dark", 4);
+            std::thread::sleep(ms(1500));
+            assert_eq!(fake.count("prefer-dark"), 4, "{missing}");
+            assert_eq!(fake.count(&format!("{there} {wanted}")), 1, "{missing}");
+        }
     }
 
     /// Whom the program has started may have its pipe for as long as they like.

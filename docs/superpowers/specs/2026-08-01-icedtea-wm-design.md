@@ -144,7 +144,11 @@ session bus (per-user, started by systemd); the interface is
 - `WorkspaceList(workspaces)` — rename/add/remove.
 - `AltTabState(active, entries, index)` — shell renders the switcher while the
   compositor holds the Alt+Tab key.
-- `StartMenuRequested` — the shortcut for the start menu was used.
+- `StartMenuRequested` — the shortcut for the start menu was used. What is typed
+  after it is held for the menu of whoever has the name `org.icedtea.Shell`,
+  which answers with `StartMenuIs(seq, is_open)`.
+- `StartMenuDismissed` — Escape was pressed after that, before the menu was
+  there. It is answered in the same way.
 - `ConfigReloaded(appearance)` — theme colors, bar geometry, fonts.
 
 ### Compositor-side bridge
@@ -198,11 +202,67 @@ HiDPI handled via output scale; per-output scene graphs.
 
 ### Decorations (hybrid)
 
-Apps that request CSD via `xdg-decoration` skip SSD. Everything else gets a
-compositor title bar with minimize/maximize/close buttons,
-double-click-to-maximize, and drag-to-move on the bar. Button hit-testing
-lives in `decoration.rs`; theme colors come from config appearance so title
-bars match the shell.
+Every window has exactly one title bar. A program that asks for ours, or leaves
+the choice to us, gets the compositor's, with minimize/maximize/close buttons
+and drag-to-move. One that draws its own keeps its own and gets none of ours.
+Button hit-testing lives in `decoration.rs`; theme colors come from config
+appearance so title bars match the shell.
+
+A Wayland client that says nothing about its title bar sees to it itself. That is
+what xdg-shell has as its default and what sway, labwc and KWin do, and it is the
+only way to tell a GTK window with a header bar. How each kind of program decides:
+
+| Program | How it says so | Title bar |
+| --- | --- | --- |
+| Qt, foot, SDL, GLFW, winit | asks for ours by `xdg-decoration` | ours |
+| the same, frameless or borderless | no decoration object, or client side | none |
+| our own toolkit | asks for ours by `xdg-decoration` | ours |
+| Chromium, Electron | `xdg-decoration`: client side, or server side for a native frame | its own, or ours |
+| GTK 3 and 4, with a header bar | KDE protocol: client side | its own |
+| GTK 3 and 4, plain window | KDE protocol: server side | ours |
+| GTK 3, a window that is to have none | KDE protocol: server side, as a plain one | ours |
+| libadwaita | nothing | its own |
+| Firefox | as GTK 3: a header bar with the tabs in it, or a plain window | its own |
+| X11 | Motif hints | ours, or none if it wants no title |
+
+A client may change its mind while it runs, and the frame stays as it is then.
+Destroying the decoration object is saying nothing again: Qt does it for a window
+that becomes frameless.
+
+A header bar gets no bar of ours above it. Users of Windows 10 know one row at the
+top of a window from the programs that put their tabs or tools there, and two
+close buttons on top of each other are what this section is against. The price is
+that these windows look like their toolkit and not like ours.
+
+For a window without our title bar:
+
+- Its edges are ours as for any other window, below all that the client draws. GTK
+  draws a shadow outside its frame with its own edges in it, and those win; a
+  client that has none is resized by ours.
+- Who is pressed or hovered goes by what is seen there, not by the frame: a press on
+  a shadow is for the window that casts it, and nothing below it reacts.
+- Snapped, it is told by the `tiled` states which edges lie against the screen's, and
+  leaves out its shadow and round corners there. The frame is the window geometry,
+  without the shadow, for snapping and maximizing alike.
+- It is told that we can maximize, minimize and fill the screen, and nothing else
+  (`wm_capabilities`), so that it has no menu that does nothing.
+- GTK shows no more than a button to close by itself. The shell sets
+  `org.gnome.desktop.wm.preferences button-layout` to minimize, maximize and close, on the
+  right as in ours, unless the user has chosen something else. It does so once, and keeps
+  what was there with the other values of the user's; one who goes back to the usual
+  buttons keeps those. A `gsettings` that is given up is tried again as for the theme, and
+  it is not done before one is through; what the user chooses until then stays. As the theme does, it holds in a GNOME session of the same user too.
+- A client that says nothing and draws nothing has no title bar. It is still
+  resized by its edges, snapped by the keyboard and listed in the taskbar, but the pointer
+  cannot move it: there is nothing to take it by, and no key that makes all of a window a
+  handle.
+- A press is good for one move or resize, and only if the client was told of it: not one on
+  our title bar or our edges, and not a second one while the window is held.
+
+A client that speaks both protocols goes by `xdg-decoration`, for as long as it has the
+object: there it does as it is told. In the KDE protocol, `org_kde_kwin_server_decoration`,
+the client has the last word. Its default mode is server side, by which GTK does without its
+own title bar.
 
 ### Input and focus
 
@@ -212,13 +272,13 @@ any case. Pointer drag on an SSD title bar moves a window. Alt+Tab held cycles
 focus compositor-side; the shell renders the switcher; on release focus
 commits, and the chosen window is raised in any case.
 
-A window with our title bar is resized by its edges and corners. The grips are
+A window is resized by its edges and corners, whoever draws its title bar. The grips are
 6 px wide and lie outside of the frame, so that they take nothing from the
 client; a corner reaches 16 px along either side. The cursor shows which way an
 edge goes, before it is pressed and until it is let go of. A press on one
 focuses and raises the window, no client hears of it, and Escape has the window
-as it was. What is above an edge wins over it: another window, the bar, a menu.
-A window that draws its own decorations has its own edges.
+as it was. What is above an edge wins over it: another window, the bar, a menu,
+and what the window's client draws there itself.
 
 - A maximized or fullscreen window has no edges to take, and a snapped one only
   those that are not at the side of the screen. It floats once it is resized.
@@ -289,10 +349,21 @@ scripted DBus signal sequences.
 ### Surfaces
 
 - Taskbar (bottom, exclusive zone): grouped-by-app_id buttons — icon plus
-  count badge; click focuses the app's most-recently-used window; middle-click
-  closes it; right-click context menu (close / move-to-workspace). Active app
+  count badge; click focuses the app's most-recently-used window, or minimizes
+  the active one, see below; middle-click closes it; right-click context menu (close / move-to-workspace). Active app
   highlighted. System tray (StatusNotifier via zbus) at the right end.
   Workspace pager widget included.
+  A click on the button of the active window minimizes it, as in Windows, and the
+  window that was active before it is so again. For one that draws its own title bar
+  without such a button it is the only way with the mouse. A click on any other button brings
+  its window up: from behind others, minimized, or on another workspace, and in full
+  screen again if it was. What counts is which window was active as the button was
+  pressed. While the start menu, the clipboard or the workspaces' pop-up is open none is,
+  so that a click then goes back to the window. A menu of a window's own takes the click to close, as
+  it does any other outside of it, and the next one counts. Clicks in quick
+  succession take turns, for up to a second before the compositor's word on each comes.
+  A dialog has a button of its own and stays when its window is minimized, as for
+  the button on the title bar: `wlr` (0.20.43) does not say whose dialog it is.
 - Start menu: GTK popover anchored to the taskbar — search box, pinned apps,
   full app list (parsed .desktop files), power menu (logout/reboot/shutdown
   via loginctl). The shell spawns launched apps directly. Includes a Settings
