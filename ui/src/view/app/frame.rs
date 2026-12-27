@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::shm::{Memory, POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS, Slot, SlotPool};
+use crate::view::render::{Restyled, restyle_changed};
 use skia_rs_safe::canvas::Surface;
 
 /// How much of a frame is made anew.
@@ -140,28 +141,14 @@ fn buffer(size: (u32, u32)) -> Memory {
 }
 
 impl Shown {
-    /// Whether the surface of `root` has to be laid out for this frame, for a
-    /// `reason` that `root` does not have, or for one that it has.
-    fn is_stale(&mut self, root: &Node, size: (u32, u32), reason: bool) -> bool {
-        let reason = reason || self.version != root.version() || self.size != size;
-        let owed = std::mem::replace(&mut self.owed, reason);
-        (self.version, self.size) = (root.version(), size);
-        self.unpainted |= reason;
-        reason || owed
-    }
-
-    /// It was laid out, with another style for `restyled` nodes. If that moved
-    /// anything, its controllers have yet to see that. A frame that was only
-    /// owed is not painted if it is like the last one.
-    fn laid_out(&mut self, root: &Node, layout: &LayoutTree, restyled: usize) {
-        self.unpainted |= restyled > 0;
+    /// It was laid out. If that moved anything, its controllers have yet to see that, and it has
+    /// to be painted.
+    fn laid_out(&mut self, root: &Node, layout: &LayoutTree) {
         let geometry = geometry(root, layout);
         if geometry != self.geometry {
             self.geometry = geometry;
             (self.owed, self.unpainted) = (true, true);
         }
-        // What the layout itself did to the nodes, as of a scrollbar, is in it.
-        self.version = root.version();
     }
 }
 
@@ -174,56 +161,80 @@ fn geometry(root: &Node, layout: &LayoutTree) -> Vec<Option<crate::layout::Alloc
 impl<Msg: Clone + 'static> Tree<'_, Msg> {
     /// Bring the styles and the layout up to date for a surface of `size`, if the tree is another
     /// than at the last frame, or for a `reason` that it does not show.
+    ///
+    /// A frame that was only owed is not painted if it is like the last one.
     pub(super) fn lay_out(
         &mut self,
         look: &mut Look<'_>,
         size: (u32, u32),
         reason: bool,
     ) -> Result<(), LayoutError> {
+        let (tree, generation, looks) = self.root.version();
+        let shown = &mut *self.shown;
         let is_forced = look.painting == Painting::All;
-        if self.shown.is_stale(self.root, size, reason) || is_forced {
-            self.shown.unpainted |= is_forced;
-            let restyled = self.lay_out_all(look, size)?;
-            self.shown.laid_out(self.root, self.layout, restyled);
+        let is_told = reason || (shown.version.0, shown.version.2) != (tree, looks);
+        let is_told = is_told || shown.size != size;
+        let is_owed = std::mem::take(&mut shown.owed);
+        let is_new = is_told || shown.version.1 != generation;
+        if !(is_new || is_owed || is_forced) {
+            return Ok(());
         }
+        shown.size = size;
+        let restyled = self.restyle(look);
+        let is_old = is_told || restyled.is_layout_old;
+        let is_other = is_told || restyled.is_other || !restyled.nodes.is_empty();
+        self.shown.unpainted |= is_other || is_forced;
+        // What the last layout did to the nodes is no reason for one more after this.
+        self.shown.owed = is_new && is_old;
+        if is_old || is_owed || is_forced {
+            self.compute(look, size)?;
+            self.shown.laid_out(self.root, self.layout);
+        }
+        // What the layout itself did to the nodes, as of a scrollbar, is in it.
+        self.shown.version = self.root.version();
         Ok(())
     }
 
-    /// Restyle all nodes, then lay them out against `size`. Returns how many have another style.
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a surface is never 2^24 px on a side"
-    )]
+    /// Restyle the nodes, then lay them out against `size`, whether that was done or not.
     pub(super) fn lay_out_all(
         &mut self,
         look: &mut Look<'_>,
         size: (u32, u32),
-    ) -> Result<usize, LayoutError> {
-        let now = look.clock.now();
-        self.layout.drop_styles();
+    ) -> Result<(), LayoutError> {
+        self.restyle(look);
+        self.compute(look, size)
+    }
+
+    fn restyle(&mut self, look: &mut Look<'_>) -> Restyled {
+        let (sheet, env) = (look.sheet, &look.env);
         if look.painting == Painting::All {
             self.anims.forget();
         }
-        let (sheet, env) = (look.sheet, &look.env);
-        let restyled = restyle_tree(self.root, sheet, env, self.styles, self.anims, now);
+        if self.anims.restyles_all(self.root, sheet, env, self.styles) {
+            self.layout.drop_styles();
+        }
+        let now = look.clock.now();
+        restyle_changed(self.root, sheet, env, self.styles, self.anims, now)
+    }
+
+    fn compute(&mut self, look: &mut Look<'_>, size: (u32, u32)) -> Result<(), LayoutError> {
         let mut measure = ControllerMeasure {
             instances: &mut *self.instances,
-            sheet,
+            sheet: look.sheet,
             fonts: &mut *look.fonts,
             icons: &mut *look.icons,
             clock: look.clock,
-            env,
+            env: &look.env,
         };
         layout_tree(
             self.root,
             self.styles,
             self.containers,
             self.layout,
-            env,
-            (Some(size.0 as f32), Some(size.1 as f32)),
+            &look.env,
+            room(size),
             &mut measure,
-        )?;
-        Ok(restyled)
+        )
     }
 
     /// Paint the surface, as it is at `now`.
@@ -482,4 +493,12 @@ pub(super) fn copy(picture: &Surface, size: (u32, u32)) -> Result<Surface, Surfa
 thread_local! {
     /// How many times a surface has been painted.
     pub(super) static PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a surface is never 2^24 px on a side"
+)]
+fn room(size: (u32, u32)) -> (Option<f32>, Option<f32>) {
+    (Some(size.0 as f32), Some(size.1 as f32))
 }

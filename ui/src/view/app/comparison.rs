@@ -7,7 +7,8 @@
 use super::*;
 use crate::layout::Align;
 use crate::view::builders::{
-    BoxExt as _, box_, button, expander, label, list_box, list_box_row, scrolled_window, widget,
+    BoxExt as _, OverlayExt, box_, button, expander, label, list_box, list_box_row, overlay,
+    scrolled_window, widget,
 };
 use crate::widgets::Orientation;
 use crate::widgets::button::button_from;
@@ -83,6 +84,8 @@ enum Msg {
     Typed(String),
     Mode,
     Busy,
+    /// Nothing turns or blinks.
+    Rest,
     Progress(usize),
     Disable(usize),
     OpenPopup(usize),
@@ -146,6 +149,7 @@ fn view(model: &Model) -> View<Msg> {
             with(2, button("later").class("late").on_click(Msg::OpenPopup(1))),
             with(3, image_named("document-open")),
             spinner().spinning(model.is_busy),
+            overlay(label("below")).overlay(label("on it").valign(Align::End)),
             progress_bar(model.progress as f64 / 10.0),
         ],
     );
@@ -195,6 +199,10 @@ fn update(model: &mut Model, msg: Msg) -> Cmd<Msg> {
         Msg::Typed(text) => model.typed = text,
         Msg::Mode => model.is_dark = !model.is_dark,
         Msg::Busy => model.is_busy = !model.is_busy,
+        Msg::Rest => {
+            model.is_busy = false;
+            model.classes = <_>::default();
+        }
         Msg::Progress(to) => model.progress = to,
         Msg::Disable(index) => {
             model.disabled = (model.disabled != Some(index)).then_some(index);
@@ -361,7 +369,7 @@ fn happen(random: &mut Random, steps: &mut Vec<ScriptStep<Msg>>, at: &mut (f64, 
     }
 }
 
-fn run(seed: u64, count: usize) {
+fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize) -> Frames {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut steps = vec![
         ScriptStep::Event(InputEvent::keyboard_enter(0)),
@@ -375,8 +383,14 @@ fn run(seed: u64, count: usize) {
     let mut at = (5.0, 5.0);
     while steps.len() < count {
         happen(&mut random, &mut steps, &mut at);
+        steps.extend(captures.then_some(ScriptStep::Capture));
     }
-    println!("ICEDTEA_SEED={seed}");
+    if rest > 0 {
+        steps.push(ScriptStep::Message(Msg::Rest));
+        steps.push(ScriptStep::Advance(Duration::from_secs(10)));
+        steps.extend((0..rest).map(|_| ScriptStep::Advance(Duration::ZERO)));
+    }
+    println!("ICEDTEA_SEED={seed}, {painting:?}");
     for (index, step) in steps.iter().enumerate() {
         println!("{index} {step:?}");
     }
@@ -398,9 +412,18 @@ fn run(seed: u64, count: usize) {
             PopupEvent::Dismissed(key) => Some(Msg::Closed(key)),
             PopupEvent::OpenFailed => None,
         });
-    app.painting = Painting::Check;
+    app.painting = painting;
     app.run_offscreen(SIZE, Rc::new(ManualClock::new()), steps)
-        .expect("the offscreen loop runs");
+        .expect("the offscreen loop runs")
+}
+
+/// The seeds, and how many steps of each.
+fn seeds() -> Vec<(u64, usize)> {
+    let seed = std::env::var("ICEDTEA_SEED").ok();
+    match seed.and_then(|it| it.parse().ok()) {
+        Some(seed) => vec![(seed, 400)],
+        None => (1..=6).map(|seed| (seed, 120)).collect(),
+    }
 }
 
 // Mutation check: have `run_offscreen` not touch the surfaces for another sheet or other icons,
@@ -408,29 +431,64 @@ fn run(seed: u64, count: usize) {
 // or `draw` forget a frame it skipped, or not write the third buffer.
 #[test]
 fn a_frame_is_the_same_as_one_made_from_nothing() {
-    let seed = std::env::var("ICEDTEA_SEED")
-        .ok()
-        .and_then(|it| it.parse().ok());
-    match seed {
-        Some(seed) => run(seed, 400),
-        None => (1..=6).for_each(|seed| run(seed, 120)),
+    for (seed, count) in seeds() {
+        run(seed, count, Painting::Check, false, 0);
     }
 }
 
-/// What `last` costs after `steps`, in an app of five rows and an expander in a button, beside a page: how many styles are
-/// resolved, and how often the window is painted.
+/// The comparison itself does some work at each frame that an app does not do by itself.
+// Mutation check: have `lay_out` not lay out, or not paint, for the reason that it is given.
+#[test]
+fn an_app_looks_the_same_as_one_that_makes_everything_anew_each_time() {
+    for (seed, count) in seeds() {
+        let [some, all] =
+            [Painting::Changes, Painting::All].map(|painting| run(seed, count, painting, true, 0));
+        assert!(some.len() > count / 4, "{} frames", some.len());
+        for index in 0..some.len() {
+            let is_same = some.frames[index] == all.frames[index];
+            assert!(is_same, "seed {seed}, frame {index}");
+        }
+    }
+}
+
+/// Once nothing happens or moves any more, and all that was owed is done, nothing is done at all.
+// Mutation check: have `lay_out` owe one more layout for each one that finds the nodes changed,
+// and the overlay take the class of its child away and give it back at each.
+#[test]
+fn an_app_at_rest_does_nothing() {
+    for (seed, count) in seeds() {
+        let work = |rest: usize| {
+            let count_of = || (crate::layout::LAYOUTS.get(), frame::PAINTS.get());
+            let before = count_of();
+            run(seed, count, Painting::Changes, false, rest);
+            let after = count_of();
+            (after.0 - before.0, after.1 - before.1)
+        };
+        assert_eq!(work(8), work(16), "seed {seed}");
+    }
+}
+
+/// What `last` costs after `steps`, in an app of a page beside a button that has five rows
+/// and an expander in it: how many styles are resolved, and how often the window is laid out and
+/// painted.
 fn costs(
     extra: &str,
     steps: impl Fn() -> Vec<ScriptStep<()>>,
     last: impl Fn() -> ScriptStep<()>,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let css = format!(
         "window {{ background-color: #fff; }} box {{ padding: 0; }}
          button {{ min-height: 20px; padding: 5px; margin: 0; border: none; }}
          .page {{ min-height: 500px; }} {extra}"
     );
     let run = |with_last: bool| {
-        let counts = || (crate::css::computed::RESOLVES.get(), frame::PAINTS.get());
+        let counts = || {
+            (
+                crate::css::computed::RESOLVES.get(),
+                crate::layout::LAYOUTS.get(),
+                frame::PAINTS.get(),
+            )
+        };
         let before = counts();
         let view = |(): &()| {
             let rows = (0..5).map(|row| button(&format!("row {row}")).class("row"));
@@ -453,10 +511,10 @@ fn costs(
         app.run_offscreen((300, 500), Rc::new(ManualClock::new()), steps)
             .expect("the offscreen loop runs");
         let after = counts();
-        (after.0 - before.0, after.1 - before.1)
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2)
     };
     let (without, with) = (run(false), run(true));
-    (with.0 - without.0, with.1 - without.1)
+    (with.0 - without.0, with.1 - without.1, with.2 - without.2)
 }
 
 /// The pointer at `y` px on the rows, which are 30 px each and in the middle of the window.
@@ -487,7 +545,7 @@ fn on_the_second_row() -> Vec<ScriptStep<()>> {
 #[test]
 fn a_pointer_that_goes_to_the_next_row_restyles_no_more_than_the_rows() {
     let hover = ".row:hover { background-color: #00f; }";
-    let (styles, paints) = costs(hover, on_the_second_row, || pointer_at(75.0));
+    let (styles, _, paints) = costs(hover, on_the_second_row, || pointer_at(75.0));
     // Four rows, each with its label.
     assert_eq!((styles, paints), (8, 1));
 }
@@ -497,14 +555,17 @@ fn a_pointer_that_goes_to_the_next_row_restyles_no_more_than_the_rows() {
 #[test]
 fn a_pointer_that_moves_within_a_row_costs_nothing() {
     let hover = ".row:hover { background-color: #00f; }";
-    assert_eq!(costs(hover, on_the_second_row, || pointer_at(50.0)), (0, 0));
+    assert_eq!(
+        costs(hover, on_the_second_row, || pointer_at(50.0)),
+        (0, 0, 0)
+    );
 }
 
 /// It can change what a widget draws by itself, or what is dragged.
 // Mutation check: have `is_passing` not ask the widgets, or not whether a button is held.
 #[test]
 fn a_pointer_that_moves_on_any_other_widget_or_with_a_button_held_repaints() {
-    let paints = |steps: &dyn Fn() -> Vec<ScriptStep<()>>, y| costs("", steps, || pointer_at(y)).1;
+    let paints = |steps: &dyn Fn() -> Vec<ScriptStep<()>>, y| costs("", steps, || pointer_at(y)).2;
     let settled = |first: ScriptStep<()>| {
         let settle = (0..3).map(|_| ScriptStep::Advance(Duration::ZERO));
         let steps = on_the_second_row().into_iter().chain([first]);
@@ -528,4 +589,14 @@ fn a_pointer_that_moves_on_any_other_widget_or_with_a_button_held_repaints() {
         1,
         "a button that is held"
     );
+}
+
+/// A row that is only of another colour is where it was, and as large. One with more padding is
+/// not.
+// Mutation check: say that any style lays out alike, or none.
+#[test]
+fn a_row_of_another_colour_is_not_laid_out() {
+    let layouts = |hover: &str| costs(hover, on_the_second_row, || pointer_at(75.0)).1;
+    assert_eq!(layouts(".row:hover { background-color: #00f; }"), 0);
+    assert_eq!(layouts(".row:hover { padding: 6px; }"), 1);
 }

@@ -74,6 +74,23 @@ impl Animations {
         }
     }
 
+    /// Whether the next restyle is of all nodes, for not being like the last one.
+    pub(crate) fn restyles_all(
+        &self,
+        root: &Node,
+        sheet: &CompiledSheet,
+        env: &ResolveEnv,
+        styles: &StyleMap,
+    ) -> bool {
+        let is_same = |last: &LastRestyle| {
+            last.tree == root.tree_id()
+                && last.sheet == sheet.id()
+                && last.env == *env
+                && last.nodes.len() == styles.len()
+        };
+        !self.last.as_ref().is_some_and(is_same)
+    }
+
     /// Have the next restyle be of all nodes.
     pub(crate) fn forget(&mut self) {
         self.last = None;
@@ -131,6 +148,17 @@ impl Animations {
     }
 }
 
+/// What a restyle found.
+#[derive(Default)]
+pub(crate) struct Restyled {
+    /// The nodes that have another style, or their first one.
+    pub nodes: Vec<Node>,
+    /// A node is another than it was in more than the pointer that is on it.
+    pub is_other: bool,
+    /// Something can be of another size, or at another place.
+    pub is_layout_old: bool,
+}
+
 /// Bring the styles of the tree under `root` up to date, feeding every change into
 /// the per-node [`Animations`], and return how many nodes' styles changed.
 ///
@@ -156,20 +184,29 @@ pub fn restyle_tree(
     anims: &mut Animations,
     now: Duration,
 ) -> usize {
+    restyle_changed(root, sheet, env, styles, anims, now)
+        .nodes
+        .len()
+}
+
+/// [`restyle_tree`], and what it found.
+pub(crate) fn restyle_changed(
+    root: &Node,
+    sheet: &CompiledSheet,
+    env: &ResolveEnv,
+    styles: &mut StyleMap,
+    anims: &mut Animations,
+    now: Duration,
+) -> Restyled {
     let (tree, generation) = (root.tree_id(), root.generation());
-    let is_same = |last: &LastRestyle| {
-        last.tree == tree
-            && last.sheet == sheet.id()
-            && last.env == *env
-            && last.nodes.len() == styles.len()
-    };
-    let last = anims.last.take().filter(is_same);
+    let is_all = anims.restyles_all(root, sheet, env, styles);
+    let last = anims.last.take().filter(|_| !is_all);
     if last
         .as_ref()
         .is_some_and(|last| last.generation == generation)
     {
         anims.last = last;
-        return 0;
+        return Restyled::default();
     }
     let is_forced = last.is_none();
     let nodes = last.map(|last| last.nodes).unwrap_or_default();
@@ -182,13 +219,13 @@ pub fn restyle_tree(
         cx: MatchCx::new(),
         nodes,
         live: 0,
-        changed: 0,
+        found: Restyled::default(),
     };
     restyle.node(root, None, is_forced, 0);
     let Restyle {
         mut nodes,
         live,
-        changed,
+        found,
         ..
     } = restyle;
     if live != styles.len() || live != nodes.len() {
@@ -208,7 +245,7 @@ pub fn restyle_tree(
         env: *env,
         nodes,
     });
-    changed
+    found
 }
 
 /// One walk of [`restyle_tree`].
@@ -222,8 +259,7 @@ struct Restyle<'a> {
     nodes: HashMap<NodeAddr, (u64, PseudoStates)>,
     /// How many nodes there are that have a style.
     live: usize,
-    /// How many have another one now.
-    changed: usize,
+    found: Restyled,
 }
 
 impl Restyle<'_> {
@@ -249,7 +285,15 @@ impl Restyle<'_> {
         let addr = node_addr(node);
         self.live += 1;
         let identity = node.identity();
-        let is_other = self.nodes.insert(addr, identity) != Some(identity);
+        let before = self.nodes.insert(addr, identity);
+        let is_other = before != Some(identity);
+        if is_other {
+            let same = before.filter(|(generation, _)| *generation == identity.0);
+            self.found.is_layout_old |= same.is_none();
+            let states = same.map(|(_, states)| states.symmetric_difference(identity.1));
+            let is_hover = states.is_some_and(|states| PseudoStates::HOVER.contains(states));
+            self.found.is_other |= !is_hover;
+        }
         let shown = self.styles.get(&addr).filter(|_| !(is_forced || is_other));
         let shown = shown.map(Rc::clone);
         let is_restyled = shown.is_none();
@@ -278,7 +322,9 @@ impl Restyle<'_> {
             .as_ref()
             .is_none_or(|old| !styles_equal(old, &computed));
         if differs {
-            self.changed += 1;
+            self.found.nodes.push(node.clone());
+            let same = previous.as_deref();
+            self.found.is_layout_old |= same.is_none_or(|old| !lays_out_alike(old, &computed));
             let states = &mut self.anims.states;
             let state = states.entry(addr).or_default();
             let before = previous.as_deref().filter(|_| !self.anims.is_new_sheet);
@@ -295,9 +341,74 @@ impl Restyle<'_> {
             // The layout has this one.
             self.styles.insert(addr, Rc::clone(&previous));
             return previous;
+        } else {
+            self.found.nodes.push(node.clone());
+            self.found.is_layout_old = true;
         }
         computed
     }
+}
+
+/// Whether a node of the style `a` is as large as one of `b`, and has what is in it at the same
+/// place.
+fn lays_out_alike(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    crate::css::registry::longhands()
+        .filter(|prop| !is_only_painted(*prop))
+        .all(|prop| a.raw(prop) == b.raw(prop) && a.is_specified(prop) == b.is_specified(prop))
+}
+
+/// Whether `prop` is only for how a node is painted, in the box that it has anyway.
+fn is_only_painted(prop: crate::css::registry::Prop) -> bool {
+    use crate::css::registry::Prop;
+    matches!(
+        prop,
+        Prop::Color
+            | Prop::Opacity
+            | Prop::Filter
+            | Prop::CaretColor
+            | Prop::GtkSecondaryCaretColor
+            | Prop::TextDecorationColor
+            | Prop::TextShadow
+            | Prop::GtkIconPalette
+            | Prop::GtkIconShadow
+            | Prop::GtkIconFilter
+            | Prop::GtkIconTransform
+            | Prop::Transform
+            | Prop::TransformOrigin
+            | Prop::BorderTopLeftRadius
+            | Prop::BorderTopRightRadius
+            | Prop::BorderBottomRightRadius
+            | Prop::BorderBottomLeftRadius
+            | Prop::BorderTopColor
+            | Prop::BorderRightColor
+            | Prop::BorderBottomColor
+            | Prop::BorderLeftColor
+            | Prop::OutlineStyle
+            | Prop::OutlineWidth
+            | Prop::OutlineColor
+            | Prop::OutlineOffset
+            | Prop::BackgroundColor
+            | Prop::BackgroundClip
+            | Prop::BackgroundOrigin
+            | Prop::BackgroundSize
+            | Prop::BackgroundPosition
+            | Prop::BackgroundRepeat
+            | Prop::BackgroundImage
+            | Prop::BackgroundBlendMode
+            | Prop::BoxShadow
+            | Prop::TransitionProperty
+            | Prop::TransitionDuration
+            | Prop::TransitionTimingFunction
+            | Prop::TransitionDelay
+            | Prop::AnimationName
+            | Prop::AnimationDuration
+            | Prop::AnimationTimingFunction
+            | Prop::AnimationIterationCount
+            | Prop::AnimationDirection
+            | Prop::AnimationPlayState
+            | Prop::AnimationDelay
+            | Prop::AnimationFillMode
+    )
 }
 
 /// Whether the rules had something to say of the same longhands.
@@ -1123,6 +1234,29 @@ mod tests {
             Duration::from_millis(1),
         );
         assert_eq!(changed, 0);
+    }
+
+    /// A change that no style shows can still be one that a controller draws, or that has the rest
+    /// move up.
+    // Mutation check: have `Restyle::node` leave out either of the two for a node that is not as
+    // it was.
+    #[test]
+    fn a_restyle_tells_what_else_is_not_as_it_was() {
+        let (sheet, env, window, button, label) = fixture();
+        let (mut styles, mut anims) = (StyleMap::new(), Animations::new());
+        let mut restyle = || {
+            let now = Duration::ZERO;
+            let found = restyle_changed(&window, &sheet, &env, &mut styles, &mut anims, now);
+            (found.nodes.len(), found.is_other, found.is_layout_old)
+        };
+        restyle();
+        assert_eq!(restyle(), (0, false, false), "nothing");
+        label.set_state(PseudoStates::HOVER, true);
+        assert_eq!(restyle(), (0, false, false), "the pointer");
+        label.set_state(PseudoStates::SELECTED, true);
+        assert_eq!(restyle(), (0, true, false), "another state");
+        button.remove_child(&label);
+        assert_eq!(restyle(), (0, true, true), "a node less");
     }
 
     #[test]
