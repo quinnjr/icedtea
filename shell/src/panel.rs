@@ -34,10 +34,10 @@ use crate::compositor_client::CompositorCommands;
 use crate::launcher::TaskbarPin;
 use crate::launcher_view::{in_full, row_text, text_cells};
 use crate::switcher::{Switcher, name_of};
-use crate::system_client::{NoSystem, SystemCommands};
+use crate::system_client::{NoSystem, SystemCommands, Task};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 use crate::tray::{Side, SystemUpdate, Target, Tray};
-use crate::tray_items::Order;
+use crate::tray_items::{ItemUpdate, Order};
 use crate::tray_keys::{Keys, KeysMsg};
 use crate::tray_popup::{self, PopupMsg};
 use crate::tray_store::TrayStore;
@@ -288,6 +288,8 @@ pub struct PanelModel {
     pub tray: Rc<RefCell<Tray>>,
     /// Whose popup [`Opener::TrayIcon`] and [`Opener::TrayMenu`] are.
     pub tray_icon: String,
+    /// The icon of another program that was clicked, until that has said something to it.
+    activates: Option<String>,
     /// Where the area is in the bar, republished as `clip_rect` is.
     pub tray_rect: Rc<Cell<Option<Rect>>>,
     /// Has the places of the icons stored.
@@ -354,6 +356,7 @@ impl PanelModel {
             icons: BarIcons::default(),
             tray: Rc::default(),
             tray_icon: String::new(),
+            activates: None,
             tray_rect: Rc::default(),
             tray_store: None,
             tray_keys: Keys::default(),
@@ -660,6 +663,7 @@ fn close_placed_popover(m: &mut PanelModel) -> Cmd<Msg> {
 /// that window then, and lets the bar open no popup that takes the keyboard. A menu that is not on
 /// screen yet has to go now, though: it would come over the popup, and close it.
 fn close_others(m: &mut PanelModel, kept: Option<Opener>) -> Cmd<Msg> {
+    m.activates = None;
     let goes = |which, is_shown: bool| match kept {
         Some(kept) if kept == which => false,
         None | Some(Opener::Start | Opener::TrayKeys) => true,
@@ -853,6 +857,16 @@ fn show_in_tray(m: &mut PanelModel, what: Opener, icon: &str) -> Cmd<Msg> {
     both(close, open_popover(m, what))
 }
 
+/// The program of this icon has a click, or refused it: then its menu is all that it has.
+fn activated(m: &mut PanelModel, name: &str, is_done: bool) -> Cmd<Msg> {
+    let is_ours = m.activates.take_if(|it| it == name).is_some();
+    let has_menu = m.tray.borrow().items.get(name).map(|item| item.has_menu);
+    if !is_ours || is_done || has_menu != Some(true) {
+        return Cmd::None;
+    }
+    show_in_tray(m, Opener::TrayIcon, name)
+}
+
 fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
     let has_moved = match msg {
         TrayMsg::Pressed(name) => {
@@ -884,7 +898,9 @@ fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
             }
             if tray_view::is_for_program(&m.tray.borrow(), &name) {
                 m.commands.order(&name, Order::Activate(0, 0));
-                return close_others(m, None);
+                let close = close_others(m, None);
+                m.activates = Some(name);
+                return close;
             }
             return show_in_tray(m, Opener::TrayIcon, &name);
         }
@@ -1079,6 +1095,7 @@ fn take(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 // And so the menu does once anything else is pressed: see also
                 // `Msg::BarPressed`. A popup closes without us then.
                 CompositorUpdate::PressedOutside => {
+                    m.activates = None;
                     if m.launcher_open {
                         toggle_launcher(m);
                     }
@@ -1121,9 +1138,20 @@ fn take(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::System(news) => {
             m.tray_keys.tell(KeysMsg::System(news.clone()));
             let news = Arc::unwrap_or_clone(news);
-            // What asks while the other surface is there is for that.
-            if matches!(news, SystemUpdate::Question(_)) && m.tray_keys.is_shown() {
-                return Cmd::None;
+            match &news {
+                // What asks while the other surface is there is for that, unless the popup here is
+                // open again already.
+                SystemUpdate::Question(question) => {
+                    let is_ours = is_open(m, Opener::TrayIcon) && m.tray_icon == "bluetooth";
+                    if !is_ours && m.tray_keys.takes(question) {
+                        return Cmd::None;
+                    }
+                }
+                SystemUpdate::Done(row, _) if tray_popup::is_device(row) => m.tray_keys.done(),
+                SystemUpdate::Item(ItemUpdate::Activated(name, is_done)) => {
+                    return activated(m, name, *is_done);
+                }
+                _ => {}
             }
             let focus = tray_popup::news(&mut m.tray.borrow_mut(), news, &*m.commands);
             both(sync_tray(m), focus_on(focus))
@@ -1139,6 +1167,10 @@ fn take(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         },
         Msg::TrayKeysClosed(number) => {
             let unanswered = m.tray_keys.closed(number, &m.tray.borrow());
+            if let Some(question) = m.tray_keys.left() {
+                m.commands
+                    .run("", Task::Answer(question, false, String::new()));
+            }
             unanswered.map_or(Cmd::None, |event| answer_shortcut(m, event, false))
         }
         Msg::TrayKeysMoved(places) => {

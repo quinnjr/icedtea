@@ -59,10 +59,10 @@ title, a switch where there is one, and the rows of the mock-up.
 
 | | |
 |---|---|
-| Network | the switch for Wi-Fi, networks by strength, the password below the one chosen, connect and disconnect, the wired state |
+| Network | the switch for Wi-Fi, networks by strength, the password below the one chosen, connect and disconnect, forget, one that hides its name, the wired state |
 | Sound | output, volume, mute, each program, microphone |
 | Battery | charge, time, power profile if there is one, brightness, batteries of devices |
-| Bluetooth | the switch, devices, connect and disconnect, the question when pairing |
+| Bluetooth | the switch, devices, connect and disconnect, remove, the question when pairing |
 
 - A wheel step on the sound icon is 5 %, the middle button mutes. The wheel does not go above
   100 %, and does not lower what is above.
@@ -72,15 +72,30 @@ title, a switch where there is one, and the rows of the mock-up.
   when it closes.
 - While something is under way its row says so and cannot be pressed again. An error is a
   sentence in its place until the next try: "The password is wrong.", not the name of an error.
-- Nothing to show has a sentence too: "Wi-Fi is off.", "No networks found.". If the service is
-  not there, so are none of its icons.
+- What was chosen while the last choice is under way (another output, another profile) is done
+  next, the newest alone.
+- Nothing to show has a sentence too: "Wi-Fi is off.", "Networking is off.", "No networks found.".
+  If the service is not there, so are none of its icons. One that does not say how things are
+  within 5 seconds takes its icon with it, until it does.
+- The right button, or the Menu key, on a saved network has "Forget" below it, and on a paired
+  device "Remove". A network that is connected has "Forget" beside "Disconnect".
+- "Other network…" is the last row, for one that hides its name: that, and a password if it has one.
+- A saved network whose password is wrong asks for another one. What is saved is replaced once
+  the new one has worked.
 - A password is in the field, in a type of its own that is wiped and never printed
   (`system_client::Secret`), and in the call. Neither the view nor a log or an error has it. The
-  field is empty after each try and when the pop-up closes.
+  field is empty after each try and when the pop-up closes. It has no undo, what it leaves behind
+  in memory is wiped, and what is hidden in it can't be copied or cut.
 - What the user sets (a volume, a switch) is shown at once, and stays until the daemon has done
   it: a slider does not jump back to where it was on the way. Only the newest value of each is
   sent, and what failed goes back to what is.
 - Pairing ends with its pop-up, and a question that comes when there is none is answered with no.
+  While the surface for the keyboard is there, or on its way, a question is for that. An answer is
+  for the question that was on screen when it was given.
+- A device that asks and is not in the list, or shares its name with another one, is named with its
+  address.
+- Brightness and power profiles are in the pop-up of the battery. A computer without a battery
+  has no icon for them here.
 
 ## How it works
 
@@ -107,8 +122,23 @@ A later set of commits: the shell is the watcher and host of `StatusNotifierItem
 | A picture | up to 256 × 256, its length has to be right; the best size is kept, the others not |
 | Texts | 256 characters, in one line, without control characters |
 | A menu | 200 entries, 4 levels; read when it is opened, forgotten when it closes |
-| A call | 2 seconds. An icon that does not answer is shown with what is known of it |
+| An answer | 8 MiB for an icon and 1 MiB for a menu, or it is not looked into |
+| A call | 2 seconds. An icon that does not answer is shown with what is known of it. If that is nothing it is asked again, 7 times after pauses from 1 to 64 seconds, and at its next signal |
 | News | read once for all that came meanwhile, at most every 100 ms for one icon |
+
+- Another program may be the watcher already. It stays that, and the shell waits in the bus's queue
+  for its name. Nobody can take the name from the shell.
+- Some programs have nothing but a menu, and don't say so: they refuse a click. Their menu opens
+  then. One that does not answer at all may be doing something, so nothing opens.
+- A menu in a menu is announced to its program when it is unfolded, and read again.
+- An icon keeps its place by its id. Chromium, and what is made with it, numbers these anew each
+  time, so there the name of the program's file is what counts.
+- A click lets the program come to the front. The shell tells the compositor its process
+  (`TrayActivated`, heard from the shell alone) and gives it a token of `xdg-activation`. A window of
+  that process gets the keyboard if it asks with a token that names no window: once, within 5
+  seconds, before the next press, never while locked. A program in a sandbox, or one whose window is
+  of another process than its icon, only gets marked as wanting attention, as before. One that shows
+  a hidden window again needs none of this: that has the keyboard as any new window.
 
 Icon names are looked up in the theme; a path or a theme directory that a program names is not
 read. The same rules of placing apply.

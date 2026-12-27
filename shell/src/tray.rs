@@ -13,7 +13,7 @@ use icedtea_contract::system::{
 };
 use icedtea_registry_schema::tray::Places;
 
-use crate::system_client::{Outcome, Setting};
+use crate::system_client::{Outcome, Setting, Task};
 use crate::tray_items::{Item, ItemUpdate};
 use crate::tray_popup::Open;
 
@@ -131,7 +131,7 @@ pub struct Tray {
     pub dragged: Option<String>,
     /// Where that would go now.
     pub over: Option<Target>,
-    /// The one behind the arrow that the right button chose.
+    /// The one that the right button chose, to be put elsewhere.
     pub chosen: Option<String>,
     /// The one that has the keyboard, or had it last.
     pub focused: Option<String>,
@@ -140,6 +140,8 @@ pub struct Tray {
     wishes: BTreeMap<Setting, Wish>,
     /// The rows of pop-ups for which something is under way.
     pub busy: BTreeSet<String>,
+    /// What the user chose meanwhile for one of them, to be done next.
+    pub next: BTreeMap<String, Task>,
     /// What there is only while a pop-up of an icon is open.
     pub open: Open,
 }
@@ -158,6 +160,7 @@ impl Default for Tray {
             has_images: true,
             wishes: BTreeMap::new(),
             busy: BTreeSet::new(),
+            next: BTreeMap::new(),
             open: Open::default(),
         }
     }
@@ -326,7 +329,7 @@ impl Tray {
             self.over = None;
         }
         let chosen = self.chosen.take();
-        self.chosen = chosen.filter(|name| self.side(name) == Some(Side::Behind));
+        self.chosen = chosen.filter(is_there);
     }
 
     #[must_use]

@@ -20,6 +20,8 @@ use icedtea_ui::gallery::Theme;
 use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use support::Panel;
 
+const KEY_1: u32 = 2;
+const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
 
@@ -236,6 +238,76 @@ fn a_network_is_joined_with_its_password() {
     wait_there(&panel, "tray_passphrase");
 }
 
+/// The right button and the Menu key show what else can be done with a network or a device.
+// Mutation checks: show it for one that is not saved; have the keyboard do nothing.
+#[test]
+fn what_is_known_can_be_forgotten() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+    seed(&panel);
+    open(&mut panel, "network", 0);
+    wait_told(&panel, &["[] Scan"]);
+    // One that is not saved has nothing.
+    let (x, y) = panel.popup_point("tray_row_2");
+    panel.click_button(x, y, BTN_RIGHT);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !panel
+            .popup_report()
+            .iter()
+            .any(|line| line.contains("tray_more_of_row"))
+    );
+    let (x, y) = panel.popup_point("tray_row_0");
+    panel.click_button(x, y, BTN_RIGHT);
+    wait_there(&panel, "tray_more_of_row");
+    // From the first of the two to the second.
+    std::thread::sleep(Duration::from_millis(300));
+    keyboard.key_press(KEY_TAB);
+    keyboard.key_press(KEY_ENTER);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let task = loop {
+        assert!(std::time::Instant::now() < deadline, "nothing is forgotten");
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(task) = told(&panel).pop() {
+            break task;
+        }
+    };
+    assert!(task.ends_with(r#"Forget("1")"#), "{task}");
+
+    let more = panel.point("tray_more");
+    panel.click(more.0, more.1);
+    wait_there(&panel, "tray_icon_bluetooth");
+    let (x, y) = panel.popup_point("tray_icon_bluetooth");
+    panel.click(x, y);
+    wait_told(&panel, &["Search 1"]);
+    wait_there(&panel, "tray_row_1");
+    let (x, y) = panel.popup_point("tray_row_1");
+    panel.click_button(x, y, BTN_RIGHT);
+    wait_there(&panel, "tray_more_of_row");
+    let (x, y) = panel.popup_point("tray_more_of_row");
+    panel.click(x, y);
+    wait_told(&panel, &[r#"[device B] Remove("B")"#]);
+
+    // A device that is not in the list asks: it says which one it is. Enter answers it.
+    let question = PairingRequest {
+        id: 4,
+        address: "11:22".into(),
+        name: "Keyboard".into(),
+        kind: PairingKind::EnterPasskey,
+        code: String::new(),
+    };
+    tell(&panel, SystemUpdate::Question(question));
+    wait_there(&panel, "tray_who_asks");
+    wait_there(&panel, "tray_code");
+    std::thread::sleep(Duration::from_millis(300));
+    keyboard.key_press(KEY_ENTER);
+    keyboard.key_press(KEY_1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(told(&panel).is_empty(), "there was no number yet");
+    keyboard.key_press(KEY_ENTER);
+    wait_told(&panel, &[r#"[] Answer(4, true, "1")"#]);
+}
+
 /// The icon of another program is behind the arrow at first, and is put where the user wants it. A
 /// click is for its program, and the right button has its menu, whose entries are pressed once.
 // Mutation checks: open a pop-up by a click; keep it after an entry; ask for the menu twice.
@@ -275,6 +347,19 @@ fn an_icon_of_another_program_has_its_menu() {
     wait_told(&panel, &["app:mail Scroll(1)"]);
     assert!(panel.popup_report().is_empty());
 
+    // It says no to a click now, so its menu is all that it has. Said once more, it is not asked.
+    panel.click(x, y);
+    wait_told(&panel, &["app:mail Activate(0, 0)"]);
+    let no = || SystemUpdate::Item(ItemUpdate::Activated("app:mail".into(), false));
+    tell(&panel, no());
+    wait_told(&panel, &["app:mail OpenMenu"]);
+    wait_there(&panel, "tray_first");
+    panel.click(x, y);
+    panel.wait_until(|_| panel.popup_report().is_empty(), "it closes");
+    tell(&panel, no());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(told(&panel).is_empty() && panel.popup_report().is_empty());
+
     // This one says that it is all menu.
     tell(&panel, is(true));
     std::thread::sleep(Duration::from_millis(300));
@@ -297,7 +382,7 @@ fn an_icon_of_another_program_has_its_menu() {
     let (x, y) = panel.popup_point("tray_entry_2");
     panel.click(x, y);
     wait_there(&panel, "tray_entry_3");
-    assert!(told(&panel).is_empty(), "that only unfolds it");
+    wait_told(&panel, &["app:mail Unfold(2)"]);
     let (x, y) = panel.popup_point("tray_entry_3");
     panel.click(x, y);
     wait_told(&panel, &["app:mail Press(3)"]);

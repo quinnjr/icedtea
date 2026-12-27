@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use icedtea_contract::system::PairingRequest;
 use icedtea_registry_schema::tray::Places;
 use icedtea_ui::layout::Rect;
 use icedtea_ui::view::{App, Cmd, Inbox, InboxSender, PopupEvent, View};
@@ -22,7 +23,7 @@ use xkbcommon::xkb;
 use crate::panel::Msg;
 use crate::system_client::SystemCommands;
 use crate::tray::{Side, SystemUpdate, Target, Tray};
-use crate::tray_items::Order;
+use crate::tray_items::{ItemUpdate, Order};
 use crate::tray_popup::{self, PopupMsg};
 use crate::tray_view::{self, TrayMsg};
 
@@ -58,6 +59,9 @@ pub struct Keys {
     waits: bool,
     /// The event of the shortcut that asked for it, until that is answered.
     asked: Option<u64>,
+    /// The last question of a device that came while the surface was there.
+    question: Option<u64>,
+    unanswered: Option<u64>,
 }
 
 impl Keys {
@@ -70,6 +74,25 @@ impl Keys {
     #[must_use]
     pub fn is_shown(&self) -> bool {
         self.is_shown
+    }
+
+    /// A device asks something. Whether that is for the surface, which may still be on its way,
+    /// or going.
+    pub fn takes(&mut self, question: &PairingRequest) -> bool {
+        if self.live.is_some() {
+            self.question = Some(question.id);
+        }
+        self.live.is_some()
+    }
+
+    /// The question that a surface which has gone may have left without an answer.
+    pub fn left(&mut self) -> Option<u64> {
+        self.unanswered.take()
+    }
+
+    /// Something that was begun has ended, and so has any question about it.
+    pub fn done(&mut self) {
+        self.question = None;
     }
 
     /// Open it, for the shortcut of this event. Whether it comes.
@@ -126,6 +149,7 @@ impl Keys {
             return None;
         }
         self.live = None;
+        self.unanswered = self.question.take();
         if std::mem::take(&mut self.waits) {
             self.begin(tray);
             return None;
@@ -258,6 +282,8 @@ struct KeysModel {
     popup_of: Option<String>,
     /// The icon that is pressed is that one's: the press closes it, and the click does no more.
     closes: bool,
+    /// The icon that was clicked, until its program has said something to that.
+    activates: Option<String>,
     commands: Arc<dyn SystemCommands>,
     /// Where the icons are, as of the last frame.
     boxes: Rc<RefCell<BTreeMap<String, Rect>>>,
@@ -276,6 +302,7 @@ impl KeysModel {
             popup: None,
             popup_of: None,
             closes: false,
+            activates: None,
             commands,
             boxes: Rc::default(),
             moved: Box::new(moved),
@@ -290,8 +317,9 @@ impl KeysModel {
         tray.focused.as_deref().map_or(Cmd::None, tray_view::focus)
     }
 
-    /// The icons are others now, or elsewhere.
-    fn changed(&mut self) -> Cmd<KeysMsg> {
+    /// The icons are others now, or elsewhere. Of them `chosen` had its button below them, which
+    /// may have the keyboard.
+    fn changed(&mut self, chosen: Option<&str>) -> Cmd<KeysMsg> {
         if let Some(name) = &self.popup_of {
             let tray = self.tray.borrow();
             let size = tray_popup::size(&tray, name);
@@ -302,10 +330,31 @@ impl KeysModel {
                 None => Cmd::None,
             };
         }
+        {
+            let tray = self.tray.borrow();
+            let focused = tray.focused.as_deref();
+            let is_there = focused.is_some_and(|name| tray.icon(name).is_some());
+            if is_there && tray.chosen.as_deref() == chosen {
+                return Cmd::None;
+            }
+        }
         match self.focus() {
             Cmd::None => Cmd::Quit,
             focus => focus,
         }
+    }
+
+    /// The program of this icon has a click, or refused it.
+    fn activated(&mut self, name: &str, is_done: bool) -> Cmd<KeysMsg> {
+        // What was done since is newer.
+        if self.activates.take_if(|it| it == name).is_none() || self.popup_of.is_some() {
+            return Cmd::None;
+        }
+        let has_menu = self.tray.borrow().items.get(name).map(|item| item.has_menu);
+        if is_done || has_menu != Some(true) {
+            return Cmd::Quit;
+        }
+        self.open(name.to_string())
     }
 
     fn open(&mut self, name: String) -> Cmd<KeysMsg> {
@@ -357,22 +406,35 @@ fn focus_on(id: Option<&'static str>) -> Cmd<KeysMsg> {
 }
 
 fn take(m: &mut KeysModel, msg: KeysMsg) -> Cmd<KeysMsg> {
+    let chosen = m.tray.borrow().chosen.clone();
     match msg {
         KeysMsg::System(news) => {
             let news = Arc::unwrap_or_clone(news);
+            if let SystemUpdate::Item(ItemUpdate::Activated(name, is_done)) = &news {
+                return m.activated(name, *is_done);
+            }
             let focus = tray_popup::news(&mut m.tray.borrow_mut(), news, &*m.commands);
-            Cmd::Batch(vec![m.changed(), focus_on(focus)])
+            Cmd::Batch(vec![m.changed(chosen.as_deref()), focus_on(focus)])
         }
         KeysMsg::Places(places) => {
-            m.tray.borrow_mut().place(places);
-            m.changed()
+            let mut tray = m.tray.borrow_mut();
+            let side = tray.focused.as_deref().and_then(|name| tray.side(name));
+            tray.place(places);
+            let is_elsewhere = tray.focused.as_deref().and_then(|name| tray.side(name)) != side;
+            drop(tray);
+            // It has another button there.
+            if is_elsewhere && m.popup_of.is_none() {
+                m.tray.borrow_mut().chosen = None;
+                return m.focus();
+            }
+            m.changed(chosen.as_deref())
         }
         KeysMsg::Tray(msg) => update_tray(m, msg),
         KeysMsg::LookChanged => Cmd::None,
         KeysMsg::Popup(PopupEvent::Opened(key)) => {
             m.popup = Some(key);
             // It may be another size by now.
-            Cmd::Batch(vec![m.changed(), focus_on(Some(tray_popup::FIRST))])
+            Cmd::Batch(vec![m.changed(None), focus_on(Some(tray_popup::FIRST))])
         }
         KeysMsg::Popup(_) => {
             (m.popup, m.popup_of) = (None, None);
@@ -402,8 +464,10 @@ fn update_tray(m: &mut KeysModel, msg: TrayMsg) -> Cmd<KeysMsg> {
             let is_for_program = tray_view::is_for_program(&tray, &name);
             drop(tray);
             if is_for_program {
+                // It goes once the program has the click, or has nothing but a menu.
                 m.commands.order(&name, Order::Activate(0, 0));
-                return Cmd::Quit;
+                m.activates = Some(name);
+                return Cmd::None;
             }
             return m.open(name);
         }
@@ -466,7 +530,7 @@ fn update_tray(m: &mut KeysModel, msg: TrayMsg) -> Cmd<KeysMsg> {
             if is_pressed {
                 return Cmd::Quit;
             }
-            return Cmd::Batch(vec![m.changed(), focus_on(focus)]);
+            return Cmd::Batch(vec![m.changed(None), focus_on(focus)]);
         }
         // With a pointer the icons can be dragged here too.
         msg => tray_view::drag(&mut tray, msg),
@@ -494,4 +558,135 @@ fn view(m: &KeysModel) -> View<KeysMsg> {
         closes
     };
     tray_view::keys(&m.tray.borrow(), KeysMsg::Tray, other_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use icedtea_contract::system::PairingKind;
+
+    use super::*;
+    use crate::tray::tests::tray;
+    use crate::tray_items::Item;
+    use crate::tray_popup::tests::Told;
+
+    fn model() -> (KeysModel, Arc<Told>) {
+        let told = Arc::new(Told::default());
+        let commands = Arc::clone(&told) as Arc<dyn SystemCommands>;
+        let mut tray = tray();
+        for (name, has_menu) in [("app:mail", true), ("app:chat", false)] {
+            let item = Item {
+                name: name.into(),
+                icon: String::new(),
+                pixels: None,
+                is_passive: false,
+                is_menu: false,
+                has_menu,
+            };
+            tray.apply(SystemUpdate::Item(ItemUpdate::Is(name.into(), item)));
+        }
+        let m = KeysModel::new(tray, commands, |_| ());
+        let all = ["network", "app:mail", "app:chat"];
+        let boxes = all.map(|name| (name.to_string(), Rect::new(0.0, 0.0, 40.0, 40.0)));
+        m.boxes.borrow_mut().extend(boxes);
+        (m, told)
+    }
+
+    fn system(news: SystemUpdate) -> KeysMsg {
+        KeysMsg::System(Arc::new(news))
+    }
+
+    fn focused(cmd: &Cmd<KeysMsg>) -> Option<String> {
+        match cmd {
+            Cmd::FocusId(id) => Some(id.clone()),
+            Cmd::Batch(all) => all.iter().filter_map(focused).next_back(),
+            _ => None,
+        }
+    }
+
+    /// The button below the icons keeps the keyboard, whatever is new of the devices, until its
+    /// icon goes.
+    // Mutation checks: move the focus with all news; never; leave it on the button of an icon that
+    // has gone.
+    #[test]
+    fn news_leaves_the_keyboard_where_it_is() {
+        let (mut m, _) = model();
+        for (name, side) in [("network", Side::Bar), ("bluetooth", Side::Behind)] {
+            update(&mut m, KeysMsg::Tray(TrayMsg::Focused(name.into())));
+            let cmd = update(&mut m, KeysMsg::Tray(TrayMsg::MenuHere));
+            assert_eq!(focused(&cmd).as_deref(), Some(tray_view::move_id(side)));
+            let mut audio = m.tray.borrow().system.audio.clone();
+            audio.outputs[0].volume += 1;
+            let cmd = update(&mut m, system(SystemUpdate::Audio(audio)));
+            assert_eq!(focused(&cmd), None, "{name}");
+            assert_eq!(m.tray.borrow().chosen.as_deref(), Some(name));
+        }
+        let gone = update(&mut m, system(SystemUpdate::Bluetooth(Default::default())));
+        assert_eq!(focused(&gone).as_deref(), Some("tray_icon_network"));
+        // An icon that is put elsewhere has a new button there.
+        let mut places = m.tray.borrow().places.clone();
+        places.bar.retain(|name| name != "network");
+        places.behind.push("network".into());
+        let cmd = update(&mut m, KeysMsg::Places(places));
+        assert_eq!(focused(&cmd).as_deref(), Some("tray_icon_network"));
+    }
+
+    /// Mutation checks: go at once; open the menu of one that took the click, or that has none.
+    #[test]
+    fn a_program_that_refuses_a_click_shows_its_menu() {
+        for (name, is_done, opens) in [
+            ("app:mail", true, false),
+            ("app:mail", false, true),
+            ("app:chat", false, false),
+        ] {
+            let (mut m, told) = model();
+            let cmd = update(&mut m, KeysMsg::Tray(TrayMsg::Clicked(name.into())));
+            assert!(matches!(cmd, Cmd::None));
+            assert_eq!(told.all(), [format!("{name} Activate(0, 0)")]);
+            let of = |name: &str| {
+                system(SystemUpdate::Item(ItemUpdate::Activated(
+                    name.into(),
+                    is_done,
+                )))
+            };
+            assert!(matches!(update(&mut m, of("app:other")), Cmd::None));
+            let cmd = update(&mut m, of(name));
+            if opens {
+                assert!(matches!(cmd, Cmd::OpenPopup { .. }));
+                assert_eq!(told.all(), [format!("{name} OpenMenu")]);
+            } else {
+                assert!(matches!(cmd, Cmd::Quit));
+            }
+        }
+    }
+
+    /// A question is for the surface from the moment it is asked for until it has gone. What it
+    /// left then is told once.
+    // Mutation checks: take one only once it is shown; or not while it closes; forget what it left.
+    #[test]
+    fn a_question_is_for_the_surface_while_there_is_one() {
+        let question = PairingRequest {
+            id: 7,
+            address: "A".into(),
+            name: "Phone".into(),
+            kind: PairingKind::Compare,
+            code: "1".into(),
+        };
+        let (_inbox, reach) = Inbox::new().expect("an inbox");
+        let mut keys = Keys {
+            start: Some(Box::new(move |_, _| Some(reach.clone()))),
+            ..Keys::default()
+        };
+        let tray = tray();
+        assert!(!keys.takes(&question));
+        assert!(keys.open(&tray, 1));
+        assert!(keys.takes(&question), "it opens");
+        keys.done();
+        keys.close();
+        assert!(keys.takes(&question), "it closes");
+        assert_eq!(keys.left(), None);
+        keys.closed(1, &tray);
+        assert_eq!(keys.left(), Some(7));
+        assert_eq!(keys.left(), None);
+        assert!(!keys.takes(&question));
+    }
 }
