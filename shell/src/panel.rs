@@ -1636,7 +1636,7 @@ pub fn write_popup_report(path: &Path, lines: &[String], last: &mut Vec<String>)
 }
 
 /// Whether there was a `last` one, and `now` is another. It is the last one from now on.
-fn is_another<T: PartialEq>(last: &mut Option<T>, now: T) -> bool {
+pub(crate) fn is_another<T: PartialEq>(last: &mut Option<T>, now: T) -> bool {
     let is_another = last.as_ref().is_some_and(|last| *last != now);
     *last = Some(now);
     is_another
