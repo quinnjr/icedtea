@@ -394,7 +394,10 @@ order reversed. The B3 review loop is not interrupted for it.
   in Settings (9). GTK 3 has a dark Adwaita only with `gnome-themes-extra`. Not
   told: Qt 5, and GTK 3 with a theme that was chosen elsewhere. They are told when
   the look is another one, and whenever the shell gets to the bus, on threads of their own: nothing of ours
-  waits for them, and a `gsettings` that does not end is ended. The portal
+  waits for them, and a `gsettings` that does not end is ended, as the
+  service behind it may be long at writing to the disk. That may still be served
+  later. The shell tries again, after 1 s and then twice as long each time up to
+  5 min, at once if there is news, and not at all once it is done. The portal
   finds the backend by `XDG_CURRENT_DESKTOP`, which `icedtea-session-start`
   gives to the user manager for as long as the session is there, and it starts
   only within `graphical-session.target`, which `icedtea-session.target` binds.

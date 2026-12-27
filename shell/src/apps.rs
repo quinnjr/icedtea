@@ -13,9 +13,11 @@
 //! ours. What they have not is left as it is there. One that is taken back, or not installed any
 //! more, gives way to what the user had there before: see [`Kept`].
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read, Write as _};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -136,7 +138,9 @@ impl Apps {
         spawn("look-portal", move || keep_portal(&news, &closed));
         let gsettings = std::env::var_os(SETS_GSETTINGS).map(|_| {
             let (tx, told) = mpsc::channel();
-            spawn("look-gsettings", move || keep_gsettings(&told));
+            spawn("look-gsettings", move || {
+                keep_gsettings(&told, Kept::usual_file(), LIMITS)
+            });
             let installed = tx.clone();
             spawn("look-installed", move || {
                 crate::watch::roots(|| installed.send(Told::Installed).is_ok());
@@ -244,13 +248,39 @@ enum Told {
     Installed,
 }
 
-/// Have GNOME's settings be the last of what is `told`, as far as it is installed.
-fn keep_gsettings(told: &Receiver<Told>) {
+/// How long things may take.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// One call of `gsettings`, which waits for a service that writes to the disk.
+    call: Duration,
+    /// The pause after what failed, and the longest it gets while that goes on.
+    pause: Duration,
+    longest: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    call: CALL_TIMEOUT,
+    pause: Duration::from_secs(1),
+    // There may never be a `gsettings`, which is not to wake anybody all the time.
+    longest: Duration::from_secs(300),
+};
+
+/// Have GNOME's settings be the last of what is `told`, as far as it is installed. What fails is
+/// tried again, less and less often, and at once if there is news. Once all is done it waits.
+fn keep_gsettings(told: &Receiver<Told>, file: Option<PathBuf>, limits: Limits) {
     let mut wish = None;
     let mut is_set = None;
-    let mut kept = Kept::new(Kept::usual_file());
-    while let Ok(first) = told.recv() {
-        for one in [first].into_iter().chain(told.try_iter()) {
+    let mut kept = Kept::new(file, limits.call);
+    let mut pause = None;
+    loop {
+        let first = match pause {
+            None => told.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(pause) => told.recv_timeout(pause),
+        };
+        if matches!(first, Err(RecvTimeoutError::Disconnected)) {
+            return;
+        }
+        for one in first.into_iter().chain(told.try_iter()) {
             if let Told::Wish(one) = one {
                 wish = Some(one);
             }
@@ -263,9 +293,20 @@ fn keep_gsettings(told: &Receiver<Told>) {
             continue;
         }
         is_set = match wanted.set(&mut kept) {
-            Ok(()) => Some(wanted),
+            Ok(()) => {
+                if pause.take().is_some() {
+                    tracing::info!("GTK programs have heard of all that is chosen");
+                }
+                Some(wanted)
+            }
             Err(err) => {
-                tracing::warn!(err, "GTK programs do not hear of all that is chosen");
+                pause = Some(match pause {
+                    Some(last) => (last * 2).min(limits.longest),
+                    None => {
+                        tracing::warn!(err, "GTK programs do not hear of all that is chosen yet");
+                        limits.pause
+                    }
+                });
                 None
             }
         };
@@ -320,23 +361,26 @@ impl Wanted {
             ColorScheme::Dark => ("prefer-dark", "Adwaita-dark"),
             ColorScheme::Light => ("prefer-light", "Adwaita"),
         };
-        gsettings(&["set", SCHEMA, "color-scheme", scheme])?;
-        let now = || gsettings(&["get", SCHEMA, THEME]);
+        kept.program.is_stuck.set(false);
+        kept.program.run(&["set", SCHEMA, "color-scheme", scheme])?;
         let mut done = match &self.theme {
             Some(theme) => kept.set(THEME, theme).or_else(|err| {
-                if is_own_of_gtk(&now()?) {
-                    gsettings(&["set", SCHEMA, THEME, usual])?;
+                if is_own_of_gtk(&kept.program.get(THEME)?) {
+                    kept.put(THEME, Some(usual))?;
                 }
                 Err(err)
             }),
-            None => kept.without(THEME).or_else(|_| now()).and_then(|it| {
-                if is_own_of_gtk(&it) {
-                    gsettings(&["set", SCHEMA, THEME, usual])?;
-                    kept.forget(THEME)
-                } else {
-                    kept.give_back(THEME)
-                }
-            }),
+            None => {
+                let it = kept.without(THEME).or_else(|_| kept.program.get(THEME));
+                it.and_then(|it| {
+                    if is_own_of_gtk(&it) {
+                        kept.put(THEME, Some(usual))?;
+                        kept.forget(THEME)
+                    } else {
+                        kept.give_back(THEME)
+                    }
+                })
+            }
         };
         for (key, value) in &self.others {
             done = done.and(match value {
@@ -358,23 +402,30 @@ fn is_own_of_gtk(name: &str) -> bool {
 struct Own {
     /// The user's value, if it is another than the key has by itself.
     had: Option<String>,
-    /// What we set. While that is not sure to have been done it is what we had set as well.
+    /// What we set. While that is not sure to have been done it is also all that may be there
+    /// instead: a call that is given up may still be served, later.
     ours: Vec<String>,
 }
 
 /// The values that are the user's own, in a file: whoever takes a choice back gets them again,
 /// also if the shell was not there then.
 struct Kept {
+    program: Gsettings,
     file: Option<PathBuf>,
     /// By key. Nothing until the file is read.
     all: Option<BTreeMap<String, Own>>,
-    /// What was set since the start.
+    /// What is sure to have been set since the start.
     told: HashMap<&'static str, String>,
 }
 
 impl Kept {
-    fn new(file: Option<PathBuf>) -> Kept {
+    fn new(file: Option<PathBuf>, limit: Duration) -> Kept {
+        let program = Gsettings {
+            limit,
+            is_stuck: Cell::new(false),
+        };
         Kept {
+            program,
             file,
             all: None,
             told: HashMap::new(),
@@ -441,18 +492,30 @@ impl Kept {
         if self.told.get(key).is_some_and(|told| told == value) {
             return Ok(());
         }
-        let now = gsettings(&["get", SCHEMA, key])?;
-        let had = match self.all()?.remove(key) {
+        self.told.remove(key);
+        let now = self.program.get(key)?;
+        let own = self.all()?.remove(key);
+        // What was given up before may still come.
+        let maybe = own.as_ref().filter(|own| own.ours.len() > 1);
+        let maybe = maybe.map(|own| own.ours.clone()).unwrap_or_default();
+        let is_sure = maybe.is_empty();
+        let had = match own {
             Some(own) if own.ours.contains(&now) => own.had,
-            _ => Some(now.clone()).filter(|now| usual(key).as_ref().ok() != Some(now)),
+            _ => Some(now.clone()).filter(|now| self.program.usual(key).as_ref() != Ok(now)),
         };
-        let ours = vec![value.to_owned(), now.clone()];
-        let own = Own { had, ours };
+        let mut ours = vec![value.to_owned()];
+        for one in maybe.into_iter().chain([now.clone()]) {
+            // The first stands for itself: with another there it is not sure.
+            if !ours[1..].contains(&one) {
+                ours.push(one);
+            }
+        }
         // Not before that is safe: there is nothing else that knows it.
-        self.all()?.insert(key.to_owned(), own);
+        self.all()?.insert(key.to_owned(), Own { had, ours });
         self.write()?;
-        if now != value {
-            gsettings(&["set", SCHEMA, key, value])?;
+        // One after the other is served: after this, nothing from before comes any more.
+        if now != value || !is_sure {
+            self.program.run(&["set", SCHEMA, key, value])?;
         }
         if let Some(own) = self.all()?.get_mut(key) {
             own.ours.truncate(1);
@@ -461,25 +524,54 @@ impl Kept {
         self.write()
     }
 
+    /// Have `key` be `value`, which is not ours, or what it is by itself.
+    fn put(&mut self, key: &'static str, value: Option<&str>) -> Result<(), String> {
+        self.told.remove(key);
+        let done = match value {
+            Some(value) => self.program.run(&["set", SCHEMA, key, value]),
+            None => self.program.run(&["reset", SCHEMA, key]),
+        };
+        if done.is_err()
+            && let Some(own) = self.all()?.get_mut(key)
+        {
+            // It may be done yet, and what is ours is not sure to be there.
+            let maybe = value
+                .map(str::to_owned)
+                .or_else(|| own.ours.first().cloned());
+            own.ours.extend(maybe);
+            self.write()?;
+        }
+        done.map(drop)
+    }
+
     /// What `key` would be without us.
     fn without(&mut self, key: &'static str) -> Result<String, String> {
-        let now = gsettings(&["get", SCHEMA, key])?;
+        let now = self.program.get(key)?;
         match self.all()?.get(key) {
-            Some(own) if own.ours.contains(&now) => own.had.clone().map_or_else(|| usual(key), Ok),
+            Some(own) if own.ours.contains(&now) => match own.had.clone() {
+                Some(had) => Ok(had),
+                None => self.program.usual(key),
+            },
             _ => Ok(now),
         }
     }
 
     /// Have `key` be what it was before us, if it is ours.
     fn give_back(&mut self, key: &'static str) -> Result<(), String> {
-        let Some(own) = self.all()?.get(key) else {
+        if !self.all()?.contains_key(key) {
             return Ok(());
-        };
-        if own.ours.contains(&gsettings(&["get", SCHEMA, key])?) {
-            match &own.had {
-                Some(had) => gsettings(&["set", SCHEMA, key, had])?,
-                None => gsettings(&["reset", SCHEMA, key])?,
-            };
+        }
+        let now = self.program.get(key)?;
+        let own = self.all()?.get(key);
+        let (had, is_ours, is_sure) = own.map_or((None, false, true), |own| {
+            let is_ours = own.ours.contains(&now);
+            (own.had.clone(), is_ours, own.ours.len() == 1)
+        });
+        if is_ours {
+            self.put(key, had.as_deref())?;
+        } else if !is_sure {
+            // What somebody has set since is to be there after ours as well, if that still comes.
+            self.put(key, Some(&now))?;
         }
         self.forget(key)
     }
@@ -491,14 +583,6 @@ impl Kept {
             None => Ok(()),
         }
     }
-}
-
-/// What `key` is where nobody has set it.
-fn usual(key: &str) -> Result<String, String> {
-    let mut command = Command::new("gsettings");
-    command.args(["get", SCHEMA, key]);
-    // A store of its own, with nothing in it.
-    said(command.env("GSETTINGS_BACKEND", "memory"))
 }
 
 /// `text` as GVariant writes it. In quotes it is no option either, whatever it begins with.
@@ -541,33 +625,87 @@ fn font_name(family: &str, size: u32) -> String {
     format!("{family}{end} {size}")
 }
 
-/// What `gsettings` says, which has to be done within [`CALL_TIMEOUT`]: it waits for a service.
-fn gsettings(args: &[&str]) -> Result<String, String> {
-    said(Command::new("gsettings").args(args))
+/// The program of that name, which has to be done within the `limit`: it waits for a service.
+struct Gsettings {
+    limit: Duration,
+    /// It was not, and nobody waits for it again before the next try.
+    is_stuck: Cell<bool>,
 }
 
-fn said(command: &mut Command) -> Result<String, String> {
+impl Gsettings {
+    fn get(&self, key: &str) -> Result<String, String> {
+        self.run(&["get", SCHEMA, key])
+    }
+
+    /// What `key` is where nobody has set it.
+    fn usual(&self, key: &str) -> Result<String, String> {
+        let mut command = Command::new("gsettings");
+        command.args(["get", SCHEMA, key]);
+        // A store of its own, with nothing in it.
+        self.said(command.env("GSETTINGS_BACKEND", "memory"))
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let said = self.said(Command::new("gsettings").args(args));
+        said.map_err(|err| format!("gsettings {}: {err}", args.join(" ")))
+    }
+
+    fn said(&self, command: &mut Command) -> Result<String, String> {
+        if self.is_stuck.get() {
+            return Err("it did not end before".to_string());
+        }
+        let said = said(command, self.limit).map_err(|err| err.to_string())?;
+        said.unwrap_or_else(|| {
+            self.is_stuck.set(true);
+            Err("it does not end".to_string())
+        })
+    }
+}
+
+/// What `command` says, or its complaint. Nothing if it does not end within the `limit`.
+fn said(command: &mut Command, limit: Duration) -> std::io::Result<Option<Result<String, String>>> {
     const LOOK_AGAIN: Duration = Duration::from_millis(20);
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|err| err.to_string())?;
+    let mut child = command.spawn()?;
     let begun = Instant::now();
     // It says a line at most, for which nobody has to read along.
-    while child.try_wait().map_err(|err| err.to_string())?.is_none() {
-        if begun.elapsed() > CALL_TIMEOUT {
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if begun.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("gsettings does not end".to_string());
+            return Ok(None);
         }
         std::thread::sleep(LOOK_AGAIN);
-    }
-    let output = child.wait_with_output().map_err(|err| err.to_string())?;
-    let (of, is_well) = match output.status.success() {
-        true => (output.stdout, true),
-        false => (output.stderr, false),
     };
-    let said = String::from_utf8_lossy(&of).trim().to_string();
-    if is_well { Ok(said) } else { Err(said) }
+    Ok(Some(match status.success() {
+        true => Ok(there_is(child.stdout.take())?),
+        false => Err(there_is(child.stderr.take())?),
+    }))
+}
+
+/// What is in `pipe` by now. Its end may never come: whoever the program has started may have the
+/// other end as well.
+fn there_is(pipe: Option<impl Read + AsFd>) -> std::io::Result<String> {
+    const MOST: usize = 64 << 10;
+    let mut said = Vec::new();
+    if let Some(mut pipe) = pipe {
+        rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK)?;
+        let mut some = [0; 4096];
+        while said.len() < MOST {
+            match pipe.read(&mut some) {
+                Ok(0) => break,
+                Ok(read) => said.extend_from_slice(&some[..read]),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&said).trim().to_string())
 }
 
 #[cfg(test)]
@@ -598,5 +736,272 @@ mod tests {
         ] {
             assert_eq!(font_name(family, 11), is);
         }
+    }
+
+    /// Notes what it is asked for, and when, and keeps a value for each key in a file beside it.
+    /// What a call does about one of the files `*.stuck` that is there it does until that is gone.
+    const FAKE: &str = r#"#!/bin/sh
+if [ "$GSETTINGS_BACKEND" = memory ]; then
+    echo "'Usual'"
+    exit
+fi
+echo "$@" >> "$0.asked"
+date +%s%N >> "$0.times"
+if mv "$0.once.stuck" "$0.was" 2> /dev/null; then exec sleep 1000; fi
+if [ -e "$0.all.stuck" ]; then exec sleep 1000; fi
+if [ "$1 $3" = "set gtk-theme" ] && [ -e "$0.theme.stuck" ]; then exec sleep 1000; fi
+case $1 in
+    get) cat "$0.$3";;
+    set) printf '%s\n' "$4" > "$0.$3";;
+    reset) echo "'Usual'" > "$0.$3";;
+esac
+# It is served though nobody waits for that any more.
+case "$1 $3" in "set gtk-theme" | "reset gtk-theme")
+    if [ -e "$0.late.stuck" ]; then exec sleep 1000; fi;;
+esac
+"#;
+
+    struct Fake {
+        home: tempfile::TempDir,
+        tell: Sender<Told>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    const WAIT: Duration = Duration::from_secs(20);
+    /// A pause that no test waits for.
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    impl Fake {
+        /// With the file `stuck` there from the start.
+        fn start(stuck: &str, call: u64, pause: Duration, longest: Duration) -> Fake {
+            use std::os::unix::fs::PermissionsExt as _;
+            let home = tempfile::tempdir().expect("a directory");
+            let at = |path: &str| home.path().join(path);
+            let bin = at("bin");
+            std::fs::create_dir(&bin).expect("a dir");
+            std::fs::write(bin.join("gsettings"), FAKE).expect("the program");
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(bin.join("gsettings"), mode).expect("it can be run");
+            for theme in ["Arc", "Arc-Dark"] {
+                let dir = at(&format!("data/themes/{theme}/gtk-3.0"));
+                std::fs::create_dir_all(&dir).expect("a dir");
+                std::fs::write(dir.join("gtk.css"), "").expect("a sheet");
+            }
+            let path = std::env::var("PATH").unwrap_or_default();
+            // SAFETY: each test has a process of its own, and this one no other thread yet.
+            unsafe {
+                std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+                std::env::set_var("HOME", home.path());
+                std::env::set_var("XDG_DATA_HOME", at("data"));
+                std::env::set_var("XDG_DATA_DIRS", at("none"));
+                std::env::remove_var("GSETTINGS_BACKEND");
+            }
+            let (tell, told) = mpsc::channel();
+            let (kept, limits) = (
+                at("kept"),
+                Limits {
+                    call: Duration::from_millis(call),
+                    pause,
+                    longest,
+                },
+            );
+            let file = |name: &str| bin.join(format!("gsettings.{name}"));
+            std::fs::write(file("gtk-theme"), "'Own'\n").expect("a value");
+            std::fs::write(file("font-name"), "'Usual'\n").expect("a value");
+            if !stuck.is_empty() {
+                std::fs::write(file(stuck), "").expect("a file");
+            }
+            let thread = std::thread::spawn(move || keep_gsettings(&told, Some(kept), limits));
+            Fake { home, tell, thread }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.home.path().join(format!("bin/gsettings.{name}"))
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.file(name)).unwrap_or_default()
+        }
+
+        fn wish(&self, scheme: ColorScheme, gtk: Option<&str>, font: Option<&str>) {
+            let themes = Themes {
+                gtk: gtk.map(str::to_owned),
+                font: font.map(str::to_owned),
+                ..Themes::default()
+            };
+            let wish = Wish { scheme, themes };
+            self.tell.send(Told::Wish(wish)).expect("it listens");
+        }
+
+        fn wait(&self, name: &str, is_it: impl Fn(&str) -> bool) {
+            let begun = Instant::now();
+            while !is_it(&self.read(name)) {
+                let all = self.read("asked");
+                assert!(begun.elapsed() < WAIT, "{name}: {}\n{all}", self.read(name));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn is(&self, key: &str, wanted: &str) {
+            self.wait(key, |is| is.trim() == wanted);
+        }
+
+        /// Wait until nothing is ours any more.
+        fn is_theirs(&self, key: &str, wanted: &str) {
+            let begun = Instant::now();
+            let kept = || std::fs::read_to_string(self.home.path().join("kept"));
+            while kept().is_ok_and(|kept| !kept.is_empty()) {
+                assert!(begun.elapsed() < WAIT, "{kept:?}", kept = kept());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.is(key, wanted);
+        }
+
+        /// How often it was `asked` that.
+        fn count(&self, asked: &str) -> usize {
+            self.read("asked").matches(asked).count()
+        }
+
+        fn wait_asked(&self, asked: &str, times: usize) {
+            self.wait("asked", |all| all.matches(asked).count() >= times);
+        }
+
+        fn free(&self, stuck: &str) {
+            std::fs::remove_file(self.file(stuck)).expect("it is there");
+        }
+    }
+
+    // Mutation checks: wait for news after a failure; try again though all is done.
+    #[test]
+    fn what_fails_once_is_tried_again_and_then_no_more() {
+        let pause = Duration::from_millis(100);
+        let fake = Fake::start("once.stuck", 1000, pause, pause);
+        fake.wish(ColorScheme::Dark, None, Some("Inter"));
+        fake.is("font-name", "'Inter 11'");
+        assert!(fake.count("prefer-dark") >= 2);
+        // All that is still to come of it.
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = fake.read("asked");
+        std::thread::sleep(pause * 10);
+        assert_eq!(fake.read("asked"), asked);
+    }
+
+    // Mutation checks: do not have the pause grow; have it grow for ever; do not look whether
+    // anybody is there in a pause.
+    #[test]
+    fn what_always_fails_is_tried_less_and_less_often() {
+        let ms = Duration::from_millis;
+        let fake = Fake::start("all.stuck", 200, ms(200), ms(800));
+        fake.wish(ColorScheme::Dark, Some("Arc"), Some("Inter"));
+        fake.wait("times", |all| all.lines().count() >= 6);
+        let times = fake.read("times");
+        let times: Vec<u64> = times
+            .lines()
+            .map(|it| it.parse().expect("a time"))
+            .collect();
+        let gaps = times
+            .windows(2)
+            .map(|two| ms((two[1] - two[0]) / 1_000_000));
+        for (gap, pause) in gaps.zip([200, 400, 800, 800, 800]) {
+            // The program notes the time after it is started, and before it is given up.
+            assert!(gap + ms(20) >= ms(pause), "{gap:?} for {pause}");
+        }
+        assert!(times[5] - times[4] < 3_000_000_000, "{times:?}");
+        // One call each time, and always the same one.
+        let asked = fake.read("asked");
+        assert!(
+            asked
+                .lines()
+                .all(|it| it.ends_with("color-scheme prefer-dark")),
+            "{asked}"
+        );
+        let Fake { home, tell, thread } = fake;
+        let begun = Instant::now();
+        drop(tell);
+        thread.join().expect("it ended");
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        drop(home);
+    }
+
+    /// It is not waited for the end of a pause, and what was wished in between is passed over.
+    // Mutation checks: sleep through the pause; take one wish after the other.
+    #[test]
+    fn a_new_wish_does_not_wait() {
+        let fake = Fake::start("all.stuck", 1000, NEVER, NEVER);
+        fake.wish(ColorScheme::Dark, None, None);
+        fake.wait_asked("prefer-dark", 1);
+        fake.wish(ColorScheme::Dark, None, Some("First"));
+        fake.wish(ColorScheme::Dark, None, Some("Second"));
+        fake.wait_asked("prefer-dark", 2);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(fake.count("prefer-dark"), 2, "it is in the pause");
+        fake.free("all.stuck");
+        fake.wish(ColorScheme::Light, None, Some("Third"));
+        fake.is("font-name", "'Third 11'");
+        fake.is("color-scheme", "prefer-light");
+        assert_eq!(fake.count("First") + fake.count("Second"), 0);
+    }
+
+    /// Whether a call that was given up is served at once, later or never, what the user had
+    /// comes back, and what is chosen is there in the end.
+    // Mutation checks: keep only the last value as ours; take what is there for done though
+    // another call may still be served; believe what was told before a call that failed; go on
+    // with the rest after a call that does not end.
+    #[test]
+    fn what_is_half_done_is_not_taken_for_the_users() {
+        let fake = Fake::start("late.stuck", 1000, NEVER, NEVER);
+        // It is done, and nobody was told.
+        fake.wish(ColorScheme::Light, Some("Arc"), None);
+        fake.is("gtk-theme", "'Arc'");
+        fake.wish(ColorScheme::Dark, None, None);
+        fake.is("gtk-theme", "'Own'");
+        fake.free("late.stuck");
+        fake.wish(ColorScheme::Light, None, None);
+        fake.is_theirs("gtk-theme", "'Own'");
+
+        // Two are given up, and it is the first of them that comes late.
+        std::fs::write(fake.file("theme.stuck"), "").expect("a file");
+        fake.wish(ColorScheme::Light, Some("Arc"), Some("Inter"));
+        fake.wait_asked("set org.gnome.desktop.interface gtk-theme 'Arc'\n", 2);
+        fake.wish(ColorScheme::Dark, Some("Arc"), Some("Inter"));
+        fake.wait_asked("gtk-theme 'Arc-Dark'", 1);
+        // Nor is the rest waited for, which would take as long each.
+        assert_eq!(fake.count("font-name"), 0);
+        std::fs::write(fake.file("gtk-theme"), "'Arc'\n").expect("a value");
+        fake.free("theme.stuck");
+        fake.wish(ColorScheme::Dark, None, None);
+        fake.is_theirs("gtk-theme", "'Own'");
+
+        // To take it back fails, and then it is chosen again: it is told once more.
+        fake.wish(ColorScheme::Light, Some("Arc"), None);
+        fake.is("gtk-theme", "'Arc'");
+        std::fs::write(fake.file("theme.stuck"), "").expect("a file");
+        let own = "gtk-theme 'Own'";
+        let before = fake.count(own);
+        fake.wish(ColorScheme::Light, None, None);
+        fake.wait_asked(own, before + 1);
+        fake.free("theme.stuck");
+        let arc = "set org.gnome.desktop.interface gtk-theme 'Arc'\n";
+        let before = fake.count(arc);
+        fake.wish(ColorScheme::Light, Some("Arc"), None);
+        fake.wait_asked(arc, before + 1);
+        fake.wish(ColorScheme::Light, None, None);
+        fake.is_theirs("gtk-theme", "'Own'");
+    }
+
+    /// Whom the program has started may have its pipe for as long as they like.
+    // Mutation check: read to the end.
+    #[test]
+    fn nobody_waits_for_the_children_of_a_program() {
+        let begun = Instant::now();
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo it; echo no >&2; sleep 60 & exit $0", "0"]);
+        let done = said(&mut command, WAIT).expect("it runs");
+        assert_eq!(done, Some(Ok("it".to_string())));
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo it; echo no >&2; sleep 60 & exit $0", "3"]);
+        let done = said(&mut command, WAIT).expect("it runs");
+        assert_eq!(done, Some(Err("no".to_string())));
+        assert!(begun.elapsed() < WAIT);
     }
 }
