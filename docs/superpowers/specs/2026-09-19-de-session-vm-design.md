@@ -170,6 +170,10 @@ process shows the desktop, or leaves the user without a way on.
 *States.* Whether the session is locked, and what its lock screen is doing, are
 two questions with one owner each. The compositor alone knows both, and answers
 with `LockScreen()`; everyone else asks it, each time, and remembers nothing.
+`SessionLockChanged(true)` says that it is time to ask: when the session is locked,
+when its lock screen is declared broken, when it has been gone for a second, and when
+none works 4 s later. So a lock screen that is up is not asked about, but once a minute
+in case a signal was lost.
 
 | State | Is it when | Decided by | What happens |
 |---|---|---|---|

@@ -276,8 +276,9 @@ fn a_restarted_session_daemon_starts_a_locker_unless_there_is_one() {
     session.wait_for_lockers(1);
     let session = Session::new(SHOWN, "exec sleep 60");
     session.no_more_lockers_than(0);
-    // Someone else's, that ends some time.
+    // Someone else's, that ends some time, as the compositor tells.
     session.wm.set(LOCKED);
+    session.flow.on_session_lock_changed(true);
     session.wait_for_lockers(1);
 }
 

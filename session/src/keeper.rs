@@ -23,9 +23,10 @@ use crate::world;
 
 /// How often to look for a compositor that is being restarted.
 pub const RECONNECT_POLL: Duration = Duration::from_secs(1);
-/// How often to look after a lock screen. One that is not our child, like one
-/// that put itself in the background, may end, and any may stop to show.
-const SHOWN_POLL: Duration = Duration::from_secs(5);
+/// How often to look after a lock screen. The compositor tells when it goes or breaks, and
+/// another compositor is asked as it comes. This is for what is lost all the same: without a
+/// lock screen nobody gets in.
+const SHOWN_POLL: Duration = Duration::from_secs(60);
 /// A lock screen that lasted this long did start.
 pub(crate) const STARTED: Duration = Duration::from_secs(10);
 /// A locker that ended sooner has failed. Later the user may have ended it, who came
