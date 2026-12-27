@@ -364,7 +364,7 @@ scripted DBus signal sequences.
   pressed. While the start menu or the clipboard is open none is, so that a click then
   goes back to the window. A menu of a window's own takes the click to close, as
   it does any other outside of it, and the next one counts. Clicks in quick
-  succession take turns, however late the compositor's word on each comes.
+  succession take turns, for up to a second before the compositor's word on each comes.
   A dialog has a button of its own and stays when its window is minimized, as for
   the button on the title bar: `wlr` (0.20.43) does not say whose dialog it is.
 - Start menu: GTK popover anchored to the taskbar — search box, pinned apps,

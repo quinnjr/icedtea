@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use icedtea_contract::{ClipEntry, WindowInfo};
 use icedtea_ui::layout::{Align, Rect};
@@ -222,9 +223,9 @@ pub struct PanelModel {
     pub pressed_opener: Option<Opener>,
     /// The window whose button was pressed last, see [`Msg::WindowPressed`].
     pub pressed_window: Option<PressedWindow>,
-    /// Whether that window is active once the compositor has done what was asked of it last. It
-    /// says so only after a while, and another click may come before.
-    pub asked_window: Option<PressedWindow>,
+    /// Whether a window is active once the compositor has done what was asked of it last, and when
+    /// that was. It says so only after a while, and another click may come before.
+    pub asked_window: Option<(PressedWindow, Instant)>,
     /// App ids pinned to the taskbar (the launcher's write-back target),
     /// rendered before live windows when they are not running. Each renders
     /// with the app id as its label — the panel has no desktop index to resolve
@@ -284,6 +285,9 @@ pub enum Opener {
     Clip,
 }
 
+/// How long the compositor may take to do what a click on the button of a window asks for.
+const ANSWER_TIME: Duration = Duration::from_secs(1);
+
 /// A window, and whether it is the active one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PressedWindow {
@@ -294,10 +298,30 @@ pub struct PressedWindow {
 /// Whether window `id` is the active one, or will be once the last click on the button of a window
 /// has been carried out.
 fn window_is_active(m: &PanelModel, id: u32) -> bool {
-    match m.asked_window {
+    match awaited_window(m) {
         Some(asked) if asked.id == id => asked.is_active,
         Some(asked) if asked.is_active => false,
         _ => is_told_active(m, id),
+    }
+}
+
+/// What is still to come of the last click on the button of a window. The compositor may have
+/// refused, as for a window without content, and says nothing then.
+fn awaited_window(m: &PanelModel) -> Option<PressedWindow> {
+    let (asked, at) = m.asked_window?;
+    (at.elapsed() < ANSWER_TIME).then_some(asked)
+}
+
+/// Whether `asked` has come true by this update, or cannot any more. What was asked for before it
+/// comes true first, piece by piece: that a window is minimized says nothing of who is active.
+fn is_answered(asked: PressedWindow, update: &CompositorUpdate) -> bool {
+    match update {
+        CompositorUpdate::Snapshot(_) => true,
+        CompositorUpdate::Closed(id) => *id == asked.id,
+        CompositorUpdate::Updated { id, update } => {
+            *id == asked.id && update.focused == Some(asked.is_active)
+        }
+        _ => false,
     }
 }
 
@@ -519,11 +543,8 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                     None => Cmd::None,
                 };
             }
+            m.asked_window = m.asked_window.filter(|(asked, _)| !is_answered(*asked, &u));
             m.taskbar.apply(Arc::unwrap_or_clone(u));
-            m.asked_window = m.asked_window.filter(|asked| {
-                let window = m.taskbar.windows.iter().find(|it| it.id.0 == asked.id);
-                window.is_some_and(|it| it.focused != asked.is_active)
-            });
             sync_icons(m);
             Cmd::None
         }
@@ -570,8 +591,8 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             };
             // There is nothing to wait for if it is so already, and no click before this one that
             // has yet to be carried out.
-            let is_news = m.asked_window.is_some() || is_told_active(m, id) == was_active;
-            m.asked_window = is_news.then_some(asked);
+            let is_news = awaited_window(m).is_some() || is_told_active(m, id) == was_active;
+            m.asked_window = is_news.then(|| (asked, Instant::now()));
             let wm = m.wm.clone();
             Cmd::Task(Rc::new(move || {
                 if was_active {
@@ -2371,8 +2392,9 @@ mod tests {
     }
 
     /// The compositor says only later what came of a click, and the next may be there before.
-    // Mutation checks: go by what it has said; forget it with the first it says; keep it once it is
-    // so; keep it where there was nothing to do; leave it out while a click is yet to be answered;
+    // Mutation checks: go by what it has said; forget it with the first it says, or with anything
+    // that leaves the model as asked; keep it once it is so, or with a snapshot or the end of the
+    // window; keep it where there was nothing to do; leave it out while a click is yet to be answered;
     // have two windows active.
     #[test]
     fn clicks_that_come_before_the_compositors_word_take_turns() {
@@ -2406,12 +2428,37 @@ mod tests {
             )),
             "minimize 1, focus 1"
         );
-        // What came of the first click is not what came of the second.
+        // What came of the first click, as the compositor tells it, is not what came of the second.
+        let minimized = Msg::Compositor(Arc::new(CompositorUpdate::Updated {
+            id: 1,
+            update: icedtea_contract::WindowUpdate {
+                minimized: Some(true),
+                ..Default::default()
+            },
+        }));
+        let first = [minimized, told(1, false), told(2, true)];
+        for told_of in 0..=first.len() {
+            let first = first[..told_of].to_vec();
+            assert_eq!(
+                of(asked_for([clicks(&[1, 1]), first, clicks(&[1])].concat())),
+                "minimize 1, focus 1, minimize 1",
+                "{told_of}"
+            );
+        }
+        // All is told anew, and the window is the active one then.
+        let mut all = snapshot(vec![win(1, "One")], Vec::new());
+        all.windows[0].focused = true;
+        let all = Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(all)));
+        assert_eq!(
+            of(asked_for([clicks(&[1]), vec![all], clicks(&[1])].concat())),
+            "minimize 1, minimize 1"
+        );
+        let closed = Msg::Compositor(Arc::new(CompositorUpdate::Closed(2)));
         assert_eq!(
             of(asked_for(
-                [clicks(&[1, 1]), vec![told(1, false)], clicks(&[1])].concat()
+                [clicks(&[2]), vec![closed], clicks(&[1])].concat()
             )),
-            "minimize 1, focus 1, minimize 1"
+            "focus 2, minimize 1"
         );
         // It is as asked, and then the user goes elsewhere and comes back by other means.
         let there_and_back = vec![told(1, false), told(2, true), told(2, false), told(1, true)];
@@ -2428,6 +2475,27 @@ mod tests {
             of(asked_for([menu, clicks(&[1]), away, clicks(&[1])].concat())),
             "focus 1, focus 1"
         );
+    }
+
+    /// A window without content has its button still, and the compositor refuses to bring it up
+    /// without a word. The clicks after that are as good as any.
+    // Mutation checks: wait for the answer forever; go on waiting with the next click.
+    #[test]
+    fn a_click_that_is_never_answered_is_forgotten() {
+        for (next, does) in [(1, "minimize"), (2, "focus")] {
+            let (mut m, wm, _) = seeded();
+            for message in [told(1, true)].into_iter().chain(window_click(2)) {
+                let _ = update(&mut m, message);
+            }
+            let (_, at) = m.asked_window.as_mut().expect("it waits");
+            *at = at.checked_sub(ANSWER_TIME).expect("a time before");
+            for message in window_click(next) {
+                let cmd = update(&mut m, message);
+                run_tasks(cmd);
+            }
+            assert_eq!(wm.calls.take(), [(does.to_string(), next)]);
+            assert_eq!(awaited_window(&m).map(|it| it.id), Some(next));
+        }
     }
 
     #[test]
