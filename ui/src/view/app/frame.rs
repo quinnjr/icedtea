@@ -4,8 +4,12 @@
 //! compositor sees what is on a screen.
 
 use super::*;
+use crate::css::computed::ComputedStyle;
+use crate::damage::{Damage, Lacks};
+use crate::layout::{Rect, is_viewport_chrome};
 use crate::shm::{Memory, POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS, Slot, SlotPool};
-use crate::view::render::{Restyled, restyle_changed};
+use crate::view::render::{Restyled, drawn, has_effect, paint_tree_part, restyle_changed};
+use crate::window::node_addr;
 use skia_rs_safe::canvas::Surface;
 
 /// How much of a frame is made anew.
@@ -51,6 +55,8 @@ pub(super) struct Look<'a> {
     pub fonts: &'a mut FontDatabase,
     pub icons: &'a mut IconTheme,
     pub clock: &'a Rc<dyn Clock>,
+    /// The time that the frame is of. The clock is on by the time that it is painted.
+    pub now: Duration,
 }
 
 impl<Msg> Runtime<Msg> {
@@ -99,8 +105,12 @@ pub(super) struct Shown {
     geometry: Vec<Option<crate::layout::Allocation>>,
     /// As [`FramePump::settle`] is for all of them.
     pub owed: bool,
-    /// It was laid out since it was painted.
-    pub unpainted: bool,
+    /// What is another than on the picture.
+    pub damage: Damage,
+    /// Something has moved by itself since then, and that is not in `damage` yet.
+    pub moving_since: Option<Duration>,
+    /// Where what moves by itself was drawn last.
+    moving: Damage,
     /// The picture, of a surface that no window has.
     picture: Option<Surface>,
     /// What a compositor would have of that, to check it.
@@ -111,6 +121,7 @@ pub(super) struct Shown {
 struct Screen {
     slots: SlotPool,
     buffers: Vec<Memory>,
+    lacks: Lacks,
     /// The one that is shown.
     last: Option<usize>,
 }
@@ -121,6 +132,7 @@ impl Screen {
         Screen {
             slots: SlotPool::new(POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS),
             buffers,
+            lacks: Lacks::default(),
             last: None,
         }
     }
@@ -147,7 +159,9 @@ impl Shown {
         let geometry = geometry(root, layout);
         if geometry != self.geometry {
             self.geometry = geometry;
-            (self.owed, self.unpainted) = (true, true);
+            // The next may lay out something else by what this one has moved. No test has a view
+            // that needs a third in a row: this is for one that does.
+            (self.owed, self.damage) = (true, Damage::All);
         }
     }
 }
@@ -181,10 +195,15 @@ fn lay_out_by<Msg: Clone + 'static>(
     )
 }
 
+fn all_nodes(root: &Node) -> impl Iterator<Item = Node> {
+    std::iter::once(root.clone()).chain(root.descendants())
+}
+
 /// Where every node of the tree of `root` is.
 fn geometry(root: &Node, layout: &LayoutTree) -> Vec<Option<crate::layout::Allocation>> {
-    let nodes = root.descendants();
-    nodes.map(|node| layout.allocation(&node)).collect()
+    all_nodes(root)
+        .map(|node| layout.allocation(&node))
+        .collect()
 }
 
 impl<Msg: Clone + 'static> Tree<'_, Msg> {
@@ -205,21 +224,28 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         let is_told = is_told || shown.size != size;
         let is_owed = std::mem::take(&mut shown.owed);
         let is_new = is_told || shown.version.1 != generation;
+        let moving_since = shown.moving_since.take();
         if !(is_new || is_owed || is_forced) {
+            if moving_since.is_some() {
+                self.damage_moved(&Restyled::default(), look, moving_since);
+            }
             return Ok(());
         }
         shown.size = size;
         let restyled = self.restyle(look);
         let is_old = is_told || restyled.is_layout_old;
-        let is_other = is_told || restyled.is_other || !restyled.nodes.is_empty();
-        self.shown.unpainted |= is_other || is_forced;
+        if is_old || restyled.is_other || is_forced {
+            self.shown.damage = Damage::All;
+        }
+        self.damage_moved(&restyled, look, moving_since);
         // What the last layout did to the nodes is no reason for one more after this.
         self.shown.owed = is_new && is_old;
         if is_old || is_owed || is_forced {
             self.compute(look, size)?;
             self.shown.laid_out(self.root, self.layout);
         }
-        // What the layout itself did to the nodes, as of a scrollbar, is in it.
+        // What the layout itself did to the nodes, as of a scrollbar, is in it. Without it the
+        // picture is the same, and only the next look at it is for nothing.
         self.shown.version = self.root.version();
         Ok(())
     }
@@ -242,8 +268,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         if self.anims.restyles_all(self.root, sheet, env, self.styles) {
             self.layout.drop_styles();
         }
-        let now = look.clock.now();
-        restyle_changed(self.root, sheet, env, self.styles, self.anims, now)
+        restyle_changed(self.root, sheet, env, self.styles, self.anims, look.now)
     }
 
     fn compute(&mut self, look: &mut Look<'_>, size: (u32, u32)) -> Result<(), LayoutError> {
@@ -258,18 +283,112 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         )
     }
 
-    /// Paint the surface, as it is at `now`.
+    /// What was `restyled`, and what has moved by itself `since` then, is painted anew: where it
+    /// was drawn, and where it is.
+    fn damage_moved(&mut self, restyled: &Restyled, look: &mut Look<'_>, since: Option<Duration>) {
+        let mut damage = Damage::default();
+        for (node, old) in &restyled.nodes {
+            if damage == Damage::All || self.shown.damage == Damage::All {
+                break;
+            }
+            damage.add(&self.drawn(node, old.as_deref(), look));
+        }
+        let mut has_moved = !restyled.nodes.is_empty();
+        let mut moving = Damage::default();
+        for node in all_nodes(self.root) {
+            let Some(state) = self.anims.get(&node) else {
+                continue;
+            };
+            let is_active = state.is_active(look.now);
+            if since.is_some_and(|since| self.anims.has_moved(&node, since, look.now)) {
+                has_moved = true;
+                damage.add(&self.drawn(&node, None, look));
+            }
+            if is_active {
+                moving.add(&self.drawn(&node, None, look));
+            }
+        }
+        let was_moving = std::mem::replace(&mut self.shown.moving, moving);
+        if has_moved {
+            damage.add(&was_moving);
+        }
+        self.shown.damage.add(&damage);
+    }
+
+    /// Where `node` is drawn, and was with the style `old`. That is anywhere if it is not painted
+    /// as it is where it is, or something that it is in is not.
+    fn drawn(&mut self, node: &Node, old: Option<&ComputedStyle>, look: &mut Look<'_>) -> Damage {
+        let mut clip: Option<Rect> = None;
+        let mut at = Some(node.clone());
+        let mut inner: Option<Node> = None;
+        while let Some(it) = at {
+            let overrides = self.anims.sample(&it, look.now);
+            let style = self.styles.get(&node_addr(&it));
+            if style.is_some_and(|style| has_effect(&style.with_overrides(&overrides))) {
+                return Damage::All;
+            }
+            // The bars of a scroller are over what it clips.
+            let is_clipped = inner.is_some_and(|inner| !is_viewport_chrome(&inner));
+            if let Some(view) = self.layout.viewport_clip(&it).filter(|_| is_clipped) {
+                clip = Some(clip.map_or(view, |clip| clip.intersection(&view)));
+            }
+            // It is painted over all, whatever it is in.
+            if self.layout.is_layer(&it) {
+                break;
+            }
+            at = it.parent();
+            inner = Some(it);
+        }
+        if old.is_some_and(has_effect) {
+            return Damage::All;
+        }
+        let mut damage = Damage::default();
+        let Some(alloc) = self.layout.allocation(node) else {
+            return damage;
+        };
+        let lengths = look.env.base_length_ctx();
+        let overrides = self.anims.sample(node, look.now);
+        let style = self.styles.get(&node_addr(node));
+        let Some(style) = style.map(|style| style.with_overrides(&overrides)) else {
+            return damage;
+        };
+        // One with another font is laid out again, and then everything is painted.
+        let content = ink(self.instances, node, alloc.content_box, &style, look.fonts);
+        for style in std::iter::once(&*style).chain(old) {
+            let rect = drawn(style, &alloc, content, &lengths);
+            let rect = clip.map_or(rect, |clip| clip.intersection(&rect));
+            damage.add_rect(rect, self.shown.size);
+        }
+        damage
+    }
+
+    /// Paint what `damage` has of the surface, as it is at `now`. The rest is there.
     pub(super) fn paint(
         &mut self,
         look: &mut Look<'_>,
         images: &mut ImageCache,
         now: Duration,
         surface: &mut Surface,
+        damage: &Damage,
     ) {
-        surface
-            .canvas()
-            .clear(skia_rs_safe::core::Color::TRANSPARENT);
-        self.paint_over(look, images, now, surface, (0.0, 0.0));
+        let Damage::Parts(parts) = damage else {
+            surface
+                .canvas()
+                .clear(skia_rs_safe::core::Color::TRANSPARENT);
+            self.paint_over(look, images, now, surface, (0.0, 0.0));
+            return;
+        };
+        let width = i32::try_from(self.shown.size.0.max(1)).unwrap_or(i32::MAX);
+        for part in parts {
+            for y in part.top..part.bottom {
+                surface.pixels_mut()[part.row(y, width)].fill(0);
+            }
+            self.paint_part(look, images, now, surface, (0.0, 0.0), Some(part.to_rect()));
+        }
+        // It can be on more than that, and only this has it.
+        if images.has_come() {
+            (self.shown.damage, self.shown.owed) = (Damage::All, true);
+        }
     }
 
     /// Paint it over what is on `surface`, with its top left corner at `origin`.
@@ -281,6 +400,18 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         surface: &mut Surface,
         origin: (f32, f32),
     ) {
+        self.paint_part(look, images, now, surface, origin, None);
+    }
+
+    fn paint_part(
+        &mut self,
+        look: &mut Look<'_>,
+        images: &mut ImageCache,
+        now: Duration,
+        surface: &mut Surface,
+        origin: (f32, f32),
+        part: Option<Rect>,
+    ) {
         let mut cx = PaintCx {
             env: &look.env,
             colors: &look.sheet.colors,
@@ -291,11 +422,18 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         };
         #[cfg(test)]
         PAINTS.with(|n| n.set(n.get() + 1));
+        #[cfg(test)]
+        PIXELS.with(|n| n.set(n.get() + pixels(part, self.shown.size)));
         let mut painter = ControllerPainter {
             instances: &mut *self.instances,
         };
-        paint_tree(
-            &mut surface.canvas(),
+        let mut canvas = surface.canvas();
+        if let Some(part) = part {
+            let within = skia_rs_safe::canvas::ClipOp::Intersect;
+            canvas.clip_rect(&part.to_skia(), within, false);
+        }
+        paint_tree_part(
+            &mut canvas,
             self.root,
             self.styles,
             self.layout,
@@ -304,6 +442,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             origin,
             &mut cx,
             &mut painter,
+            part,
         );
     }
 
@@ -320,7 +459,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         let mut picture = match self.shown.picture.take() {
             Some(picture) if is_of(&picture, size) => picture,
             _ => {
-                self.shown.unpainted = true;
+                self.shown.damage = Damage::All;
                 self.shown.screen = (look.painting == Painting::Check).then(|| Screen::new(size));
                 new_picture(size).ok_or(SurfaceError::Render("offscreen raster surface"))?
             }
@@ -329,12 +468,13 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         if let Some(screen) = screen.as_mut().filter(|_| !holds) {
             screen.release();
         }
-        if self.shown.unpainted {
+        if !self.shown.damage.is_empty() {
+            let mut damage = Damage::default();
             let slot = screen.as_mut().map(|screen| screen.slots.acquire());
             // None is free: this frame is skipped.
             if slot != Some(None) {
-                self.paint(look, images, now, &mut picture);
-                self.shown.unpainted = false;
+                damage = std::mem::take(&mut self.shown.damage);
+                self.paint(look, images, now, &mut picture, &damage);
             }
             if let (Some(screen), Some(Some(slot))) = (&mut screen, slot) {
                 let index = match slot {
@@ -345,7 +485,8 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
                     }
                 };
                 let memory = &mut screen.buffers[index];
-                memory.upload(&picture).map_err(SurfaceError::Shm)?;
+                let written = memory.upload_lacking(&picture, &damage, &mut screen.lacks, index);
+                written.map_err(SurfaceError::Shm)?;
                 screen.last = Some(index);
             }
         }
@@ -394,7 +535,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             now,
         );
         assert_eq!(styles.len(), self.styles.len(), "nodes with a style");
-        for node in std::iter::once(self.root.clone()).chain(self.root.descendants()) {
+        for node in all_nodes(self.root) {
             let addr = crate::view::render::node_addr(&node);
             let (is, want) = (self.styles.get(&addr), styles.get(&addr));
             for prop in crate::css::registry::longhands() {
@@ -421,7 +562,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             self.shown.size,
         )?;
         let want = geometry(self.root, &layout);
-        for ((is, want), node) in is.iter().zip(&want).zip(self.root.descendants()) {
+        for ((is, want), node) in is.iter().zip(&want).zip(all_nodes(self.root)) {
             assert_eq!(is, want, "where {node:?} is");
         }
         assert_eq!(
@@ -430,11 +571,11 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             "what is displayed"
         );
 
-        if self.shown.unpainted {
+        if !self.shown.damage.is_empty() {
             return Ok(());
         }
         let mut want = new_picture(self.shown.size).expect("as large as the other");
-        self.paint(look, images, now, &mut want);
+        self.paint(look, images, now, &mut want, &Damage::All);
         if picture.pixels() != want.pixels() && has_other_icons() {
             return Ok(());
         }
@@ -523,9 +664,22 @@ pub(super) fn copy(picture: &Surface, size: (u32, u32)) -> Result<Surface, Surfa
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a part is of whole pixels of the surface"
+)]
+fn pixels(part: Option<Rect>, size: (u32, u32)) -> usize {
+    let all = size.0 as usize * size.1 as usize;
+    part.map_or(all, |part| (part.width * part.height) as usize)
+}
+
+#[cfg(test)]
 thread_local! {
     /// How many times a surface has been painted.
     pub(super) static PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many pixels those had.
+    pub(super) static PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[allow(

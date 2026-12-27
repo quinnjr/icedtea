@@ -6,6 +6,7 @@
 //! one wakeup that shows a tooltip.
 
 use super::*;
+use crate::damage::Damage;
 use crate::layout::{Align, Rect};
 use crate::text::WrapMode;
 use crate::view::PropName;
@@ -274,7 +275,7 @@ pub(super) fn update<Msg: Clone + 'static>(
     open.tree().lay_out_all(look, size)?;
     let (key, mut tree) = (open.key, open.tree());
     let painted = window.paint_popup_with(key, |surface| {
-        tree.paint(look, &mut rt.images, now, surface);
+        tree.paint(look, &mut rt.images, now, surface, &Damage::All);
     })?;
     if painted {
         rt.tip.painted = Some(size);

@@ -138,6 +138,13 @@ impl Animations {
             .map(|at| at.saturating_sub(now))
     }
 
+    /// Whether `node` has something to show at `now` that was not there at `shown`.
+    pub(crate) fn has_moved(&self, node: &Node, shown: Duration, now: Duration) -> bool {
+        let state = self.states.get(&node_addr(node));
+        let next = state.and_then(|state| state.next_deadline(shown));
+        next.is_some_and(|next| next <= now)
+    }
+
     /// Drop the state of every node that is no longer styled — i.e. no
     /// longer in the tree.
     pub fn retain_live(&mut self, styles: &StyleMap) {
@@ -160,8 +167,8 @@ impl Animations {
 /// What a restyle found.
 #[derive(Default)]
 pub(crate) struct Restyled {
-    /// The nodes that have another style, or their first one.
-    pub nodes: Vec<Node>,
+    /// The nodes that have another style, or their first one, and the one before.
+    pub nodes: Vec<(Node, Option<Rc<ComputedStyle>>)>,
     /// A node is another than it was in more than the pointer that is on it.
     pub is_other: bool,
     /// Something can be of another size, or at another place.
@@ -331,7 +338,7 @@ impl Restyle<'_> {
             .as_ref()
             .is_none_or(|old| !styles_equal(old, &computed));
         if differs {
-            self.found.nodes.push(node.clone());
+            self.found.nodes.push((node.clone(), previous.clone()));
             let same = previous.as_deref();
             self.found.is_layout_old |= same.is_none_or(|old| !lays_out_alike(old, &computed));
             let states = &mut self.anims.states;
@@ -346,12 +353,15 @@ impl Restyle<'_> {
             if is_idle {
                 states.remove(&addr);
             }
-        } else if let Some(previous) = previous.filter(|old| says_the_same(old, &computed)) {
-            // The layout has this one.
-            self.styles.insert(addr, Rc::clone(&previous));
-            return previous;
         } else {
-            self.found.nodes.push(node.clone());
+            match previous {
+                Some(previous) if says_the_same(&previous, &computed) => {
+                    // The layout has this one.
+                    self.styles.insert(addr, Rc::clone(&previous));
+                    return previous;
+                }
+                previous => self.found.nodes.push((node.clone(), previous)),
+            }
             self.found.is_layout_old = true;
         }
         computed
@@ -637,6 +647,19 @@ pub trait NodePainter {
         style: &ComputedStyle,
         cx: &mut PaintCx<'_>,
     ) -> bool;
+
+    /// Where that is, if not only in the content box: see
+    /// [`Controller::ink`](crate::view::Controller::ink).
+    fn ink(
+        &self,
+        node: &Node,
+        content: crate::layout::Rect,
+        style: &ComputedStyle,
+        fonts: &mut crate::text::FontDatabase,
+    ) -> crate::layout::Rect {
+        let _ = (node, style, fonts);
+        content
+    }
 }
 
 /// A [`NodePainter`] that paints nothing — boxes, borders and backgrounds only.
@@ -683,6 +706,29 @@ pub fn paint_tree(
     cx: &mut PaintCx<'_>,
     painter: &mut dyn NodePainter,
 ) -> usize {
+    paint_tree_part(
+        canvas, root, styles, tree, anims, now, origin, cx, painter, None,
+    )
+}
+
+/// [`paint_tree`] where `canvas` is clipped to `part`: a node that draws nothing there is passed
+/// over.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one recursive walker threading the whole per-frame paint context"
+)]
+pub(crate) fn paint_tree_part(
+    canvas: &mut Canvas<'_>,
+    root: &Node,
+    styles: &StyleMap,
+    tree: &LayoutTree,
+    anims: &mut Animations,
+    now: Duration,
+    origin: (f32, f32),
+    cx: &mut PaintCx<'_>,
+    painter: &mut dyn NodePainter,
+    part: Option<crate::layout::Rect>,
+) -> usize {
     let mut painted = 0usize;
     paint_one(
         canvas,
@@ -697,6 +743,7 @@ pub fn paint_tree(
         &mut painted,
         0,
         None,
+        part,
     );
     for layer in tree.layers(root) {
         paint_one(
@@ -712,6 +759,7 @@ pub fn paint_tree(
             &mut painted,
             1,
             None,
+            part,
         );
     }
     painted
@@ -741,6 +789,8 @@ fn paint_one(
     // outside it, and painting a row only to clip it all away costs the same
     // as showing it.
     visible: Option<crate::layout::Rect>,
+    // What of the surface is painted, if not all.
+    part: Option<crate::layout::Rect>,
 ) {
     if depth > MAX_TREE_DEPTH {
         return;
@@ -783,69 +833,115 @@ fn paint_one(
     }
 
     let overrides = anims.sample(node, now);
-    *painted += 1;
     let children = node.children();
+    let is_plain = part.is_none() || !has_effect(&style.with_overrides(&overrides));
+    // A transform moves what is below, to where only the canvas knows.
+    let part = part.filter(|_| is_plain);
+    let is_apart = part.is_some_and(|part| {
+        let content = painter.ink(node, alloc.content_box, style, cx.fonts);
+        !drawn(
+            &style.with_overrides(&overrides),
+            &alloc,
+            content,
+            &cx.base_length_ctx(),
+        )
+        .intersects(&part)
+    });
+    *painted += usize::from(!is_apart);
 
-    paint_node_with_children(
-        canvas,
-        node,
-        style,
-        &alloc,
-        Some(&overrides),
-        cx,
-        |canvas, cx| {
-            // The node's own content first, then its children — GTK's order,
-            // and both inside the layer `paint_node_with_children` opened, so
-            // `opacity`, `transform` and `filter` reach all of it.
+    let contents = |canvas: &mut Canvas<'_>, cx: &mut PaintCx<'_>| {
+        // The node's own content first, then its children — GTK's order,
+        // and both inside the layer `paint_node_with_children` opened, so
+        // `opacity`, `transform` and `filter` reach all of it.
+        if !is_apart {
             painter.paint_content(node, canvas, &alloc, style, cx);
-            let viewport = tree.viewport_clip(node).map(|clip| {
-                crate::layout::Rect::new(
-                    clip.x + origin.0,
-                    clip.y + origin.1,
-                    clip.width,
-                    clip.height,
-                )
-            });
-            for child in children {
-                // It is painted over all of them.
-                if tree.is_layer(&child) {
-                    continue;
-                }
-                // A scroll container's content is clipped to its viewport;
-                // its own bars and glow are painted over the top, unclipped.
-                let clip = viewport.filter(|_| !crate::layout::is_viewport_chrome(&child));
-                let visible = match (clip, visible) {
-                    (Some(clip), Some(outer)) => Some(clip.intersection(&outer)),
-                    (clip, outer) => clip.or(outer),
-                };
-                if let Some(clip) = clip {
-                    canvas.save();
-                    canvas.clip_rect(
-                        &clip.to_skia(),
-                        skia_rs_safe::canvas::ClipOp::Intersect,
-                        false,
-                    );
-                }
-                paint_one(
-                    canvas,
-                    &child,
-                    styles,
-                    tree,
-                    anims,
-                    now,
-                    origin,
-                    cx,
-                    painter,
-                    painted,
-                    depth + 1,
-                    visible,
-                );
-                if clip.is_some() {
-                    canvas.restore();
-                }
+        }
+        let viewport = tree.viewport_clip(node).map(|clip| {
+            crate::layout::Rect::new(
+                clip.x + origin.0,
+                clip.y + origin.1,
+                clip.width,
+                clip.height,
+            )
+        });
+        for child in children {
+            // It is painted over all of them.
+            if tree.is_layer(&child) {
+                continue;
             }
-        },
-    );
+            // A scroll container's content is clipped to its viewport;
+            // its own bars and glow are painted over the top, unclipped.
+            let clip = viewport.filter(|_| !crate::layout::is_viewport_chrome(&child));
+            let visible = match (clip, visible) {
+                (Some(clip), Some(outer)) => Some(clip.intersection(&outer)),
+                (clip, outer) => clip.or(outer),
+            };
+            if let Some(clip) = clip {
+                canvas.save();
+                canvas.clip_rect(
+                    &clip.to_skia(),
+                    skia_rs_safe::canvas::ClipOp::Intersect,
+                    false,
+                );
+            }
+            paint_one(
+                canvas,
+                &child,
+                styles,
+                tree,
+                anims,
+                now,
+                origin,
+                cx,
+                painter,
+                painted,
+                depth + 1,
+                visible,
+                part,
+            );
+            if clip.is_some() {
+                canvas.restore();
+            }
+        }
+    };
+    if is_apart {
+        contents(canvas, cx);
+        return;
+    }
+    paint_node_with_children(canvas, node, style, &alloc, Some(&overrides), cx, contents);
+}
+
+/// Whether what is in a node of this style is not painted as it is and where it is.
+pub(crate) fn has_effect(style: &ComputedStyle) -> bool {
+    use crate::css::registry::Prop;
+    use crate::css::value::Value;
+    style.opacity() < 1.0
+        || matches!(style.raw(Prop::Transform), Value::Transform(list) if !list.is_empty())
+        || matches!(style.raw(Prop::Filter), Value::Filter(list) if !list.is_empty())
+}
+
+/// Where a node of this style draws, without what is in it: its box, its shadows and outline, and
+/// the `content` that is drawn by itself. Text and icons can be some more px out.
+pub(crate) fn drawn(
+    style: &ComputedStyle,
+    alloc: &Allocation,
+    content: crate::layout::Rect,
+    lengths: &crate::css::value::LengthCtx,
+) -> crate::layout::Rect {
+    use crate::css::registry::Prop;
+    use crate::css::value::Shadow;
+    use crate::paint::shadow::outset_shadow_ink_rect;
+    let shadows = style.box_shadows();
+    let ink = outset_shadow_ink_rect(alloc.border_box, &shadows, lengths);
+    let outline: f32 = style.get::<f32>(Prop::OutlineWidth) + style.get::<f32>(Prop::OutlineOffset);
+    let boxes = alloc.border_box.outset([CULL_MARGIN.max(outline + 1.0); 4]);
+    let ink = ink.outset([1.0; 4]).united(&boxes);
+    let mut content = content;
+    for of_text in [Prop::TextShadow, Prop::GtkIconShadow] {
+        let shadows: Rc<[Shadow]> = style.get(of_text);
+        content = content.united(&outset_shadow_ink_rect(content, &shadows, lengths));
+    }
+    ink.united(&content.outset([CULL_MARGIN; 4]))
 }
 
 #[cfg(test)]

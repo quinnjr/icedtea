@@ -12,6 +12,7 @@ pub mod a11y_bus;
 pub mod anim;
 pub mod app;
 pub mod css;
+pub mod damage;
 pub mod dnd;
 pub mod gallery;
 pub mod icons;

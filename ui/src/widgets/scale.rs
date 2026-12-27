@@ -760,6 +760,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
         Controller::<Msg>::measure(self, available, cx)
     }
 
+    fn ink(&self, content: crate::layout::Rect) -> crate::layout::Rect {
+        if self.draw_value || !self.marks.is_empty() {
+            return crate::view::controller::ANYWHERE;
+        }
+        content
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,

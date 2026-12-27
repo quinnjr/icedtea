@@ -49,6 +49,7 @@ use crate::anim::{AnimationState, Clock, MonotonicClock};
 use crate::css::cascade::CompiledSheet;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::{Node, PseudoStates};
+use crate::damage::Damage;
 use crate::shm::{BufferPool, BufferSlot};
 use crate::text::FontDatabase;
 use keyboard::{KeyEvent, Keymap};
@@ -565,12 +566,21 @@ impl Surface {
     pub(crate) fn commit_buffer(
         &mut self,
         skia: &mut skia_rs_safe::canvas::Surface,
+        damage: &Damage,
         buffers: &mut BufferPool,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<WindowState>,
     ) -> Result<bool, SurfaceError> {
         let target = self.target();
-        commit_buffer_to(self.wl_surface(), target, skia, buffers, shm, qh)
+        commit_buffer_to(self.wl_surface(), target, skia, damage, buffers, shm, qh)
+    }
+}
+
+/// Tell the compositor what of a buffer of `size` px is another than in the one before. The rest
+/// it may take from that.
+fn damage_buffer(surface: &wl_surface::WlSurface, damage: &Damage, size: (i32, i32)) {
+    for part in damage.parts(size) {
+        surface.damage_buffer(part.left, part.top, part.width(), part.height());
     }
 }
 
@@ -591,6 +601,7 @@ pub(crate) fn commit_buffer_to(
     wl_surface: &wl_surface::WlSurface,
     target: SurfaceTarget,
     skia: &mut skia_rs_safe::canvas::Surface,
+    damage: &Damage,
     buffers: &mut BufferPool,
     shm: &wl_shm::WlShm,
     qh: &QueueHandle<WindowState>,
@@ -602,10 +613,11 @@ pub(crate) fn commit_buffer_to(
         tracing::debug!("every shm buffer is still held; deferring this frame");
         return Ok(false);
     };
-    let (width, height) = buffers.size();
-    buffers.upload(index, skia).map_err(SurfaceError::Shm)?;
+    buffers
+        .upload_damage(index, skia, damage)
+        .map_err(SurfaceError::Shm)?;
     wl_surface.attach(Some(buffers.wl_buffer(index)), 0, 0);
-    wl_surface.damage_buffer(0, 0, width, height);
+    damage_buffer(wl_surface, damage, buffers.size());
     // The frame request is double-buffered like the attach, so it is only
     // sent on the path that actually commits: a deferred frame (above) must
     // not leave a request queued that the *next* commit would then apply
@@ -2160,10 +2172,13 @@ impl Window {
             &mut self.icons,
             &self.texts,
         );
-        if !self
-            .surface
-            .commit_buffer(&mut self.skia, &mut self.buffers, &self.shm, &self.qh)?
-        {
+        if !self.surface.commit_buffer(
+            &mut self.skia,
+            &Damage::All,
+            &mut self.buffers,
+            &self.shm,
+            &self.qh,
+        )? {
             self.state.starved = true;
             return Ok(false);
         }
@@ -2203,6 +2218,25 @@ impl Window {
         &mut self,
         f: impl FnOnce(&mut skia_rs_safe::canvas::Surface),
     ) -> Result<bool, SurfaceError> {
+        self.paint_damage_with(&Damage::All, |surface, _| {
+            surface
+                .canvas()
+                .clear(skia_rs_safe::core::Color::TRANSPARENT);
+            f(surface);
+        })
+    }
+
+    /// [`Self::paint_with`] for a picture that is another than the last only in `damage`. `f` is
+    /// given what it has to paint, which is all of it if the last one is gone, and clears that.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::paint_with`].
+    pub(crate) fn paint_damage_with(
+        &mut self,
+        damage: &Damage,
+        f: impl FnOnce(&mut skia_rs_safe::canvas::Surface, &Damage),
+    ) -> Result<bool, SurfaceError> {
         if self.is_closed() {
             return Err(SurfaceError::Closed);
         }
@@ -2211,7 +2245,8 @@ impl Window {
             return Ok(false);
         }
         self.drain_releases();
-        self.resize_backing()?;
+        let is_new = self.resize_backing()?;
+        let damage = if is_new { &Damage::All } else { damage };
         let Some(index) = self
             .buffers
             .acquire(&self.shm, &self.qh)
@@ -2221,18 +2256,14 @@ impl Window {
             self.state.starved = true;
             return Ok(false);
         };
-        self.skia
-            .canvas()
-            .clear(skia_rs_safe::core::Color::TRANSPARENT);
-        f(&mut self.skia);
-        let (width, height) = self.buffers.size();
+        f(&mut self.skia, damage);
         self.buffers
-            .upload(index, &self.skia)
+            .upload_damage(index, &self.skia, damage)
             .map_err(SurfaceError::Shm)?;
         let wl_surface = self.surface.wl_surface().clone();
         let target = self.surface.target();
         wl_surface.attach(Some(self.buffers.wl_buffer(index)), 0, 0);
-        wl_surface.damage_buffer(0, 0, width, height);
+        damage_buffer(&wl_surface, damage, self.buffers.size());
         wl_surface.frame(&self.qh, target);
         wl_surface.commit();
         self.commits.fetch_add(1, Ordering::Relaxed);
@@ -2345,14 +2376,14 @@ impl Window {
 
     /// Reallocate the buffer pool and the raster surface after a configure
     /// changed the size.
-    fn resize_backing(&mut self) -> Result<(), SurfaceError> {
+    fn resize_backing(&mut self) -> Result<bool, SurfaceError> {
         let (width, height) = self.surface.size();
         let (want_w, want_h) = (
             i32::try_from(width.max(1)).unwrap_or(i32::MAX),
             i32::try_from(height.max(1)).unwrap_or(i32::MAX),
         );
         if self.buffers.size() == (want_w, want_h) {
-            return Ok(());
+            return Ok(false);
         }
         // A fresh pool, not a resized one: the compositor may still hold the
         // old buffers, and a `wl_shm_pool` cannot shrink.
@@ -2360,7 +2391,7 @@ impl Window {
             BufferPool::new(&self.shm, &self.qh, want_w, want_h).map_err(SurfaceError::Shm)?;
         self.skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(want_w, want_h)
             .ok_or(SurfaceError::Render("the raster surface to paint into"))?;
-        Ok(())
+        Ok(true)
     }
 
     /// Open a popup anchored to a node or a rect of this window.
@@ -2666,6 +2697,25 @@ impl Window {
         key: PopupKey,
         f: impl FnOnce(&mut skia_rs_safe::canvas::Surface),
     ) -> Result<bool, SurfaceError> {
+        self.paint_popup_damage_with(key, &Damage::All, |surface, _| {
+            surface
+                .canvas()
+                .clear(skia_rs_safe::core::Color::TRANSPARENT);
+            f(surface);
+        })
+    }
+
+    /// [`Self::paint_damage_with`] for popup `key`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::paint_popup_with`].
+    pub(crate) fn paint_popup_damage_with(
+        &mut self,
+        key: PopupKey,
+        mut damage: &Damage,
+        f: impl FnOnce(&mut skia_rs_safe::canvas::Surface, &Damage),
+    ) -> Result<bool, SurfaceError> {
         self.drain_releases();
         self.fold_popup_configures();
         let configured = self
@@ -2689,16 +2739,16 @@ impl Window {
                 BufferPool::new(&self.shm, &self.qh, w, h).map_err(SurfaceError::Shm)?;
             popup.skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(w, h)
                 .ok_or(SurfaceError::Render("the popup's raster surface"))?;
+            damage = &Damage::All;
         }
-        popup
-            .skia
-            .canvas()
-            .clear(skia_rs_safe::core::Color::TRANSPARENT);
-        f(&mut popup.skia);
-        if !popup
-            .surface
-            .commit_buffer(&mut popup.skia, &mut popup.buffers, &self.shm, &self.qh)?
-        {
+        f(&mut popup.skia, damage);
+        if !popup.surface.commit_buffer(
+            &mut popup.skia,
+            damage,
+            &mut popup.buffers,
+            &self.shm,
+            &self.qh,
+        )? {
             self.state.starved = true;
             return Ok(false);
         }
@@ -2834,6 +2884,7 @@ impl Window {
             );
             if !popup.surface.commit_buffer(
                 &mut popup.skia,
+                &Damage::All,
                 &mut popup.buffers,
                 &self.shm,
                 &self.qh,

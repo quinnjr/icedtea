@@ -80,13 +80,7 @@ impl PaintCx<'_> {
     /// the DPI and an explicit percentage basis matter.
     #[must_use]
     pub fn base_length_ctx(&self) -> LengthCtx {
-        LengthCtx {
-            font_size_px: self.env.root_font_size,
-            root_font_size_px: self.env.root_font_size,
-            ex_ratio: 0.5,
-            dpi: self.env.dpi,
-            percent_basis: None,
-        }
+        self.env.base_length_ctx()
     }
 }
 
@@ -125,6 +119,8 @@ pub struct ImageCache {
     /// the only thing a sheet with no path of its own can mean.
     base_dir: PathBuf,
     entries: HashMap<(PathBuf, String), CacheEntry>,
+    /// One that was missed has come.
+    is_late: bool,
 }
 
 impl Default for ImageCache {
@@ -140,6 +136,7 @@ impl ImageCache {
         Self {
             base_dir: PathBuf::new(),
             entries: HashMap::new(),
+            is_late: false,
         }
     }
 
@@ -176,15 +173,24 @@ impl ImageCache {
         self.resolve(url)
     }
 
-    /// Forget every recorded miss, as [`IMAGE_MISS_COOLDOWN`] passing does.
+    /// Have every recorded miss be as old as [`IMAGE_MISS_COOLDOWN`].
     ///
     /// Test-only: the cooldown is measured against a real `Instant`, and a
     /// test that slept through five seconds to prove a miss expires would be
     /// five seconds of nothing.
     #[cfg(test)]
     fn expire_misses_for_test(&mut self) {
-        self.entries
-            .retain(|_, entry| matches!(entry, CacheEntry::Decoded(_)));
+        for entry in self.entries.values_mut() {
+            if let CacheEntry::Missed(at) = entry {
+                *at -= IMAGE_MISS_COOLDOWN;
+            }
+        }
+    }
+
+    /// Whether one has come since this was asked last that was not there before. All that has it is
+    /// painted without it then.
+    pub(crate) fn has_come(&mut self) -> bool {
+        std::mem::take(&mut self.is_late)
     }
 
     /// The decoded image for `url`, decoding it on first use.
@@ -197,12 +203,16 @@ impl ImageCache {
             None => true,
         };
         if retry {
+            let was_missed = self.entries.contains_key(&key);
             let path = self.resolve(url);
             let decoded = std::fs::read(&path).ok().and_then(|bytes| {
                 crate::icons::decode::decode(&bytes, crate::icons::decode::Bounds::CHOSEN)
             });
             let entry = match decoded {
-                Some(image) => CacheEntry::Decoded(image),
+                Some(image) => {
+                    self.is_late |= was_missed;
+                    CacheEntry::Decoded(image)
+                }
                 None => {
                     tracing::debug!(
                         url,
@@ -582,6 +592,22 @@ mod tests {
             cache.get("late.png").is_some(),
             "once the cooldown passes the file is read again"
         );
+    }
+
+    /// The picture that was painted without one is to be painted again, but not for each new one.
+    // Mutation check: never say so, or say so for the first time that one is asked for.
+    #[test]
+    fn an_image_that_was_missed_is_told_of_once_it_has_come() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("there.png"), RED_3X3_PNG).expect("write");
+        let mut cache = ImageCache::new();
+        cache.set_base_dir(dir.path());
+        assert!(cache.get("there.png").is_some() && cache.get("late.png").is_none());
+        assert!(!cache.has_come());
+        std::fs::write(dir.path().join("late.png"), RED_3X3_PNG).expect("write");
+        cache.expire_misses_for_test();
+        assert!(cache.get("late.png").is_some());
+        assert!(cache.has_come() && !cache.has_come());
     }
 
     #[test]

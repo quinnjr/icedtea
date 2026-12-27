@@ -529,6 +529,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         Controller::<Msg>::measure(self, available, cx)
     }
 
+    fn ink(&self, content: Rect) -> Rect {
+        self.text_rect(content)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut Canvas<'_>,

@@ -13,6 +13,7 @@ use crate::view::builders::{
 use crate::widgets::Orientation;
 use crate::widgets::button::button_from;
 use crate::widgets::check_button::check_button;
+use crate::widgets::drawing_area::drawing_area;
 use crate::widgets::drop_down::drop_down;
 use crate::widgets::entry::entry;
 use crate::widgets::headless::Headless;
@@ -42,6 +43,12 @@ const EXTRA: &str = "\
 .faint { opacity: .5; }
 .soft { filter: blur(2px); }
 .fading { transition: all 200ms linear; background-color: #ddd; }
+.glow { box-shadow: -70px 60px 4px 2px alpha(#08f, .5); transition: box-shadow 150ms; }
+.glow:hover { box-shadow: 90px 70px 8px 6px alpha(#f80, .5); }
+.halo:hover { outline: 4px dashed #0a8; outline-offset: 60px; }
+.moved:hover { transform: none; }
+.faint:hover { opacity: 1; }
+.soft:hover { filter: none; }
 .fading:hover, .fading.on { background-color: #d44; box-shadow: 0 0 12px 6px #d44; }
 .late { transition: background-color 0s 300ms; background-color: #abc; }
 .late.on { background-color: #cba; }
@@ -64,8 +71,8 @@ picture { min-width: 60px; min-height: 50px; }
 /// A pointer on a row changes more than how that is painted.
 const WIDE_HOVER: &str = ".row:hover label { font-weight: bold; }";
 
-const CLASSES: [&str; 10] = [
-    "wide", "first", "moved", "faint", "soft", "on", "beat", "card", "ring", "big",
+const CLASSES: [&str; 12] = [
+    "wide", "first", "moved", "faint", "soft", "on", "beat", "card", "ring", "big", "glow", "halo",
 ];
 
 const SIZE: (u32, u32) = (420, 360);
@@ -108,6 +115,8 @@ enum Msg {
     Busy,
     /// Nothing turns or blinks.
     Rest,
+    /// Nothing moves by itself, but all looks as it did.
+    Calm,
     Progress(usize),
     Disable(usize),
     OpenPopup(usize),
@@ -270,6 +279,12 @@ fn update(model: &mut Model, msg: Msg) -> Cmd<Msg> {
         Msg::RemoveRow(at) if at < model.rows.len() => drop(model.rows.remove(at)),
         Msg::RemoveRow(_) | Msg::Nothing => {}
         Msg::Text(count) => model.text = count,
+        Msg::Calm => {
+            model.is_busy = false;
+            for classes in &mut model.classes {
+                classes.retain(|class| *class != "beat");
+            }
+        }
         Msg::Typed(text) => model.typed = text,
         Msg::Mode => model.is_dark = !model.is_dark,
         Msg::Busy => model.is_busy = !model.is_busy,
@@ -326,6 +341,29 @@ fn message(random: &mut Random) -> Msg {
         16 => Msg::Focus(random.below(WIDGETS)),
         _ => Msg::Nothing,
     }
+}
+
+/// The pointer moves, and time goes by. Only what it is on changes then, and is painted.
+fn point(random: &mut Random, steps: &mut Vec<ScriptStep<Msg>>, at: &mut (f64, f64)) {
+    let time = random.one_of(&[0, 0, 8, 16, 50, 150, 400]);
+    if random.once_in(3) {
+        steps.push(ScriptStep::Hold(random.once_in(4)));
+    }
+    if random.once_in(3) {
+        *at = (
+            random.below(SIZE.0 as usize) as f64,
+            random.below(SIZE.1 as usize) as f64,
+        );
+    } else {
+        at.0 += random.below(21) as f64 - 10.0;
+        at.1 += random.below(61) as f64 - 30.0;
+    }
+    steps.push(ScriptStep::Event(InputEvent::PointerMotion {
+        x: at.0,
+        y: at.1,
+        time_ms: 0,
+    }));
+    steps.push(ScriptStep::Advance(Duration::from_millis(time)));
 }
 
 /// Add something that happens to `steps`.
@@ -474,8 +512,19 @@ fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize)
         }),
     ];
     let mut at = (5.0, 5.0);
+    let mut was_calm = false;
     while steps.len() < count {
-        happen(&mut random, &mut steps, &mut at);
+        let is_calm = steps.len() % 60 >= 20;
+        if is_calm && !was_calm {
+            steps.push(ScriptStep::Message(Msg::Calm));
+            steps.push(ScriptStep::Advance(Duration::from_secs(10)));
+        }
+        was_calm = is_calm;
+        if is_calm {
+            point(&mut random, &mut steps, &mut at);
+        } else {
+            happen(&mut random, &mut steps, &mut at);
+        }
         steps.extend(captures.then_some(ScriptStep::Capture));
     }
     if rest > 0 {
@@ -521,7 +570,7 @@ fn seeds() -> Vec<(u64, usize)> {
     let (first, last) = some.split_once('-').unwrap_or((&some, &some));
     match (first.parse::<u64>(), last.parse()) {
         (Ok(first), Ok(last)) => (first..=last).map(|seed| (seed, 400)).collect(),
-        _ => (1..=8).map(|seed| (seed, 120)).collect(),
+        _ => (1..=8).map(|seed| (seed, 180)).collect(),
     }
 }
 
@@ -809,4 +858,287 @@ fn a_slider_that_another_sheet_moves_is_painted_there() {
     let view = |_: &usize| rows(&20);
     let [is, want] = last_frames(20, [BARS, &other], is_second, to, view, steps);
     assert!(is == want, "the slider is painted where it was");
+}
+
+const SCENE: (u32, u32) = (300, 200);
+
+/// Two buttons, the first of which has space around it, and a picture that draws far past its box.
+fn two_buttons((): &()) -> View<()> {
+    let far = drawing_area(|canvas, at, _| {
+        let at = crate::layout::Rect::new(at.x + 60.0, at.y, 200.0, 20.0);
+        let colour = crate::css::value::Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        canvas.draw_rect(&at.to_skia(), &crate::paint::fill_paint(colour));
+    });
+    let row = [far.class("far"), button("b").class("b")];
+    let row = box_(Orientation::Horizontal, row)
+        .halign(Align::Start)
+        .class("line");
+    let first = button("a").class("a").halign(Align::Center);
+    box_(Orientation::Vertical, [first, row]).class("page")
+}
+
+/// A text that is laid out over a small button, and past that and its overlay below another.
+fn a_long_text((): &()) -> View<()> {
+    let text = label("a text that is a good deal longer than that");
+    let row = [overlay(button("a")).overlay(text), button("b").class("b")];
+    let row = box_(Orientation::Horizontal, row).halign(Align::Start);
+    box_(Orientation::Vertical, [row]).class("page")
+}
+
+/// Rows that are taller than their scroller, which has something above and below it.
+fn many_rows((): &()) -> View<()> {
+    let rows = (0..30).map(|row| button(&format!("row {row}")).class("a"));
+    let rows = scrolled_window(box_(Orientation::Vertical, rows));
+    let page = [label("above"), rows.vexpand(true), label("below")];
+    box_(Orientation::Vertical, page).class("page")
+}
+
+/// A list that is open over more than the scroller that it is in.
+fn a_list((): &()) -> View<()> {
+    let list = drop_down(&["first", "second", "third", "fourth"]).class("a");
+    let scroller = scrolled_window(box_(Orientation::Vertical, [list]));
+    let page = [scroller.class("low"), label("below")];
+    box_(Orientation::Vertical, page).class("page")
+}
+
+/// What `view` shows after each of `steps` is the same as if it were made from nothing. Gives how
+/// much of the surface was painted for all but the first of them, in percent of what that takes.
+fn painted(css: &str, view: fn(&()) -> View<()>, steps: &[Step]) -> usize {
+    let css = format!(
+        "window {{ background-color: #fff; }}
+         .page {{ min-width: {}px; min-height: {}px; }}
+         scrolledwindow {{ min-width: 300px; }}
+         .low {{ min-height: 40px; }}
+         button {{ min-width: 20px; min-height: 20px; padding: 0; border: none; }}
+         .a {{ background-color: #ccc; }}
+         box > .a {{ margin: 0; }}
+         slider {{ min-width: 8px; min-height: 8px; background-color: #333; }}
+         popover {{ background-color: #eee; }}
+         {css}",
+        SCENE.0, SCENE.1
+    );
+    let sheet = Rc::new(CompiledSheet::compile(&css));
+    let run = |painting: Painting| {
+        let sheet = Rc::clone(&sheet);
+        let mut app = App::new((), |(), ()| Cmd::None, view)
+            .with_sheet_from(move |()| Rc::clone(&sheet))
+            .with_fonts(FontDatabase::probe_only())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()));
+        app.painting = painting;
+        let steps = steps.iter().flat_map(|step| {
+            let mut one = step.script();
+            one.push(ScriptStep::Capture);
+            one
+        });
+        let before = frame::PIXELS.get();
+        let shown = app.run_offscreen(SCENE, Rc::new(ManualClock::new()), steps.collect());
+        let shown = shown.expect("the offscreen loop runs").frames;
+        (shown, frame::PIXELS.get() - before)
+    };
+    let ((is, some), (want, _)) = (run(Painting::Changes), run(Painting::All));
+    for (index, (is, want)) in is.iter().zip(&want).enumerate() {
+        assert!(is == want, "after {:?} with {css}", &steps[..=index]);
+    }
+    some * 100 / (SCENE.0 as usize * SCENE.1 as usize)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// The pointer goes there, and nothing is owed any more.
+    To(f64, f64),
+    Click,
+    Scroll(f32),
+    /// Some ms go by.
+    Wait(u64),
+}
+
+impl Step {
+    fn script(self) -> Vec<ScriptStep<()>> {
+        let press = |pressed| InputEvent::PointerButton {
+            button: crate::window::pointer::BTN_LEFT,
+            pressed,
+            serial: 0,
+            time_ms: 0,
+        };
+        let events = match self {
+            Step::To(x, y) => vec![
+                InputEvent::PointerEnter {
+                    x,
+                    y,
+                    serial: 0,
+                    target: SurfaceTarget::Window,
+                },
+                InputEvent::PointerMotion { x, y, time_ms: 0 },
+            ],
+            Step::Click => vec![press(true), press(false)],
+            Step::Scroll(dy) => vec![InputEvent::Scroll(Scroll {
+                dx: 0.0,
+                dy,
+                source: ScrollSource::Wheel,
+                stop: true,
+                time_ms: 0,
+            })],
+            Step::Wait(ms) => return vec![ScriptStep::Advance(Duration::from_millis(ms))],
+        };
+        let settle = (0..4).map(|_| ScriptStep::Advance(Duration::ZERO));
+        events
+            .into_iter()
+            .map(ScriptStep::Event)
+            .chain(settle)
+            .collect()
+    }
+}
+
+/// All that a node draws goes when it does, however far from its box, and comes with it.
+///
+/// The first frame is all of it, and so are the ones that a click leads to.
+// Mutation check: in `Tree::drawn`, leave out the old style; in `render::drawn`, the outline or
+// either kind of shadow.
+#[test]
+fn what_is_drawn_far_from_its_box_comes_and_goes() {
+    use Step::*;
+    let steps = [
+        To(9., 9.),
+        To(150., 50.),
+        To(9., 9.),
+        To(150., 50.),
+        Wait(16),
+    ];
+    let place = ".a { margin-top: 80px; }";
+    for hover in [
+        ".a:hover { background-color: #f00; }",
+        ".a:hover { outline: 3px solid #f00; outline-offset: 60px; }",
+        ".a { box-shadow: -80px -50px 6px 3px #00f; } .a:hover { box-shadow: 80px 60px 5px #0a0; }",
+        ".a:hover { box-shadow: 0 0 12px 60px #0a0; }",
+        ".a:hover { text-shadow: 90px -30px 2px #00f; }",
+    ] {
+        let percent = painted(&format!("{place} {hover}"), two_buttons, &steps);
+        assert!((101..400).contains(&percent), "{percent} % for {hover}");
+    }
+}
+
+/// What moves by itself is drawn somewhere else than at the last frame.
+// Mutation check: in `damage_moved`, do not keep where it is, or do not paint where it was.
+#[test]
+fn a_shadow_on_its_way_leaves_nothing_behind() {
+    use Step::*;
+    let css = ".a { margin-top: 80px; transition: box-shadow 200ms linear; }
+               .a:hover { box-shadow: 0 0 6px 60px #0a0; }";
+    let way = [Wait(50), Wait(50), Wait(70), Wait(50), Wait(50)];
+    let back = [To(9., 9.)].into_iter().chain(way);
+    let steps = [To(9., 9.), To(150., 50.)]
+        .into_iter()
+        .chain(way)
+        .chain(back);
+    // It turns round on its way, too.
+    let turns = [
+        To(150., 50.),
+        Wait(120),
+        To(9., 9.),
+        Wait(60),
+        Wait(60),
+        Wait(60),
+    ];
+    let steps: Vec<Step> = steps.chain(turns).collect();
+    let percent = painted(css, two_buttons, &steps);
+    assert!(percent < 1500, "{percent} %");
+}
+
+/// What can be seen through is not painted on what was there.
+// Mutation check: do not clear a part before it is painted.
+#[test]
+fn a_part_that_can_be_seen_through_is_cleared() {
+    use Step::*;
+    let css = "window { background-color: transparent; } .a { margin-top: 80px; }
+               .a { background-color: rgba(0, 0, 0, .3); }
+               .a:hover { background-color: rgba(255, 0, 0, .3); }";
+    let steps = [To(9., 9.), To(150., 50.), To(9., 9.), To(150., 50.)];
+    let percent = painted(css, two_buttons, &steps);
+    assert!((101..300).contains(&percent), "{percent} %");
+}
+
+/// What is painted as a whole, moved or blurred can be anywhere.
+// Mutation check: in `Tree::drawn`, leave out the effect of what a node is in, or the old one; in
+// `paint_one`, pass over what is in a node with an effect.
+#[test]
+fn what_an_effect_has_moved_is_painted_where_it_is() {
+    use Step::*;
+    let steps = [
+        To(9., 9.),
+        To(150., 50.),
+        To(9., 9.),
+        To(150., 50.),
+        To(9., 40.),
+    ];
+    let place = ".a { margin-top: 80px; }";
+    for css in [
+        ".page { transform: translate(90px, 70px); } .a:hover { background-color: #f00; }",
+        ".page { transform: scale(.5); } .a:hover { background-color: #f00; }",
+        ".a { transform: translate(-90px, 60px); } .a:hover { transform: none; }",
+        ".a:hover { transform: translate(-90px, 60px); }",
+        ".a { opacity: .5; } .a:hover { opacity: 1; }",
+        ".page { filter: blur(3px); } .a:hover { background-color: #f00; }",
+        ".line { transform: translate(100px, -90px); } .a:hover { background-color: #f00; }",
+    ] {
+        painted(&format!("{place} {css}"), two_buttons, &steps);
+    }
+}
+
+/// A controller can draw past its box, on what is only seen through something else.
+// Mutation check: have `paint_one` not ask it where, or not look at what is in a node that it
+// passes over.
+#[test]
+fn what_draws_past_its_box_is_painted_there() {
+    use Step::*;
+    let css = ".far { min-width: 20px; min-height: 20px; } .b { margin-left: 180px; }
+               .b { background-color: rgba(0, 0, 0, 0); }
+               .b:hover { background-color: rgba(255, 0, 0, .3); }";
+    let steps = [To(9., 9.), To(210., 150.), To(9., 9.), To(210., 150.)];
+    let percent = painted(css, two_buttons, &steps);
+    assert!((101..200).contains(&percent), "{percent} %");
+    let percent = painted(css, a_long_text, &[To(9., 9.), To(210., 100.), To(9., 9.)]);
+    assert!((101..200).contains(&percent), "{percent} %");
+}
+
+/// A row of a scroller is only drawn in there, but its bars and what is open over it are not.
+// Mutation check: in `Tree::drawn`, clip the bars too, or go on past a layer.
+#[test]
+fn what_is_clipped_is_painted_where_it_shows() {
+    use Step::*;
+    let hover =
+        ".a:hover { background-color: #f00; outline: 3px solid #00f; outline-offset: 9px; }";
+    let rows = [
+        To(9., 40.),
+        Scroll(33.),
+        To(20., 60.),
+        To(20., 180.),
+        To(20., 20.),
+    ];
+    painted(hover, many_rows, &rows);
+    let slider = "@keyframes glow { from { outline-color: #fff; } to { outline-color: #0a0; } }
+                  slider { outline: 3px solid #fff; outline-offset: 9px; }
+                  slider { animation: glow 400ms linear 2; }";
+    let steps = [
+        To(9., 9.),
+        Wait(90),
+        Wait(90),
+        Wait(90),
+        Wait(90),
+        Wait(500),
+    ];
+    painted(slider, many_rows, &steps);
+    let list = "popover row:hover, popover .row:hover { background-color: #f00; }
+                row { transition: background-color 100ms linear; }
+                row:hover { background-color: #f00; }";
+    let rows = [80., 105., 125., 145., 165., 185.].map(|y| To(150., y));
+    let rows = rows
+        .into_iter()
+        .flat_map(|to| [to, Wait(40), Wait(40), Wait(40)]);
+    let steps: Vec<Step> = [To(150., 80.), Click].into_iter().chain(rows).collect();
+    painted(list, a_list, &steps);
 }

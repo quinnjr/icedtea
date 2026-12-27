@@ -600,6 +600,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         Controller::<Msg>::measure(self, available, cx)
     }
 
+    fn ink(&self, _content: crate::layout::Rect) -> crate::layout::Rect {
+        crate::view::controller::ANYWHERE
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,

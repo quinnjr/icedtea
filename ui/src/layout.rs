@@ -123,6 +123,17 @@ impl Rect {
         )
     }
 
+    /// The smallest box that both are in, of which one can be empty.
+    #[must_use]
+    pub fn united(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let (right, bottom) = (
+            self.right().max(other.right()),
+            self.bottom().max(other.bottom()),
+        );
+        Self::new(x, y, right - x, bottom - y)
+    }
+
     /// Whether `self` and `other` share any area -- `GtkFlowBox`'s
     /// rubberband selection test, an edge or corner touch does not count.
     #[must_use]

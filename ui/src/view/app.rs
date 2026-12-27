@@ -17,9 +17,7 @@ use crate::text::FontDatabase;
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Event, EventCx, Phase};
 use crate::view::reconcile::{BuildCx, Instance, containers_of, reconcile};
-use crate::view::render::{
-    Animations, NodeAddr, NodePainter, StyleMap, layout_tree, paint_tree, restyle_tree,
-};
+use crate::view::render::{Animations, NodeAddr, NodePainter, StyleMap, layout_tree, restyle_tree};
 use crate::view::{EventKind, Handlers, Kind, View};
 use crate::window::focus::{
     Binding, FocusCause, FocusDirection, FocusRing, navigate, navigate_line, window_binding,
@@ -902,6 +900,20 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
 }
 
 /// Bridges `Controller::paint` into `paint_tree`.
+/// Where the controller of `node`, whose content box is `content`, draws.
+fn ink<Msg: Clone + 'static>(
+    instances: &[Instance<Msg>],
+    node: &Node,
+    content: crate::layout::Rect,
+    style: &crate::css::computed::ComputedStyle,
+    fonts: &mut FontDatabase,
+) -> crate::layout::Rect {
+    match instance_for(instances, node) {
+        Some(widget) => widget.controller.ink(content),
+        None => crate::widgets::row_ink(node, content, style, fonts),
+    }
+}
+
 struct ControllerPainter<'a, Msg> {
     instances: &'a mut Vec<Instance<Msg>>,
 }
@@ -939,6 +951,16 @@ impl<Msg: Clone + 'static> NodePainter for ControllerPainter<'_, Msg> {
             // A pooled row, for `ControllerMeasure::measure`'s reason.
             None => crate::widgets::paint_row(node, canvas, alloc, style, cx),
         }
+    }
+
+    fn ink(
+        &self,
+        node: &Node,
+        content: crate::layout::Rect,
+        style: &crate::css::computed::ComputedStyle,
+        fonts: &mut FontDatabase,
+    ) -> crate::layout::Rect {
+        ink(self.instances, node, content, style, fonts)
     }
 }
 
@@ -1259,6 +1281,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 fonts,
                 icons,
                 clock,
+                now: clock.now(),
             };
             let mut tree = frame::Tree {
                 root: &root,
@@ -1468,6 +1491,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             fonts: &mut fonts,
             icons: &mut icons,
             clock: &dyn_clock,
+            now: clock.now(),
         };
         rt.tree().lay_out(&mut look, size, true)?;
         // M5-D9, P0-D4: `run_offscreen` never hands its window over, but its
@@ -1631,6 +1655,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 fonts: &mut fonts,
                 icons: &mut icons,
                 clock: &dyn_clock,
+                now,
             };
             lay_out_surfaces(&mut rt, &mut look, &mut clipboard, size)?;
             if let Some(path) = self.probe_report.as_deref() {
@@ -3369,12 +3394,12 @@ fn moving_surface<Msg: Clone + 'static>(rt: &Runtime<Msg>, now: Duration) -> Sur
 impl<Msg> Runtime<Msg> {
     /// What moves by itself has something to show at `now` that was not there at `shown`.
     fn touch_moved(&mut self, shown: Duration, now: Duration) {
-        let is_due = |anims: &Animations| {
-            animations_due(std::iter::once(anims), shown).is_some_and(|at| at <= now)
-        };
-        self.touched |= is_due(&self.anims);
-        for popup in &mut self.popups {
-            popup.touched |= is_due(&popup.anims);
+        let surfaces = self.popups.iter_mut();
+        let surfaces = surfaces.map(|popup| (&popup.anims, &mut popup.shown));
+        for (anims, of) in surfaces.chain([(&self.anims, &mut self.shown)]) {
+            if animations_due(std::iter::once(anims), shown).is_some_and(|at| at <= now) {
+                of.moving_since.get_or_insert(shown);
+            }
         }
     }
 
@@ -3889,6 +3914,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 fonts: &mut fonts,
                 icons: &mut icons,
                 clock: &clock,
+                now,
             };
             let size = window.size();
             lay_out_surfaces(&mut rt, &mut look, window.clipboard(), size)?;
@@ -3908,11 +3934,15 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
 
             let mut committed = true;
             let mut painted = Vec::new();
-            if rt.shown.unpainted {
+            if !rt.shown.damage.is_empty() {
+                let damage = std::mem::take(&mut rt.shown.damage);
                 let (mut tree, images) = rt.tree_and_images();
-                let is_committed =
-                    window.paint_with(|surface| tree.paint(&mut look, images, now, surface))?;
-                rt.shown.unpainted = !is_committed;
+                let is_committed = window.paint_damage_with(&damage, |surface, damage| {
+                    tree.paint(&mut look, images, now, surface, damage);
+                })?;
+                if !is_committed {
+                    rt.shown.damage = damage;
+                }
                 committed = is_committed;
                 painted.push(SurfaceTarget::Window);
             }
@@ -3922,14 +3952,18 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             // (contract §10 P6-D39's second limit, closed by P7).
             for popup in &mut rt.popups {
                 let key = popup.key;
-                if window.popup_size(key).is_none() || !popup.shown.unpainted {
+                if window.popup_size(key).is_none() || popup.shown.damage.is_empty() {
                     continue;
                 }
+                let damage = std::mem::take(&mut popup.shown.damage);
                 let (mut tree, images) = (popup.tree(), &mut rt.images);
-                let is_committed = window.paint_popup_with(key, |surface| {
-                    tree.paint(&mut look, images, now, surface);
-                })?;
-                popup.shown.unpainted = !is_committed;
+                let is_committed =
+                    window.paint_popup_damage_with(key, &damage, |surface, damage| {
+                        tree.paint(&mut look, images, now, surface, damage);
+                    })?;
+                if !is_committed {
+                    popup.shown.damage = damage;
+                }
                 committed &= is_committed;
                 painted.push(SurfaceTarget::Popup(key));
             }

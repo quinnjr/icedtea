@@ -10,7 +10,7 @@ use crate::css::cascade::CompiledSheet;
 use crate::css::computed::{ComputedStyle, ResolveEnv};
 use crate::css::node::Node;
 use crate::icons::IconTheme;
-use crate::layout::{Allocation, LayoutTree};
+use crate::layout::{Allocation, LayoutTree, Rect};
 use crate::text::FontDatabase;
 use crate::view::cmd::Cmd;
 use crate::view::reconcile::BuildCx;
@@ -210,6 +210,18 @@ impl<Msg> EventCx<'_, Msg> {
     }
 }
 
+/// More than any surface has.
+const FAR: f32 = 1_000_000.0;
+
+/// The [`Controller::ink`] of one that can draw all over the surface.
+pub const ANYWHERE: Rect = Rect::new(-FAR, -FAR, 2.0 * FAR, 2.0 * FAR);
+
+/// The [`Controller::ink`] of one that draws a line of text in `content`, however long.
+#[must_use]
+pub fn line_ink(content: Rect) -> Rect {
+    content.outset([0.0, FAR, 0.0, FAR])
+}
+
 /// Behaviour, and the state the model should not own: press state, entry
 /// cursor / selection / undo stack, scroll offset, expander progress,
 /// dropdown open state, spin repeat timer.
@@ -330,6 +342,14 @@ pub trait Controller<Msg>: std::any::Any {
     /// The default is `true`, which is never wrong.
     fn follows_pointer(&self) -> bool {
         true
+    }
+
+    /// Where [`paint`](Self::paint) draws, in a node with this `content` box, but for the overflow
+    /// of a glyph or a shadow of it. Only what is there is painted if something else is not.
+    ///
+    /// Text that is not clipped is as long as it is: see [`line_ink`] and [`ANYWHERE`].
+    fn ink(&self, content: Rect) -> Rect {
+        content
     }
 
     /// Extra painting inside the node's own effect layer, after M2's box

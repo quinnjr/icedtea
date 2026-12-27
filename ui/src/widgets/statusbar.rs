@@ -128,6 +128,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for StatusbarC {
         Controller::<Msg>::measure_styled(&mut self.inner, available, style, cx)
     }
 
+    fn ink(&self, content: crate::layout::Rect) -> crate::layout::Rect {
+        Controller::<Msg>::ink(&self.inner, content)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut Canvas<'_>,

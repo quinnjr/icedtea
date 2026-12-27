@@ -323,6 +323,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         Controller::<Msg>::measure(self, available, cx)
     }
 
+    fn ink(&self, content: crate::layout::Rect) -> crate::layout::Rect {
+        let label = self.label.as_ref();
+        let label = label.map(|label| Controller::<Msg>::ink(label, content));
+        label.map_or(content, |label| content.united(&label))
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,

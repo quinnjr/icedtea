@@ -242,6 +242,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
         Controller::<Msg>::measure(self, available, cx)
     }
 
+    fn ink(&self, content: crate::layout::Rect) -> crate::layout::Rect {
+        crate::view::controller::line_ink(content)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,

@@ -584,6 +584,15 @@ pub struct GalleryProc {
 }
 
 impl GalleryProc {
+    /// How it ended, if it has.
+    ///
+    /// # Panics
+    ///
+    /// If the system does not say.
+    pub fn ended(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().expect("asked for a child of our own")
+    }
+
     /// Every `msg` line seen so far, in order, without the `msg ` prefix.
     ///
     /// # Panics
@@ -693,6 +702,22 @@ pub fn spawn_gallery(socket: &str, theme: &str, scroll: i32) -> GalleryProc {
 pub fn spawn_gallery_widget(socket: &str, theme: &str, widget: &str) -> GalleryProc {
     let mut command = gallery(theme);
     command.arg("--widget").arg(widget);
+    spawn_gallery_command(command, socket)
+}
+
+/// One widget, alone, of a gallery that paints as `ICEDTEA_PAINT` says.
+#[must_use]
+pub fn spawn_gallery_painting(
+    socket: &str,
+    theme: &str,
+    widget: &str,
+    size: (u32, u32),
+    painting: &str,
+) -> GalleryProc {
+    let mut command = gallery(theme);
+    command.arg("--widget").arg(widget);
+    command.arg("--size").arg(format!("{}x{}", size.0, size.1));
+    command.env("ICEDTEA_PAINT", painting);
     spawn_gallery_command(command, socket)
 }
 

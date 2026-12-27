@@ -50,6 +50,20 @@ impl Default for ResolveEnv {
     }
 }
 
+impl ResolveEnv {
+    /// What a length is that no node says more about.
+    #[must_use]
+    pub fn base_length_ctx(&self) -> super::value::LengthCtx {
+        super::value::LengthCtx {
+            font_size_px: self.root_font_size,
+            root_font_size_px: self.root_font_size,
+            ex_ratio: 0.5,
+            dpi: self.dpi,
+            percent_basis: None,
+        }
+    }
+}
+
 /// Read a computed `Value` as a concrete type.
 ///
 /// A type mismatch is never a panic: it yields that type's initial-equivalent
