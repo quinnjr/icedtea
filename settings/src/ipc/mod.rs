@@ -74,8 +74,10 @@ impl WorkerHandles {
         }
     }
 
-    /// Have the themes looked for. Never blocks: the answer arrives as [`Msg::ThemesFound`].
+    /// Have the themes looked for. Never blocks: the answer arrives as [`Msg::ThemesListed`] and
+    /// then [`Msg::ThemesFound`].
     ///
+    /// [`Msg::ThemesListed`]: crate::app::Msg::ThemesListed
     /// [`Msg::ThemesFound`]: crate::app::Msg::ThemesFound
     pub fn find_themes(&self, wanted: crate::themes::Wanted) {
         let request = fs::FsRequest::FindThemes { wanted };

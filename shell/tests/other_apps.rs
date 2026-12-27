@@ -111,12 +111,11 @@ fn other_programs_are_told_of_the_mode() {
     let buttons = "org.gnome.desktop.wm.preferences button-layout";
     let buttons = [
         format!("get {buttons}"),
-        // What there is to go back to, and what there would be by itself.
-        format!("get {buttons}"),
+        // What there would be by itself.
         format!("get {buttons}"),
         format!("set {buttons} ':minimize,maximize,close'"),
     ];
-    let dark = [&wanted("prefer-dark", "Adwaita-dark")[..], &buttons].concat();
+    let dark = [&wanted("prefer-dark", "'Adwaita-dark'")[..], &buttons].concat();
     assert!(is_as_wanted(&dark), "{:?}", asked_for());
 
     let registry = Registry::connect().expect("the registry");
@@ -143,7 +142,7 @@ fn other_programs_are_told_of_the_mode() {
     let last = looks.try_iter().last().expect("a look");
     assert_eq!(last.scheme, ColorScheme::Light);
 
-    let mut wanted = [&dark[..], &wanted("prefer-light", "Adwaita")].concat();
+    let mut wanted = [&dark[..], &wanted("prefer-light", "'Adwaita'")].concat();
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
 
     // A theme that the user has chosen stays.
