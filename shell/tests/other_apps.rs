@@ -114,7 +114,7 @@ fn other_programs_are_told_of_the_mode() {
         // What there is to go back to, and what there would be by itself.
         format!("get {buttons}"),
         format!("get {buttons}"),
-        format!("set {buttons} ':maximize,close'"),
+        format!("set {buttons} ':minimize,maximize,close'"),
     ];
     let dark = [&wanted("prefer-dark", "Adwaita-dark")[..], &buttons].concat();
     assert!(is_as_wanted(&dark), "{:?}", asked_for());
