@@ -2785,6 +2785,18 @@ mod tests {
             assert_eq!(wm.calls.take(), [(does.to_string(), next)]);
             assert_eq!(awaited_window(&m).map(|it| it.id), Some(next));
         }
+        // Nor is there anything to wait for with one on the window that is active, beneath the menu.
+        let (mut m, _, _) = seeded();
+        let start = [told(1, true)].into_iter().chain(window_click(2));
+        for message in start.chain([Msg::StartClicked]) {
+            let _ = update(&mut m, message);
+        }
+        let (_, at) = m.asked_window.as_mut().expect("it waits");
+        *at = at.checked_sub(ANSWER_TIME).expect("a time before");
+        for message in window_click(1) {
+            let _ = update(&mut m, message);
+        }
+        assert_eq!(m.asked_window, None);
     }
 
     #[test]
