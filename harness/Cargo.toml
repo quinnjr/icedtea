@@ -16,11 +16,12 @@ rust-version.workspace = true
 icedtea-compositor = { path = "../compositor" }
 icedtea-registry-schema = { path = "../registry-schema" }
 icedtea-contract = { path = "../contract" }
-wlr = "0.20.43"
+wlr = "0.20.44"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
 rustix = { version = "1", features = ["fs"] }
 crossbeam-channel.workspace = true
 xkbcommon = "0.8"

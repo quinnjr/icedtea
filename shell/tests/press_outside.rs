@@ -1,4 +1,4 @@
-//! What a press does to the open menu: the shell as it is installed, on a real compositor with
+//! What a press does to the open menu, and a click to a window: the shell as it is installed, on a real compositor with
 //! its real service on a bus.
 
 #[path = "../../session/tests/support/mod.rs"]
@@ -6,9 +6,11 @@ mod private_bus;
 
 use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use icedtea_contract::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry, ClipKind, Rectangle};
+use icedtea_compositor::dbus::DbCommand;
+use icedtea_contract::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry, ClipKind, Rectangle, WindowInfo};
 use icedtea_harness::{Compositor, TestClient, VirtualKeyboardClient, VirtualPointerClient};
 
 mod support;
@@ -52,7 +54,7 @@ impl Drop for Killed {
 
 /// The box of the node in the last frame of a report: its left, top, width and height.
 fn node(report: &Path, id: &str) -> Option<[f64; 4]> {
-    let report = std::fs::read_to_string(report).ok()?;
+    let report = icedtea_ui::report::read(report).ok()?;
     let start = report.rfind("frame ")?;
     let line = report[start..].lines().find_map(|line| {
         let place = line.strip_prefix("alloc ")?.strip_prefix(id)?;
@@ -75,7 +77,7 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn wait(&mut self, what: &str, is_so: impl Fn(&mut Self) -> bool) {
+    fn wait(&mut self, what: &str, mut is_so: impl FnMut(&mut Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !is_so(self) {
             assert!(Instant::now() < deadline, "timed out: {what}");
@@ -171,18 +173,13 @@ impl Desktop {
     }
 }
 
-/// A press outside the menu closes it, and is one on whatever it is on besides. Any button does
-/// so, on either output, and also where the menu has its shadow. What begins in the menu does
-/// not, nor does the wheel. The clipboard's popover closes for a press on the bar as well. A click
-/// on the button of the one while the other is open has them change places, and the one that
-/// opens has the keyboard.
-// Mutation checks: have no signal; go by the left button alone; take the shadow for the menu; go
-// by the release; have a press on Start close it as well; leave the popover to its client; have
-// a second button close it while the first is held; have the signal for a press in the menu, or
-// in a menu of it; close the menu with the press on the clipboard's button, or not at all; have a
-// menu paint its first frame after it was told to close.
-#[test]
-fn a_press_outside_the_menu_closes_it() {
+/// The shell and the compositor take their variables from this process, and `cargo test` runs all
+/// tests in one.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// Have `test` go on with the shell on a desktop of its own, with where the shell reports its nodes.
+fn on_desktop(test: impl FnOnce(Desktop, VirtualKeyboardClient, &Path)) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(bus) = private_bus::spawn() else {
         eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
         return;
@@ -229,7 +226,7 @@ fn a_press_outside_the_menu_closes_it() {
         .expect("the shell");
     let _shell = Killed(shell);
     // Or the seat has no keyboard to give.
-    let mut keyboard = VirtualKeyboardClient::spawn(&compositor.socket);
+    let keyboard = VirtualKeyboardClient::spawn(&compositor.socket);
     let window = TestClient::map_decorated_toplevel(&compositor.socket, "a", "A");
     let mut it = Desktop {
         pointer,
@@ -245,11 +242,34 @@ fn a_press_outside_the_menu_closes_it() {
             .is_some()
     });
     it.wait("the keyboard", |it| it.window.toplevel_has_keyboard());
-    let bar = node(&report, "bar").expect("the bar");
-    let on_bar = |id: &str| {
-        let (x, y) = middle(node(&report, id).expect("on the bar"));
-        (x, 720.0 - bar[3] + y)
-    };
+    test(it, keyboard, &report);
+}
+
+/// Where the node of the bar is on the desktop.
+fn on_bar(report: &Path, id: &str) -> (f64, f64) {
+    let bar = node(report, "bar").expect("the bar");
+    let (x, y) = middle(node(report, id).expect("on the bar"));
+    (x, 720.0 - bar[3] + y)
+}
+
+/// A press outside the menu closes it, and is one on whatever it is on besides. Any button does
+/// so, on either output, and also where the menu has its shadow. What begins in the menu does
+/// not, nor does the wheel. The clipboard's popover closes for a press on the bar as well. A click
+/// on the button of the one while the other is open has them change places, and the one that
+/// opens has the keyboard.
+// Mutation checks: have no signal; go by the left button alone; take the shadow for the menu; go
+// by the release; have a press on Start close it as well; leave the popover to its client; have
+// a second button close it while the first is held; have the signal for a press in the menu, or
+// in a menu of it; close the menu with the press on the clipboard's button, or not at all; have a
+// menu paint its first frame after it was told to close.
+#[test]
+fn a_press_outside_the_menu_closes_it() {
+    on_desktop(presses_close_the_menu);
+}
+
+fn presses_close_the_menu(mut it: Desktop, mut keyboard: VirtualKeyboardClient, report: &Path) {
+    let bar = node(report, "bar").expect("the bar");
+    let on_bar = |id: &str| on_bar(report, id);
     let start = on_bar("start");
     let geometry = |it: &Desktop| it.compositor.snapshot().windows[0].geometry;
     // Have the window where the menu is not.
@@ -335,7 +355,7 @@ fn a_press_outside_the_menu_closes_it() {
     // Or the next menu seems to be there before it is.
     it.assert_closed("the popover");
 
-    let shows = |what: &str| std::fs::read_to_string(&popover).is_ok_and(|it| it.contains(what));
+    let shows = |what: &str| icedtea_ui::report::read(&popover).is_ok_and(|it| it.contains(what));
     let has_tiles = |_: &mut Desktop| shows("ws_1");
     let workspaces = on_bar("workspaces");
     let is_on = |it: &mut Desktop, workspace| {
@@ -521,4 +541,179 @@ fn a_press_outside_the_menu_closes_it() {
     it.open(start, "the clipboard's button");
     it.click(RIGHT, clip);
     it.assert_closed("the clipboard's button");
+}
+
+/// How the windows are: each app id, with `*` for the active one and `-` for a minimized one.
+fn windows(it: &Desktop) -> String {
+    let mark = |window: &WindowInfo| match (window.focused, window.minimized) {
+        (true, false) => "*",
+        (false, true) => "-",
+        (false, false) => "",
+        (true, true) => "?",
+    };
+    let mut windows = it.compositor.snapshot().windows;
+    windows.sort_by(|one, other| one.app_id.cmp(&other.app_id));
+    let windows = windows.iter().map(|it| it.app_id.clone() + mark(it));
+    windows.collect::<Vec<_>>().join(" ")
+}
+
+/// A click on the button of the active window minimizes it, and the one that was active before has
+/// the keyboard then. A click on that of any other brings it up, from wherever it is.
+// Mutation checks: only bring up; go by the release; minimize beneath the menu or a popup; ask for
+// it to be restored; keep what was asked for once it is so.
+#[test]
+fn a_click_on_its_button_minimizes_the_active_window() {
+    on_desktop(clicks_minimize_and_bring_up);
+}
+
+fn clicks_minimize_and_bring_up(mut it: Desktop, _keyboard: VirtualKeyboardClient, report: &Path) {
+    let second = TestClient::map_decorated_toplevel(&it.compositor.socket, "b", "B");
+    let second = std::cell::RefCell::new(second);
+    let id = |it: &Desktop, app_id: &str| {
+        let windows = it.compositor.snapshot().windows;
+        let mut windows = windows.iter().filter(|it| it.app_id == app_id);
+        windows.next().expect("a window").id
+    };
+    let ids = [id(&it, "a"), id(&it, "b")];
+    let buttons = ids.map(|id| format!("window_{}", id.0));
+    it.wait("the buttons", |_| {
+        buttons.iter().all(|id| node(report, id).is_some())
+    });
+    // Its place may change with each frame of the bar.
+    let button = |app: usize| on_bar(report, &buttons[app]);
+    let (a, b) = (0, 1);
+    let have_keyboard = |it: &mut Desktop| {
+        let mut second = second.borrow_mut();
+        second.pump();
+        it.window.pump();
+        [&it.window, &*second].map(TestClient::toplevel_has_keyboard)
+    };
+    let expect = |it: &mut Desktop, are: &str, case: &str| {
+        let have = [are.contains("a*"), are.contains("b*")];
+        it.wait(&format!("{case}: {are}"), |it| {
+            windows(it) == are && have_keyboard(it) == have
+        });
+        // The shell hears of it a little later, and nothing else happens.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(windows(it), are, "{case}");
+        assert_eq!(have_keyboard(it), have, "{case}");
+    };
+    expect(&mut it, "a b*", "at first");
+    it.click(LEFT, button(b));
+    expect(&mut it, "a* b-", "the active one");
+    it.click(LEFT, button(b));
+    expect(&mut it, "a b*", "a minimized one");
+    it.click(LEFT, button(a));
+    expect(&mut it, "a* b", "another one");
+    it.click(LEFT, button(a));
+    expect(&mut it, "a- b*", "the first");
+    it.click(LEFT, button(b));
+    expect(&mut it, "a- b-", "the last one");
+    it.click(LEFT, button(b));
+    expect(&mut it, "a- b*", "one with no other");
+    it.click(LEFT, button(a));
+    expect(&mut it, "a* b", "the other one");
+    it.click(LEFT, button(b));
+    expect(&mut it, "a b*", "back again");
+
+    for (clicks, are) in [(2, "a b*"), (3, "a* b-"), (4, "a* b-"), (5, "a b*")] {
+        for _ in 0..clicks {
+            it.click_at_once(button(b));
+        }
+        expect(&mut it, are, &format!("{clicks} clicks at once"));
+    }
+
+    // It has the keyboard again only after the click.
+    it.click(LEFT, on_bar(report, "start"));
+    it.wait("the menu", |it| have_keyboard(it) == [false, false]);
+    it.click(LEFT, button(b));
+    expect(&mut it, "a b*", "with the menu open");
+    let popover = report.with_extension("popups");
+    let is_there = || std::fs::metadata(&popover).is_ok_and(|it| it.len() > 0);
+    for opener in ["clip", "workspaces"] {
+        it.click(LEFT, on_bar(report, opener));
+        it.wait(opener, |_| is_there());
+        std::thread::sleep(Duration::from_millis(300));
+        it.click(LEFT, button(b));
+        it.wait(&format!("{opener} goes"), |_| !is_there());
+        expect(&mut it, "a b*", &format!("with {opener} open"));
+    }
+
+    it.compositor.send(DbCommand::SetWorkspace(1));
+    it.wait("another workspace", |it| {
+        it.compositor.snapshot().active_workspace == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    it.click(LEFT, button(b));
+    expect(&mut it, "a b*", "one on another workspace");
+    assert_eq!(it.compositor.snapshot().active_workspace, 0);
+
+    // On the other output, where it fills the screen and hides no bar.
+    let geometry = |it: &Desktop| {
+        let windows = it.compositor.snapshot().windows;
+        let mut windows = windows.iter().filter(|it| it.app_id == "b");
+        let window = windows.next().expect("a window");
+        (window.geometry, window.fullscreen)
+    };
+    let (Rectangle { x, y, .. }, _) = geometry(&it);
+    it.go((f64::from(x + 40), f64::from(y + 10)));
+    it.button(LEFT, true);
+    it.go((1700.0, 200.0));
+    it.button(LEFT, false);
+    it.compositor.send(DbCommand::Fullscreen(ids[b], true));
+    let full = Rectangle {
+        x: 1280,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    it.wait("full screen", |it| geometry(it) == (full, true));
+    it.click(LEFT, button(b));
+    expect(&mut it, "a* b-", "one in full screen");
+    it.click(LEFT, button(b));
+    expect(&mut it, "a b*", "one in full screen again");
+    assert_eq!(geometry(&it), (full, true));
+    it.compositor.send(DbCommand::Fullscreen(ids[b], false));
+    it.wait("no full screen", |it| !geometry(it).1);
+
+    // What opens in between has the keyboard at the release, and the button is another place then.
+    it.go(button(b));
+    it.button(LEFT, true);
+    let other = TestClient::map_decorated_toplevel(&it.compositor.socket, "c", "C");
+    it.wait("a third one", |it| windows(it) == "a b c*");
+    std::thread::sleep(Duration::from_millis(500));
+    it.button(LEFT, false);
+    it.wait("the one of the press", |it| windows(it) == "a b- c*");
+    drop(other);
+    it.wait("the third one goes", |it| windows(it) == "a* b-");
+
+    // A menu of its own takes the press to close, wherever that is, and the next one counts.
+    it.click(LEFT, button(b));
+    it.wait("the one with a menu", |it| windows(it) == "a b*");
+    let (Rectangle { x, y, .. }, _) = geometry(&it);
+    it.go((f64::from(x + 50), f64::from(y + 60)));
+    let mut second = second.into_inner();
+    let had = second.pointer_buttons().len();
+    it.button(LEFT, true);
+    it.wait("a press in it", |_| {
+        second.pump();
+        second.pointer_buttons().len() > had
+    });
+    let serial = second.last_pointer_serial().expect("of the press");
+    it.button(LEFT, false);
+    second.open_grabbing_popup(serial, 60, 40);
+    it.wait("its menu", |_| {
+        second.pump();
+        second.popup_has_keyboard(0)
+    });
+    it.click(LEFT, button(b));
+    it.wait("its menu goes", |_| {
+        second.pump();
+        second.popup_done()
+    });
+    second.destroy_popup();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(windows(&it), "a b*", "its menu took the click");
+    it.click(LEFT, button(b));
+    it.wait("the click after its menu", |it| windows(it) == "a* b-");
 }

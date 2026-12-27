@@ -47,6 +47,7 @@ struct MockWm {
 
 impl CompositorCommands for MockWm {
     fn focus_window(&self, _id: u32) {}
+    fn minimize_window(&self, _id: u32) {}
     fn close_window(&self, _id: u32) {}
     fn set_workspace(&self, _id: u32) {}
     fn spawn_app(&self, app_id: &str) -> bool {

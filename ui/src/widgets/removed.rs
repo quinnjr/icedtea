@@ -870,6 +870,39 @@ mod tests {
         });
     }
 
+    /// A list that gets other rows while one is pressed: the click goes on in the row that has the
+    /// same item now, and nowhere once the list is closed.
+    // Mutation checks: forget the press with the rows; keep it by its place; keep it in a list
+    // that is closed.
+    #[test]
+    fn a_press_outlasts_other_rows() {
+        building(|cx| {
+            let items = |texts: &[&str]| {
+                let items = texts.iter().enumerate();
+                let items = items.map(|(id, text)| crate::view::ListItem::new(id as u64, text));
+                Prop::Items(items.collect())
+            };
+            let props = [
+                (PropName::Model, items(&["Default", "Old"])),
+                (PropName::Expanded, Prop::Bool(true)),
+            ];
+            let mut list = Lone::new(Kind::DropDown, &props, cx);
+            let pressed = |list: &DropDownC| -> Vec<bool> {
+                let rows = list.rows.iter();
+                rows.map(|row| row.states().contains(PseudoStates::ACTIVE))
+                    .collect()
+            };
+            list.as_a::<DropDownC>().press_row(1);
+            let more = items(&["Default", "Arc", "Old"]);
+            list.change(PropName::Model, Some(&more), cx);
+            list.change(PropName::Selected, Some(&Prop::Int(2)), cx);
+            assert_eq!(pressed(list.as_a::<DropDownC>()), [false, false, true]);
+            list.change(PropName::Expanded, Some(&Prop::Bool(false)), cx);
+            list.change(PropName::Selected, Some(&Prop::Int(1)), cx);
+            assert_eq!(pressed(list.as_a::<DropDownC>()), [false; 3]);
+        });
+    }
+
     /// Some of what is changed, by what it comes to: the walk only tells whether
     /// that is what building it that way comes to as well.
     #[test]

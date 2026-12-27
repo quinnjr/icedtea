@@ -1549,7 +1549,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 }
                 ScriptStep::Message(msg) => rt.queue.push_back(msg),
                 ScriptStep::Event(ev) => {
-                    rt.tip.on_input(&ev);
+                    tooltip::on_input(&mut rt, &ev, clock.now());
                     if let InputEvent::PopupDone(key) = &ev {
                         close_popup(&mut rt, *key);
                         if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(*key)) {
@@ -3464,33 +3464,24 @@ fn write_probe_report(
     last: &mut Vec<String>,
     frame: &mut u64,
 ) {
-    use std::io::Write;
-
     if lines.is_empty() || lines == last.as_slice() {
         return;
     }
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
-        tracing::warn!(
-            ?path,
-            "could not open the probe report; skipping this frame's lines"
-        );
-        return;
-    };
-    // In one piece: a test that reads along would take a half for the whole.
     let batch = format!("frame {frame}\n{}\n", lines.join("\n"));
     // The dedup cache is committed only once the lines are really on disk: it
     // used to be updated before the fallible open, so a report that could not
     // be opened (a directory removed under it, a full disk) silently dropped
     // that state forever — the next differing batch was compared against
     // lines nobody ever wrote.
-    if file.write_all(batch.as_bytes()).is_ok() {
-        last.clear();
-        last.extend_from_slice(lines);
-        *frame += 1;
+    match crate::report::append(path, &batch) {
+        Ok(()) => {
+            last.clear();
+            last.extend_from_slice(lines);
+            *frame += 1;
+        }
+        Err(err) => {
+            tracing::warn!(?path, %err, "could not write the probe report; skipping this frame's lines");
+        }
     }
 }
 
@@ -3730,7 +3721,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 if let InputEvent::ScaleChanged(factor) = event {
                     icons.set_scale(u32::try_from(*factor).unwrap_or(1));
                 }
-                if let Some(key) = rt.tip.on_input(event) {
+                if let Some(key) = tooltip::on_input(&mut rt, event, clock.now()) {
                     window.close_popup(key);
                 }
                 if let InputEvent::PopupDone(key) = event
@@ -5832,6 +5823,67 @@ mod tests {
         node.set_state(PseudoStates::DISABLED, true);
         assert_eq!(button(&mut rt, false), []);
         assert!(!node.states().contains(PseudoStates::ACTIVE));
+    }
+
+    /// The pointer and a press may come together, as from a touchpad's tap or on a busy system.
+    /// The tooltip of what was pressed does not show later.
+    // Mutation check: only hide the tooltip in `tooltip::on_input`.
+    #[test]
+    fn a_press_that_comes_with_the_pointer_leaves_no_tooltip_to_show() {
+        use crate::view::builders::button;
+        let (sheet, mut fonts, mut icons, clock, env, root, _) = tree();
+        let (root, mut instances) = (Node::new(&root.name()), Vec::new());
+        let mut cx = BuildCx {
+            sheet: &sheet,
+            fonts: &mut fonts,
+            icons: &mut icons,
+            clock: &clock,
+            env: &env,
+        };
+        let children = ["one", "other"].map(|name| button::<Msg>(name).tooltip(name));
+        reconcile(&root, &mut instances, children.into(), &mut cx);
+        let nodes = [0, 1].map(|at| instances[at].node.clone());
+        let mut rt = runtime(root, instances);
+        crate::view::render::restyle_tree(
+            &rt.root,
+            &sheet,
+            &env,
+            &mut rt.styles,
+            &mut rt.anims,
+            Duration::ZERO,
+        );
+        let mut measure = crate::layout::FixedMeasure(taffy::Size {
+            width: 60.0,
+            height: 32.0,
+        });
+        crate::view::render::layout_tree(
+            &rt.root,
+            &rt.styles,
+            &rt.containers,
+            &mut rt.layout,
+            &env,
+            (Some(200.0), Some(200.0)),
+            &mut measure,
+        )
+        .expect("the tree lays out");
+        let ms = Duration::from_millis;
+        let press = InputEvent::PointerButton {
+            button: crate::window::layer::BTN_LEFT,
+            pressed: true,
+            serial: 1,
+            time_ms: 0,
+        };
+        // No frame between the two, and none before the button is released.
+        rt.hovered = Some(nodes[0].clone());
+        tooltip::on_input(&mut rt, &press, ms(0));
+        assert!(tooltip::follow(&mut rt, ms(10)).1.is_none());
+        assert!(tooltip::follow(&mut rt, ms(900)).1.is_none(), "pressed");
+        // It is that of the widget it was on then, and only until the pointer comes again.
+        for node in [1, 0] {
+            rt.hovered = Some(nodes[node].clone());
+            assert!(tooltip::follow(&mut rt, ms(1000)).1.is_none(), "not yet");
+            assert!(tooltip::follow(&mut rt, ms(1600)).1.is_some(), "{node}");
+        }
     }
 
     /// The user went to another app and came back.

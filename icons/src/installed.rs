@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use crate::resource::MAX_PATH;
 use crate::theme::{IconEnv, IconTheme, ThemeIndex};
 
 /// The most names looked at in one dir, and the most themes of a kind.
@@ -22,6 +23,17 @@ const MAX_NAME: usize = 255;
 
 /// The largest text file read: the sheets of the largest themes are about half of it.
 pub(crate) const MAX_TEXT: u64 = 2 << 20;
+
+/// The largest file with a theme's resources that is read: those there are have some 1 MiB.
+const MAX_RESOURCE: u64 = 8 << 20;
+
+/// The most sheets that one is made of, as far as its colours are looked for.
+const MAX_SHEETS: usize = 16;
+
+/// GTK's own theme, which it has in itself.
+pub const OWN_THEME: &str = "Adwaita";
+/// What that is called in the dark mode.
+const OWN_DARK: &str = "Adwaita-dark";
 
 /// The newest minor version of GTK 3 and 4 that a theme may have a sheet for.
 const MAX_MINOR: u32 = 30;
@@ -94,11 +106,18 @@ impl ThemeDirs {
     pub fn scan(&self) -> Installed {
         let mut found = Installed::default();
         for name in names(&self.gtk) {
-            if found.gtk.len() < MAX_THEMES
+            // GTK's own is added once below, whether or not there are files of it.
+            if name != OWN_THEME
+                && found.gtk.len() < MAX_THEMES
                 && let Some(theme) = self.gtk_theme(&name)
             {
                 found.gtk.push(theme);
             }
+        }
+        if let Some(own) = self.gtk_theme(OWN_THEME) {
+            let is_before = |theme: &GtkTheme| theme.name.to_lowercase() < own.name.to_lowercase();
+            let at = found.gtk.partition_point(is_before);
+            found.gtk.insert(at, own);
         }
         for name in names(&self.icons) {
             if found.icons.len() < MAX_THEMES
@@ -117,10 +136,16 @@ impl ThemeDirs {
         found
     }
 
-    /// The GTK theme called `name`. GTK's own is none: it is what there is without a choice.
+    /// The GTK theme called `name`. GTK's own is there without a file, and goes with the mode: GTK 4
+    /// would not have it any other way.
     #[must_use]
     pub fn gtk_theme(&self, name: &str) -> Option<GtkTheme> {
-        if !is_theme_name(name) || matches!(name, "Adwaita" | "Adwaita-dark") {
+        if name == OWN_THEME {
+            let name = name.to_owned();
+            let (three, four) = (true, true);
+            return Some(GtkTheme { name, three, four });
+        }
+        if !is_theme_name(name) || name == OWN_DARK {
             return None;
         }
         let theme = GtkTheme {
@@ -153,7 +178,9 @@ impl ThemeDirs {
         // Whoever draws icons goes by the first there is, be it a theme or not.
         let index = index_in(&self.icons, name)?;
         let index = ThemeIndex::parse(name, &index);
-        (!index.dirs.is_empty() && !index.hidden).then(|| title(&index.name, name))
+        // GNOME's hides itself, as it is the usual one there. Here it may not be.
+        let is_shown = !index.hidden || name == "Adwaita";
+        (!index.dirs.is_empty() && is_shown).then(|| title(&index.name, name))
     }
 
     /// What `name` calls itself, if it is a theme with a pointer.
@@ -219,6 +246,9 @@ impl ThemeDirs {
     /// one, or `None` if it is not installed.
     #[must_use]
     pub fn in_mode(&self, chosen: &str, dark: bool) -> Option<String> {
+        if chosen == OWN_THEME {
+            return Some(if dark { OWN_DARK } else { OWN_THEME }.to_owned());
+        }
         let theme = self.gtk_theme(chosen)?;
         if dark && is_plain(chosen) {
             let others = names(&self.gtk).into_iter();
@@ -231,7 +261,7 @@ impl ThemeDirs {
         Some(theme.name)
     }
 
-    /// The colours that the GTK theme `name` is made of, if its sheet begins by saying so.
+    /// The colours that the GTK theme `name` is made of, if its sheets say so.
     #[must_use]
     pub fn colours(&self, name: &str) -> Option<Colours> {
         self.gtk_theme(name)?;
@@ -239,7 +269,7 @@ impl ThemeDirs {
             .into_iter()
             .filter_map(|major| self.sheet(name, major));
         sheets
-            .filter_map(|sheet| read_text(&sheet))
+            .map(|sheet| Sheets::read(&sheet))
             .find_map(|text| Colours::of(&text))
     }
 
@@ -380,11 +410,122 @@ fn open(path: &Path) -> Option<File> {
 
 /// The text of the file at `path`, unless it is larger than [`MAX_TEXT`].
 pub(crate) fn read_text(path: &Path) -> Option<String> {
+    let bytes = read(path, MAX_TEXT)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The file at `path`, unless it is larger than `most`.
+fn read(path: &Path, most: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let file = open(path)?;
-    file.take(MAX_TEXT + 1).read_to_end(&mut bytes).ok()?;
-    let is_whole = bytes.len() as u64 <= MAX_TEXT;
-    is_whole.then(|| String::from_utf8_lossy(&bytes).into_owned())
+    file.take(most + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= most).then_some(bytes)
+}
+
+/// A sheet, by where it is.
+#[derive(Clone, PartialEq)]
+enum Sheet {
+    File(PathBuf),
+    /// In the theme's `gtk.gresource`.
+    Resource(PathBuf),
+}
+
+/// A sheet with all that it imports, as many themes are nothing else than an import.
+struct Sheets {
+    /// The file that GTK has the theme's resources from.
+    resource: PathBuf,
+    /// That, once it was asked for.
+    bytes: Option<Vec<u8>>,
+    /// How many more are read, and how much more text.
+    left: usize,
+    room: usize,
+}
+
+impl Sheets {
+    fn read(sheet: &Path) -> String {
+        let mut sheets = Sheets {
+            resource: sheet.with_file_name("gtk.gresource"),
+            bytes: None,
+            left: MAX_SHEETS,
+            room: MAX_TEXT as usize,
+        };
+        let mut text = String::new();
+        sheets.add(&Sheet::File(sheet.to_owned()), &mut text);
+        text
+    }
+
+    /// Add `sheet` to `text`, after what it imports: what is said last holds.
+    fn add(&mut self, sheet: &Sheet, text: &mut String) {
+        let Some(left) = self.left.checked_sub(1) else {
+            return;
+        };
+        self.left = left;
+        let Some(own) = self.text(sheet) else {
+            return;
+        };
+        self.room -= own.len().min(self.room);
+        for import in own.split("@import").skip(1) {
+            if self.left == 0 {
+                break;
+            }
+            let import = import.split(';').next().unwrap_or_default();
+            if let Some(import) = sheet.import(import) {
+                self.add(&import, text);
+            }
+        }
+        text.push_str(&own);
+    }
+
+    fn text(&mut self, sheet: &Sheet) -> Option<String> {
+        let bytes = match sheet {
+            Sheet::File(path) => read(path, self.room as u64)?,
+            Sheet::Resource(path) => {
+                let resource = &self.resource;
+                let bytes = self.bytes.get_or_insert_with(|| {
+                    // Without one there is nothing in it.
+                    read(resource, MAX_RESOURCE).unwrap_or_default()
+                });
+                crate::resource::file(bytes, path.to_str()?, self.room)?
+            }
+        };
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+impl Sheet {
+    /// What `import` means in this one: `url("…")` or `"…"`. No path is longer than [`MAX_PATH`].
+    fn import(&self, import: &str) -> Option<Sheet> {
+        let import = import.trim();
+        let url = import.strip_prefix("url(");
+        let url = url.map_or(Some(import), |url| url.strip_suffix(')'))?;
+        let url = url.trim().trim_matches(['"', '\'']);
+        if url.len() > MAX_PATH {
+            return None;
+        }
+        if let Some(path) = url.strip_prefix("resource://") {
+            return Some(Sheet::Resource(path.into()));
+        }
+        if url.is_empty() || url.contains(':') || url.starts_with('/') {
+            return None;
+        }
+        match self {
+            Sheet::File(path) => Some(Sheet::File(path.with_file_name(url))),
+            Sheet::Resource(path) => {
+                // There are no such parts in the names there.
+                let mut whole = PathBuf::new();
+                for part in path.with_file_name(url).components() {
+                    match part {
+                        Component::ParentDir => {
+                            whole.pop();
+                        }
+                        Component::CurDir => {}
+                        part => whole.push(part),
+                    }
+                }
+                Some(Sheet::Resource(whole))
+            }
+        }
+    }
 }
 
 /// The colours of a GTK theme that a small picture of it needs, in red, green and blue.
@@ -613,11 +754,14 @@ mod tests {
         home.write("usr/themes/Emacs/gtk-3.0/gtk-keys.css", "");
         home.write("usr/themes/Metacity/metacity-1/theme.xml", "");
         home.write("usr/themes/Adwaita/gtk-3.0/gtk.css", "");
+        home.write("usr/themes/Adwaita-dark/gtk-3.0/gtk.css", "");
         home.write("usr/themes/Two/gtk-2.0/gtkrc", "");
         home.write("usr/themes/file", "");
         std::fs::create_dir_all(home.0.path().join("usr/themes/Dir/gtk-3.0/gtk.css")).expect("dir");
         let found = home.dirs().scan().gtk;
+        // GTK's own is there without a file.
         let wanted = [
+            gtk("Adwaita", true, true),
             gtk("Both", true, true),
             gtk("New", false, true),
             gtk("old", true, false),
@@ -635,6 +779,10 @@ mod tests {
             "usr/icons/hidden/index.theme",
             INDEX.replace("Name=", "Hidden=true\nName="),
         );
+        // As GNOME has it.
+        let own = INDEX.replace("Name=Pretty", "Hidden=true\nName=Adwaita");
+        home.write("usr/icons/Adwaita/index.theme", own);
+        home.write("usr/icons/Adwaita/cursors/left_ptr", "");
         home.write("usr/icons/hicolor/index.theme", INDEX);
         home.write("usr/icons/none/folder.png", "");
         home.write(
@@ -651,8 +799,9 @@ mod tests {
             themes.map(|theme| (theme.name, theme.title)).collect()
         };
         let named = |name: &str, title: &str| (name.to_owned(), title.to_owned());
-        assert_eq!(of(&found.icons), [named("pretty", "Pretty")]);
-        let wanted = [named("arrows", "A rrows"), named("bare", "bare")];
+        let own = named("Adwaita", "Adwaita");
+        assert_eq!(of(&found.icons), [own.clone(), named("pretty", "Pretty")]);
+        let wanted = [own, named("arrows", "A rrows"), named("bare", "bare")];
         assert_eq!(of(&found.cursors), wanted);
     }
 
@@ -681,6 +830,7 @@ mod tests {
             ("Orchis-Light-Compact", "orchis-dark-compact"),
             ("Lone", "Lone"),
             ("Half", "Half"),
+            ("Adwaita", "Adwaita-dark"),
         ] {
             assert_eq!(dirs.in_mode(chosen, false).as_deref(), Some(chosen));
             assert_eq!(
@@ -693,8 +843,10 @@ mod tests {
                 .iter()
                 .find(|theme| theme.name == chosen)
                 .expect("it is there");
-            let other = of.dark_one(&all).map_or(chosen, |other| &other.name);
-            assert_eq!(other, dark, "{chosen}");
+            if chosen != OWN_THEME {
+                let other = of.dark_one(&all).map_or(chosen, |other| &other.name);
+                assert_eq!(other, dark, "{chosen}");
+            }
         }
         assert_eq!(dirs.in_mode("Gone", true), None);
     }
@@ -741,7 +893,10 @@ mod tests {
         }
         let dirs = home.dirs();
         let found = dirs.scan();
-        assert_eq!(found.gtk, [gtk("-r", true, false)]);
+        assert_eq!(
+            found.gtk,
+            [gtk("-r", true, false), gtk("Adwaita", true, true)]
+        );
         assert_eq!(found.icons.len(), MAX_THEMES);
         assert!(
             found
@@ -785,6 +940,58 @@ mod tests {
         assert_eq!(Colours::of(&sheet.replace("#f0a", "@base")), None);
         assert_eq!(Colours::of(&sheet.replace("#f0a", "mix(red, blue)")), None);
         assert_eq!(Colours::of("@define-color"), None);
+    }
+
+    /// Many a theme's sheet is only an import, from beside it or from its resources.
+    // Mutation checks: follow no import, or only those of files; let what is imported have the last
+    // word; have no end.
+    #[test]
+    fn the_colours_may_be_in_what_a_sheet_imports() {
+        let home = Home::new();
+        let resource: &[u8] = include_bytes!("../tests/fixtures/gtk.gresource");
+        let of = |name| home.dirs().colours(name).map(|colours| colours.background);
+        let import = |url: &str| format!("@import url({url});\n");
+        let names_all = |colour: &str| {
+            let names = ["bg", "fg", "base", "selected_bg"];
+            let all = names.map(|it| format!("@define-color theme_{it}_color {colour};"));
+            all.concat()
+        };
+
+        home.write(".themes/Packed/gtk-3.0/gtk.gresource", resource);
+        let sheet = import("\"resource:///org/example/theme/gtk.css\"");
+        home.write(".themes/Packed/gtk-3.0/gtk.css", &sheet);
+        assert_eq!(of("Packed"), Some([16, 32, 48]));
+        let sheet = format!("{sheet}@define-color theme_bg_color #010203;");
+        home.write(".themes/Packed/gtk-3.0/gtk.css", sheet);
+        assert_eq!(of("Packed"), Some([1, 2, 3]));
+
+        home.write(".themes/Files/gtk-3.0/gtk.gresource", resource);
+        home.write(".themes/Files/gtk-3.0/gtk.css", "@import 'a/b.css';");
+        let sheet = import("../../../Packed/gtk-3.0/gtk.css");
+        home.write(".themes/Files/gtk-3.0/a/b.css", sheet);
+        assert_eq!(of("Files"), Some([1, 2, 3]));
+
+        let around = import("gtk.css").repeat(100);
+        home.write(".themes/Around/gtk-3.0/gtk.css", around);
+        assert_eq!(of("Around"), None);
+        // One that is there, by a way that is too long.
+        home.write(".themes/Long/gtk-3.0/a.css", names_all("#010101"));
+        let at = |dots: usize| import(&format!("{}a.css", "./".repeat(dots)));
+        home.write(".themes/Long/gtk-3.0/gtk.css", at(10));
+        assert_eq!(of("Long"), Some([1; 3]));
+        home.write(".themes/Long/gtk-3.0/gtk.css", at(MAX_PATH / 2));
+        assert_eq!(of("Long"), None);
+        // No more than so many sheets are read, and what comes after is not looked at either.
+        let many = import("gone.css").repeat(MAX_SHEETS - 2);
+        home.write(".themes/Long/gtk-3.0/gtk.css", format!("{many}{}", at(0)));
+        assert_eq!(of("Long"), Some([1; 3]));
+        let many = import("gone.css").repeat(MAX_SHEETS - 1);
+        home.write(".themes/Long/gtk-3.0/gtk.css", format!("{many}{}", at(0)));
+        assert_eq!(of("Long"), None);
+        for url in ["", "http://example.org/gtk.css", "resource://", "gone.css"] {
+            home.write(".themes/None/gtk-3.0/gtk.css", import(url));
+            assert_eq!(of("None"), None, "{url}");
+        }
     }
 
     fn cursor_file(pictures: &[(u32, u32)]) -> Vec<u8> {
