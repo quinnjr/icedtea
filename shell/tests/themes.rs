@@ -56,6 +56,7 @@ impl Home {
             ("cursor-theme", "'Usual'"),
             ("cursor-size", "24"),
             ("font-name", "'Theirs 10'"),
+            ("button-layout", "'close:'"),
         ] {
             write(&home.value_of(key), &format!("{value}\n"));
         }
@@ -110,7 +111,8 @@ impl Home {
 
 // Mutation checks: do not watch the themes; tell of the chosen theme in both modes; set what is
 // not installed; leave what is not chosen any more, or reset what was never ours; reset what
-// somebody else has set since; reset what the user had; do not look at what is installed later.
+// somebody else has set since; reset what the user had; do not look at what is installed later;
+// set the buttons whatever they are.
 #[test]
 fn gtk_programs_have_the_themes_that_are_chosen() {
     let Some(bus) = private_bus::spawn() else {
@@ -158,6 +160,11 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     wait_for("cursor-theme", "'Arrows'");
     set(themes::CURSOR_SIZE, Value::Uint(48));
     wait_for("cursor-size", "48");
+    settle(ColorScheme::Dark);
+    scheme(ColorScheme::Light);
+    wait_for("gtk-theme", "'Arc'");
+    let chosen = std::fs::read_to_string(value_of("button-layout")).expect("a value");
+    assert_eq!(chosen.trim(), "'close:'", "the user has chosen those");
     settle(ColorScheme::Dark);
 
     // One that is not there is as good as none, and is back once it is.
@@ -296,4 +303,62 @@ fn what_was_kept_is_not_lost_for_a_file_that_is_damaged() {
     tell(&second, None, ColorScheme::Light);
     is("icon-theme", "'Theirs'");
     is("gtk-theme", "Adwaita");
+}
+
+/// Programs get our buttons once, also if the shell starts again and again. A user who then has the
+/// usual ones wants those.
+// Mutation checks: set them at each start; do not keep that it is done; keep nothing of what there
+// was; set them in the schema of the others; take what may not have been done for done.
+#[test]
+fn the_buttons_of_other_title_bars_are_set_once() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    private_bus::point_session_bus_at(&bus.address);
+    let home = Home::new();
+    let usual = "'appmenu:close'";
+    let buttons = home.value_of("button-layout");
+    write(&buttons, &format!("{usual}\n"));
+    let start = |scheme: ColorScheme| {
+        write(&home.value_of("color-scheme"), "");
+        let apps = apps::Apps::start();
+        let look = |scheme| Look {
+            scheme,
+            ..Look::default()
+        };
+        // It is through with the first once it is told of the next.
+        let other = match scheme {
+            ColorScheme::Dark => ColorScheme::Light,
+            ColorScheme::Light => ColorScheme::Dark,
+        };
+        for scheme in [other, scheme] {
+            apps.tell(&look(scheme), &Themes::default());
+            home.wait_for("color-scheme", &format!("prefer-{}", scheme.name()));
+        }
+    };
+    start(ColorScheme::Dark);
+    home.wait_for("button-layout", "':maximize,close'");
+    let kept = std::fs::read_to_string(home.at(".local/state/icedtea/gsettings"));
+    let kept = kept.expect("it is kept");
+    let wanted = format!("button-layout\t{usual}\t':maximize,close'\n");
+    assert_eq!(kept, wanted);
+    let asked = std::fs::read_to_string(home.at("bin/gsettings.asked")).expect("it was asked");
+    let set = "set org.gnome.desktop.wm.preferences button-layout ':maximize,close'";
+    assert!(asked.lines().any(|line| line == set), "{asked}");
+
+    start(ColorScheme::Light);
+    write(&buttons, &format!("{usual}\n"));
+    start(ColorScheme::Dark);
+    let now = std::fs::read_to_string(&buttons).expect("a value");
+    assert_eq!(now.trim(), usual);
+
+    // It was not done with that before: it may have ended in between.
+    let file = home.at(".local/state/icedtea/gsettings");
+    write(
+        &file,
+        &format!("button-layout\t\t':maximize,close'\t{usual}\n"),
+    );
+    start(ColorScheme::Light);
+    home.wait_for("button-layout", "':maximize,close'");
 }

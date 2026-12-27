@@ -2,6 +2,7 @@
 
 use wayland_client::protocol::{wl_seat, wl_surface};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1;
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel};
 
 use crate::window::SurfaceStates;
@@ -11,6 +12,8 @@ pub struct Toplevel {
     pub(crate) wl_surface: wl_surface::WlSurface,
     pub(crate) xdg_surface: xdg_surface::XdgSurface,
     pub(crate) xdg_toplevel: xdg_toplevel::XdgToplevel,
+    /// By which the compositor is asked for a title bar.
+    pub(crate) decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     /// The configured size in surface-local pixels. Synced from
     /// `WindowState` by `Window::open`/`Window::pump` on every configure --
     /// dispatch handlers only ever see `WindowState`, never this struct, so
@@ -92,13 +95,17 @@ impl Toplevel {
 }
 
 impl Drop for Toplevel {
-    /// Role object first, then the `xdg_surface`, then the `wl_surface`:
+    /// The title bar's object first, which must not outlive its toplevel. Then
+    /// the role object, then the `xdg_surface`, then the `wl_surface`:
     /// destroying an `xdg_surface` that still has a role raises
     /// `defunct_role_object`. The cursor-shape device has no such ordering
     /// requirement -- it is tied to the `wl_pointer`, not this surface.
     fn drop(&mut self) {
         if let Some(cursor) = self.cursor.take() {
             cursor.destroy();
+        }
+        if let Some(decoration) = self.decoration.take() {
+            decoration.destroy();
         }
         self.xdg_toplevel.destroy();
         self.xdg_surface.destroy();

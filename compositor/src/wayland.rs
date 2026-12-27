@@ -148,11 +148,12 @@ trait WindowBackend {
         activated: bool,
         maximized: bool,
         fullscreen: bool,
+        tiled: wlr::Edges,
     );
     fn set_position(&self, rt: &wlr::Runtime, x: i32, y: i32);
     fn set_visible(&self, rt: &wlr::Runtime, visible: bool);
     fn set_minimized(&mut self, rt: &wlr::Runtime, minimized: bool);
-    fn raise(&self, rt: &wlr::Runtime, ssd: Option<&SsdVisual>);
+    fn raise(&self, rt: &wlr::Runtime, ssd: Option<&SsdVisual>, grips: &[Option<wlr::RectId>; 4]);
     fn close(&self, rt: &wlr::Runtime);
 }
 
@@ -184,11 +185,13 @@ impl WindowBackend for XdgBackend {
         activated: bool,
         maximized: bool,
         fullscreen: bool,
+        tiled: wlr::Edges,
     ) {
         rt.set_toplevel_size(self.toplevel.0, content.width, content.height);
         rt.set_toplevel_activated(self.toplevel.0, activated);
         rt.set_toplevel_maximized(self.toplevel.0, maximized);
         rt.set_toplevel_fullscreen(self.toplevel.0, fullscreen);
+        rt.set_toplevel_tiled(self.toplevel.0, tiled);
     }
 
     fn set_position(&self, rt: &wlr::Runtime, x: i32, y: i32) {
@@ -205,7 +208,12 @@ impl WindowBackend for XdgBackend {
         // already carried by `set_visible`.
     }
 
-    fn raise(&self, rt: &wlr::Runtime, _ssd: Option<&SsdVisual>) {
+    fn raise(
+        &self,
+        rt: &wlr::Runtime,
+        _ssd: Option<&SsdVisual>,
+        _grips: &[Option<wlr::RectId>; 4],
+    ) {
         rt.raise_toplevel(self.toplevel.0);
     }
 
@@ -248,6 +256,7 @@ impl WindowBackend for X11Backend {
         activated: bool,
         maximized: bool,
         fullscreen: bool,
+        _tiled: wlr::Edges,
     ) {
         // An X11 window is configured to the whole **content** rect
         // (position *and* size), not just a size: xdg clients do not
@@ -324,7 +333,7 @@ impl WindowBackend for X11Backend {
         }
     }
 
-    fn raise(&self, rt: &wlr::Runtime, ssd: Option<&SsdVisual>) {
+    fn raise(&self, rt: &wlr::Runtime, ssd: Option<&SsdVisual>, grips: &[Option<wlr::RectId>; 4]) {
         // An xdg toplevel's SSD rides its own scene tree, so one
         // `raise_toplevel` lifts the whole window. An X11 window's
         // scene node lives directly in the toplevel band and its SSD
@@ -332,8 +341,8 @@ impl WindowBackend for X11Backend {
         // the surface node *and* each decoration node above the other
         // windows in the band, then restacking the X11 window itself
         // for stacking parity with X11-native clients.
-        for grip in ssd.iter().flat_map(|visual| visual.grips).flatten() {
-            rt.raise_rect(grip);
+        for grip in grips.iter().flatten() {
+            rt.raise_rect(*grip);
         }
         rt.raise_xwayland_surface(self.sid);
         if let Some(visual) = ssd {
@@ -407,10 +416,15 @@ impl WindowBackend for AnyWindowBackend {
         activated: bool,
         maximized: bool,
         fullscreen: bool,
+        tiled: wlr::Edges,
     ) {
         match self {
-            AnyWindowBackend::Xdg(b) => b.configure(rt, content, activated, maximized, fullscreen),
-            AnyWindowBackend::X11(b) => b.configure(rt, content, activated, maximized, fullscreen),
+            AnyWindowBackend::Xdg(b) => {
+                b.configure(rt, content, activated, maximized, fullscreen, tiled);
+            }
+            AnyWindowBackend::X11(b) => {
+                b.configure(rt, content, activated, maximized, fullscreen, tiled);
+            }
         }
     }
 
@@ -435,10 +449,10 @@ impl WindowBackend for AnyWindowBackend {
         }
     }
 
-    fn raise(&self, rt: &wlr::Runtime, ssd: Option<&SsdVisual>) {
+    fn raise(&self, rt: &wlr::Runtime, ssd: Option<&SsdVisual>, grips: &[Option<wlr::RectId>; 4]) {
         match self {
-            AnyWindowBackend::Xdg(b) => b.raise(rt, ssd),
-            AnyWindowBackend::X11(b) => b.raise(rt, ssd),
+            AnyWindowBackend::Xdg(b) => b.raise(rt, ssd, grips),
+            AnyWindowBackend::X11(b) => b.raise(rt, ssd, grips),
         }
     }
 
@@ -526,10 +540,6 @@ struct SsdVisual {
     /// The generation of the pixels each `button_glyphs` slot holds: the
     /// glyph analogue of `title_generation`.
     button_glyph_generations: [Option<u64>; 3],
-    /// Nothing that is seen: the pointer is on no client's surface where the window can be
-    /// resized. See [`crate::decoration::grip_rects`], in the order of that. They are below all
-    /// else of the window.
-    grips: [Option<wlr::RectId>; 4],
 }
 
 /// A rasterized title, borrowed from the caller's own memo.
@@ -650,6 +660,10 @@ pub struct Wayland {
     /// hidden (`sync_ssd`, which removes rather than merely hides it) and
     /// when the window is gone for good (`remove_ssd`, called from `forget`).
     ssd: HashMap<WindowId, SsdVisual>,
+    /// Nothing that is seen: the pointer is on no client's surface where a window can be resized,
+    /// whoever draws its title bar. See [`crate::decoration::grip_rects`], in the order of that.
+    /// They are below all else of the window.
+    grips: HashMap<WindowId, [Option<wlr::RectId>; 4]>,
     /// The compositor library's long-lived handle, once boot has created one.
     ///
     /// `Option` because `State::new` runs before any of it exists — the model
@@ -703,6 +717,11 @@ impl Wayland {
         }
         self.x11_backends.remove(&id);
         self.remove_ssd(id);
+        for grip in self.grips.remove(&id).into_iter().flatten().flatten() {
+            if let Some(runtime) = self.runtime() {
+                runtime.remove_rect(grip);
+            }
+        }
     }
 
     pub fn window_for(&self, toplevel: ToplevelKey) -> Option<WindowId> {
@@ -770,7 +789,7 @@ impl Wayland {
     }
 
     /// Stage `content` (already in **content** space — the caller applied
-    /// `decoration::content_rect`) plus the three xdg states, and let the
+    /// `decoration::content_rect`) plus the xdg states, and let the
     /// library send one configure carrying all of them.
     ///
     /// Staged rather than sent one field at a time: the library coalesces
@@ -784,11 +803,12 @@ impl Wayland {
         activated: bool,
         maximized: bool,
         fullscreen: bool,
+        tiled: wlr::Edges,
     ) {
         let Some((runtime, mut backend)) = self.resolved_backend(id) else {
             return;
         };
-        backend.configure(&runtime, content, activated, maximized, fullscreen);
+        backend.configure(&runtime, content, activated, maximized, fullscreen, tiled);
         self.persist_backend(id, backend);
     }
 
@@ -843,7 +863,8 @@ impl Wayland {
         let Some((runtime, backend)) = self.resolved_backend(id) else {
             return;
         };
-        backend.raise(&runtime, self.ssd.get(&id));
+        let grips = self.grips.get(&id).copied().unwrap_or_default();
+        backend.raise(&runtime, self.ssd.get(&id), &grips);
     }
 
     /// Point the seat's keyboard at `id`, or at nothing.
@@ -1083,6 +1104,20 @@ impl Wayland {
         runtime.set_decoration_mode(toplevel.0, mode);
     }
 
+    /// Whether the client of `toplevel` still has the object by which it speaks of its title bar.
+    /// Asked of the library in all the ways there are: none of them alone tells one that has yet
+    /// to be answered from none. The last of them gives an answer, which is to be `answer`: it
+    /// takes the place of one that has yet to be sent.
+    pub fn has_decoration(&self, toplevel: ToplevelKey, answer: wlr::DecorationMode) -> bool {
+        let Some(runtime) = self.runtime() else {
+            return true;
+        };
+        let id = toplevel.0;
+        runtime.decoration_state(id).is_some()
+            || runtime.decoration_configure(id).is_some()
+            || runtime.set_decoration_mode(id, answer).is_some()
+    }
+
     /// Paint (or update, or hide) window `id`'s whole server-side
     /// decoration: the title-bar band, the rasterized title over it, and the
     /// three button rects.
@@ -1157,7 +1192,6 @@ impl Wayland {
         title_px: Option<TitleRaster<'_>>,
         button_glyph_px: [Option<GlyphRaster<'_>>; 3],
         active_button: Option<(usize, ButtonState)>,
-        grips: [Option<Rectangle>; 4],
     ) {
         if !ssd || !visible {
             // An X11 window's nodes have a place among the windows, which new
@@ -1187,7 +1221,6 @@ impl Wayland {
         let Some(backend) = self.backend(id) else {
             return;
         };
-        let is_x11 = matches!(backend, AnyWindowBackend::X11(_));
         let (ox, oy) = backend.ssd_origin(content.x, content.y);
         // Node factories that hide the xdg-tree vs. toplevel-band split so the
         // decoration-building logic below is one path for both surface kinds.
@@ -1225,7 +1258,6 @@ impl Wayland {
                     buttons: [None; 3],
                     button_glyphs: [None; 3],
                     button_glyph_generations: [None; 3],
-                    grips: [None; 4],
                 },
             );
         }
@@ -1347,7 +1379,20 @@ impl Wayland {
                 visual.title_generation = None;
             }
         }
-        for (slot, grip) in visual.grips.iter_mut().zip(grips) {
+        // Last, for the nodes just made too.
+        self.show_ssd(id, ssd && visible);
+    }
+
+    /// Have window `id` be taken by its edges at `grips`, in the space of `content`. After
+    /// [`Self::sync_ssd`]: an X11 window's belong right below its title bar.
+    pub fn sync_grips(&mut self, id: WindowId, content: Rectangle, grips: [Option<Rectangle>; 4]) {
+        let (Some(runtime), Some(backend)) = (self.runtime.clone(), self.backend(id)) else {
+            return;
+        };
+        let (ox, oy) = backend.ssd_origin(content.x, content.y);
+        let band = self.ssd.get(&id).map(|visual| visual.band);
+        let slots = self.grips.entry(id).or_default();
+        for (slot, grip) in slots.iter_mut().zip(grips) {
             let Some(at) = grip else {
                 if let Some(rect) = slot.take() {
                     runtime.remove_rect(rect);
@@ -1356,10 +1401,11 @@ impl Wayland {
             };
             let (width, height) = (at.width.max(1), at.height.max(1));
             if slot.is_none() {
-                *slot = make_ssd_rect(width, height, [0.0; 4]);
+                *slot = backend.make_ssd_rect(&runtime, width, height, [0.0; 4]);
                 let made = slot.and_then(|rect| runtime.rect_node(rect));
-                if is_x11 {
-                    if let (Some(made), Some(band)) = (made, runtime.rect_node(visual.band)) {
+                if matches!(backend, AnyWindowBackend::X11(_)) {
+                    let band = band.and_then(|band| runtime.rect_node(band));
+                    if let (Some(made), Some(band)) = (made, band) {
                         runtime.place_node_below(made, band);
                     }
                 } else if let Some(rect) = *slot {
@@ -1371,8 +1417,6 @@ impl Wayland {
                 runtime.set_rect_position(rect, at.x - ox, at.y - oy);
             }
         }
-        // Last, for the nodes just made too.
-        self.show_ssd(id, ssd && visible);
     }
 
     /// Enable or disable `id`'s SSD nodes, where they are.
@@ -1385,7 +1429,7 @@ impl Wayland {
         };
         visual.shown = shown;
         let rects = [Some(visual.band)].into_iter();
-        let rects = rects.chain(visual.buttons).chain(visual.grips);
+        let rects = rects.chain(visual.buttons);
         let buffers = [visual.title].into_iter().chain(visual.button_glyphs);
         let nodes = rects
             .flatten()
@@ -1419,7 +1463,7 @@ impl Wayland {
         if let Some(buffer) = visual.title {
             runtime.remove_buffer(buffer);
         }
-        for rect in visual.buttons.into_iter().chain(visual.grips).flatten() {
+        for rect in visual.buttons.into_iter().flatten() {
             runtime.remove_rect(rect);
         }
         for buffer in visual.button_glyphs.into_iter().flatten() {
@@ -1429,14 +1473,14 @@ impl Wayland {
 
     /// Whether what is topmost at `(x, y)` is a grip of window `id`.
     pub fn is_on_grip(&self, id: WindowId, x: f64, y: f64) -> bool {
-        let (Some(runtime), Some(visual)) = (self.runtime(), self.ssd.get(&id)) else {
+        let (Some(runtime), Some(grips)) = (self.runtime(), self.grips.get(&id)) else {
             return false;
         };
         let Some((at, _, _)) = runtime.node_at(x, y) else {
             return false;
         };
-        let mut grips = visual.grips.into_iter().flatten();
-        grips.any(|grip| runtime.rect_node(grip) == Some(at))
+        let mut grips = grips.iter().flatten();
+        grips.any(|grip| runtime.rect_node(*grip) == Some(at))
     }
 
     /// How many SSD title bars are currently shown -- one per decorated
@@ -1562,7 +1606,6 @@ mod tests {
             None,
             [None, None, None],
             None,
-            [None; 4],
         );
         assert_eq!(w.ssd_rect_count(), 0);
 
@@ -1577,7 +1620,6 @@ mod tests {
             None,
             [None, None, None],
             None,
-            [None; 4],
         );
         assert_eq!(w.ssd_rect_count(), 0);
 
@@ -1619,7 +1661,6 @@ mod tests {
             }),
             [None, None, None],
             Some((2, ButtonState::Hover)),
-            [None; 4],
         );
         assert_eq!(w.ssd_rect_count(), 0);
     }
@@ -1703,6 +1744,7 @@ mod tests {
             true,
             true,
             true,
+            wlr::Edges::default(),
         );
         assert!(
             w.x11_backends.get(&id).map(|b| b.pushed)
@@ -1738,6 +1780,7 @@ mod tests {
             false,
             false,
             false,
+            wlr::Edges::default(),
         );
         assert!(
             w.x11_backends.get(&id).map(|b| b.pushed) == Some(Some(X11PushedState::default())),

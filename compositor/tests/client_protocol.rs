@@ -1068,8 +1068,8 @@ fn a_client_that_changes_its_title_bar_before_it_maps_opens_at_the_right_size() 
         (&[bar], &[none], whole, 1),
         (&[none], &[bar], NORMAL_CONTENT, 2),
         (&[none], &[bar, none], whole, 1),
-        // Which is no title bar for an app of this name.
-        (&[bar], &[either], whole, 1),
+        // One that leaves it to us has ours.
+        (&[none], &[either], NORMAL_CONTENT, 2),
         // No title bar over what fills the screen, whoever would draw it.
         (&[none, large], &[bar], output, 2),
         (&[none, large], &[bar, normal], NORMAL_CONTENT, 2),
@@ -1077,7 +1077,7 @@ fn a_client_that_changes_its_title_bar_before_it_maps_opens_at_the_right_size() 
     ] {
         let what = format!("{first:?}, then {then:?}");
         let comp = Compositor::spawn();
-        let mut client = TestClient::map_toplevel_asking(&comp.socket, "org.gtk.App", first, then);
+        let mut client = TestClient::map_toplevel_asking(&comp.socket, "bar.app", first, then);
         comp.settle();
         client.pump();
         assert_eq!(client.mapped_size(), size, "{what}");
@@ -1145,7 +1145,7 @@ fn an_unhonored_request_still_gets_a_configure() {
 
 /// Task 13: a client that creates a decoration object and states no
 /// preference must be told **server-side** — this compositor draws the band
-/// itself for anything that isn't a known CSD app.
+/// itself for whoever leaves it to it.
 ///
 /// This is also the first test in the suite where a *real* toplevel reaches
 /// the whole in-tree decoration stack: answering the negotiation re-syncs
@@ -1480,15 +1480,14 @@ fn the_snap_preview_is_right_below_the_window_that_is_dragged() {
     }
 }
 
-/// The other answer: a client this compositor treats as client-side
-/// decorated (`decoration::is_csd`'s app-id rule) is told **client-side**,
+/// The other answer: a client that asks to draw its own is told **client-side**,
 /// and gets its whole frame rather than a content rect inset by a band it
 /// will never be shown.
 #[test]
 fn csd_is_negotiated_for_a_client_that_draws_its_own() {
     let comp = Compositor::spawn();
-    let mut client =
-        TestClient::map_decorated_toplevel(&comp.socket, "org.gtk.Harness", "own frame");
+    let own = Ask::TitleBar(Some(false));
+    let mut client = TestClient::map_toplevel_asking(&comp.socket, "own.frame", &[own], &[]);
     // 1 == client_side.
     assert!(
         client.wait_until(|c| c.decoration_mode() == Some(1)),
@@ -1503,8 +1502,7 @@ fn csd_is_negotiated_for_a_client_that_draws_its_own() {
         client.last_configure(),
         frame
     );
-    // L1 again, and this is the case that used to be wrong-then-right: the
-    // app-id says client-side, and that is the *only* answer sent.
+    // L1 again: that is the *only* answer sent.
     assert_eq!(client.decoration_modes(), [1], "one configure, client-side");
 
     client.detach();
@@ -1698,8 +1696,8 @@ fn super_tab_goes_to_the_window_used_before() {
 /// `1280x690`), minus `appearance.snap_gap`'s default `8`px inset on both
 /// edges of the maximize rect (`layout::maximized_geometry`, frame
 /// `1264x674`), minus the `28`px SSD title-bar band `harness.tiled` gets
-/// by default (`decoration::TITLE_BAR_HEIGHT`, `content_rect`) since it
-/// does not match the `org.gtk`/`gtk4` CSD carve-out: `674 - 28 = 646`.
+/// as it asks for it (`decoration::TITLE_BAR_HEIGHT`, `content_rect`):
+/// `674 - 28 = 646`.
 #[test]
 fn a_layer_panel_gets_configured_and_carves_the_workspace() {
     let comp = Compositor::spawn();
@@ -3060,9 +3058,8 @@ fn near_contains(r: Rectangle, x: f64, y: f64) -> bool {
 /// A `motion_absolute` target guaranteed to land on pc's actual clickable
 /// surface, not on any server-side-decoration title bar painted above it.
 ///
-/// `PointerConstraintsClient`'s app id does not match
-/// `icedtea_compositor::decoration::is_csd`'s GTK allowlist, so this
-/// window gets SSD, and `wlr_seat`'s pointer-focus hit-testing (which
+/// `PointerConstraintsClient` asks for a title bar, so this window gets
+/// SSD, and `wlr_seat`'s pointer-focus hit-testing (which
 /// pointer-constraint activation is keyed off, per the freeze test's
 /// activation-ordering doc) is scene-based: a target within
 /// `TITLE_BAR_HEIGHT` of the frame's top edge lands on the title-bar scene
@@ -3393,9 +3390,8 @@ const GRAB_BTN_LEFT: u32 = 0x110;
 /// * Inside the content rect rather than the frame, because the SSD title
 ///   bar is a scene rect with no `wl_surface` behind it: a pointer parked
 ///   there earns the client no `wl_pointer.enter` at all.
-fn point_inside_only(target: Rectangle, target_app_id: &str, other: Rectangle) -> (i32, i32) {
-    let ssd = icedtea_compositor::decoration::has_ssd(target_app_id, None, false);
-    let content = icedtea_compositor::decoration::content_rect(target, ssd);
+fn point_inside_only(target: Rectangle, other: Rectangle) -> (i32, i32) {
+    let content = icedtea_compositor::decoration::content_rect(target, true);
     // Around it are the edges by which it is resized.
     let grip = icedtea_compositor::decoration::GRIP_WIDTH;
     let other = Rectangle {
@@ -3464,8 +3460,8 @@ fn an_implicit_grab_keeps_delivering_to_the_pressed_surface() {
             .geometry
     };
     let (a_geo, b_geo) = (geo("grab-a.app"), geo("grab-b.app"));
-    let (ax, ay) = point_inside_only(a_geo, "grab-a.app", b_geo);
-    let (bx, by) = point_inside_only(b_geo, "grab-b.app", a_geo);
+    let (ax, ay) = point_inside_only(a_geo, b_geo);
+    let (bx, by) = point_inside_only(b_geo, a_geo);
     let (ow, oh) = comp.output_size();
     let (ow, oh) = (ow as u32, oh as u32);
 
@@ -3589,8 +3585,7 @@ fn an_implicit_grab_on_a_layer_surface_survives_the_drag_off() {
         .find(|w| w.app_id == "under.app")
         .expect("the toplevel must be in the model once mapped")
         .geometry;
-    let ssd = icedtea_compositor::decoration::has_ssd("under.app", None, false);
-    let content = icedtea_compositor::decoration::content_rect(win_geo, ssd);
+    let content = icedtea_compositor::decoration::content_rect(win_geo, true);
     assert!(
         win_geo.y >= PANEL_HEIGHT,
         "the toplevel's frame ({win_geo:?}) overlaps the panel's exclusive \
@@ -3722,8 +3717,7 @@ fn a_popup_grab_still_dismisses_on_a_click_outside_it() {
         .find(|w| w.app_id == "popup.app")
         .expect("the parent must be in the model once mapped")
         .geometry;
-    let ssd = icedtea_compositor::decoration::has_ssd("popup.app", None, false);
-    let content = icedtea_compositor::decoration::content_rect(a_geo, ssd);
+    let content = icedtea_compositor::decoration::content_rect(a_geo, true);
     assert_eq!(
         (content.width, content.height),
         a.mapped_size(),
