@@ -65,7 +65,7 @@ fn click(pointer: &mut VirtualPointerClient, (x, y): (f64, f64), (width, height)
 
 /// The menu stays open, and is on the screen above the bar as a whole: a click on one of its
 /// buttons that is aimed there arrives.
-// Mutation check: have the compositor leave layer surfaces as they are when an output changes.
+// Mutation check: have the compositor give a layer surface all the height that it asks for.
 #[test]
 fn the_open_menu_is_on_the_screen_at_another_scale() {
     let Some(bus) = private_bus::spawn() else {

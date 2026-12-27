@@ -200,12 +200,11 @@ impl Switcher {
         self.state == State::Opening && self.opened == number
     }
 
-    /// Whether the popup is there, and fits other screens than those of `layout`.
+    /// Whether the popup was made for other screens than those of `layout`. None are known while
+    /// it is closed.
     pub(crate) fn is_made_for_other_screens(&self, layout: Option<&ScreenLayout>) -> bool {
-        let known = self.layout.as_ref().filter(|_| self.state == State::Open);
-        known
-            .zip(layout)
-            .is_some_and(|(known, layout)| known.screens != shown_screens(layout))
+        let known = self.layout.as_ref().zip(layout);
+        known.is_some_and(|(known, layout)| known.screens != shown_screens(layout))
     }
 
     /// Take in an answer. Returns whether the popup was waiting for it.
