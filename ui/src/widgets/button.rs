@@ -20,6 +20,7 @@ use crate::css::value::image::IconRef;
 use crate::view::controller::{Controller, DndState, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{PointerState, Universal, focus_on_press, keep_node};
+use crate::window::pointer::{Scroll, WHEEL_STEP};
 
 /// How long `.keyboard-activating` stays on after Space or Enter.
 const ACTIVATE_FLASH: Duration = Duration::from_millis(120);
@@ -50,6 +51,9 @@ pub trait ButtonExt<Msg>: Sized {
     fn on_click(self, msg: Msg) -> Self;
     /// `GtkButton::activate`.
     fn on_activate(self, msg: Msg) -> Self;
+    /// A wheel was turned over the button: by so many notches, up is more than 0. A touchpad's
+    /// way counts as notches too. What is around the button does not scroll then.
+    fn on_wheel(self, f: impl Fn(f64) -> Msg + 'static) -> Self;
 }
 
 impl<Msg: Clone + 'static> ButtonExt<Msg> for View<Msg> {
@@ -70,6 +74,9 @@ impl<Msg: Clone + 'static> ButtonExt<Msg> for View<Msg> {
     }
     fn on_activate(self, msg: Msg) -> Self {
         self.on(EventKind::Activate, Handler::Unit(msg))
+    }
+    fn on_wheel(self, f: impl Fn(f64) -> Msg + 'static) -> Self {
+        self.on(EventKind::Wheel, Handler::Float(Rc::new(f)))
     }
 }
 
@@ -142,6 +149,8 @@ pub struct ButtonC {
     pointer: PointerState,
     /// Where the button was on its surface when it was pressed.
     pressed_at: Option<crate::layout::Rect>,
+    /// What was scrolled over it and is not a notch yet, in px.
+    wheeled: f32,
     universal: Universal,
     /// M6 drag-and-drop: `Button` is a source/target when the view opts it in
     /// (a dedicated controller is no longer kept out by the trait defaults).
@@ -168,6 +177,36 @@ fn apply_content_classes(node: &Node, face: &Face) {
             node.remove_class("image-button");
             node.remove_class("text-button");
         }
+    }
+}
+
+impl ButtonC {
+    fn wheel<Msg: Clone + 'static>(
+        &mut self,
+        scroll: &Scroll,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> Vec<Msg> {
+        // Sideways it is for whatever is around the button.
+        cx.handled |= scroll.dy != 0.0;
+        // Back again counts from where that begins.
+        if self.wheeled * scroll.dy < 0.0 || !scroll.dy.is_finite() {
+            self.wheeled = 0.0;
+        }
+        if scroll.dy.is_finite() {
+            self.wheeled += scroll.dy;
+        }
+        let notches = (self.wheeled / WHEEL_STEP).trunc();
+        self.wheeled -= notches * WHEEL_STEP;
+        if scroll.stop {
+            self.wheeled = 0.0;
+        }
+        if notches == 0.0 {
+            return Vec::new();
+        }
+        let told = cx
+            .handlers
+            .fire_float(EventKind::Wheel, -f64::from(notches));
+        told.into_iter().collect()
     }
 }
 
@@ -211,6 +250,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
             activating_until: None,
             pointer: PointerState::default(),
             pressed_at: None,
+            wheeled: 0.0,
             universal: Universal::new(node, Kind::Button),
             dnd: DndState::default(),
         }
@@ -262,6 +302,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
         // routed to, since `deliver`'s D19 rule stops all bubbling once
         // this controller marks a target-phase event handled below.
         focus_on_press(ev, cx);
+        match ev {
+            Event::Scroll(scroll) if cx.handlers.has(EventKind::Wheel) => {
+                return self.wheel(scroll, cx);
+            }
+            Event::PointerLeave => self.wheeled = 0.0,
+            _ => {}
+        }
         let place = cx.tree.allocation(cx.node).map(|a| a.border_box);
         let was_pressed = self.pointer.pressed;
         let clicked = self.pointer.observe(cx.node, ev, bounds);
@@ -313,5 +360,48 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
 
     fn next_deadline(&self, now: Duration) -> Option<Duration> {
         self.activating_until.map(|until| until.saturating_sub(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::build_widget;
+    use crate::widgets::headless::Headless;
+    use crate::window::pointer::ScrollSource;
+
+    /// The ways of a touchpad add up to notches, and what is left of one is not for the next
+    /// time, nor for the other direction.
+    // Mutation checks: tell each way on its own; keep the rest at the end, or on the way back; turn
+    // it round; take a sideways one too.
+    #[test]
+    fn a_wheel_is_told_in_notches() {
+        let built = build_widget::<i32>(crate::view::Kind::Button, &Props::default());
+        let mut button = built.controller;
+        let mut hx = Headless::new();
+        let mut turn = |dx: f32, dy: f32, stop: bool| {
+            let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                h.set(EventKind::Wheel, Handler::Float(Rc::new(|by| by as i32)));
+            });
+            let scroll = Scroll {
+                dx,
+                dy,
+                source: ScrollSource::Finger,
+                stop,
+                time_ms: 0,
+            };
+            let told = button.on_event(&Event::Scroll(scroll), &mut cx);
+            (told, cx.handled)
+        };
+        assert_eq!(turn(0.0, WHEEL_STEP, false), (vec![-1], true), "down");
+        assert_eq!(turn(0.0, -2.0 * WHEEL_STEP, false), (vec![2], true), "up");
+        assert_eq!(turn(0.0, 0.6 * WHEEL_STEP, false), (vec![], true));
+        assert_eq!(turn(0.0, 0.6 * WHEEL_STEP, false), (vec![-1], true));
+        assert_eq!(turn(0.0, 0.7 * WHEEL_STEP, false), (vec![], true));
+        assert_eq!(turn(0.0, -0.9 * WHEEL_STEP, false), (vec![], true), "back");
+        assert_eq!(turn(0.0, 0.0, true).0, [0; 0]);
+        assert_eq!(turn(0.0, -0.2 * WHEEL_STEP, false), (vec![], true), "again");
+        assert_eq!(turn(0.0, f32::NAN, false).0, [0; 0]);
+        assert_eq!(turn(WHEEL_STEP, 0.0, false), (vec![], false), "sideways");
     }
 }
