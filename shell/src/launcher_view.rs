@@ -158,7 +158,7 @@ pub fn spec(bar_position: &str) -> SurfaceSpec {
         }),
         size: SURFACE_SIZE,
         // A layer surface has no `namespace` field: `title` is the namespace.
-        title: "icedtea-launcher".to_string(),
+        title: icedtea_contract::LAUNCHER_NAMESPACE.to_string(),
         app_id: "org.icedtea.Launcher".to_string(),
     }
 }

@@ -17,6 +17,7 @@ pub mod layout;
 pub mod lock;
 pub mod render;
 mod sleep;
+mod start_menu;
 pub mod state;
 pub mod text;
 pub mod wayland;

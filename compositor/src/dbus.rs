@@ -95,6 +95,8 @@ pub enum DbCommand {
     /// ends. If it does not, the sender is dropped.
     Quit(Expiry, Sender<()>),
     GetState(Sender<Snapshot>),
+    /// Which process the shell is, if there is one.
+    ShellIs(Option<u32>),
     /// Launch one allowlisted app by `.desktop` id (the B1 launcher path).
     /// The compositor resolves `app_id` against its own index copy and
     /// execs the entry's `Exec` via `parse_spawn_argv` + a direct
@@ -967,6 +969,10 @@ pub fn spawn_service(
     quit: Receiver<()>,
     cmd_wake: UnixStream,
 ) -> (Connection, std::thread::JoinHandle<()>) {
+    match cmd_wake.try_clone() {
+        Ok(wake) => crate::start_menu::follow_shell(crate::sleep::Loop::new(cmd_tx.clone(), wake)),
+        Err(err) => tracing::warn!(%err, "no key is kept for the start menu"),
+    }
     let locker_socket = Arc::default();
     let serve = move || -> zbus::Result<Connection> {
         let iface = CompositorInterface {

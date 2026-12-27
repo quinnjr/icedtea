@@ -92,7 +92,7 @@ pub fn spec_for(position: BarPosition, height: i32) -> SurfaceSpec {
         }),
         size: (800, height.unsigned_abs()),
         // A layer surface has no `namespace` field: `title` is the namespace.
-        title: "icedtea-shell".to_string(),
+        title: icedtea_contract::BAR_NAMESPACE.to_string(),
         app_id: "org.icedtea.Shell".to_string(),
     }
 }
