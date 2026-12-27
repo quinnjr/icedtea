@@ -256,6 +256,16 @@ impl ImplicitGrab {
         self.held != 0 || !self.held_high.is_empty()
     }
 
+    /// Whether `button` is down, as far as is known.
+    #[must_use]
+    pub fn holds(&self, button: u32) -> bool {
+        if button >= HIGH_BUTTON {
+            self.held_high.contains(&button)
+        } else {
+            self.held & button_bit(button) != 0
+        }
+    }
+
     /// Drop the grab outright: the pointer left, or the seat lost it.
     pub fn clear(&mut self) {
         self.target = None;
