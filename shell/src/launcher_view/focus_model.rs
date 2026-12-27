@@ -16,6 +16,7 @@ struct Wm(Rc<RefCell<Vec<String>>>);
 
 impl CompositorCommands for Wm {
     fn focus_window(&self, _: u32) {}
+    fn minimize_window(&self, _: u32) {}
     fn close_window(&self, _: u32) {}
     fn set_workspace(&self, _: u32) {}
     fn spawn_app(&self, id: &str) -> bool {

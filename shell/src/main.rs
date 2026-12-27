@@ -325,6 +325,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let clip_rect = model.clip_rect.clone();
     let workspaces_rect = model.switcher.button.clone();
     let open_popover = model.open_popover_cell.clone();
+    let dismissed = model.dismissed_popover.clone();
     let bar_width = model.bar_width;
     let bar_height = model.bar_height.clone();
     // The open popover's own probe lines, written beside `$ICEDTEA_PROBE_REPORT`
@@ -339,7 +340,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     App::new(model, panel::update, panel::view)
         .with_inbox(inbox)
         .with_sheet_from(style::following(style::For::Panel))
-        .on_popup(panel::popup_message)
+        .on_popup(panel::popup_hook(dismissed))
         .on_frame(panel::frame_hook(
             clip_rect,
             workspaces_rect,

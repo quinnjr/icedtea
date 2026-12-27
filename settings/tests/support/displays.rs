@@ -390,8 +390,8 @@ impl SettingsDriver {
     }
 
     /// Every line the settings process has reported so far.
-    fn lines(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.report)
+    pub fn lines(&self) -> Vec<String> {
+        icedtea_ui::report::read(&self.report)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)

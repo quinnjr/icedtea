@@ -107,6 +107,25 @@ impl Home {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
+    /// Another shell, which is through with all once this is.
+    fn start_again(&self, scheme: ColorScheme) {
+        write(&self.value_of("color-scheme"), "");
+        let apps = apps::Apps::start();
+        let look = |scheme| Look {
+            scheme,
+            ..Look::default()
+        };
+        // It is through with the first once it is told of the next.
+        let other = match scheme {
+            ColorScheme::Dark => ColorScheme::Light,
+            ColorScheme::Light => ColorScheme::Dark,
+        };
+        for scheme in [other, scheme] {
+            apps.tell(&look(scheme), &Themes::default());
+            self.wait_for("color-scheme", &format!("prefer-{}", scheme.name()));
+        }
+    }
 }
 
 // Mutation checks: do not watch the themes; tell of the chosen theme in both modes; set what is
@@ -144,7 +163,7 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     };
 
     // Nothing is chosen, and nothing touched but what goes by the mode.
-    wait_for("gtk-theme", "Adwaita-dark");
+    wait_for("gtk-theme", "'Adwaita-dark'");
     let asked = || std::fs::read_to_string(at("bin/gsettings.asked")).unwrap_or_default();
     for key in ["icon-theme", "cursor-", "font-name"] {
         assert!(!asked().contains(key), "{}", asked());
@@ -173,7 +192,7 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     home.install_icons();
     wait_for("icon-theme", "'Pretty'");
     set(themes::GTK, name("../Arc"));
-    wait_for("gtk-theme", "Adwaita-dark");
+    wait_for("gtk-theme", "'Adwaita-dark'");
     set(themes::ICONS, Value::Null);
     wait_for("icon-theme", "'Theirs'");
 
@@ -184,14 +203,15 @@ fn gtk_programs_have_the_themes_that_are_chosen() {
     wait_for("cursor-size", "reset");
     settle(ColorScheme::Light);
     wait_for("cursor-theme", "'Another'");
-    wait_for("gtk-theme", "Adwaita");
+    wait_for("gtk-theme", "'Adwaita'");
     set(themes::FONT, Value::Null);
     wait_for("font-name", "'Theirs 10'");
 }
 
 /// The user's own values outlive the shell: a choice may be taken back while it is not there.
 // Mutation checks: keep them in memory alone; keep what is ours as what they had; leave out the
-// values from between two choices; give a theme of theirs up for the mode's.
+// values from between two choices; give a theme of theirs up for the mode's; take a chosen
+// Adwaita for no choice.
 #[test]
 fn what_the_user_had_is_back_after_a_choice() {
     let Some(bus) = private_bus::spawn() else {
@@ -234,6 +254,11 @@ fn what_the_user_had_is_back_after_a_choice() {
     let _third = tell(Some("Arc"), Some("Pretty"), ColorScheme::Dark);
     is("gtk-theme", "'Arc-Dark'");
     is("icon-theme", "'Pretty'");
+    // GTK's own theme can be chosen over theirs, and goes with the mode.
+    let _fourth = tell(Some("Adwaita"), Some("Pretty"), ColorScheme::Light);
+    is("gtk-theme", "'Adwaita'");
+    let _fifth = tell(Some("Adwaita"), Some("Pretty"), ColorScheme::Dark);
+    is("gtk-theme", "'Adwaita-dark'");
     let _last = tell(None, None, ColorScheme::Dark);
     is("gtk-theme", "'Own'");
     is("icon-theme", "'Newer'");
@@ -274,9 +299,9 @@ fn what_was_kept_is_not_lost_for_a_file_that_is_damaged() {
     let first = apps::Apps::start();
     tell(&first, None, ColorScheme::Light);
     is("icon-theme", "'Theirs'");
-    // Nothing is ours any more, which it writes last.
+    // Nothing is ours any more, which it writes last, with the buttons that they have.
     let begun = Instant::now();
-    while std::fs::read(&kept).expect("a file") != b"" {
+    while std::fs::read(&kept).expect("a file") != b"button-layout\t'close:'\t'close:'\n" {
         assert!(begun.elapsed() < WAIT, "it is still kept");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -286,10 +311,10 @@ fn what_was_kept_is_not_lost_for_a_file_that_is_damaged() {
     std::os::unix::fs::symlink("gsettings", &kept).expect("a link");
     let second = apps::Apps::start();
     tell(&second, Some("Pretty"), ColorScheme::Dark);
-    is("gtk-theme", "Adwaita-dark");
+    is("gtk-theme", "'Adwaita-dark'");
     // By then it is through with that.
     tell(&second, Some("Pretty"), ColorScheme::Light);
-    is("gtk-theme", "Adwaita");
+    is("gtk-theme", "'Adwaita'");
     is("icon-theme", "'Theirs'");
     let asked = std::fs::read_to_string(home.at("bin/gsettings.asked")).expect("it was asked");
     assert!(!asked.contains("icon-theme 'Pretty'"), "{asked}");
@@ -302,7 +327,7 @@ fn what_was_kept_is_not_lost_for_a_file_that_is_damaged() {
     is("icon-theme", "'Pretty'");
     tell(&second, None, ColorScheme::Light);
     is("icon-theme", "'Theirs'");
-    is("gtk-theme", "Adwaita");
+    is("gtk-theme", "'Adwaita'");
 }
 
 /// Programs get our buttons once, also if the shell starts again and again. A user who then has the
@@ -320,31 +345,15 @@ fn the_buttons_of_other_title_bars_are_set_once() {
     let usual = "'appmenu:close'";
     let buttons = home.value_of("button-layout");
     write(&buttons, &format!("{usual}\n"));
-    let start = |scheme: ColorScheme| {
-        write(&home.value_of("color-scheme"), "");
-        let apps = apps::Apps::start();
-        let look = |scheme| Look {
-            scheme,
-            ..Look::default()
-        };
-        // It is through with the first once it is told of the next.
-        let other = match scheme {
-            ColorScheme::Dark => ColorScheme::Light,
-            ColorScheme::Light => ColorScheme::Dark,
-        };
-        for scheme in [other, scheme] {
-            apps.tell(&look(scheme), &Themes::default());
-            home.wait_for("color-scheme", &format!("prefer-{}", scheme.name()));
-        }
-    };
+    let start = |scheme: ColorScheme| home.start_again(scheme);
     start(ColorScheme::Dark);
-    home.wait_for("button-layout", "':maximize,close'");
+    home.wait_for("button-layout", "':minimize,maximize,close'");
     let kept = std::fs::read_to_string(home.at(".local/state/icedtea/gsettings"));
     let kept = kept.expect("it is kept");
-    let wanted = format!("button-layout\t{usual}\t':maximize,close'\n");
+    let wanted = format!("button-layout\t{usual}\t':minimize,maximize,close'\n");
     assert_eq!(kept, wanted);
     let asked = std::fs::read_to_string(home.at("bin/gsettings.asked")).expect("it was asked");
-    let set = "set org.gnome.desktop.wm.preferences button-layout ':maximize,close'";
+    let set = "set org.gnome.desktop.wm.preferences button-layout ':minimize,maximize,close'";
     assert!(asked.lines().any(|line| line == set), "{asked}");
 
     start(ColorScheme::Light);
@@ -357,8 +366,34 @@ fn the_buttons_of_other_title_bars_are_set_once() {
     let file = home.at(".local/state/icedtea/gsettings");
     write(
         &file,
-        &format!("button-layout\t\t':maximize,close'\t{usual}\n"),
+        &format!("button-layout\t\t':minimize,maximize,close'\t{usual}\n"),
     );
     start(ColorScheme::Light);
-    home.wait_for("button-layout", "':maximize,close'");
+    home.wait_for("button-layout", "':minimize,maximize,close'");
+}
+
+/// Who had buttons of their own at the first start has chosen the usual ones if those are there
+/// later. Also if theirs were what ours have been once.
+// Mutation checks: keep no record of theirs; keep it without what they had.
+#[test]
+fn the_usual_buttons_after_own_ones_are_chosen() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    private_bus::point_session_bus_at(&bus.address);
+    let home = Home::new();
+    let buttons = home.value_of("button-layout");
+    for own in ["'close:'", "':maximize,close'"] {
+        let _ = std::fs::remove_file(home.at(".local/state/icedtea/gsettings"));
+        for there in [own, own, "'appmenu:close'", "'appmenu:close'"] {
+            write(&buttons, &format!("{there}\n"));
+            home.start_again(ColorScheme::Dark);
+            let now = std::fs::read_to_string(&buttons).expect("a value");
+            assert_eq!(now.trim(), there, "after {own}");
+        }
+    }
+    let asked = std::fs::read_to_string(home.at("bin/gsettings.asked")).expect("it was asked");
+    let asks = asked.matches("button-layout").count();
+    assert_eq!(asks, 2, "once for each: {asked}");
 }

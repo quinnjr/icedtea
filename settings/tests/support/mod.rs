@@ -21,7 +21,6 @@
 )]
 
 use std::collections::HashMap;
-use std::io::Read as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -110,11 +109,7 @@ pub fn spawn_settings_process(comp: &icedtea_harness::Compositor) -> SettingsPro
 impl SettingsProc {
     /// Every line reported so far.
     pub fn lines(&self) -> Vec<String> {
-        let mut text = String::new();
-        if let Ok(mut file) = std::fs::File::open(&self.report) {
-            let _ = file.read_to_string(&mut text);
-        }
-        text.lines().map(str::to_owned).collect()
+        report_lines(&self.report)
     }
 
     /// Poll the report until a line starting with `prefix` appears.
@@ -411,7 +406,7 @@ pub fn client_origin(geometry: icedtea_contract::Rectangle) -> (i32, i32) {
 /// Every line the app has reported so far.
 #[must_use]
 pub fn report_lines(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
+    icedtea_ui::report::read(path)
         .unwrap_or_default()
         .lines()
         .map(str::to_owned)

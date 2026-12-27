@@ -902,6 +902,111 @@ fn an_x11_window_that_opens_behind_the_lock_takes_no_focus() {
     assert_eq!(focused, [before]);
 }
 
+/// An X11 window that is unmapped and mapped again is the one in use, as one that opens: on top,
+/// with the keyboard, on the workspace the user is on, and with one entry in the taskbar.
+// Mutation check: do not raise in `show_opened`; do not remove the window as it is unmapped.
+#[test]
+fn an_x11_window_that_is_shown_again_is_the_one_in_use() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let again = map_managed_x11(&conn, &screen, 400, 300);
+    wait_for_x11_input_focus(&conn, again);
+    let other = map_managed_x11(&conn, &screen, 400, 300);
+    wait_for_x11_input_focus(&conn, other);
+    assert!(poll_stack_above(
+        &conn,
+        screen.root,
+        other,
+        again,
+        map_timeout()
+    ));
+
+    for (workspace, minimized) in [(0, false), (0, true), (1, false)] {
+        let what = format!("workspace {workspace}, minimized {minimized}");
+        if minimized {
+            let windows = comp.snapshot().windows;
+            let focused = windows.iter().find(|w| w.focused).expect("no focus").id;
+            comp.send(DbCommand::Minimize(focused, true));
+        }
+        conn.unmap_window(again).expect("unmap");
+        conn.flush().expect("flush");
+        let is_gone = poll_until(&comp, map_timeout(), |s| s.windows.len() == 1);
+        assert!(is_gone, "{what}: it has an entry while it is hidden");
+        comp.send(DbCommand::SetWorkspace(workspace));
+        conn.map_window(again).expect("map");
+        conn.flush().expect("flush");
+        let is_back = poll_until(&comp, map_timeout(), |s| s.windows.len() == 2);
+        assert!(is_back, "{what}");
+        wait_for_x11_input_focus(&conn, again);
+        assert!(poll_stack_above(
+            &conn,
+            screen.root,
+            again,
+            other,
+            map_timeout()
+        ));
+        let snapshot = comp.snapshot();
+        let focused: Vec<_> = snapshot.windows.iter().filter(|w| w.focused).collect();
+        assert_eq!(focused.len(), 1, "{what}");
+        assert_eq!(focused[0].workspace, workspace, "{what}");
+        assert!(!focused[0].minimized, "{what}");
+    }
+}
+
+/// An X11 window is told of as closed once, whether it is unmapped before it is destroyed or not.
+// Mutation check: tell of nothing in `remove_window`.
+#[test]
+fn an_x11_window_is_closed_once() {
+    use icedtea_contract::Event as Told;
+
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    for hides in [false, true] {
+        let window = map_managed_x11(&conn, &screen, 400, 300);
+        let id = poll_for_window(&comp, map_timeout()).expect("no window").id;
+        if hides {
+            conn.unmap_window(window).expect("unmap");
+            conn.flush().expect("flush");
+            assert!(poll_until(&comp, map_timeout(), |s| s.windows.is_empty()));
+        }
+        conn.destroy_window(window).expect("destroy");
+        conn.flush().expect("flush");
+        assert!(poll_until(&comp, map_timeout(), |s| s.windows.is_empty()));
+        comp.settle();
+        let next = TestClient::map_toplevel(&comp.socket, "next.app", "next");
+        let closed = std::cell::Cell::new(0);
+        comp.wait_event(|e| {
+            if matches!(e, Told::WindowClosed(it) if *it == id) {
+                closed.set(closed.get() + 1);
+            }
+            matches!(e, Told::WindowOpened(it) if it.title == "next")
+        });
+        assert_eq!(closed.get(), 1, "hides: {hides}");
+        next.detach();
+        assert!(poll_until(&comp, map_timeout(), |s| s.windows.is_empty()));
+    }
+}
+
 /// M2 arm — RESTACK on raise. Two managed X11 windows; the second maps on top
 /// of the first, then focusing the first raises it above the second. Proven off
 /// the *X server's own stacking order* (`query_tree`), which the xwm keeps in
@@ -1174,6 +1279,66 @@ fn a_fullscreen_x11_window_has_no_buttons_on_it() {
         }
         assert!(Instant::now() < deadline, "it was never painted");
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// An X11 window that says that it needs no title has no title bar of ours, from the start and
+/// when it says so later.
+// Mutation checks: do not read it as it maps; do not hear of it later.
+#[test]
+fn an_x11_window_with_its_own_title_bar_has_none_of_ours() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host; the title bar test cannot run");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = conn.generate_id().expect("a window id");
+    let (root, visual) = (screen.root, screen.root_visual);
+    let class = WindowClass::INPUT_OUTPUT;
+    let depth = COPY_DEPTH_FROM_PARENT;
+    // Without a background there is nothing drawn, and Xwayland does not map it.
+    let white = CreateWindowAux::new().background_pixel(screen.white_pixel);
+    conn.create_window(depth, win, root, 0, 0, 300, 200, 0, class, visual, &white)
+        .expect("create it");
+    let motif = conn.intern_atom(false, b"_MOTIF_WM_HINTS").expect("ask");
+    let motif = motif.reply().expect("an atom").atom;
+    let set = |decorations| {
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            motif,
+            motif,
+            &[2, 0, decorations, 0, 0],
+        )
+        .expect("set the hints");
+        conn.flush().expect("flush");
+    };
+    set(0);
+    conn.map_window(win).expect("map it");
+    conn.flush().expect("flush");
+    let window = poll_for_window(&comp, map_timeout()).expect("a window");
+    let frame = window.geometry;
+    assert_eq!((frame.width, frame.height), (300, 200));
+    for (decorations, height) in [(1, 200 - TITLE_BAR_HEIGHT), (0, 200)] {
+        set(decorations);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            comp.settle();
+            let now = conn.get_geometry(win).expect("ask").reply().expect("it is");
+            if now.height == height {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{decorations}: {}", now.height);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(comp.snapshot().windows[0].geometry, frame);
     }
 }
 

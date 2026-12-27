@@ -461,6 +461,44 @@ fn a_dead_locker_is_not_replaced_by_just_anyone() {
     unlock(&session, locker);
 }
 
+/// The session daemon starts another then. It does not ask by itself.
+// Mutation checks: don't tell; tell at once.
+#[test]
+fn a_lock_screen_that_goes_is_told_of_unless_another_comes_at_once() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, _) = session.start();
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(COMPOSITOR_IFACE)
+        .member("SessionLockChanged")
+        .build()
+        .expect("a rule");
+    let signals = icedtea_bus::MessageIterator::for_match_rule(rule, &session.conn, None);
+    let signals = signals.expect("subscribe");
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for signal in signals.flatten() {
+            let (_, is_locked) = signal.body().deserialize::<(u64, bool)>().expect("a lock");
+            if tell.send(is_locked).is_err() {
+                return;
+            }
+        }
+    });
+    let long = Duration::from_secs(10);
+    let first = locked_by_a_locker(&session);
+    assert_eq!(told.recv_timeout(long), Ok(true), "the lock");
+    let is_gone = Instant::now();
+    drop(first);
+    assert_eq!(told.recv_timeout(long), Ok(true), "it is gone");
+    let took = is_gone.elapsed();
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert_eq!(session.lock_screen(), (true, ABSENT));
+    unlock(&session, locked_by_a_locker(&session));
+}
+
 /// `until swaylock; do sleep 1; done` outlives the compositor, and the session daemon
 /// starts no other as long as it runs.
 #[test]

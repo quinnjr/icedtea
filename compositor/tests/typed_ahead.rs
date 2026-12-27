@@ -418,8 +418,9 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
 
 /// The menu had the beginning of a word and the window gets nothing of the rest, until a pause. So
 /// it is not for a menu that the user has closed: what follows is for the window then.
-// Mutation checks: lose nothing; lose it whatever the surface was, or was closed by; do not
-// see it if the shell's name goes first.
+// Mutation checks: lose nothing; lose it whatever the surface was, or was closed by;
+// forget the menu when the shell's name goes, or have it lose what is typed then;
+// wait for the menu of the shell before though it has no keyboard, or do not though it has.
 fn when_the_menu_goes_while_typing(registry: &Registry) {
     // Shorter than what the compositor sees as a pause.
     const PAUSE: Duration = Duration::from_millis(500);
@@ -602,35 +603,64 @@ fn when_the_menu_goes_while_typing(registry: &Registry) {
         .wait_event(|event| *event == Event::SessionLockChanged(false));
     assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
 
-    // The shell's name goes before the menu does. That takes what is typed from then on.
+    // The shell's name goes before the menu does. That has what is typed until it goes too, after
+    // a pause as well. The compositor is told by the test, which knows then that it has heard it.
     let mut menu = open(&mut it);
-    drop(shell);
+    it.type_keys(&[A]);
+    it.compositor.send(DbCommand::ShellIs(None));
+    it.type_keys(&[B]);
+    menu.pump();
+    assert!(menu.keys_pressed().ends_with(&[A, B]), "it has no name");
+    std::thread::sleep(Duration::from_millis(700));
     let start = Instant::now();
-    let mut last;
-    loop {
-        assert!(start.elapsed() < Duration::from_secs(60), "it has its name");
-        let before = menu.keys_pressed().len();
-        last = Instant::now();
-        it.keyboard.key_press(A);
-        it.keyboard.pump();
-        let _ = it.compositor.snapshot();
-        menu.pump();
-        if menu.keys_pressed().len() == before {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    it.keyboard.key_press(A);
+    it.keyboard.pump();
+    let _ = it.compositor.snapshot();
+    menu.pump();
+    assert!(menu.keys_pressed().ends_with(&[A, B, A]), "after a pause");
     drop(menu);
     assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
-    it.keyboard.key_press(B);
+    for key in [B, ENTER] {
+        it.keyboard.key_press(key);
+    }
     it.keyboard.pump();
-    let is_steady = last.elapsed() < PAUSE;
+    let is_steady = start.elapsed() < PAUSE;
     it.compositor.settle();
     let heard = it.heard();
     assert!(
         !is_steady || heard.is_empty(),
         "the shell is gone: {heard:?}"
     );
+
+    // The next shell says that its menu is closed, and that of the one before is there yet. The
+    // window has its keys at once, or when that is gone if it has the keyboard.
+    let next = std::process::id() + 1;
+    for has_keyboard in [false, true] {
+        it.compositor
+            .send(DbCommand::ShellIs(Some(std::process::id())));
+        let old = if has_keyboard {
+            it.map(LAUNCHER_NAMESPACE, false)
+        } else {
+            LayerPanelClient::map_without_keyboard(&it.compositor.socket, LAUNCHER_NAMESPACE)
+        };
+        it.compositor.send(DbCommand::ShellIs(Some(next)));
+        it.heard();
+        it.type_keys(&[SUPER, A]);
+        it.compositor.send(DbCommand::StartMenuIs {
+            process: Some(next),
+            event: it.asked(),
+            is_open: false,
+        });
+        it.compositor.settle();
+        let at_once: &[u32] = if has_keyboard { &[] } else { &[SUPER, A] };
+        assert_eq!(it.heard(), at_once, "the next shell, {has_keyboard}");
+        it.unmap(old);
+        let after: &[u32] = if has_keyboard { &[A] } else { &[] };
+        assert_eq!(it.heard(), after, "the next shell, {has_keyboard}");
+    }
+
+    // The next to ask for the name gets it.
+    shell.release_name(SHELL_BUS_NAME).expect("the name");
 }
 
 /// What was held is lost, and so is what is typed on: the window has not the end of a word. The
@@ -790,4 +820,6 @@ fn when_the_menu_is_late(registry: &Registry) {
     let is_in_time = start.elapsed() < HOLD;
     let heard = it.heard();
     assert!(!is_in_time || heard == [SUPER, C], "{heard:?}");
+    // The next to ask for the name gets it.
+    shell.release_name(SHELL_BUS_NAME).expect("the name");
 }

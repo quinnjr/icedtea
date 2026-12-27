@@ -1920,6 +1920,12 @@ impl Window {
         self.surface.size()
     }
 
+    /// The whole scale that the main surface is drawn at.
+    #[must_use]
+    pub fn scale(&self) -> i32 {
+        self.surface.scale()
+    }
+
     /// Limit where the main surface takes pointer and touch input to `rects`,
     /// in surface-local pixels; `None` gives it back the whole surface.
     ///

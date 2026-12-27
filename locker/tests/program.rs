@@ -564,7 +564,7 @@ impl Locker {
 }
 
 /// Someone at the keyboard, who sees the screen. The keyboard is the seat's only one: a locker that
-/// was there before it does not hear the first key.
+/// was there before it does not hear the first keys.
 struct User {
     keyboard: VirtualKeyboardClient,
     camera: ScreencopyClient,
@@ -780,9 +780,9 @@ fn a_locked_session_stays_so_without_pams_file() {
     });
     let (_compositor, socket) = session.compositor(1);
     assert!(session.is_locked());
+    let mut user = User::new(&socket);
     let locker = session.locker("locker", true);
     session.wait_until_shown();
-    let mut user = User::new(&socket);
     // Without its file, PAM cannot start, or goes by one that says no to everyone.
     let other = session.path(SERVICES).join("other");
     for text in [None, Some("auth required pam_deny.so\n")] {

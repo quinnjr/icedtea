@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use icedtea_contract::{Event, Rectangle};
 use icedtea_harness::{
-    Compositor, InputMethodClient, PointerConstraintsClient, PopupAnchor, PopupConstraint,
-    PopupGravity, PopupSpec, ScreencopyClient, SessionLockClient, ShortcutsInhibitClient,
-    TestClient, TextInputClient, TouchClient, VirtualKeyboardClient, VirtualPointerClient,
+    Compositor, InputMethodClient, OutputChange, OutputManagerClient, PointerConstraintsClient,
+    PopupAnchor, PopupConstraint, PopupGravity, PopupSpec, ScreencopyClient, SessionLockClient,
+    ShortcutsInhibitClient, TestClient, TextInputClient, TouchClient, VirtualKeyboardClient,
+    VirtualPointerClient,
 };
 
 /// `BTN_LEFT`, the only button the compositor's decoration path acts on.
@@ -1064,6 +1065,10 @@ fn destroying_a_parent_destroys_its_popup_chain_without_a_double_free() {
 const KEY_A: u32 = 30;
 /// evdev `KEY_LEFTSHIFT`.
 const KEY_LEFTSHIFT: u32 = 42;
+/// evdev `KEY_RIGHT`.
+const KEY_RIGHT: u32 = 106;
+/// evdev `KEY_LEFTMETA`.
+const KEY_LEFTMETA: u32 = 125;
 
 /// A menu: small, below its parent's top-left corner, and grabbing.
 fn menu(serial: u32) -> PopupSpec {
@@ -1566,6 +1571,102 @@ fn a_launcher_keeps_the_keyboard_from_what_comes_up_during_its_menu() {
     assert!(!note.panel_has_keyboard());
 }
 
+/// What has the keyboard as a window opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Holder {
+    Menu,
+    Launcher,
+    LockScreen,
+    Fullscreen,
+}
+
+/// A window that is shown again takes the keyboard from what a new one takes it from, and from
+/// nothing else.
+// Mutation checks: focus it on the seat whatever has the keyboard; do not keep it back behind the
+// lock.
+#[test]
+fn a_window_that_is_shown_again_takes_the_keyboard_as_a_new_one() {
+    use Holder::{Fullscreen, Launcher, LockScreen, Menu};
+    for holder in [Menu, Launcher, LockScreen, Fullscreen] {
+        let [new, again] = [false, true].map(|is_shown_again| {
+            let what = format!("{holder:?}, shown again: {is_shown_again}");
+            let comp = Compositor::spawn();
+            let mut vp = comp.pointer();
+            let _vk = comp.keyboard();
+            let hidden = is_shown_again.then(|| {
+                let mut hidden = TestClient::map_toplevel(&comp.socket, "it.app", "it");
+                comp.settle();
+                hidden.pump();
+                hidden.unmap();
+                comp.settle();
+                hidden
+            });
+            let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+            assert!(a.wait_until(TestClient::toplevel_has_keyboard), "{what}");
+            let content = content_rect_of(&comp, "a.app");
+            let mut launcher = None;
+            let mut locker = None;
+            match holder {
+                Menu => {
+                    let inside = (content.x + 100, content.y + 100);
+                    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+                    a.open_popup(menu(serial));
+                    assert!(a.wait_until(|c| c.popup_has_keyboard(0)), "{what}");
+                }
+                Launcher => {
+                    let mut it = TestClient::map_layer_panel(&comp.socket, 28);
+                    it.set_takes_keyboard(true);
+                    assert!(it.wait_until(|l| l.panel_has_keyboard()), "{what}");
+                    launcher = Some(it);
+                }
+                LockScreen => {
+                    let mut it = SessionLockClient::spawn(&comp.socket);
+                    it.lock();
+                    assert!(it.wait_locked(), "{what}");
+                    locker = Some(it);
+                }
+                Fullscreen => {
+                    a.request_fullscreen(true);
+                    assert!(a.wait_until(|c| c.last_configure() == Some((1280, 720))));
+                }
+            }
+            let mut it = match hidden {
+                Some(mut hidden) => {
+                    hidden.remap();
+                    hidden
+                }
+                None => TestClient::map_toplevel(&comp.socket, "it.app", "it"),
+            };
+            comp.settle();
+            it.pump();
+            a.pump();
+            let during = (it.toplevel_has_keyboard(), a.popup_has_keyboard(0));
+            if let Some(launcher) = &mut launcher {
+                launcher.pump();
+                assert!(launcher.panel_has_keyboard(), "{what}");
+                launcher.set_takes_keyboard(false);
+            }
+            if let Some(locker) = &mut locker {
+                locker.unlock();
+            }
+            if holder == Menu {
+                a.destroy_popup();
+            }
+            comp.settle();
+            it.pump();
+            a.pump();
+            let after = (it.toplevel_has_keyboard(), a.toplevel_has_keyboard());
+            it.detach();
+            a.detach();
+            (during, after)
+        });
+        assert_eq!(again, new, "{holder:?}");
+        assert_eq!(again.0.0, holder == Fullscreen, "{holder:?}: {again:?}");
+        let is_kept_back = holder == LockScreen;
+        assert_eq!(again.1, (!is_kept_back, is_kept_back), "{holder:?}");
+    }
+}
+
 /// The window that has the focus gets the keyboard back from the menu of one
 /// that goes away, or off screen.
 #[test]
@@ -1665,9 +1766,11 @@ fn nothing_configures_an_unmapped_window() {
             .reactive(true),
     );
     a.unmap();
-    comp.wait_event(
-        |e| matches!(e, Event::WindowUpdated { update, .. } if update.mapped == Some(false)),
-    );
+    // The calls for it are of no use by now. Its client's still are.
+    a.request_maximize(true);
+    a.request_fullscreen(true);
+    a.request_fullscreen(false);
+    comp.wait_event(|e| matches!(e, Event::WindowClosed(closed) if *closed == id));
     for command in [
         DbCommand::Maximize(id, true),
         DbCommand::Fullscreen(id, true),
@@ -1681,14 +1784,14 @@ fn nothing_configures_an_unmapped_window() {
         let what = format!("{command:?}");
         comp.send(command);
         comp.settle();
-        assert_eq!(comp.snapshot().windows.len(), 1, "after {what}");
+        assert_eq!(comp.snapshot().windows, [], "after {what}");
     }
     let mut locker = SessionLockClient::spawn(&comp.socket);
     locker.lock();
     assert!(locker.wait_locked(), "the session is not locked");
     locker.unlock();
     comp.settle();
-    assert_eq!(comp.snapshot().windows.len(), 1, "after an unlock");
+    assert_eq!(comp.snapshot().windows, [], "after an unlock");
     a.detach();
 }
 
@@ -2771,4 +2874,260 @@ fn a_window_has_the_focus_back_after_a_press_on_the_edge_of_another() {
     }
     a.detach();
     b.detach();
+}
+
+/// A panel's clock ticks, and its open popup is not placed anew for that: its client would paint
+/// it each time. Once there is less room it is.
+// Mutation checks: configure it whenever a layer surface commits; never.
+#[test]
+fn a_panels_reactive_popup_is_only_placed_anew_for_a_reason() {
+    let comp = Compositor::spawn();
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let spec = PopupSpec::new(64, 48).anchor_rect(200, 0, 20, 28);
+    panel.open_popup(spec.reactive(true));
+    comp.settle();
+    panel.pump();
+    let placed = panel.popup_configure_count();
+    for _ in 0..5 {
+        panel.commit();
+        comp.settle();
+    }
+    panel.pump();
+    assert_eq!(panel.popup_configure_count(), placed, "nothing has changed");
+    let _second = TestClient::map_layer_panel(&comp.socket, 28);
+    assert!(panel.wait_until(|it| it.popup_configure_count() > placed));
+}
+
+/// A reactive popup of a popup follows that where its client puts it.
+// Mutation check: take no notice of the parent.
+#[test]
+fn a_popup_is_placed_anew_after_the_one_it_hangs_on() {
+    let comp = Compositor::spawn();
+    let mut window = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
+    assert!(window.wait_until(|c| c.last_configure().is_some()));
+    let at = |x| {
+        PopupSpec::new(64, 48)
+            .anchor_rect(x, 100, 1, 1)
+            .reactive(true)
+    };
+    window.open_popup(at(100));
+    window.open_popup_from_popup(at(10));
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    comp.settle();
+    window.pump();
+    panel.commit();
+    comp.settle();
+    window.pump();
+    let placed = window.popup_configure_count(1);
+    panel.commit();
+    comp.settle();
+    window.pump();
+    assert_eq!(window.popup_configure_count(1), placed);
+    window.reposition_parent_popup(at(160), 1);
+    assert!(window.wait_until(|c| c.popup_repositioned() == Some(1)));
+    window.commit_parent_popup();
+    comp.settle();
+    panel.commit();
+    assert!(window.wait_until(|c| c.popup_configure_count(1) > placed));
+    window.detach();
+}
+
+/// What gives a menu less room on the same output.
+#[derive(Clone, Copy, Debug)]
+enum LessRoom {
+    LargerScale,
+    SnappedRight,
+}
+
+/// A popup at the right edge of a window whose own part is `content`, or in its left part.
+fn popup_in(content: Rectangle, at_edge: bool) -> PopupSpec {
+    let x = if at_edge { content.width - 1 } else { 100 };
+    PopupSpec::new(200, 48)
+        .anchor_rect(x, 10, 1, 1)
+        .anchor(PopupAnchor::BottomRight)
+        .gravity(PopupGravity::BottomRight)
+}
+
+/// A maximized window whose popup opens at its right edge, or in the middle of its left part.
+/// With a grab it has the keyboard. Returns where the window's own part is, too.
+fn maximized_with_popup(
+    comp: &Compositor,
+    at_edge: bool,
+    has_grab: bool,
+    constraint: PopupConstraint,
+) -> (TestClient, Rectangle) {
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut window = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
+    window.request_maximize(true);
+    window.pump();
+    comp.settle();
+    let content = content_rect_of(comp, "popup.app");
+    assert!(comp.snapshot().windows[0].maximized);
+    let middle = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(comp, &mut pointer, &mut window, middle);
+    assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+    let spec = popup_in(content, at_edge).constraint(constraint);
+    if has_grab {
+        window.open_popup(spec.grab(serial));
+        assert!(window.wait_until(|w| w.popup_has_keyboard(0)));
+    } else {
+        window.open_popup(spec);
+    }
+    comp.settle();
+    (window, content)
+}
+
+/// Give the output a larger scale, and with that less room.
+fn make_larger(comp: &Compositor) {
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let scale = OutputChange::Scale(1.5);
+    OutputManagerClient::apply(&comp.socket, &outputs[0].name, scale);
+}
+
+/// A menu that is not reactive stays where it is on its window. If that is off the screen now it
+/// closes, and the window has the keyboard. One that fits stays, and so does a popup without a
+/// grab.
+// Mutation checks: close none; close what has no grab as well; close what still fits.
+#[test]
+fn a_menu_closes_once_it_has_no_room_on_its_own_output() {
+    for change in [LessRoom::LargerScale, LessRoom::SnappedRight] {
+        for (at_edge, has_grab) in [(true, true), (false, true), (true, false)] {
+            let case = format!("{change:?}, at the edge {at_edge}, grab {has_grab}");
+            let comp = Compositor::spawn();
+            let mut keyboard = VirtualKeyboardClient::spawn(&comp.socket);
+            let (mut window, before) =
+                maximized_with_popup(&comp, at_edge, has_grab, PopupConstraint::SlideX);
+            match change {
+                LessRoom::LargerScale => {
+                    make_larger(&comp);
+                }
+                LessRoom::SnappedRight => {
+                    keyboard.key_down(KEY_LEFTMETA);
+                    keyboard.key_press(KEY_RIGHT);
+                    keyboard.key_up(KEY_LEFTMETA);
+                    keyboard.pump();
+                }
+            }
+            comp.settle();
+            let after = content_rect_of(&comp, "popup.app");
+            assert!(after.width < before.width, "{case}: {after:?}");
+            window.pump();
+            if at_edge && has_grab {
+                assert_eq!(comp.popups_dismissed(), 1, "{case}");
+                assert!(window.wait_until(TestClient::popup_done), "{case}");
+                assert!(
+                    window.wait_until(TestClient::toplevel_has_keyboard),
+                    "{case}: the window has the keyboard"
+                );
+            } else {
+                assert_eq!(comp.popups_dismissed(), 0, "{case}");
+                assert!(!window.popup_done(), "{case}");
+                assert_eq!(window.popup_has_keyboard(0), has_grab, "{case}");
+            }
+            window.detach();
+        }
+    }
+}
+
+/// A client may open its menu partly off the screen, and the next tick of a panel's clock is no
+/// reason to close that.
+// Mutation check: do not ask whether anything is another than when it was placed.
+#[test]
+fn a_menu_that_opened_partly_off_the_screen_stays_open() {
+    let comp = Compositor::spawn();
+    let _keyboard = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let (mut window, content) = maximized_with_popup(&comp, true, true, PopupConstraint::empty());
+    let (x, _, width, _) = window.popup_configured().expect("placed");
+    let right = content.x + x + width;
+    assert!(right > comp.output_size().0, "it is partly off the screen");
+    for _ in 0..3 {
+        panel.commit();
+        comp.settle();
+    }
+    window.pump();
+    assert_eq!(comp.popups_dismissed(), 0);
+    assert!(!window.popup_done());
+    assert!(window.popup_has_keyboard(0));
+    window.detach();
+}
+
+/// Whether a menu has room is about where its client has moved it, not where it opened.
+// Mutation check: go by where it was when it was mapped or its client asked for another place.
+#[test]
+fn a_menu_that_its_client_moved_has_room_or_not_where_it_is_now() {
+    for to_edge in [false, true] {
+        let comp = Compositor::spawn();
+        let _keyboard = VirtualKeyboardClient::spawn(&comp.socket);
+        let (mut window, content) =
+            maximized_with_popup(&comp, !to_edge, true, PopupConstraint::SlideX);
+        let opened = window.popup_configured().expect("placed");
+        let place = popup_in(content, to_edge).constraint(PopupConstraint::SlideX);
+        window.reposition_popup(place, 1);
+        assert!(window.wait_until(|w| w.popup_repositioned() == Some(1)));
+        assert_ne!(window.popup_configured(), Some(opened), "it moves");
+        window.commit_parent_popup();
+        comp.settle();
+        assert_eq!(comp.popups_dismissed(), 0);
+
+        make_larger(&comp);
+        comp.settle();
+        window.pump();
+        let dismissed = usize::from(to_edge);
+        assert_eq!(comp.popups_dismissed(), dismissed, "to the edge {to_edge}");
+        if to_edge {
+            assert!(window.wait_until(TestClient::popup_done));
+            assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+        } else {
+            assert!(!window.popup_done());
+            assert!(window.popup_has_keyboard(0));
+        }
+        window.detach();
+    }
+}
+
+/// A menu that is not shown yet is nowhere, and is not closed for being off the screen as its
+/// window's corner gets there.
+// Mutation check: do not ask whether it is mapped.
+#[test]
+fn a_menu_that_is_not_shown_yet_is_not_out_of_place() {
+    let comp = Compositor::spawn();
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut window = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
+    let content = content_rect_of(&comp, "popup.app");
+    let start = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    mint_pointer_serial(&comp, &mut pointer, &mut window, start);
+    let buttons = window.pointer_buttons().len();
+    pointer.button(BTN_LEFT, true);
+    pointer.frame();
+    assert!(window.wait_until(|w| w.pointer_buttons().len() > buttons));
+    let serial = window.last_pointer_serial().expect("of the press");
+    window.request_popup(serial);
+    window.request_move(serial);
+    comp.settle();
+    let (width, height) = comp.output_size();
+    let x = start.0 - content.x - 50;
+    pointer.motion_absolute(
+        f64::from(x),
+        f64::from(start.1),
+        width as u32,
+        height as u32,
+    );
+    pointer.frame();
+    pointer.button(BTN_LEFT, false);
+    pointer.frame();
+    pointer.pump();
+    comp.settle();
+    let moved = content_rect_of(&comp, "popup.app");
+    assert!(moved.x < 0, "its corner is off the screen: {moved:?}");
+    window.pump();
+    assert_eq!(comp.popups_dismissed(), 0);
+    assert!(!window.popup_done());
+    window.detach();
 }
