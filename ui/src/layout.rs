@@ -1136,13 +1136,12 @@ impl LayoutTree {
         self.write_taffy_style(id);
     }
 
-    /// Let go of the styles, each of which is given anew before the next layout. While the nodes
+    /// Let go of the style of `node`, which is given anew before the next layout. While the nodes
     /// are restyled there would be all the old ones besides the new ones.
-    pub(crate) fn drop_styles(&mut self) {
-        for &id in self.ids.values() {
-            if let Some(ctx) = self.tree.get_node_context_mut(id) {
-                ctx.style = Rc::clone(&self.initial);
-            }
+    pub(crate) fn drop_style(&mut self, node: &Node) {
+        let id = self.ids.get(&node.opaque());
+        if let Some(ctx) = id.and_then(|id| self.tree.get_node_context_mut(*id)) {
+            ctx.style = Rc::clone(&self.initial);
         }
     }
 

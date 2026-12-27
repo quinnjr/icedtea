@@ -75,7 +75,7 @@ impl Animations {
     }
 
     /// Whether the next restyle is of all nodes, for not being like the last one.
-    pub(crate) fn restyles_all(
+    fn restyles_all(
         &self,
         root: &Node,
         sheet: &CompiledSheet,
@@ -167,7 +167,9 @@ impl Animations {
 /// What a restyle found.
 #[derive(Default)]
 pub(crate) struct Restyled {
-    /// The nodes that have another style, or their first one, and the one before.
+    /// The nodes that have another style, or their first one, and the one before: that only for as
+    /// long as neither of the two below is so. Then all is painted, and nobody asks for it. The old
+    /// styles of a whole tree would be megabytes, and leave a hole of that size in the heap.
     pub nodes: Vec<(Node, Option<Rc<ComputedStyle>>)>,
     /// A node is another than it was in more than the pointer that is on it.
     pub is_other: bool,
@@ -200,17 +202,19 @@ pub fn restyle_tree(
     anims: &mut Animations,
     now: Duration,
 ) -> usize {
-    restyle_changed(root, sheet, env, styles, anims, now)
+    restyle_changed(root, sheet, env, styles, None, anims, now)
         .nodes
         .len()
 }
 
-/// [`restyle_tree`], and what it found.
+/// [`restyle_tree`], and what it found. `layout` lets go of each old style for which it has to be
+/// made again anyway, so that there is never a second style for each node.
 pub(crate) fn restyle_changed(
     root: &Node,
     sheet: &CompiledSheet,
     env: &ResolveEnv,
     styles: &mut StyleMap,
+    layout: Option<&mut LayoutTree>,
     anims: &mut Animations,
     now: Duration,
 ) -> Restyled {
@@ -230,6 +234,7 @@ pub(crate) fn restyle_changed(
         sheet,
         env,
         styles,
+        layout,
         anims,
         now,
         cx: MatchCx::new(),
@@ -269,6 +274,7 @@ struct Restyle<'a> {
     sheet: &'a CompiledSheet,
     env: &'a ResolveEnv,
     styles: &'a mut StyleMap,
+    layout: Option<&'a mut LayoutTree>,
     anims: &'a mut Animations,
     now: Duration,
     cx: MatchCx,
@@ -338,9 +344,11 @@ impl Restyle<'_> {
             .as_ref()
             .is_none_or(|old| !styles_equal(old, &computed));
         if differs {
-            self.found.nodes.push((node.clone(), previous.clone()));
             let same = previous.as_deref();
             self.found.is_layout_old |= same.is_none_or(|old| !lays_out_alike(old, &computed));
+            let is_all = self.found.is_layout_old || self.found.is_other;
+            let kept = previous.clone().filter(|_| !is_all);
+            self.found.nodes.push((node.clone(), kept));
             let states = &mut self.anims.states;
             let state = states.entry(addr).or_default();
             let before = previous.as_deref().filter(|_| !self.anims.is_new_sheet);
@@ -360,9 +368,16 @@ impl Restyle<'_> {
                     self.styles.insert(addr, Rc::clone(&previous));
                     return previous;
                 }
-                previous => self.found.nodes.push((node.clone(), previous)),
+                _ => self.found.nodes.push((node.clone(), None)),
             }
             self.found.is_layout_old = true;
+        }
+        if let Some(layout) = self
+            .layout
+            .as_deref_mut()
+            .filter(|_| self.found.is_layout_old)
+        {
+            layout.drop_style(node);
         }
         computed
     }
@@ -1067,9 +1082,18 @@ mod tests {
             let laid_out_by = tree.style_of(node).expect("a style");
             assert!(Rc::ptr_eq(laid_out_by, &styles[&node_addr(node)]));
         }
-        // Mutation check: have `drop_styles` do nothing.
-        tree.drop_styles();
-        assert_eq!(Rc::strong_count(&styles[&node_addr(&label)]), 1);
+
+        // All are styled anew. An old style goes as soon as there is a new one, or there would be
+        // two for each node at the end.
+        // Mutation check: have `drop_style` do nothing, or keep each old style in `Restyled`.
+        let old: Vec<_> = styles.values().map(Rc::downgrade).collect();
+        window.add_class("other");
+        let layout = Some(&mut tree);
+        let sheet = CompiledSheet::compile("* { padding: 3px; }");
+        let now = Duration::ZERO;
+        let restyled = restyle_changed(&window, &sheet, &env, &mut styles, layout, &mut anims, now);
+        assert_eq!(restyled.nodes.len(), 3);
+        assert!(old.iter().all(|style| style.upgrade().is_none()));
     }
 
     /// The fixture (window > button > label) laid out as a row (a taskbar)
@@ -1351,7 +1375,8 @@ mod tests {
         let (mut styles, mut anims) = (StyleMap::new(), Animations::new());
         let mut restyle = || {
             let now = Duration::ZERO;
-            let found = restyle_changed(&window, &sheet, &env, &mut styles, &mut anims, now);
+            let styles = &mut styles;
+            let found = restyle_changed(&window, &sheet, &env, styles, None, &mut anims, now);
             (found.nodes.len(), found.is_other, found.is_layout_old)
         };
         restyle();

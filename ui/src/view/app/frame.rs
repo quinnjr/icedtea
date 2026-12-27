@@ -265,10 +265,15 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         if look.painting == Painting::All {
             self.anims.forget();
         }
-        if self.anims.restyles_all(self.root, sheet, env, self.styles) {
-            self.layout.drop_styles();
-        }
-        restyle_changed(self.root, sheet, env, self.styles, self.anims, look.now)
+        restyle_changed(
+            self.root,
+            sheet,
+            env,
+            self.styles,
+            Some(&mut *self.layout),
+            self.anims,
+            look.now,
+        )
     }
 
     fn compute(&mut self, look: &mut Look<'_>, size: (u32, u32)) -> Result<(), LayoutError> {
