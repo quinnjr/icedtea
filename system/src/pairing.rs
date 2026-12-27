@@ -43,10 +43,17 @@ impl Turn {
     }
 
     fn is(&self, device: &str, call: &Header<'_>) -> bool {
+        self.during(device, call, || ()).is_some()
+    }
+
+    /// Do this if it is the device's turn, which does not end before that is done. So nothing
+    /// is asked any more once it has ended, and the next pairing finds no question of this one.
+    fn during<T>(&self, device: &str, call: &Header<'_>, work: impl FnOnce() -> T) -> Option<T> {
         let turn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let sender = call.sender().map(|name| name.as_str());
         turn.as_ref()
             .is_some_and(|(of, bluez)| of == device && Some(bluez.as_str()) == sender)
+            .then(work)
     }
 }
 
@@ -106,13 +113,14 @@ impl Agent {
         code: String,
     ) -> Result<String, AgentError> {
         let no = |why: &str| AgentError::Rejected(why.to_owned());
-        if !self.turn.is(device, call) {
-            tracing::warn!("a Bluetooth device that nobody pairs asked for it");
-            return Err(no("nobody pairs this device"));
-        }
         let (reply, answer) = async_channel::bounded(1);
         let question = Question { kind, code, reply };
-        if self.questions.try_send(question).is_err() {
+        let put = || self.questions.try_send(question);
+        let Some(put) = self.turn.during(device, call, put) else {
+            tracing::warn!("a Bluetooth device that nobody pairs asked for it");
+            return Err(no("nobody pairs this device"));
+        };
+        if put.is_err() {
             return Err(no("too many questions"));
         }
         answer.recv().await.map_err(|_| no("the user said no"))
@@ -125,16 +133,17 @@ impl Agent {
         call: &Header<'_>,
         code: String,
     ) -> Result<(), AgentError> {
-        if !self.turn.is(device, call) {
-            return Err(AgentError::Rejected("nobody pairs this device".to_owned()));
-        }
         let (reply, _) = async_channel::bounded(1);
-        let _ = self.questions.try_send(Question {
+        let question = Question {
             kind: PairingKind::Show,
             code,
             reply,
-        });
-        Ok(())
+        };
+        let put = || self.questions.try_send(question);
+        match self.turn.during(device, call, put) {
+            Some(_) => Ok(()),
+            None => Err(AgentError::Rejected("nobody pairs this device".to_owned())),
+        }
     }
 }
 
@@ -222,5 +231,43 @@ impl Agent {
             return Ok(());
         }
         self.show(&device, &call, format!("{passkey:06}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use zbus::message::Message;
+
+    use super::*;
+
+    const DEVICE: &str = "/org/bluez/hci0/dev_AA";
+    const BLUEZ: &str = ":1.7";
+
+    /// Mutation check: let go of the turn before the question is put.
+    #[test]
+    fn a_turn_does_not_end_while_a_question_is_put() {
+        let call = Message::method_call(AGENT_PATH, "RequestConfirmation")
+            .sender(BLUEZ)
+            .build(&())
+            .unwrap();
+        let turn = Turn::default();
+        assert!(turn.during(DEVICE, &call.header(), || ()).is_none());
+        turn.begin(DEVICE, BLUEZ);
+        let (tell, ended) = mpsc::channel();
+        let ending = turn.clone();
+        let put = || {
+            let thread = std::thread::spawn(move || {
+                ending.end();
+                tell.send(()).unwrap();
+            });
+            assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
+            thread
+        };
+        let thread = turn.during(DEVICE, &call.header(), put).unwrap();
+        thread.join().unwrap();
+        assert!(!turn.is(DEVICE, &call.header()), "and then it is over");
     }
 }

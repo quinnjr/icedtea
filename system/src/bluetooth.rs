@@ -514,6 +514,7 @@ impl Bluetooth<'_> {
         let done = self
             .pair_with_agent(&ask.client, address, &path, &cancel)
             .await;
+        // No question is put after this, so none is left for the next pairing.
         self.turn.end();
         *self.pairing.borrow_mut() = None;
         while self.questions.try_recv().is_ok() {}
