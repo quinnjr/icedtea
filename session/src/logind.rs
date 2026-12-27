@@ -491,10 +491,9 @@ pub struct RecordingLogind {
     /// testable.
     pid_session_path: OwnedObjectPath,
     calls: Arc<Mutex<Vec<LogindCall>>>,
-    /// The read end of every pipe whose *write* end [`Logind::inhibit`] handed out, and the
-    /// number of that, for [`Self::live_inhibitors`]. While the read end is open no other pipe
-    /// is the same file.
-    inhibitors: Arc<Mutex<Vec<(File, RawFd)>>>,
+    /// The read end of every pipe whose *write* end [`Logind::inhibit`] handed out, for
+    /// [`Self::live_inhibitors`]. While it is open no other pipe is the same file.
+    inhibitors: Arc<Mutex<Vec<File>>>,
     /// Optional `Lock` signal echo: invoked after recording a [`Logind::lock`]
     /// call, so a test can drive the single funnel (`LockFlow::on_lock`) the
     /// way the real logind signal loop does.
@@ -573,16 +572,27 @@ impl RecordingLogind {
 
     /// How many inhibitor fds [`Logind::inhibit`] handed out are still open.
     ///
-    /// It goes by what this process has open. The other end of the pipe tells only when nobody
-    /// has it any more, and whatever is started meanwhile, by any thread, has a copy of it
-    /// until it executes its program.
+    /// It goes by what this process has open, also if that is a copy. The other end of the
+    /// pipe tells only when nobody has it any more, and whatever is started meanwhile, by any
+    /// thread, has a copy of it until it executes its program.
     pub fn live_inhibitors(&self) -> usize {
         use std::os::unix::fs::MetadataExt as _;
         let mut live = self.inhibitors.lock().unwrap_or_else(|e| e.into_inner());
-        live.retain(|(read, write)| {
-            let read = read.metadata().expect("a pipe");
-            std::fs::metadata(format!("/proc/self/fd/{write}"))
-                .is_ok_and(|write| (write.dev(), write.ino()) == (read.dev(), read.ino()))
+        let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+            .expect("what is open")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let number: RawFd = path.file_name()?.to_str()?.parse().ok()?;
+                // Another thread may have closed it by now.
+                let file = std::fs::metadata(&path).ok()?;
+                Some((number, file.dev(), file.ino()))
+            })
+            .collect();
+        live.retain(|read| {
+            let file = read.metadata().expect("a pipe");
+            open.iter().any(|&(number, dev, ino)| {
+                number != read.as_raw_fd() && (dev, ino) == (file.dev(), file.ino())
+            })
         });
         live.len()
     }
@@ -628,7 +638,7 @@ impl Logind for RecordingLogind {
         self.inhibitors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((File::from(OwnedFd::from(read)), write.as_raw_fd()));
+            .push(File::from(OwnedFd::from(read)));
         Ok(write.into())
     }
 
@@ -1181,16 +1191,26 @@ mod tests {
 
     /// A delay guard holds the fd open; dropping it closes the fd (releasing
     /// sleep). This is the spec's "release on every path" invariant.
-    // Mutation check: wait for the end of the pipe.
+    // Mutation checks: wait for the end of the pipe; look for the number of the guard alone.
     #[test]
     fn a_sleep_inhibitor_is_released_when_its_guard_drops() {
         let logind = RecordingLogind::new("/org/freedesktop/login1/session/c1");
         let guard = SleepInhibitor::acquire(&logind).expect("inhibit returns a guard");
         assert_eq!(logind.live_inhibitors(), 1);
-        // As a process has it that another test is starting.
-        let _copy = guard._fd.try_clone().expect("a copy");
+        let copy = guard._fd.try_clone().expect("a copy");
         drop(guard);
-        assert_eq!(logind.live_inhibitors(), 0);
+        assert_eq!(logind.live_inhibitors(), 1, "it still has a copy");
+        // As one has it that another test is starting.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(copy)
+            .spawn()
+            .expect("a process");
+        let live = logind.live_inhibitors();
+        let has_ended = child.try_wait().expect("look");
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        assert_eq!((live, has_ended), (0, None));
     }
 
     /// The power-key block inhibitor is acquired with the `handle-*` set and

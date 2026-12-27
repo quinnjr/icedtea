@@ -879,7 +879,7 @@ mod tests {
         flow.tell_user_with(Box::new(move |told| {
             sink.lock().unwrap().push(told.map(|told| told.trouble));
         }));
-        assert!(!flow.cannot_lock(true), "it is not known yet");
+        flow.on_lock();
         assert_eq!(*told.lock().unwrap(), []);
         let mut hear = go_by(flow, |_| {});
         let policy = |locker: Option<&str>, idle, damaged: &[&'static str]| {

@@ -635,7 +635,8 @@ impl LockFlow {
         let left = first
             .until
             .map(|until| until.saturating_duration_since(world::now()));
-        if left == Some(Duration::ZERO) || (first.has_failed && first.is_wanted) {
+        let is_wanted = first.is_wanted && self.bell.is_lock_wanted();
+        if left == Some(Duration::ZERO) || (first.has_failed && is_wanted) {
             *policy = Err(Unknown::Told(Trouble::NoPolicy));
             self.notice.begin(Trouble::NoPolicy, false);
             return None;
@@ -643,7 +644,7 @@ impl LockFlow {
         left
     }
 
-    /// Returns whether a lock was asked for that has waited for it.
+    /// Returns whether a lock was asked for that has waited for it, and still does.
     fn replace_policy(&self, policy: Result<Policy, Unknown>, trouble: Option<Trouble>) -> bool {
         let locks = policy.as_ref().ok().map(|policy| &policy.power);
         let locks = locks.map(|power| Locks::of(power, self.can_lock(power)));
@@ -658,7 +659,7 @@ impl LockFlow {
             | Trouble::SleptUnlocked => !has_same_locker,
             _ => false,
         });
-        matches!(before, Err(Unknown::Pending(first)) if first.is_wanted)
+        matches!(before, Err(Unknown::Pending(first)) if first.is_wanted && self.bell.is_lock_wanted())
     }
 
     /// Tell the user if there is nothing to lock with: once, or each time that they ask.
@@ -1942,7 +1943,7 @@ struct FirstRead {
     until: Option<Instant>,
     /// It is tried again.
     has_failed: bool,
-    /// A lock was asked for that waits for it.
+    /// A lock was asked for. That may be over by now, see [`Bell::is_lock_wanted`].
     is_wanted: bool,
 }
 
@@ -4205,6 +4206,77 @@ mod tests {
                 }
                 flow.end_locker(flow.running(), "the test is over");
                 wm.0.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Nobody has asked for a lock. The user is to know all the same that none would come.
+    // Mutation check: tell only who has asked.
+    #[test]
+    fn a_first_read_that_takes_too_long_is_told_of_unasked() {
+        const LIMIT: Duration = Duration::from_millis(400);
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let flow = Arc::new(LockFlow::without_policy(
+            logind,
+            Arc::new(LockableWm::default()),
+        ));
+        let told = Arc::<Mutex<Vec<Option<Trouble>>>>::default();
+        let sink = Arc::clone(&told);
+        flow.tell_user_with(Box::new(move |told| {
+            sink.lock().unwrap().push(told.map(|told| told.trouble));
+        }));
+        let started = Instant::now();
+        flow.expect_policy(LIMIT);
+        flow.keep_locked().expect("the keeper");
+        let is_told = || !told.lock().unwrap().is_empty();
+        assert!(wait_until(is_told, Duration::from_secs(5)));
+        assert!(started.elapsed() >= LIMIT, "{:?}", started.elapsed());
+        flow.policy_failed();
+        std::thread::sleep(LIMIT);
+        assert_eq!(*told.lock().unwrap(), [Some(Trouble::NoPolicy)]);
+    }
+
+    /// The lock that was asked for while the settings are read is called off, or somebody else
+    /// has locked, before it is known how that ends. Nobody waits for it any more.
+    // Mutation checks: go by whether a lock was asked for alone, when there is no locker or when
+    // the read fails.
+    #[test]
+    fn a_lock_that_is_over_before_the_first_read_is_not_told_of() {
+        for is_called_off in [true, false] {
+            for has_failed in [true, false] {
+                let what = format!("called off: {is_called_off}, failed: {has_failed}");
+                let logind = Arc::new(RecordingLogind::new("/session"));
+                let wm = Arc::new(LockableWm::default());
+                let flow = Arc::new(LockFlow::without_policy(logind, wm.clone()));
+                let told = Arc::<Mutex<Vec<Option<Trouble>>>>::default();
+                let sink = Arc::clone(&told);
+                flow.tell_user_with(Box::new(move |told| {
+                    sink.lock().unwrap().push(told.map(|told| told.trouble));
+                }));
+                flow.expect_policy(Duration::from_secs(60));
+                flow.keep_locked().expect("the keeper");
+                flow.on_lock();
+                assert!(flow.bell.is_lock_wanted(), "{what}");
+                if is_called_off {
+                    flow.on_unlock();
+                } else {
+                    for is_locked in [true, false] {
+                        wm.0.store(is_locked, Ordering::SeqCst);
+                        flow.on_session_lock_changed(is_locked);
+                    }
+                }
+                let is_over = || !flow.bell.is_lock_wanted();
+                assert!(wait_until(is_over, Duration::from_secs(5)), "{what}");
+                if has_failed {
+                    flow.policy_failed();
+                } else {
+                    flow.set_policy(Power {
+                        locker_command: None,
+                        ..Power::default()
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(*told.lock().unwrap(), [], "{what}");
             }
         }
     }
