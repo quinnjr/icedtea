@@ -4,6 +4,7 @@
 //! returns, and every behavior is unit-testable without a compositor.
 
 pub mod menu_store;
+pub mod opener;
 pub mod provider;
 pub mod recent;
 pub mod user_dirs;

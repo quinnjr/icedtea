@@ -800,6 +800,15 @@ impl Universal {
                 set_size_request(node, self.size_request.0, self.size_request.1);
                 true
             }
+            PropName::Margin => {
+                // Absent takes it off again. GTK's are 0 to 32767 too.
+                let margin = match value {
+                    Prop::Edges(px) => px.map(|px| f32::from(px.clamp(0, 32767) as i16)),
+                    _ => [0.0; 4],
+                };
+                set_margin(node, margin);
+                true
+            }
             _ => false,
         }
     }
@@ -876,7 +885,7 @@ pub(crate) use state::{
     forget_subtree, mark_grid_children, mark_overlay_children, measure_row, paint_row,
     pooled_extent, props_of, record_props, restore_own_layout, row_index_of, set_aligned,
     set_child_layout, set_container, set_displayed, set_fill, set_gap, set_homogeneous, set_icon,
-    set_layer, set_row_classes, set_row_index, set_size_request, set_tail, set_text,
+    set_layer, set_margin, set_row_classes, set_row_index, set_size_request, set_tail, set_text,
     set_transition_progress, set_viewport, size_request_of, text_of,
 };
 
@@ -1088,6 +1097,7 @@ pub(crate) fn change_prop<Msg: Clone + 'static>(
     value: Option<&Prop>,
     cx: &mut BuildCx<'_>,
 ) {
+    node.note_look();
     let default = removed::default_prop(kind, name);
     let value = match (value, &default) {
         // A whole number does for any (`Props::float`).

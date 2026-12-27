@@ -1,6 +1,7 @@
 //! Power/session policy — the registry home of the old `config.power`.
 
 use std::io;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,18 @@ pub const LOCK_IDLE_TIMEOUT_MS: &str = "/org/icedtea/power/lock_idle_timeout_ms"
 pub const LOCK_BEFORE_SLEEP: &str = "/org/icedtea/power/lock_before_sleep";
 
 const ROOT: &str = "/org/icedtea/power";
+
+/// The program that is the desktop's own lock screen, and the name of its service of PAM.
+pub const OWN_LOCKER: &str = "icedtea-locker";
+/// Its status when it has not locked, as PAM could not say yes to anyone. Another try would end the
+/// same.
+pub const CANNOT_UNLOCK: u8 = 3;
+/// That of its `--check` when PAM has not answered in time, so that nothing is known.
+pub const NO_ANSWER: u8 = 4;
+/// Where PAM has the services of programs: those that the administrator has written, and those of
+/// the packages.
+pub const PAM_DIRECTORIES: [&str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"];
+
 /// How often to look again for a policy that could not be read, at first and in
 /// the end.
 const RETRY_MIN: Duration = Duration::from_millis(500);
@@ -214,11 +227,15 @@ pub fn follow(
 
 pub fn specs() -> Vec<KeySpec> {
     vec![
-        spec_nullable(
-            LOCKER_COMMAND,
-            Tag::Str,
-            "Shell command that secures the screen, or null when no locker is configured.",
-        ),
+        KeySpec {
+            nullable: true,
+            ..spec(
+                LOCKER_COMMAND,
+                Tag::Str,
+                Value::Str(OWN_LOCKER.to_string()),
+                "Shell command that locks the screen, or null for none. icedtea-locker needs its file in /etc/pam.d.",
+            )
+        },
         spec_nullable(
             LOCK_IDLE_TIMEOUT_MS,
             Tag::Uint,
@@ -243,14 +260,47 @@ pub struct Power {
 impl Default for Power {
     fn default() -> Self {
         Power {
-            locker_command: None,
+            locker_command: Some(OWN_LOCKER.to_string()),
             lock_idle_timeout_ms: None,
             lock_before_sleep: true,
         }
     }
 }
 
+/// The program that this `locker_command` starts, if that is the desktop's own.
+pub fn own_locker(command: &str) -> Option<&str> {
+    let program = command.split_whitespace().next()?;
+    let is_own = Path::new(program)
+        .file_name()
+        .is_some_and(|it| it == OWN_LOCKER);
+    is_own.then_some(program)
+}
+
 impl Power {
+    /// The program of the locker, if that is the desktop's own.
+    pub fn own_locker(&self) -> Option<&str> {
+        own_locker(self.locker_command.as_deref()?)
+    }
+
+    /// Whether there is a locker that an open session may be locked with. The desktop's own is none
+    /// without its service of PAM, as it could not unlock then. Of any other nothing is known.
+    ///
+    /// One that is locked has to have its lock screen, whatever this says.
+    pub fn can_lock(&self) -> bool {
+        self.can_lock_with(&PAM_DIRECTORIES)
+    }
+
+    /// As [`Self::can_lock`], with the services in these `directories`.
+    pub fn can_lock_with(&self, directories: &[impl AsRef<Path>]) -> bool {
+        // One that cannot be looked at is there.
+        let is_there = |directory: &Path| directory.join(OWN_LOCKER).try_exists().unwrap_or(true);
+        self.locker_command.is_some()
+            && (self.own_locker().is_none()
+                || directories
+                    .iter()
+                    .any(|directory| is_there(directory.as_ref())))
+    }
+
     /// As the settings app shows it. Whoever locks goes by a [`Policy`].
     pub fn load(reg: &Registry) -> Result<Power, RegistryError> {
         Ok(Power {
@@ -294,6 +344,35 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
+
+    /// An own locker that nobody could unlock is none.
+    // Mutation checks: look at nothing, or for any locker; take any word for the program.
+    #[test]
+    fn only_our_own_locker_needs_its_service() {
+        let with = tempfile::tempdir().expect("a directory");
+        let without = tempfile::tempdir().expect("a directory");
+        std::fs::write(with.path().join(OWN_LOCKER), "").expect("write");
+        let power = |command: Option<&str>| Power {
+            locker_command: command.map(str::to_string),
+            ..Power::default()
+        };
+        for (command, own) in [
+            (Some("icedtea-locker"), Some("icedtea-locker")),
+            (Some(" /opt/icedtea-locker -x"), Some("/opt/icedtea-locker")),
+            (Some("swaylock -f"), None),
+            (Some("sleep 1; icedtea-locker"), None),
+            (Some("/icedtea-locker/mine"), None),
+            (Some(""), None),
+        ] {
+            let power = power(command);
+            assert_eq!(power.own_locker(), own);
+            assert!(power.can_lock_with(&[without.path(), with.path()]));
+            assert_eq!(power.can_lock_with(&[without.path()]), own.is_none());
+        }
+        assert!(!power(None).can_lock_with(&[with.path()]));
+        assert!(Power::default().own_locker().is_some());
+        assert!(!Power::default().can_lock_with(&[] as &[&str]));
+    }
 
     /// Half of what logind waits, at least, is left to get the lock on the screen.
     // Mutation check: leave out the third, or the most that it is.
@@ -370,7 +449,10 @@ mod tests {
             unavailable(),
             Ok(with_locker("b")),
             Ok(Policy {
-                power: Power::default(),
+                power: Power {
+                    locker_command: None,
+                    ..Power::default()
+                },
                 damaged: Vec::new(),
             }),
         ];
@@ -421,7 +503,8 @@ mod tests {
                 let kept = Policy::load(&reg, Some(&on)).unwrap();
                 assert_eq!(kept.power.locker_command.as_deref(), Some("lock"));
                 assert_eq!(kept.damaged, [LOCKER_COMMAND]);
-                assert_eq!(Power::load(&reg).unwrap().locker_command, None);
+                let shown = Power::load(&reg).unwrap().locker_command;
+                assert_eq!(shown, Power::default().locker_command);
 
                 let reg = damaged_registry(stored, &[LOCK_IDLE_TIMEOUT_MS], &bytes);
                 for (known, expected) in [

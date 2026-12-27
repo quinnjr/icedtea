@@ -166,15 +166,13 @@ fn a_panel_click_reaches_the_command_surface() {
         "the closed window's button is gone and the other survives"
     );
 
-    // 4. Click workspace 0 and assert a `workspace` entry.
-    panel.click_until_calls(
-        "ws_0",
-        icedtea_ui::window::pointer::BTN_LEFT,
-        |calls| {
-            calls
-                .iter()
-                .any(|(action, id)| action == "workspace" && *id == 0)
-        },
+    // 4. Click workspace 0 in the workspaces' popup and assert a `workspace` entry.
+    let (x, y) = panel.point("workspaces");
+    panel.click(x, y);
+    let (x, y) = panel.popup_point("ws_0");
+    panel.click(x, y);
+    panel.wait_for_calls(
+        |calls| calls.contains(&("workspace".to_string(), 0)),
         "the workspace click reached set_workspace(0)",
     );
 }
@@ -712,8 +710,6 @@ fn panel_paints_every_probe_point_at_rest(theme: Theme) {
         "workspaces",
         "windows",
         "clip",
-        "ws_0",
-        "ws_1",
         "window_1",
         "window_2",
     ] {

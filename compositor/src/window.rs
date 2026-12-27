@@ -201,6 +201,12 @@ impl WindowManager {
         windows.filter(|w| self.is_visible(w))
     }
 
+    /// The mapped windows of all workspaces as they are painted, the topmost last.
+    pub fn stacking(&self) -> Vec<WindowId> {
+        let is_mapped = |id: &WindowId| self.windows.get(id).is_some_and(|w| w.mapped);
+        self.stack.iter().copied().filter(is_mapped).collect()
+    }
+
     pub fn get(&self, id: WindowId) -> Option<&Window> {
         self.windows.get(&id)
     }

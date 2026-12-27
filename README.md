@@ -15,6 +15,7 @@ wrapper over wlroots 0.20.
 | `icedtea-clipboard` | Headless clipboard-history daemon (`org.icedtea.Clipboard`). |
 | `icedtea-notifications` | Notification daemon serving `org.freedesktop.Notifications` + an `org.icedtea.Notifications` query/DND surface. |
 | `icedtea-session` | logind/seat daemon serving `org.icedtea.Session`: lock/suspend/hibernate/poweroff/reboot, idle→lock, and sleep + power-key inhibitors. |
+| `icedtea-locker` | The lock screen: an `ext-session-lock-v1` client that checks the password with PAM. Each distribution's `/etc/pam.d/icedtea-locker` is in `locker/pam`. |
 | `icedtea-settings` | Settings & multi-monitor display-manager app. |
 | `icedtea-shell` | Shell surfaces (taskbar) driving the compositor over D-Bus. |
 | `icedtea-ui` | Pure-Rust, GTK4-theme-compatible widget toolkit shared by settings and shell: CSS engine, layout, widgets, reactive view layer (no GTK). |
@@ -24,6 +25,7 @@ wrapper over wlroots 0.20.
 | `icedtea-registry-schema` | The first-party schema union, typed domain structs, and the one-shot `config.redb` importer. |
 | `icedtea-registryd` | The registry broker daemon — sole opener of `registry.redb`. |
 | `icedtea-registry-cli` | The generic `registry` CLI (`get/set/list/watch/dump/load/spec`). Belongs on `PATH`: notices tell the user which `registry` command to run. |
+| `icedtea-locker` | The lock screen, `icedtea-locker`: a Wayland client that asks PAM. Not finished: it has no text or picture yet, and nothing starts it by itself. |
 | `icedtea-harness` | Test harness that boots a headless compositor and drives it as a real Wayland/D-Bus client. |
 
 ## Status
@@ -42,7 +44,9 @@ cargo test -p icedtea-compositor
 
 The compositor requires system wlroots 0.20, at least 0.20.3 (with XWayland
 headers for X11 support). Older ones can crash when an output is switched on.
-GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
+The lock screen requires libpam's headers (`libpam0g-dev`, `pam-devel`; Arch
+has them in `pam`). GTK is not needed: the settings and shell apps draw with
+`icedtea-ui`.
 
 An installed session should have `xdg-user-dirs` (its name on Arch, Debian and
 Fedora), which makes Documents, Music and the user's other folders at the login,

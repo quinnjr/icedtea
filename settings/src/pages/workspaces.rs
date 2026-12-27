@@ -100,14 +100,11 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     body("Workspaces", [list, add]).id("workspaces")
 }
 
-/// The name to give a newly added workspace: the smallest positive integer
-/// not already used as a workspace name (as a decimal string). *Not*
-/// `workspace_names.len() + 1` -- after a `Remove` (or a rename that happens
-/// to collide) that formula can duplicate an existing name or land on one a
-/// rename left free further down the list, instead of the actual next
-/// unused slot.
+/// The name to give a newly added workspace: the number of its place, which is
+/// the one its shortcut has, or the next one that no workspace is named. A
+/// fifth beside four with names of their own is "5".
 pub fn next_workspace_name(existing: &[String]) -> String {
-    let mut n: u32 = 1;
+    let mut n = existing.len() + 1;
     loop {
         let candidate = n.to_string();
         if !existing.iter().any(|name| name == &candidate) {
@@ -146,16 +143,11 @@ mod tests {
     use icedtea_registry_schema::KeyCombo;
 
     #[test]
-    fn next_workspace_name_is_not_len_plus_one_after_a_remove() {
-        // Two workspaces named "1" and "2"; if Remove had deleted "1" the
-        // old `len + 1` formula would compute `1 + 1 = "2"`, duplicating
-        // the survivor -- `next_workspace_name` must not do that.
+    fn next_workspace_name_does_not_collide_after_a_remove() {
+        // "1" and "2", of which "1" was removed: the place of the next one is
+        // the second, and that name is taken.
         let existing = vec!["2".to_string()];
-        assert_eq!(
-            next_workspace_name(&existing),
-            "1",
-            "must reuse the freed slot, not collide with \"2\""
-        );
+        assert_eq!(next_workspace_name(&existing), "3");
     }
 
     #[test]
@@ -165,9 +157,9 @@ mod tests {
     }
 
     #[test]
-    fn next_workspace_name_ignores_non_numeric_names() {
+    fn next_workspace_name_counts_those_with_other_names() {
         let existing = vec!["alpha".to_string(), "beta".to_string()];
-        assert_eq!(next_workspace_name(&existing), "1");
+        assert_eq!(next_workspace_name(&existing), "3");
     }
 
     #[test]
@@ -175,13 +167,13 @@ mod tests {
         // A rename can leave a numeric-looking name anywhere in the list,
         // not just contiguously from 1 -- `next_workspace_name` must still
         // never pick an already-used name.
-        let existing = vec!["1".to_string(), "99".to_string()];
+        let existing = vec!["3".to_string(), "99".to_string()];
         let name = next_workspace_name(&existing);
         assert!(
             !existing.contains(&name),
             "{name} must not already be in use"
         );
-        assert_eq!(name, "2");
+        assert_eq!(name, "4");
     }
 
     fn combo(key: &str) -> KeyCombo {
@@ -309,11 +301,11 @@ mod tests {
         assert_eq!(cfg.workspace_names, vec!["a".to_string()]);
     }
 
-    /// Add appends `next_workspace_name`'s answer -- the smallest unused
-    /// positive integer -- not `len + 1`.
+    /// Add appends `next_workspace_name`'s answer, which is not always
+    /// `len + 1`.
     ///
     /// Mutation check: replace the body with a `format!("{}", len + 1)` push;
-    /// this test fails with `"3"` instead of `"1"`. Restore.
+    /// this test fails with `"3"` instead of `"4"`. Restore.
     #[test]
     fn add_workspace_appends_the_next_free_name() {
         let mut cfg = icedtea_registry_schema::default_config();
@@ -321,8 +313,8 @@ mod tests {
         add_workspace(&mut cfg);
         assert_eq!(
             cfg.workspace_names,
-            vec!["2".to_string(), "3".to_string(), "1".to_string()],
-            "the freed slot is reused, not len + 1"
+            vec!["2".to_string(), "3".to_string(), "4".to_string()],
+            "the third name is taken"
         );
     }
 
@@ -548,7 +540,7 @@ mod tests {
                 "a".to_string(),
                 "beta".to_string(),
                 "c".to_string(),
-                "1".to_string()
+                "4".to_string()
             ]
         );
 

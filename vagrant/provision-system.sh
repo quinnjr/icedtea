@@ -22,7 +22,7 @@ pacman -S --noconfirm --needed \
   "wlroots0.20>=0.20.3" wayland wayland-protocols \
   libinput libxkbcommon pixman libdrm mesa \
   seatd xorg-xwayland polkit \
-  gtk4 gtk4-layer-shell dbus xdg-user-dirs \
+  gtk4 gtk4-layer-shell dbus xdg-user-dirs xdg-utils \
   xdg-desktop-portal xdg-desktop-portal-gtk \
   gsettings-desktop-schemas dconf gnome-themes-extra \
   foot
@@ -83,6 +83,9 @@ install -m 0644 /home/vagrant/icedtea-wm/session/launch/units/icedtea-session.ta
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-wait /usr/local/bin/icedtea-wait
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-user-dirs /usr/local/bin/icedtea-user-dirs
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-session-start /usr/local/bin/icedtea-session-start
+
+# How the lock screen checks the password. Without this file the desktop does not lock.
+install -m 0644 /home/vagrant/icedtea-wm/locker/pam/arch /etc/pam.d/icedtea-locker
 
 # The wallpapers, where data is looked for (XDG_DATA_DIRS); a package puts them there as well. The
 # one picture of an earlier provisioning goes.

@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, select_biased};
 use icedtea_bus::{Connection, block_on};
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, SeqEvent, Snapshot, WindowId,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, ScreenLayout, SeqEvent, Snapshot, WindowId,
 };
 use icedtea_registry::bus;
 use zbus::OwnedVariant;
@@ -97,6 +97,17 @@ pub enum DbCommand {
     GetState(Sender<Snapshot>),
     /// Which process the shell is, if there is one.
     ShellIs(Option<u32>),
+    /// Where the screens are, and which window is above which.
+    ScreenLayout {
+        reply: Sender<ScreenLayout>,
+    },
+    /// `process` says that the start menu is open now, or closed, after the
+    /// [`Event::StartMenuRequested`] or [`Event::StartMenuDismissed`] of this number.
+    StartMenuIs {
+        process: Option<u32>,
+        event: u64,
+        is_open: bool,
+    },
     /// Launch one allowlisted app by `.desktop` id (the B1 launcher path).
     /// The compositor resolves `app_id` against its own index copy and
     /// execs the entry's `Exec` via `parse_spawn_argv` + a direct
@@ -459,6 +470,8 @@ pub fn event_signal_name(event: &Event) -> &'static str {
         Event::ShortcutsInhibited(_) => "ShortcutsInhibited",
         Event::PressedOutside => "PressedOutside",
         Event::StartMenuRequested => "StartMenuRequested",
+        Event::StartMenuDismissed => "StartMenuDismissed",
+        Event::ScreensChanged => "ScreensChanged",
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this arm).
         // A future variant must add an explicit arm here *and* in `emit_event`
         // below. Warn loudly if one is ever missed: `UnknownEvent` is a
@@ -598,17 +611,17 @@ fn current_uid() -> Option<u32> {
         .and_then(|uid| uid.parse().ok())
 }
 
-/// Resolve one D-Bus sender's UID via
-/// `org.freedesktop.DBus.GetConnectionCredentials`. `None` on any failure
-/// (no bus, unknown name, missing `UnixUserID`) -- callers treat
-/// unresolvable as denied (fail-closed).
+/// One of the numbers that the bus knows of a sender, by its name in the answer
+/// of `org.freedesktop.DBus.GetConnectionCredentials`: `UnixUserID` or
+/// `ProcessID`. `None` on any failure (no bus, unknown sender, no such number)
+/// -- callers treat unresolvable as denied (fail-closed).
 ///
-/// A fresh `Connection` per call, deliberately: issuing the lookup on the
-/// dispatch connection from inside its own method handler risks stalling
-/// that connection's executor, while a short-lived second connection only
-/// ever blocks this handler thread. These calls (`spawn_app`, `quit`) are
-/// rare enough that one extra connection setup each is negligible.
-fn caller_uid(sender: &str) -> Option<u32> {
+/// Not over the connection that the call came in on: to ask there, from inside
+/// its own method handler, risks stalling that connection's executor. The one
+/// that is used is shared ([`bus::connect_shared`]), and only ever blocks this
+/// handler thread. These calls (`spawn_app`, `quit`, `start_menu_is`) are rare
+/// enough that a round trip each is negligible.
+fn caller_credential(sender: &str, name: &str) -> Option<u32> {
     let reply =
         bus::connect_shared(zbus::connection::Builder::session(), bus::PATIENCE).and_then(|conn| {
             conn.call_method(
@@ -626,7 +639,7 @@ fn caller_uid(sender: &str) -> Option<u32> {
         })
         .ok()?;
     let creds: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
-    creds.get("UnixUserID").and_then(|v| u32::try_from(v).ok())
+    creds.get(name).and_then(|v| u32::try_from(v).ok())
 }
 
 /// Fail-closed gate shared by `spawn_app` and `quit`: allow only callers
@@ -641,7 +654,8 @@ fn caller_is_self(header: &zbus::message::Header<'_>) -> bool {
         return false;
     };
     let sender = sender.as_str();
-    let allowed = caller_uid(sender).is_some_and(|uid| sender_uid_allowed(uid, own));
+    let allowed =
+        caller_credential(sender, "UnixUserID").is_some_and(|uid| sender_uid_allowed(uid, own));
     if !allowed {
         tracing::warn!(sender, "denying D-Bus call from foreign-UID sender");
     }
@@ -692,6 +706,11 @@ impl CompositorInterface {
             touch_active: false,
         })
     }
+    /// What a preview of the workspaces needs besides the state. It is asked for as one is
+    /// opened, and nothing tells of it otherwise.
+    fn screen_layout(&self) -> zbus::fdo::Result<ScreenLayout> {
+        self.ask(|reply| DbCommand::ScreenLayout { reply })
+    }
     /// The wire-contract revision this compositor speaks
     /// ([`icedtea_contract::COMPOSITOR_CONTRACT_VERSION`]), so a client can
     /// name a mismatch instead of only discovering one as a
@@ -725,7 +744,7 @@ impl CompositorInterface {
     /// is already a broadcast signal (`dest: None`), so gating only the method
     /// would be inconsistent (and would not hide the signal oracle). The polling
     /// session daemon also calls this every 100ms, so a per-call `caller_uid`
-    /// resolution (a fresh bus connection each time, see [`caller_uid`]) would
+    /// resolution (a round trip to the bus each time, see [`caller_credential`]) would
     /// add a round-trip to every poll. Lock state is a presence/timing oracle
     /// only to peers already in the user's session; treat the session bus as
     /// same-user-trust and do not put anything more sensitive on this interface.
@@ -813,6 +832,22 @@ impl CompositorInterface {
         self.send(DbCommand::OpenSettings { page, reply });
         answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
     }
+    /// The shell has done what the `StartMenuRequested` or `StartMenuDismissed` of this number
+    /// asked for: its menu is on screen now, or it is closed. Whatever was typed since goes there,
+    /// or to the window. It counts from the process with the shell's name only.
+    fn start_menu_is(
+        &self,
+        event: u64,
+        is_open: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) {
+        let sender = header.sender();
+        self.send(DbCommand::StartMenuIs {
+            process: sender.and_then(|it| caller_credential(it.as_str(), "ProcessID")),
+            event,
+            is_open,
+        });
+    }
 }
 
 /// Serialize one `contract::Event` into its D-Bus signal on `conn`. Extracted
@@ -848,6 +883,8 @@ impl CompositorInterface {
 ///   ShortcutsInhibited (tb)
 ///   PressedOutside t
 ///   StartMenuRequested t
+///   StartMenuDismissed t
+///   ScreensChanged t
 /// (M7: the gesture signals carry no payload beyond `seq` -- the phase is the
 /// member name itself, since the full-fidelity gesture data already reached
 /// clients through the crate's token path and never belonged on this feed. A
@@ -908,7 +945,11 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
         Event::GestureBegan => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
-        Event::GestureEnded | Event::PressedOutside | Event::StartMenuRequested => {
+        Event::GestureEnded
+        | Event::PressedOutside
+        | Event::StartMenuRequested
+        | Event::StartMenuDismissed
+        | Event::ScreensChanged => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
         }
         Event::SwitchToggled { lid_closed } => conn.emit_signal(
@@ -1208,6 +1249,8 @@ pub(crate) mod tests {
         Event::ShortcutsInhibited(false),
         Event::PressedOutside,
         Event::StartMenuRequested,
+        Event::StartMenuDismissed,
+        Event::ScreensChanged,
     ];
 
     /// Pins the wire contract the shell's `CompositorProxy::spawn_app`
@@ -1276,6 +1319,30 @@ pub(crate) mod tests {
             }
         });
         iface.quit_until(Expiry::of_now()).expect("it is taken");
+    }
+
+    /// Pins what the shell's `compositor_client::ask_layout` calls.
+    #[test]
+    fn the_layout_is_exposed_as_screen_layout() {
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
+        let (_held, wake) = std::os::unix::net::UnixStream::pair().expect("a wake pair");
+        let iface = CompositorInterface {
+            cmd_tx,
+            wake,
+            reply_budget: Duration::from_millis(1),
+            locker_socket: Default::default(),
+        };
+        let mut xml = String::new();
+        iface.introspect_to_writer(&mut xml, 0);
+        let mut methods = xml.split("<method");
+        let method = methods
+            .find(|method| method.contains("name=\"ScreenLayout\""))
+            .expect("the method");
+        assert!(
+            method.contains("type=\"(a(iiii)au)\" direction=\"out\""),
+            "{method}"
+        );
+        assert!(iface.screen_layout().is_err(), "a loop that hangs");
     }
 
     /// Pins the wire member `icedtea-session logout` calls into: member `Quit`
@@ -1575,7 +1642,7 @@ pub(crate) mod tests {
 
     /// The sender-credential gate is a plain UID equality: same UID is
     /// allowed, any other UID is not. The D-Bus plumbing around it
-    /// (`caller_uid`'s round trip) is covered by the live tests; this pins
+    /// (`caller_credential`'s round trip) is covered by the live tests; this pins
     /// the policy itself.
     #[test]
     fn sender_uid_gate_allows_only_the_same_uid() {
@@ -1593,7 +1660,10 @@ pub(crate) mod tests {
         // An unresolvable sender denies: no bus name can answer this, with
         // or without a live session bus (no bus: `Connection::session()`
         // fails; live bus: the daemon errors on the unknown name).
-        assert_eq!(caller_uid(":1.icedtea-nonexistent-sender"), None);
+        assert_eq!(
+            caller_credential(":1.icedtea-nonexistent-sender", "UnixUserID"),
+            None
+        );
     }
 
     #[test]

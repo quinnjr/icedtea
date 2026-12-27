@@ -54,8 +54,59 @@
     font-variant-numeric: tabular-nums;
 }
 
-#workspaces button.active {
-    font-weight: bold;
+/* The workspaces' popup (`switcher.rs`). A tile is a miniature of the screens over the
+   workspace's name. Its sizes are part of `switcher::TILE_FRAME` and `switcher::AROUND`. */
+#switcher {
+    background-color: @raised_bg;
+    border: 1px solid @line;
+    color: @text;
+    padding: 12px;
+}
+
+#switcher button.ws-tile {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: @text_dim;
+    font-size: 13px;
+    font-weight: normal;
+    outline: none;
+    margin: 0;
+    padding: 8px 8px 6px 8px;
+}
+
+#switcher button.ws-tile:hover {
+    background-color: @control_hover_bg;
+    color: @text;
+}
+
+#switcher button.ws-tile.active {
+    background-color: @control_bg;
+    border-color: @accent;
+    color: @text;
+    font-weight: 600;
+}
+
+#switcher button.ws-tile:focus-visible {
+    outline: 2px solid @text;
+    outline-offset: -2px;
+}
+
+#switcher .ws-screen {
+    background-color: @sidebar_bg;
+    border: 1px solid @line;
+    border-radius: 2px;
+}
+
+#switcher .ws-window {
+    background-color: @raised_bg;
+    border: 1px solid @control_border;
+    border-radius: 2px;
+}
+
+#switcher .ws-window.focused {
+    background-color: @control_active_bg;
+    border-color: @text;
 }
 
 /* Finding F10: `taskbar::render` adds these two classes to a window button

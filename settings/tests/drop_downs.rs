@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use icedtea_harness::{Compositor, OUTPUTS, OutputChange, OutputManagerClient};
+use icedtea_settings::app::WIDE_PX;
 use support::{Alloc, POLL, REACT, SettingsDriver};
 
 const KEY_ESC: u32 = 1;
@@ -35,12 +36,18 @@ fn open(page: &str, size: (i32, i32), scale: f64, outputs: u32) -> SettingsDrive
     }
     let mut driver = SettingsDriver::open_in(compositor, "light", page, None);
     driver.wait_shown(page, true);
-    // In an output smaller than it wants to be, the window is made to fit after its first frame,
-    // however long after.
-    let most = (f64::from(size.0) / scale) as i32;
+    // In an output smaller than it wants to be, the window is made to fit after its first frame.
+    // The page is made for that width in a frame of its own, which may take longer than what
+    // `at_rest` waits.
     let started = Instant::now();
-    while driver.at_rest("root").w > most {
-        assert!(started.elapsed() < REACT, "wider than {most}");
+    let widest = (f64::from(size.0) / scale) as i32;
+    loop {
+        let (root, sidebar) = (driver.at_rest("root"), driver.alloc("sidebar"));
+        let is_narrow = root.w < WIDE_PX as i32;
+        if root.w <= widest && is_narrow == (sidebar.w < 100) {
+            break;
+        }
+        assert!(started.elapsed() < REACT, "{sidebar:?} in {root:?}");
     }
     driver.find_window();
     driver
@@ -67,12 +74,6 @@ fn with_themes(names: &[&str]) -> tempfile::TempDir {
 fn scroll_to(driver: &mut SettingsDriver, id: &str) -> Alloc {
     let root = driver.alloc("root");
     let mut at = driver.at_rest(id);
-    // A window that got narrow has yet to lay its page out for that.
-    let started = Instant::now();
-    while at.x + at.w > root.x + root.w {
-        assert!(started.elapsed() < REACT, "{at:?} is not in {root:?}");
-        at = driver.at_rest(id);
-    }
     // The pages end where the bar begins that is there with something to save.
     let end = |driver: &SettingsDriver| {
         let pages = driver.alloc("pages");
