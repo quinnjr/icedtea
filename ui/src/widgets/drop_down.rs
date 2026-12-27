@@ -146,6 +146,13 @@ pub struct DropDownC {
 }
 
 impl DropDownC {
+    /// As the pointer does.
+    #[cfg(test)]
+    pub(crate) fn press_row(&mut self, position: usize) {
+        self.row_pointers[position].pressed = true;
+        self.rows[position].set_state(PseudoStates::ACTIVE, true);
+    }
+
     /// Indices of `items` matching `search` under `mode`.
     ///
     /// An empty needle matches everything. Comparison is ASCII-case-insensitive
@@ -323,7 +330,12 @@ impl DropDownC {
     fn rebuild_rows(&mut self) {
         let selected = self.items.get(self.selected).map(|item| &*item.text);
         crate::widgets::set_text(&self.label, selected.unwrap_or_default());
+        let mut pointers = std::mem::take(&mut self.row_pointers).into_iter();
+        let mut pressed = None;
         for row in self.rows.drain(..) {
+            if pointers.next().is_some_and(|pointer| pointer.pressed) && self.open {
+                pressed = Some(crate::widgets::text_of(&row));
+            }
             row.detach();
         }
         for &index in &self.filtered {
@@ -339,10 +351,17 @@ impl DropDownC {
         }
         let at = self.filtered.iter().position(|&i| i == self.selected);
         self.go_to(at.unwrap_or(0));
-        // The row nodes themselves are new, so their press state is too.
-        self.row_pointers.clear();
-        self.row_pointers
-            .extend(self.rows.iter().map(|_| PointerState::default()));
+        // The row nodes are new. A press goes on in the one with the same item: what comes while
+        // the button is down is not to lose the click.
+        for row in &self.rows {
+            let is_it = |text: &Rc<str>| **text == *crate::widgets::text_of(row);
+            let pressed = pressed.take_if(|text| is_it(text)).is_some();
+            row.set_state(PseudoStates::ACTIVE, pressed);
+            self.row_pointers.push(PointerState {
+                pressed,
+                hovered: false,
+            });
+        }
     }
 }
 

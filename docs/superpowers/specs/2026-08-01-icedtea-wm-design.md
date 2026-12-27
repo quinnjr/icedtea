@@ -250,7 +250,10 @@ For a window without our title bar:
   `org.gnome.desktop.wm.preferences button-layout` to minimize, maximize and close, on the
   right as in ours, unless the user has chosen something else. It does so once, and keeps
   what was there with the other values of the user's; one who goes back to the usual
-  buttons keeps those. As the theme does, it holds in a GNOME session of the same user too.
+  buttons keeps those. A `gsettings` that is given up is tried again as for the theme, and
+  it is not done before one is through; what the user chooses until then stays.
+  Who still has `:maximize,close`, which ours were before, gets the new ones. As the theme does, it
+  holds in a GNOME session of the same user too.
 - A client that says nothing and draws nothing has no title bar. It is still
   resized by its edges, snapped by the keyboard and listed in the taskbar, but the pointer
   cannot move it: there is nothing to take it by, and no key that makes all of a window a
