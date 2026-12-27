@@ -681,6 +681,70 @@ fn that_there_is_no_locker_is_told_once() {
     assert_eq!(*told.2.lock().expect("lock"), [5]);
 }
 
+/// A registry that says nothing.
+struct Hangs;
+
+#[zbus::interface(name = "org.icedtea.Registry")]
+impl Hangs {
+    async fn get(&self, _path: &str) -> (u8, Vec<u8>, bool) {
+        std::future::pending().await
+    }
+}
+
+/// Whoever asks for a lock while the settings are read hears that it has not locked, and nothing
+/// of the settings. The daemon says that these cannot be read once that has taken too long.
+// Mutation checks: answer that it is locked; say so at once, or never.
+#[test]
+fn a_lock_that_waits_for_the_settings_is_not_said_to_be_there() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let told = login.notifications();
+    let server = &login.conn;
+    let path = icedtea_contract::COMPOSITOR_PATH;
+    assert!(server.serve_at(path, Open).expect("serve"));
+    assert!(server.serve_at(SESSION_PATH, LoginSession).expect("serve"));
+    let path = icedtea_registry::REGISTRY_PATH;
+    assert!(server.serve_at(path, Hangs).expect("serve"));
+    for name in [
+        icedtea_contract::COMPOSITOR_BUS_NAME,
+        icedtea_registry::REGISTRY_BUS_NAME,
+    ] {
+        server.request_name(name).expect("a name");
+    }
+    let mut daemon = login.command(Stdio::null());
+    let daemon = daemon.env_remove("ICEDTEA_REGISTRY_DB").spawn();
+    let started = Instant::now();
+    let _daemon = Daemon(daemon.expect("the daemon"));
+    wait_for("inhibitors", || login.inhibits() == 2);
+    let bus =
+        icedtea_bus::block_on(zbus::fdo::DBusProxy::new(login.conn.inner())).expect("the bus");
+    let name = icedtea_session::service::SESSION_BUS_NAME;
+    wait_for("daemon", || {
+        let owner = icedtea_bus::block_on(bus.name_has_owner(name.try_into().expect("a name")));
+        owner.expect("an answer")
+    });
+    let mut lock = login.command(Stdio::null());
+    let lock = lock.arg("lock").stderr(Stdio::piped()).output();
+    let lock = lock.expect("run it");
+    assert_eq!(lock.status.code(), Some(1));
+    let cannot = "The settings cannot be read";
+    let texts = || told.1.lock().expect("lock").clone();
+    let is_told = || texts().iter().filter(|text| text.contains(cannot)).count();
+    let answer = String::from_utf8_lossy(&lock.stderr);
+    if started.elapsed() < Duration::from_secs(9) {
+        assert!(!answer.contains(cannot), "{answer}");
+        assert_eq!(is_told(), 0, "{:?}", texts());
+        // That it is not locked is said by whoever asked.
+        assert_eq!(texts().len(), 1, "{:?}", texts());
+    }
+    wait_for("notice", || is_told() > 0);
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(is_told(), 1, "{:?}", texts());
+}
+
 /// A compositor that ends before it answers, unless it `answers`.
 struct Crashes {
     asked: Mutex<std::sync::mpsc::Sender<()>>,
