@@ -218,6 +218,13 @@ where
     receiver
 }
 
+/// What a refusal says to the user.
+pub fn words<T: std::fmt::Debug>(answer: zbus::Result<T>) -> String {
+    let err = answer.expect_err("a refusal");
+    let (_, why) = answered(&err).unwrap_or_else(|| panic!("{err:?}"));
+    why.unwrap_or_default().to_owned()
+}
+
 /// The contract's error in a refusal.
 pub fn error<T: std::fmt::Debug>(answer: zbus::Result<T>) -> SystemError {
     let err = answer.expect_err("a refusal");

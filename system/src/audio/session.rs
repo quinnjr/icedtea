@@ -425,7 +425,7 @@ impl Session {
 
     pub fn asked(&mut self, ask: Ask<Command>) {
         if !self.started {
-            let text = "the sound server is starting";
+            let text = "the sound server does not answer";
             return ask.answer(Err(fail(SystemError::NotAvailable, text)));
         }
         if self.waiting.len() >= MAX_WAITING {

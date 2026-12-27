@@ -39,9 +39,9 @@ pub enum Command {
     Default(Target),
 }
 
-/// The longest pause before a server that turns us away is tried again, if its
-/// socket is not made anew before.
-const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+/// The longest pause before the socket is looked at and tried again, whatever we were
+/// told of it: that finds what the watch has missed.
+pub const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 /// A server that was there for this long is well.
 const WELL: Duration = Duration::from_secs(60);
 /// How long a session may take to have all of its parts.
@@ -81,13 +81,44 @@ fn identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
     Some((of.dev(), of.ino(), of.ctime(), of.ctime_nsec()))
 }
 
-/// The pause after one more server that turned us away. It grows fast: one that is
-/// only started again is there after the first, or has a new socket.
-fn longer(pause: Duration) -> Duration {
-    (pause * 4).clamp(Duration::from_secs(1), LONGEST_PAUSE)
+/// How it ended with a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// It was there for long.
+    Well,
+    /// It had told all, but was not there for long.
+    Short,
+    /// It never got that far.
+    Away,
+    /// Nobody listens at the socket.
+    Deserted,
 }
 
-pub async fn run(door: &Door<AudioState, Command>) {
+impl Ending {
+    fn of(err: &std::io::Error) -> Self {
+        match err.kind() {
+            ErrorKind::ConnectionRefused => Ending::Deserted,
+            _ => Ending::Away,
+        }
+    }
+
+    /// The pause after this, given the one before.
+    fn pause(self, last: Duration, longest: Duration) -> Duration {
+        let second = Duration::from_secs(1);
+        let next = match self {
+            Ending::Well => second,
+            // It may be started again right now, or crash all the time.
+            Ending::Short => (last + second).min(second * 3),
+            // Whoever comes to listen makes a new socket, but may take a moment
+            // before listening.
+            Ending::Deserted if last >= second * 4 => longest,
+            Ending::Deserted | Ending::Away => last * 4,
+        };
+        next.max(second).min(longest)
+    }
+}
+
+pub async fn run(door: &Door<AudioState, Command>, longest: Duration) {
     let Some(path) = socket() else {
         tracing::warn!("sound is not available: there is no path to a sound server's socket");
         return door.closed().await;
@@ -95,8 +126,6 @@ pub async fn run(door: &Door<AudioState, Command>) {
     let core = core();
     let look = || (identity(&path), core.as_deref().and_then(identity));
     let (mut pause, mut last) = (Duration::ZERO, (None, None));
-    // Nobody listens at the socket, by the last try.
-    let mut deserted = false;
     let mut hint = Hint::default();
     loop {
         // First the watch, then the look: nothing falls between. PipeWire's own matters
@@ -109,8 +138,11 @@ pub async fn run(door: &Door<AudioState, Command>) {
             (pause, last) = (Duration::ZERO, now);
         }
         if now.0.is_none() {
-            let wait = or(watch.change(), hint.wait(&path, core.as_deref()));
-            or(wait, door.closed()).await;
+            let hint = hint.wait(&path, core.as_deref());
+            let over = async {
+                Timer::after(longest).await;
+            };
+            or(or(watch.change(), over), or(hint, door.closed())).await;
             continue;
         }
         let renewed = || async {
@@ -120,11 +152,6 @@ pub async fn run(door: &Door<AudioState, Command>) {
         };
         if !pause.is_zero() {
             let over = async {
-                // Whoever comes to listen makes a new one.
-                if deserted && watch.works() {
-                    tracing::debug!("nobody listens: waiting for a new socket");
-                    std::future::pending::<()>().await;
-                }
                 Timer::after(pause).await;
                 true
             };
@@ -152,26 +179,17 @@ pub async fn run(door: &Door<AudioState, Command>) {
             },
         )
         .await;
-        // It may just be about to listen, but not after a pause.
-        let refused = |err: &std::io::Error| err.kind() == ErrorKind::ConnectionRefused;
-        deserted = !pause.is_zero() && connected.as_ref().is_err_and(refused);
-        let why = match connected {
-            Ok(stream) => {
-                let end = talk(&stream, door, renewed()).await;
-                if end.began.is_some_and(|began| began.elapsed() > WELL) {
-                    pause = Duration::ZERO;
-                }
-                end.why
-            }
-            Err(err) => err.to_string(),
+        let (why, ending) = match connected {
+            Ok(stream) => talk(&stream, door, renewed()).await,
+            Err(err) => (err.to_string(), Ending::of(&err)),
         };
         // Once, and not with every try.
-        if pause.is_zero() {
+        if pause.is_zero() || ending == Ending::Well {
             tracing::info!(why, "no connection to the sound server");
         } else {
             tracing::debug!(why, ?pause, "still no connection to the sound server");
         }
-        pause = longer(pause);
+        pause = ending.pause(pause, longest);
     }
 }
 
@@ -208,15 +226,8 @@ enum Next {
     Renewed,
 }
 
-/// How it was with a server.
-struct End {
-    why: String,
-    /// When it had told all, if it ever did.
-    began: Option<Instant>,
-}
-
 /// Talk with a server until one of the two has had enough, or, before it has told
-/// anything, until the socket is `renewed`.
+/// anything, until the socket is `renewed`. Tells why, and how that was.
 ///
 /// Its first word may take as long as it likes. systemd holds the socket also
 /// while the server is stopped: then this waits in the queue, and is seen to as soon
@@ -225,12 +236,18 @@ async fn talk(
     stream: &Async<UnixStream>,
     door: &Door<AudioState, Command>,
     renewed: impl Future<Output = ()>,
-) -> End {
+) -> (String, Ending) {
     let mut began = None;
     let why = converse(stream, door, renewed, &mut began).await;
-    End { why, began }
+    let ending = match began {
+        Some(began) if began.elapsed() > WELL => Ending::Well,
+        Some(_) => Ending::Short,
+        None => Ending::Away,
+    };
+    (why, ending)
 }
 
+/// `began` is when it had told all, if it ever did.
 async fn converse(
     stream: &Async<UnixStream>,
     door: &Door<AudioState, Command>,
@@ -314,18 +331,24 @@ async fn converse(
 mod tests {
     use super::*;
 
-    /// Mutation check: have the pause grow slower, or for ever.
+    /// Mutation checks: have a pause grow slower, or for ever; take each error for a
+    /// socket that nobody listens at.
     #[test]
-    fn a_server_that_turns_us_away_is_soon_left_alone() {
-        let mut pause = Duration::ZERO;
-        let pauses = std::iter::repeat_with(|| {
-            pause = longer(pause);
-            pause.as_secs()
-        });
-        assert_eq!(
-            pauses.take(7).collect::<Vec<_>>(),
-            [1, 4, 16, 64, 256, 300, 300]
-        );
+    fn the_pauses_go_by_how_it_ended() {
+        let pauses = |from: u64, endings: [Ending; 6]| {
+            let mut pause = Duration::from_secs(from);
+            endings.map(|ending| {
+                pause = ending.pause(pause, LONGEST_PAUSE);
+                pause.as_secs()
+            })
+        };
+        let away = Ending::of(&ErrorKind::PermissionDenied.into());
+        assert_eq!(pauses(0, [away; 6]), [1, 4, 16, 64, 256, 300]);
+        let deserted = Ending::of(&ErrorKind::ConnectionRefused.into());
+        assert_eq!(pauses(0, [deserted; 6]), [1, 4, 300, 300, 300, 300]);
+        assert_eq!(pauses(0, [Ending::Short; 6]), [1, 2, 3, 3, 3, 3]);
+        let mixed = [away, Ending::Short, away, away, Ending::Well, away];
+        assert_eq!(pauses(64, mixed), [256, 3, 12, 48, 1, 4]);
     }
 
     #[test]
