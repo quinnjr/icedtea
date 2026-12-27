@@ -1272,6 +1272,8 @@ struct ClientState {
     /// configure per level and every level is separately assertable
     /// (`popup_configured_at`).
     popup_geometries: Vec<Option<(i32, i32, i32, i32)>>,
+    /// How many `xdg_popup.configure` events there were for the popup at each depth.
+    popup_configures: Vec<u32>,
     /// Whether each depth's popup `xdg_surface.configure` has arrived, which
     /// is what says that popup may legally attach a buffer and map.
     popup_acked: Vec<bool>,
@@ -1536,6 +1538,7 @@ impl ClientState {
     fn ensure_popup_depth(&mut self, depth: usize) {
         if self.popup_geometries.len() <= depth {
             self.popup_geometries.resize(depth + 1, None);
+            self.popup_configures.resize(depth + 1, 0);
         }
         if self.popup_acked.len() <= depth {
             self.popup_acked.resize(depth + 1, false);
@@ -1775,6 +1778,7 @@ impl Dispatch<xdg_popup::XdgPopup, PopupRole> for ClientState {
             } => {
                 state.ensure_popup_depth(role.0);
                 state.popup_geometries[role.0] = Some((x, y, width, height));
+                state.popup_configures[role.0] += 1;
             }
             // Latched, never cleared: a dismissed popup is gone for good, and
             // a chain is dismissed whole. The depth is appended in arrival
@@ -4123,6 +4127,12 @@ impl TestClient {
         self.state.popup_geometries.get(depth).copied().flatten()
     }
 
+    /// How often the popup at `depth` was configured.
+    pub fn popup_configure_count(&self, depth: usize) -> u32 {
+        let counts = &self.state.popup_configures;
+        counts.get(depth).copied().unwrap_or(0)
+    }
+
     /// Whether *any* popup of this client has received
     /// `xdg_popup.popup_done`. Latched: a chain is dismissed whole.
     pub fn popup_done(&self) -> bool {
@@ -4220,8 +4230,23 @@ impl TestClient {
             !self.popups.is_empty(),
             "reposition_popup with no popup open"
         );
+        self.reposition(self.popups.len() - 1, spec, token);
+    }
+
+    /// As [`Self::reposition_popup`], for the first popup of a chain.
+    pub fn reposition_parent_popup(&mut self, spec: PopupSpec, token: u32) {
+        self.reposition(0, spec, token);
+    }
+
+    /// Commit the first popup of a chain as it is. What it was last configured to applies then.
+    pub fn commit_parent_popup(&mut self) {
+        self.popups[0].surface.commit();
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    fn reposition(&mut self, depth: usize, spec: PopupSpec, token: u32) {
         let positioner = self.positioner_for(spec);
-        let handles = self.popups.last_mut().expect("just checked above");
+        let handles = &mut self.popups[depth];
         handles.popup.reposition(&positioner, token);
         let previous = std::mem::replace(&mut handles.positioner, positioner);
         previous.destroy();
@@ -5110,6 +5135,17 @@ impl LayerPanelClient {
     /// `xdg_popup.configure`, in the **panel surface's** coordinates.
     pub fn popup_configured(&self) -> Option<(i32, i32, i32, i32)> {
         self.state.popup_geometries.first().copied().flatten()
+    }
+
+    /// How often this panel's popup was configured.
+    pub fn popup_configure_count(&self) -> u32 {
+        self.state.popup_configures.first().copied().unwrap_or(0)
+    }
+
+    /// Commit the surface as it is, as a panel does with each tick of its clock.
+    pub fn commit(&mut self) {
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
     }
 
     /// Ask for the keyboard, exclusively, as a launcher does, or give it up.
@@ -6027,6 +6063,8 @@ pub enum OutputChange {
     Slow,
     Resize(i32, i32),
     Scale(f64),
+    /// To a size in pixels and a scale at once.
+    ResizeScaled(i32, i32, f64),
     Move(i32, i32),
     /// Upside down, which changes neither its size nor its place.
     TurnAround,
@@ -6233,6 +6271,10 @@ impl OutputManagerClient {
                 OutputChange::Resize(width, height) => head.set_custom_mode(width, height, 0),
                 OutputChange::Slow => head.set_custom_mode(800, 600, 1000),
                 OutputChange::Scale(scale) => head.set_scale(scale),
+                OutputChange::ResizeScaled(width, height, scale) => {
+                    head.set_custom_mode(width, height, 0);
+                    head.set_scale(scale);
+                }
                 OutputChange::Move(x, y) | OutputChange::EnableAt(x, y) => head.set_position(x, y),
                 OutputChange::TurnAround => {
                     head.set_transform(wayland_client::protocol::wl_output::Transform::_180);

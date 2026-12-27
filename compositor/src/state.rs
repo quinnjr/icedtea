@@ -261,6 +261,8 @@ pub struct PopupEntry {
     /// `Wayland::popup_geometry`'s doc for why that is the right reading for
     /// `popup_at_point`.
     pub geometry: Rectangle,
+    /// What it was last placed by: see `State::popup_surroundings`.
+    pub placed_within: Option<(Rectangle, Option<Rectangle>)>,
 }
 
 /// How little of an output at `place` a window at `frame` has, to compare outputs by. The least is
@@ -2495,6 +2497,7 @@ impl State {
                 // False until `popup_mapped`, exactly as `LayerEntry::mapped`
                 // is: a popup with no buffer yet is not on screen and must not
                 // answer `popup_at_point`.
+                placed_within: None,
                 mapped: false,
                 geometry: Rectangle {
                     x: 0,
@@ -2758,7 +2761,25 @@ impl State {
                 ?popup,
                 "popup not configured yet -- not initialized, or already gone"
             );
+            return;
         }
+        let within = self.popup_surroundings(popup);
+        if let Some(entry) = self.popups.get_mut(&popup) {
+            entry.placed_within = within;
+        }
+    }
+
+    /// What decides where `popup` is, but for its own positioner: the box it has to fit in, and
+    /// where the popup is that it hangs on, if it does on one.
+    fn popup_surroundings(
+        &self,
+        popup: crate::wayland::PopupKey,
+    ) -> Option<(Rectangle, Option<Rectangle>)> {
+        let host = match self.popups.get(&popup)?.host {
+            PopupHost::Popup(parent) => self.popups.get(&parent).map(|entry| entry.geometry),
+            PopupHost::Window(_) | PopupHost::Layer(_) => None,
+        };
+        Some((self.popup_constraint_box(popup)?, host))
     }
 
     /// Re-read where `popup` actually is and store it. See
@@ -2782,13 +2803,22 @@ impl State {
     /// leaving changes every output's usable area, which is the constraint
     /// box itself). Non-reactive popups are left alone: the client did not
     /// ask to be re-placed, and re-placing one would move a menu out from
-    /// under the pointer.
+    /// under the pointer. So are those for which nothing is another than when they were placed:
+    /// a panel commits with each tick of its clock, and its client would paint a popup anew for
+    /// every configure.
     pub fn reconstrain_popups(&mut self, root: PopupRoot) {
         for popup in self.popup_chain(root) {
             if !self.wayland.popup_is_reactive(popup) {
                 continue;
             }
-            self.configure_popup_now(popup);
+            let within = self.popup_surroundings(popup);
+            let placed = self
+                .popups
+                .get(&popup)
+                .and_then(|entry| entry.placed_within);
+            if within.is_none() || within != placed {
+                self.configure_popup_now(popup);
+            }
             self.refresh_popup_geometry(popup);
         }
     }
@@ -3021,13 +3051,18 @@ impl State {
             if visible {
                 continue;
             }
-            // Shallow-first over the chain: the first call takes the whole
-            // subtree under it, and the rest are misses. Iterating the chain
-            // rather than dismissing only its head is what covers a root with
-            // more than one chain hanging off it.
-            for popup in self.popup_chain(root) {
-                self.popups_dismissed += self.wayland.dismiss_popup(popup);
-            }
+            self.dismiss_popups_of(root);
+        }
+    }
+
+    /// Close every popup under `root`, as for a click outside.
+    fn dismiss_popups_of(&mut self, root: PopupRoot) {
+        // Shallow-first over the chain: the first call takes the whole
+        // subtree under it, and the rest are misses. Iterating the chain
+        // rather than dismissing only its head is what covers a root with
+        // more than one chain hanging off it.
+        for popup in self.popup_chain(root) {
+            self.popups_dismissed += self.wayland.dismiss_popup(popup);
         }
     }
 
@@ -3293,6 +3328,12 @@ impl State {
             let home = self.home_of_layer(id);
             if home.is_some() {
                 self.layer_homes.remove(id);
+            }
+            // They were placed for the output that it leaves, and what they hang on is
+            // somewhere else now. While there is no output to go to, nobody could see them, and
+            // one with a grab would keep the keyboard.
+            if home.is_none() || home != self.layers.get(id).map(|entry| entry.output) {
+                self.dismiss_popups_of(PopupRoot::Layer(*id));
             }
             let survivor = home.or(hit).or_else(|| self.outputs.keys().min().copied());
             let Some(survivor) = survivor else {

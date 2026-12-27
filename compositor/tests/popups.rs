@@ -2773,3 +2773,59 @@ fn a_window_has_the_focus_back_after_a_press_on_the_edge_of_another() {
     a.detach();
     b.detach();
 }
+
+/// A panel's clock ticks, and its open popup is not placed anew for that: its client would paint
+/// it each time. Once there is less room it is.
+// Mutation checks: configure it whenever a layer surface commits; never.
+#[test]
+fn a_panels_reactive_popup_is_only_placed_anew_for_a_reason() {
+    let comp = Compositor::spawn();
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let spec = PopupSpec::new(64, 48).anchor_rect(200, 0, 20, 28);
+    panel.open_popup(spec.reactive(true));
+    comp.settle();
+    panel.pump();
+    let placed = panel.popup_configure_count();
+    for _ in 0..5 {
+        panel.commit();
+        comp.settle();
+    }
+    panel.pump();
+    assert_eq!(panel.popup_configure_count(), placed, "nothing has changed");
+    let _second = TestClient::map_layer_panel(&comp.socket, 28);
+    assert!(panel.wait_until(|it| it.popup_configure_count() > placed));
+}
+
+/// A reactive popup of a popup follows that where its client puts it.
+// Mutation check: take no notice of the parent.
+#[test]
+fn a_popup_is_placed_anew_after_the_one_it_hangs_on() {
+    let comp = Compositor::spawn();
+    let mut window = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
+    assert!(window.wait_until(|c| c.last_configure().is_some()));
+    let at = |x| {
+        PopupSpec::new(64, 48)
+            .anchor_rect(x, 100, 1, 1)
+            .reactive(true)
+    };
+    window.open_popup(at(100));
+    window.open_popup_from_popup(at(10));
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    comp.settle();
+    window.pump();
+    panel.commit();
+    comp.settle();
+    window.pump();
+    let placed = window.popup_configure_count(1);
+    panel.commit();
+    comp.settle();
+    window.pump();
+    assert_eq!(window.popup_configure_count(1), placed);
+    window.reposition_parent_popup(at(160), 1);
+    assert!(window.wait_until(|c| c.popup_repositioned() == Some(1)));
+    window.commit_parent_popup();
+    comp.settle();
+    panel.commit();
+    assert!(window.wait_until(|c| c.popup_configure_count(1) > placed));
+    window.detach();
+}
