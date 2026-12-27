@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::bus_link::{Bus, BusLink, Line, LinkEvent, Service};
 use crate::tray::SystemUpdate;
+use crate::tray_items::{Items, Order};
 
 const SERVICE: Service = Service {
     name: SYSTEM_BUS_NAME,
@@ -119,6 +120,8 @@ pub trait SystemCommands: Send + Sync {
     fn set(&self, setting: Setting, value: u32);
     /// [`SystemUpdate::Done`] tells of the end, with this `row`.
     fn run(&self, row: &str, task: Task);
+    /// For the icon of another program.
+    fn order(&self, name: &str, order: Order);
 }
 
 /// For a bar without devices.
@@ -127,6 +130,34 @@ pub struct NoSystem;
 impl SystemCommands for NoSystem {
     fn set(&self, _: Setting, _: u32) {}
     fn run(&self, _: &str, _: Task) {}
+    fn order(&self, _: &str, _: Order) {}
+}
+
+/// The devices, and the icons of other programs. Either may be missing.
+#[derive(Default)]
+pub struct Commands {
+    pub devices: Option<SystemClient>,
+    pub items: Option<Items>,
+}
+
+impl SystemCommands for Commands {
+    fn set(&self, setting: Setting, value: u32) {
+        if let Some(devices) = &self.devices {
+            devices.set(setting, value);
+        }
+    }
+
+    fn run(&self, row: &str, task: Task) {
+        if let Some(devices) = &self.devices {
+            devices.run(row, task);
+        }
+    }
+
+    fn order(&self, name: &str, order: Order) {
+        if let Some(items) = &self.items {
+            items.order(name, order);
+        }
+    }
 }
 
 /// See the module's own doc.
@@ -149,7 +180,7 @@ fn locked(settings: &Mutex<Settings>) -> MutexGuard<'_, Settings> {
     settings.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl SystemCommands for SystemClient {
+impl SystemClient {
     fn set(&self, setting: Setting, value: u32) {
         {
             let mut settings = locked(&self.settings);

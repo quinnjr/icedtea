@@ -22,7 +22,8 @@ use xkbcommon::xkb;
 use crate::panel::Msg;
 use crate::system_client::SystemCommands;
 use crate::tray::{Side, SystemUpdate, Target, Tray};
-use crate::tray_popup;
+use crate::tray_items::Order;
+use crate::tray_popup::{self, PopupMsg};
 use crate::tray_view::{self, TrayMsg};
 
 /// What the surface is told: by the bar, and by the user.
@@ -398,14 +399,37 @@ fn update_tray(m: &mut KeysModel, msg: TrayMsg) -> Cmd<KeysMsg> {
         TrayMsg::Clicked(_) if std::mem::take(&mut m.closes) => return Cmd::None,
         TrayMsg::Clicked(name) => {
             tray.focused = Some(name.clone());
+            let is_for_program = tray_view::is_for_program(&tray, &name);
             drop(tray);
+            if is_for_program {
+                m.commands.order(&name, Order::Activate(0, 0));
+                return Cmd::Quit;
+            }
             return m.open(name);
         }
+        TrayMsg::Middle(name) => {
+            m.commands.order(&name, Order::Secondary(0, 0));
+            return Cmd::None;
+        }
+        TrayMsg::Scroll(name, down) => {
+            m.commands.order(&name, Order::Scroll(down));
+            return Cmd::None;
+        }
         TrayMsg::Menu(name) => {
+            // Where it can be put is in the menu that its program has for it.
+            if tray.items.contains_key(&name) {
+                drop(tray);
+                return m.open(name);
+            }
             tray.chosen = Some(name);
             false
         }
         TrayMsg::MenuHere => {
+            let focused = tray.focused.clone().unwrap_or_default();
+            if tray.items.contains_key(&focused) {
+                drop(tray);
+                return m.open(focused);
+            }
             tray.chosen = tray.focused.clone();
             let side = tray.chosen.as_deref().and_then(|name| tray.side(name));
             return Cmd::FocusId(tray_view::move_id(side.unwrap_or(Side::Bar)).to_string());
@@ -436,8 +460,12 @@ fn update_tray(m: &mut KeysModel, msg: TrayMsg) -> Cmd<KeysMsg> {
             return Cmd::None;
         }
         TrayMsg::Popup(msg) => {
+            let is_pressed = matches!(msg, PopupMsg::Press(_));
             let focus = tray_popup::update(&mut tray, msg, &*m.commands);
             drop(tray);
+            if is_pressed {
+                return Cmd::Quit;
+            }
             return Cmd::Batch(vec![m.changed(), focus_on(focus)]);
         }
         // With a pointer the icons can be dragged here too.

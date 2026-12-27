@@ -3,12 +3,15 @@
 //!
 //! The views are for whoever holds the [`Tray`]: `wrap` makes its messages their own.
 
+use icedtea_registry_schema::tray::is_ours;
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
     BoxExt, ButtonExt, ImageExt, LabelExt, box_, button, button_from, image_named, label,
+    picture_sized,
 };
 use icedtea_ui::view::{Cmd, View};
 use icedtea_ui::widgets::Orientation;
+use icedtea_ui::widgets::picture::DecodedPicture;
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::layer::BTN_LEFT;
 use icedtea_ui::window::pointer::{BTN_MIDDLE, BTN_RIGHT};
@@ -41,6 +44,8 @@ pub const GROUP: &str = "tray";
 pub const ICON_WIDTH: i32 = 32;
 pub const ARROW_WIDTH: i32 = 24;
 const IMAGE: i32 = 16;
+/// For an output of scale 4.
+const LARGEST_IMAGE: u32 = 64;
 
 /// An icon behind the arrow is a square of this side, and there are so many in a row.
 const CELL: i32 = 40;
@@ -88,6 +93,9 @@ pub enum TrayMsg {
     Wheel(f64),
     /// The middle button on that.
     Mute,
+    /// The middle button on the icon of another program, and the wheel.
+    Middle(String),
+    Scroll(String, i32),
     /// In the pop-up of an icon.
     Popup(PopupMsg),
 }
@@ -106,11 +114,23 @@ fn word(name: &str) -> &str {
 }
 
 fn picture<Msg: Clone + 'static>(tray: &Tray, name: &str, icon: &Icon) -> View<Msg> {
-    if tray.has_images {
-        image_named(&icon.image).pixel_size(IMAGE)
-    } else {
-        label(word(name)).valign(Align::Center)
+    if is_ours(name) {
+        return if tray.has_images {
+            image_named(&icon.image).pixel_size(IMAGE)
+        } else {
+            label(word(name)).valign(Align::Center)
+        };
     }
+    if !icon.image.is_empty() {
+        return image_named(&icon.image).pixel_size(IMAGE);
+    }
+    let pixels = icon.pixels.clone();
+    if let Some(picture) = pixels.and_then(|it| DecodedPicture::from_pixels(it, LARGEST_IMAGE)) {
+        return picture_sized(&picture, IMAGE, IMAGE);
+    }
+    // Its initial, as on the cards of notifications.
+    let initial = icon.name.chars().next().unwrap_or('?');
+    label(&initial.to_uppercase().to_string()).valign(Align::Center)
 }
 
 /// An icon, that can be clicked, dragged, and dropped on.
@@ -131,7 +151,7 @@ fn icon_view<Msg: Clone + 'static>(
         }
     };
     let (pressed, released) = (own(), own());
-    let is_sound = name == "sound";
+    let (is_sound, is_own) = (name == "sound", is_ours(name));
     let mut view = button_from(picture(tray, name, icon))
         .key(name)
         .id(&format!("{ICON_ID}{name}"))
@@ -142,6 +162,7 @@ fn icon_view<Msg: Clone + 'static>(
         .on_pointer_down_with_button(move |_, _, button| match button {
             BTN_LEFT => wrap(TrayMsg::Pressed(pressed.clone())),
             BTN_MIDDLE if is_sound => wrap(TrayMsg::Mute),
+            BTN_MIDDLE if !is_own => wrap(TrayMsg::Middle(pressed.clone())),
             _ => wrap(TrayMsg::Left),
         })
         .on_pointer_up_with_button(move |_, _, button| match button {
@@ -155,6 +176,9 @@ fn icon_view<Msg: Clone + 'static>(
         .on_drag_end(move |_| wrap(TrayMsg::DragEnded));
     if is_sound {
         view = view.on_wheel(move |notches| wrap(TrayMsg::Wheel(notches)));
+    } else if !is_own {
+        let name = own();
+        view = view.on_wheel(move |up| wrap(TrayMsg::Scroll(name.clone(), -(up as i32))));
     }
     if tray.dragged.as_deref() == Some(name) {
         return view.class("dragged").cursor("grabbing");
@@ -303,6 +327,12 @@ pub fn move_id(side: Side) -> &'static str {
         Side::Bar => "tray_put_behind",
         Side::Behind => "tray_keep",
     }
+}
+
+/// Whether a click on this icon is for its program alone, and not for a pop-up.
+#[must_use]
+pub fn is_for_program(tray: &Tray, name: &str) -> bool {
+    tray.items.get(name).is_some_and(|item| !item.is_menu)
 }
 
 /// What a message of a drag comes to. Whether an icon is elsewhere now.

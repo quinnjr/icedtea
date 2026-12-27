@@ -1811,6 +1811,7 @@ name = "icedtea-shell"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
  "crossbeam-channel",
  "futures-util",
  "icedtea-bus",

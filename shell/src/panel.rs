@@ -37,8 +37,9 @@ use crate::switcher::{Switcher, name_of};
 use crate::system_client::{NoSystem, SystemCommands};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 use crate::tray::{Side, SystemUpdate, Target, Tray};
+use crate::tray_items::Order;
 use crate::tray_keys::{Keys, KeysMsg};
-use crate::tray_popup;
+use crate::tray_popup::{self, PopupMsg};
 use crate::tray_store::TrayStore;
 use crate::tray_view::{self, TrayMsg};
 
@@ -841,9 +842,25 @@ fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
             if open_in_tray(m) == Some(name.as_str()) {
                 return close_others(m, None);
             }
+            if tray_view::is_for_program(&m.tray.borrow(), &name) {
+                m.commands.order(&name, Order::Activate(0, 0));
+                return close_others(m, None);
+            }
             return show_in_tray(m, Opener::TrayIcon, &name);
         }
+        TrayMsg::Middle(name) => {
+            m.commands.order(&name, Order::Secondary(0, 0));
+            return Cmd::None;
+        }
+        TrayMsg::Scroll(name, down) => {
+            m.commands.order(&name, Order::Scroll(down));
+            return Cmd::None;
+        }
         TrayMsg::Menu(name) => {
+            // Where it can be put is in the menu that its program has for it.
+            if m.tray.borrow().items.contains_key(&name) {
+                return show_in_tray(m, Opener::TrayIcon, &name);
+            }
             let side = m.tray.borrow().side(&name);
             match side {
                 Some(Side::Bar) => return show_in_tray(m, Opener::TrayMenu, &name),
@@ -896,7 +913,11 @@ fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
             return Cmd::None;
         }
         TrayMsg::Popup(msg) => {
+            let is_pressed = matches!(msg, PopupMsg::Press(_));
             let focus = tray_popup::update(&mut m.tray.borrow_mut(), msg, &*m.commands);
+            if is_pressed {
+                return close_popover(m);
+            }
             return both(sync_tray(m), focus_on(focus));
         }
         msg => tray_view::drag(&mut m.tray.borrow_mut(), msg),

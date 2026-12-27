@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use icedtea_contract::Pixels;
 use icedtea_contract::system::{
     AudioDevice, AudioState, BluetoothState, BrightnessState, Charge, ConnectionKind, Link,
     NetworkState, PairingRequest, PowerState, Reach,
@@ -13,6 +14,7 @@ use icedtea_contract::system::{
 use icedtea_registry_schema::tray::Places;
 
 use crate::system_client::{Outcome, Setting};
+use crate::tray_items::{Item, ItemUpdate};
 use crate::tray_popup::Open;
 
 /// What the system daemon says, each at a time.
@@ -31,6 +33,8 @@ pub enum SystemUpdate {
     Done(String, Outcome),
     /// A device that is being paired asks something.
     Question(PairingRequest),
+    /// Of the icons of other programs.
+    Item(ItemUpdate),
 }
 
 /// What is known of the devices.
@@ -111,6 +115,8 @@ pub struct Icon {
     pub image: String,
     /// Its tooltip and accessible name.
     pub name: String,
+    /// Shown where there is no `image`.
+    pub pixels: Option<Pixels>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +125,8 @@ pub struct Tray {
     pub system: System,
     /// Those that there are now.
     icons: BTreeMap<String, Icon>,
+    /// Those of other programs, also what is not shown now.
+    pub items: BTreeMap<String, Item>,
     /// The one that is dragged.
     pub dragged: Option<String>,
     /// Where that would go now.
@@ -142,6 +150,7 @@ impl Default for Tray {
             places: Places::default(),
             system: System::default(),
             icons: BTreeMap::new(),
+            items: BTreeMap::new(),
             dragged: None,
             over: None,
             chosen: None,
@@ -162,6 +171,7 @@ impl Tray {
             places: self.places.clone(),
             system: self.system.clone(),
             icons: self.icons.clone(),
+            items: self.items.clone(),
             has_images: self.has_images,
             wishes: self.wishes.clone(),
             busy: self.busy.clone(),
@@ -212,12 +222,45 @@ impl Tray {
                 self.busy.remove(&row);
                 |_| false
             }
+            SystemUpdate::Item(update) => {
+                self.item(update);
+                |_| false
+            }
             SystemUpdate::Question(_) => |_| false,
         };
         self.wishes
             .retain(|setting, wish| !(wish.is_done && is_of(*setting)));
         self.look();
         self.forget_what_went();
+    }
+
+    fn item(&mut self, update: ItemUpdate) {
+        match update {
+            ItemUpdate::Is(name, item) => {
+                if item.is_passive {
+                    self.icons.remove(&name);
+                } else {
+                    let icon = Icon {
+                        image: item.icon.clone(),
+                        name: item.name.clone(),
+                        pixels: item.pixels.clone(),
+                    };
+                    self.icons.insert(name.clone(), icon);
+                }
+                self.items.insert(name, item);
+            }
+            ItemUpdate::Went(name) => {
+                self.icons.remove(&name);
+                self.items.remove(&name);
+            }
+            ItemUpdate::Gone => {
+                for name in std::mem::take(&mut self.items).keys() {
+                    self.icons.remove(name);
+                }
+            }
+            // It is for the pop-up that asked.
+            ItemUpdate::Menu(..) => {}
+        }
     }
 
     /// The value as it is, or as it will be.
@@ -392,6 +435,7 @@ fn icon(image: impl Into<String>, name: impl Into<String>) -> Option<Icon> {
     Some(Icon {
         image: image.into(),
         name: name.into(),
+        pixels: None,
     })
 }
 

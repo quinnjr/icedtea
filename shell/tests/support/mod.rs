@@ -30,6 +30,7 @@ use icedtea_shell::compositor_client::CompositorCommands;
 use icedtea_shell::panel::{self, Msg, PanelModel};
 use icedtea_shell::style;
 use icedtea_shell::system_client::{Setting, SystemCommands, Task};
+use icedtea_shell::tray_items::Order;
 use icedtea_ui::gallery::Theme;
 use icedtea_ui::icons::desktop::AppIcons;
 use icedtea_ui::icons::helper::{Helper, install};
@@ -136,6 +137,13 @@ impl SystemCommands for MockSystem {
             .lock()
             .expect("lock")
             .push(format!("[{row}] {task:?}"));
+    }
+
+    fn order(&self, name: &str, order: Order) {
+        self.0
+            .lock()
+            .expect("lock")
+            .push(format!("{name} {order:?}"));
     }
 }
 

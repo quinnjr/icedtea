@@ -6,6 +6,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use icedtea_contract::Pixels;
 use icedtea_contract::system::{
     AudioDevice, AudioState, AudioStream, BluetoothDevice, BluetoothState, BrightnessState, Charge,
     Connection, ConnectionKind, Link, NetworkState, PairingKind, PairingRequest, Peripheral,
@@ -14,8 +15,9 @@ use icedtea_contract::system::{
 use icedtea_harness::VirtualKeyboardClient;
 use icedtea_shell::panel::Msg;
 use icedtea_shell::tray::SystemUpdate;
+use icedtea_shell::tray_items::{Entry, EntryKind, Item, ItemUpdate};
 use icedtea_ui::gallery::Theme;
-use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE};
+use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use support::Panel;
 
 const KEY_ENTER: u32 = 28;
@@ -232,6 +234,78 @@ fn a_network_is_joined_with_its_password() {
     tell(&panel, SystemUpdate::Done(row, wrong));
     wait_there(&panel, "tray_problem");
     wait_there(&panel, "tray_passphrase");
+}
+
+/// The icon of another program is behind the arrow at first, and is put where the user wants it. A
+/// click is for its program, and the right button has its menu, whose entries are pressed once.
+// Mutation checks: open a pop-up by a click; keep it after an entry; ask for the menu twice.
+#[test]
+fn an_icon_of_another_program_has_its_menu() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    seed(&panel);
+    told(&panel);
+    let item = |is_menu| Item {
+        name: "Mail".into(),
+        icon: String::new(),
+        pixels: Pixels::new(1, 1, vec![200; 4]),
+        is_passive: false,
+        is_menu,
+        has_menu: true,
+    };
+    let is = |is_menu| SystemUpdate::Item(ItemUpdate::Is("app:mail".into(), item(is_menu)));
+    tell(&panel, is(false));
+    let more = panel.point("tray_more");
+    panel.click(more.0, more.1);
+    wait_there(&panel, "tray_icon_app:mail");
+    let (x, y) = panel.popup_point("tray_icon_app:mail");
+    panel.click_button(x, y, BTN_RIGHT);
+    wait_told(&panel, &["app:mail OpenMenu"]);
+    wait_there(&panel, "tray_first");
+    let (x, y) = panel.popup_point("tray_first");
+    panel.click(x, y);
+    panel.wait_for("alloc tray_icon_app:mail ");
+    panel.wait_until(|_| panel.popup_report().is_empty(), "it is in the bar");
+
+    let (x, y) = panel.point("tray_icon_app:mail");
+    panel.click(x, y);
+    wait_told(&panel, &["app:mail Activate(0, 0)"]);
+    panel.click_button(x, y, BTN_MIDDLE);
+    wait_told(&panel, &["app:mail Secondary(0, 0)"]);
+    panel.wheel(x, y);
+    wait_told(&panel, &["app:mail Scroll(1)"]);
+    assert!(panel.popup_report().is_empty());
+
+    // This one says that it is all menu.
+    tell(&panel, is(true));
+    std::thread::sleep(Duration::from_millis(300));
+    panel.click(x, y);
+    wait_told(&panel, &["app:mail OpenMenu"]);
+    let entry = |id, label: &str, kind| Entry {
+        id,
+        label: label.into(),
+        is_enabled: true,
+        kind,
+    };
+    let below = vec![entry(3, "Below", EntryKind::Plain)];
+    let menu = vec![
+        entry(1, "Open", EntryKind::Plain),
+        entry(2, "More", EntryKind::Menu(below)),
+    ];
+    let menu = ItemUpdate::Menu("app:mail".into(), menu);
+    tell(&panel, SystemUpdate::Item(menu));
+    wait_there(&panel, "tray_entry_2");
+    let (x, y) = panel.popup_point("tray_entry_2");
+    panel.click(x, y);
+    wait_there(&panel, "tray_entry_3");
+    assert!(told(&panel).is_empty(), "that only unfolds it");
+    let (x, y) = panel.popup_point("tray_entry_3");
+    panel.click(x, y);
+    wait_told(&panel, &["app:mail Press(3)"]);
+    panel.wait_until(|_| panel.popup_report().is_empty(), "it closes");
+    tell(
+        &panel,
+        SystemUpdate::Item(ItemUpdate::Went("app:mail".into())),
+    );
 }
 
 /// For pictures to look at, with `ICEDTEA_SHOTS`.

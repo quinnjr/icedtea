@@ -4,6 +4,8 @@
 //! while it is open. Each part of it has a height, so that the pop-up can be as high as they are
 //! together ([`size`]).
 
+use std::collections::BTreeSet;
+
 use icedtea_contract::system::{
     BluetoothDevice, Charge, Connection, ConnectionKind, Link, PairingKind, PairingRequest,
     PeripheralKind, PowerState, Reach, SystemError, WifiNetwork, WifiSecurity,
@@ -19,8 +21,9 @@ use icedtea_ui::widgets::{Orientation, Policy};
 
 use crate::panel::clamp_label;
 use crate::system_client::{Secret, Setting, SystemCommands, Task};
-use crate::tray::{System, SystemUpdate, Tray, signal_image, sound_image};
-use crate::tray_view::{TrayMsg, Wrap};
+use crate::tray::{Side, System, SystemUpdate, Tray, signal_image, sound_image};
+use crate::tray_items::{Entry, EntryKind, ItemUpdate, Order};
+use crate::tray_view::{PUT_BEHIND, TrayMsg, Wrap};
 
 /// How wide each is, and what is around its parts: the padding and the border.
 const WIDTH: i32 = 348;
@@ -29,6 +32,8 @@ const INNER: i32 = WIDTH - 2 * AROUND;
 /// The highest. What is more is scrolled to.
 const MOST: i32 = 560;
 const ROW: i32 = 44;
+/// An entry of a menu.
+const ENTRY: i32 = 32;
 
 /// How many percent a notch of the wheel is.
 const WHEEL: f64 = 5.0;
@@ -59,6 +64,9 @@ pub struct Open {
     problem: Option<(String, &'static str)>,
     question: Option<PairingRequest>,
     code: String,
+    /// The menu of another program's icon, once it has said it, and which of its menus are unfolded.
+    menu: Option<Vec<Entry>>,
+    menus: BTreeSet<i32>,
 }
 
 /// What is done in one.
@@ -75,6 +83,10 @@ pub enum PopupMsg {
     Code(String),
     /// The answer to the question.
     Answer(bool),
+    /// This menu in a menu.
+    Menu(i32),
+    /// This entry of the menu: that closes it.
+    Press(i32),
 }
 
 /// The pop-up of this icon is the one that is open now, or none is. Whatever went with the last
@@ -95,6 +107,7 @@ pub fn show(tray: &mut Tray, name: Option<&str>, commands: &dyn SystemCommands) 
     match name {
         Some("network") if tray.is_on(Setting::Wifi) => commands.run("", Task::Scan),
         Some("bluetooth") if tray.is_on(Setting::Bluetooth) => commands.set(Setting::Search, 1),
+        Some(name) if tray.items.contains_key(name) => commands.order(name, Order::OpenMenu),
         _ => {}
     }
 }
@@ -121,6 +134,11 @@ pub fn news(
                 tray.open.code = String::new();
             } else {
                 commands.run("", Task::Answer(question.id, false, String::new()));
+            }
+        }
+        SystemUpdate::Item(ItemUpdate::Menu(name, menu)) => {
+            if tray.open.name.as_ref() == Some(name) {
+                tray.open.menu = Some(menu.clone());
             }
         }
         SystemUpdate::Done(row, outcome) => {
@@ -252,6 +270,16 @@ pub fn update(
             let code = std::mem::take(&mut tray.open.code);
             commands.run("", Task::Answer(question.id, yes, code));
         }
+        PopupMsg::Menu(id) => {
+            if !tray.open.menus.remove(&id) {
+                tray.open.menus.insert(id);
+            }
+        }
+        PopupMsg::Press(id) => {
+            if let Some(name) = &tray.open.name {
+                commands.order(name, Order::Press(id));
+            }
+        }
     }
     None
 }
@@ -338,7 +366,7 @@ fn parts<Msg: Clone + 'static>(tray: &Tray, name: &str, wrap: Wrap<Msg>) -> Vec<
         "sound" => parts.sound(),
         "battery" => parts.battery(),
         "bluetooth" => parts.bluetooth(),
-        _ => {}
+        _ => parts.other(name),
     }
     parts.parts
 }
@@ -473,6 +501,76 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             button.class("active")
         } else {
             button
+        }
+    }
+
+    /// The menu of another program's icon, below where it can be put.
+    fn other(&mut self, name: &str) {
+        let title = self.tray.icon(name).map_or("", |icon| icon.name.as_str());
+        let title = label(&clamp_label(title)).ellipsize(Ellipsize::End);
+        self.add(title.class("dim").xalign(0.0), 28);
+        let (words, to) = match self.tray.side(name) {
+            Some(Side::Behind) => ("Keep in the bar", Side::Bar),
+            _ => (PUT_BEHIND, Side::Behind),
+        };
+        let words = label(words).xalign(0.0).hexpand(true);
+        let put = button_from(words)
+            .id(FIRST)
+            .class("tray-row")
+            .on_click((self.wrap)(TrayMsg::Move(name.to_string(), to)));
+        self.add(put, ENTRY);
+        let has_menu = self.tray.items.get(name).is_some_and(|item| item.has_menu);
+        match &self.tray.open.menu {
+            Some(entries) if !entries.is_empty() => {
+                self.line();
+                self.entries(entries, 0);
+            }
+            None if has_menu => self.sentence("One moment…"),
+            _ => {}
+        }
+    }
+
+    fn entries(&mut self, entries: &[Entry], level: i32) {
+        for entry in entries {
+            let is_unfolded = self.tray.open.menus.contains(&entry.id);
+            let text = label(&entry.label).ellipsize(Ellipsize::End);
+            let text = text.xalign(0.0).hexpand(true);
+            let (mark, does) = match &entry.kind {
+                EntryKind::Line => {
+                    self.line();
+                    continue;
+                }
+                EntryKind::Plain => (None, PopupMsg::Press(entry.id)),
+                EntryKind::Check(is_on) => (
+                    is_on.then_some("object-select-symbolic"),
+                    PopupMsg::Press(entry.id),
+                ),
+                EntryKind::Menu(_) if is_unfolded => {
+                    (Some("pan-up-symbolic"), PopupMsg::Menu(entry.id))
+                }
+                EntryKind::Menu(_) => (Some("pan-down-symbolic"), PopupMsg::Menu(entry.id)),
+            };
+            let mark = mark.map(|name| self.image(name));
+            let content = row(std::iter::once(text).chain(mark)).margin(0, 0, 0, level * 16);
+            let mut button = button_from(content)
+                .key(format!("entry {level} {}", self.rows))
+                .id(&format!("tray_entry_{}", entry.id))
+                .class("tray-row");
+            self.rows += 1;
+            if matches!(entry.kind, EntryKind::Check(true)) {
+                button = button.accessible_name(&format!("{}, on", entry.label));
+            }
+            let button = if entry.is_enabled {
+                button.on_click(self.msg(does))
+            } else {
+                button.sensitive(false)
+            };
+            self.add(button, ENTRY);
+            if let EntryKind::Menu(below) = &entry.kind
+                && is_unfolded
+            {
+                self.entries(below, level + 1);
+            }
         }
     }
 
@@ -1002,6 +1100,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("[{row}] {task:?} {secret}").trim().to_string());
+        }
+
+        fn order(&self, name: &str, order: Order) {
+            self.0.lock().unwrap().push(format!("{name} {order:?}"));
         }
     }
 

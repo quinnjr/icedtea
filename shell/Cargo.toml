@@ -16,6 +16,7 @@ xkbcommon.workspace = true
 zbus.workspace = true
 zeroize = "1.9.2"
 async-channel = "2"
+async-io = "2.7"
 crossbeam-channel.workspace = true
 futures-util = "0.3"
 serde.workspace = true
