@@ -586,10 +586,13 @@ fn clicks_minimize_and_bring_up(mut it: Desktop, _keyboard: VirtualKeyboardClien
         // The shell hears of it a little later, and nothing else happens.
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(windows(it), are, "{case}");
-        second.pump();
-        it.window.pump();
-        let have = [&it.window, &second].map(TestClient::toplevel_has_keyboard);
-        assert_eq!(have, [are.contains("a*"), are.contains("b*")], "{case}");
+        let wanted = [are.contains("a*"), are.contains("b*")];
+        // Later than the windows are so, if a menu had the keyboard.
+        it.wait(&format!("{case}: the keyboard"), |it| {
+            second.pump();
+            it.window.pump();
+            [&it.window, &second].map(TestClient::toplevel_has_keyboard) == wanted
+        });
     };
     expect(&mut it, "a b*", "at first");
     it.click(LEFT, button(b));
