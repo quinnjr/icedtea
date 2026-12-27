@@ -71,6 +71,13 @@ picture { min-width: 60px; min-height: 50px; }
 /// A pointer on a row changes more than how that is painted.
 const WIDE_HOVER: &str = ".row:hover label { font-weight: bold; }";
 
+/// Something is drawn far from its button, and takes its time to come and go. The sheets have
+/// shadows for a button, which this goes before.
+const FAR_HOVER: &str = "\
+button.focusable.focusable { transition: box-shadow 200ms linear; }
+button.focusable.focusable:hover { box-shadow: 0 0 0 80px alpha(#0c8, .5); }
+";
+
 const CLASSES: [&str; 12] = [
     "wide", "first", "moved", "faint", "soft", "on", "beat", "card", "ring", "big", "glow", "halo",
 ];
@@ -144,6 +151,8 @@ struct Model {
     popups: Vec<PopupKey>,
     /// Which of the two pages it has.
     has_others: bool,
+    /// That is not in a scroller.
+    is_plain: bool,
 }
 
 fn words(count: usize) -> String {
@@ -203,8 +212,13 @@ fn view(model: &Model) -> View<Msg> {
             ],
         )
     };
-    let scroller = scrolled_window(main).hexpand(true).vexpand(true);
-    box_(Orientation::Horizontal, [side, scroller]).spacing(4)
+    // A scroller has all painted once more after each layout.
+    let main = if model.is_plain {
+        main
+    } else {
+        scrolled_window(main).vexpand(true)
+    };
+    box_(Orientation::Horizontal, [side, main.hexpand(true)]).spacing(4)
 }
 
 /// The widgets that are not on the first page.
@@ -368,13 +382,23 @@ fn point(random: &mut Random, steps: &mut Vec<ScriptStep<Msg>>, at: &mut (f64, f
         time_ms: 0,
     }));
     steps.push(ScriptStep::Advance(Duration::from_millis(time)));
-    if random.once_in(6) {
-        let row = random.below(4);
-        steps.push(ScriptStep::Message(match random.below(3) {
-            0 => Msg::AddRow(row),
-            1 => Msg::RemoveRow(row),
-            _ => Msg::Text(random.below(14)),
-        }));
+    if random.once_in(4) {
+        let text = Msg::Text(random.below(14));
+        let message = if random.once_in(2) {
+            // What it was on goes back, and nothing else is under it wherever that is then.
+            steps.push(ScriptStep::Advance(Duration::from_millis(200)));
+            steps.push(ScriptStep::Event(InputEvent::PointerLeave));
+            steps.push(ScriptStep::Advance(Duration::from_millis(10)));
+            text
+        } else {
+            let row = random.below(4);
+            match random.below(3) {
+                0 => Msg::AddRow(row),
+                1 => Msg::RemoveRow(row),
+                _ => text,
+            }
+        };
+        steps.push(ScriptStep::Message(message));
         for time in [random.one_of(&[0, 40]), 40, 40, 200] {
             steps.push(ScriptStep::Advance(Duration::from_millis(time)));
         }
@@ -552,7 +576,11 @@ fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize)
         println!("{index} {step:?}");
     }
 
-    let hover = if seed % 4 < 2 { "" } else { WIDE_HOVER };
+    let hover = match seed % 4 {
+        0 => "",
+        1 => FAR_HOVER,
+        _ => WIDE_HOVER,
+    };
     let sheet = |theme: &str| {
         let css = format!("{theme}\n{EXTRA}\n{hover}");
         Rc::new(CompiledSheet::compile(&css))
@@ -563,6 +591,7 @@ fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize)
         rows: (100..109).collect(),
         text: 5,
         has_others: seed.is_multiple_of(2),
+        is_plain: seed % 4 == 1,
         ..Model::default()
     };
     let mut app = App::new(model, update, view)
