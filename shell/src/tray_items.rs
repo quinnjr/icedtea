@@ -16,7 +16,7 @@
 //! Every program of the user can do this, so what comes is held to the limits below. A path or a
 //! directory that one names is not read, and a picture is scaled down before anyone sees it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::pin;
@@ -40,6 +40,8 @@ const ITEM: &str = "org.kde.StatusNotifierItem";
 const ITEM_PATH: &str = "/StatusNotifierItem";
 const MENU: &str = "com.canonical.dbusmenu";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// What the ids of all icons of Chromium begin with.
+const CHROMIUM: &str = "chrome_status_icon";
 /// What the name of an icon of another program begins with.
 const APP: &str = "app:";
 
@@ -56,10 +58,17 @@ const TEXT: usize = 256;
 /// The most entries of a menu, and the most levels.
 const MOST_ENTRIES: usize = 200;
 const LEVELS: usize = 4;
+/// The largest answers that are looked into, in bytes: an icon in each size there is, and a menu.
+const LARGEST_ITEM: usize = 8 << 20;
+const LARGEST_MENU: usize = 1 << 20;
 /// How long a program has to answer.
 const ANSWER: Duration = Duration::from_secs(2);
 /// What comes within this is read once.
 const PAUSE: Duration = Duration::from_millis(100);
+/// One that did not say what it is gets asked again so many times, after pauses that double from
+/// this one on, and after that only when it says that something is new.
+const TRIES: u32 = 7;
+const AGAIN: Duration = Duration::from_secs(1);
 /// Orders that wait for their turn. More are dropped.
 const MOST_ORDERS: usize = 64;
 
@@ -71,6 +80,9 @@ pub enum ItemUpdate {
     Went(String),
     /// The menu of this one, which was asked for. Without entries it has none, or does not say.
     Menu(String, Vec<Entry>),
+    /// What came of a click ([`Order::Activate`]). Without the second its program refused it: some
+    /// have nothing but a menu, and don't say so before.
+    Activated(String, bool),
     /// None of them is there any more.
     Gone,
 }
@@ -120,6 +132,8 @@ pub enum Order {
     Scroll(i32),
     /// Its menu is to be shown: [`ItemUpdate::Menu`] is the answer.
     OpenMenu,
+    /// This menu in it was unfolded. The answer is the same.
+    Unfold(i32),
     /// This entry of it was pressed.
     Press(i32),
 }
@@ -272,7 +286,40 @@ struct Host<'a> {
     next: u64,
     /// To see whether it has an icon by the name that an item says. There from the first one on.
     theme: Option<IconTheme>,
+    /// The connections that had too many, which was said once for each.
+    refused: BTreeSet<String>,
     tell: &'a dyn Fn(ItemUpdate) -> bool,
+}
+
+/// Have the watcher's name, once whoever has it now has let go of it. It is then ours until we
+/// leave. Without it nobody gives orders any more.
+async fn own_name(conn: &Connection, orders: &Receiver<(String, Order)>) -> zbus::Result<bool> {
+    let bus = zbus::fdo::DBusProxy::new(conn).await?;
+    let mut acquired = bus.receive_name_acquired().await?;
+    // The bus has us wait for our turn.
+    let flags = zbus::fdo::RequestNameFlags::empty();
+    let reply = conn.request_name_with_flags(WATCHER, flags).await?;
+    if reply != zbus::fdo::RequestNameReply::InQueue {
+        return Ok(true);
+    }
+    tracing::warn!("another program shows the icons of other programs");
+    let mut lost = pin!(conn.closed());
+    loop {
+        let (name, order) = (pin!(acquired.next()), pin!(orders.recv()));
+        match select(select(name, order), &mut lost).await {
+            Either::Left((Either::Left((Some(name), _)), _)) => {
+                if name.args().is_ok_and(|args| args.name == WATCHER) {
+                    return Ok(true);
+                }
+            }
+            // There is no icon that it could be for.
+            Either::Left((Either::Right((Ok(_), _)), _)) => {}
+            Either::Left((Either::Right((Err(_), _)), _)) => return Ok(false),
+            Either::Left((Either::Left((None, _)), _)) | Either::Right(_) => {
+                return Err(zbus::Error::Failure("the connection ended".into()));
+            }
+        }
+    }
 }
 
 async fn host(
@@ -289,8 +336,11 @@ async fn host(
         came,
         items: Vec::new(),
     };
-    let builder = builder.serve_at(WATCHER_PATH, watcher).name(WATCHER);
+    let builder = builder.serve_at(WATCHER_PATH, watcher);
     let conn = icedtea_bus::build(builder.method_timeout(ANSWER)).await?;
+    if !own_name(&conn, orders).await? {
+        return Ok(());
+    }
     let emitter = SignalEmitter::new(&conn, WATCHER_PATH)?;
     Watcher::status_notifier_host_registered(&emitter).await?;
     let mut host = Host {
@@ -298,6 +348,7 @@ async fn host(
         items: BTreeMap::new(),
         next: 0,
         theme: None,
+        refused: BTreeSet::new(),
         tell,
     };
     let mut work: FuturesUnordered<LocalBoxFuture<'_, Event>> = FuturesUnordered::new();
@@ -382,7 +433,10 @@ impl Host<'_> {
         let begin = begin(sender, service)?;
         let of_one = |it: &&Followed| it.address.owner == sender;
         if self.items.len() >= MOST || self.items.values().filter(of_one).count() >= MOST_OF_ONE {
-            tracing::warn!("there are too many icons of other programs");
+            // Said once for each, and not for all that ever come.
+            if self.refused.len() < MOST && self.refused.insert(sender.to_string()) {
+                tracing::warn!("there are too many icons of other programs");
+            }
             return None;
         }
         let address = Address {
@@ -543,6 +597,10 @@ struct Following {
     address: Address,
     news: MessageStream,
     ends: MessageStream,
+    /// The file name of its program, or nothing.
+    program: String,
+    /// How many times in a row it did not say what it is.
+    failed: u32,
 }
 
 /// What an item said.
@@ -557,12 +615,7 @@ async fn begin_following(number: u64, conn: Connection, begin: Begin) -> Event {
     let started = within(ANSWER * 2, subscribe(conn, begin)).await;
     match started {
         Some(Ok(mut following)) => {
-            let reading = read(&following.conn, &following.address);
-            let (read, _) = while_heard(&mut following.news, reading).await;
-            if read.is_none() {
-                // Without an answer there is nothing to show.
-                return Event::Ended(number);
-            }
+            let (read, _) = following.read().await;
             Event::Read(number, Box::new(following), read)
         }
         Some(Err(err)) => {
@@ -595,6 +648,8 @@ async fn subscribe(conn: Connection, begin: Begin) -> zbus::Result<Following> {
     let ends = MessageStream::for_match_rule(ends, &conn, NonZeroUsize::new(2)).await?;
     // It may have gone before that was heard.
     bus.get_name_owner(owner.as_str().try_into()?).await?;
+    let process = bus.get_connection_unix_process_id(owner.as_str().try_into()?);
+    let program = process.await.map(program_of).unwrap_or_default();
     let path = begin.path;
     let address = Address { owner, path };
     Ok(Following {
@@ -602,15 +657,54 @@ async fn subscribe(conn: Connection, begin: Begin) -> zbus::Result<Following> {
         address,
         news,
         ends,
+        program,
+        failed: 0,
     })
 }
 
-/// Wait for news of the item, and read it.
+/// The file name of the program that this process runs. It is not known of every one.
+fn program_of(process: u32) -> String {
+    let file = std::fs::read_link(format!("/proc/{process}/exe")).unwrap_or_default();
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    // It was updated since.
+    one_line(name.strip_suffix(" (deleted)").unwrap_or(&name))
+}
+
+impl Following {
+    /// What it says that it is, and whether it had news meanwhile.
+    async fn read(&mut self) -> (Option<Read>, bool) {
+        let reading = read(&self.conn, &self.address, &self.program);
+        let (read, has_news) = while_heard(&mut self.news, reading).await;
+        self.failed = match read {
+            Some(_) => 0,
+            None => self.failed.saturating_add(1),
+        };
+        (read, has_news)
+    }
+}
+
+/// Until one that failed so many times is asked again.
+fn pause(failed: u32) -> Option<Duration> {
+    let doubled = failed.checked_sub(1).filter(|before| *before < TRIES)?;
+    Some(AGAIN * 2u32.pow(doubled))
+}
+
+/// Wait for news of the item, or until it is asked again, and read it.
 async fn go_on(number: u64, mut following: Box<Following>) -> Event {
     let is_news = {
         let news = pin!(following.news.next());
         let ends = pin!(following.ends.next());
-        matches!(select(news, ends).await, Either::Left((Some(_), _)))
+        let again = pin!(async {
+            match pause(following.failed) {
+                Some(pause) => drop(Timer::after(pause).await),
+                None => std::future::pending().await,
+            }
+        });
+        match select(select(news, again), ends).await {
+            Either::Left((Either::Left((news, _)), _)) => news.is_some(),
+            Either::Left((Either::Right(_), _)) => true,
+            Either::Right(_) => false,
+        }
     };
     if !is_news {
         return Event::Ended(number);
@@ -621,8 +715,7 @@ async fn go_on(number: u64, mut following: Box<Following>) -> Event {
     let mut read = None;
     // What came while it was read may be missing. Once more, and then it has to wait its turn.
     for _ in 0..2 {
-        let reading = self::read(&following.conn, &following.address);
-        let (done, is_old) = while_heard(&mut following.news, reading).await;
+        let (done, is_old) = following.read().await;
         read = done;
         if !is_old {
             break;
@@ -648,12 +741,20 @@ async fn while_heard<T>(news: &mut MessageStream, work: impl Future<Output = T>)
 
 type Properties = HashMap<String, OwnedVariant>;
 
-async fn read(conn: &Connection, address: &Address) -> Option<Read> {
+async fn read(conn: &Connection, address: &Address, program: &str) -> Option<Read> {
     let owner = address.owner.as_str();
     let object = Object(conn, owner, &address.path, PROPERTIES);
     let answer = object.call("GetAll", &(ITEM,)).await?;
+    if answer.body().len() > LARGEST_ITEM {
+        return None;
+    }
     let properties: Properties = answer.body().deserialize().ok()?;
-    Some(item(&properties, &address.owner))
+    let mut read = item(&properties, &address.owner);
+    // Chromium, and so each program made with it, counts these up from its start on.
+    if read.id.starts_with(CHROMIUM) {
+        read.id = format!("{CHROMIUM} {program}");
+    }
+    Some(read)
 }
 
 /// The item that these are the properties of.
@@ -764,11 +865,7 @@ fn picture(value: &Variant<'_>) -> Option<Pixels> {
         }
     }
     let (width, height, bytes) = best?;
-    let byte = |value: &Variant<'_>| match value {
-        Variant::U8(byte) => *byte,
-        _ => 0,
-    };
-    let argb: Vec<u8> = bytes.inner().iter().map(byte).collect();
+    let argb = Vec::<u8>::try_from(bytes.try_clone().ok()?).ok()?;
     let rgba = argb
         .as_chunks::<4>()
         .0
@@ -788,13 +885,22 @@ async fn carry_out(
     let owner = address.owner.as_str();
     let item = Object(&conn, owner, &address.path, ITEM);
     let menu = menu.as_deref().map(|path| Object(&conn, owner, path, MENU));
+    let unfolded = match order {
+        Order::Unfold(id) => id,
+        _ => 0,
+    };
     match (order, menu) {
-        (Order::Activate(x, y), _) => item.have("Activate", &(x, y)).await,
+        (Order::Activate(x, y), _) => {
+            let is_refused = item.refuses("Activate", &(x, y)).await;
+            return Event::Done(Some(ItemUpdate::Activated(name, !is_refused)));
+        }
         (Order::Secondary(x, y), _) => item.have("SecondaryActivate", &(x, y)).await,
         (Order::Scroll(by), _) => item.have("Scroll", &(by, "vertical")).await,
-        (Order::OpenMenu, menu) => {
+        (Order::OpenMenu | Order::Unfold(_), menu) => {
             let entries = match menu {
-                Some(menu) => within(ANSWER * 2, read_menu(&menu)).await.flatten(),
+                Some(menu) => within(ANSWER * 2, read_menu(&menu, unfolded))
+                    .await
+                    .flatten(),
                 None => None,
             };
             return Event::Done(Some(ItemUpdate::Menu(name, entries.unwrap_or_default())));
@@ -814,13 +920,29 @@ async fn carry_out(
 struct Object<'a>(&'a Connection, &'a str, &'a str, &'static str);
 
 impl Object<'_> {
-    async fn call<A>(&self, member: &str, args: &A) -> Option<zbus::Message>
+    async fn ask<A>(&self, member: &str, args: &A) -> Option<zbus::Result<zbus::Message>>
     where
         A: serde::Serialize + zbus::zvariant::DynamicType,
     {
         let Object(conn, owner, path, iface) = self;
         let answer = conn.call_method(Some(*owner), *path, Some(*iface), member, args);
-        within(ANSWER, answer).await?.ok()
+        within(ANSWER, answer).await
+    }
+
+    async fn call<A>(&self, member: &str, args: &A) -> Option<zbus::Message>
+    where
+        A: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        self.ask(member, args).await?.ok()
+    }
+
+    /// Whether it answers that it can't. One that says nothing may be doing it.
+    async fn refuses<A>(&self, member: &str, args: &A) -> bool
+    where
+        A: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        let answer = self.ask(member, args).await;
+        matches!(answer, Some(Err(err)) if icedtea_bus::answered(&err).is_some())
     }
 
     /// Have it do something. It is no matter if it can't.
@@ -832,9 +954,10 @@ impl Object<'_> {
     }
 }
 
-async fn read_menu(menu: &Object<'_>) -> Option<Vec<Entry>> {
+/// The whole menu, as this menu in it is unfolded: the menu itself is 0.
+async fn read_menu(menu: &Object<'_>, unfolded: i32) -> Option<Vec<Entry>> {
     // Some only make it now.
-    menu.have("AboutToShow", &(0i32,)).await;
+    menu.have("AboutToShow", &(unfolded,)).await;
     let wanted = [
         "type",
         "label",
@@ -847,6 +970,9 @@ async fn read_menu(menu: &Object<'_>) -> Option<Vec<Entry>> {
     let args = (0i32, LEVELS as i32, &wanted[..]);
     let answer = menu.call("GetLayout", &args).await?;
     let body = answer.body();
+    if body.len() > LARGEST_MENU {
+        return None;
+    }
     let (_, root): (u32, Node<'_>) = body.deserialize().ok()?;
     let mut left = MOST_ENTRIES;
     Some(entries(&root.2, LEVELS, &mut left))

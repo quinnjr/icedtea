@@ -5,6 +5,7 @@
 mod private_bus;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,14 +23,19 @@ struct Icon {
     title: Arc<Mutex<String>>,
     pictures: Pictures,
     heard: std::sync::mpsc::Sender<String>,
-    /// It never says what it is.
-    hangs: bool,
+    /// It does not say what it is.
+    hangs: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
 impl Icon {
-    fn activate(&self, x: i32, y: i32) {
+    fn activate(&self, x: i32, y: i32) -> zbus::fdo::Result<()> {
+        if self.id == "menu-only" {
+            let no = "there is no such method".to_string();
+            return Err(zbus::fdo::Error::UnknownMethod(no));
+        }
         let _ = self.heard.send(format!("activate {x},{y}"));
+        Ok(())
     }
 
     fn scroll(&self, delta: i32, orientation: &str) {
@@ -38,7 +44,7 @@ impl Icon {
 
     #[zbus(property)]
     async fn id(&self) -> String {
-        if self.hangs {
+        if self.hangs.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
         self.id.clone()
@@ -73,7 +79,8 @@ impl Icon {
     async fn new_title(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
-struct Menu(std::sync::mpsc::Sender<String>);
+/// What is in its first menu comes with that being unfolded.
+struct Menu(std::sync::mpsc::Sender<String>, AtomicBool);
 
 type Layout = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
@@ -89,7 +96,8 @@ fn line(id: i32, properties: &[(&str, Variant<'_>)], children: Vec<OwnedVariant>
 
 #[zbus::interface(name = "com.canonical.dbusmenu")]
 impl Menu {
-    fn about_to_show(&self, _id: i32) -> bool {
+    fn about_to_show(&self, id: i32) -> bool {
+        self.1.store(id == 3, Ordering::SeqCst);
         false
     }
 
@@ -99,7 +107,12 @@ impl Menu {
             &[("label", "No".into()), ("visible", false.into())],
             vec![],
         );
-        let below = line(4, &[("label", "Below".into())], vec![]);
+        let label = if self.1.load(Ordering::SeqCst) {
+            "Below, unfolded"
+        } else {
+            "Below"
+        };
+        let below = line(4, &[("label", label.into())], vec![]);
         let many = (100..500).map(|id| line(id, &[("label", "More".into())], vec![]));
         let mut children = vec![
             line(1, &[("label", "_Open __ it".into())], vec![]),
@@ -164,7 +177,7 @@ impl Stage {
     fn program(&self, icons: Vec<Icon>) -> Connection {
         let heard = icons[0].heard.clone();
         let mut builder = zbus::connection::Builder::address(self.address.as_str())
-            .serve_at("/Menu", Menu(heard));
+            .serve_at("/Menu", Menu(heard, AtomicBool::new(false)));
         let count = icons.len();
         for (at, icon) in icons.into_iter().enumerate() {
             builder = builder.serve_at(format!("/Item{at}"), icon);
@@ -219,7 +232,7 @@ fn icon(id: &str) -> (Icon, Receiver<String>) {
         title: Arc::new(Mutex::new(format!("{id}'s\ntitle"))),
         pictures: Vec::new(),
         heard,
-        hangs: false,
+        hangs: Arc::default(),
     };
     (icon, hears)
 }
@@ -259,6 +272,8 @@ fn an_icon_lives_as_long_as_its_program() {
         stage.items.order("app:mail", order);
         assert_eq!(hears.recv_timeout(WITHIN).expect("told"), heard);
     }
+    let taken = ItemUpdate::Activated("app:mail".into(), true);
+    assert_eq!(stage.next(), taken);
 
     // Much news at once is read once or twice, and told if there is any.
     let item = "org.kde.StatusNotifierItem";
@@ -323,6 +338,98 @@ fn a_menu_is_read_when_it_is_asked_for() {
     );
     // With the one below, and the hidden one.
     assert_eq!(entries.len(), 200 - 2);
+
+    stage.items.order("app:mail", Order::Unfold(3));
+    let ItemUpdate::Menu(_, entries) = stage.next() else {
+        panic!("no menu");
+    };
+    let below = vec![entry(4, "Below, unfolded", true, EntryKind::Plain)];
+    assert_eq!(entries[2].kind, EntryKind::Menu(below));
+}
+
+/// A program that has only a menu says so to a click; one that hangs has it.
+// Mutation checks: take silence for a no; take a no for a yes.
+#[test]
+fn a_click_can_be_refused() {
+    let Some(stage) = Stage::new() else {
+        return;
+    };
+    let (menu, _hears) = icon("menu-only");
+    let _program = stage.program(vec![menu]);
+    stage.next_is();
+    stage.items.order("app:menu-only", Order::Activate(0, 0));
+    let refused = ItemUpdate::Activated("app:menu-only".into(), false);
+    assert_eq!(stage.next(), refused);
+}
+
+/// An icon whose program was too busy to say what it is comes once that can; and one of Chromium
+/// goes by its program, as its number is another each time.
+// Mutation checks: give up after the first time; go by the number.
+#[test]
+fn an_icon_may_come_late() {
+    let Some(stage) = Stage::new() else {
+        return;
+    };
+    let (late, _hears) = icon("chrome_status_icon_7");
+    let hangs = Arc::clone(&late.hangs);
+    hangs.store(true, Ordering::SeqCst);
+    let _program = stage.program(vec![late]);
+    let news = stage.told.recv_timeout(Duration::from_secs(3));
+    assert!(news.is_err(), "{news:?}");
+    hangs.store(false, Ordering::SeqCst);
+    let this = std::env::current_exe().expect("a program");
+    let this = this.file_name().expect("a name").to_string_lossy();
+    let (name, _) = stage.next_is();
+    let expected = format!("app:chrome_status_icon {this}");
+    assert_eq!(name, expected);
+}
+
+/// Another program that shows the icons keeps them until it leaves, and none takes them from us.
+// Mutation checks: replace it; let us be replaced; try once.
+#[test]
+fn there_is_one_watcher_at_a_time() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    let connect = || {
+        let builder = zbus::connection::Builder::address(bus.address.as_str());
+        icedtea_bus::connect(builder).expect("a program")
+    };
+    let watcher = "org.kde.StatusNotifierWatcher";
+    let owner = |conn: &Connection| {
+        let bus = "org.freedesktop.DBus";
+        let path = "/org/freedesktop/DBus";
+        let answer = conn.call_method(Some(bus), path, Some(bus), "GetNameOwner", &(watcher,));
+        let answer = answer.ok()?.body().deserialize::<String>();
+        Some(answer.expect("a name"))
+    };
+    let (first, second) = (connect(), connect());
+    // It would let go of it.
+    use zbus::fdo::RequestNameFlags as Flags;
+    let flags = Flags::ALLOW_REPLACEMENT | Flags::DO_NOT_QUEUE;
+    first
+        .request_name_with_flags(watcher, flags)
+        .expect("the name");
+    let had = owner(&second);
+    let (tell, told) = channel();
+    let items = follow(Bus::At(bus.address.clone()), move |news| {
+        tell.send(news).is_ok()
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(owner(&second), had);
+    assert!(told.try_recv().is_err(), "it waits");
+    assert!(first.release_name(watcher).expect("released"));
+    let deadline = Instant::now() + WITHIN;
+    while owner(&second).is_none() {
+        assert!(Instant::now() < deadline, "nobody has the name");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let has = owner(&second);
+    let flags = Flags::REPLACE_EXISTING | Flags::DO_NOT_QUEUE;
+    let taken = second.request_name_with_flags(watcher, flags);
+    assert!(taken.is_err() || owner(&second) == has, "{taken:?}");
+    drop(items);
 }
 
 /// A program that does not answer has no icon and holds up no other; one with too many has eight;
@@ -333,8 +440,8 @@ fn a_bad_program_harms_no_other() {
     let Some(stage) = Stage::new() else {
         return;
     };
-    let (mut silent, _hears) = icon("silent");
-    silent.hangs = true;
+    let (silent, _hears) = icon("silent");
+    silent.hangs.store(true, Ordering::SeqCst);
     let _silent = stage.program(vec![silent]);
     let began = Instant::now();
     let (mut mail, _hears) = icon("mail");
