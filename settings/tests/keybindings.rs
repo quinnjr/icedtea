@@ -193,7 +193,7 @@ impl Settings {
 
     /// Every line written so far.
     fn lines(&self) -> Vec<String> {
-        std::fs::read_to_string(self.report.path())
+        icedtea_ui::report::read(self.report.path())
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
