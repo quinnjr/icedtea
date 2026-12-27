@@ -377,7 +377,7 @@ mod tests {
             fullscreen: false,
             focused: true,
             mapped: true,
-            client_decorations_requested: None,
+            has_own_bar: false,
             attention: false,
         }
     }

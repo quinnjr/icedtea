@@ -31,8 +31,9 @@ pub struct Window {
     /// (`alt_tab_entries`), and focus candidacy (`focus`,
     /// `focus_mru_in_workspace`) the same way `minimized` already does.
     pub mapped: bool,
-    /// Client's negotiated xdg-decoration mode: Some(true) for ClientSide, Some(false) for ServerSide, None if unset.
-    pub client_decorations_requested: Option<bool>,
+    /// Whether its client sees to the title bar, so that there is none of ours. An X11 one has no
+    /// say.
+    pub has_own_bar: bool,
     /// The window is asking to be noticed without being allowed to take the
     /// keyboard: an `xdg-activation-v1` request this compositor's focus-steal
     /// policy refused (see `State::request_activate`). Purely a shell-facing
@@ -140,7 +141,7 @@ impl WindowManager {
             fullscreen: false,
             focused: false,
             mapped: true,
-            client_decorations_requested: None,
+            has_own_bar: false,
             attention: false,
         };
         self.windows.insert(id, window.clone());
@@ -216,8 +217,7 @@ impl WindowManager {
     /// window whose class arrives (or changes) after it maps. There is no
     /// `WindowUpdate` field for `app_id` in the contract, so this emits
     /// nothing; the change is still observable through the model (a `GetState`
-    /// snapshot reads the field fresh) and, more importantly, keeps
-    /// `decoration::has_ssd` — which is keyed on `app_id` — in step with the
+    /// snapshot reads the field fresh), and the title bar shows the icon of the
     /// window's real class. Returns `Some(())` only when the value actually
     /// changed, so the caller can skip a redundant scene resync.
     pub fn set_app_id(&mut self, id: WindowId, app_id: String) -> Option<()> {
@@ -333,16 +333,12 @@ impl WindowManager {
         Some(())
     }
 
-    pub fn set_client_decorations_requested(
-        &mut self,
-        id: WindowId,
-        value: Option<bool>,
-    ) -> Option<()> {
+    pub fn set_has_own_bar(&mut self, id: WindowId, value: bool) -> Option<()> {
         let w = self.windows.get_mut(&id)?;
-        if w.client_decorations_requested == value {
+        if w.has_own_bar == value {
             return None;
         }
-        w.client_decorations_requested = value;
+        w.has_own_bar = value;
         self.emit(Event::WindowUpdated {
             id,
             update: WindowUpdate::default(),
@@ -1302,7 +1298,7 @@ mod tests {
     /// A decoration-mode change is a new sanctioned `WindowUpdated` emission:
     /// exactly one on an actual value change, none on a no-op repeat.
     #[test]
-    fn set_client_decorations_requested_emits_one_window_updated() {
+    fn set_has_own_bar_emits_one_window_updated() {
         let mut m = WindowManager::new(vec!["1".into()]);
         let a = m.add_window(
             "a",
@@ -1316,11 +1312,11 @@ mod tests {
             },
         );
         let before = m.seq();
-        m.set_client_decorations_requested(a, Some(true));
+        m.set_has_own_bar(a, true);
         assert_eq!(m.seq(), before + 1, "exactly one emission");
         // and a no-op (unchanged value) emits nothing:
         let mid = m.seq();
-        m.set_client_decorations_requested(a, Some(true));
+        m.set_has_own_bar(a, true);
         assert_eq!(m.seq(), mid, "unchanged value is silent");
     }
 

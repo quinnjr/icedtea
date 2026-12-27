@@ -1076,12 +1076,13 @@ fn a_covered_x11_title_bar_stays_covered() {
     }
 }
 
-/// An X11 window that draws its own title bar shows nothing of ours.
+/// An X11 window that fills the screen shows nothing of our title bar, whose
+/// nodes are kept for when it no longer does.
 ///
-/// Mutation check: disable the nodes before all of them are made in
-/// `Wayland::sync_ssd` and the close button is on the window.
+/// Mutation check: leave the nodes enabled in `Wayland::show_ssd` and the close
+/// button is on the window.
 #[test]
-fn an_undecorated_x11_window_has_no_buttons_on_it() {
+fn a_fullscreen_x11_window_has_no_buttons_on_it() {
     let _x11_guard = x11_test_guard();
     if !xwayland_on_path() {
         eprintln!(
@@ -1103,8 +1104,7 @@ fn an_undecorated_x11_window_has_no_buttons_on_it() {
     let depth = COPY_DEPTH_FROM_PARENT;
     conn.create_window(depth, win, root, 0, 0, 300, 200, 0, class, visual, &white)
         .expect("create it");
-    // What GTK's own windows are called: they are taken to draw their own.
-    let name = b"org.gtk.test\0org.gtk.test\0";
+    let name = b"full.test\0full.test\0";
     conn.change_property8(
         PropMode::REPLACE,
         win,
@@ -1115,8 +1115,14 @@ fn an_undecorated_x11_window_has_no_buttons_on_it() {
     .expect("set WM_CLASS");
     conn.map_window(win).expect("map it");
     conn.flush().expect("flush");
-    let at = poll_for_window(&comp, map_timeout()).expect("a window");
-    let at = at.geometry;
+    let window = poll_for_window(&comp, map_timeout()).expect("a window");
+    comp.send(icedtea_compositor::dbus::DbCommand::Fullscreen(
+        window.id, true,
+    ));
+    comp.settle();
+    let at = comp.snapshot().windows[0].geometry;
+    let (width, height) = comp.output_size();
+    assert_eq!((at.width, at.height), (width, height));
     let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
