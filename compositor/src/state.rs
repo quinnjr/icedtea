@@ -8446,18 +8446,24 @@ impl State {
     /// Tell the client of `key` who sees to the title bar, if it asked. Not that nobody does while
     /// it is fullscreen: it is not told again when it no longer is.
     fn answer_decoration(&self, key: crate::wayland::ToplevelKey) {
-        let mode = if self.has_own_bar(key) {
+        self.wayland
+            .set_decoration_mode(key, self.decoration_answer(key));
+    }
+
+    /// What [`Self::answer_decoration`] tells the client of `key`.
+    fn decoration_answer(&self, key: crate::wayland::ToplevelKey) -> wlr::DecorationMode {
+        if self.has_own_bar(key) {
             wlr::DecorationMode::ClientSide
         } else {
             wlr::DecorationMode::ServerSide
-        };
-        self.wayland.set_decoration_mode(key, mode);
+        }
     }
 
     /// Have a client that is to map get our title bar if it has the object to speak of one and
     /// never did: it leaves that to us. Nobody tells of that.
     fn note_open_decoration(&mut self, key: crate::wayland::ToplevelKey) {
-        if !self.own_bars.contains_key(&key) && self.wayland.has_decoration(key) {
+        let ours = wlr::DecorationMode::ServerSide;
+        if !self.own_bars.contains_key(&key) && self.wayland.has_decoration(key, ours) {
             self.set_has_own_bar(key, false);
         }
     }
@@ -8465,7 +8471,8 @@ impl State {
     /// Take the title bar from a client that no longer wants to talk about it, as Qt does for a
     /// window that becomes frameless. Nobody tells of that. Returns whether it had ours.
     fn note_lost_decoration(&mut self, key: crate::wayland::ToplevelKey) -> bool {
-        if !self.own_bars.contains_key(&key) || self.wayland.has_decoration(key) {
+        let answer = self.decoration_answer(key);
+        if !self.own_bars.contains_key(&key) || self.wayland.has_decoration(key, answer) {
             return false;
         }
         let had_ours = !self.has_own_bar(key);

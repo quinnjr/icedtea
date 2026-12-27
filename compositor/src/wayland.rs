@@ -1106,17 +1106,16 @@ impl Wayland {
 
     /// Whether the client of `toplevel` still has the object by which it speaks of its title bar.
     /// Asked of the library in all the ways there are: none of them alone tells one that has yet
-    /// to be answered from none.
-    pub fn has_decoration(&self, toplevel: ToplevelKey) -> bool {
+    /// to be answered from none. The last of them gives an answer, which is to be `answer`: it
+    /// takes the place of one that has yet to be sent.
+    pub fn has_decoration(&self, toplevel: ToplevelKey, answer: wlr::DecorationMode) -> bool {
         let Some(runtime) = self.runtime() else {
             return true;
         };
         let id = toplevel.0;
         runtime.decoration_state(id).is_some()
             || runtime.decoration_configure(id).is_some()
-            || runtime
-                .set_decoration_mode(id, wlr::DecorationMode::ServerSide)
-                .is_some()
+            || runtime.set_decoration_mode(id, answer).is_some()
     }
 
     /// Paint (or update, or hide) window `id`'s whole server-side

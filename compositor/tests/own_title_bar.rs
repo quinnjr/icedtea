@@ -400,3 +400,27 @@ fn a_window_that_comes_back_leaves_its_title_bar_to_us() {
     assert!(desk.has_own_bar(&mut client, "a.app"), "it said so");
     client.detach();
 }
+
+/// A window that comes back and says at once who sees to its title bar is told that, and nothing
+/// else before.
+// Mutation check: have the look whether the object is there answer that the title bar is ours, or
+// that it is not.
+#[test]
+fn a_window_that_comes_back_is_told_what_it_asks_for() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("a.app");
+    for (ours, mode) in [(Some(false), 1), (Some(true), 2), (None, 2)] {
+        client.drop_decoration();
+        assert!(desk.has_own_bar(&mut client, "a.app"), "control");
+        client.unmap();
+        let told = client.decoration_modes().len();
+        client.open_decoration_asking(ours);
+        client.remap();
+        let is_own = desk.has_own_bar(&mut client, "a.app");
+        assert_eq!(is_own, mode == 1, "{ours:?}");
+        let told = &client.decoration_modes()[told..];
+        assert!(!told.is_empty(), "{ours:?}");
+        assert!(told.iter().all(|it| *it == mode), "{ours:?}: {told:?}");
+    }
+    client.detach();
+}
