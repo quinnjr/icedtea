@@ -11306,6 +11306,9 @@ impl wlr::SeatHandler for State {
             return false;
         }
 
+        // Whoever types is at something else by now, also if the key is for no window.
+        self.tray_activated = None;
+
         // The keys are the lock screen's, but for the way out of it and for what
         // is bound to something that is safe.
         if self.session_locked {
@@ -18837,7 +18840,7 @@ mod tests {
     }
 
     /// The program whose icon was clicked may have the keyboard once, and soon, and only that one.
-    // Mutation checks: drop the process, the time, the lock or the press from the rule; take it from
+    // Mutation checks: drop the process, the time, the lock, the press or the key from the rule; take it from
     // anyone; count it more than once; go by it for a token of another window.
     #[test]
     fn a_click_on_an_icon_lets_its_program_come_to_the_front_once() {
@@ -18861,7 +18864,7 @@ mod tests {
             state.request_activate(Some(wlr::ToplevelId::dangling_nth_for_test(2)), token);
         };
         let own = Some(wlr::ToplevelId::dangling_nth_for_test(2));
-        let cases: [Case; 10] = [
+        let cases: [Case; 11] = [
             ("clicked", SHELL, 2, None, |_| {}, true),
             ("another program", SHELL, 3, None, |_| {}, false),
             ("nobody knows whose", SHELL, 0, None, |_| {}, false),
@@ -18885,6 +18888,21 @@ mod tests {
                 2,
                 None,
                 |state| state.pressed_with_start_menu(1.0, 1.0, true),
+                false,
+            ),
+            (
+                "after a key",
+                SHELL,
+                2,
+                None,
+                |state| {
+                    use wlr::SeatHandler as _;
+                    let modifiers = wlr::Modifiers::default();
+                    let key = |pressed| wlr::KeyEvent::for_test(0x61, modifiers, pressed, 1);
+                    state.key(&key(false));
+                    assert!(state.tray_activated.is_some(), "a release");
+                    state.key(&key(true));
+                },
                 false,
             ),
             (
