@@ -503,7 +503,7 @@ fn when_the_menu_goes_while_typing(registry: &Registry) {
     assert_eq!(it.heard(), [ESCAPE, A], "there is no menu");
 
     // It is on its way yet. The shell closes it, and says so.
-    it.type_keys(&[SUPER, C, ESCAPE, ESCAPE, A]);
+    it.type_keys(&[SUPER, C, ESCAPE, ESCAPE, A, ESCAPE]);
     let is_dismissed = |event: &&Event| **event == Event::StartMenuDismissed;
     let events: Vec<Event> = it
         .compositor
@@ -521,18 +521,53 @@ fn when_the_menu_goes_while_typing(registry: &Registry) {
     menu.pump();
     assert_eq!(menu.keys_pressed(), [0; 0], "Escape before it is there");
     it.unmap(menu);
-    assert_eq!(it.heard(), [SUPER, A, B], "Escape before it is there");
+    assert_eq!(
+        it.heard(),
+        [SUPER, A, ESCAPE, B],
+        "Escape before it is there"
+    );
 
-    // One for a popup of the menu closes that alone.
-    let mut menu = open(&mut it);
-    menu.open_popup(PopupSpec::new(50, 50));
-    let had = menu.keys_pressed().len();
-    it.type_keys(&[ESCAPE, A]);
-    menu.pump();
-    assert_eq!(menu.keys_pressed()[had..], [ESCAPE, A], "a popup");
-    it.unmap(menu);
-    std::thread::sleep(Duration::from_millis(700));
-    it.heard();
+    // One for a popup of the menu closes that alone. A tooltip is none that has the keys.
+    for has_grab in [true, false] {
+        let mut menu = open(&mut it);
+        it.click(on_menu);
+        it.type_keys(&[C]);
+        menu.pump();
+        let serial = menu.last_pointer_serial().expect("a click");
+        let popup = PopupSpec::new(50, 50);
+        menu.open_popup(if has_grab { popup.grab(serial) } else { popup });
+        let had = menu.keys_pressed().len();
+        it.type_keys(&[ESCAPE, A]);
+        menu.pump();
+        let gets: &[u32] = if has_grab { &[ESCAPE, A] } else { &[ESCAPE] };
+        assert_eq!(menu.keys_pressed()[had..], *gets, "a popup {has_grab}");
+        it.unmap(menu);
+        std::thread::sleep(Duration::from_millis(700));
+        let after: &[u32] = if has_grab { &[] } else { &[A] };
+        assert_eq!(it.heard(), after, "a popup {has_grab}");
+    }
+
+    // It may be on its way after any of these, and not after something else.
+    for (first, is_held) in [
+        (&[][..], false),
+        (&[ENTER], false),
+        (&[SPACE], false),
+        (&[SPACE, C], true),
+    ] {
+        let mut menu = open(&mut it);
+        if first.is_empty() {
+            it.click(on_menu);
+        }
+        it.type_keys(first);
+        menu.pump();
+        let had = menu.keys_pressed().len();
+        it.type_keys(&[ESCAPE, A]);
+        menu.pump();
+        let gets: &[u32] = if is_held { &[ESCAPE] } else { &[ESCAPE, A] };
+        assert_eq!(menu.keys_pressed()[had..], *gets, "{first:?}, Escape");
+        it.unmap(menu);
+        it.heard();
+    }
 
     // After a pause, and in what is no menu.
     let menu = open(&mut it);
@@ -718,6 +753,29 @@ fn when_the_menu_is_late(registry: &Registry) {
         assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
         it.heard();
     }
+
+    // The menu had Escape and is there yet. What it gets then is a word as any other.
+    it.type_keys(&[SUPER]);
+    let mut menu = it.map(LAUNCHER_NAMESPACE, false);
+    it.answer(&shell, true);
+    it.type_keys(&[ESCAPE]);
+    pause();
+    it.heard();
+    let start = Instant::now();
+    it.keyboard.key_press(A);
+    it.keyboard.pump();
+    let _ = it.compositor.snapshot();
+    menu.pump();
+    assert_eq!(menu.keys_pressed().last(), Some(&A), "it stays");
+    drop(menu);
+    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+    it.keyboard.key_press(B);
+    it.keyboard.pump();
+    let is_steady = start.elapsed() < PAUSE;
+    it.compositor.settle();
+    let heard = it.heard();
+    assert!(!is_steady || heard.is_empty(), "it stayed: {heard:?}");
+    pause();
 
     // The shortcut does what it does, and closes it. What follows is not the rest of the word.
     type_on(&mut it, &past_the_hold);

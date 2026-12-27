@@ -823,8 +823,8 @@ impl CompositorInterface {
         answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
     }
     /// The shell has done what the `StartMenuRequested` or `StartMenuDismissed` of this number
-    /// asked for: its menu is on screen now, or it is closed. Whatever was typed since goes there, or to the window. It
-    /// counts from the process with the shell's name only.
+    /// asked for: its menu is on screen now, or it is closed. Whatever was typed since goes there,
+    /// or to the window. It counts from the process with the shell's name only.
     fn start_menu_is(
         &self,
         event: u64,

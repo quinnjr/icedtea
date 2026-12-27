@@ -60,6 +60,9 @@ pub(crate) struct StartMenu {
     is_done: bool,
     /// Whether Escape was the last key, and closes a menu that is not gone yet.
     is_escaped: bool,
+    /// Whether the last key or press may have chosen something in the menu. That may open a popup,
+    /// which is not there at once, and the next Escape is for it.
+    has_chosen: bool,
     /// The surfaces that say they are the shell's bar, and the process that connected each.
     bars: HashMap<LayerSurfaceId, u32>,
 }
@@ -79,6 +82,8 @@ struct Asked {
     window: Option<WindowId>,
     /// Whether the menu is open now, once the shell has said so.
     is_open: Option<bool>,
+    /// Whether that was to close it, by Escape.
+    is_dismissal: bool,
 }
 
 /// Whom the held keys are for.
@@ -103,6 +108,7 @@ impl Default for StartMenu {
             text: None,
             is_done: false,
             is_escaped: false,
+            has_chosen: false,
             bars: HashMap::new(),
         }
     }
@@ -117,6 +123,7 @@ impl StartMenu {
             event: Some(event),
             window,
             is_open: None,
+            is_dismissal: false,
         });
         self.asked.is_some()
     }
@@ -127,7 +134,16 @@ impl StartMenu {
             event: None,
             window,
             is_open: Some(false),
+            is_dismissal: true,
         });
+    }
+
+    /// The keys are held no longer, and the menu that had Escape is there yet: it goes on.
+    fn stays(&mut self) {
+        if self.asked.is_some_and(|asked| asked.event.is_none()) {
+            self.asked = None;
+            self.is_done = false;
+        }
     }
 
     /// Anyone on the bus may say so, and the shell may still be at one from before.
@@ -193,10 +209,13 @@ impl StartMenu {
         use xkb::keysyms::{
             KEY_Escape, KEY_ISO_Enter, KEY_KP_Enter, KEY_KP_Space, KEY_Return, KEY_space,
         };
-        if [KEY_Return, KEY_KP_Enter, KEY_ISO_Enter, KEY_Escape].contains(&keysym) {
+        let is_enter = [KEY_Return, KEY_KP_Enter, KEY_ISO_Enter].contains(&keysym);
+        let is_space = [KEY_space, KEY_KP_Space].contains(&keysym);
+        self.has_chosen = is_enter || is_space;
+        if is_enter || keysym == KEY_Escape {
             self.text = None;
             self.is_done = true;
-        } else if [KEY_space, KEY_KP_Space].contains(&keysym) {
+        } else if is_space {
             // It may choose what has the focus, or be one of the search: the next letter tells.
             self.text = None;
         } else if !self.is_done && !is_a_modifier(keysym) {
@@ -208,6 +227,7 @@ impl StartMenu {
     fn pressed(&mut self, is_on_menu: bool) {
         self.text = None;
         self.is_done = is_on_menu;
+        self.has_chosen = is_on_menu;
         self.is_escaped = false;
     }
 
@@ -317,6 +337,9 @@ impl State {
     pub(crate) fn typed_with_start_menu(&mut self, keysym: u32) -> bool {
         let runtime = self.wayland.runtime();
         let is_holding = runtime.is_some_and(wlr::Runtime::is_holding_keys);
+        if !is_holding {
+            self.start_menu.stays();
+        }
         let is_escape = keysym == xkb::keysyms::KEY_Escape;
         if is_escape && self.escaped_with_start_menu(is_holding) {
             return true;
@@ -341,20 +364,33 @@ impl State {
             if self.start_menu.is_escaped {
                 return true;
             }
-            // The menu would get what follows as well. So the shell closes it.
-            let is_to_come = |asked: Asked| asked.is_open != Some(false);
-            if !self.start_menu.asked.is_some_and(is_to_come) {
+            // The menu would get what follows as well. So the shell closes it. Once it was told to,
+            // Escape is for the window as any other key.
+            let is_to_come = |asked: &Asked| !asked.is_dismissal && asked.is_open != Some(false);
+            if self
+                .start_menu
+                .asked
+                .as_ref()
+                .is_none_or(|it| !is_to_come(it))
+            {
                 return false;
             }
             self.emit(Event::StartMenuDismissed);
             self.start_menu_requested(self.window_manager.seq());
             self.start_menu.is_escaped = true;
+            if let Some(asked) = &mut self.start_menu.asked {
+                asked.is_dismissal = true;
+            }
             return true;
         }
         // It may be for a popup of the menu, or for what an input method composes.
-        let has_popup = |id| !self.popup_chain(PopupRoot::Layer(id)).is_empty();
+        // A popup without a grab, as a tooltip, has no keys.
+        let has_popup = self.popups.iter().any(|(key, entry)| {
+            self.start_menu.surface.map(PopupRoot::Layer) == Some(entry.root)
+                && (entry.grabbing || self.wayland.popup_has_grab(*key))
+        });
         let is_for_menu =
-            self.start_menu_has_keyboard() && !self.start_menu.surface.is_some_and(has_popup);
+            self.start_menu_has_keyboard() && !has_popup && !self.start_menu.has_chosen;
         let window = self.window_manager.focused_window().map(|window| window.id);
         if let Some(runtime) = self.wayland.runtime()
             && is_for_menu

@@ -1308,7 +1308,7 @@ pub struct State {
     /// removed at `popup_destroyed` -- and pruned wholesale when a chain's
     /// root dies, since a root's death takes its popups with it and the
     /// per-popup destroys may never be delivered.
-    popups: HashMap<crate::wayland::PopupKey, PopupEntry>,
+    pub(crate) popups: HashMap<crate::wayland::PopupKey, PopupEntry>,
     /// Creation-ordered; the tail is the topmost popup.
     ///
     /// Z-order itself is the scene's (contract §2.2: a popup's scene subtree
