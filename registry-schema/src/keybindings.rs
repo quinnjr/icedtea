@@ -28,6 +28,10 @@ pub const POWER_KEY_BINDINGS: [(&str, &str); 3] = [
 /// Opens and closes the start menu. No settings from before there were rows for removed
 /// shortcuts know of it, and so that they lack it says nothing.
 pub const START_MENU: &str = "start_menu";
+/// Opens and closes the notification area for the keyboard. The same goes for it.
+pub const TRAY: &str = "tray";
+/// Those that came with rows for removed shortcuts, or after.
+pub const LATER: [&str; 2] = [START_MENU, TRAY];
 
 /// Action names are arbitrary (`snap:right`, `spawn:icedtea-session lock`), so
 /// the segment is percent-encoded — the grammar stays strict, the name stays
@@ -164,7 +168,7 @@ pub fn removed_before_unbound(stored: &[String]) -> Vec<(String, Value)> {
         return Vec::new();
     }
     let mut removed = unbound_defaults(stored);
-    removed.retain(|(path, _)| *path != path_for(START_MENU));
+    removed.retain(|(path, _)| !LATER.iter().any(|action| *path == path_for(action)));
     let mut along = crate::appearance::specs();
     along.extend(crate::behavior::specs());
     let along_stored = along
@@ -213,6 +217,7 @@ pub fn default_bindings() -> Vec<(String, KeyCombo)> {
     add("close", &["SUPER"], "KEY_q");
     // For a modifier key alone, that is once it is released with nothing else in between.
     add(START_MENU, &[], "KEY_Super_L");
+    add(TRAY, &["SUPER"], "KEY_b");
     add("fullscreen", &["SUPER"], "KEY_f");
     add("reload", &["SUPER", "SHIFT"], "KEY_r");
     add("quit", &["SUPER", "SHIFT"], "KEY_q");
@@ -240,7 +245,7 @@ pub fn default_bindings() -> Vec<(String, KeyCombo)> {
 /// [`default_bindings`] as of before there were rows for removed shortcuts.
 pub fn early_default_bindings() -> Vec<(String, KeyCombo)> {
     let mut bindings = default_bindings();
-    bindings.retain(|(action, _)| action != START_MENU);
+    bindings.retain(|(action, _)| !LATER.contains(&action.as_str()));
     bindings
 }
 

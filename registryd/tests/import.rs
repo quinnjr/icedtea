@@ -369,8 +369,9 @@ fn the_old_shortcuts_are_taken_over_from_every_version() {
         ("close", "SUPER+KEY_w"),
         ("spawn:foot", "SUPER+SHIFT+KEY_t"),
         ("spawn:terminal", "SUPER+KEY_Return"),
-        // It is new since, and so nobody removed it.
+        // These are new since, and so nobody removed them.
         ("start_menu", "+KEY_Super_L"),
+        ("tray", "SUPER+KEY_b"),
     ];
     let power = [
         ("spawn:icedtea-session hibernate", "+XF86_Hibernate"),
@@ -405,7 +406,7 @@ fn what_cannot_be_read_of_the_old_shortcuts_is_not_taken_for_missing() {
     drop(desk.serve(&[]));
     let bound = shortcuts(&desk);
     let bound: Vec<_> = bound.into_keys().collect();
-    assert_eq!(bound, ["reload", "start_menu"]);
+    assert_eq!(bound, ["reload", "start_menu", "tray"]);
     let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
     let damaged = damaged(&icedtea_registry::Registry::direct(store)).expect("read");
     assert_eq!(damaged, [path_for("close")]);
@@ -420,7 +421,7 @@ fn what_cannot_be_read_of_the_old_shortcuts_is_not_taken_for_missing() {
         .concat();
         old_config(&desk.path("config.redb"), &none);
         drop(desk.serve(&[]));
-        assert!(shortcuts(&desk).into_keys().eq(["start_menu"]));
+        assert!(shortcuts(&desk).into_keys().eq(["start_menu", "tray"]));
     }
 
     let Some(desk) = Desk::new() else { return };
@@ -452,8 +453,8 @@ fn shortcuts_lost_to_an_earlier_import_come_back_unless_changed() {
             desk.store().set(&path_for("reload"), &other).expect("set");
         }
         drop(desk.serve(&[]));
-        // The shortcut for the start menu came later.
-        let expected = if change { default_bindings().len() } else { 4 };
+        // The shortcuts for the start menu and the notification area came later.
+        let expected = if change { default_bindings().len() } else { 5 };
         assert_eq!(shortcuts(&desk).len(), expected, "changed: {change}");
         if !change {
             desk.store().reset("/org").expect("reset");
@@ -472,7 +473,7 @@ fn shortcuts_lost_to_an_earlier_import_come_back_unless_changed() {
 // every start.
 #[test]
 fn an_upgrade_keeps_removed_shortcuts_off() {
-    use icedtea_registry_schema::keybindings::{START_MENU, early_default_bindings, path_for};
+    use icedtea_registry_schema::keybindings::{LATER, early_default_bindings, path_for};
     use icedtea_registry_schema::{Config, appearance, behavior};
     let defaults = early_default_bindings();
     let all: Vec<&str> = defaults.iter().map(|(action, _)| action.as_str()).collect();
@@ -524,7 +525,7 @@ fn an_upgrade_keeps_removed_shortcuts_off() {
                 expected.extend(all.iter().map(|a| (*a).to_string()));
             }
             // That there was none yet does not say that it was removed.
-            expected.push(START_MENU.to_string());
+            expected.extend(LATER.map(String::from));
             expected.sort();
             expected.dedup();
             drop(desk.serve(&[]));

@@ -35,6 +35,7 @@ use crate::input;
 use crate::layout::{self, SnapZone};
 use crate::lock::LockKey;
 use crate::render::{self, WallpaperState};
+use crate::start_menu::Menu;
 use crate::window::WindowManager;
 
 /// The model's placeholder toplevel size: staged as both the new window's
@@ -7296,7 +7297,11 @@ impl State {
             }
             "start_menu" => {
                 self.emit(Event::StartMenuRequested);
-                self.start_menu_requested(self.window_manager.seq());
+                self.menu_requested(Menu::Start, self.window_manager.seq());
+            }
+            "tray" => {
+                self.emit(Event::TrayRequested);
+                self.menu_requested(Menu::Tray, self.window_manager.seq());
             }
             "quit" => self.quitting = true,
             // Task 13 threading requirement (binding, carried over from the

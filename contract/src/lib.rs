@@ -32,6 +32,8 @@ pub const SHELL_BUS_NAME: &str = "org.icedtea.Shell";
 pub const BAR_NAMESPACE: &str = "icedtea-shell";
 /// The namespace of the layer surface that is the shell's start menu.
 pub const LAUNCHER_NAMESPACE: &str = "icedtea-launcher";
+/// The namespace of the one that has the notification area for the keyboard.
+pub const TRAY_NAMESPACE: &str = "icedtea-tray";
 /// The app id of the settings app, by which its windows are known.
 /// It is its name on the bus too, and that of the interface it has there.
 pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
@@ -156,6 +158,8 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// * `14` -- `StartMenuIs(tb)`: what the shell did for the `StartMenuRequested` of this `seq`,
 ///   `true` once the menu is on screen and `false` once it closes it. Keys are held until then.
 /// * `15` -- `ScreenLayout()->(a(iiii)au)` (a [`ScreenLayout`]), and the `ScreensChanged` signal.
+/// * `16` -- the `TrayRequested` signal, for the shortcut that opens and closes the notification
+///   area. `StartMenuIs` answers it as well.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -163,7 +167,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 15;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 16;
 
 /// What the lock screen of a locked session is doing, as `LockScreen` tells it.
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides

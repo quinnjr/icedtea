@@ -146,6 +146,7 @@ pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::R
                 | CompositorUpdate::Locked
                 | CompositorUpdate::PressedOutside
                 | CompositorUpdate::StartMenuRequested(_)
+                | CompositorUpdate::TrayRequested(_)
         );
         if seq <= seen && !is_signal_only {
             continue;
@@ -221,6 +222,10 @@ fn update_of(signal: &zbus::Message) -> Option<(u64, CompositorUpdate)> {
         "StartMenuRequested" => {
             let seq = body.deserialize().ok()?;
             (seq, CompositorUpdate::StartMenuRequested(seq))
+        }
+        "TrayRequested" => {
+            let seq = body.deserialize().ok()?;
+            (seq, CompositorUpdate::TrayRequested(seq))
         }
         "SwitchToggled" => {
             let (seq, lid_closed) = body.deserialize::<(u64, bool)>().ok()?;
@@ -299,7 +304,7 @@ pub trait CompositorCommands {
     /// one, via the compositor's `OpenSettings`. The answer is as `spawn_app`'s.
     fn open_settings(&self, page: &str) -> bool;
     /// What came of the [`CompositorUpdate::StartMenuRequested`] of this number: the menu is on
-    /// screen, or it closes. Without a compositor nobody asks.
+    /// screen, or it closes. The same for a [`CompositorUpdate::TrayRequested`]. Without a compositor nobody asks.
     fn start_menu_is(&self, _event: u64, _is_open: bool) {}
 }
 
