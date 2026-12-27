@@ -379,6 +379,8 @@ pub enum Msg {
     /// The answer to a question for the layout. There is none from a compositor that does not
     /// know the question.
     ScreenLayout(Option<ScreenLayout>),
+    /// The bar has another size or scale than before.
+    BarChanged,
     /// It is time to ask for the layout again.
     SwitcherStale,
     /// Move the keyboard among the tiles, by columns and rows.
@@ -519,6 +521,17 @@ fn close_popover(m: &mut PanelModel) -> Cmd<Msg> {
     m.open_popover.take().map_or(Cmd::None, Cmd::ClosePopup)
 }
 
+/// Close the popup if it is there, or was asked for: it hangs on a button that is somewhere else
+/// now, and has the size that was right before. One that waits for its layout has yet to be placed.
+fn close_placed_popover(m: &mut PanelModel) -> Cmd<Msg> {
+    let is_coming = m.opening.asked && !m.opening.unwanted;
+    if m.open_popover.is_some() || is_coming {
+        close_popover(m)
+    } else {
+        Cmd::None
+    }
+}
+
 /// Close the menu and the popup, but for what is `kept`, which may have yet to open.
 ///
 /// The menu stays for a popup that is to come, until that is there: see [`Msg::PopoverOpened`].
@@ -620,15 +633,6 @@ fn show_switcher(m: &mut PanelModel) -> Cmd<Msg> {
     open_popover(m, Opener::Workspaces)
 }
 
-/// Where a popup of the bar is: at its button, and moved back onto the screen when that gets
-/// smaller, as at a larger scale. (A menu stays where it is under the pointer.)
-fn on_screen(anchor: Rect, size: (u32, u32)) -> Positioner {
-    Positioner {
-        reactive: true,
-        ..Positioner::menu(anchor, size)
-    }
-}
-
 /// Open the workspaces' popup with what is known.
 fn open_switcher(m: &mut PanelModel) -> Cmd<Msg> {
     let bar = (m.bar_width, m.bar_height.get());
@@ -638,7 +642,7 @@ fn open_switcher(m: &mut PanelModel) -> Cmd<Msg> {
     let anchor = rect.unwrap_or_else(|| Rect::new(60.0, 0.0, 1.0, BAR_HEIGHT as f32));
     Cmd::OpenPopup {
         anchor: PopupAnchorPoint::Rect(anchor),
-        positioner: on_screen(anchor, size),
+        positioner: Positioner::menu(anchor, size),
         view,
     }
 }
@@ -669,7 +673,7 @@ fn open_clipboard(m: &mut PanelModel) -> Cmd<Msg> {
     let query = m.clip_query_cell.clone();
     Cmd::OpenPopup {
         anchor: PopupAnchorPoint::Rect(anchor),
-        positioner: on_screen(anchor, POPOVER_SIZE),
+        positioner: Positioner::menu(anchor, POPOVER_SIZE),
         view: Rc::new(move || popover_rows(&history.borrow(), &query.borrow())),
     }
 }
@@ -734,6 +738,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             // The screens are others.
             m.switcher.pause(true)
         }
+        Msg::BarChanged => close_placed_popover(m),
         Msg::BarHeightChanged(height) => {
             m.bar_height.set(height);
             Cmd::None
@@ -764,7 +769,11 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             }
         }
         Msg::ScreenLayout(layout) => {
+            let is_other = m.switcher.is_made_for_other_screens(layout.as_ref());
             let (waited, again) = m.switcher.answered(layout);
+            if is_other {
+                return both(again, close_placed_popover(m));
+            }
             let show = if waited {
                 show_switcher(m)
             } else {
@@ -1537,6 +1546,13 @@ pub fn write_popup_report(path: &Path, lines: &[String], last: &mut Vec<String>)
     }
 }
 
+/// Whether there was a `last` one, and `now` is another. It is the last one from now on.
+fn is_another<T: PartialEq>(last: &mut Option<T>, now: T) -> bool {
+    let is_another = last.as_ref().is_some_and(|last| *last != now);
+    *last = Some(now);
+    is_another
+}
+
 /// The `App::on_frame` hook the panel installs, as one factory both the binary
 /// (`main.rs`) and the integration harness (`shell/tests/support/mod.rs`) call,
 /// so there is a single source of truth for what a frame publishes rather than
@@ -1550,7 +1566,8 @@ pub fn write_popup_report(path: &Path, lines: &[String], last: &mut Vec<String>)
 /// changes, diffed against an internally-held last width so an unchanging
 /// surface does not refold (and thus re-render) every frame forever. The width
 /// must arrive as a real `Msg` fold, not a bare `Cell` write, because
-/// `on_frame` has no `&mut PanelModel` (see `PanelModel::bar_width`). It asks the
+/// `on_frame` has no `&mut PanelModel` (see `PanelModel::bar_width`). Any other size, or scale, of
+/// the surface than the last is a `Msg::BarChanged`. It asks the
 /// compositor once for each other `bar_height`, and for as much of the screen's edge.
 pub fn frame_hook(
     clip_rect: Rc<Cell<Option<Rect>>>,
@@ -1563,6 +1580,7 @@ pub fn frame_hook(
 ) -> impl FnMut(&Window) {
     let mut last_width = bar_width;
     let mut last_height = bar_height.get();
+    let mut last_bar = None;
     let mut last_popup: Vec<String> = Vec::new();
     move |w: &Window| {
         clip_rect.set(border_box_of("clip", |id| w.allocation(id)));
@@ -1583,6 +1601,9 @@ pub fn frame_hook(
         if height != last_height {
             last_height = height;
             w.request_layer_size((w.size().0, height.unsigned_abs()), height);
+        }
+        if is_another(&mut last_bar, (w.size(), w.scale())) {
+            let _ = width_tx.send(Msg::BarChanged);
         }
         if width != last_width {
             last_width = width;
@@ -2932,6 +2953,86 @@ mod tests {
         assert_eq!(told[opened + 1], "WorkspacesClicked");
         let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(!said.contains("no widget to focus"), "{said}");
+    }
+
+    /// The first size is no change.
+    // Mutation check: take it for one.
+    #[test]
+    fn only_another_size_than_before_is_a_change() {
+        let mut last = None;
+        let told = [(1280, 1), (1280, 1), (1280, 2), (1024, 2), (1024, 2)];
+        let told = told.map(|bar| is_another(&mut last, bar));
+        assert_eq!(told, [false, false, true, true, false]);
+    }
+
+    /// The popups close as the bar changes, also one that is on its way. One that waits for its
+    /// layout opens for the bar as it is by then.
+    // Mutation check: close none; only one that is open; one that waits as well.
+    #[test]
+    fn a_popup_closes_as_the_bar_changes() {
+        let key = PopupKey::from_raw(4);
+        for click in [Msg::ClipButtonClicked, Msg::WorkspacesClicked] {
+            for is_there in [true, false] {
+                let (mut m, _, _) = asking();
+                assert!(popups(&update(&mut m, Msg::BarChanged)).is_empty());
+                let mut asked = popups(&update(&mut m, click.clone()));
+                if asked.is_empty() {
+                    assert!(popups(&update(&mut m, Msg::BarChanged)).is_empty());
+                    asked = popups(&update(&mut m, Msg::SwitcherDue(1)));
+                }
+                assert_eq!(asked, ["open"]);
+                if is_there {
+                    let _ = update(&mut m, Msg::PopoverOpened(key));
+                    let told = [Msg::Tick, Msg::SwitcherStale, Msg::SurfaceWidth(1280)];
+                    for msg in told {
+                        assert!(popups(&update(&mut m, msg)).is_empty());
+                    }
+                    assert_eq!(m.open_popover, Some(key));
+                    assert_eq!(popups(&update(&mut m, Msg::BarChanged)), ["close"]);
+                } else {
+                    assert!(popups(&update(&mut m, Msg::BarChanged)).is_empty());
+                    let cmd = update(&mut m, Msg::PopoverOpened(key));
+                    assert_eq!(popups(&cmd), ["close"]);
+                }
+                assert_eq!(m.open_popover, None);
+                assert!(!is_active(&m, "clip") && !is_active(&m, "workspaces"));
+            }
+        }
+    }
+
+    /// The workspaces' popup was made for the screens, and closes when they are others. The
+    /// clipboard's does not care.
+    // Mutation check: go by the whole layout; do not close; close whatever is open.
+    #[test]
+    fn the_workspaces_popup_closes_as_the_screens_change() {
+        let layout = |width, stack: &[u32]| {
+            let screen = Rectangle {
+                x: 0,
+                y: 0,
+                width,
+                height: 720,
+            };
+            Msg::ScreenLayout(Some(ScreenLayout {
+                screens: vec![screen],
+                stack: stack.iter().copied().map(WindowId).collect(),
+            }))
+        };
+        let key = PopupKey::from_raw(4);
+        let (mut m, _, _) = asking();
+        let _ = update(&mut m, Msg::WorkspacesClicked);
+        assert_eq!(popups(&update(&mut m, layout(1280, &[1]))), ["open"]);
+        let _ = update(&mut m, Msg::PopoverOpened(key));
+        for same in [layout(1280, &[2, 1]), Msg::ScreenLayout(None)] {
+            assert!(popups(&update(&mut m, same)).is_empty());
+            assert_eq!(m.open_popover, Some(key));
+        }
+        assert_eq!(popups(&update(&mut m, layout(1024, &[1]))), ["close"]);
+        assert_eq!(m.open_popover, None);
+
+        let _ = update(&mut m, Msg::ClipButtonClicked);
+        let _ = update(&mut m, Msg::PopoverOpened(key));
+        assert!(popups(&update(&mut m, layout(1280, &[1]))).is_empty());
+        assert_eq!(m.open_popover, Some(key));
     }
 
     /// The workspaces still wait for their layout as the popup before them does not open.

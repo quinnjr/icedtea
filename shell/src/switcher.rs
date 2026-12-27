@@ -200,6 +200,14 @@ impl Switcher {
         self.state == State::Opening && self.opened == number
     }
 
+    /// Whether the popup is there, and fits other screens than those of `layout`.
+    pub(crate) fn is_made_for_other_screens(&self, layout: Option<&ScreenLayout>) -> bool {
+        let known = self.layout.as_ref().filter(|_| self.state == State::Open);
+        known
+            .zip(layout)
+            .is_some_and(|(known, layout)| known.screens != shown_screens(layout))
+    }
+
     /// Take in an answer. Returns whether the popup was waiting for it.
     pub(crate) fn answered(&mut self, layout: Option<ScreenLayout>) -> (bool, Cmd<Msg>) {
         self.asking = false;
@@ -209,8 +217,7 @@ impl Switcher {
         }
         // What was known is better than nothing.
         if let Some(mut layout) = layout {
-            layout.screens.retain(|at| at.width > 0 && at.height > 0);
-            layout.screens.truncate(MAX_SCREENS);
+            layout.screens = shown_screens(&layout);
             // The topmost stay.
             let below = layout.stack.len().saturating_sub(MAX_STACK);
             layout.stack.drain(..below);
@@ -373,6 +380,13 @@ impl Switcher {
         }
         self.shown.borrow().tiles.get(n).map(|tile| tile.id)
     }
+}
+
+/// The screens that a miniature has.
+fn shown_screens(layout: &ScreenLayout) -> Vec<Rectangle> {
+    let screens = layout.screens.iter().copied();
+    let screens = screens.filter(|at| at.width > 0 && at.height > 0);
+    screens.take(MAX_SCREENS).collect()
 }
 
 fn tile_id(id: u32) -> String {

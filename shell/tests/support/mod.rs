@@ -950,6 +950,27 @@ impl Panel {
         self.background
     }
 
+    /// Change the output that the bar is on, and wait until the bar spans what it is then.
+    ///
+    /// # Panics
+    ///
+    /// If it does not within [`timeout()`].
+    pub fn change_output(&mut self, change: OutputChange) {
+        let socket = &self.compositor.socket;
+        let name = OutputManagerClient::outputs(socket).remove(0).name;
+        OutputManagerClient::apply(socket, &name, change);
+        let (width, height) = self.compositor.output_size();
+        self.output = (width as u32, height as u32);
+        self.wait_until(
+            |lines| {
+                let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+                bar.and_then(|l| l.split_whitespace().nth(4)?.parse::<f32>().ok())
+                    .is_some_and(|w| (w - width as f32).abs() <= 2.0)
+            },
+            "the bar spans the output as it is now",
+        );
+    }
+
     #[must_use]
     pub fn output(&self) -> (u32, u32) {
         self.output
