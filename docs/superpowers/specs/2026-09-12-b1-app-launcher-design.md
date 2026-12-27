@@ -93,6 +93,10 @@ One new surface in the existing shell process (the panel's own pattern:
     it is for the window again. Shortcuts work meanwhile, and a menu that does
     come has what is typed from then on. That the menu has closed after all
     does not end it, unless the window got what was held.
+  - The same goes for a menu whose surface goes in the middle of a word, as when
+    the shell crashes, or closes it for a press outside while its first letters
+    are already typed. What follows Enter, Escape or a press on the menu is for
+    whatever has the keyboard next, and after the shortcut the shell says so.
   - A click on Start holds nothing. The compositor does not know what a click
     on the bar is for, and a hand on the mouse has yet to get to the keys. The
     shortcut right after such a click, before the menu is there, closes it.
