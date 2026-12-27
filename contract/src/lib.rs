@@ -154,6 +154,8 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   [`SettingsPage::name`], or on none in particular for an empty one.
 /// * `14` -- `StartMenuIs(tb)`: what the shell did for the `StartMenuRequested` of this `seq`,
 ///   `true` once the menu is on screen and `false` once it closes it. Keys are held until then.
+///   And the `StartMenuDismissed` signal, for Escape before the menu is there, which is answered
+///   in the same way.
 /// * `15` -- `ScreenLayout()->(a(iiii)au)` (a [`ScreenLayout`]), and the `ScreensChanged` signal.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a

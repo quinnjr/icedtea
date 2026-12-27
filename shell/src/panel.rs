@@ -676,6 +676,12 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 }
                 _ => {}
             }
+            if let CompositorUpdate::StartMenuDismissed(event) = *u {
+                if m.launcher_open {
+                    toggle_launcher(m);
+                }
+                return answer_shortcut(m, event, false);
+            }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
             sync_icons(m);
             if m.switcher.is_waiting() {
@@ -3565,6 +3571,15 @@ mod tests {
         assert_eq!(heard(Msg::StartClicked), []);
         assert_eq!(heard(Msg::LauncherShown(5)), []);
         assert_eq!(heard(asked(9)), [(9, false)], "and the popover as well");
+
+        // Escape closes it before it is there, and opens none.
+        let escape = |event| Msg::Compositor(Arc::new(CompositorUpdate::StartMenuDismissed(event)));
+        assert_eq!(heard(asked(10)), []);
+        assert_eq!(heard(escape(11)), [(11, false)]);
+        assert_eq!(heard(Msg::LauncherShown(6)), []);
+        assert_eq!(heard(escape(12)), [(12, false)]);
+        assert_eq!(heard(asked(13)), [], "it was closed");
+        assert_eq!(heard(Msg::LauncherShown(7)), [(13, true)]);
     }
 
     /// Whatever is pressed closes what is open, but for its own opener, whose click does that. It

@@ -1289,7 +1289,7 @@ pub struct State {
     /// this is what `layer_surface_unmapped`/`layer_surface_destroyed`
     /// check before calling `sync_seat_focus` to hand focus back to
     /// whatever the model says is focused.
-    layer_focus: Option<wlr::LayerSurfaceId>,
+    pub(crate) layer_focus: Option<wlr::LayerSurfaceId>,
     /// The active keyboard shortcuts inhibitors, each with what had the keyboard when it came:
     /// see [`Self::keyboard_root`].
     inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
@@ -1310,7 +1310,7 @@ pub struct State {
     /// removed at `popup_destroyed` -- and pruned wholesale when a chain's
     /// root dies, since a root's death takes its popups with it and the
     /// per-popup destroys may never be delivered.
-    popups: HashMap<crate::wayland::PopupKey, PopupEntry>,
+    pub(crate) popups: HashMap<crate::wayland::PopupKey, PopupEntry>,
     /// Creation-ordered; the tail is the topmost popup.
     ///
     /// Z-order itself is the scene's (contract §2.2: a popup's scene subtree
@@ -10216,6 +10216,7 @@ impl wlr::ToplevelHandler for State {
             entry.last_configured = None;
         }
         if self.layer_focus == Some(id) {
+            self.start_menu_loses_keyboard();
             self.layer_focus = None;
             self.sync_seat_focus();
         }
@@ -10232,6 +10233,7 @@ impl wlr::ToplevelHandler for State {
     fn layer_surface_destroyed(&mut self, id: wlr::LayerSurfaceId) {
         self.forget_popups_of_root(PopupRoot::Layer(id));
         if self.layer_focus == Some(id) {
+            self.start_menu_loses_keyboard();
             self.layer_focus = None;
             self.sync_seat_focus();
         }
@@ -11138,8 +11140,8 @@ impl wlr::SeatHandler for State {
             return false;
         }
 
-        let consumed =
-            self.handle_key(mods, event.keysym()).is_some() || self.typed_for_late_start_menu();
+        let consumed = self.handle_key(mods, event.keysym()).is_some()
+            || self.typed_with_start_menu(event.keysym());
         // `handle_key` -> `apply_action` mutates the model, and every
         // mutation owes exactly one event; flush here rather than at the
         // next unrelated sync.
@@ -11315,6 +11317,7 @@ impl wlr::SeatHandler for State {
         self.touch_active = true;
         self.quit_was_kept = false;
         self.tapping = None;
+        self.touched_with_start_menu();
     }
 
     /// A popup's or drag's grab is over: what had to wait for that is due. The

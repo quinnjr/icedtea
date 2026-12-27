@@ -64,6 +64,8 @@ pub enum CompositorUpdate {
     ScreensChanged,
     /// The shortcut for the start menu was pressed, as the signal of this number says.
     StartMenuRequested(u64),
+    /// Escape was pressed after that, before the menu was there.
+    StartMenuDismissed(u64),
 }
 
 impl TaskbarModel {
@@ -103,6 +105,7 @@ impl TaskbarModel {
             | CompositorUpdate::ShortcutsInhibited(_)
             | CompositorUpdate::PressedOutside
             | CompositorUpdate::StartMenuRequested(_)
+            | CompositorUpdate::StartMenuDismissed(_)
             | CompositorUpdate::ScreensChanged => {}
         }
     }
