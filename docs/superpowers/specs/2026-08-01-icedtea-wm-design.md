@@ -293,10 +293,18 @@ and what the window's client draws there itself.
   has answered the resize or something else has placed the window. The title bar
   does not leave the screen for that.
 - A touch on an edge does nothing yet: `wlr` does not say where a touch was.
-- As its screen gets smaller, by another mode or scale, or by a panel, a window that no longer
-  fits gets as small as what is left, or as its client allows, and is moved in. One that opens
-  larger than the screen does so too. What fits keeps its size. When there is more room again,
-  no window gets larger by itself.
+- As its screen gets smaller, by another mode or scale, or by a panel, or as it goes to another
+  screen because its own is lost, a window that no longer fits gets as small as what is left, or
+  as its client allows, but not below 160 by 80, and is moved in. One that opens larger than the
+  screen does so too. What fits keeps its size.
+- Such a window has the size that it had before again as far as there is room, and also its place
+  if it was not moved meanwhile. It is told so as the screen changes, or as the user puts it down
+  on one with more room. That size is its own until the user or the client gives it another one:
+  by an edge, or by drawing or asking for another size than it was told. What a client draws first
+  after it was told a size is its answer and no choice, as a terminal takes only whole lines.
+  Neither is a move one, nor to be snapped, maximized, fullscreen or minimized.
+- A window that the user has larger than the screen stays so wherever there is as much room as
+  there was then.
 
 Shortcuts act on the press of their key. A modifier that has an action of its
 own (Super opens the start menu) acts on its release, and only if nothing else

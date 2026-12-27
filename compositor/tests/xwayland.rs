@@ -562,8 +562,11 @@ fn an_x11_window_is_configured_before_it_is_mapped() {
 }
 
 /// An X11 window that opens larger than the screen is as large as that, and one that no longer
-/// fits is made smaller. The X server has it so as well.
-// Mutation checks: open it as large as it asks; have it follow at the size it has.
+/// fits is made smaller, behind the lock too. The X server has it so as well. It has its own size
+/// again where there is room, that which it asked for as it opened, or later.
+// Mutation checks: open it as large as it asks; have it follow at the size it has; do not remember
+// what it asked for as it opened; go on with that once it asks for another; tell it nothing while
+// the session is locked.
 #[test]
 fn an_x11_window_is_no_larger_than_the_screen() {
     let _x11_guard = x11_test_guard();
@@ -594,8 +597,35 @@ fn an_x11_window_is_no_larger_than_the_screen() {
     let (width, height) = comp.output_size();
     assert_is_all((width, height));
     let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
-    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(2.0));
+    let scale = |scale| {
+        OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(scale));
+    };
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "not locked");
+    scale(2.0);
     assert_is_all((width / 2, height / 2));
+    locker.unlock();
+    comp.settle();
+    let assert_has = |size: (i32, i32)| {
+        let is_told = poll_x_geometry(&conn, win, map_timeout(), |it| {
+            (i32::from(it.width), i32::from(it.height)) == size
+        });
+        let frame = comp.snapshot().windows[0].geometry;
+        assert!(is_told, "{size:?}: {frame:?}");
+        assert_eq!((frame.width, frame.height), (size.0, size.1 + bar));
+    };
+    scale(0.4);
+    assert_has((2000, 1500));
+    scale(2.0);
+    assert_is_all((width / 2, height / 2));
+    let asks = ConfigureWindowAux::new().width(500).height(300);
+    conn.configure_window(win, &asks).expect("ask");
+    conn.flush().expect("flush");
+    assert_has((500, 300));
+    scale(1.0);
+    comp.settle();
+    assert_has((500, 300));
 }
 
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM

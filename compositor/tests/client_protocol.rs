@@ -1969,8 +1969,10 @@ fn a_large_window_opens_on_the_output() {
 }
 
 /// A window that no longer fits on its output, which has another scale now, is told to be as small
-/// as that, but not smaller than its client lets it be. It stays so as there is more room again.
-// Mutation checks: have it follow at the size it has; pass over its least size.
+/// as that, but not smaller than its client lets it be. It has its own size and place again as
+/// there is room, also if its client takes only whole lines of what it is told.
+// Mutation checks: have it follow at the size it has; pass over its least size; have it stay so;
+// take what the client answers for its choice.
 #[test]
 fn a_window_gets_as_small_as_its_output() {
     use icedtea_harness::{OutputChange, OutputManagerClient};
@@ -1978,6 +1980,7 @@ fn a_window_gets_as_small_as_its_output() {
     let (width, height) = comp.output_size();
     let mut fits = TestClient::map_toplevel(&comp.socket, "fits", "fits");
     fits.draw((300, 200));
+    let mut lines = TestClient::map_toplevel_drawn(&comp.socket, "lines", "lines", (260, 180));
     let mut large = TestClient::map_toplevel_drawn(&comp.socket, "large", "large", (260, 180));
     let mut stiff = TestClient::map_toplevel_drawn(&comp.socket, "stiff", "stiff", (260, 180));
     stiff.set_size_limits((800, 100), (0, 0));
@@ -1990,6 +1993,8 @@ fn a_window_gets_as_small_as_its_output() {
     };
     let bar = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
     let fits_before = frame("fits");
+    let apps = ["large", "stiff", "lines"];
+    let before = apps.map(frame);
     assert_eq!((frame("large").2, frame("stiff").2), (900, 900));
 
     let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
@@ -2013,11 +2018,59 @@ fn a_window_gets_as_small_as_its_output() {
     assert_eq!(is[0], (0, 0, width, height));
     assert_eq!(is[1], (0, 0, 800, height));
     assert_eq!((is[2].2, is[2].3), (fits_before.2, fits_before.3));
+    lines.pump();
+    lines.draw((width - 7, height - bar - 11));
+    comp.settle();
+    assert_eq!(frame("lines"), (0, 0, width - 7, height - 11));
+    lines.pump();
+    lines.redraw();
     scale(1.0);
-    assert_eq!([frame("large"), frame("stiff"), frame("fits")], is);
+    assert_eq!(apps.map(frame), before);
+    assert_eq!(frame("fits"), is[2]);
     fits.detach();
     large.detach();
     stiff.detach();
+    lines.detach();
+}
+
+/// Behind the lock as well: what the client draws next is not taken for its answer, and it is told
+/// at once.
+// Mutation check: tell it nothing while the session is locked.
+#[test]
+fn a_window_gets_as_small_as_its_output_behind_the_lock() {
+    use icedtea_harness::{OutputChange, OutputManagerClient};
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let mut client = TestClient::map_toplevel(&comp.socket, "a", "a");
+    client.draw((900, 600));
+    comp.settle();
+    let before = comp.snapshot().windows[0].geometry;
+    assert_eq!(before.width, 900);
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session never locked");
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    client.answer_later();
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(2.0));
+    comp.settle();
+    // It has not heard of it yet.
+    client.draw((900, 600));
+    comp.settle();
+    let bar = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+    let content = (width / 2, height / 2 - bar);
+    assert!(client.wait_until(|c| c.last_configure() == Some(content)));
+    while client.answer_next(content) > 0 {}
+    locker.unlock();
+    comp.settle();
+    let is = comp.snapshot().windows[0].geometry;
+    assert_eq!(
+        (is.x, is.y, is.width, is.height),
+        (0, 0, width / 2, height / 2)
+    );
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(1.0));
+    comp.settle();
+    assert_eq!(comp.snapshot().windows[0].geometry, before);
+    client.detach();
 }
 
 /// So does a window that comes back larger. One that is no larger stays where the user has put
