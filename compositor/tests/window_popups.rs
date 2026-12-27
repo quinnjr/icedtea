@@ -171,3 +171,32 @@ fn a_window_whose_output_goes_off_keeps_no_menu_open() {
         }
     }
 }
+
+/// A menu closes when its window gets to another output, even if it has room there.
+// Mutation check: close only what has no room.
+#[test]
+fn a_menu_that_fits_on_the_other_output_closes_too() {
+    let comp = spawn();
+    let [_, right] = left_and_right(&comp);
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let _keyboard = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut window = window_at(&comp, &mut pointer, (1700, 300));
+    assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+    assert!(content(&comp).x >= 1280);
+    let serial = press(&comp, &mut pointer, &mut window);
+    release(&comp, &mut pointer);
+    window.open_popup(beside(20).grab(serial));
+    assert!(window.wait_until(|w| w.popup_has_keyboard(0)));
+    let (x, y, width, height) = window.popup_configured().expect("placed");
+
+    OutputManagerClient::apply(&comp.socket, &right, OutputChange::Disable);
+    comp.settle();
+    let after = content(&comp);
+    let (x, y) = (after.x + x, after.y + y);
+    assert!(x >= 0 && x + width <= 1280, "it has room: {x}");
+    assert!(y >= 0 && y + height <= 720, "it has room: {y}");
+    assert_eq!(comp.popups_dismissed(), 1);
+    assert!(window.wait_until(TestClient::popup_done));
+    assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+    window.detach();
+}
