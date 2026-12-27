@@ -46,8 +46,11 @@ pub(crate) struct StartMenu {
     holds: Duration,
     /// The process of the shell, if there is one.
     shell: Option<u32>,
+    /// The menu, until it goes. The name of the shell may go before that.
     surface: Option<LayerSurfaceId>,
-    /// Whether that has got the keyboard, once it is on screen.
+    /// The process that has it.
+    surface_of: Option<u32>,
+    /// Whether the menu has got the keyboard, once it is on screen.
     has_keyboard: Option<bool>,
     /// What the shell was asked last, until the keys have gone where they belong.
     asked: Option<Asked>,
@@ -102,6 +105,7 @@ impl Default for StartMenu {
             holds: HOLDS,
             shell: None,
             surface: None,
+            surface_of: None,
             has_keyboard: None,
             asked: None,
             typing: None,
@@ -163,7 +167,8 @@ impl StartMenu {
         let asked = self.asked?;
         let goes_to = if asked.is_open? {
             For::Menu {
-                id: self.surface?,
+                // Not the one that a shell before this left.
+                id: self.surface.filter(|_| self.surface_of == self.shell)?,
                 has_keyboard: self.has_keyboard?,
             }
         } else if self.surface.is_none() {
@@ -253,6 +258,7 @@ impl StartMenu {
 
     fn came(&mut self, id: LayerSurfaceId) {
         self.surface = Some(id);
+        self.surface_of = self.shell;
         self.has_keyboard = None;
     }
 
@@ -265,16 +271,16 @@ impl StartMenu {
     fn went(&mut self, id: LayerSurfaceId) {
         if self.surface == Some(id) {
             self.surface = None;
+            self.surface_of = None;
             self.has_keyboard = None;
         }
     }
 
-    /// It is another process, or none any more.
+    /// It is another process, or none any more. Its menu may be there yet, and is typed into: see
+    /// [`Self::breaks_off`].
     fn shell_is(&mut self, shell: Option<u32>) {
         if self.shell != shell {
             self.shell = shell;
-            self.surface = None;
-            self.has_keyboard = None;
             self.asked = None;
         }
     }
@@ -493,10 +499,6 @@ impl State {
     }
 
     pub(crate) fn shell_is(&mut self, shell: Option<u32>) {
-        // Its name may go before its surfaces do.
-        if self.start_menu.shell != shell {
-            self.start_menu_loses_keyboard();
-        }
         self.start_menu.shell_is(shell);
     }
 }
@@ -657,6 +659,30 @@ mod tests {
             end(&mut menu);
             assert!(!menu.typed(at(200), false));
         }
+    }
+
+    /// A menu is known until it goes, and gets nothing of what the next shell is asked for.
+    // Mutation checks: forget it with the name; take it for that of the next shell.
+    #[test]
+    fn a_menu_outlasts_the_name_of_its_shell() {
+        let id = LayerSurfaceId::dangling_for_test();
+        let mut menu = StartMenu::default();
+        menu.shell_is(Some(1));
+        menu.came(id);
+        menu.is_on_screen(id, true);
+        for shell in [None, Some(2)] {
+            menu.shell_is(shell);
+            assert_eq!(menu.surface, Some(id), "{shell:?}");
+        }
+        assert!(menu.ask(1, None));
+        menu.answered(Some(2), 1, true);
+        assert_eq!(menu.settles(), None, "it is of the shell before");
+
+        // As when that lost the bus for a moment.
+        menu.shell_is(Some(1));
+        assert!(menu.ask(2, None));
+        menu.answered(Some(1), 2, true);
+        assert!(matches!(menu.settles(), Some(For::Menu { .. })));
     }
 
     /// Only text counts, and not what follows the key or the press that closes the menu. The shell
