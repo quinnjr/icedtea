@@ -40,6 +40,10 @@ use crate::widgets::{
 use crate::window::focus::{Binding, FocusDirection, window_binding};
 use crate::window::keyboard::Mods;
 
+/// How thick the line is, and how large what is dragged along it.
+const TRACK: f32 = 4.0;
+const KNOB: f32 = 16.0;
+
 /// A `GtkScale` over `lower..=upper`.
 #[must_use]
 pub fn scale<Msg: Clone + 'static>(lower: f64, upper: f64) -> View<Msg> {
@@ -780,36 +784,42 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             ..style.color()
         };
         self.draw_texts(canvas, alloc.content_box, content, faint, cx.fonts);
-        // The trough's highlight runs from its origin to the slider centre, and
-        // the fill to its level.
-        let up_to = |centre: f32| match self.orientation {
-            Orientation::Horizontal => Rect::new(
-                content.x,
-                content.y,
-                (centre - content.x).max(0.0),
-                content.height,
-            ),
-            Orientation::Vertical => Rect::new(
-                content.x,
-                content.y,
-                content.width,
-                (centre - content.y).max(0.0),
-            ),
+        let is_wide = self.orientation == Orientation::Horizontal;
+        let (start, length, across) = if is_wide {
+            (content.x, content.width, content.height)
+        } else {
+            (content.y, content.height, content.width)
         };
-        let fill = self
-            .fill
-            .as_ref()
-            .map(|_| up_to(self.position_of(self.fill_level, content)));
-        if let Some(fill) = fill.filter(|fill| !fill.is_empty()) {
-            canvas.draw_rect(&fill.to_skia(), &crate::paint::fill_paint(faint));
+        if length <= 0.0 || across <= 0.0 {
+            return self.draw_value || !self.marks.is_empty();
         }
-        let highlight = up_to(self.slider_centre(content));
-        if highlight.is_empty() {
-            return self.draw_value || !self.marks.is_empty() || fill.is_some();
+        // In the middle, from the one place to the other, and so thick.
+        let part = |from: f32, to: f32, thick: f32| {
+            let (length, aside) = ((to - from).max(0.0), (across - thick) / 2.0);
+            if is_wide {
+                Rect::new(from, content.y + aside, length, thick)
+            } else {
+                Rect::new(content.x + aside, from, thick, length)
+            }
+        };
+        let mut draw = |rect: Rect, colour| {
+            canvas.draw_rect(&rect.to_skia(), &crate::paint::fill_paint(colour));
+        };
+        let track = TRACK.min(across);
+        draw(part(start, start + length, track), faint);
+        if self.fill.is_some() {
+            let level = self.position_of(self.fill_level, content);
+            draw(part(start, level, track), faint);
         }
-        canvas.draw_rect(
-            &highlight.to_skia(),
-            &crate::paint::fill_paint(style.color()),
+        // All of it stays in the content, which is what is painted again.
+        let half = (KNOB.min(across) / 2.0).min(length / 2.0);
+        let centre = self
+            .slider_centre(content)
+            .clamp(start + half, start + length - half);
+        draw(part(start, centre, track), style.color());
+        draw(
+            part(centre - half, centre + half, 2.0 * half),
+            style.color(),
         );
         true
     }
