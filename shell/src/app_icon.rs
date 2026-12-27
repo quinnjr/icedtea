@@ -438,6 +438,7 @@ mod tests {
 
     impl crate::compositor_client::CompositorCommands for NoWm {
         fn focus_window(&self, _: u32) {}
+        fn minimize_window(&self, _: u32) {}
         fn close_window(&self, _: u32) {}
         fn set_workspace(&self, _: u32) {}
         fn spawn_app(&self, _: &str) -> bool {

@@ -292,6 +292,7 @@ fn without_layout(err: &dyn std::error::Error) {
 /// mock in place of the real D-Bus proxy.
 pub trait CompositorCommands {
     fn focus_window(&self, id: u32);
+    fn minimize_window(&self, id: u32);
     fn close_window(&self, id: u32);
     fn set_workspace(&self, id: u32);
     /// Launch one allowlisted app by `.desktop` id via the compositor's
@@ -352,7 +353,7 @@ impl CompositorProxy {
 
 impl CompositorCommands for CompositorProxy {
     // zbus's #[interface] exposes Rust methods in PascalCase, so the wire
-    // members are FocusWindow/CloseWindow/SetWorkspace (matching GetState).
+    // members are FocusWindow/MinimizeWindow/CloseWindow/SetWorkspace (matching GetState).
     fn focus_window(&self, id: u32) {
         let _ = self.conn.call_method(
             Some(COMPOSITOR_BUS_NAME),
@@ -360,6 +361,15 @@ impl CompositorCommands for CompositorProxy {
             Some(COMPOSITOR_IFACE),
             "FocusWindow",
             &(id,),
+        );
+    }
+    fn minimize_window(&self, id: u32) {
+        let _ = self.conn.call_method(
+            Some(COMPOSITOR_BUS_NAME),
+            COMPOSITOR_PATH,
+            Some(COMPOSITOR_IFACE),
+            "MinimizeWindow",
+            &(id, true),
         );
     }
     fn close_window(&self, id: u32) {
