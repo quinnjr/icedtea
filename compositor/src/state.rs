@@ -8797,6 +8797,9 @@ impl State {
 
     /// Have the compositor library's handle, once boot has one, and make it what is chosen.
     pub fn use_runtime(&mut self, runtime: wlr::Runtime) {
+        // Or a film keeps the screen on in a window that nobody can see. Which windows those
+        // are is told where they are shown and hidden.
+        runtime.set_idle_inhibit_by_visibility(true);
         self.wayland.attach(runtime);
         self.show_chosen_pointer();
     }
