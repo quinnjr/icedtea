@@ -2877,6 +2877,63 @@ mod tests {
         }
     }
 
+    /// The second click of two quick ones may be handled together with the popup's opening. The
+    /// tile that is given the focus is there still.
+    // Mutation check: close with the tiles.
+    #[test]
+    fn a_popup_that_closes_as_it_opens_has_what_gets_the_focus() {
+        use icedtea_ui::view::app::ScriptStep;
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut m, _, _) = asking();
+        m.bar_width = 400;
+        let hook = popup_hook(Rc::clone(&m.dismissed_popover));
+        let told = Rc::<RefCell<Vec<String>>>::default();
+        let heard = Rc::clone(&told);
+        let app = icedtea_ui::view::App::new(
+            m,
+            move |m: &mut PanelModel, msg| {
+                heard.borrow_mut().push(format!("{msg:?}"));
+                update(m, msg)
+            },
+            view,
+        )
+        .with_sheet_from(crate::style::following(crate::style::For::Panel))
+        .on_popup(hook);
+        let script = [
+            Msg::WorkspacesClicked,
+            Msg::SwitcherDue(1),
+            Msg::WorkspacesClicked,
+        ];
+        let script = script.map(ScriptStep::Message).into();
+        let log = Log::default();
+        let sink = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let clock = Rc::new(icedtea_ui::anim::ManualClock::ticking());
+            app.run_offscreen((400, 300), clock, script)
+                .expect("it runs");
+        });
+        let told = told.borrow();
+        let opened = told.iter().position(|msg| msg.starts_with("PopoverOpened"));
+        let opened = opened.expect("it opened");
+        assert_eq!(told[opened + 1], "WorkspacesClicked");
+        let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!said.contains("no widget to focus"), "{said}");
+    }
+
     /// The workspaces still wait for their layout as the popup before them does not open.
     // Mutation check: close what there is whenever one fails.
     #[test]

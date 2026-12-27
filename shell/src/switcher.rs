@@ -186,12 +186,13 @@ impl Switcher {
         self.state == State::Waiting
     }
 
-    /// It is closed, or is to be.
+    /// It is closed, or is to be. The tiles stay until it opens again: the popup is there until
+    /// all that came with this is handled, and one of them may have been given the keyboard.
+    /// They are names and places, no pictures.
     pub(crate) fn close(&mut self) {
         self.state = State::Closed;
         (self.wants_layout, self.is_resized) = (false, false);
         self.layout = None;
-        *self.shown.borrow_mut() = Shown::default();
     }
 
     /// Whether the layout is late for the `number`th opening, which goes on without it.
@@ -354,6 +355,9 @@ impl Switcher {
 
     /// Move the keyboard by columns and rows.
     pub(crate) fn step(&mut self, columns: i32, rows: i32) -> Cmd<Msg> {
+        if self.state != State::Open {
+            return Cmd::None;
+        }
         let shown = self.shown.borrow();
         let at = shown.tiles.iter().position(|tile| tile.id == self.cursor);
         let next = step(shown.tiles.len(), shown.columns, at, (columns, rows));
@@ -362,8 +366,11 @@ impl Switcher {
         })
     }
 
-    /// The workspace of the `n`th tile, from 0.
+    /// The workspace of the `n`th tile, from 0, while it is open.
     pub(crate) fn nth(&self, n: usize) -> Option<u32> {
+        if self.state != State::Open {
+            return None;
+        }
         self.shown.borrow().tiles.get(n).map(|tile| tile.id)
     }
 }
@@ -983,5 +990,26 @@ mod tests {
         assert_eq!(press(11, Some("0"), Mods::empty()), None);
         assert_eq!(press(16, Some("q"), Mods::empty()), None);
         assert_eq!(press(2, Some("1"), Mods::CTRL), None);
+    }
+
+    /// Its tiles are there still once it is closed, but no key goes to them.
+    // Mutation check: take a digit, or an arrow, once it is closed.
+    #[test]
+    fn no_key_does_anything_once_it_is_closed() {
+        let workspace = |id| WorkspaceInfo {
+            id,
+            name: String::new(),
+        };
+        let taskbar = TaskbarModel {
+            workspaces: vec![workspace(0), workspace(1)],
+            ..TaskbarModel::default()
+        };
+        let mut switcher = Switcher::default();
+        let _ = switcher.popup(&taskbar, &BarIcons::default(), (1280, 28));
+        assert_eq!(switcher.nth(1), Some(1));
+        assert!(matches!(switcher.step(1, 0), Cmd::FocusId(_)));
+        switcher.close();
+        assert_eq!(switcher.nth(1), None);
+        assert!(matches!(switcher.step(1, 0), Cmd::None));
     }
 }
