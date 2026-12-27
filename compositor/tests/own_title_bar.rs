@@ -470,3 +470,67 @@ fn a_window_that_comes_back_is_told_what_it_asks_for() {
     }
     client.detach();
 }
+
+/// A window that hides while it is dragged is let go of, also if another one has the focus by
+/// then, and comes back to where it was.
+// Mutation check: do not look at the grab in `sync_window_to_scene`.
+#[test]
+fn a_window_that_hides_while_it_is_dragged_is_let_go_of() {
+    for hides in [false, true] {
+        let mut desk = Desk::new();
+        let mut client = desk.map("a.app");
+        let was = desk.frame("a.app");
+        let at = (was.x + 100, was.y + 10);
+        desk.go(at);
+        desk.button(LEFT, true);
+        desk.go((at.0 + 50, at.1 + 50));
+        let other = desk.map("b.app");
+        client.pump();
+        if hides {
+            client.unmap();
+            desk.settle();
+            client.remap();
+        }
+        desk.go((at.0 + 90, at.1 + 80));
+        desk.button(LEFT, false);
+        let is = desk.frame("a.app");
+        let by = if hides { (0, 0) } else { (90, 80) };
+        assert_eq!((is.x - was.x, is.y - was.y), by, "hides: {hides}");
+        client.detach();
+        other.detach();
+    }
+}
+
+/// One that was maximized until it was dragged is where it floated before.
+// Mutation check: do not let go of it first in `discard_state`.
+#[test]
+fn a_maximized_window_that_hides_while_it_is_dragged_is_not_maximized_again() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("a.app");
+    let was = desk.frame("a.app");
+    let id = desk.id("a.app");
+    desk.send(DbCommand::Maximize(id, true));
+    client.redraw();
+    let at = desk.frame("a.app");
+    let at = (at.x + 100, at.y + 10);
+    desk.go(at);
+    desk.button(LEFT, true);
+    desk.go((at.0 + 50, at.1 + 50));
+    assert!(
+        !desk.window("a.app").maximized,
+        "control: it is dragged off"
+    );
+    client.redraw();
+    desk.settle();
+    client.pump();
+    client.unmap();
+    desk.settle();
+    client.commit();
+    desk.settle();
+    client.redraw();
+    desk.go((at.0 + 90, at.1 + 80));
+    desk.button(LEFT, false);
+    let is = desk.window("a.app");
+    assert_eq!((is.geometry, is.maximized), (was, false));
+    client.detach();
+}

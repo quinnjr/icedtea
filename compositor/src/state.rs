@@ -4723,6 +4723,21 @@ impl State {
         // already out of the model by this point, so there is nothing left
         // to sync on the losing end.
         self.sync_focus_change(None);
+        self.leave_out_of_cycling(id);
+    }
+
+    /// Have an alt-tab session that is under way go on without window `id`, which is gone or
+    /// hidden: there is no step to it.
+    fn leave_out_of_cycling(&mut self, id: WindowId) {
+        let focused = self.focused_id();
+        if !self.alt_tab.is_active() || !self.alt_tab.leave_out(id, focused) {
+            return;
+        }
+        self.emit(Event::AltTabState(AltTabState {
+            active: true,
+            entries: self.alt_tab.entries().to_vec(),
+            index: self.alt_tab.index(),
+        }));
     }
 
     /// Remove the managed X11 (Xwayland) window backing surface `id`, if any.
@@ -4795,10 +4810,7 @@ impl State {
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
         self.window_manager.set_has_own_bar(window_id, has_own_bar);
-        self.raise(window_id);
-        self.keep_back_behind_lock(window_id, previous);
-        self.sync_window_to_scene(window_id);
-        self.sync_focus_change(previous);
+        self.show_opened(window_id, previous);
         // What the client asked for before it was mapped, in `mapped`'s order.
         if requested.maximized {
             self.set_maximized_target(window_id, true);
@@ -5172,6 +5184,25 @@ impl State {
         }
     }
 
+    /// Have window `id`, which its client has just hidden, be where it last floated: xdg-shell
+    /// discards with an unmap what it was besides, and wlroots what its client asked for. What that
+    /// asks for from here on counts for when it is shown again.
+    fn discard_state(&mut self, id: WindowId) {
+        // First of all, as a window that is dragged goes back to what it was before.
+        self.let_go_of(id);
+        self.window_manager.set_fullscreen(id, false);
+        if let Some(below) = self.fullscreen_saved_geometry.remove(&id) {
+            self.window_manager.set_geometry(id, below);
+        }
+        self.float(id);
+    }
+
+    /// Whether a client may not have its window `id` cover the desktop now: behind the lock, where
+    /// nobody sees who does. One that is yet to be shown again may, as a new one.
+    fn may_not_cover(&self, id: WindowId) -> bool {
+        self.session_locked && !self.window_manager.is_hidden(id)
+    }
+
     /// Apply a client-requested maximize/unmaximize for `toplevel`, reporting
     /// whether the model actually changed -- i.e. whether
     /// `sync_window_to_scene` will have sent the client a configure of its
@@ -5180,8 +5211,7 @@ impl State {
     /// answer with a bare configure instead, so the request is never left
     /// unanswered.
     ///
-    /// Refused behind the lock, where nobody sees who covers the desktop. The
-    /// way back is not.
+    /// Refused where [`Self::may_not_cover`] says so. The way back is not.
     ///
     /// Wired to `ToplevelHandler::request_maximize`.
     pub fn reconcile_maximized(
@@ -5196,7 +5226,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.maximized != target);
-        let changes = changes && !(target && self.session_locked);
+        let changes = changes && !(target && self.may_not_cover(id));
         changes && self.set_maximized_target(id, target).is_some()
     }
 
@@ -5215,7 +5245,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.fullscreen != target);
-        let changes = changes && !(target && self.session_locked);
+        let changes = changes && !(target && self.may_not_cover(id));
         changes && self.set_fullscreen_target(id, target).is_some()
     }
 
@@ -6648,6 +6678,18 @@ impl State {
 
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
         use crate::dbus::DbCommand;
+        // A window that is hidden is closed for all others. This one was named before that was
+        // known there.
+        if let DbCommand::Focus(id)
+        | DbCommand::Close(id)
+        | DbCommand::Minimize(id, _)
+        | DbCommand::Maximize(id, _)
+        | DbCommand::Fullscreen(id, _)
+        | DbCommand::MoveToWorkspace(id, _) = cmd
+            && self.window_manager.is_hidden(id)
+        {
+            return None;
+        }
         match cmd {
             DbCommand::Focus(id) => {
                 let previous = self.focused_id();
@@ -8427,19 +8469,39 @@ impl State {
         let previous = self.focused_id();
         let id = self.window_manager.add_window(app_id, title, pid, geometry);
         self.wayland.bind(id, toplevel);
-        // It has its place since it was created, below those that were since.
-        self.raise(id);
-        self.keep_back_behind_lock(id, previous);
         // What its client said of the title bar before there was a window, and was answered at
         // `initial_commit`. One that said nothing sees to it itself.
         self.window_manager
             .set_has_own_bar(id, self.has_own_bar(toplevel));
+        self.show_opened(id, previous);
+        self.emit_pending();
+    }
+
+    /// Show window `id`, which has the focus as it has just opened, above all others, and give it
+    /// the keyboard. `previous` had the focus before.
+    fn show_opened(&mut self, id: WindowId, previous: Option<WindowId>) {
+        // It has its place since it was created, below those that were since.
+        self.raise(id);
+        self.keep_back_behind_lock(id, previous);
         // Explicit sync of the new window first (re-review minor 2):
         // `sync_focus_change` also reaches it today, but only because
-        // `add_window` autofocuses onto the active workspace.
+        // it was focused on the active workspace.
         self.sync_window_to_scene(id);
         self.sync_focus_change(previous);
-        self.emit_pending();
+    }
+
+    /// Show window `id` again, which its client had hidden, as one that opens: where the user is,
+    /// on top, and with the keyboard. One that was minimized as it was hidden no longer is. Its
+    /// size and place are still its own.
+    fn open_again(&mut self, id: WindowId) {
+        let previous = self.focused_id();
+        // Before the others are told of it.
+        let active = self.window_manager.active_workspace();
+        self.window_manager.set_workspace(id, active);
+        self.window_manager.set_minimized(id, false);
+        self.window_manager.set_mapped(id, true);
+        self.window_manager.focus(id);
+        self.show_opened(id, previous);
     }
 
     /// Window `id`, which has just opened on top, takes neither the keyboard nor the place on
@@ -8494,7 +8556,8 @@ impl State {
     /// Stage the size and state `toplevel` will have once `mapped` has run, so
     /// that the client's very first buffer is already the right one instead of
     /// being resized a frame later. That is what it asked for if it was never
-    /// mapped, and its window's if it was.
+    /// mapped, and its window's if it was: where that last floated, or what it
+    /// has asked for since it hid.
     ///
     /// The size is that of the content, not of the frame.
     fn stage_opening(&mut self, toplevel: &wlr::Toplevel<'_>) {
@@ -8537,6 +8600,9 @@ impl State {
         if let Some(runtime) = self.wayland.runtime() {
             runtime.set_toplevel_maximized(toplevel.id(), maximized);
             runtime.set_toplevel_fullscreen(toplevel.id(), fullscreen);
+            // wlroots still has these from before it was hidden.
+            runtime.set_toplevel_activated(toplevel.id(), false);
+            runtime.set_toplevel_tiled(toplevel.id(), wlr::Edges::default());
         }
         self.opening.insert(key, opening);
     }
@@ -8740,6 +8806,9 @@ impl State {
 
     /// Have the compositor library's handle, once boot has one, and make it what is chosen.
     pub fn use_runtime(&mut self, runtime: wlr::Runtime) {
+        // Or a film keeps the screen on in a window that nobody can see. Which windows those
+        // are is told where they are shown and hidden.
+        runtime.set_idle_inhibit_by_visibility(true);
         self.wayland.attach(runtime);
         self.show_chosen_pointer();
     }
@@ -9747,14 +9816,9 @@ impl wlr::ToplevelHandler for State {
         let key = crate::wayland::ToplevelKey::new(id);
         self.opening.remove(&key);
         if let Some(window_id) = self.wayland.window_for(key) {
-            // Remapped after an unmap: the model row survived, so this is a
-            // visibility change rather than a new window. Task 14: the
-            // model itself now tracks that state, so flip it back before
-            // syncing -- otherwise `is_visible`/`alt_tab_entries` would keep
-            // treating a window the client just remapped as still absent.
+            // Remapped after an unmap: the model row survived.
             tracing::info!(?id, ?window_id, "toplevel remapped");
-            self.window_manager.set_mapped(window_id, true);
-            self.sync_window_to_scene(window_id);
+            self.open_again(window_id);
             let was = self.window_manager.get(window_id).map(|w| w.geometry);
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
             let is = self.window_manager.get(window_id).map(|w| w.geometry);
@@ -9844,7 +9908,9 @@ impl wlr::ToplevelHandler for State {
         // covered too; when no successor exists it clears the pointer,
         // matching `remove_window`.
         self.window_manager.release_focus(window);
+        self.discard_state(window);
         self.sync_focus_change(previous);
+        self.leave_out_of_cycling(window);
         self.emit_pending();
     }
 
@@ -9935,7 +10001,9 @@ impl wlr::ToplevelHandler for State {
             return;
         };
         self.note_size_limits(window_id, toplevel.state());
-        if toplevel.configure_pending() {
+        // The commit that hides a window comes with the size of the frame before it, and what it
+        // was then is discarded by now. `mapped` adopts the next one.
+        if toplevel.configure_pending() || self.window_manager.is_hidden(window_id) {
             return;
         }
         self.adopt_drawn_size(window_id, toplevel.window_geometry());
@@ -10396,10 +10464,8 @@ impl wlr::ToplevelHandler for State {
         }
         if let Some(&window_id) = self.xwayland_windows.get(&sid) {
             // Remapped after an unmap while the row survived (an X11 window can
-            // unmap and map again keeping its id). Treat it as a visibility
-            // change, matching the xdg `mapped` remap arm.
-            self.window_manager.set_mapped(window_id, true);
-            self.sync_window_to_scene(window_id);
+            // unmap and map again keeping its id), as in the xdg `mapped`.
+            self.open_again(window_id);
             self.emit_pending();
             return;
         }
@@ -13464,6 +13530,32 @@ mod tests {
             rx.try_recv().is_err(),
             "no session was active, nothing should be emitted"
         );
+    }
+
+    /// An alt-tab session has no step to a window that goes meanwhile, and one with no window left
+    /// ends as any other. An X11 window that is hidden goes as well.
+    // Mutation check: do not leave it out in `forget_window`.
+    #[test]
+    fn an_alt_tab_session_goes_on_without_a_window_that_is_gone() {
+        let (mut state, rx) = state_with_output(1000, 800);
+        let [a, b, c] =
+            ["a", "b", "c"].map(|it| state.window_manager.add_window(it, it, 1, DEFAULT_GEO));
+        state.apply_action("cycle:alt_tab").unwrap();
+        assert_eq!(state.focused_id(), Some(b));
+        state.forget_window(a);
+        state.apply_action("cycle:alt_tab").unwrap();
+        assert_eq!(state.focused_id(), Some(c));
+        for id in [b, c] {
+            state.forget_window(id);
+        }
+        state.apply_action("cycle:alt_tab").unwrap();
+        state.end_alt_tab();
+        let told = rx.try_iter().filter_map(|e| match e.event {
+            Event::AltTabState(told) => Some((told.active, told.entries)),
+            _ => None,
+        });
+        assert_eq!(told.last(), Some((false, vec![])));
+        assert!(!state.alt_tab.is_active());
     }
 
     /// Important #2: `saved_geometry` used to be a single map shared by

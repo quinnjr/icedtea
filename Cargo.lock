@@ -1585,6 +1585,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
+ "wayland-protocols-plasma",
  "wayland-protocols-wlr",
  "wlr",
  "xkbcommon 0.8.0",
@@ -4032,6 +4033,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wayland-protocols-plasma"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b6d8cf1eb2c1c31ed1f5643c88a6e53538129d4af80030c8cabd1f9fa884d91"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-scanner",
+]
+
+[[package]]
 name = "wayland-protocols-wlr"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4238,9 +4252,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wlr"
-version = "0.20.43"
+version = "0.20.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dcea17ccd6e2e0d40beb06418b6cf9fb0fc8de128722250b1db755842aa5edf"
+checksum = "f0fbb3aaf110e666cb3ec2933ece31eeb77906f3eab5f29a29cc5a773ab416e4"
 dependencies = [
  "pkg-config",
  "wayland-sys",
