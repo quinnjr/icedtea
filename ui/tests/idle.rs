@@ -83,12 +83,18 @@ impl Running {
                 },
                 move |on: &bool| -> View<Msg> {
                     let mut classes = vec![class];
-                    if *on {
+                    let is_counting = class == "counting";
+                    if *on && !is_counting {
                         classes.push("on");
                     }
+                    let text = match (is_counting, *on) {
+                        (false, _) => "hello",
+                        (true, false) => "0",
+                        (true, true) => "1",
+                    };
                     box_(
                         Orientation::Horizontal,
-                        [button::<Msg>("hello").classes(&classes)],
+                        [button::<Msg>(text).classes(&classes)],
                     )
                 },
             )
@@ -208,10 +214,11 @@ fn an_endless_animation_keeps_the_window_going_at_the_frame_rate() {
 
 /// What happens in the window is no reason to paint its popup, and what changes nothing on
 /// either is no reason to paint at all.
-// Mutation check: paint every surface with each frame.
+// Mutation check: paint every surface with each frame; paint again after each frame; go by the
+// nodes alone, which do not know the text.
 #[test]
 fn only_the_surface_that_changed_is_painted() {
-    let app = Running::start("plain");
+    let app = Running::start("counting");
     let mut commits = app.settled();
     for in_popup in [false, true] {
         if in_popup {
@@ -220,8 +227,7 @@ fn only_the_surface_that_changed_is_painted() {
         }
         app.tx.send(Msg::Toggle).expect("the app is running");
         let after = app.settled_past(commits);
-        // The change, and the layout it left.
-        assert!(after - commits <= 2, "{} commits", after - commits);
+        assert_eq!(after - commits, 1, "one digit is as wide as another");
         app.tx.send(Msg::Nothing).expect("the app is running");
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(app.commits(), after, "nothing changed");

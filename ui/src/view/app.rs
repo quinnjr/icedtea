@@ -6058,10 +6058,11 @@ mod tests {
 
     /// A popup that closes under the pointer takes the pointer with it, also
     /// when that was over none of its nodes: its place in the popup says
-    /// nothing about the window.
+    /// nothing about the window. So does one that has the keyboard, and no
+    /// surface shows a ring until one is told that it has it.
     ///
     /// Mutation check: have `close_popup` look at the hovered node alone, or
-    /// at no popup but the one it closes.
+    /// at no popup but the one it closes; leave the ring.
     #[test]
     fn a_popup_that_closes_takes_the_pointer_with_it() {
         let popup = |key: u64| PopupSurface::<()> {
@@ -6087,9 +6088,17 @@ mod tests {
             let mut rt = runtime::<()>(Node::new("window"), Vec::new());
             rt.popups = vec![popup(1), popup(2)];
             rt.pointer_target = target;
+            rt.keyboard_target = target;
             rt.pointer_inside = true;
             close_popup(&mut rt, PopupKey(closes));
             assert_eq!(rt.pointer_inside, inside, "{target:?} {closes}");
+            assert_eq!(rt.focus.focus_visible(), inside, "{target:?} {closes}");
+            let keyboard = if inside {
+                target
+            } else {
+                SurfaceTarget::Window
+            };
+            assert_eq!(rt.keyboard_target, keyboard, "{target:?} {closes}");
         }
     }
 
