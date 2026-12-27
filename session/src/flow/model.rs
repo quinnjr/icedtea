@@ -185,6 +185,8 @@ struct Line {
 const UNLOCK_TIME: Duration = Duration::from_secs(1);
 /// When the compositor locks if nobody has since sleep was announced.
 const COMPOSITOR_LOCKS: Duration = Duration::from_millis(1500);
+/// How long a lock screen is gone when the compositor tells.
+const GONE_DELAY: Duration = Duration::from_secs(1);
 
 const RUNS: u8 = 0;
 const HAS_LOCKED: u8 = 1;
@@ -309,6 +311,8 @@ struct Model {
     shown: Cell<u32>,
     crashes: Cell<u32>,
     locked_at: Cell<Instant>,
+    /// When the compositor tells that the lock screen is gone, unless there is another by then.
+    gone_at: Cell<Option<Instant>>,
     /// The compositor's word of the last lock did not get through.
     is_lock_missed: Cell<bool>,
     /// Whether the session was locked when the last locker was started.
@@ -613,6 +617,7 @@ impl Model {
             shown: Cell::new(0),
             crashes: Cell::new(0),
             locked_at: Cell::new(Instant::now()),
+            gone_at: Cell::new(None),
             is_lock_missed: Cell::new(false),
             was_started_locked: Cell::new(false),
             started_at: Cell::new(0),
@@ -829,6 +834,7 @@ impl Model {
         if was == HAS_LOCKED && self.is_locked.get() && self.is_up_to_date() {
             self.is_wrong("the lock screen was ended");
         }
+        self.goes(was);
         let had_no_lock =
             !self.was_started_locked.get() && self.started_at.get() == self.locks.get();
         let is_new = was == RUNS && self.must_lock.get() && had_no_lock;
@@ -924,6 +930,22 @@ impl Model {
         }
     }
 
+    /// A locker ends that was in this state.
+    fn goes(&self, was: u8) {
+        if was == HAS_LOCKED && self.is_locked.get() {
+            self.gone_at.set(Some(self.now.get() + GONE_DELAY));
+        }
+    }
+
+    fn tell_of_gone(&self) {
+        if self.gone_at.get().is_some_and(|at| at <= self.now.get()) {
+            self.gone_at.set(None);
+            if self.is_locked.get() && self.locker(HAS_LOCKED).is_none() {
+                Self::send(&self.compositor, Signal::Locked(true));
+            }
+        }
+    }
+
     /// The daemon has yet to hear of a lock, or to be done with that.
     fn is_lock_unheard(&self) -> bool {
         let line = self.compositor.borrow();
@@ -1006,7 +1028,7 @@ impl Model {
                 let is_early = is_new && locker.load(Ordering::Relaxed) == RUNS;
                 self.failed_at.set(is_early.then_some(now));
                 self.is_failure_seen.set(false);
-                locker.store(FAILED, Ordering::Relaxed);
+                self.goes(locker.swap(FAILED, Ordering::Relaxed));
             }
             Unlocked => {
                 let locker = self.locker(HAS_LOCKED).expect("a locker");
@@ -1412,11 +1434,14 @@ impl Model {
             let sleep = self.sleep.get().filter(|_| is_open);
             let locks = sleep.and_then(|sleep| Some(sleep.since? + COMPOSITOR_LOCKS));
             let ends = self.ends_by.get();
-            let next = keeper.into_iter().chain(locks).chain(ends).min();
+            let gone = self.gone_at.get();
+            let next = keeper.into_iter().chain(locks).chain(ends).chain(gone);
+            let next = next.min();
             let Some(due) = next.filter(|due| *due <= until) else {
                 break;
             };
             self.now.set(due.max(self.now.get()));
+            self.tell_of_gone();
             self.go_on();
             if self.is_asleep.get() {
                 return;
