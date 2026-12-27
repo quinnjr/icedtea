@@ -201,6 +201,9 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
     ) -> Result<usize, LayoutError> {
         let now = look.clock.now();
         self.layout.drop_styles();
+        if look.painting == Painting::All {
+            self.anims.forget();
+        }
         let (sheet, env) = (look.sheet, &look.env);
         let restyled = restyle_tree(self.root, sheet, env, self.styles, self.anims, now);
         let mut measure = ControllerMeasure {
@@ -254,6 +257,8 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             icons: &mut *look.icons,
             text: None,
         };
+        #[cfg(test)]
+        PAINTS.with(|n| n.set(n.get() + 1));
         let mut painter = ControllerPainter {
             instances: &mut *self.instances,
         };
@@ -470,4 +475,10 @@ pub(super) fn copy(picture: &Surface, size: (u32, u32)) -> Result<Surface, Surfa
     let mut copy = new_picture(size).ok_or(SurfaceError::Render("offscreen raster surface"))?;
     copy.pixels_mut().copy_from_slice(picture.pixels());
     Ok(copy)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a surface has been painted.
+    pub(super) static PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::anim::{AnimationState, Overrides};
 use crate::css::cascade::CompiledSheet;
 use crate::css::computed::{ComputedStyle, ResolveEnv};
-use crate::css::node::Node;
+use crate::css::node::{Node, PseudoStates};
 use crate::css::select::MatchCx;
 
 /// How deep a `View` tree may nest before the walkers stop descending.
@@ -41,6 +41,18 @@ pub struct Animations {
     states: HashMap<NodeAddr, AnimationState>,
     /// The next restyle is by another sheet: see [`Self::sheet_changed`].
     is_new_sheet: bool,
+    /// What the last restyle went by.
+    last: Option<LastRestyle>,
+}
+
+/// What a restyle went by, for the next one to restyle only what is another.
+struct LastRestyle {
+    tree: u64,
+    generation: u64,
+    sheet: u64,
+    env: ResolveEnv,
+    /// The [`Node::identity`] of each node.
+    nodes: HashMap<NodeAddr, (u64, PseudoStates)>,
 }
 
 impl Animations {
@@ -60,6 +72,11 @@ impl Animations {
         for state in self.states.values_mut() {
             state.end_transitions();
         }
+    }
+
+    /// Have the next restyle be of all nodes.
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
     }
 
     /// This frame's animated overrides for `node`; empty when nothing runs.
@@ -114,8 +131,14 @@ impl Animations {
     }
 }
 
-/// Recascade the whole tree under `root`, feeding every change into the
-/// per-node [`Animations`], and return how many nodes' styles changed.
+/// Bring the styles of the tree under `root` up to date, feeding every change into
+/// the per-node [`Animations`], and return how many nodes' styles changed.
+///
+/// A rule can ask a node for what it is, for what it is in and for what comes
+/// before it. So what is another since the last time is restyled, with all that
+/// is in it, and all that comes after it in the same parent. A node counts as
+/// another for a child that came or went, too. For another sheet or environment
+/// all of them are.
 ///
 /// The parent's `ComputedStyle` is threaded down, so this is M2's
 /// `ComputedStyle::resolve` (one cascade per node) and not `resolve_chain`
@@ -133,92 +156,153 @@ pub fn restyle_tree(
     anims: &mut Animations,
     now: Duration,
 ) -> usize {
-    let mut cx = MatchCx::new();
-    let mut live: Vec<NodeAddr> = Vec::with_capacity(styles.len().max(16));
-    let mut changed = 0usize;
-    restyle_one(
-        root,
-        None,
+    let (tree, generation) = (root.tree_id(), root.generation());
+    let is_same = |last: &LastRestyle| {
+        last.tree == tree
+            && last.sheet == sheet.id()
+            && last.env == *env
+            && last.nodes.len() == styles.len()
+    };
+    let last = anims.last.take().filter(is_same);
+    if last
+        .as_ref()
+        .is_some_and(|last| last.generation == generation)
+    {
+        anims.last = last;
+        return 0;
+    }
+    let is_forced = last.is_none();
+    let nodes = last.map(|last| last.nodes).unwrap_or_default();
+    let mut restyle = Restyle {
         sheet,
         env,
         styles,
         anims,
         now,
-        &mut cx,
-        &mut live,
-        &mut changed,
-        0,
-    );
-    let live: std::collections::HashSet<NodeAddr> = live.into_iter().collect();
-    styles.retain(|addr, _| live.contains(addr));
-    anims.retain_live(styles);
+        cx: MatchCx::new(),
+        nodes,
+        live: 0,
+        changed: 0,
+    };
+    restyle.node(root, None, is_forced, 0);
+    let Restyle {
+        mut nodes,
+        live,
+        changed,
+        ..
+    } = restyle;
+    if live != styles.len() || live != nodes.len() {
+        let live: std::collections::HashSet<NodeAddr> = std::iter::once(root.clone())
+            .chain(root.descendants())
+            .map(|node| node_addr(&node))
+            .collect();
+        styles.retain(|addr, _| live.contains(addr));
+        nodes.retain(|addr, _| live.contains(addr));
+        anims.retain_live(styles);
+    }
     anims.is_new_sheet = false;
+    anims.last = Some(LastRestyle {
+        tree,
+        generation,
+        sheet: sheet.id(),
+        env: *env,
+        nodes,
+    });
     changed
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one recursive walker threading the whole per-frame context; \
-              bundling it into a struct would only rename the arguments"
-)]
-fn restyle_one(
-    node: &Node,
-    parent: Option<&ComputedStyle>,
-    sheet: &CompiledSheet,
-    env: &ResolveEnv,
-    styles: &mut StyleMap,
-    anims: &mut Animations,
+/// One walk of [`restyle_tree`].
+struct Restyle<'a> {
+    sheet: &'a CompiledSheet,
+    env: &'a ResolveEnv,
+    styles: &'a mut StyleMap,
+    anims: &'a mut Animations,
     now: Duration,
-    cx: &mut MatchCx,
-    live: &mut Vec<NodeAddr>,
-    changed: &mut usize,
-    depth: usize,
-) {
-    if depth > MAX_TREE_DEPTH {
-        tracing::warn!(
-            depth,
-            limit = MAX_TREE_DEPTH,
-            node = %node.name(),
-            "view tree deeper than the walker's budget; the subtree is not styled"
-        );
-        return;
-    }
+    cx: MatchCx,
+    nodes: HashMap<NodeAddr, (u64, PseudoStates)>,
+    /// How many nodes there are that have a style.
+    live: usize,
+    /// How many have another one now.
+    changed: usize,
+}
 
-    let addr = node_addr(node);
-    live.push(addr);
-    let computed = Rc::new(ComputedStyle::resolve(sheet, node, parent, env, cx));
-    let previous = styles.insert(addr, Rc::clone(&computed));
-
-    let differs = previous
-        .as_ref()
-        .is_none_or(|old| !styles_equal(old, &computed));
-    if differs {
-        *changed += 1;
-        let state = anims.states.entry(addr).or_default();
-        let before = previous.as_deref().filter(|_| !anims.is_new_sheet);
-        state.restyle(before, &computed, now, sheet);
-        // A node that started nothing carries no state worth keeping; the
-        // entry would otherwise grow once per node and never shrink.
-        if !state.is_active(now) && state.transition_count() == 0 && state.animation_count() == 0 {
-            anims.states.remove(&addr);
+impl Restyle<'_> {
+    /// Restyle `node` if it is another than it was, or if that `is_forced`, and what is in it.
+    /// Returns whether it was restyled.
+    fn node(
+        &mut self,
+        node: &Node,
+        parent: Option<&ComputedStyle>,
+        is_forced: bool,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_TREE_DEPTH {
+            tracing::warn!(
+                depth,
+                limit = MAX_TREE_DEPTH,
+                node = %node.name(),
+                "view tree deeper than the walker's budget; the subtree is not styled"
+            );
+            return false;
         }
+
+        let addr = node_addr(node);
+        self.live += 1;
+        let identity = node.identity();
+        let is_other = self.nodes.insert(addr, identity) != Some(identity);
+        let shown = self.styles.get(&addr).filter(|_| !(is_forced || is_other));
+        let shown = shown.map(Rc::clone);
+        let is_restyled = shown.is_none();
+        let style = shown.unwrap_or_else(|| self.restyle(node, addr, parent));
+
+        // Those that come after one that is another may be by a rule with `+` or `~`.
+        let mut is_forced = is_restyled;
+        for child in node.children() {
+            is_forced |= self.node(&child, Some(&style), is_forced, depth + 1);
+        }
+        is_restyled
     }
 
-    for child in node.children() {
-        restyle_one(
-            &child,
-            Some(&computed),
-            sheet,
-            env,
-            styles,
-            anims,
-            now,
-            cx,
-            live,
-            changed,
-            depth + 1,
-        );
+    fn restyle(
+        &mut self,
+        node: &Node,
+        addr: NodeAddr,
+        parent: Option<&ComputedStyle>,
+    ) -> Rc<ComputedStyle> {
+        let (sheet, now) = (self.sheet, self.now);
+        let computed = ComputedStyle::resolve(sheet, node, parent, self.env, &mut self.cx);
+        let computed = Rc::new(computed);
+        let previous = self.styles.insert(addr, Rc::clone(&computed));
+
+        let differs = previous
+            .as_ref()
+            .is_none_or(|old| !styles_equal(old, &computed));
+        if differs {
+            self.changed += 1;
+            let states = &mut self.anims.states;
+            let state = states.entry(addr).or_default();
+            let before = previous.as_deref().filter(|_| !self.anims.is_new_sheet);
+            state.restyle(before, &computed, now, sheet);
+            // A node that started nothing carries no state worth keeping; the
+            // entry would otherwise grow once per node and never shrink.
+            let is_idle = !state.is_active(now)
+                && state.transition_count() == 0
+                && state.animation_count() == 0;
+            if is_idle {
+                states.remove(&addr);
+            }
+        } else if let Some(previous) = previous.filter(|old| says_the_same(old, &computed)) {
+            // The layout has this one.
+            self.styles.insert(addr, Rc::clone(&previous));
+            return previous;
+        }
+        computed
     }
+}
+
+/// Whether the rules had something to say of the same longhands.
+fn says_the_same(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    crate::css::registry::longhands().all(|prop| a.is_specified(prop) == b.is_specified(prop))
 }
 
 /// Whether two computed styles are the same for every longhand.

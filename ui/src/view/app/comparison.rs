@@ -5,10 +5,12 @@
 //! do more of one seed.
 
 use super::*;
+use crate::layout::Align;
 use crate::view::builders::{
     BoxExt as _, box_, button, expander, label, list_box, list_box_row, scrolled_window, widget,
 };
 use crate::widgets::Orientation;
+use crate::widgets::button::button_from;
 use crate::widgets::entry::entry;
 use crate::widgets::headless::Headless;
 use crate::widgets::image::image_named;
@@ -24,7 +26,7 @@ const EXTRA: &str = "\
 .card:hover + label { text-decoration: underline; }
 .inner { transition: color 150ms, background-color 150ms; }
 .wide { padding: 0 11.5px; }
-.first ~ .row { font-style: italic; }
+.first ~ * { font-style: italic; }
 .row:hover { background-color: alpha(blue, .2); }
 .row:hover label { font-weight: bold; }
 .ring:focus-visible { outline: 3px solid #0a0; outline-offset: 6px; }
@@ -126,18 +128,14 @@ fn view(model: &Model) -> View<Msg> {
         view.key(u64::from(*row))
             .on_click(Msg::Text(*row as usize % 9))
     });
-    let card = box_(
-        Orientation::Vertical,
-        [
-            label("in a card").class("inner"),
-            with(0, button("a button").on_click(Msg::Progress(3))),
-        ],
-    );
+    let card = ["in a card", "and more"].map(|it| label(it).class("inner"));
+    let card = button_from(box_(Orientation::Vertical, card));
     let side = box_(
         Orientation::Vertical,
         [
             card.class("card"),
             label(&words(model.text)),
+            with(0, button("a button").on_click(Msg::Progress(3))),
             with(
                 1,
                 button("fades")
@@ -417,4 +415,75 @@ fn a_frame_is_the_same_as_one_made_from_nothing() {
         Some(seed) => run(seed, 400),
         None => (1..=6).for_each(|seed| run(seed, 120)),
     }
+}
+
+/// What `last` costs after `steps`, in an app of five rows in a button beside a page: how many styles are
+/// resolved, and how often the window is painted.
+fn costs(
+    extra: &str,
+    steps: impl Fn() -> Vec<ScriptStep<()>>,
+    last: impl Fn() -> ScriptStep<()>,
+) -> (usize, usize) {
+    let css = format!(
+        "window {{ background-color: #fff; }} box {{ padding: 0; }}
+         button {{ min-height: 20px; padding: 5px; margin: 0; border: none; }}
+         .page {{ min-height: 500px; }} {extra}"
+    );
+    let run = |with_last: bool| {
+        let counts = || (crate::css::computed::RESOLVES.get(), frame::PAINTS.get());
+        let before = counts();
+        let view = |(): &()| {
+            let rows = (0..5).map(|row| button(&format!("row {row}")).class("row"));
+            let page = (0..20).map(|line| label(&format!("line {line}")));
+            let side = button_from(box_(Orientation::Vertical, rows)).valign(Align::Start);
+            let page = box_(Orientation::Vertical, page).class("page");
+            box_(Orientation::Horizontal, [side, page])
+        };
+        let mut app = App::new((), |(), ()| Cmd::None, view)
+            .with_sheet(CompiledSheet::compile(&css))
+            .with_fonts(FontDatabase::probe_only())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()));
+        app.painting = Painting::Changes;
+        let mut steps = steps();
+        steps.extend(with_last.then(&last));
+        app.run_offscreen((300, 500), Rc::new(ManualClock::new()), steps)
+            .expect("the offscreen loop runs");
+        let after = counts();
+        (after.0 - before.0, after.1 - before.1)
+    };
+    let (without, with) = (run(false), run(true));
+    (with.0 - without.0, with.1 - without.1)
+}
+
+/// The pointer at `y` px on the rows, which are 30 px each and in the middle of the window.
+fn pointer_at(y: f64) -> ScriptStep<()> {
+    ScriptStep::Event(InputEvent::PointerMotion {
+        x: 120.0,
+        y,
+        time_ms: 0,
+    })
+}
+
+/// The pointer comes to the second row, and all that is owed for that is done.
+fn on_the_second_row() -> Vec<ScriptStep<()>> {
+    let enter = ScriptStep::Event(InputEvent::PointerEnter {
+        x: 120.0,
+        y: 45.0,
+        serial: 0,
+        target: SurfaceTarget::Window,
+    });
+    let settle = (0..3).map(|_| ScriptStep::Advance(Duration::ZERO));
+    std::iter::once(enter).chain(settle).collect()
+}
+
+/// A pointer that goes to the next row restyles that one, the one it was on, and those after it
+/// by the way: a rule can have them follow it with `+` or `~`.
+// Mutation check: restyle all nodes, or all below one that has other states and then the same
+// again, as does the button that both rows are in.
+#[test]
+fn a_pointer_that_goes_to_the_next_row_restyles_no_more_than_the_rows() {
+    let hover = ".row:hover { background-color: #00f; }";
+    let (styles, paints) = costs(hover, on_the_second_row, || pointer_at(75.0));
+    // Four rows, each with its label.
+    assert_eq!((styles, paints), (8, 1));
 }
