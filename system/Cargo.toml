@@ -1,0 +1,26 @@
+[package]
+name = "icedtea-system"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+icedtea-bus = { path = "../bus" }
+icedtea-contract = { path = "../contract" }
+async-channel = "2.5"
+async-io = "2.7"
+async-lock = "3.5"
+event-listener = "5.4"
+futures-lite = "2.7"
+futures-util = "0.3"
+# Its types and codec only: its client drops the events that a subscription sends.
+pulseaudio = "0.3.2"
+rustix = { version = "1", features = ["fs", "process"] }
+serde.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

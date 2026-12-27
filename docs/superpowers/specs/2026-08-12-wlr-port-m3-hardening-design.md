@@ -143,15 +143,20 @@ fixes depend on the new APIs; the rest is icedtea-only and independent.
 ### Group G — D-Bus observability
 
 - **contract crate**: `WindowUpdate` gains a `mapped: bool` field; the
-  seq-locked signal signature tests bump accordingly.
-- Map/unmap already emit one `WindowUpdated` (M2's sanctioned
-  `set_mapped` emission) — the change here is only that its payload now
-  carries `mapped`, so subscribers can read it. Decoration-mode changes
+  seq-locked signal signature tests bump accordingly. It is still in the
+  contract, but never set by now.
+- A window that its client hides (unmaps) is closed for all others: that
+  emits one `WindowClosed`, and the window is in no snapshot, taskbar,
+  alt-tab session or count while it is hidden. Nothing is told of it
+  meanwhile, a call that names it does nothing, and there is no second
+  `WindowClosed` if it is then destroyed. Shown again, it emits one
+  `WindowOpened` as it is by then. A Wayland window has the same id as
+  before; an X11 window is a new one, with a new id. Decoration-mode changes
   (`set_client_decorations_requested`) are today D-Bus-invisible and gain
   a new sanctioned `WindowUpdated` emission (one per transition, listed in
   the plan). The exactly-one-event-per-mutation invariant is preserved.
-- Tests: a D-Bus `GetState`/signal round-trip observes a window's mapped
-  and decoration state changing.
+- Tests: a D-Bus `GetState`/signal round-trip observes a window closing
+  and opening as it is hidden and shown, and its decoration state changing.
 
 ### Group H — cosmetic
 
@@ -217,8 +222,9 @@ keybindings warn and are skipped, as at load).
    (Harness + model tests.)
 4. The snap preview renders above windows and does not intercept pointer
    clicks. (Harness test.)
-5. D-Bus subscribers observe a window's mapped state and decoration mode
-   changing. (Round-trip test.)
+5. D-Bus subscribers observe a window that is hidden as closed, and as
+   opened when it is shown again, and its decoration mode changing.
+   (Round-trip test.)
 6. SSD buttons show minimize/maximize/close glyphs and press feedback;
    unfocused titles dim via alpha.
 7. `wlr` 0.20.12 published through the API-review gate with an example and

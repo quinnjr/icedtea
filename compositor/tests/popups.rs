@@ -39,8 +39,7 @@ fn content_rect_of(comp: &Compositor, app_id: &str) -> Rectangle {
         .find(|w| w.app_id == app_id)
         .unwrap_or_else(|| panic!("{app_id} is not in the model"))
         .geometry;
-    let ssd = icedtea_compositor::decoration::has_ssd(app_id, None, false);
-    icedtea_compositor::decoration::content_rect(geometry, ssd)
+    icedtea_compositor::decoration::content_rect(geometry, true)
 }
 
 /// The `wlr` crate really does expose the xdg-popup API this part is written
@@ -1567,6 +1566,102 @@ fn a_launcher_keeps_the_keyboard_from_what_comes_up_during_its_menu() {
     assert!(!note.panel_has_keyboard());
 }
 
+/// What has the keyboard as a window opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Holder {
+    Menu,
+    Launcher,
+    LockScreen,
+    Fullscreen,
+}
+
+/// A window that is shown again takes the keyboard from what a new one takes it from, and from
+/// nothing else.
+// Mutation checks: focus it on the seat whatever has the keyboard; do not keep it back behind the
+// lock.
+#[test]
+fn a_window_that_is_shown_again_takes_the_keyboard_as_a_new_one() {
+    use Holder::{Fullscreen, Launcher, LockScreen, Menu};
+    for holder in [Menu, Launcher, LockScreen, Fullscreen] {
+        let [new, again] = [false, true].map(|is_shown_again| {
+            let what = format!("{holder:?}, shown again: {is_shown_again}");
+            let comp = Compositor::spawn();
+            let mut vp = comp.pointer();
+            let _vk = comp.keyboard();
+            let hidden = is_shown_again.then(|| {
+                let mut hidden = TestClient::map_toplevel(&comp.socket, "it.app", "it");
+                comp.settle();
+                hidden.pump();
+                hidden.unmap();
+                comp.settle();
+                hidden
+            });
+            let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+            assert!(a.wait_until(TestClient::toplevel_has_keyboard), "{what}");
+            let content = content_rect_of(&comp, "a.app");
+            let mut launcher = None;
+            let mut locker = None;
+            match holder {
+                Menu => {
+                    let inside = (content.x + 100, content.y + 100);
+                    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+                    a.open_popup(menu(serial));
+                    assert!(a.wait_until(|c| c.popup_has_keyboard(0)), "{what}");
+                }
+                Launcher => {
+                    let mut it = TestClient::map_layer_panel(&comp.socket, 28);
+                    it.set_takes_keyboard(true);
+                    assert!(it.wait_until(|l| l.panel_has_keyboard()), "{what}");
+                    launcher = Some(it);
+                }
+                LockScreen => {
+                    let mut it = SessionLockClient::spawn(&comp.socket);
+                    it.lock();
+                    assert!(it.wait_locked(), "{what}");
+                    locker = Some(it);
+                }
+                Fullscreen => {
+                    a.request_fullscreen(true);
+                    assert!(a.wait_until(|c| c.last_configure() == Some((1280, 720))));
+                }
+            }
+            let mut it = match hidden {
+                Some(mut hidden) => {
+                    hidden.remap();
+                    hidden
+                }
+                None => TestClient::map_toplevel(&comp.socket, "it.app", "it"),
+            };
+            comp.settle();
+            it.pump();
+            a.pump();
+            let during = (it.toplevel_has_keyboard(), a.popup_has_keyboard(0));
+            if let Some(launcher) = &mut launcher {
+                launcher.pump();
+                assert!(launcher.panel_has_keyboard(), "{what}");
+                launcher.set_takes_keyboard(false);
+            }
+            if let Some(locker) = &mut locker {
+                locker.unlock();
+            }
+            if holder == Menu {
+                a.destroy_popup();
+            }
+            comp.settle();
+            it.pump();
+            a.pump();
+            let after = (it.toplevel_has_keyboard(), a.toplevel_has_keyboard());
+            it.detach();
+            a.detach();
+            (during, after)
+        });
+        assert_eq!(again, new, "{holder:?}");
+        assert_eq!(again.0.0, holder == Fullscreen, "{holder:?}: {again:?}");
+        let is_kept_back = holder == LockScreen;
+        assert_eq!(again.1, (!is_kept_back, is_kept_back), "{holder:?}");
+    }
+}
+
 /// The window that has the focus gets the keyboard back from the menu of one
 /// that goes away, or off screen.
 #[test]
@@ -1666,9 +1761,11 @@ fn nothing_configures_an_unmapped_window() {
             .reactive(true),
     );
     a.unmap();
-    comp.wait_event(
-        |e| matches!(e, Event::WindowUpdated { update, .. } if update.mapped == Some(false)),
-    );
+    // The calls for it are of no use by now. Its client's still are.
+    a.request_maximize(true);
+    a.request_fullscreen(true);
+    a.request_fullscreen(false);
+    comp.wait_event(|e| matches!(e, Event::WindowClosed(closed) if *closed == id));
     for command in [
         DbCommand::Maximize(id, true),
         DbCommand::Fullscreen(id, true),
@@ -1682,14 +1779,14 @@ fn nothing_configures_an_unmapped_window() {
         let what = format!("{command:?}");
         comp.send(command);
         comp.settle();
-        assert_eq!(comp.snapshot().windows.len(), 1, "after {what}");
+        assert_eq!(comp.snapshot().windows, [], "after {what}");
     }
     let mut locker = SessionLockClient::spawn(&comp.socket);
     locker.lock();
     assert!(locker.wait_locked(), "the session is not locked");
     locker.unlock();
     comp.settle();
-    assert_eq!(comp.snapshot().windows.len(), 1, "after an unlock");
+    assert_eq!(comp.snapshot().windows, [], "after an unlock");
     a.detach();
 }
 

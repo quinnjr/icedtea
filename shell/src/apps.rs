@@ -274,6 +274,20 @@ fn keep_gsettings(told: &Receiver<Told>) {
 
 const SCHEMA: &str = "org.gnome.desktop.interface";
 const THEME: &str = "gtk-theme";
+/// Which buttons a program has that draws its own title bar: by itself no more than one to close.
+/// As in our own they are on the right.
+const BUTTONS: &str = "button-layout";
+const USUAL_BUTTONS: &str = "'appmenu:close'";
+const OUR_BUTTONS: &str = "':minimize,maximize,close'";
+
+/// Where `key` is.
+fn schema_of(key: &str) -> &'static str {
+    if key == BUTTONS {
+        "org.gnome.desktop.wm.preferences"
+    } else {
+        SCHEMA
+    }
+}
 
 /// What [`SCHEMA`] is to have.
 #[derive(PartialEq)]
@@ -344,7 +358,7 @@ impl Wanted {
                 None => kept.give_back(key),
             });
         }
-        done
+        done.and(kept.set_buttons())
     }
 }
 
@@ -353,7 +367,7 @@ fn is_own_of_gtk(name: &str) -> bool {
     matches!(name.trim_matches('\''), "Adwaita" | "Adwaita-dark")
 }
 
-/// What was there before we set a key of [`SCHEMA`].
+/// What was there before we set a key.
 #[derive(Debug, Default, PartialEq)]
 struct Own {
     /// The user's value, if it is another than the key has by itself.
@@ -441,7 +455,7 @@ impl Kept {
         if self.told.get(key).is_some_and(|told| told == value) {
             return Ok(());
         }
-        let now = gsettings(&["get", SCHEMA, key])?;
+        let now = gsettings(&["get", schema_of(key), key])?;
         let had = match self.all()?.remove(key) {
             Some(own) if own.ours.contains(&now) => own.had,
             _ => Some(now.clone()).filter(|now| usual(key).as_ref().ok() != Some(now)),
@@ -452,7 +466,7 @@ impl Kept {
         self.all()?.insert(key.to_owned(), own);
         self.write()?;
         if now != value {
-            gsettings(&["set", SCHEMA, key, value])?;
+            gsettings(&["set", schema_of(key), key, value])?;
         }
         if let Some(own) = self.all()?.get_mut(key) {
             own.ours.truncate(1);
@@ -461,9 +475,25 @@ impl Kept {
         self.write()
     }
 
+    /// Have programs show our buttons in their own title bars, unless the user has chosen others.
+    /// Once and for all: who has the usual ones after that wants those.
+    fn set_buttons(&mut self) -> Result<(), String> {
+        // With more than ours in it, it is not sure to have been done.
+        let is_done = |own: &Own| own.ours.len() == 1;
+        if self.told.contains_key(BUTTONS) || self.all()?.get(BUTTONS).is_some_and(is_done) {
+            return Ok(());
+        }
+        let now = gsettings(&["get", schema_of(BUTTONS), BUTTONS])?;
+        if now == USUAL_BUTTONS {
+            return self.set(BUTTONS, OUR_BUTTONS);
+        }
+        self.told.insert(BUTTONS, now);
+        Ok(())
+    }
+
     /// What `key` would be without us.
     fn without(&mut self, key: &'static str) -> Result<String, String> {
-        let now = gsettings(&["get", SCHEMA, key])?;
+        let now = gsettings(&["get", schema_of(key), key])?;
         match self.all()?.get(key) {
             Some(own) if own.ours.contains(&now) => own.had.clone().map_or_else(|| usual(key), Ok),
             _ => Ok(now),
@@ -475,10 +505,13 @@ impl Kept {
         let Some(own) = self.all()?.get(key) else {
             return Ok(());
         };
-        if own.ours.contains(&gsettings(&["get", SCHEMA, key])?) {
+        if own
+            .ours
+            .contains(&gsettings(&["get", schema_of(key), key])?)
+        {
             match &own.had {
-                Some(had) => gsettings(&["set", SCHEMA, key, had])?,
-                None => gsettings(&["reset", SCHEMA, key])?,
+                Some(had) => gsettings(&["set", schema_of(key), key, had])?,
+                None => gsettings(&["reset", schema_of(key), key])?,
             };
         }
         self.forget(key)
@@ -496,7 +529,7 @@ impl Kept {
 /// What `key` is where nobody has set it.
 fn usual(key: &str) -> Result<String, String> {
     let mut command = Command::new("gsettings");
-    command.args(["get", SCHEMA, key]);
+    command.args(["get", schema_of(key), key]);
     // A store of its own, with nothing in it.
     said(command.env("GSETTINGS_BACKEND", "memory"))
 }

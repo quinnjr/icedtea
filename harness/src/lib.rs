@@ -96,6 +96,9 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
+use wayland_protocols_plasma::server_decoration::client::{
+    org_kde_kwin_server_decoration as kde, org_kde_kwin_server_decoration_manager as kde_manager,
+};
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1,
     zwlr_data_control_source_v1,
@@ -367,6 +370,9 @@ impl Compositor {
             runtime
                 .create_xdg_decoration_manager(&display)
                 .expect("zxdg_decoration_manager_v1");
+            runtime
+                .create_server_decoration_manager(&display, wlr::ServerDecorationMode::ServerSide)
+                .expect("org_kde_kwin_server_decoration_manager");
             // Same "harness cannot degrade" tone as the decoration manager
             // just above: a test that maps a layer panel needs the global
             // to actually exist, not just for `lib.rs::run()`'s production
@@ -1087,10 +1093,15 @@ struct ClientState {
     /// The configures still to be acked, if the client takes its time: see
     /// [`TestClient::answer_later`].
     unanswered: Option<VecDeque<u32>>,
+    /// See [`TestClient::map_toplevel_with_own_bar`].
+    shadow: i32,
+    /// What the compositor says it can do for a window, if it does.
+    wm_capabilities: Option<Vec<u32>>,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    kde_manager: Option<kde_manager::OrgKdeKwinServerDecorationManager>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     /// Every `mode` this client has been sent on its decoration object, in
     /// arrival order (1 = client-side, 2 = server-side). A `Vec` rather than
@@ -1534,6 +1545,19 @@ struct ClientState {
 }
 
 impl ClientState {
+    /// An idle inhibitor for this surface.
+    fn inhibit_idle(
+        &self,
+        surface: &wl_surface::WlSurface,
+        qh: &QueueHandle<ClientState>,
+    ) -> zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1 {
+        let manager = self.idle_inhibit_manager.as_ref();
+        let manager = manager.expect("no zwp_idle_inhibit_manager_v1");
+        manager.create_inhibitor(surface, qh, ())
+    }
+}
+
+impl ClientState {
     /// Grow `popup_geometries`/`popup_acked` so `depth` is addressable.
     fn ensure_popup_depth(&mut self, depth: usize) {
         if self.popup_geometries.len() <= depth {
@@ -1601,6 +1625,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ClientState {
                 }
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "org_kde_kwin_server_decoration_manager" => {
+                    state.kde_manager = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
@@ -1812,18 +1839,22 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
                 states,
             } => {
                 state.configured = Some((width, height));
-                state.states = states
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
+                state.states = numbers(&states);
                 state.sizes.push((width, height));
             }
             xdg_toplevel::Event::Close => state.closed = true,
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                state.wm_capabilities = Some(numbers(&capabilities));
+            }
             _ => {}
         }
     }
+}
+
+/// The numbers in an array of the protocol.
+fn numbers(array: &[u8]) -> Vec<u32> {
+    let all = array.as_chunks::<4>().0.iter();
+    all.map(|c| u32::from_ne_bytes(*c)).collect()
 }
 
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for ClientState {
@@ -2284,6 +2315,8 @@ delegate_noop!(ClientState: ignore wl_shm::WlShm);
 delegate_noop!(ClientState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(ClientState: ignore wl_buffer::WlBuffer);
 delegate_noop!(ClientState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(ClientState: ignore kde_manager::OrgKdeKwinServerDecorationManager);
+delegate_noop!(ClientState: ignore kde::OrgKdeKwinServerDecoration);
 delegate_noop!(ClientState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(ClientState: ignore wl_output::WlOutput);
 delegate_noop!(ClientState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
@@ -2915,6 +2948,17 @@ pub enum Ask {
     TitleBar(Option<bool>),
 }
 
+/// What a client says of its title bar before its initial commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bar {
+    /// Nothing, as one that draws its own and knows no other.
+    Silent,
+    /// That there is one to talk about.
+    Open,
+    /// That the compositor is to draw it, as most toolkits do.
+    Ours,
+}
+
 impl Ask {
     fn send(
         self,
@@ -3052,7 +3096,7 @@ fn map_empty_toplevel(
     state: &mut ClientState,
     app_id: &str,
     title: &str,
-    decorated: bool,
+    bar: Bar,
 ) -> (
     wl_surface::WlSurface,
     xdg_surface::XdgSurface,
@@ -3073,14 +3117,16 @@ fn map_empty_toplevel(
     let toplevel = xdg_surface.get_toplevel(qh, ());
     toplevel.set_app_id(app_id.to_string());
     toplevel.set_title(title.to_string());
-    let decoration = decorated.then(|| {
+    let decoration = (bar != Bar::Silent).then(|| {
         let manager = state
             .decoration_manager
             .clone()
             .expect("compositor did not advertise zxdg_decoration_manager_v1");
-        // No `set_mode` call at all: the client states no preference and
-        // leaves the decision entirely to the compositor.
-        manager.get_toplevel_decoration(&toplevel, qh, ())
+        let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
+        if bar == Bar::Ours {
+            decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        }
+        decoration
     });
     for &ask in &state.asks {
         ask.send(&toplevel, decoration.as_ref());
@@ -3498,9 +3544,27 @@ impl ScreencopyClient {
 
 impl TestClient {
     /// Connect to `socket`, bind the globals, and map one shm-backed toplevel
-    /// for real: commit, await configure, ack, attach, commit.
+    /// for real: commit, await configure, ack, attach, commit. It asks for a
+    /// title bar, as most toolkits do.
     pub fn map_toplevel(socket: &str, app_id: &str, title: &str) -> TestClient {
-        Self::map(socket, app_id, title, false)
+        Self::map_with(socket, app_id, title, Bar::Ours, (0, 0), |_, _| {})
+    }
+
+    /// As [`TestClient::map_toplevel`], but the client says nothing of a title
+    /// bar, as one with a header bar of its own does. Around the size that it is
+    /// given it draws a shadow, this wide.
+    pub fn map_toplevel_with_own_bar(
+        socket: &str,
+        app_id: &str,
+        title: &str,
+        shadow: i32,
+    ) -> TestClient {
+        let delta = (2 * shadow, 2 * shadow);
+        let mut client = Self::map_with(socket, app_id, title, Bar::Silent, delta, |state, _| {
+            state.shadow = shadow;
+        });
+        client.pump();
+        client
     }
 
     /// As [`TestClient::map_toplevel`], but the toplevel also gets a
@@ -3517,7 +3581,7 @@ impl TestClient {
     /// has one. The decoration therefore has to exist before the very first
     /// buffer attach, which is inside this constructor.
     pub fn map_decorated_toplevel(socket: &str, app_id: &str, title: &str) -> TestClient {
-        Self::map(socket, app_id, title, true)
+        Self::map_with(socket, app_id, title, Bar::Open, (0, 0), |_, _| {})
     }
 
     /// As [`TestClient::map_toplevel`], but also creates a `zwp_text_input_v3`
@@ -3529,7 +3593,7 @@ impl TestClient {
         app_id: &str,
         title: &str,
     ) -> TestClient {
-        Self::map_with(socket, app_id, title, false, (0, 0), |state, qh| {
+        Self::map_with(socket, app_id, title, Bar::Ours, (0, 0), |state, qh| {
             if let (Some(mgr), Some(seat)) =
                 (state.text_input_manager.as_ref(), state.seat.as_ref())
             {
@@ -3548,18 +3612,16 @@ impl TestClient {
         asks: &[Ask],
         second_thoughts: &[Ask],
     ) -> TestClient {
-        let decorated = asks
-            .iter()
-            .chain(second_thoughts)
-            .any(|ask| matches!(ask, Ask::TitleBar(_)));
-        Self::map_with(socket, app_id, app_id, decorated, (0, 0), |state, _| {
+        let mut all = asks.iter().chain(second_thoughts);
+        let bar = if all.any(|ask| matches!(ask, Ask::TitleBar(_))) {
+            Bar::Open
+        } else {
+            Bar::Ours
+        };
+        Self::map_with(socket, app_id, app_id, bar, (0, 0), |state, _| {
             state.asks = asks.to_vec();
             state.second_thoughts = second_thoughts.to_vec();
         })
-    }
-
-    fn map(socket: &str, app_id: &str, title: &str, decorated: bool) -> TestClient {
-        Self::map_with(socket, app_id, title, decorated, (0, 0), |_, _| {})
     }
 
     /// As [`TestClient::map_toplevel`], but the client maps with a buffer
@@ -3573,14 +3635,44 @@ impl TestClient {
         title: &str,
         delta: (i32, i32),
     ) -> TestClient {
-        Self::map_with(socket, app_id, title, false, delta, |_, _| {})
+        Self::map_with(socket, app_id, title, Bar::Ours, delta, |_, _| {})
+    }
+
+    /// Have a toplevel configured, and leave it at that until [`TestClient::map`].
+    pub fn open_toplevel(socket: &str, app_id: &str, title: &str) -> TestClient {
+        Self::open_with(socket, app_id, title, Bar::Ours, (0, 0), |_, _| {})
+    }
+
+    /// Draw a toplevel that is configured for the first time.
+    pub fn map(&mut self) {
+        let (w, h) = self.mapped_size;
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, w, h);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+        self.queue
+            .roundtrip(&mut self.state)
+            .expect("map roundtrip");
     }
 
     fn map_with(
         socket: &str,
         app_id: &str,
         title: &str,
-        decorated: bool,
+        bar: Bar,
+        delta: (i32, i32),
+        pre_map: impl FnOnce(&mut ClientState, &QueueHandle<ClientState>),
+    ) -> TestClient {
+        let mut client = Self::open_with(socket, app_id, title, bar, delta, pre_map);
+        client.map();
+        client
+    }
+
+    fn open_with(
+        socket: &str,
+        app_id: &str,
+        title: &str,
+        bar: Bar,
         delta: (i32, i32),
         pre_map: impl FnOnce(&mut ClientState, &QueueHandle<ClientState>),
     ) -> TestClient {
@@ -3593,7 +3685,7 @@ impl TestClient {
             .expect("compositor did not advertise wl_shm");
 
         let (surface, xdg_surface, toplevel, decoration) =
-            map_empty_toplevel(&conn, &mut queue, &qh, &mut state, app_id, title, decorated);
+            map_empty_toplevel(&conn, &mut queue, &qh, &mut state, app_id, title, bar);
 
         // A configure of 0x0 means "you choose"; the compositor's
         // `initial_commit` normally sizes us, so this is the safety net.
@@ -3602,13 +3694,12 @@ impl TestClient {
             _ => FALLBACK_SIZE,
         };
         let (w, h) = (w + delta.0, h + delta.1);
+        let shadow = state.shadow;
+        if shadow > 0 {
+            let (w, h) = (w - 2 * shadow, h - 2 * shadow);
+            xdg_surface.set_window_geometry(shadow, shadow, w, h);
+        }
         let (shm_file, pool, buffer) = create_shm_buffer(&shm, &qh, w, h);
-
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, w, h);
-        surface.commit();
-        conn.flush().expect("flush");
-        queue.roundtrip(&mut state).expect("map roundtrip");
 
         TestClient {
             decoration,
@@ -3717,6 +3808,50 @@ impl TestClient {
         self.state.decoration_modes.last().copied()
     }
 
+    /// Say no more of the title bar, as Qt does for a window that becomes
+    /// frameless.
+    pub fn drop_decoration(&mut self) {
+        let decoration = self.decoration.take();
+        decoration.expect("a decorated client").destroy();
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// Have the object to speak of the title bar again, and say nothing by it. Only while the
+    /// window is not mapped.
+    pub fn open_decoration(&mut self) {
+        let manager = self.state.decoration_manager.as_ref();
+        let manager = manager.expect("the compositor advertises it");
+        let new = manager.get_toplevel_decoration(&self.toplevel, &self.qh, ());
+        self.decoration = Some(new);
+    }
+
+    /// Have the object of the KDE protocol, as GTK has. It ends with its `release`.
+    pub fn open_kde_decoration(&mut self) -> kde::OrgKdeKwinServerDecoration {
+        let manager = self.state.kde_manager.as_ref();
+        let manager = manager.expect("the compositor advertises it");
+        let new = manager.create(&self.surface, &self.qh, ());
+        self.pump();
+        new
+    }
+
+    /// Change who is to draw the title bar, while the window is there.
+    pub fn ask_title_bar(&mut self, ours: Option<bool>) {
+        Ask::TitleBar(ours).send(&self.toplevel, self.decoration.as_ref());
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// Have that object and say by it who is to draw the title bar, without waiting for an answer.
+    pub fn open_decoration_asking(&mut self, ours: Option<bool>) {
+        self.open_decoration();
+        Ask::TitleBar(ours).send(&self.toplevel, self.decoration.as_ref());
+    }
+
+    /// The numbers of `xdg_toplevel.wm_capabilities`, if they were told.
+    pub fn wm_capabilities(&self) -> Option<&[u32]> {
+        self.state.wm_capabilities.as_deref()
+    }
+
     /// Every decoration mode this client has been sent, in order.
     pub fn decoration_modes(&self) -> &[u32] {
         &self.state.decoration_modes
@@ -3743,6 +3878,11 @@ impl TestClient {
             self.toplevel.unset_maximized();
         }
         self.conn.flush().expect("flush");
+    }
+
+    pub fn request_minimize(&mut self) {
+        self.toplevel.set_minimized();
+        self.pump();
     }
 
     pub fn request_fullscreen(&mut self, on: bool) {
@@ -3835,6 +3975,11 @@ impl TestClient {
     pub fn draw(&mut self, (w, h): (i32, i32)) {
         let _ = self.queue.roundtrip(&mut self.state);
         let shm = self.state.shm.clone().expect("it was bound");
+        let shadow = self.state.shadow;
+        if shadow > 0 {
+            self.xdg_surface.set_window_geometry(shadow, shadow, w, h);
+        }
+        let (w, h) = (w + 2 * shadow, h + 2 * shadow);
         (self.shm_file, self.pool, self.buffer) = create_shm_buffer(&shm, &self.qh, w, h);
         self.mapped_size = (w, h);
         self.surface.attach(Some(&self.buffer), 0, 0);
@@ -4813,6 +4958,12 @@ pub struct LayerPanelClient {
 }
 
 impl LayerPanelClient {
+    /// Keep the session from being idle, for as long as this client is there.
+    pub fn inhibit_idle(&mut self) {
+        self.state.inhibit_idle(&self.surface, &self.qh);
+        self.pump();
+    }
+
     /// Connect, bind `zwlr_layer_shell_v1`, and map a top-anchored panel
     /// reserving `exclusive` pixels: `set_anchor(TOP | LEFT | RIGHT)`,
     /// `set_exclusive_zone(exclusive)`, `set_size(0, exclusive as u32)`,
@@ -6537,67 +6688,64 @@ impl IdleNotifyClient {
     }
 }
 
-/// A `zwp_idle_inhibit_manager_v1` client -- creates an idle inhibitor on a
-/// surface of its own and can destroy it again. M4.4 criterion 5's driver.
-/// The inhibited-or-not state it controls is process-wide (any live
-/// inhibitor gates every notifier's idle timer, per
-/// `Runtime::refresh_idle_inhibited`), so the inhibiting surface need not be
-/// mapped, focused, or otherwise visible -- a bare `wl_surface` suffices.
+/// A client with a window that keeps the session from being idle, as one that plays a film.
 pub struct IdleInhibitClient {
-    conn: Connection,
-    queue: EventQueue<ClientState>,
-    qh: QueueHandle<ClientState>,
-    state: ClientState,
-    surface: wl_surface::WlSurface,
+    client: TestClient,
     inhibitor: Option<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>,
 }
 
 impl IdleInhibitClient {
-    /// Connect, bind, and create the surface `create_inhibitor` will attach
-    /// an inhibitor to. Panics if the compositor did not advertise
-    /// `zwp_idle_inhibit_manager_v1`.
+    /// Connect and map the window, without an inhibitor.
     pub fn spawn(socket: &str) -> IdleInhibitClient {
-        let (conn, queue, qh, state) = connect_and_bind(socket);
-        assert!(
-            state.idle_inhibit_manager.is_some(),
-            "compositor did not advertise zwp_idle_inhibit_manager_v1"
-        );
-        let compositor = state.compositor.clone().expect("no wl_compositor");
-        let surface = compositor.create_surface(&qh, ());
         IdleInhibitClient {
-            conn,
-            queue,
-            qh,
-            state,
-            surface,
+            client: TestClient::map_toplevel(socket, "harness.film", "film"),
             inhibitor: None,
         }
     }
 
-    /// Create an inhibitor on this client's surface. Panics if one is
-    /// already active -- callers destroy before creating another.
-    pub fn create_inhibitor(&mut self) {
-        assert!(self.inhibitor.is_none(), "an inhibitor is already active");
-        let manager = self
-            .state
-            .idle_inhibit_manager
-            .clone()
-            .expect("no zwp_idle_inhibit_manager_v1");
-        let inhibitor = manager.create_inhibitor(&self.surface, &self.qh, ());
-        self.inhibitor = Some(inhibitor);
-        self.conn.flush().expect("flush create_inhibitor");
-        let _ = self.queue.roundtrip(&mut self.state);
+    pub fn window(&mut self) -> &mut TestClient {
+        &mut self.client
     }
 
-    /// Destroy the active inhibitor. Panics if none is active.
+    /// Panics if there is one already.
+    pub fn create_inhibitor(&mut self) {
+        assert!(self.inhibitor.is_none(), "an inhibitor is already active");
+        let client = &mut self.client;
+        self.inhibitor = Some(client.state.inhibit_idle(&client.surface, &client.qh));
+        client.pump();
+    }
+
+    /// Panics if there is none.
     pub fn destroy_inhibitor(&mut self) {
-        let inhibitor = self
-            .inhibitor
-            .take()
-            .expect("no active inhibitor to destroy");
-        inhibitor.destroy();
-        self.conn.flush().expect("flush destroy_inhibitor");
-        let _ = self.queue.roundtrip(&mut self.state);
+        let inhibitor = self.inhibitor.take();
+        inhibitor.expect("no active inhibitor to destroy").destroy();
+        self.client.pump();
+    }
+}
+
+/// A program that has no window and keeps the session from being idle for as long as it runs. Its
+/// inhibitor is on a surface that is nothing.
+pub struct IdleInhibitHelper {
+    conn: Connection,
+    _surface: wl_surface::WlSurface,
+}
+
+impl IdleInhibitHelper {
+    pub fn spawn(socket: &str) -> IdleInhibitHelper {
+        let (conn, mut queue, qh, mut state) = connect_and_bind(socket);
+        let compositor = state.compositor.as_ref().expect("no wl_compositor");
+        let surface = compositor.create_surface(&qh, ());
+        state.inhibit_idle(&surface, &qh);
+        let _ = queue.roundtrip(&mut state);
+        IdleInhibitHelper {
+            conn,
+            _surface: surface,
+        }
+    }
+
+    /// End it, by which its connection closes.
+    pub fn quit(self) {
+        self.conn.flush().expect("flush");
     }
 }
 
@@ -8350,7 +8498,7 @@ impl DmabufClient {
             &mut state,
             "dmabuf.smoke",
             "dmabuf smoke",
-            false,
+            Bar::Ours,
         );
 
         DmabufClient {

@@ -38,7 +38,7 @@ pub enum Decision {
 ///
 /// `locked` is the session's current lock state (`IsLocked()`); a session that
 /// is already locked is never locked again. `locker_configured` is whether
-/// `config::Power::locker_command` is set; locking is refused without one so a
+/// there is a locker that could unlock again (`Power::can_lock`); locking is refused without one so a
 /// screen nothing can unlock is never produced.
 ///
 /// `lock_before_sleep` mirrors `config::Power::lock_before_sleep` and gates

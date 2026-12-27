@@ -646,6 +646,37 @@ fn an_old_locker_that_cannot_be_read_is_damaged() {
     }
 }
 
+/// The old settings said that there is no locker for everyone who had set none. They get that of
+/// the desktop, also with an import later on.
+// Mutation check: take over the null.
+#[test]
+fn an_import_brings_a_locker_and_never_that_there_is_none() {
+    use icedtea_registry_schema::power::LOCKER_COMMAND;
+    for (locker, stored) in [
+        ("null", None),
+        (r#""mine""#, Some(Value::Str("mine".to_string()))),
+    ] {
+        for is_later in [false, true] {
+            let Some(desk) = Desk::new() else { return };
+            let power = format!(
+                r#"{{"locker_command":{locker},"lock_idle_timeout_ms":null,"lock_before_sleep":true}}"#
+            );
+            if is_later {
+                drop(desk.serve(&[]));
+            }
+            let old = desk.path(if is_later {
+                "other.redb"
+            } else {
+                "config.redb"
+            });
+            old_config(&old, &[("power", &power)]);
+            let import = ["--import", old.to_str().expect("a path")];
+            drop(desk.serve(if is_later { &import } else { &[] }));
+            assert_eq!(desk.stored(LOCKER_COMMAND), stored, "{locker}, {is_later}");
+        }
+    }
+}
+
 /// What is stored but cannot be read is not lost to an import, nor does it stop
 /// one. A row of a list stands for the whole list, readable or not.
 // Mutation check: have `Store::was_changed` or `Store::list` pass over such a value.

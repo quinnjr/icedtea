@@ -31,8 +31,9 @@ pub struct Window {
     /// (`alt_tab_entries`), and focus candidacy (`focus`,
     /// `focus_mru_in_workspace`) the same way `minimized` already does.
     pub mapped: bool,
-    /// Client's negotiated xdg-decoration mode: Some(true) for ClientSide, Some(false) for ServerSide, None if unset.
-    pub client_decorations_requested: Option<bool>,
+    /// Whether its client sees to the title bar, so that there is none of ours. An X11 one has no
+    /// say.
+    pub has_own_bar: bool,
     /// The window is asking to be noticed without being allowed to take the
     /// keyboard: an `xdg-activation-v1` request this compositor's focus-steal
     /// policy refused (see `State::request_activate`). Purely a shell-facing
@@ -106,7 +107,14 @@ impl WindowManager {
         self.seq += 1;
     }
 
+    /// Of a window that its client has hidden nothing is told: it is closed for all others, until
+    /// it is opened again.
     fn emit(&mut self, event: Event) {
+        if let Event::WindowUpdated { id, .. } = &event
+            && self.is_hidden(*id)
+        {
+            return;
+        }
         self.bump();
         let seq = self.seq;
         self.pending_events.push(SeqEvent { seq, event });
@@ -140,7 +148,7 @@ impl WindowManager {
             fullscreen: false,
             focused: false,
             mapped: true,
-            client_decorations_requested: None,
+            has_own_bar: false,
             attention: false,
         };
         self.windows.insert(id, window.clone());
@@ -160,7 +168,11 @@ impl WindowManager {
         // Prune from focus MRU to prevent unbounded growth.
         self.focus_mru.retain(|&wid| wid != id);
         self.stack.retain(|&wid| wid != id);
-        self.emit(Event::WindowClosed(id));
+        // It is closed for all others since it was hidden, and wlroots has every window unmap
+        // before it is destroyed.
+        if window.mapped {
+            self.emit(Event::WindowClosed(id));
+        }
         Some(window)
     }
 
@@ -216,8 +228,7 @@ impl WindowManager {
     /// window whose class arrives (or changes) after it maps. There is no
     /// `WindowUpdate` field for `app_id` in the contract, so this emits
     /// nothing; the change is still observable through the model (a `GetState`
-    /// snapshot reads the field fresh) and, more importantly, keeps
-    /// `decoration::has_ssd` — which is keyed on `app_id` — in step with the
+    /// snapshot reads the field fresh), and the title bar shows the icon of the
     /// window's real class. Returns `Some(())` only when the value actually
     /// changed, so the caller can skip a redundant scene resync.
     pub fn set_app_id(&mut self, id: WindowId, app_id: String) -> Option<()> {
@@ -333,16 +344,12 @@ impl WindowManager {
         Some(())
     }
 
-    pub fn set_client_decorations_requested(
-        &mut self,
-        id: WindowId,
-        value: Option<bool>,
-    ) -> Option<()> {
+    pub fn set_has_own_bar(&mut self, id: WindowId, value: bool) -> Option<()> {
         let w = self.windows.get_mut(&id)?;
-        if w.client_decorations_requested == value {
+        if w.has_own_bar == value {
             return None;
         }
-        w.client_decorations_requested = value;
+        w.has_own_bar = value;
         self.emit(Event::WindowUpdated {
             id,
             update: WindowUpdate::default(),
@@ -352,9 +359,9 @@ impl WindowManager {
 
     /// Flip `id`'s mapped state. `None` (no emission) on an unknown id or a
     /// value that already matches -- the same "no-op on no change" shape
-    /// every other setter here follows. `Some(())` otherwise, having emitted
-    /// exactly one `WindowUpdated` (the milestone's one sanctioned addition
-    /// to the exactly-one-event-per-mutation invariant).
+    /// every other setter here follows. `Some(())` otherwise, having told of
+    /// it once: as of a window that is closed, or one that is opened. So it is
+    /// in no list while it is hidden. It has the same id when it is back.
     ///
     /// The row itself is never touched otherwise: unlike `remove_window`,
     /// this leaves geometry, title, and every other field exactly as they
@@ -368,14 +375,17 @@ impl WindowManager {
             return None;
         }
         w.mapped = mapped;
-        self.emit(Event::WindowUpdated {
-            id,
-            update: WindowUpdate {
-                mapped: Some(mapped),
-                ..Default::default()
-            },
+        self.emit(if mapped {
+            Event::WindowOpened(self.to_info(&self.windows[&id]))
+        } else {
+            Event::WindowClosed(id)
         });
         Some(())
+    }
+
+    /// Whether `id` is a window that its client has hidden, and may show again.
+    pub fn is_hidden(&self, id: WindowId) -> bool {
+        self.get(id).is_some_and(|w| !w.mapped)
     }
 
     pub fn set_workspace(&mut self, id: WindowId, workspace: u32) -> Option<()> {
@@ -586,10 +596,11 @@ impl WindowManager {
             .filter_map(move |id| self.windows.get(id))
     }
 
+    /// The windows of `ws`, minimized ones as well, but none that its client has hidden.
     pub fn windows_in_workspace(&self, ws: u32) -> Vec<&Window> {
         self.windows
             .values()
-            .filter(|w| w.workspace == ws)
+            .filter(|w| w.workspace == ws && w.mapped)
             .collect()
     }
 
@@ -729,7 +740,12 @@ impl WindowManager {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             seq: self.seq,
-            windows: self.windows.values().map(|w| self.to_info(w)).collect(),
+            windows: self
+                .windows
+                .values()
+                .filter(|w| w.mapped)
+                .map(|w| self.to_info(w))
+                .collect(),
             workspaces: self.workspace_info(),
             active_workspace: self.active_workspace,
             // The model carries no input state: `State::handle_command`'s
@@ -1266,10 +1282,9 @@ mod tests {
         let _ = a;
     }
 
-    /// The milestone's one sanctioned addition to the exactly-one-event-
-    /// per-mutation invariant: `set_mapped` emits exactly one `WindowUpdated`.
+    /// `set_mapped` emits exactly one event.
     #[test]
-    fn set_mapped_emits_exactly_one_window_updated() {
+    fn set_mapped_emits_exactly_one_event() {
         let mut m = WindowManager::new(vec!["1".into()]);
         let a = m.add_window(
             "a",
@@ -1302,7 +1317,7 @@ mod tests {
     /// A decoration-mode change is a new sanctioned `WindowUpdated` emission:
     /// exactly one on an actual value change, none on a no-op repeat.
     #[test]
-    fn set_client_decorations_requested_emits_one_window_updated() {
+    fn set_has_own_bar_emits_one_window_updated() {
         let mut m = WindowManager::new(vec!["1".into()]);
         let a = m.add_window(
             "a",
@@ -1316,38 +1331,54 @@ mod tests {
             },
         );
         let before = m.seq();
-        m.set_client_decorations_requested(a, Some(true));
+        m.set_has_own_bar(a, true);
         assert_eq!(m.seq(), before + 1, "exactly one emission");
         // and a no-op (unchanged value) emits nothing:
         let mid = m.seq();
-        m.set_client_decorations_requested(a, Some(true));
+        m.set_has_own_bar(a, true);
         assert_eq!(m.seq(), mid, "unchanged value is silent");
     }
 
-    /// `set_mapped`'s existing emission now carries the new `mapped` field.
+    /// A hidden window is closed for all others, and what becomes of it meanwhile is told as it
+    /// opens again. A minimized one stays in the list.
+    // Mutation checks: tell of it while it is hidden; leave it in the snapshot; count it.
     #[test]
-    fn set_mapped_payload_carries_mapped() {
-        let mut m = WindowManager::new(vec!["1".into()]);
-        let a = m.add_window(
-            "a",
-            "a",
-            1,
-            Rectangle {
-                x: 0,
-                y: 0,
-                width: 10,
-                height: 10,
-            },
-        );
-        m.pending_events.clear(); // clear the add's events
+    fn a_hidden_window_is_in_no_list() {
+        let mut m = WindowManager::new(vec!["1".into(), "2".into()]);
+        let a = m.add_window("a", "a", 1, GEO);
+        let b = m.add_window("b", "b", 1, GEO);
+        m.set_minimized(b, true);
+        let listed = |m: &WindowManager| -> Vec<WindowId> {
+            let all = m.snapshot().windows;
+            let ids: Vec<_> = all.iter().map(|w| w.id).collect();
+            let counted: Vec<_> = m.windows_in_workspace(0).iter().map(|w| w.id).collect();
+            assert_eq!(ids, counted);
+            ids
+        };
+        assert_eq!(listed(&m), [a, b]);
+
+        m.pending_events.clear();
         m.set_mapped(a, false);
-        let carried = m.pending_events.iter().any(
-            |e| matches!(&e.event, Event::WindowUpdated { id, update } if *id == a && update.mapped == Some(false)),
-        );
-        assert!(
-            carried,
-            "set_mapped's emission must carry update.mapped == Some(false)"
-        );
+        m.release_focus(a);
+        let seq = m.seq();
+        m.set_title(a, "later".into());
+        m.set_maximized(a, true);
+        m.set_attention(a, true);
+        assert_eq!(m.seq(), seq, "a number for what nobody is told");
+        assert_eq!(listed(&m), [b]);
+        let told: Vec<_> = m.pending_events.drain(..).map(|e| e.event).collect();
+        assert_eq!(told, [Event::WindowClosed(a)]);
+
+        m.set_mapped(a, true);
+        assert_eq!(listed(&m), [a, b]);
+        let told: Vec<_> = m.pending_events.drain(..).map(|e| e.event).collect();
+        let [Event::WindowOpened(info)] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!((info.id, info.title.as_str()), (a, "later"));
+        assert!(info.maximized && info.attention && !info.focused);
+        m.set_title(a, "last".into());
+        assert_eq!(m.pending_events.len(), 1);
     }
 
     /// A2 task 8: `set_attention` emits the additive `attention` field and
