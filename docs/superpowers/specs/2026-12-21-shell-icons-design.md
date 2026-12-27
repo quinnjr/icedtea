@@ -341,7 +341,8 @@ Layout and behaviour follow the Win10 spec; the look changes:
   after the pointer has been on it for 500 ms, in a popup that takes neither
   input nor a grab, below the widget or above it at the edge of the output.
   Leaving, a press, a key or a scroll hides it, and one that is still to come does not
-  come then until the pointer has been elsewhere. The one timer is the wait for
+  come then until the pointer has been elsewhere. Nor does it when a popup of the app
+  closes and the pointer is where it was. The one timer is the wait for
   a tooltip to show.
 
 ### 5. Title bars (compositor)
