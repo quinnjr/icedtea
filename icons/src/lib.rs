@@ -166,7 +166,8 @@ fn svg_view_box(text: &str, dom: &skia_rs_safe::svg::SvgDom) -> Option<Rect> {
             let length = length.trim();
             let units = ["px", "pt", "pc", "cm", "mm", "in", "em", "ex"];
             let number = units.iter().find_map(|unit| length.strip_suffix(unit));
-            number.unwrap_or(length).parse().is_ok_and(f32::is_finite)
+            let number = number.unwrap_or(length).parse::<f32>();
+            number.is_ok_and(|number| number.is_finite() && number > 0.0)
         })
     };
     let given = |given: &Rect| given.width() >= 0.0 && given.height() >= 0.0;
