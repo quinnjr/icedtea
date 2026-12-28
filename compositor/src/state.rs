@@ -4270,7 +4270,7 @@ impl State {
         // ends and the client's content begins.
         let bar = crate::decoration::title_bar_rect(geo);
         let bar_color = crate::render::hex_to_rgba(&self.config.appearance.palette.background);
-        let button_colors = self.button_colors();
+        let button_colors = self.button_colors(id, focused);
         // Only rasterize for a window that will actually show a band: a CSD
         // or fullscreen window's title is never drawn, and shaping it would
         // be pure waste on the most common client kind there is.
@@ -4557,11 +4557,14 @@ impl State {
         }
     }
 
-    /// The three title-bar button colors, in `decoration::button_rects`'
-    /// order: minimize, maximize, close.
+    /// The three title-bar button colors of window `id`, in `decoration::button_rects`'
+    /// order: minimize, maximize, close, as they are at rest: a hovered or pressed one is
+    /// shifted from that.
     ///
     /// Close is the palette's accent -- it is the destructive one and the
-    /// one a user aims at without looking. The other two are the foreground
+    /// one a user aims at without looking -- where the window has the focus, or
+    /// the button the pointer. Otherwise it is like the other two, so that the
+    /// active window can be told from the rest. Those are the foreground
     /// color at 20% alpha, which reads as a subdued chip against the band
     /// whatever the palette is, without inventing two more color names the
     /// config has no field for.
@@ -4570,11 +4573,17 @@ impl State {
     /// wlroots scene graph composites premultiplied alpha, so scaling only
     /// the alpha channel and leaving RGB at full strength would paint the
     /// chips brighter than opaque foreground rather than fainter.
-    fn button_colors(&self) -> [[f32; 4]; 3] {
+    fn button_colors(&self, id: WindowId, focused: bool) -> [[f32; 4]; 3] {
         let fg = crate::render::hex_to_rgba(&self.config.appearance.palette.foreground);
         let accent = crate::render::hex_to_rgba(&self.config.appearance.palette.accent);
         let chip = premultiply(fg, 0.2);
-        [chip, chip, accent]
+        let has_accent = self.stresses_close(id, focused);
+        [chip, chip, if has_accent { accent } else { chip }]
+    }
+
+    /// Whether the close button of window `id` stands out from the other two.
+    fn stresses_close(&self, id: WindowId, focused: bool) -> bool {
+        focused || matches!(self.active_button(id), Some((2, _)))
     }
 
     /// Whichever button window `id` currently shows pressed, or failing that
@@ -4589,10 +4598,14 @@ impl State {
     }
 
     /// The colors of the button symbols of window `id`, in the buttons' order:
-    /// the text's, but the close button's is one that shows on that button.
+    /// the text's, but the close button's is one that shows on that button, where it has a color
+    /// of its own.
     fn button_fg(&self, id: WindowId, focused: bool) -> [[u8; 4]; 3] {
         let fg = self.title_fg(focused);
-        let mut close = self.button_colors()[2];
+        if !self.stresses_close(id, focused) {
+            return [fg; 3];
+        }
+        let mut close = self.button_colors(id, focused)[2];
         if let Some((2, state)) = self.active_button(id) {
             close = crate::wayland::shift_button_color(close, state);
         }
@@ -16692,7 +16705,8 @@ mod tests {
 
     /// The close button's symbol has at least 3:1 on the button, whatever the
     /// palette and whatever state the window and the button are in; and it has
-    /// the text's color where that will do.
+    /// the text's color where that will do. At rest in a window without the focus
+    /// it is one of three that are alike.
     // Mutation check: draw it in `title_fg`, or only look at the button at
     // rest, or leave out what the alpha does.
     #[test]
@@ -16739,7 +16753,7 @@ mod tests {
             state.config.appearance.palette.accent = accent.into();
             let band = crate::render::hex_to_rgba(band);
             let id = state.window_manager.add_window("plain.app", "t", 1, bar);
-            let rest = state.button_colors()[2];
+            let rest = state.button_colors(id, true)[2];
             let hover =
                 crate::wayland::shift_button_color(rest, crate::wayland::ButtonState::Hover);
             let press =
@@ -16751,7 +16765,14 @@ mod tests {
             ] {
                 (state.ssd_hover, state.ssd_press) = (hovered, pressed);
                 for focused in [true, false] {
-                    let [text, _, close] = state.button_fg(id, focused);
+                    let [text, other, close] = state.button_fg(id, focused);
+                    let [chip, _, button] = state.button_colors(id, focused);
+                    if !focused && hovered.or(pressed).is_none() {
+                        assert_eq!((button, close), (chip, text));
+                        assert_eq!(text, other);
+                        continue;
+                    }
+                    assert_eq!(button, rest);
                     let on =
                         std::array::from_fn(|i| background[i] + band[i] * (1.0 - background[3]));
                     let ratio = contrast(close, on);
@@ -16773,7 +16794,8 @@ mod tests {
     fn button_colors_are_premultiplied() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let state = State::new(default_config(), tx);
-        for color in state.button_colors() {
+        let colors = [true, false].map(|focused| state.button_colors(WindowId(1), focused));
+        for color in colors.as_flattened() {
             for channel in &color[..3] {
                 assert!(
                     *channel <= color[3] + f32::EPSILON,
