@@ -1,6 +1,5 @@
 //! The reload worker: one OS thread owning the blocking `ReloadClient` for
-//! outbound `ReloadConfig` calls and a second, async connection subscribed to
-//! the compositor's `ConfigReloaded` signal.
+//! outbound `ReloadConfig` calls.
 //!
 //! `update` never blocks and never calls D-Bus (spec D8), so every save+reload
 //! arrives here as a [`ReloadRequest`] and every answer leaves as a
@@ -9,13 +8,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE};
-use icedtea_registry::bus::{PATIENCE, RECONNECT, connect_shared};
-use icedtea_registry::signals::Signals;
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
-use crate::compositor_reload::{ReloadClient, ReloadOutcome, bus_at};
+use crate::compositor_reload::{ReloadClient, ReloadOutcome};
 
 /// What the loop thread asks the worker for.
 pub enum ReloadRequest {
@@ -75,11 +71,6 @@ impl Drop for Answer {
     }
 }
 
-/// The signal member name is **not** PascalCase — zbus exposes `#[interface]`
-/// *methods* in PascalCase (`ReloadConfig`) but leaves signal names alone
-/// (contract §0, and `shell/src/clip_client.rs:37,41` proves both halves).
-const CONFIG_RELOADED: &str = "ConfigReloaded";
-
 /// Start the worker. It returns at a `Shutdown`, or when the request channel closes: what
 /// was queued before the window was closed is still to be saved.
 ///
@@ -88,49 +79,14 @@ const CONFIG_RELOADED: &str = "ConfigReloaded";
 /// reload worker must leave the window usable.
 pub fn spawn(
     rx: crossbeam_channel::Receiver<ReloadRequest>,
-    tx: InboxSender<Msg>,
-) -> Option<std::thread::JoinHandle<()>> {
-    // The signal subscription is its own thread so a long blocking
-    // `ReloadConfig` cannot delay a `ConfigReloaded` and vice versa.
-    spawn_watch_on_bus(tx, None);
-
-    spawn_worker(rx)
-}
-
-/// Spawn the `ConfigReloaded` watcher thread, against `address` when named or
-/// `$DBUS_SESSION_BUS_ADDRESS` when `None`.
-///
-/// The `address` seam mirrors [`spawn_worker_on_bus`] and exists for the same
-/// reason: a hermetic test can point the watcher at a private bus it owns
-/// (`settings/tests/reload_watch.rs`) instead of the developer's live session
-/// bus. Production always passes `None`.
-pub fn spawn_watch_on_bus(
-    tx: InboxSender<Msg>,
-    address: Option<String>,
-) -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("settings-config-reloaded".to_string())
-        .spawn(move || watch_config_reloaded(&tx, address.as_deref()))
-        .map_err(|err| tracing::warn!(%err, "no ConfigReloaded watcher thread"))
-        .ok()
-}
-
-/// The request-serving half of [`spawn`], without the `ConfigReloaded`
-/// watcher.
-///
-/// Split out so a unit test can exercise the real worker without opening a
-/// signal subscription on the developer's live session bus (finding 15).
-pub fn spawn_worker(
-    rx: crossbeam_channel::Receiver<ReloadRequest>,
 ) -> Option<std::thread::JoinHandle<()>> {
     spawn_worker_on_bus(rx, None)
 }
 
-/// [`spawn_worker`], against one named bus address — `portal::spawn_on_bus`'s
+/// [`spawn`], against one named bus address — `portal::spawn_on_bus`'s
 /// shape, for the same reason.
 ///
-/// Splitting the watcher off was not enough on its own: the worker's *own*
-/// `ReloadClient` still connected to `$DBUS_SESSION_BUS_ADDRESS` and
+/// The worker's `ReloadClient` connected to `$DBUS_SESSION_BUS_ADDRESS` and
 /// blocking-called `ReloadConfig` on whatever owned `org.icedtea.Compositor`
 /// there, so `cargo test -p icedtea-settings` forced the developer's running
 /// compositor to reload its configuration. The address travels per client
@@ -191,59 +147,4 @@ pub fn spawn_worker_on_bus(
         // the window stays usable.
         .map_err(|err| tracing::warn!(%err, "no settings reload worker thread"))
         .ok()
-}
-
-/// Subscribe to `org.icedtea.Compositor`'s `ConfigReloaded` and post one
-/// `Msg::ConfigReloaded` per signal of the compositor. Those of anyone else do not count.
-///
-/// After a failure — no session bus, a connection that was lost — it tries again
-/// until the app is gone, which stays usable without it. Nothing here panics on a
-/// malformed signal body, because the body is never deserialised.
-///
-/// `address` selects the bus: `None` is the session bus (production), `Some`
-/// is a named address a test owns (see [`spawn_watch_on_bus`]).
-fn watch_config_reloaded(tx: &InboxSender<Msg>, address: Option<&str>) {
-    // Of an outage only the first failure is told.
-    let mut is_said = false;
-    loop {
-        let Err(err) = watch_once(tx, address, || is_said = false) else {
-            return;
-        };
-        if !std::mem::replace(&mut is_said, true) {
-            tracing::warn!(%err, "not told when the settings are read again; trying until it works");
-        }
-        std::thread::sleep(RECONNECT);
-    }
-}
-
-/// One connection, until it is lost. `Ok` once the app is gone. It `works` once it is
-/// subscribed.
-fn watch_once(
-    tx: &InboxSender<Msg>,
-    address: Option<&str>,
-    works: impl FnOnce(),
-) -> zbus::Result<()> {
-    let conn = connect_shared(bus_at(address), PATIENCE)?.into_inner();
-    icedtea_bus::block_on(async {
-        let rule = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(COMPOSITOR_BUS_NAME)
-            .interface(COMPOSITOR_IFACE)
-            .path(icedtea_contract::COMPOSITOR_PATH)
-            .build()?;
-        let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, None).await?;
-        works();
-        while let Some(signal) = signals.next().await {
-            let is_reloaded = signal.is_ok_and(|signal| {
-                let header = signal.header();
-                header
-                    .member()
-                    .is_some_and(|member| member.as_str() == CONFIG_RELOADED)
-            });
-            if is_reloaded && tx.send(Msg::ConfigReloaded).is_err() {
-                return Ok(());
-            }
-        }
-        Err(zbus::Error::Failure("the bus dropped it".to_string()))
-    })
 }

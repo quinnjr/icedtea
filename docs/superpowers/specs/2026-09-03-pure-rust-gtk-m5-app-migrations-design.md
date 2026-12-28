@@ -194,8 +194,12 @@ only ever driven a `Role::Layer` gallery).
 
 ### 5.3 IPC
 
-`compositor_reload.rs` (zbus blocking `ReloadConfig`) and the `ConfigReloaded`
-observation run on a worker feeding the inbox. The outputs client keeps its own
+`compositor_reload.rs` (zbus blocking `ReloadConfig`) runs on a worker feeding the
+inbox. The compositor's `ConfigReloaded` is not listened to: it follows every
+reload, one that an Apply here causes included. Settings that something else
+changes are heard of from the registry (`watch_registry`), read again, and said
+to be changed elsewhere if they are not what this window has written. The outputs
+client keeps its own
 `wayland-client` connection (`outputs/protocol.rs`, 682 lines, unchanged); its
 `EventQueue` fd goes through `watch_fd` + `on_fd`. redb config path unchanged.
 

@@ -656,13 +656,14 @@ fn clicks_minimize_and_bring_up(mut it: Desktop, _keyboard: VirtualKeyboardClien
     };
     let expect = |it: &mut Desktop, are: &str, case: &str| {
         let have = [are.contains("a*"), are.contains("b*")];
+        // The shell hears of it a little later, and nothing else happens. After some of several
+        // clicks they may be so for a moment too.
+        let mut since = None;
         it.wait(&format!("{case}: {are}"), |it| {
-            windows(it) == are && have_keyboard(it) == have
+            let is_so = windows(it) == are && have_keyboard(it) == have;
+            since = is_so.then(|| since.unwrap_or_else(Instant::now));
+            since.is_some_and(|since| since.elapsed() >= Duration::from_millis(300))
         });
-        // The shell hears of it a little later, and nothing else happens.
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(windows(it), are, "{case}");
-        assert_eq!(have_keyboard(it), have, "{case}");
     };
     expect(&mut it, "a b*", "at first");
     it.click(LEFT, button(b));

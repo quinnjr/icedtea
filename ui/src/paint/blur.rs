@@ -463,7 +463,7 @@ mod tests {
     /// debug build; a running sum makes it a few tens of milliseconds.
     ///
     /// The bound is a complexity guard with a wide margin, not a latency
-    /// budget.
+    /// budget: a sum over the radius would take some 25 times as long.
     #[test]
     fn a_large_sigma_blur_costs_no_more_than_a_small_one() {
         let (w, h) = (400i32, 300i32);
@@ -473,12 +473,19 @@ mod tests {
                 set(&mut px, stride, x, y, [255, 255, 255, 255]);
             }
         }
-        let started = std::time::Instant::now();
-        blur_premul_rgba(&mut px, w, h, stride, 100.0);
-        let elapsed = started.elapsed();
+        // The shortest of a few, in turns: how busy the machine is must not count.
+        let mut took = [std::time::Duration::MAX; 2];
+        for _ in 0..5 {
+            for (took, sigma) in took.iter_mut().zip([4.0, 100.0]) {
+                let started = std::time::Instant::now();
+                blur_premul_rgba(&mut px, w, h, stride, sigma);
+                *took = started.elapsed().min(*took);
+            }
+        }
+        let [small, large] = took;
         assert!(
-            elapsed < std::time::Duration::from_millis(300),
-            "a sigma-100 blur of {w}x{h} took {elapsed:?}; the box passes are not O(w * h)"
+            large < small * 4,
+            "sigma 100 took {large:?} and sigma 4 {small:?}; the box passes are not O(w * h)"
         );
     }
 }

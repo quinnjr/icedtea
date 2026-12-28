@@ -206,7 +206,9 @@ Every window has exactly one title bar. A program that asks for ours, or leaves
 the choice to us, gets the compositor's, with minimize/maximize/close buttons
 and drag-to-move. One that draws its own keeps its own and gets none of ours.
 Button hit-testing lives in `decoration.rs`; theme colors come from config
-appearance so title bars match the shell.
+appearance so title bars match the shell. The close button has the accent where
+its window has the focus or it has the pointer, and looks like the other two
+otherwise.
 
 A Wayland client that says nothing about its title bar sees to it itself. That is
 what xdg-shell has as its default and what sway, labwc and KWin do, and it is the

@@ -209,6 +209,18 @@ impl Config {
         self.replaced(&paths, now)
     }
 
+    /// Whether a user edits nothing as settings that is not the same in `other`. The start menu's
+    /// own and the displays are no such thing.
+    #[must_use]
+    pub fn has_user_settings_of(&self, other: &Config) -> bool {
+        let other = Config {
+            launcher: self.launcher.clone(),
+            displays: self.displays.clone(),
+            ..other.clone()
+        };
+        *self == other
+    }
+
     fn replaced(&self, paths: &[String], from: &Config) -> Option<Config> {
         if paths.is_empty() {
             return Some(self.clone());
