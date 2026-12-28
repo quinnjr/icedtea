@@ -76,7 +76,8 @@ pub fn decode(bytes: &[u8], bounds: Bounds) -> Option<Image> {
 ///
 /// A PNG, JPEG or BMP has one size, the one its decoder goes by. A GIF's
 /// first frame can be larger than the GIF, up to a limit of the decoder's own
-/// (50 MB). An ICO's directory says nothing binding about the images in it.
+/// (50 MB). An ICO's directory says nothing binding about the images in it, and the codec tells
+/// the size of the one that it would take.
 pub(crate) fn codec_may_decode(bytes: &[u8], bounds: Bounds) -> bool {
     let size = || match ImageFormat::from_magic(bytes) {
         // The codec does not read a GIF's size without decoding it.
@@ -205,7 +206,7 @@ mod tests {
             pixels: 64 * 64,
         };
         let get = |ico: &[u8]| get_image_dimensions(ico).expect("a directory");
-        assert_eq!(get(&ico(60_000)), (16, 16));
+        assert_eq!(get(&ico(60_000)), (60_000, 60_000));
         assert!(codec_may_decode(&ico(64), few));
         assert!(!codec_may_decode(&ico(65), few));
         assert!(decode(&ico(60_000), Bounds::CHOSEN).is_none());

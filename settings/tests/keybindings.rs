@@ -1222,6 +1222,8 @@ fn a_window_with_changes_asks_before_it_is_closed() {
     let registry = icedtea_registry::Registry::direct(std::sync::Arc::new(store));
     let saved = icedtea_registry_schema::Config::load(&registry).expect("the settings");
     assert_eq!(saved.keybindings["close"].key, "KEY_b");
+    drop(registry);
+    drop(s);
 
     let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
     s.select_page(PAGE_KEYBINDINGS);

@@ -470,7 +470,8 @@ impl State {
             entry.root == PopupRoot::Layer(id)
                 && (entry.grabbing || self.wayland.popup_has_grab(*key))
         });
-        let is_for_menu = !has_popup && !self.start_menu.has_chosen;
+        // With a button held it ends the drag of a tile or of an icon, and leaves the menu.
+        let is_for_menu = !has_popup && !self.start_menu.has_chosen && self.held_buttons.is_empty();
         let window = self.window_manager.focused_window().map(|window| window.id);
         if let Some(runtime) = self.wayland.runtime()
             && is_for_menu

@@ -454,6 +454,12 @@ pub enum ScriptStep<Msg> {
     /// The window has another size, and its output another scale.
     #[cfg(test)]
     Output((u32, u32), u32),
+    /// Time goes by, with no frame until the next step.
+    #[cfg(test)]
+    Later(Duration),
+    /// Do something with the images, with no frame until the next step.
+    #[cfg(test)]
+    Images(Box<dyn FnOnce(&mut ImageCache)>),
 }
 
 impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
@@ -472,6 +478,10 @@ impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
             ScriptStep::Output(size, scale) => {
                 f.debug_tuple("Output").field(size).field(scale).finish()
             }
+            #[cfg(test)]
+            ScriptStep::Later(d) => f.debug_tuple("Later").field(d).finish(),
+            #[cfg(test)]
+            ScriptStep::Images(_) => f.write_str("Images"),
         }
     }
 }
@@ -694,10 +704,9 @@ pub struct App<M, Msg> {
     active_hook: Option<fn(bool) -> Msg>,
     /// Where Tab goes on from, if not from the focus. See [`App::with_tab_from`].
     tab_hook: Option<fn(&M) -> Option<String>>,
-    /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
-    /// threshold is offered to it and, on [`crate::dnd::SeatDragResult::Accepted`],
-    /// the compositor owns the rest of the drag. `None` (the default, and
-    /// every offscreen run) keeps the drag entirely toolkit-internal.
+    /// The compositor-seat seam (M6 §7), see [`App::with_drag_seat`]. `None` is
+    /// the default: nobody else hears of a drag. With one the app still has it
+    /// too, whatever the seat answers.
     drag_seat: Option<Box<dyn crate::dnd::DragSeat>>,
     painting: Painting,
 }
@@ -753,6 +762,9 @@ struct Runtime<Msg> {
     /// cancelled, until released: that release is not the end of a click;
     /// see [`dismiss_popup_on_press`].
     spent_clicks: Vec<u32>,
+    /// The key that ended a drag, until released: held on, it repeats, and does nothing else;
+    /// see [`ends_drag`].
+    spent_key: Option<u32>,
     /// The last pointer position on the surface that is pressed, or else on the one it is on, so
     /// that a button event (which carries none) can be aimed and localised.
     last_pointer: (f32, f32),
@@ -788,8 +800,8 @@ struct Runtime<Msg> {
     /// common case — no press is tracked and routing is exactly what it was
     /// before M6.
     dnd: Option<ActiveDrag>,
-    /// The compositor-seat seam, from [`App::with_drag_seat`] (or the live
-    /// window's data device under `App::run`). `None` on every offscreen run.
+    /// The compositor-seat seam, from [`App::with_drag_seat`] and nowhere else:
+    /// a window has none of its own.
     seat: Option<Box<dyn crate::dnd::DragSeat>>,
     /// C4 opt-in, copied from [`App::with_autofocus_first`]: whether the
     /// `KeyboardEnter`-when-empty arm below may focus the first widget.
@@ -904,7 +916,6 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
     }
 }
 
-/// Bridges `Controller::paint` into `paint_tree`.
 /// Where the controller of `node`, whose content box is `content`, draws.
 fn ink<Msg: Clone + 'static>(
     instances: &[Instance<Msg>],
@@ -919,6 +930,7 @@ fn ink<Msg: Clone + 'static>(
     }
 }
 
+/// Bridges `Controller::paint` into `paint_tree`.
 struct ControllerPainter<'a, Msg> {
     instances: &'a mut Vec<Instance<Msg>>,
 }
@@ -1188,10 +1200,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     /// Inject the compositor-seat seam (§7 of the M6 DnD design).
     ///
     /// It is offered every drag (the arming serial and the offered payload) at
-    /// the threshold crossing. Without one a drag stays within the app, on its
-    /// window and popups. The seat of a window
-    /// ([`crate::window::Window::take_drag_seat`]) takes the pointer away for
-    /// it, so the app itself gets no drop then.
+    /// the threshold crossing. Without one, as every program of ours is, a drag
+    /// stays within the app, on its window and popups. One that has the
+    /// compositor start a drag (`wl_data_device.start_drag`) has it take the
+    /// pointer away for that, so the app itself gets no drop then.
     #[must_use]
     pub fn with_drag_seat(mut self, seat: Box<dyn crate::dnd::DragSeat>) -> Self {
         self.drag_seat = Some(seat);
@@ -1451,6 +1463,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -1529,6 +1542,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     size = to;
                     icons.set_scale(scale);
                     rt.touch_all();
+                }
+                #[cfg(test)]
+                ScriptStep::Later(delta) => {
+                    let then = u64::try_from((clock.now() + delta).as_millis());
+                    clock.set_ms(then.unwrap_or(u64::MAX));
+                    continue;
+                }
+                #[cfg(test)]
+                ScriptStep::Images(change) => {
+                    change(&mut rt.images);
+                    continue;
                 }
                 ScriptStep::CaptureOf(msg) => {
                     capture = true;
@@ -1938,6 +1962,22 @@ fn close_popup<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, key: PopupKey) {
     }
 }
 
+/// Whether `key` is an Escape that puts an end to a drag, and to nothing else: neither a popup nor
+/// a widget hears of it.
+fn ends_drag<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
+    key.pressed
+        && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape
+        && rt
+            .dnd
+            .as_ref()
+            .is_some_and(|drag| drag.session.is_dragging())
+}
+
+/// Whether `key` is still the press that ended a drag: its repeats and its release.
+fn is_spent<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
+    rt.spent_key == Some(key.keycode) && (key.repeat || !key.pressed)
+}
+
 /// Escape on a popup surface dismisses it client-side, the popup half of
 /// [`crate::window::focus::Binding::Dismiss`] ("a popup destroys itself
 /// client-side; a window ignores it").
@@ -1957,7 +1997,10 @@ fn dismiss_popup_on_escape<Msg: Clone + 'static>(
     let InputEvent::Key(key) = event else {
         return None;
     };
-    if !matches!(window_binding(key), Some(Binding::Dismiss)) {
+    if !matches!(window_binding(key), Some(Binding::Dismiss))
+        || ends_drag(rt, key)
+        || is_spent(rt, key)
+    {
         return None;
     }
     // It is for the drag.
@@ -2382,15 +2425,6 @@ fn route<Msg: Clone + 'static>(
     if rt.grab.is_held() && held::ends_unheard(rt, event) {
         held::press_is_over(rt);
     }
-    // `Escape` ends a drag, and does nothing else then. Its button is still held.
-    if let InputEvent::Key(key) = event
-        && key.pressed
-        && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape
-        && held::cancel_drag(rt)
-    {
-        rt.spent_clicks.push(crate::window::layer::BTN_LEFT);
-        return held::tell_owed(rt, fonts, icons, clipboard, clock);
-    }
     let (was_held, at) = (rt.grab.is_held(), held::pointer_at(rt));
     let mut out = route_arrived(rt, event, sheet, fonts, icons, clipboard, clock);
     held::follow(rt, event, was_held, at);
@@ -2429,6 +2463,17 @@ fn route_arrived<Msg: Clone + 'static>(
             rt.spent_clicks.retain(|spent| spent != button);
         }
         return Vec::new();
+    }
+    if let InputEvent::Key(key) = event {
+        if is_spent(rt, key) {
+            if !key.pressed {
+                rt.spent_key = None;
+            }
+            return Vec::new();
+        }
+        if rt.spent_key == Some(key.keycode) {
+            rt.spent_key = None;
+        }
     }
     if let InputEvent::PointerEnter { target, .. } = event {
         rt.pointer_target = *target;
@@ -2498,6 +2543,8 @@ fn route_arrived<Msg: Clone + 'static>(
             rt.focus.set_away(true);
             was
         }
+        // The drag is where the pointer is.
+        InputEvent::Key(key) if ends_drag(rt, key) => rt.pointer_target,
         InputEvent::Key(_) => rt.keyboard_target,
         // Comes before the keyboard does, so it names the surface itself.
         InputEvent::TextInputEnter { target } | InputEvent::TextInputLeave { target } => *target,
@@ -2955,7 +3002,17 @@ fn route_surface<Msg: Clone + 'static>(
                 pending.push((node, Event::Scroll(*scroll)));
             }
         }
+        InputEvent::Key(key) if ends_drag(rt, key) => {
+            rt.spent_key = Some(key.keycode);
+            rt.spent_clicks.push(crate::window::layer::BTN_LEFT);
+            // Its source and its target may be on other surfaces: [`route`] tells them.
+            held::cancel_drag(rt);
+        }
         InputEvent::Key(key) => {
+            // No drag begins from a press that was held through an Escape.
+            if key.pressed && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape {
+                rt.dnd = None;
+            }
             // GTK's focus-visible rule (`_gtk_window_update_focus_visible`),
             // fed every key both ways *before* the key is acted on, so the
             // press records the focus this key found and the release can ask
@@ -3566,6 +3623,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -3588,10 +3646,6 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         };
 
         rebuild(&mut self, &mut rt, &sheet, &mut fonts, &mut icons, &clock);
-
-        // Only a seat that was injected is offered the drags. That of the window
-        // would have the compositor take the pointer away for them, and as no
-        // window of ours takes a drop from outside, they would end nowhere.
 
         // M5-D9, P0-D4: lines written by `write_probe_report` only when they
         // differ from what is already here.
@@ -3937,10 +3991,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 write_probe_report(path, &lines, &mut reported, &mut probe_frame);
             }
 
-            pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
-
             let mut committed = true;
             let mut painted = Vec::new();
+            rt.shown.heed_late(&rt.images);
             if !rt.shown.damage.is_empty() {
                 let damage = std::mem::take(&mut rt.shown.damage);
                 let (mut tree, images) = rt.tree_and_images();
@@ -3948,7 +4001,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     tree.paint(&mut look, images, now, surface, damage);
                 })?;
                 if !is_committed {
-                    rt.shown.damage = damage;
+                    rt.shown.damage.add(&damage);
                 }
                 committed = is_committed;
                 painted.push(SurfaceTarget::Window);
@@ -3959,6 +4012,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             // (contract §10 P6-D39's second limit, closed by P7).
             for popup in &mut rt.popups {
                 let key = popup.key;
+                popup.shown.heed_late(&rt.images);
                 if window.popup_size(key).is_none() || popup.shown.damage.is_empty() {
                     continue;
                 }
@@ -3969,7 +4023,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         tree.paint(&mut look, images, now, surface, damage);
                     })?;
                 if !is_committed {
-                    popup.shown.damage = damage;
+                    // A paint that found an image has asked for more.
+                    popup.shown.damage.add(&damage);
                 }
                 committed &= is_committed;
                 painted.push(SurfaceTarget::Popup(key));
@@ -3978,13 +4033,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             if look.painting == Painting::Check {
                 let has_other_icons = || window.has_other_icons();
                 let (mut tree, images) = rt.tree_and_images();
-                if let Some((picture, buffer)) = window.painted(None) {
+                // One that is without an image which another has found is painted at the next frame.
+                let shown = window.painted(None);
+                if let Some((picture, buffer)) = shown.filter(|_| !tree.shown.is_late(images)) {
                     let buffer = buffer.map_err(SurfaceError::Shm)?;
                     let shown = (picture, Some(&buffer[..]));
                     tree.check(&mut look, images, now, shown, &has_other_icons)?;
                 }
                 for popup in &mut rt.popups {
-                    let Some((picture, buffer)) = window.painted(Some(popup.key)) else {
+                    let shown = window.painted(Some(popup.key));
+                    let shown = shown.filter(|_| !popup.shown.is_late(&rt.images));
+                    let Some((picture, buffer)) = shown else {
                         continue;
                     };
                     let buffer = buffer.map_err(SurfaceError::Shm)?;
@@ -3993,6 +4052,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     tree.check(&mut look, images, now, shown, &has_other_icons)?;
                 }
             }
+
+            // What a paint has found, or the check, is owed, too.
+            pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
+
             tooltip::update(&mut rt, &mut window, &mut look)?;
 
             last_paint = clock.now();
@@ -4455,6 +4518,7 @@ mod tests {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,

@@ -680,6 +680,31 @@ mod tests {
         }
     }
 
+    /// Inkscape keeps the colours of a gradient in one of its own, and those that are painted with
+    /// refer to that. mpv's icon is one such, and was a black disc.
+    // Mutation check: go back to skia-rs 0.4.0, and all of it is black.
+    #[test]
+    fn a_gradient_can_have_the_colours_of_another_one() {
+        let (_dir, icon) = svg_file(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+                    width="64" height="64" viewBox="0 0 64 64">
+                 <defs>
+                   <linearGradient id="colours">
+                     <stop offset="0" style="stop-color:#ff0000;stop-opacity:1"/>
+                     <stop offset="1" style="stop-color:#0000ff;stop-opacity:1"/>
+                   </linearGradient>
+                   <linearGradient id="across" xlink:href="#colours" x1="0" y1="0" x2="64" y2="0"
+                       gradientUnits="userSpaceOnUse"/>
+                 </defs>
+                 <rect width="64" height="64" style="fill:url(#across)"/>
+               </svg>"##,
+        );
+        let image = render(&icon, 32, 1, &test_palette()).expect("rendered");
+        let (left, right) = (pixel(&image, 1, 16), pixel(&image, 30, 16));
+        assert!(left.red() > 200 && left.blue() < 50, "{left:?}");
+        assert!(right.blue() > 200 && right.red() < 50, "{right:?}");
+    }
+
     /// A document is scaled by its `viewBox`, or by a width and a height that
     /// are both there and absolute. Any other is as large as the box it is
     /// drawn in, and a unit in it is a pixel.

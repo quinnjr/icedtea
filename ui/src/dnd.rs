@@ -5,8 +5,8 @@
 //! This module knows nothing about widgets, nodes or the Wayland seat. The
 //! reactive layer (`view::app`) owns one [`DragSession`] per window plus the
 //! source/target node bookkeeping; controllers expose offers and acceptance
-//! through it. Cross-surface drags are the compositor's job — see
-//! [`DragSeat`] and §7 of
+//! through it. A drag stays within its app. One to another program would be the
+//! compositor's job: see [`DragSeat`] and §7 of
 //! `docs/superpowers/specs/2026-09-12-m6-toolkit-dnd-design.md`.
 
 /// `text/plain` (UTF-8): the only v1 payload flavor with a decoder.
@@ -21,6 +21,9 @@ pub const TEXT_URI_LIST: &str = "text/uri-list";
 /// Theme business what it paints (Adwaita styles nothing for it); the
 /// toolkit guarantees its presence, and the acceptance tests assert it.
 pub const DROP_ACTIVE_CLASS: &str = "drop-target-active";
+
+/// The class a drag source carries from the start of its drag to the end of it.
+pub const DRAG_SOURCE_CLASS: &str = "drag-source";
 
 /// Press-to-drag distance, in px. GTK's `gtk_drag_check_threshold` parity:
 /// a press that never moves this far is a click, never a drag.
@@ -383,22 +386,14 @@ impl SeatDragRequest {
     pub fn mimes(&self) -> Vec<&str> {
         self.payload.offered_mimes()
     }
-
-    /// Whether the request is worth issuing: a serial the compositor can
-    /// validate and at least one offered flavor to negotiate.
-    #[must_use]
-    pub fn is_offerable(&self) -> bool {
-        self.serial != 0 && !self.payload.is_empty()
-    }
 }
 
 /// The seat's answer to [`DragSeat::offer_drag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeatDragResult {
-    /// The request was *issued* — `wl_data_device.start_drag` was called. The
-    /// compositor may still reject it afterwards (an invalid serial, a
-    /// surface it will not route), so this says nothing about the drag
-    /// reaching a destination.
+    /// The request was *issued*. The compositor may still reject it afterwards
+    /// (an invalid serial, a surface it will not route), so this says nothing
+    /// about the drag reaching a destination.
     Accepted,
     /// The request was not issued at all: bad serial, empty offer or no seat.
     /// The drag stays toolkit-internal (or dies).
@@ -407,11 +402,10 @@ pub enum SeatDragResult {
 
 /// The compositor-seat seam (§7 of the design).
 ///
-/// The windowed runtime holds the real implementation
-/// (`window::selection::ClientSeat`), which validates `request.serial`
-/// against the compositor's grant table (wlroots' M4.2 decision-3 gate) and
-/// calls `wl_data_device.start_drag`; an offscreen run or a unit test holds
-/// none or a [`StubSeat`], and the drag stays toolkit-internal.
+/// There is none for a window: the compositor takes the pointer from a window
+/// that starts a drag with it, and no window of ours takes a drop from outside,
+/// so such a drag would end nowhere. What there is are those of the tests, as
+/// [`StubSeat`].
 pub trait DragSeat {
     /// Offer a drag to the seat.
     fn offer_drag(&mut self, request: &SeatDragRequest) -> SeatDragResult;
@@ -589,13 +583,5 @@ mod tests {
         let mut refusing = StubSeat::refusing();
         assert_eq!(refusing.offer_drag(&request), SeatDragResult::Refused);
         assert_eq!(refusing.log(), &[request]);
-    }
-
-    #[test]
-    fn a_zero_serial_or_empty_offer_is_not_offerable() {
-        assert!(!SeatDragRequest::new(0, DragPayload::offer_text("x")).is_offerable());
-        assert!(!SeatDragRequest::new(7, DragPayload::empty()).is_offerable());
-        assert!(!SeatDragRequest::new(0, DragPayload::empty()).is_offerable());
-        assert!(SeatDragRequest::new(7, DragPayload::offer_text("x")).is_offerable());
     }
 }

@@ -20,7 +20,7 @@ use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
-use crate::panel::Msg;
+use crate::panel::{LauncherStage, Msg};
 use crate::system_client::SystemCommands;
 use crate::tray::{Side, SystemUpdate, Target, Tray};
 use crate::tray_items::{ItemUpdate, Order};
@@ -42,14 +42,17 @@ pub enum KeysMsg {
 }
 
 /// Opens a surface of this number for the icons there are, and says how to reach it. It tells the
-/// bar [`Msg::TrayKeysShown`] and in the end [`Msg::TrayKeysClosed`], whatever becomes of it.
-pub type Start = Box<dyn Fn(u64, &Tray) -> Option<InboxSender<KeysMsg>>>;
+/// bar [`Msg::TrayKeysShown`] and in the end [`Msg::TrayKeysClosed`], whatever becomes of it. It comes
+/// on screen only if it may enter the stage.
+pub type Start = Box<dyn Fn(u64, &Tray, &Arc<LauncherStage>) -> Option<InboxSender<KeysMsg>>>;
 
 /// What the bar knows of the surface. There is one at a time: the next waits for the last to go.
 #[derive(Default)]
 pub struct Keys {
     /// Without it nothing opens.
     pub start: Option<Start>,
+    /// As for the start menu, but these surfaces have numbers of their own.
+    stage: Arc<LauncherStage>,
     /// That of the last one.
     number: u64,
     live: Option<InboxSender<KeysMsg>>,
@@ -74,6 +77,12 @@ impl Keys {
     #[must_use]
     pub fn is_shown(&self) -> bool {
         self.is_shown
+    }
+
+    /// Whether it can still go without having come on screen: it does not come then. It may be there
+    /// without having said so yet.
+    pub fn withdraw(&self) -> bool {
+        !self.is_shown && (self.waits || self.stage.withdraw(self.number))
     }
 
     /// A device asks something. Whether that is for the surface, which may still be on its way,
@@ -116,12 +125,13 @@ impl Keys {
         self.live = self
             .start
             .as_ref()
-            .and_then(|start| start(self.number, tray));
+            .and_then(|start| start(self.number, tray, &self.stage));
     }
 
     pub fn close(&mut self) {
         (self.is_open, self.is_shown, self.waits) = (false, false, false);
         self.asked = None;
+        self.stage.withdraw(self.number);
         self.tell(KeysMsg::Close);
     }
 
@@ -170,7 +180,7 @@ impl Drop for Ends {
 
 /// Opens it for the bar behind `bar`, which is at that edge.
 pub fn starter(bar: InboxSender<Msg>, is_at_top: bool, commands: Arc<dyn SystemCommands>) -> Start {
-    Box::new(move |number, tray| {
+    Box::new(move |number, tray, stage| {
         let ends = Ends(number, bar.clone());
         let (bar, commands) = (bar.clone(), Arc::clone(&commands));
         let (inbox, reach) = match Inbox::new() {
@@ -181,9 +191,10 @@ pub fn starter(bar: InboxSender<Msg>, is_at_top: bool, commands: Arc<dyn SystemC
             }
         };
         let tray = tray.for_another_surface();
+        let stage = Arc::clone(stage);
         let started = std::thread::Builder::new()
             .name("tray-surface".into())
-            .spawn(move || run(ends, bar, tray, is_at_top, inbox, commands));
+            .spawn(move || run(ends, bar, tray, is_at_top, inbox, commands, stage));
         if let Err(err) = started {
             tracing::warn!(%err, "no thread for the notification area");
             return None;
@@ -220,14 +231,19 @@ fn run(
     is_at_top: bool,
     inbox: Inbox<KeysMsg>,
     commands: Arc<dyn SystemCommands>,
+    stage: Arc<LauncherStage>,
 ) {
     let window = icedtea_ui::window::Window::open(
         spec(is_at_top, tray_view::keys_size(&tray)),
         crate::style::sheet_in(&crate::style::look(), crate::style::For::Panel),
         icedtea_ui::text::FontDatabase::new(),
     );
+    let number = ends.0;
     let window = match window {
-        Ok(window) => window,
+        Ok(mut window) => {
+            window.show_if(move || stage.enter(number));
+            window
+        }
         Err(err) => {
             crate::note_end("opening the notification area", &err.into());
             return;
@@ -242,7 +258,6 @@ fn run(
     });
     let boxes = Rc::clone(&model.boxes);
     let shared = Rc::clone(&model.tray);
-    let number = ends.0;
     let mut is_shown = false;
     let mut app = App::new(model, update, view)
         .with_sheet_from(crate::style::following(crate::style::For::Panel))
@@ -673,7 +688,7 @@ mod tests {
         };
         let (_inbox, reach) = Inbox::new().expect("an inbox");
         let mut keys = Keys {
-            start: Some(Box::new(move |_, _| Some(reach.clone()))),
+            start: Some(Box::new(move |_, _, _| Some(reach.clone()))),
             ..Keys::default()
         };
         let tray = tray();
@@ -688,5 +703,38 @@ mod tests {
         assert_eq!(keys.left(), Some(7));
         assert_eq!(keys.left(), None);
         assert!(!keys.takes(&question));
+    }
+
+    /// It had its first frame, which is heard of later than a press that opens a popup of the bar;
+    /// or it is told to go before that, and does not come.
+    // Mutation checks: go by what was heard; let it come after it was told to go; go by the last
+    // one while the next waits.
+    #[test]
+    fn it_comes_on_screen_or_goes_before_but_not_both() {
+        let (_inbox, reach) = Inbox::new().expect("an inbox");
+        let seen = Rc::new(RefCell::new(None));
+        let given = Rc::clone(&seen);
+        let mut keys = Keys {
+            start: Some(Box::new(move |_, _, stage| {
+                *given.borrow_mut() = Some(Arc::clone(stage));
+                Some(reach.clone())
+            })),
+            ..Keys::default()
+        };
+        let tray = tray();
+        assert!(keys.open(&tray, 1));
+        let stage: Arc<LauncherStage> = seen.borrow().clone().expect("it was started");
+        assert!(stage.enter(1));
+        assert!(!keys.withdraw(), "it is there, though it has not said so");
+        keys.close();
+        assert!(keys.open(&tray, 2));
+        assert!(keys.withdraw(), "the next still waits for it to go");
+        keys.closed(1, &tray);
+        assert!(keys.withdraw());
+        assert!(!stage.enter(2), "it was told to go");
+        keys.closed(2, &tray);
+        assert!(keys.open(&tray, 3));
+        keys.close();
+        assert!(!stage.enter(3), "closed by the shortcut");
     }
 }

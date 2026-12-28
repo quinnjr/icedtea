@@ -259,47 +259,60 @@ fn private_runtime_dir() -> std::path::PathBuf {
     dir
 }
 
-/// Serializes compositor *creation* across test threads.
+/// The thread that has the one compositor this process may have at a time.
 ///
-/// Not a nicety, and not about the socket: wlroots keeps a single
-/// process-global, unsynchronized `wl_array` of buffer-resource interfaces
-/// (`buffer_resource_interfaces` in `types/buffer/resource.c`).
-/// `wlr_buffer_register_resource_interface` — reached from
-/// `init_graphics`, via the shm/linux-dmabuf/wl_drm globals — grows it with
-/// `wl_array_add`, which *reallocs*, while `wlr_buffer_try_from_resource`
-/// walks the same array from every running compositor's
-/// `wl_surface.attach` handler, with no lock on either side. Two harness
-/// compositors booting on different threads while a third dispatched a
-/// client's attach segfaulted this test binary roughly one run in six
-/// (confirmed under gdb: three threads inside
-/// `wlr_buffer_try_from_resource`, one boot in flight).
+/// wlroots is for one compositor in a process, on one thread, and keeps some of
+/// what it knows once for the process, without a lock:
 ///
-/// Holding this lock across the whole boot makes those writes single
-/// threaded, which is enough to close the race outright rather than merely
-/// narrow it: registration is deduplicated by interface pointer, and every
-/// compositor in the process registers the same static interfaces, so the
-/// array is only ever *written* by the first boot — and no other compositor
-/// exists to be reading it at that point. Every later boot only walks the
-/// array to find its interfaces already there.
+/// - the list of what shared memory is being read (`sigbus_data` in
+///   `types/wlr_shm.c`), which each access puts itself in and takes itself out
+///   of. Two at once can tie it into a ring, and the next that walks it, as a
+///   client destroys a pool, never gets to the end: about one run in a thousand
+///   of a test with two compositors hung like that;
+/// - the array of kinds of buffers (`buffer_resource_interfaces` in
+///   `types/buffer/resource.c`), which a compositor that starts grows while
+///   another walks it: one run in six crashed when many started at once.
 ///
-/// This is a wlroots-side process-global, not a harness bug and not
-/// something the compositor could opt out of, so serializing boot is the
-/// fix rather than serializing the tests: clients, event loops and
-/// assertions all still run fully in parallel.
-///
-/// **Constraint on future changes.** The paragraph above is only sound
-/// because *every* boot in the process registers the identical set of
-/// static interface pointers, which is what makes "written only by the
-/// first boot" true. This lock excludes writers from each other; it does
-/// **not** exclude readers, and it cannot — the readers are other
-/// compositors' running event loops. So a test binary that ever boots a
-/// compositor with a *different* graphics configuration (a different
-/// renderer, or one that skips linux-dmabuf) re-opens the race outright:
-/// that boot would take the `wl_array_add` path with other compositors
-/// live and walking the array. If a later task needs that, the boots with
-/// differing configurations have to be kept out of the same process, not
-/// merely out of each other's way.
-static BOOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// So another one waits for the first to be gone, and one that is asked for by
+/// the thread that has the first, which would wait for ever, is an error. A
+/// runner with a process for each test, like nextest, never has them wait. A
+/// test that builds its compositor without [`Compositor`] takes a [`Turn`]
+/// itself.
+static RUNNING: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+static GONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Held for as long as there is a compositor: see [`RUNNING`].
+pub struct Turn(());
+
+impl Turn {
+    /// Wait until there is no compositor in this process. To be dropped after all that belongs to
+    /// the one it is taken for.
+    ///
+    /// # Panics
+    ///
+    /// If this thread has one.
+    #[must_use]
+    pub fn take() -> Turn {
+        let own = std::thread::current().id();
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(thread) = *running {
+            assert!(
+                thread != own,
+                "this test has a compositor already: there can be one at a time"
+            );
+            running = GONE.wait(running).unwrap_or_else(|e| e.into_inner());
+        }
+        *running = Some(own);
+        Turn(())
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        GONE.notify_one();
+    }
+}
 
 /// A headless compositor running the production event loop on its own thread.
 pub struct Compositor {
@@ -317,6 +330,7 @@ pub struct Compositor {
     /// Write half of the command wake pipe, so a send reaches a loop blocked
     /// in `Until::Stop`'s `dispatch(-1)`.
     wake: UnixStream,
+    answer_clock: icedtea_compositor::own_size::AnswerClock,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -344,18 +358,17 @@ impl Compositor {
         prepare: impl FnOnce(&mut icedtea_compositor::state::State) + Send + 'static,
     ) -> Compositor {
         ensure_headless_env();
+        let turn = Turn::take();
 
         let (boot_tx, boot_rx) = crossbeam_channel::bounded::<(String, UnixStream)>(1);
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<SeqEvent>();
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<DbCommand>();
+        let answer_clock = icedtea_compositor::own_size::AnswerClock::held();
+        let clock = answer_clock.clone();
 
         let thread = std::thread::spawn(move || {
-            // See `BOOT_LOCK`: everything from here to the handshake below
-            // touches wlroots' process-global buffer-interface registry.
-            // Poison is irrelevant — a panicking boot leaves the registry
-            // no worse off than a successful one, and the next `spawn`
-            // failing for an unrelated earlier panic would only obscure it.
-            let boot_guard = BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // The first of its locals, and so the last to go, whoever still waits for it.
+            let _turn = turn;
 
             // Same order as `lib.rs::run()`, and load-bearing for the same
             // reasons documented there.
@@ -498,6 +511,7 @@ impl Compositor {
             // it a `Runtime` clone, which must not outlive the `Display`.
             let mut state = icedtea_compositor::state::State::new(config, event_tx);
             state.use_runtime(runtime.clone());
+            state.answer_clock = clock;
             prepare(&mut state);
 
             // Same "harness cannot degrade" tone as the globals above, and
@@ -548,7 +562,6 @@ impl Compositor {
                 .send((socket, cmd_wake_write))
                 .expect("boot handshake");
             drop(boot_tx);
-            drop(boot_guard);
 
             if let Err(err) = backend.run_all(&display, &mut state, &runtime, wlr::Until::Stop) {
                 panic!("run_all: {err:?}");
@@ -564,6 +577,7 @@ impl Compositor {
             events: event_rx,
             commands: cmd_tx,
             wake,
+            answer_clock,
             thread: Some(thread),
         }
     }
@@ -981,6 +995,14 @@ impl Compositor {
             let _ = self.snapshot();
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Have this much time pass, in milliseconds, for what a client may still take to answer what
+    /// it was told: see `own_size::ANSWERS_WITHIN`. It stands still otherwise. What the compositor
+    /// has been sent before counts as before that.
+    pub fn pass(&self, millis: u64) {
+        self.settle();
+        self.answer_clock.pass(millis);
     }
 
     /// A keyboard that counts at the lock screen as well, as the user's own does. One
@@ -3963,12 +3985,29 @@ impl TestClient {
     /// Ack the oldest configure that is not, and draw this size for it. Returns how many more
     /// there were to answer.
     pub fn answer_next(&mut self, size: (i32, i32)) -> usize {
-        let unanswered = self.state.unanswered.as_mut().expect("it acks them all");
-        let serial = unanswered.pop_front().expect("nothing to answer");
-        let left = unanswered.len();
-        self.xdg_surface.ack_configure(serial);
+        let left = self.ack_next();
         self.draw(size);
         left
+    }
+
+    /// Ack the oldest configure that is not, and draw nothing yet. Returns how many more there are.
+    pub fn ack_next(&mut self) -> usize {
+        let unanswered = self.state.unanswered.as_mut().expect("it acks them all");
+        let serial = unanswered.pop_front().expect("nothing to answer");
+        self.xdg_surface.ack_configure(serial);
+        unanswered.len()
+    }
+
+    /// Ack all configures that are not, and draw nothing yet.
+    pub fn ack_all(&mut self) {
+        while !self.state.unanswered.get_or_insert_default().is_empty() {
+            self.ack_next();
+        }
+    }
+
+    /// Say which part of the surface is the window. That goes with the next commit.
+    pub fn set_window_geometry(&mut self, (x, y): (i32, i32), (w, h): (i32, i32)) {
+        self.xdg_surface.set_window_geometry(x, y, w, h);
     }
 
     /// Draw this size, whatever the window was configured to have.
@@ -7852,8 +7891,8 @@ impl GammaControlClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        Compositor, VirtualPointerClient, clear_feedback_state, decode_format_table,
-        decode_tranche_indices, resolve_tranche_entries, scan_render_node,
+        Compositor, Duration, VirtualPointerClient, boot_timeout, clear_feedback_state,
+        decode_format_table, decode_tranche_indices, resolve_tranche_entries, scan_render_node,
     };
 
     /// One 16-byte format-table entry: u32 format, 4 pad bytes, u64
@@ -7863,6 +7902,33 @@ mod tests {
         entry[0..4].copy_from_slice(&format.to_ne_bytes());
         entry[8..16].copy_from_slice(&modifier.to_ne_bytes());
         entry
+    }
+
+    /// Mutation check: do not wait in `Turn::take`; or give the turn back once
+    /// it has started.
+    #[test]
+    fn another_compositor_waits_for_the_first_to_be_gone() {
+        let first = Compositor::spawn();
+        let (started, news) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let compositor = Compositor::spawn();
+            started.send(()).expect("the test is there");
+            compositor.snapshot();
+        });
+        let early = news.recv_timeout(Duration::from_secs(2));
+        assert!(early.is_err(), "two at once");
+        first.snapshot();
+        drop(first);
+        news.recv_timeout(boot_timeout()).expect("its turn");
+        second.join().expect("the second one");
+    }
+
+    /// Mutation check: leave out the assertion in `Turn::take`, and it hangs.
+    #[test]
+    #[should_panic(expected = "one at a time")]
+    fn two_compositors_in_a_test_are_an_error() {
+        let _first = Compositor::spawn();
+        let _second = Compositor::spawn();
     }
 
     /// The modifier decode pins the native-endian layout with an asymmetric

@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{ClipEntry, ScreenLayout, WindowInfo};
@@ -259,6 +259,8 @@ pub struct PanelModel {
     /// (unit tests, the panel-only integration harness) — the bit still
     /// folds, only the surface boot is skipped.
     pub launcher_ctl: Option<crossbeam_channel::Sender<LauncherCtl>>,
+    /// What the menus go by as well.
+    pub launcher_stage: Arc<LauncherStage>,
     /// The number of the last [`LauncherCtl::Open`].
     pub launcher_opened: u64,
     /// Whether that menu had its first frame, and with it the keyboard.
@@ -346,6 +348,7 @@ impl PanelModel {
             clock: None,
             launcher_open: false,
             launcher_ctl: None,
+            launcher_stage: Arc::default(),
             launcher_opened: 0,
             launcher_shown: false,
             launcher_asked: None,
@@ -420,6 +423,35 @@ pub enum LauncherCtl {
     Close,
 }
 
+/// Whether the menu comes on screen or is told to go before: whichever is first, for both of them.
+/// A message comes too late for one that is painting its first frame. It would still take the
+/// keyboard then, and the popup that it was to make room for could not have that.
+///
+/// The number is that of the last menu that has come or was told to go, and it has come if so.
+#[derive(Default)]
+pub struct LauncherStage(Mutex<(u64, bool)>);
+
+impl LauncherStage {
+    /// The menu of that `number` comes on screen, unless it was told not to, or a later one.
+    pub fn enter(&self, number: u64) -> bool {
+        self.is_first(number, true)
+    }
+
+    /// The menu of that `number` does not come any more, unless it is there already.
+    pub fn withdraw(&self, number: u64) -> bool {
+        self.is_first(number, false)
+    }
+
+    fn is_first(&self, number: u64, comes: bool) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.0 < number {
+            *last = (number, comes);
+        }
+        // It may be asked again.
+        *last == (number, comes)
+    }
+}
+
 /// Ask for the icons of every app the bar shows; call when the windows or
 /// the pins change.
 pub fn sync_icons(m: &mut PanelModel) {
@@ -444,6 +476,7 @@ fn toggle_launcher(m: &mut PanelModel) {
         m.launcher_shown = false;
         LauncherCtl::Open(m.launcher_opened)
     } else {
+        m.launcher_stage.withdraw(m.launcher_opened);
         LauncherCtl::Close
     };
     // Report the new state to the supervisor thread that owns the
@@ -664,15 +697,21 @@ fn close_placed_popover(m: &mut PanelModel) -> Cmd<Msg> {
 /// screen yet has to go now, though: it would come over the popup, and close it.
 fn close_others(m: &mut PanelModel, kept: Option<Opener>) -> Cmd<Msg> {
     m.activates = None;
-    let goes = |which, is_shown: bool| match kept {
-        Some(kept) if kept == which => false,
-        None | Some(Opener::Start | Opener::TrayKeys) => true,
-        Some(_) => !is_shown,
+    // It may be there without having said so yet.
+    let starts_go = match kept {
+        None | Some(Opener::TrayKeys) => true,
+        Some(Opener::Start) => false,
+        Some(_) => !m.launcher_shown && m.launcher_stage.withdraw(m.launcher_opened),
     };
-    if m.launcher_open && goes(Opener::Start, m.launcher_shown) {
+    let keys_go = match kept {
+        None | Some(Opener::Start) => true,
+        Some(Opener::TrayKeys) => false,
+        Some(_) => m.tray_keys.withdraw(),
+    };
+    if m.launcher_open && starts_go {
         toggle_launcher(m);
     }
-    if m.tray_keys.is_open() && goes(Opener::TrayKeys, m.tray_keys.is_shown()) {
+    if m.tray_keys.is_open() && keys_go {
         m.tray_keys.close();
     }
     let is_surface = |what| matches!(what, Opener::Start | Opener::TrayKeys);
@@ -4742,6 +4781,51 @@ mod tests {
         let _ = update(&mut m, Msg::OpenerPressed(Opener::Clip));
         let _ = update(&mut m, Msg::BarPressed);
         assert!(!m.launcher_open);
+    }
+
+    /// The menu had its first frame, which is heard of later than the press.
+    // Mutation checks: go by what was heard; let it come after the press; take one for another.
+    #[test]
+    fn a_menu_that_has_not_said_yet_that_it_is_shown_stays_for_the_popup() {
+        for (opener, click) in [
+            (Opener::Clip, Msg::ClipButtonClicked),
+            (Opener::Workspaces, Msg::WorkspacesClicked),
+        ] {
+            let (mut m, _, _) = seeded();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            m.launcher_ctl = Some(tx);
+            let stage = Arc::clone(&m.launcher_stage);
+            for number in 1..=4 {
+                let comes_first = number % 2 == 0;
+                let _ = update(&mut m, Msg::StartClicked);
+                assert!(!comes_first || stage.enter(number));
+                let _ = update(&mut m, Msg::OpenerPressed(opener));
+                let _ = update(&mut m, Msg::BarPressed);
+                assert_eq!(m.launcher_open, comes_first, "{number}");
+                assert_eq!(stage.enter(number), comes_first, "{number}");
+                let _ = update(&mut m, click.clone());
+                let _ = update(&mut m, Msg::ScreenLayout(None));
+                assert_eq!(m.launcher_open, comes_first, "{number}");
+                let key = PopupKey::from_raw(number);
+                let _ = update(&mut m, Msg::PopoverOpened(key));
+                assert!(!m.launcher_open, "{number}");
+                let sent: Vec<_> = rx.try_iter().collect();
+                assert_eq!(sent, [LauncherCtl::Open(number), LauncherCtl::Close]);
+                let _ = update(&mut m, Msg::PopoverDismissed(key));
+            }
+        }
+    }
+
+    // Mutation check: only tell it to close.
+    #[test]
+    fn a_menu_closed_before_its_first_frame_does_not_come() {
+        let (mut m, _, _) = panel();
+        let _ = update(&mut m, Msg::StartClicked);
+        let _ = update(&mut m, Msg::StartClicked);
+        assert!(!m.launcher_stage.enter(1));
+        let _ = update(&mut m, Msg::StartClicked);
+        assert!(m.launcher_stage.enter(2));
+        assert!(!m.launcher_stage.enter(1), "nor after another");
     }
 
     // Mutation checks: leave it open; open it with a lock.

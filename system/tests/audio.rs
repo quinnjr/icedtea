@@ -3,13 +3,14 @@
 mod support;
 
 use std::collections::HashSet;
+use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::system::{AUDIO_IFACE, AudioState, SystemError};
 use pulseaudio::protocol::{Command, SubscriptionEventFacility as Facility};
 use support::client::Audio;
 use support::sound::{Sound, volume};
-use support::{changes, error, wait, world};
+use support::{changes, error, wait, words, world};
 use zbus::message::Type;
 
 fn state(audio: &Audio, when: impl Fn(&AudioState) -> bool) -> AudioState {
@@ -207,4 +208,169 @@ fn a_server_may_come_and_go_and_hang() {
     another.listen(&world.socket());
     state(&audio, |s| s.available);
     assert_eq!(another.connections(), 1);
+}
+
+/// A stopped server costs nothing, and that others use the runtime directory neither. Its return is
+/// noticed at once.
+// Mutation checks: try the deserted socket again and again; watch the whole runtime directory; do not
+// look for PipeWire's own socket.
+#[test]
+fn a_server_that_left_its_socket_behind_is_left_alone() {
+    let Some(mut world) = world() else { return };
+    let runtime = world.runtime.path().to_owned();
+    let core = runtime.join("pipewire-0");
+    let _core = UnixListener::bind(&core).unwrap();
+    std::fs::create_dir(runtime.join("pulse")).unwrap();
+    let socket = UnixListener::bind(world.socket()).unwrap();
+    let client = world.start();
+    let audio = Audio::new(&client).unwrap();
+    let sound = Sound::room();
+    sound.accept_one(&socket);
+    state(&audio, |s| s.available);
+
+    drop(socket);
+    sound.hang_up();
+    state(&audio, |s| !s.available);
+    let tries = |world: &support::World| world.log().matches("connection to the sound").count();
+    // When it was stopped, and after 1 s and 4 s more. The next is after 5 min.
+    wait("a third try", || (tries(&world) >= 3).then_some(()));
+    let mut count = 0;
+    let neighbour = || {
+        count += 1;
+        std::fs::write(runtime.join(format!("neighbour-{count}")), "").unwrap();
+    };
+    world.is_quiet(Duration::from_secs(20), neighbour);
+    assert_eq!(tries(&world), 3, "{}", world.log());
+
+    std::fs::remove_file(&core).unwrap();
+    let _core = UnixListener::bind(&core).unwrap();
+    wait("another try", || (tries(&world) > 3).then_some(()));
+
+    let another = Sound::room();
+    another.listen(&world.socket());
+    state(&audio, |s| s.available);
+    assert_eq!(another.connections(), 1);
+}
+
+/// systemd holds the socket of a server that is stopped. We wait in the queue, without a word, and
+/// are the first that the next one sees to.
+// Mutation check: give up after a while.
+#[test]
+fn a_server_whose_socket_is_held_is_waited_for() {
+    let Some(mut world) = world() else { return };
+    std::fs::create_dir(world.runtime.path().join("pulse")).unwrap();
+    let socket = UnixListener::bind(world.socket()).unwrap();
+    let client = world.start();
+    let audio = Audio::new(&client).unwrap();
+    let sound = Sound::room();
+    sound.accept_one(&socket);
+    state(&audio, |s| s.available);
+
+    sound.hang_up();
+    state(&audio, |s| !s.available);
+    // Longer than any other answer may take.
+    world.is_quiet(Duration::from_secs(12), || {});
+    assert_eq!(
+        error(audio.set_output_mute("", true)),
+        SystemError::NotAvailable
+    );
+    let said = words(audio.set_output_mute("", true));
+    assert_eq!(said, "the sound server does not answer");
+    assert_eq!(sound.connections(), 1);
+    sound.accept(socket);
+    state(&audio, |s| s.available);
+    assert_eq!(sound.connections(), 2);
+}
+
+/// Mutation check: look for a new socket only after a pause.
+#[test]
+fn a_new_socket_ends_the_wait_at_a_server_that_says_nothing() {
+    let Some(mut world) = world() else { return };
+    std::fs::create_dir(world.runtime.path().join("pulse")).unwrap();
+    let silent = UnixListener::bind(world.socket()).unwrap();
+    let client = world.start();
+    let audio = Audio::new(&client).unwrap();
+    let _taken = silent.accept().unwrap();
+    let sound = Sound::room();
+    sound.listen(&world.socket());
+    state(&audio, |s| s.available);
+}
+
+/// Of one that turns us away nobody tells when it no longer does.
+// Mutation check: wait for a new socket whatever the error was.
+#[test]
+fn a_server_that_turns_us_away_is_tried_again() {
+    let Some(mut world) = world() else { return };
+    std::fs::create_dir(world.runtime.path().join("pulse")).unwrap();
+    // To connect to it is an error, but nobody is refused.
+    let _other = UnixDatagram::bind(world.socket()).unwrap();
+    let _client = world.start();
+    let tries = || world.log().matches("connection to the sound").count();
+    // At once, after 1 s, and after 4 s more.
+    wait("a third try", || (tries() >= 3).then_some(()));
+}
+
+/// Mutation check: watch for PipeWire only where its PulseAudio server is.
+#[test]
+fn the_missing_package_is_named_also_if_pipewire_comes_late() {
+    let Some(mut world) = world() else { return };
+    std::fs::create_dir(world.runtime.path().join("pulse")).unwrap();
+    let _client = world.start();
+    // It looks once after 10 s, and there is nothing to be named.
+    std::thread::sleep(Duration::from_secs(12));
+    let named = |world: &support::World| world.log().contains("pipewire-pulseaudio (Fedora)");
+    assert!(!named(&world));
+    let _core = UnixListener::bind(world.runtime.path().join("pipewire-0")).unwrap();
+    wait("the name", || named(&world).then_some(()));
+}
+
+/// However often it was started again, the next one is found soon.
+// Mutation check: have the pause grow after a server that had told all.
+#[test]
+fn a_server_that_is_restarted_again_and_again_is_found_each_time() {
+    let Some(mut world) = world() else { return };
+    std::fs::create_dir(world.runtime.path().join("pulse")).unwrap();
+    let socket = UnixListener::bind(world.socket()).unwrap();
+    let client = world.start();
+    let audio = Audio::new(&client).unwrap();
+    let sound = Sound::room();
+    for round in 0..5 {
+        let began = Instant::now();
+        sound.accept_one(&socket);
+        state(&audio, |s| s.available);
+        // The pause is 3 s at most.
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?} in round {round}");
+        sound.hang_up();
+        state(&audio, |s| !s.available);
+    }
+}
+
+/// As in WSL, where the socket is a link to one in a directory of the system.
+// Mutation check: watch the directory of the link alone.
+#[test]
+fn a_new_socket_where_a_link_leads_is_noticed() {
+    let Some(mut world) = world() else { return };
+    let real = world.runtime.path().join("system/native");
+    std::fs::create_dir(world.runtime.path().join("pulse")).unwrap();
+    std::fs::create_dir(real.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../system/native", world.socket()).unwrap();
+    let first = UnixListener::bind(&real).unwrap();
+    drop(first);
+    let client = world.start();
+    let audio = Audio::new(&client).unwrap();
+    let tries = || world.log().matches("connection to the sound").count();
+    wait("a third try", || (tries() >= 3).then_some(()));
+    let sound = Sound::room();
+    sound.listen(&real);
+    state(&audio, |s| s.available);
+
+    // And where there is nothing at first.
+    std::fs::remove_file(&real).unwrap();
+    sound.hang_up();
+    state(&audio, |s| !s.available);
+    std::thread::sleep(Duration::from_secs(2));
+    let another = Sound::room();
+    another.listen(&real);
+    state(&audio, |s| s.available);
 }

@@ -1,7 +1,6 @@
 //! `box-shadow`, outset and inset.
 //!
-//! `BlurMaskFilter` never reaches a pixel through `skia-rs-safe` 0.4.0's
-//! rasterizer, so a blurred shadow is drawn into an offscreen premultiplied
+//! A blurred shadow is drawn into an offscreen premultiplied
 //! surface, blurred by `paint::blur`, and blitted back with `draw_image`,
 //! which does honour the current path clip.
 
@@ -329,8 +328,8 @@ pub(crate) const MAX_BLUR_SURFACE: f32 = 8192.0;
 /// The box a shadow is kept out of, or inside of.
 ///
 /// It is cut from the shadow's own bitmap rather than clipped to: clipping to
-/// a rounded box costs a pass over the whole surface, for every shadow of
-/// every node, on every frame. Cut once, the bitmap is cached without it.
+/// all but a rounded box costs a mask of all that is visible, for every shadow
+/// of every node, on every frame. Cut once, the bitmap is cached without it.
 struct Cut<'a> {
     rect: Rect,
     radii: &'a [[f32; 2]; 4],

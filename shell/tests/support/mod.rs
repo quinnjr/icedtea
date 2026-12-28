@@ -1246,6 +1246,18 @@ impl StartMenu {
         pointer.pump();
     }
 
+    /// Go there, and then have the left button pressed or not, if either.
+    pub fn go(&self, (x, y): (f64, f64), is_pressed: Option<bool>) {
+        let mut pointer = self.pointer.borrow_mut();
+        pointer.motion_absolute(x, y, self.width, self.height);
+        pointer.frame();
+        if let Some(is_pressed) = is_pressed {
+            pointer.button(0x110, is_pressed);
+            pointer.frame();
+        }
+        pointer.pump();
+    }
+
     /// Open it with one click on Start, once the last one is gone. A second click would close it,
     /// however late it comes.
     ///

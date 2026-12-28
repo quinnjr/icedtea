@@ -166,6 +166,24 @@ impl Desktop {
         });
     }
 
+    /// Whether what `is_there` tells of stays, and does not leave the keyboard to the window.
+    fn comes_to_stay(&mut self, case: &str, is_there: impl Fn() -> bool) -> bool {
+        let (mut there, mut not_there) = (Instant::now(), Instant::now());
+        self.wait(case, |it| {
+            if is_there() {
+                not_there = Instant::now();
+            } else {
+                there = Instant::now();
+            }
+            if !it.window.toplevel_has_keyboard() {
+                not_there = Instant::now();
+            }
+            there.elapsed() > Duration::from_millis(300)
+                || not_there.elapsed() > Duration::from_secs(3)
+        });
+        is_there()
+    }
+
     fn assert_open(&mut self, case: &str) {
         std::thread::sleep(Duration::from_millis(500));
         self.window.pump();
@@ -250,6 +268,54 @@ fn on_bar(report: &Path, id: &str) -> (f64, f64) {
     let bar = node(report, "bar").expect("the bar");
     let (x, y) = middle(node(report, id).expect("on the bar"));
     (x, 720.0 - bar[3] + y)
+}
+
+/// The menu may be painting its first frame as it is told to go, or have done so and not said it
+/// yet. It takes the keyboard then, and the popup would not be let have that.
+///
+/// If it comes after the press, but before the bar has read that, no popup may have the keyboard
+/// until the bar is clicked again: the press was before the menu had it. That is a moment, which
+/// one of the clicks may meet.
+// Mutation check: have the menu come whether or not it was told to go.
+#[test]
+fn a_popup_opens_however_far_the_menu_has_come() {
+    on_desktop(|mut it, mut keyboard, report| {
+        let popover = report.with_extension("popups");
+        let shows =
+            |what: &str| icedtea_ui::report::read(&popover).is_ok_and(|it| it.contains(what));
+        let (start, workspaces) = (on_bar(report, "start"), on_bar(report, "workspaces"));
+        let clip = on_bar(report, "clip");
+        let mut takes = Duration::ZERO;
+        let mut refused = 0;
+        // The first one takes longer.
+        for _ in 0..2 {
+            it.go(start);
+            let clicked = Instant::now();
+            it.click_at_once(start);
+            it.wait("the menu", |it| !it.window.toplevel_has_keyboard());
+            takes = clicked.elapsed();
+            keyboard.key_press(ESCAPE);
+            it.assert_closed("the menu");
+        }
+        for (button, what) in [(workspaces, "ws_1"), (clip, "history_open_7")] {
+            for step in 0..14 {
+                let after = takes * step / 10;
+                let case = format!("{what} {after:?} after Start, which takes {takes:?}");
+                it.click_at_once(start);
+                std::thread::sleep(after);
+                it.click_at_once(button);
+                while !it.comes_to_stay(&case, || shows(what)) {
+                    refused += 1;
+                    assert!(refused <= 2, "{case}: {refused} did not open");
+                    it.click(LEFT, button);
+                }
+                // It has the keyboard, and the menu is gone.
+                keyboard.key_press(ESCAPE);
+                it.wait(&case, |_| !shows(what));
+                it.assert_closed(&case);
+            }
+        }
+    });
 }
 
 /// A press outside the menu closes it, and is one on whatever it is on besides. Any button does

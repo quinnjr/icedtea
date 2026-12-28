@@ -69,31 +69,23 @@ fn ensure_headless_env() {
     });
 }
 
-/// Serializes compositor *creation* across this binary's test threads. See
-/// `headless_boot.rs`'s `BOOT_LOCK` for the full argument (the process-global,
-/// unsynchronized `wl_array` of buffer-resource interfaces `init_graphics`
-/// grows). Duplicated rather than shared because each integration-test file
-/// is its own binary with its own statics.
-static BOOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Take [`BOOT_LOCK`] (and set the headless environment) for the duration of
-/// one compositor's creation. `drop` the returned guard once the
-/// display/backend/runtime triple exists.
-fn boot_lock() -> std::sync::MutexGuard<'static, ()> {
+/// Set the headless environment, and wait for this process to have no other
+/// compositor: see [`icedtea_harness::Turn`]. To be kept, as the first local,
+/// for as long as there is this one.
+fn turn() -> icedtea_harness::Turn {
     ensure_headless_env();
-    BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    icedtea_harness::Turn::take()
 }
 
 #[test]
 fn a_second_headless_output_is_tracked_with_a_layout_box() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     // `state` is declared (and so, by ordinary end-of-scope drop order,
     // dropped) after `display`/`backend`/`runtime`, matching every
@@ -181,14 +173,13 @@ fn a_second_headless_output_is_tracked_with_a_layout_box() {
 /// a second sync must drop the orphaned node.
 #[test]
 fn sync_wallpaper_nodes_removes_a_node_for_an_output_that_is_gone() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     // `state` is declared (and so dropped) after `display`/`backend`/`runtime`
     // for the same reason as every other test in this file.
@@ -295,14 +286,13 @@ fn applied_head(name: &str, enabled: bool) -> wlr::AppliedHead {
 /// re-enable.
 #[test]
 fn a_disabled_output_can_be_re_enabled_within_a_session() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     // Declared (dropped) after display/backend/runtime, as every test here.
     let (tx, _rx) = crossbeam_channel::unbounded();
@@ -411,14 +401,13 @@ fn a_disabled_output_can_be_re_enabled_within_a_session() {
 /// handler body aborts through C).
 #[test]
 fn output_commit_and_precommit_are_observed_per_output() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(icedtea_registry_schema::default_config(), tx);
@@ -510,14 +499,13 @@ fn output_commit_and_precommit_are_observed_per_output() {
 /// second survives); disabling the last remaining one is refused.
 #[test]
 fn disabling_every_output_keeps_at_least_one_active() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(icedtea_registry_schema::default_config(), tx);
@@ -664,14 +652,13 @@ fn disabling_every_output_keeps_at_least_one_active() {
 /// assert-after-run (a panic inside a handler body aborts through C).
 #[test]
 fn output_commit_order_precommit_precedes_commit() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(icedtea_registry_schema::default_config(), tx);
@@ -808,14 +795,13 @@ fn output_commit_order_precommit_precedes_commit() {
 /// only bridge.
 #[test]
 fn output_damage_roundtrip_frame_commits_after_damage() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(icedtea_registry_schema::default_config(), tx);
@@ -969,14 +955,13 @@ fn output_damage_roundtrip_frame_commits_after_damage() {
 /// only bridge. Same shape as `MoveOutputCursorForTest`.
 #[test]
 fn output_request_state_roundtrip_records_staged_mask() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(icedtea_registry_schema::default_config(), tx);
@@ -1092,14 +1077,13 @@ fn output_request_state_roundtrip_records_staged_mask() {
 /// by a client.
 #[test]
 fn an_output_that_is_powered_off_leaves_the_active_set() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(icedtea_registry_schema::default_config(), tx);
@@ -1193,14 +1177,13 @@ fn an_output_that_is_powered_off_leaves_the_active_set() {
 /// and the test thread cannot see live `State` mid-run for polling).
 #[test]
 fn commit_and_damage_logs_stay_bounded_over_a_long_run() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(boot);
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(icedtea_registry_schema::default_config(), tx);
@@ -1264,7 +1247,7 @@ fn commit_and_damage_logs_stay_bounded_over_a_long_run() {
 /// titles.
 #[test]
 fn an_output_that_is_powered_off_and_on_keeps_its_scale_in_the_model() {
-    let boot = boot_lock();
+    let _turn = turn();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
     let runtime = wlr::Runtime::new().expect("runtime");
@@ -1273,7 +1256,6 @@ fn an_output_that_is_powered_off_and_on_keeps_its_scale_in_the_model() {
     runtime.create_seat(&display, "seat0").expect("seat0");
     runtime.create_power_manager(&display).expect("power");
     let socket = display.add_socket_auto().expect("socket");
-    drop(boot);
 
     let mut config = icedtea_registry_schema::default_config();
     config.displays = vec![icedtea_registry_schema::displays::DisplayConfig {
@@ -1322,7 +1304,7 @@ fn an_output_that_is_powered_off_and_on_keeps_its_scale_in_the_model() {
 fn a_disabled_output_stands_in_while_there_is_no_other() {
     use icedtea_harness::{OutputChange, OutputManagerClient};
     for is_changed in [false, true] {
-        let guard = boot_lock();
+        ensure_headless_env();
         let compositor = icedtea_harness::Compositor::spawn_with(|state| {
             // Their names are counted on in one process.
             for number in 1..20 {
@@ -1341,7 +1323,6 @@ fn a_disabled_output_stands_in_while_there_is_no_other() {
                     });
             }
         });
-        drop(guard);
         let all = OutputManagerClient::outputs(&compositor.socket);
         let on = || {
             let outputs = OutputManagerClient::outputs(&compositor.socket);
@@ -1378,14 +1359,13 @@ struct Lockable(icedtea_harness::Compositor);
 
 impl Lockable {
     fn spawn(set: impl FnOnce(&mut icedtea_compositor::state::State) + Send + 'static) -> Self {
-        let guard = boot_lock();
+        ensure_headless_env();
         let compositor = icedtea_harness::Compositor::spawn_with(move |state| {
             set(state);
             let runtime = state.wayland.runtime().expect("a runtime").clone();
             let (record, _) = icedtea_compositor::lock::LockRecord::open(None).expect("no record");
             state.attach_lock_record(&runtime, record);
         });
-        drop(guard);
         Self(compositor)
     }
 

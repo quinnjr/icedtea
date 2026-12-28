@@ -221,7 +221,9 @@ fn what_the_user_had_is_back_after_a_choice() {
     private_bus::point_session_bus_at(&bus.address);
     let home = Home::new();
     write(&home.value_of("gtk-theme"), "'Own'\n");
-    let tell = |gtk: Option<&str>, icons: Option<&str>, scheme: ColorScheme| {
+    let mut size = 40;
+    let mut tell = |gtk: Option<&str>, icons: Option<&str>, scheme: ColorScheme| {
+        size += 1;
         let look = Look {
             scheme,
             ..Look::default()
@@ -234,13 +236,13 @@ fn what_the_user_had_is_back_after_a_choice() {
         // Each is another shell.
         let apps = apps::Apps::start();
         apps.tell(&look, &themes);
-        // It is the last to be set.
+        // It is the last to be set, and another for each, so that each is through before the next.
         let seen = Themes {
-            cursor_size: Some(if gtk.is_some() { 40 } else { 41 }),
+            cursor_size: Some(size),
             ..themes
         };
         apps.tell(&look, &seen);
-        home.wait_for("cursor-size", &seen.cursor_size.unwrap_or(0).to_string());
+        home.wait_for("cursor-size", &size.to_string());
         apps
     };
     let is = |key: &str, wanted: &str| home.wait_for(key, wanted);

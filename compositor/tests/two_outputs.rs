@@ -1,5 +1,8 @@
 //! What needs two outputs. The harness reads how many there are once for all tests of a process.
 
+#[allow(dead_code)]
+#[path = "support/terminal.rs"]
+mod terminal;
 #[path = "support/x11.rs"]
 mod x11;
 
@@ -9,6 +12,7 @@ use icedtea_harness::{
     Compositor, OutputChange, OutputManagerClient, OutputPowerClient, PopupSpec, ScreencopyClient,
     SessionLockClient, TestClient, VirtualKeyboardClient, VirtualPointerClient,
 };
+use terminal::{CELL, NO_CELL, Terminal};
 use x11::*;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
@@ -626,4 +630,97 @@ fn a_panels_menu_closes_as_the_panel_goes_to_another_output() {
         );
     }
     window.detach();
+}
+
+/// A window that opens on an output with another scale draws for that only then. The size that it
+/// chooses next is its own, and it keeps that on each output. A terminal has its own again as it is
+/// back.
+// Mutation checks: tell it what it was given; have a larger one be its answer; leave it at what a
+// terminal makes of its size on the other output.
+#[test]
+fn a_window_keeps_its_size_between_two_scales() {
+    let comp = spawn();
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let right = outputs.iter().find(|output| output.position == (1280, 0));
+    let right = &right.expect("they are in a row").name;
+    OutputManagerClient::apply(&comp.socket, right, OutputChange::Scale(1.5));
+    comp.settle();
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut go = |(x, y): (i32, i32), button: Option<bool>| {
+        pointer.motion_absolute(f64::from(x), f64::from(y), 1280 + 853, 720);
+        pointer.frame();
+        if let Some(is_down) = button {
+            pointer.button(0x110, is_down);
+            pointer.frame();
+        }
+        pointer.pump();
+        comp.settle();
+    };
+    let frame = |app: &str| {
+        let windows = comp.snapshot().windows;
+        let window = windows.iter().find(|w| w.app_id == app);
+        window.expect("no such window").geometry
+    };
+    let content = |app: &str| {
+        let is = frame(app);
+        let bar = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+        (is.width, is.height - bar)
+    };
+    go((1700, 300), None);
+
+    let mut window = Terminal::map(&comp, "grows", NO_CELL);
+    window.resize((300, 200));
+    window.answer(&comp, false);
+    assert!(window.preferred() > 1.4, "control: {}", window.preferred());
+    window.answer(&comp, true);
+    comp.pass(100);
+    window.resize((500, 400));
+    let heard = window.client.sizes().len();
+    window.answer(&comp, true);
+    assert_eq!(content("grows"), (500, 400));
+    let terminal = Terminal::open(&comp, "cells", CELL, (420, 300));
+    window.answer(&comp, true);
+
+    let mut both = [("grows", window), ("cells", terminal)];
+    let mut take = |(app, client): &mut (&str, Terminal), by: (i32, i32)| {
+        let at = frame(app);
+        let bar = (at.x + 100, at.y + 10);
+        let to = (bar.0 + by.0, bar.1 + by.1);
+        go(bar, Some(true));
+        go(to, None);
+        go(to, Some(false));
+        client.answer(&comp, true);
+        assert_eq!((frame(app).x, frame(app).y), (at.x + by.0, at.y + by.1));
+    };
+    // The upper one first. At the top edge they would be snapped.
+    both.reverse();
+    for it in &mut both {
+        let at = frame(it.0);
+        take(it, (1400 - at.x, 40 - at.y));
+    }
+    let apps = ["grows", "cells"];
+    let before = apps.map(content);
+    let mut between = None;
+    for round in 0..5 {
+        for (is_left, by) in [(true, (-1000, 0)), (false, (1000, 0))] {
+            both.reverse();
+            for it in &mut both {
+                take(it, by);
+                assert_eq!(it.1.scale < 1.2, is_left, "control: {}", it.0);
+            }
+            let is = apps.map(content);
+            assert_eq!(is[0], (500, 400), "{round}");
+            if is_left {
+                assert_eq!(*between.get_or_insert(is), is, "{round}");
+            } else {
+                assert_eq!(is, before, "{round}");
+            }
+        }
+    }
+    both.sort_by_key(|(app, _)| *app != "grows");
+    let [(_, window), (_, terminal)] = both;
+    let told = &window.client.sizes()[heard..];
+    assert!(told.iter().all(|size| *size == (500, 400)), "{told:?}");
+    window.client.detach();
+    terminal.client.detach();
 }

@@ -547,7 +547,7 @@ impl Screen {
                     full.pictures.push(picture);
                     filled.push(size);
                 }
-                Found::Done => {}
+                Found::Done | Found::Changed => {}
             }
             // Those have it in them, and are not told of it.
             for shown in self.outputs.iter_mut().filter_map(|it| it.shown.as_mut()) {

@@ -23,4 +23,5 @@ tracing-subscriber.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
+rustix = { version = "1", features = ["net"] }
 tempfile = "3"

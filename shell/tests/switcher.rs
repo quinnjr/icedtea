@@ -469,6 +469,16 @@ fn the_bars_popups_close_as_the_scale_changes() {
     ];
     for (before, change, like) in changes {
         for id in ["clip", "workspaces"] {
+            // First, and gone again: there can be one compositor at a time.
+            let (output, want) = {
+                let mut other = Panel::spawn_scaled(Theme::Dark, like);
+                seed_two(&other);
+                open_at(&mut other, id);
+                let _ = settled(other.commits());
+                (other.output(), placed(&other.report()))
+            };
+            assert!(want.len() > 1, "{want:?}");
+
             let mut panel = Panel::spawn_scaled(Theme::Dark, before);
             let socket = &panel.compositor.socket;
             let _keyboard = VirtualKeyboardClient::spawn(socket);
@@ -481,15 +491,9 @@ fn the_bars_popups_close_as_the_scale_changes() {
             wait_until_closed(&panel);
             assert!(editor.wait_until(TestClient::toplevel_has_keyboard));
 
-            let mut other = Panel::spawn_scaled(Theme::Dark, like);
-            assert_eq!(panel.output(), other.output(), "{change:?}");
-            seed_two(&other);
-            open_at(&mut other, id);
+            assert_eq!(panel.output(), output, "{change:?}");
             answer(&panel, &two_screens(&panel));
             open_at(&mut panel, id);
-            let _ = (settled(other.commits()), settled(panel.commits()));
-            let want = placed(&other.report());
-            assert!(want.len() > 1, "{want:?}");
             panel.wait_until(
                 |lines| placed(lines) == want,
                 &format!("{id} is as for {like} from the start after {change:?}: {want:?}"),

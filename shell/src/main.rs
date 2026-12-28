@@ -235,8 +235,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let launcher_bar = bar_position.clone();
     let icons = IconWorker::new(icedtea_ui::icons::desktop::AppIcons::from_env);
     let launcher_icons = icons.clone();
+    let stage = Arc::<panel::LauncherStage>::default();
+    let launcher_stage = Arc::clone(&stage);
     std::thread::spawn(move || {
-        launcher_view::supervise(launcher_rx, launcher_panel_tx, launcher_bar, launcher_icons);
+        launcher_view::supervise(
+            launcher_rx,
+            launcher_panel_tx,
+            launcher_bar,
+            launcher_icons,
+            launcher_stage,
+        );
     });
 
     // Each client's proxy, forward thread and worker are created together: when
@@ -318,6 +326,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     model.bar_height.set(bar_height);
     model.switcher.ask = ask_layout;
     model.launcher_ctl = Some(launcher_tx);
+    model.launcher_stage = stage;
     // Task 7: the taskbar's pinned prefix starts from the launcher's persisted
     // config; the launcher reports later pin/unpin changes as
     // `Msg::TaskbarPinsChanged`, so the bar tracks them live.
@@ -448,9 +457,10 @@ mod tests {
         let (value_tx, value_rx) = async_channel::unbounded::<u32>();
         let handle = super::forward(value_rx, tx, Msg::WorkspaceClicked);
         drop(inbox);
-        // Enough traffic that the thread must attempt at least one send.
+        // Enough traffic that the thread must attempt at least one send. It may have ended after the
+        // first one already.
         for i in 0..4 {
-            value_tx.send_blocking(i).expect("queue");
+            let _ = value_tx.send_blocking(i);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while !handle.is_finished() && Instant::now() < deadline {

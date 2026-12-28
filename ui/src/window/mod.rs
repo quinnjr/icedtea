@@ -1358,6 +1358,8 @@ pub struct Window {
     repaint_due: bool,
     /// See [`Window::commits`].
     commits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// See [`Window::show_if`]. Gone once it is on screen.
+    may_show: Option<Box<dyn FnMut() -> bool>>,
     /// Open popups, innermost (most recently opened) last -- the order
     /// `close_popup` must tear down in, and the order a nested `get_popup`
     /// picks its parent from.
@@ -1587,6 +1589,7 @@ impl Window {
             dirty: true,
             repaint_due: false,
             commits: std::sync::Arc::default(),
+            may_show: None,
             popups: Vec::new(),
             next_popup_key: 1,
             clipboard: None,
@@ -1880,21 +1883,6 @@ impl Window {
         self.clipboard.as_mut().expect("just initialized above")
     }
 
-    /// The real compositor-seat bridge for cross-surface drags (M6 §7).
-    ///
-    /// Builds the clipboard/data device on first use, as an app's first frame
-    /// already does, then returns a `DragSeat` that starts a real
-    /// `wl_data_device.start_drag` on this window's surface. `None` when the
-    /// seat is missing or the compositor advertised no
-    /// `wl_data_device_manager` (the clipboard degraded to its in-process
-    /// transport).
-    #[must_use]
-    pub fn take_drag_seat(&mut self) -> Option<Box<dyn crate::dnd::DragSeat>> {
-        self.state.seat.as_ref()?;
-        let surface = self.surface.wl_surface().clone();
-        self.clipboard().drag_seat(surface)
-    }
-
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.state.closed
@@ -1936,6 +1924,15 @@ impl Window {
     #[must_use]
     pub fn scale(&self) -> i32 {
         self.surface.scale()
+    }
+
+    /// Have [`crate::view::App::run`] ask `may_show` right before the window comes on screen, once
+    /// its first frame is painted. It does not come for as long as that says no.
+    ///
+    /// That is where one that is told to go at the same time can still be kept from it: a message
+    /// is not read before the frame that is under way is done.
+    pub fn show_if(&mut self, may_show: impl FnMut() -> bool + 'static) {
+        self.may_show = Some(Box::new(may_show));
     }
 
     /// Limit where the main surface takes pointer and touch input to `rects`,
@@ -2279,6 +2276,11 @@ impl Window {
         self.buffers
             .upload_damage(index, &self.skia, damage)
             .map_err(SurfaceError::Shm)?;
+        if self.may_show.as_mut().is_some_and(|may_show| !may_show()) {
+            self.buffers.release(crate::shm::BufferSlot(index));
+            return Ok(false);
+        }
+        self.may_show = None;
         let wl_surface = self.surface.wl_surface().clone();
         let target = self.surface.target();
         wl_surface.attach(Some(self.buffers.wl_buffer(index)), 0, 0);
@@ -4525,6 +4527,81 @@ mod tests {
             window.paint_with(|_| {}).expect("paint"),
             "and there is one"
         );
+    }
+
+    // Mutation checks: do not ask; go on asking once it is there; keep the buffers.
+    #[test]
+    fn a_window_does_not_come_before_it_may() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let (_compositor, mut window) = live_window();
+        let commits = window.commits();
+        let commits = || commits.load(std::sync::atomic::Ordering::Relaxed);
+        let (may, asked) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        window.show_if({
+            let (may, asked) = (Rc::clone(&may), Rc::clone(&asked));
+            move || {
+                asked.set(asked.get() + 1);
+                may.get()
+            }
+        });
+        let count = crate::shm::POOL_MAX_BUFFERS + 1;
+        for _ in 0..count {
+            assert!(!window.paint_with(|_| {}).expect("paint"));
+        }
+        assert_eq!((commits(), asked.get()), (0, count));
+        may.set(true);
+        assert!(window.paint_with(|_| {}).expect("paint"));
+        assert!(window.paint_with(|_| {}).expect("paint"));
+        assert_eq!((commits(), asked.get()), (2, count + 1));
+    }
+
+    /// A buffer that comes back is given all that has changed since it was written, and that is
+    /// more than what the paint is for that takes it.
+    // Mutation check: have a buffer lack only what the last frame has changed.
+    #[test]
+    fn a_buffer_coming_back_is_given_what_was_painted_without_it() {
+        use crate::damage::Damage;
+        let (_compositor, mut window) = live_window();
+        let part = |index: usize| {
+            let mut damage = Damage::default();
+            let (x, y) = (index % 8 * 8, index / 8 * 8);
+            damage.add_rect(
+                crate::layout::Rect::new(x as f32, y as f32, 5.0, 5.0),
+                (64, 48),
+            );
+            damage
+        };
+        let paint = |window: &mut super::Window, damage: &Damage, shade: u8| {
+            let fill = |surface: &mut skia_rs_safe::canvas::Surface, damage: &Damage| {
+                let size = (surface.width(), surface.height());
+                for part in damage.parts(size) {
+                    for y in part.top..part.bottom {
+                        surface.pixels_mut()[part.row(y, size.0)].fill(shade);
+                    }
+                }
+            };
+            window.paint_damage_with(damage, fill).expect("paint")
+        };
+        // Without a pump in between no buffer comes back. The first of them has least of it.
+        let mut count = 0;
+        while paint(&mut window, &part(count), 100 + count as u8) {
+            count += 1;
+            assert!(count <= crate::shm::POOL_MAX_BUFFERS, "never held");
+        }
+        assert!(count > 1, "there is only one");
+        let mut owed = part(count);
+        for more in 1..=count {
+            owed.add(&part(count + more));
+            while !paint(&mut window, &owed, 200 + more as u8) {
+                wait_for_repaint_due(&mut window, "one more");
+            }
+            owed = Damage::default();
+            let (picture, buffer) = window.painted(None).expect("it was painted");
+            let mut want = vec![0; picture.pixels().len()];
+            crate::shm::skia_rgba_to_shm_argb(picture.pixels(), &mut want);
+            assert!(buffer.expect("its memory") == want, "at paint {more}");
+        }
     }
 
     // A popup cannot be painted before its first configure, and no event says

@@ -25,7 +25,7 @@ rustix = { version = "1.1.7", features = [
     "thread",
     "time",
 ] }
-skia-rs-safe = { version = "0.4.0", default-features = false, features = ["std", "text"] }
+skia-rs-safe = { version = "0.6.0", default-features = false, features = ["std", "text"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 xkbcommon.workspace = true

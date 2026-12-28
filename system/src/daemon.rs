@@ -26,6 +26,8 @@ pub struct Options {
     pub times: Times,
     /// Whose commands are carried out.
     pub owner: u32,
+    /// The longest that the sound server is not looked for.
+    pub sound: Duration,
     /// Where the screens' lights are.
     pub backlights: PathBuf,
 }
@@ -35,6 +37,7 @@ impl Default for Options {
         Options {
             times: Times::default(),
             owner: rustix::process::geteuid().as_raw(),
+            sound: audio::LONGEST_PAUSE,
             backlights: PathBuf::from("/sys/class/backlight"),
         }
     }
@@ -45,7 +48,7 @@ pub async fn run(options: Options) -> Result<(), ServeError> {
     let (session, doors) = serve(options.owner).await?;
     or(session.closed(), async {
         futures_util::future::join(
-            Box::pin(audio::run(&doors.audio)),
+            Box::pin(audio::run(&doors.audio, options.sound)),
             Box::pin(system(&doors, &options)),
         )
         .await;

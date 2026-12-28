@@ -150,6 +150,7 @@ trait WindowBackend {
         fullscreen: bool,
         tiled: wlr::Edges,
     );
+    fn set_size(&self, rt: &wlr::Runtime, content: Rectangle);
     fn set_position(&self, rt: &wlr::Runtime, x: i32, y: i32);
     fn set_visible(&self, rt: &wlr::Runtime, visible: bool);
     fn set_minimized(&mut self, rt: &wlr::Runtime, minimized: bool);
@@ -187,11 +188,15 @@ impl WindowBackend for XdgBackend {
         fullscreen: bool,
         tiled: wlr::Edges,
     ) {
-        rt.set_toplevel_size(self.toplevel.0, content.width, content.height);
+        self.set_size(rt, content);
         rt.set_toplevel_activated(self.toplevel.0, activated);
         rt.set_toplevel_maximized(self.toplevel.0, maximized);
         rt.set_toplevel_fullscreen(self.toplevel.0, fullscreen);
         rt.set_toplevel_tiled(self.toplevel.0, tiled);
+    }
+
+    fn set_size(&self, rt: &wlr::Runtime, content: Rectangle) {
+        rt.set_toplevel_size(self.toplevel.0, content.width, content.height);
     }
 
     fn set_position(&self, rt: &wlr::Runtime, x: i32, y: i32) {
@@ -270,10 +275,7 @@ impl WindowBackend for X11Backend {
         // #6). `None` forces every atom write (see `X11Backend::pushed`);
         // `Some` skips the atoms whose value has not changed since the
         // last push.
-        rt.configure_xwayland_surface(
-            self.sid,
-            wlr::Box2D::new(content.x, content.y, content.width, content.height),
-        );
+        self.set_size(rt, content);
         match self.pushed {
             None => {
                 rt.activate_xwayland_surface(self.sid, activated);
@@ -304,6 +306,13 @@ impl WindowBackend for X11Backend {
                 self.pushed = Some(memo);
             }
         }
+    }
+
+    fn set_size(&self, rt: &wlr::Runtime, content: Rectangle) {
+        rt.configure_xwayland_surface(
+            self.sid,
+            wlr::Box2D::new(content.x, content.y, content.width, content.height),
+        );
     }
 
     fn set_position(&self, rt: &wlr::Runtime, x: i32, y: i32) {
@@ -427,6 +436,13 @@ impl WindowBackend for AnyWindowBackend {
             AnyWindowBackend::X11(b) => {
                 b.configure(rt, content, activated, maximized, fullscreen, tiled);
             }
+        }
+    }
+
+    fn set_size(&self, rt: &wlr::Runtime, content: Rectangle) {
+        match self {
+            AnyWindowBackend::Xdg(b) => b.set_size(rt, content),
+            AnyWindowBackend::X11(b) => b.set_size(rt, content),
         }
     }
 
@@ -812,6 +828,15 @@ impl Wayland {
         };
         backend.configure(&runtime, content, activated, maximized, fullscreen, tiled);
         self.persist_backend(id, backend);
+    }
+
+    /// Tell the client how large its window is, and an X11 one where, but nothing else of what
+    /// [`Self::configure`] does.
+    pub fn set_size(&self, id: WindowId, content: Rectangle) {
+        let Some((runtime, backend)) = self.resolved_backend(id) else {
+            return;
+        };
+        backend.set_size(&runtime, content);
     }
 
     /// Move the window's scene node. `x`/`y` are **content**-space.

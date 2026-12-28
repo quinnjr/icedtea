@@ -71,6 +71,13 @@ picture { min-width: 60px; min-height: 50px; }
 /// A pointer on a row changes more than how that is painted.
 const WIDE_HOVER: &str = ".row:hover label { font-weight: bold; }";
 
+/// Something is drawn far from its button, and takes its time to come and go. The sheets have
+/// shadows for a button, which this goes before.
+const FAR_HOVER: &str = "\
+button.focusable.focusable { transition: box-shadow 200ms linear; }
+button.focusable.focusable:hover { box-shadow: 0 0 0 80px alpha(#0c8, .5); }
+";
+
 const CLASSES: [&str; 12] = [
     "wide", "first", "moved", "faint", "soft", "on", "beat", "card", "ring", "big", "glow", "halo",
 ];
@@ -144,6 +151,8 @@ struct Model {
     popups: Vec<PopupKey>,
     /// Which of the two pages it has.
     has_others: bool,
+    /// That is not in a scroller.
+    is_plain: bool,
 }
 
 fn words(count: usize) -> String {
@@ -203,8 +212,13 @@ fn view(model: &Model) -> View<Msg> {
             ],
         )
     };
-    let scroller = scrolled_window(main).hexpand(true).vexpand(true);
-    box_(Orientation::Horizontal, [side, scroller]).spacing(4)
+    // A scroller has all painted once more after each layout.
+    let main = if model.is_plain {
+        main
+    } else {
+        scrolled_window(main).vexpand(true)
+    };
+    box_(Orientation::Horizontal, [side, main.hexpand(true)]).spacing(4)
 }
 
 /// The widgets that are not on the first page.
@@ -343,7 +357,8 @@ fn message(random: &mut Random) -> Msg {
     }
 }
 
-/// The pointer moves, and time goes by. Only what it is on changes then, and is painted.
+/// The pointer moves, and time goes by. Only what it is on changes then, and is painted. Now and
+/// then something else is laid out while that is on its way.
 fn point(random: &mut Random, steps: &mut Vec<ScriptStep<Msg>>, at: &mut (f64, f64)) {
     let time = random.one_of(&[0, 0, 8, 16, 50, 150, 400]);
     if random.once_in(3) {
@@ -358,12 +373,36 @@ fn point(random: &mut Random, steps: &mut Vec<ScriptStep<Msg>>, at: &mut (f64, f
         at.0 += random.below(21) as f64 - 10.0;
         at.1 += random.below(61) as f64 - 30.0;
     }
+    if random.once_in(3) {
+        steps.push(ScriptStep::Later(Duration::from_millis(time)));
+    }
     steps.push(ScriptStep::Event(InputEvent::PointerMotion {
         x: at.0,
         y: at.1,
         time_ms: 0,
     }));
     steps.push(ScriptStep::Advance(Duration::from_millis(time)));
+    if random.once_in(4) {
+        let text = Msg::Text(random.below(14));
+        let message = if random.once_in(2) {
+            // What it was on goes back, and nothing else is under it wherever that is then.
+            steps.push(ScriptStep::Advance(Duration::from_millis(200)));
+            steps.push(ScriptStep::Event(InputEvent::PointerLeave));
+            steps.push(ScriptStep::Advance(Duration::from_millis(10)));
+            text
+        } else {
+            let row = random.below(4);
+            match random.below(3) {
+                0 => Msg::AddRow(row),
+                1 => Msg::RemoveRow(row),
+                _ => text,
+            }
+        };
+        steps.push(ScriptStep::Message(message));
+        for time in [random.one_of(&[0, 40]), 40, 40, 200] {
+            steps.push(ScriptStep::Advance(Duration::from_millis(time)));
+        }
+    }
 }
 
 /// Add something that happens to `steps`.
@@ -537,7 +576,11 @@ fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize)
         println!("{index} {step:?}");
     }
 
-    let hover = if seed % 4 < 2 { "" } else { WIDE_HOVER };
+    let hover = match seed % 4 {
+        0 => "",
+        1 => FAR_HOVER,
+        _ => WIDE_HOVER,
+    };
     let sheet = |theme: &str| {
         let css = format!("{theme}\n{EXTRA}\n{hover}");
         Rc::new(CompiledSheet::compile(&css))
@@ -548,6 +591,7 @@ fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize)
         rows: (100..109).collect(),
         text: 5,
         has_others: seed.is_multiple_of(2),
+        is_plain: seed % 4 == 1,
         ..Model::default()
     };
     let mut app = App::new(model, update, view)
@@ -591,7 +635,7 @@ fn an_app_looks_the_same_as_one_that_makes_everything_anew_each_time() {
     for (seed, count) in seeds() {
         let [some, all] =
             [Painting::Changes, Painting::All].map(|painting| run(seed, count, painting, true, 0));
-        assert!(some.len() > count / 4, "{} frames", some.len());
+        assert!(some.len() > count / 6, "{} frames", some.len());
         for index in 0..some.len() {
             let is_same = some.frames[index] == all.frames[index];
             assert!(is_same, "seed {seed}, frame {index}");
@@ -1047,6 +1091,144 @@ fn a_shadow_on_its_way_leaves_nothing_behind() {
     let steps: Vec<Step> = steps.chain(turns).collect();
     let percent = painted(css, two_buttons, &steps);
     assert!(percent < 1500, "{percent} %");
+}
+
+/// It is somewhere else, too, once something has come before it.
+// Mutation check: have `lay_out` keep where it is before all is laid out.
+#[test]
+fn a_shadow_on_its_way_that_is_moved_leaves_nothing_behind() {
+    let css = "window { background-color: #fff; } .new { min-width: 110px; }
+               button { min-width: 20px; min-height: 20px; padding: 0; margin: 0; border: none; }
+               button { background-color: #ccc; transition: box-shadow 200ms linear; }
+               button:hover { box-shadow: 0 0 0 70px #0a0; }";
+    let view = |has_more: &bool| {
+        let more = has_more.then(|| label("").class("new").key(1_u64));
+        let all = more.into_iter().chain([button("a").key(2_u64)]);
+        box_(Orientation::Horizontal, all).halign(Align::Start)
+    };
+    let advance = |ms| ScriptStep::Advance(Duration::from_millis(ms));
+    for after in [&[40][..], &[40, 40, 200]] {
+        let steps = || {
+            let on_it = ScriptStep::Event(InputEvent::PointerEnter {
+                x: 10.0,
+                y: 60.0,
+                serial: 0,
+                target: SurfaceTarget::Window,
+            });
+            let settle = [0, 0, 300, 0, 0].map(advance);
+            let leave = ScriptStep::Event(InputEvent::PointerLeave);
+            let more = [advance(10), ScriptStep::Message(true)];
+            let steps = std::iter::once(on_it).chain(settle).chain([leave]);
+            steps
+                .chain(more)
+                .chain(after.iter().map(|ms| advance(*ms)))
+                .collect()
+        };
+        let [is, want] = last_frames(false, [css; 2], |_| false, to, view, steps);
+        assert!(is == want, "after {after:?} ms");
+    }
+}
+
+/// What has come to its end is painted there, even if something in it is another at that moment.
+// Mutation check: have `damage_moved` ask what has moved only after what was restyled.
+#[test]
+fn the_end_of_a_way_is_painted_with_something_else() {
+    let css = "window { background-color: #fff; } box { padding: 0; }
+               button { min-width: 20px; min-height: 20px; padding: 0; margin: 0; border: none; }
+               .line { transition: box-shadow 200ms linear; }
+               .line:hover { box-shadow: 0 0 0 70px #0a0; }
+               .b:hover { background-color: #f00; }";
+    let view = |(): &()| {
+        let row = [button("a"), button("b").class("b")];
+        let row = button_from(box_(Orientation::Horizontal, row)).class("line");
+        row.halign(Align::Center).valign(Align::Center)
+    };
+    let steps = || {
+        let at = |x| {
+            ScriptStep::Event(InputEvent::PointerMotion {
+                x,
+                y: 60.0,
+                time_ms: 0,
+            })
+        };
+        let enter = ScriptStep::Event(InputEvent::PointerEnter {
+            x: 85.0,
+            y: 60.0,
+            serial: 0,
+            target: SurfaceTarget::Window,
+        });
+        let way = [0, 0, 100].map(|ms| ScriptStep::Advance(Duration::from_millis(ms)));
+        let end = [ScriptStep::Later(Duration::from_millis(150)), at(110.0)];
+        std::iter::once(enter).chain(way).chain(end).collect()
+    };
+    let [is, want] = last_frames((), [css; 2], |()| false, to, view, steps);
+    assert!(is == want, "it is short of its end");
+}
+
+/// An image that comes late is on all that has it, on each surface, whichever of them finds it.
+// Mutation check: have `Tree::paint` not ask for more once it has found one, or `draw` not heed one
+// that another surface has found.
+#[test]
+fn an_image_that_comes_late_is_painted_on_each_surface() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("late.png");
+    let css = format!(
+        "window, popup {{ background-color: #fff; }}
+         button {{ min-width: 40px; min-height: 40px; padding: 0; margin: 0 0 60px; border: none; }}
+         button {{ background-image: url(\"{}\"); }} button:hover {{ background-color: #f00; }}",
+        path.display()
+    );
+    let two = || {
+        let two = [button("a"), button("b")];
+        box_(Orientation::Vertical, two).halign(Align::Start)
+    };
+    let update = move |opens: &mut bool, open: bool| {
+        if !open || std::mem::replace(opens, true) {
+            return Cmd::None;
+        }
+        let anchor = crate::layout::Rect::new(0.0, 0.0, 10.0, 10.0);
+        Cmd::OpenPopup {
+            anchor: PopupAnchorPoint::Rect(anchor),
+            positioner: Positioner::menu(anchor, (60, 200)),
+            view: Rc::new(two),
+        }
+    };
+    let mut app = App::new(false, update, move |_| two())
+        .with_sheet(CompiledSheet::compile(&css))
+        .with_fonts(FontDatabase::probe_only())
+        .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()));
+    app.painting = Painting::Check;
+    // It comes from beside them, so that no more than the first is painted.
+    let enter = |target| {
+        ScriptStep::Event(InputEvent::PointerEnter {
+            x: 55.0,
+            y: 20.0,
+            serial: 0,
+            target,
+        })
+    };
+    let onto = || {
+        ScriptStep::Event(InputEvent::PointerMotion {
+            x: 20.0,
+            y: 20.0,
+            time_ms: 0,
+        })
+    };
+    let rest = || (0..4).map(|_| ScriptStep::Advance(Duration::ZERO));
+    let come = ScriptStep::Images(Box::new(move |images| {
+        std::fs::write(&path, crate::paint::tests::RED_3X3_PNG).expect("write");
+        images.expire_misses_for_test();
+    }));
+    let [window, popup] = [
+        SurfaceTarget::Window,
+        SurfaceTarget::Popup(PopupKey::from_raw(0)),
+    ];
+    let steps = std::iter::once(ScriptStep::Message(true)).chain(rest());
+    let steps = steps.chain([enter(window)]).chain(rest());
+    let steps = steps.chain([come, onto()]).chain(rest());
+    let steps = steps.chain([enter(popup), onto()]).chain(rest()).collect();
+    let shown = app.run_offscreen((200, 200), Rc::new(ManualClock::new()), steps);
+    shown.expect("the offscreen loop runs");
 }
 
 /// What can be seen through is not painted on what was there.
