@@ -2,12 +2,45 @@
 
 use crate::input::MIN_WINDOW_SIZE;
 use icedtea_contract::Rectangle;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// For how long after it was told a size a client may still be making up its mind on it: a
 /// terminal has whole lines, others do not get as small as they are told, and some draw more than
 /// once until they have it. What a client does later it does by itself.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+pub const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+
+/// What [`ANSWERS_WITHIN`] goes by. A test has it stand still but for what it lets pass, so that a
+/// slow machine makes no difference.
+#[derive(Clone, Debug, Default)]
+pub struct AnswerClock {
+    /// Since when it is held, and the milliseconds that have passed.
+    held: Option<(Instant, Arc<AtomicU64>)>,
+}
+
+impl AnswerClock {
+    pub fn held() -> Self {
+        Self {
+            held: Some((Instant::now(), Arc::default())),
+        }
+    }
+
+    pub fn now(&self) -> Instant {
+        self.held
+            .as_ref()
+            .map_or_else(Instant::now, |(at, passed)| {
+                *at + Duration::from_millis(passed.load(Ordering::SeqCst))
+            })
+    }
+
+    /// Have this much time pass, for one that is held.
+    pub fn pass(&self, millis: u64) {
+        if let Some((_, passed)) = &self.held {
+            passed.fetch_add(millis, Ordering::SeqCst);
+        }
+    }
+}
 
 /// `size` made no larger than `room`, but for what it has to be at least: the client's `min`, and
 /// what the user can still take hold of. It is never larger than it was.
@@ -71,9 +104,6 @@ pub struct OwnSize {
     home_free: Rectangle,
     /// Whether it is there now, wherever its output went.
     is_home: bool,
-    /// The size that the window has while its client is told what it was given in place of that, and
-    /// has not drawn since it acknowledged it.
-    asked_at: Option<(i32, i32)>,
 }
 
 impl OwnSize {
@@ -91,7 +121,6 @@ impl OwnSize {
             home: None,
             home_free: room.free,
             is_home: false,
-            asked_at: None,
         }
     }
 
@@ -110,7 +139,6 @@ impl OwnSize {
             home: None,
             home_free: frame,
             is_home: false,
-            asked_at: None,
         }
     }
 
@@ -118,20 +146,9 @@ impl OwnSize {
         self.given == self.size
     }
 
-    /// Have the client be told again what it was given, as it has made this `size` of it. Returns
-    /// whether there is anything to tell.
-    pub fn ask_again(&mut self, size: (i32, i32)) -> bool {
-        self.asked_at = Some(size).filter(|size| *size != self.given);
-        self.asked_at.is_some()
-    }
-
-    /// What the client is to be told of a window that has this `size`.
-    pub fn to_tell(&self, size: (i32, i32)) -> (i32, i32) {
-        if self.asked_at == Some(size) {
-            self.given
-        } else {
-            size
-        }
+    /// What it was given last.
+    pub fn given(&self) -> (i32, i32) {
+        self.given
     }
 
     /// The size for this much `room`, for a window that has the size `is`.
@@ -230,7 +247,6 @@ impl OwnSize {
 
     /// The client has drawn the window `now`, and acknowledged before that what it was told.
     pub fn hear(&mut self, now: Instant) {
-        self.asked_at = None;
         if !self.is_heard {
             self.is_heard = true;
             self.told_at = Some(now);
@@ -279,5 +295,26 @@ impl OwnSize {
     #[cfg(test)]
     pub fn wait(&mut self, time: Duration) {
         self.told_at = self.told_at.and_then(|at| at.checked_sub(time));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mutation check: have the default one be held; or have `pass` move what is not.
+    #[test]
+    fn only_a_held_clock_stands_still_and_is_moved_on() {
+        let real = AnswerClock::default();
+        real.pass(3_600_000);
+        let before = Instant::now();
+        assert!(real.now() >= before && real.now() <= Instant::now());
+
+        let held = AnswerClock::held();
+        let at = held.now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(held.now(), at);
+        held.clone().pass(2000);
+        assert_eq!(held.now(), at + Duration::from_secs(2));
     }
 }

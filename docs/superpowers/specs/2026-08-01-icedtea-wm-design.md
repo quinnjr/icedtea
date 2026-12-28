@@ -292,6 +292,13 @@ and what the window's client draws there itself.
   draws, and the edges that were not taken stay where they are, until the client
   has answered the resize or something else has placed the window. The title bar
   does not leave the screen for that.
+- A client may say which part of its surface is the window before it has drawn that. wlroots
+  then cuts it off at the old picture and does not look again, so a window that ended with its
+  surface goes by the surface, less the shadow that it had. Until it draws it has not answered,
+  and is told the same size still, and its old picture is no choice of a size. The edges of a
+  resize are forgotten two seconds after it first heard of that.
+  A window that is maximized, snapped or fullscreen before it drew comes back with what it was
+  told; after those two seconds that was refused, and it comes back as it is.
 - A touch on an edge does nothing yet: `wlr` does not say where a touch was.
 - As its screen gets smaller, by another mode or scale, or by a panel, or as it goes to another
   screen because its own is lost, a window that no longer fits gets as small as what is left, or
@@ -312,7 +319,8 @@ and what the window's client draws there itself.
   that it chose. It is not told of one that it has just drawn itself. A Wayland client that has
   drawn for another scale is told again the size that is the window's own, or what there is room
   for, with all that it is told until it has answered: with cells that change with the scale a
-  terminal would get smaller each time.
+  terminal would get smaller each time. Known: a client that chooses a size at the very moment of
+  a change of the scale, as mpv may with its next film, can be told the size from before once more.
 - A window that the user has larger than the screen stays so wherever there is as much room as
   there was then.
 
