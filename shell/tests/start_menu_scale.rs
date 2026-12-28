@@ -20,6 +20,7 @@ use support::TempDir;
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const ESCAPE: u32 = 1;
+const SUPER: u32 = 125;
 
 /// It ends with the test.
 struct Killed(Child);
@@ -160,7 +161,8 @@ impl Desktop {
 /// buttons that is aimed there arrives. The context menu of an app closes, as the app is
 /// somewhere else then: Escape closes the menu itself.
 // Mutation checks: have the compositor give a layer surface all the height that it asks for; have
-// the menu take no notice of its size; have each frame of it be a change.
+// the menu take no notice of its size; have each frame of it be a change; leave the report of the
+// last context menu.
 #[test]
 fn the_open_menu_is_on_the_screen_at_another_scale() {
     let Some(bus) = private_bus::spawn() else {
@@ -253,5 +255,17 @@ fn the_open_menu_is_on_the_screen_at_another_scale() {
     it.assert_open("another scale");
     keyboard.key_press(ESCAPE);
     it.wait_closed("Escape closes the menu, as nothing is open in it");
+
+    // The menu goes with its context menu, of which the next one has nothing.
+    let screen = it.scale(1.0);
+    it.open(screen);
+    it.click(RIGHT, app, screen);
+    it.wait_context_menu(true);
+    keyboard.key_press(SUPER);
+    it.wait_closed("the shortcut closes both");
+    it.open(screen);
+    it.wait_context_menu(false);
+    keyboard.key_press(ESCAPE);
+    it.wait_closed("Escape closes the next one");
     it.window.detach();
 }

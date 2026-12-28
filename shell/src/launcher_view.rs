@@ -3573,6 +3573,12 @@ fn run_surface(
     });
     // And those of its context menu, as the panel has them of its popups.
     let menu_report = probe_report.as_ref().map(|it| it.with_extension("menus"));
+    // The last start menu may have closed with one.
+    if let Some(path) = &menu_report
+        && let Err(err) = icedtea_ui::report::replace(path, "")
+    {
+        tracing::warn!(?path, %err, "the report of the last context menu stays");
+    }
     let last_menu = Rc::new(Cell::new(None));
     let opened_menu = Rc::clone(&last_menu);
     let mut last_lines = Vec::new();
