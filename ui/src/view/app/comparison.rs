@@ -232,6 +232,24 @@ fn pixels(is_red: bool) -> DecodedPicture {
     DecodedPicture::from_pixels(pixels.expect("they are all there"), 64).expect("a picture")
 }
 
+/// One of two pictures, or what is drawn by a callback: all three by the same widget.
+fn drawing<M: Clone + 'static>(number: usize) -> View<M> {
+    match number % 3 {
+        2 => drawing_area(|canvas, at, _| {
+            let colour = crate::css::value::Rgba {
+                r: 0.0,
+                g: 0.5,
+                b: 0.0,
+                a: 1.0,
+            };
+            canvas.draw_rect(&at.to_skia(), &crate::paint::fill_paint(colour));
+        })
+        .width_request(21)
+        .height_request(17),
+        n => picture_sized(&pixels(n == 0), 21, 17),
+    }
+}
+
 /// The widgets that are not on the first page.
 fn others(
     model: &Model,
@@ -247,21 +265,6 @@ fn others(
         "1"
     };
     let bar = button("on it").class("toolbar").class("osd");
-    // Either is drawn by the same widget.
-    let drawing = match model.text % 3 {
-        2 => drawing_area(|canvas, at, _| {
-            let colour = crate::css::value::Rgba {
-                r: 0.0,
-                g: 0.5,
-                b: 0.0,
-                a: 1.0,
-            };
-            canvas.draw_rect(&at.to_skia(), &crate::paint::fill_paint(colour));
-        })
-        .width_request(21)
-        .height_request(17),
-        n => picture_sized(&pixels(n == 0), 21, 17),
-    };
     let sides = ["start", "middle", "end"].map(|it| button(it).class("row"));
     let [start, middle, end] = sides;
     box_(
@@ -271,7 +274,7 @@ fn others(
             with(5, box_(Orientation::Vertical, rows)),
             center_box(start, middle, end),
             check_button("to check"),
-            button_from(drawing).class("row"),
+            button_from(drawing(model.text)).class("row"),
             separator(Orientation::Horizontal),
             with(6, toggle_button("to toggle")),
             frame(link.markup(true).on_activate_link(|_| Msg::Busy)),
@@ -895,6 +898,31 @@ fn a_layout_that_is_owed_is_so_after_the_pointer_is_on_something_else() {
     };
     let [is, want] = last_frames(9, [BARS; 2], |_| false, to, rows, steps);
     assert!(is == want, "the slider is where it was");
+}
+
+/// A widget that had something else to draw shows what it has now.
+// Mutation checks: have `DrawingAreaC` keep its picture when it is given a callback, or another
+// picture.
+#[test]
+fn a_drawing_that_is_replaced_is_not_shown() {
+    let shown = |first: usize, then: Option<usize>| {
+        let app = App::new(first, to, |number: &usize| drawing(*number))
+            .with_sheet(CompiledSheet::compile(""))
+            .with_fonts(FontDatabase::probe_only())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()));
+        let mut steps = vec![ScriptStep::Advance(Duration::ZERO)];
+        steps.extend(then.map(ScriptStep::Message));
+        steps.extend([ScriptStep::Advance(Duration::ZERO), ScriptStep::Capture]);
+        let frames = app.run_offscreen((40, 30), Rc::new(ManualClock::new()), steps);
+        frames.expect("it runs").frames
+    };
+    for (first, then) in [(0, 1), (0, 2), (1, 0), (2, 0)] {
+        assert!(shown(first, None) != shown(then, None), "{first} {then}");
+        assert!(
+            shown(first, Some(then)) == shown(then, None),
+            "{then} after {first}"
+        );
+    }
 }
 
 /// An overlay tells its child on which side it is as it is laid out, after that was styled.
