@@ -967,7 +967,7 @@ pub struct State {
     /// what it does not know of.
     pressed_on: Option<(WindowId, (i32, i32))>,
     /// Every button that is held.
-    held_buttons: HashSet<u32>,
+    pub(crate) held_buttons: HashSet<u32>,
     /// The edges that the pointer is on, or that it has hold of. Its cursor says so.
     grip: Option<input::ResizeEdges>,
     /// It is over all that there is while the button is held that took an edge. No client gets to
