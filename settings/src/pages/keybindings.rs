@@ -1039,9 +1039,8 @@ mod tests {
     /// A `SettingsModel` on a throwaway db, with `workspace_names` set so
     /// `action_list`'s generated rows are predictable.
     fn model_with_workspaces(count: usize) -> crate::app::SettingsModel {
-        // `handles_for_test`, never the real `ipc::spawn`: that one opens a
-        // `ConfigReloaded` subscription on the developer's live session bus
-        // (finding 15). Nothing here issues a `Cmd::Task`.
+        // `handles_for_test`, never the real `ipc::spawn`: that one is for the
+        // developer's live session bus (finding 15). Nothing here issues a `Cmd::Task`.
         let (workers, _rx, _portal_rx, _fs_rx) = crate::ipc::handles_for_test();
         let mut m = crate::app::SettingsModel::new(crate::app::tests::direct_registry(), workers);
         m.model.working.workspace_names = (1..=count).map(|n| n.to_string()).collect();
