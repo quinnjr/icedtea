@@ -246,19 +246,21 @@ Tests: each provider's parse/query (recent-xbel parse, page/name match,
 
 ### Tile drag-reorder
 
-Tiles ride the M6 toolkit DnD (`ui/src/dnd.rs`) directly: each tile is a
-`GenericC` node (`Kind::ListBoxRow`, M6-D2's source/target kind) carrying
-`DragSource` = app id and `DropAccept = "text/plain"`, plus `on_drop`. A drop
-folds `LauncherMsg::ReorderTile { source, target }`; `TileStore::reorder`
-removes the source from its group and inserts it at the target's slot in the
-target's group (cross-group move included; a group left empty is pruned). The
-order round-trips through the existing `LauncherConfig.tile_groups` on the
-next close write-back, exactly like pin/unpin. Dragging arms M6's drag latch,
-so that release is a drop, never a click. The tile that is dragged is dimmed, and
-the one whose place it would take is outlined in the accent. The drag stays within
-the menu: it is not offered to other programs.
+Tiles ride the M6 toolkit DnD (`ui/src/dnd.rs`) directly: each tile carries
+`DragSource` = app id, and the grid of each group, which is as wide as the pane,
+`DropAccept = "text/plain"`. The half of the tile under the pointer decides where
+the dragged one will be: before that tile, or after it. The room after the last
+tile is the end of the group. `LauncherMsg::TileDraggedTo` has that place, a line
+in the accent at the tile's edge shows it, and there is none where a drop would
+change nothing. A drop (`LauncherMsg::TileDropped`) has `TileStore::place` move the
+tile there, from another group too; a group left empty is pruned. The
+order round-trips through the existing `LauncherConfig.tile_groups`, exactly like
+pin/unpin. Dragging arms M6's drag latch, so that release is a drop, never a
+click. The tile that is dragged is dimmed. Escape ends the drag, and the next one
+closes the menu. The drag stays within the menu: it is not offered to other
+programs.
 
-Tests: `TileStore::reorder` unit tests (within-group, cross-group, no-op) plus
+Tests: `TileStore::place` unit tests (within-group, cross-group, no-op) plus
 an integration test that reorders, closes, reloads the saved config, and
 asserts the re-seeded view renders the new order.
 

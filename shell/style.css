@@ -318,13 +318,14 @@ window.launcher-surface {
     background-color: @control_hover_bg;
 }
 
-/* While a tile is dragged: the one whose place it would take, and the tile itself, which
-   is no place to take. */
-#launcher button.launcher-tile.drop-target-active {
-    background-color: @control_hover_bg;
-    border-radius: 0;
-    outline: 2px solid @accent;
-    outline-offset: -2px;
+/* While a tile is dragged: a line at the edge of the one beside which it would land, and the
+   tile itself. */
+#launcher button.launcher-tile.drop-before {
+    box-shadow: inset 3px 0 @accent;
+}
+
+#launcher button.launcher-tile.drop-after {
+    box-shadow: inset -3px 0 @accent;
 }
 
 #launcher button.launcher-tile.drag-source {

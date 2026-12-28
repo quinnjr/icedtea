@@ -444,44 +444,35 @@ impl TileStore {
         });
     }
 
-    /// Move `source` to just before `target`, within a group or across
-    /// groups (the target's group is the destination). Returns whether the
-    /// store changed: unknown ids, `source == target`, or a move that is
-    /// already satisfied (`source` immediately before `target` in the same
-    /// group) are a no-op.
+    /// Move `source` to beside `target`, in the group of that one: right after it, or right before.
+    /// Returns whether the store changed, which it does not for unknown ids, for `source` itself,
+    /// or when it is there already.
     ///
     /// A group the move empties is pruned, so a cross-group move never
     /// leaves a ghost group behind. The ordering this writes is exactly
     /// what [`LauncherModel::snapshot`](crate::launcher_view::LauncherModel)
     /// persists through `LauncherConfig::tile_groups`.
-    pub fn reorder(&mut self, source: &str, target: &str) -> bool {
+    pub fn place(&mut self, source: &str, target: &str, is_after: bool) -> bool {
         if source == target {
             return false;
         }
         let Some((src_group, src_index)) = self.locate(source) else {
             return false;
         };
-        let Some((mut dst_group, dst_index)) = self.locate(target) else {
+        let Some((dst_group, dst_index)) = self.locate(target) else {
             return false;
         };
-        if src_group == dst_group && src_index + 1 == dst_index {
+        let mut insert_at = dst_index + usize::from(is_after);
+        // Without it, what is after it is one further to the left.
+        if src_group == dst_group && src_index < insert_at {
+            insert_at -= 1;
+        }
+        if (src_group, src_index) == (dst_group, insert_at) {
             return false;
         }
         let moved = self.groups[src_group].ids.remove(src_index);
-        // Removing a tile before the target in the same group shifts the
-        // target one slot left.
-        let mut insert_at = dst_index;
-        if src_group == dst_group && src_index < dst_index {
-            insert_at -= 1;
-        }
-        if self.groups[src_group].ids.is_empty() && src_group != dst_group {
-            self.groups.remove(src_group);
-            if src_group < dst_group {
-                dst_group -= 1;
-            }
-        }
-        let insert_at = insert_at.min(self.groups[dst_group].ids.len());
         self.groups[dst_group].ids.insert(insert_at, moved);
+        self.groups.retain(|group| !group.ids.is_empty());
         true
     }
 
@@ -1137,20 +1128,20 @@ mod tests {
     }
 
     #[test]
-    fn tile_store_reorder_moves_within_a_group() {
+    fn tile_store_place_moves_within_a_group() {
         let mut tiles = TileStore::default();
         tiles.ingest(
             "Web",
             &["a".to_string(), "b".to_string(), "c".to_string()],
             1,
         );
-        assert!(tiles.reorder("c", "a"));
+        assert!(tiles.place("c", "a", false));
         assert_eq!(
             tiles.groups()[0].ids,
             vec!["c".to_string(), "a".to_string(), "b".to_string()]
         );
         assert!(
-            !tiles.reorder("c", "a"),
+            !tiles.place("c", "a", false),
             "already immediately before a: a no-op reports no change"
         );
         assert_eq!(
@@ -1161,11 +1152,24 @@ mod tests {
     }
 
     #[test]
-    fn tile_store_reorder_moves_across_groups_and_prunes_the_emptied_one() {
+    fn tile_store_place_puts_a_tile_after_another() {
+        let mut tiles = TileStore::default();
+        tiles.ingest("Web", &["a", "b", "c"].map(String::from), 1);
+        assert!(tiles.place("a", "b", true));
+        assert_eq!(tiles.groups()[0].ids, ["b", "a", "c"]);
+        assert!(tiles.place("b", "c", true), "the last place");
+        assert_eq!(tiles.groups()[0].ids, ["a", "c", "b"]);
+        assert!(!tiles.place("b", "c", true), "it is there");
+        assert!(!tiles.place("a", "c", false), "it is there");
+        assert_eq!(tiles.groups()[0].ids, ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn tile_store_place_moves_across_groups_and_prunes_the_emptied_one() {
         let mut tiles = TileStore::default();
         tiles.ingest("Web", &["a".to_string()], 1);
         tiles.ingest("Media", &["b".to_string(), "c".to_string()], 2);
-        assert!(tiles.reorder("a", "c"));
+        assert!(tiles.place("a", "c", false));
         assert_eq!(tiles.groups().len(), 1, "the emptied Web group is pruned");
         let media = &tiles.groups()[0];
         assert_eq!(media.name, "Media");
@@ -1177,12 +1181,12 @@ mod tests {
     }
 
     #[test]
-    fn tile_store_reorder_rejects_unknown_ids_and_self_moves() {
+    fn tile_store_place_rejects_unknown_ids_and_self_moves() {
         let mut tiles = TileStore::default();
         tiles.ingest("Web", &["a".to_string(), "b".to_string()], 1);
-        assert!(!tiles.reorder("a", "a"), "self move");
-        assert!(!tiles.reorder("a", "missing"), "unknown target");
-        assert!(!tiles.reorder("missing", "a"), "unknown source");
+        assert!(!tiles.place("a", "a", false), "self move");
+        assert!(!tiles.place("a", "missing", false), "unknown target");
+        assert!(!tiles.place("missing", "a", false), "unknown source");
         assert_eq!(
             tiles.groups()[0].ids,
             vec!["a".to_string(), "b".to_string()],

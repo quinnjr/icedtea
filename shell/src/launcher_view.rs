@@ -18,7 +18,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::select;
 use icedtea_ui::layout::{Align, Rect};
@@ -171,6 +171,66 @@ pub fn spec(bar_position: &str) -> SurfaceSpec {
 /// lives in the pure core (`launcher`) beside its argv contract.
 pub use crate::launcher::PowerAction;
 
+/// A place beside a tile of a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TilePlace {
+    /// The tiles of the group that are shown.
+    pub shown: Arc<[String]>,
+    /// Which of them.
+    pub index: usize,
+    /// Whether it is after that one, or before.
+    pub is_after: bool,
+}
+
+impl TilePlace {
+    /// Where a tile lands that is dropped at `(x, y)` in the grid of a group whose tiles are `span`
+    /// columns wide: the half of a tile that is there decides, or the nearer one from between two.
+    /// The room after the last tile is the group's end.
+    fn at(shown: &Arc<[String]>, span: u32, (x, y): (f64, f64)) -> Option<Self> {
+        let last = shown.len().checked_sub(1)?;
+        let per_row = tiles_per_row(span);
+        let gap = f64::from(TILE_GAP_PX);
+        let width = f64::from(tile_width(span)) + gap;
+        let height = f64::from(TILE_HEIGHT_PX) + gap;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a place in the menu, and none below nothing"
+        )]
+        let count = |at: f64, of: f64| ((at + gap / 2.0) / of).max(0.0) as usize;
+        let row = count(y, height).min(last / per_row);
+        let column = count(x, width).min(per_row - 1);
+        let index = row * per_row + column;
+        #[allow(clippy::cast_precision_loss, reason = "a few columns")]
+        let middle = column as f64 * width + (width - gap) / 2.0;
+        Some(TilePlace {
+            shown: Arc::clone(shown),
+            index: index.min(last),
+            is_after: index > last || x >= middle,
+        })
+    }
+}
+
+/// A tile on its way to another place.
+struct TileDrag {
+    source: String,
+    place: Option<TilePlace>,
+}
+
+impl TileDrag {
+    /// The tile that it would land beside, and whether after that one. None where a drop would
+    /// change nothing of what is shown.
+    fn target(&self) -> Option<(&str, bool)> {
+        let place = self.place.as_ref()?;
+        let own = place.shown.iter().position(|id| *id == self.source);
+        let new = place.index + usize::from(place.is_after);
+        if own.is_some_and(|own| new == own || new == own + 1) {
+            return None;
+        }
+        Some((place.shown.get(place.index)?, place.is_after))
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum LauncherMsg {
@@ -200,15 +260,14 @@ pub enum LauncherMsg {
         /// The result's launch key.
         id: String,
     },
-    /// A tile dropped onto another tile: move `source` to `target`'s slot
-    /// (within the group, or across groups). Fired by the toolkit DnD
-    /// `on_drop`; the payload text is the source app id.
-    ReorderTile {
-        /// The dragged app id (the drag payload).
-        source: String,
-        /// The app id the tile was dropped on.
-        target: String,
-    },
+    /// The tile of this app is being dragged.
+    TileDragStarted(String),
+    /// It is over this place now, or over none.
+    TileDraggedTo(Option<TilePlace>),
+    /// It was let go over a group: it goes to where it was dragged to last.
+    TileDropped,
+    /// The drag has ended, in a drop or not.
+    TileDragEnded,
     /// The app-row context menu's `Pin to Start` / `Unpin from Start` item:
     /// puts the app into the [`PinStore`] or takes it out, as the item says, whatever
     /// became of the pin since, and closes the menu.
@@ -407,6 +466,8 @@ pub struct LauncherModel {
     pub(crate) index: DesktopIndex,
     pins: PinStore,
     tiles: TileStore,
+    /// The tile that is being dragged, if any. Never persisted.
+    tile_drag: Option<TileDrag>,
     recency: RecencyStore,
     query: String,
     /// Which middle view is showing. Never persisted.
@@ -641,6 +702,7 @@ impl LauncherModel {
             index: DesktopIndex::default(),
             pins: PinStore::default(),
             tiles: TileStore::default(),
+            tile_drag: None,
             recency: RecencyStore::default(),
             query: String::new(),
             mode: Mode::Pinned,
@@ -843,6 +905,7 @@ impl LauncherModel {
         }
         self.query.clear();
         self.mode = Mode::Pinned;
+        self.tile_drag = None;
         self.deselect();
         self.status = None;
         self.hear_of_power();
@@ -1417,31 +1480,30 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             let activate = m.activate(kind, &id);
             followed_by(activate, m.close_menu())
         }
-        LauncherMsg::ReorderTile { source, target } => {
-            // A user-initiated drop that changes nothing is one of: a
-            // self-drop (`source == target`, deliberate), a move already
-            // satisfied (`source` already immediately before `target`), or a
-            // stale id (the tile vanished from under the drag, e.g. a filter
-            // change). `TileStore::reorder` reports `false` for all three, so
-            // the stale case is told apart by an endpoint no longer being
-            // assigned to any group — only that case is worth a log.
-            if m.tiles.reorder(&source, &target) {
-                m.save();
-            } else if source != target {
-                let known = |id: &str| {
-                    m.tiles
-                        .groups()
-                        .iter()
-                        .any(|group| group.ids.iter().any(|assigned| assigned == id))
-                };
-                if !known(&source) || !known(&target) {
-                    tracing::warn!(
-                        %source,
-                        %target,
-                        "launcher tile drop ignored: unknown or stale id"
-                    );
-                }
+        LauncherMsg::TileDragStarted(source) => {
+            m.tile_drag = Some(TileDrag {
+                source,
+                place: None,
+            });
+            Cmd::None
+        }
+        LauncherMsg::TileDraggedTo(place) => {
+            if let Some(drag) = &mut m.tile_drag {
+                drag.place = place;
             }
+            Cmd::None
+        }
+        LauncherMsg::TileDropped => {
+            if let Some(drag) = m.tile_drag.take()
+                && let Some((target, is_after)) = drag.target()
+                && m.tiles.place(&drag.source, target, is_after)
+            {
+                m.save();
+            }
+            Cmd::None
+        }
+        LauncherMsg::TileDragEnded => {
+            m.tile_drag = None;
             Cmd::None
         }
         LauncherMsg::SetPinned(id, is_pinned) => {
@@ -2542,33 +2604,42 @@ fn pinned_tiles(m: &LauncherModel, results: &[SearchResult]) -> View<LauncherMsg
 /// tiles that match the filter. Spec §4's grouped, row-major grid: each
 /// tile's width follows its group's `size` in [`TILE_PX`] columns and
 /// [`tile_grid`] packs the members into rows of [`TILE_COLUMNS`].
-/// Tiles are drag sources and drop targets, so a drop reorders them.
+/// A tile can be dragged to another place in its group or in another ([`TilePlace`]).
 fn tiles_pane(
     m: &LauncherModel,
     results: &[SearchResult],
     result_ids: &[&str],
 ) -> View<LauncherMsg> {
+    let mark = m.tile_drag.as_ref().and_then(TileDrag::target);
     let groups: Vec<View<LauncherMsg>> = m
         .tiles
         .groups()
         .iter()
         .filter_map(|group| {
-            let members: Vec<View<LauncherMsg>> = group
+            let members: Vec<&DesktopEntry> = group
                 .ids
                 .iter()
                 .filter(|id| result_ids.contains(&id.as_str()))
                 .filter_map(|id| m.index.find(id))
-                .map(|entry| {
-                    tile_row(
-                        entry,
-                        group.size,
-                        m.is_selected(Section::Tiled, ProviderKind::App, &entry.id, results),
-                    )
-                })
                 .collect();
             if members.is_empty() {
                 return None;
             }
+            let shown: Arc<[String]> = members.iter().map(|entry| entry.id.clone()).collect();
+            let members = members
+                .into_iter()
+                .map(|entry| {
+                    let is_selected =
+                        m.is_selected(Section::Tiled, ProviderKind::App, &entry.id, results);
+                    let tile = tile_row(entry, group.size, is_selected);
+                    match mark.filter(|(target, _)| *target == entry.id) {
+                        Some((_, false)) => tile.class("drop-before"),
+                        Some((_, true)) => tile.class("drop-after"),
+                        None => tile,
+                    }
+                })
+                .collect();
+            let span = tile_span(group.size);
             let header = row_text(&group.name, WIDE_ROW_CHARS);
             Some(
                 box_(
@@ -2578,11 +2649,17 @@ fn tiles_pane(
                             .id(&format!("tile_group_header_{}", group.name))
                             .class("section-title")
                             .halign(Align::Start),
-                        tile_grid(&group.name, group.size, members),
+                        tile_grid(&group.name, group.size, members)
+                            .drop_accept("text/plain")
+                            .on_drag_motion(move |x, y| {
+                                LauncherMsg::TileDraggedTo(TilePlace::at(&shown, span, (x, y)))
+                            })
+                            .on_drag_leave(LauncherMsg::TileDraggedTo(None))
+                            .on_drop(|_| LauncherMsg::TileDropped),
                     ],
                 )
                 .spacing(6)
-                .halign(Align::Start)
+                .halign(Align::Fill)
                 .id(&format!("tile_group_{}", group.name)),
             )
         })
@@ -2612,6 +2689,16 @@ fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<Lau
 /// least one and at most all, whatever the config says.
 fn tile_span(size: u32) -> u32 {
     size.clamp(1, TILE_COLUMNS)
+}
+
+/// How wide a tile of `span` columns is, in px, the gaps between those included.
+fn tile_width(span: u32) -> i32 {
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "the span is at most TILE_COLUMNS"
+    )]
+    let span = span as i32;
+    span * TILE_PX + (span - 1) * TILE_GAP_PX
 }
 
 /// How many tiles `span` columns wide a row has.
@@ -2942,7 +3029,7 @@ fn result_button(
 }
 
 /// One tile: an [`entry_button`] carrying the group-size width, the app id
-/// as its drag payload, a `text/plain` drop target, and the
+/// as its drag payload, and the
 /// keyboard-selection class, which its All twin has not then.
 ///
 /// Left-click launches and right-click opens the tile's context menu through
@@ -2951,13 +3038,6 @@ fn result_button(
 /// never also launches.
 fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg> {
     let span = tile_span(size);
-    #[allow(
-        clippy::cast_possible_wrap,
-        reason = "the span is at most TILE_COLUMNS"
-    )]
-    let width = span as i32 * TILE_PX + (span as i32 - 1) * TILE_GAP_PX - TILE_CHROME_PX;
-    let source = entry.id.clone();
-    let target = entry.id.clone();
     let mut row = entry_button(
         Section::Tiled,
         entry,
@@ -2967,14 +3047,11 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
         },
     )
     .class("launcher-tile")
-    .width_request(width)
+    .width_request(tile_width(span) - TILE_CHROME_PX)
     .height_request(TILE_HEIGHT_PX - TILE_CHROME_PX)
-    .drag_source(&source)
-    .drop_accept("text/plain")
-    .on_drop(move |payload: &str| LauncherMsg::ReorderTile {
-        source: payload.to_string(),
-        target: target.clone(),
-    });
+    .drag_source(&entry.id)
+    .on_drag_start(LauncherMsg::TileDragStarted(entry.id.clone()))
+    .on_drag_end(|_| LauncherMsg::TileDragEnded);
     if selected {
         row = row.class("active");
     }
@@ -5390,59 +5467,265 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tiles_are_drag_sources_and_drop_targets() {
-        let (m, _) = seeded();
-        let v = view(&m);
-        let tile = by_id(&v, "tile_firefox").expect("tile");
-        assert_eq!(
-            tile.props.str(PropName::DragSource),
-            Some("firefox"),
-            "the tile offers its app id as the drag payload"
-        );
-        assert!(
-            tile.props.get(PropName::DropAccept).is_some(),
-            "the tile accepts drops"
-        );
+    /// The tiles `a` to `f` in one group, which are two rows, and `x` and `y` in another.
+    fn two_groups() -> LauncherModel {
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        let ids = ["a", "b", "c", "d", "e", "f", "x", "y"];
+        m.index = DesktopIndex::from_entries(ids.map(|id| entry(id, id)).to_vec());
+        let own = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        m.tiles.ingest("One", &own(&ids[..6]), 1);
+        m.tiles.ingest("Two", &own(&ids[6..]), 1);
+        m
     }
 
-    #[test]
-    fn dropping_a_tile_reorders_the_tile_store() {
-        let (mut m, _) = seeded();
-        m.tiles
-            .ingest("Web", &["firefox".to_string(), "music".to_string()], 2);
-        let _ = update(
-            &mut m,
-            LauncherMsg::ReorderTile {
-                source: "music".into(),
-                target: "firefox".into(),
-            },
-        );
-        assert_eq!(
-            m.tiles.groups()[0].ids,
-            vec!["music".to_string(), "firefox".to_string()]
-        );
+    /// The tiles of each group.
+    fn order(m: &LauncherModel) -> Vec<String> {
+        m.tiles.groups().iter().map(|g| g.ids.concat()).collect()
     }
 
+    /// Have what the node `id` says to `event` done.
+    fn say(
+        m: &mut LauncherModel,
+        id: &str,
+        event: impl FnOnce(&icedtea_ui::view::Handlers<LauncherMsg>) -> Option<LauncherMsg>,
+    ) {
+        let msg = event(&by_id(&view(m), id).expect("it is shown").handlers);
+        let _ = update(m, msg.expect("it has a handler"));
+    }
+
+    /// Drag the tile of `source` to `at` in the grid of `group`.
+    fn drag(m: &mut LauncherModel, source: &str, group: &str, at: (f64, f64)) {
+        use icedtea_ui::view::EventKind;
+        say(m, &format!("tile_{source}"), |on| {
+            on.fire_unit(EventKind::DragStart)
+        });
+        say(m, &format!("tile_grid_{group}"), |on| {
+            on.fire_pair(EventKind::DragMotion, at.0, at.1)
+        });
+    }
+
+    fn drop_on(m: &mut LauncherModel, group: &str) {
+        use icedtea_ui::view::EventKind;
+        say(m, &format!("tile_grid_{group}"), |on| {
+            on.fire_text(EventKind::Drop, "")
+        });
+    }
+
+    /// Each line that says where a tile will land.
+    fn marks(m: &LauncherModel) -> Vec<String> {
+        fn walk(v: &View<LauncherMsg>, out: &mut Vec<String>) {
+            if let Some(icedtea_ui::view::Prop::Classes(classes)) = v.props.get(PropName::Classes) {
+                let marks = classes
+                    .iter()
+                    .filter_map(|class| class.strip_prefix("drop-"));
+                let id = v.props.str(PropName::Id).unwrap_or_default();
+                out.extend(marks.map(|side| format!("{side} {id}")));
+            }
+            for child in &v.children {
+                walk(child, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&view(m), &mut out);
+        out
+    }
+
+    /// The half of the tile under the pointer decides, the line says so, and there is none where a
+    /// drop would change nothing.
+    // Mutation checks: in `TilePlace::at`, `is_after` without the half, or without `index > last`,
+    // or no `row`; in `TileDrag::target`, no `own`, or only one of its two places; in
+    // `TileStore::place`, `insert_at` not one less.
     #[test]
-    fn a_stale_tile_drop_is_a_no_op_and_never_panics() {
-        let (mut m, _) = seeded();
-        m.tiles
-            .ingest("Web", &["firefox".to_string(), "music".to_string()], 2);
-        let before = m.tiles.groups()[0].ids.clone();
-        let cmd = update(
+    fn a_tile_lands_beside_the_half_that_it_is_dropped_on() {
+        let (column, row) = (
+            f64::from(TILE_PX + TILE_GAP_PX),
+            f64::from(TILE_HEIGHT_PX + TILE_GAP_PX),
+        );
+        let (left, right) = (20.0, f64::from(TILE_PX) - 20.0);
+        let cases = [
+            ("b", "One", (left, 40.0), "before tile_a", "bacdef xy"),
+            // Its right neighbour, and its left one.
+            (
+                "b",
+                "One",
+                (2.0 * column + right, 40.0),
+                "after tile_c",
+                "acbdef xy",
+            ),
+            ("b", "One", (2.0 * column + left, 40.0), "", "abcdef xy"),
+            ("b", "One", (right, 40.0), "", "abcdef xy"),
+            // Itself.
+            ("b", "One", (column + left, 40.0), "", "abcdef xy"),
+            ("b", "One", (column + right, 40.0), "", "abcdef xy"),
+            // Between two.
+            (
+                "f",
+                "One",
+                (column - 5.0, 40.0),
+                "after tile_a",
+                "afbcde xy",
+            ),
+            (
+                "f",
+                "One",
+                (column - 3.0, 40.0),
+                "before tile_b",
+                "afbcde xy",
+            ),
+            // The end of a row, and beside it.
+            (
+                "a",
+                "One",
+                (3.0 * column + right, 40.0),
+                "after tile_d",
+                "bcdaef xy",
+            ),
+            (
+                "a",
+                "One",
+                (4.0 * column + 50.0, 40.0),
+                "after tile_d",
+                "bcdaef xy",
+            ),
+            // The second row, and the room after its last tile.
+            ("a", "One", (left, row + 40.0), "before tile_e", "bcdaef xy"),
+            (
+                "a",
+                "One",
+                (column + right, row + 40.0),
+                "after tile_f",
+                "bcdefa xy",
+            ),
+            (
+                "a",
+                "One",
+                (2.0 * column + left, row + 40.0),
+                "after tile_f",
+                "bcdefa xy",
+            ),
+            (
+                "f",
+                "One",
+                (3.0 * column + right, row + 40.0),
+                "",
+                "abcdef xy",
+            ),
+            // Another group.
+            (
+                "c",
+                "Two",
+                (column + left, 40.0),
+                "before tile_y",
+                "abdef xcy",
+            ),
+            (
+                "c",
+                "Two",
+                (column + right, 40.0),
+                "after tile_y",
+                "abdef xyc",
+            ),
+            (
+                "c",
+                "Two",
+                (3.0 * column + left, 40.0),
+                "after tile_y",
+                "abdef xyc",
+            ),
+            (
+                "y",
+                "One",
+                (3.0 * column + left, row + 40.0),
+                "after tile_f",
+                "abcdefy x",
+            ),
+        ];
+        for (source, group, at, mark, expected) in cases {
+            let mut m = two_groups();
+            let saves = Rc::new(Cell::new(0));
+            let count = Rc::clone(&saves);
+            m.opened.replace(Some(m.snapshot()));
+            m.on_persist = Some(Rc::new(move |_| count.set(count.get() + 1)));
+            drag(&mut m, source, group, at);
+            assert_eq!(marks(&m).join(", "), mark, "{source} to {group} {at:?}");
+            drop_on(&mut m, group);
+            assert_eq!(order(&m).join(" "), expected, "{source} to {group} {at:?}");
+            assert_eq!(
+                saves.get(),
+                usize::from(!mark.is_empty()),
+                "{source} {at:?}"
+            );
+            assert!(marks(&m).is_empty(), "the drag is over");
+        }
+    }
+
+    /// Tiles of two columns, of which a row has two.
+    #[test]
+    fn a_wide_tile_has_its_halves_too() {
+        for (x, expected) in [(100.0, "cab"), (160.0, "acb"), (600.0, "abc")] {
+            let mut m = two_groups();
+            m.tiles = TileStore::default();
+            let ids = ["a", "b", "c"].map(String::from);
+            m.tiles.ingest("One", &ids, 2);
+            let y = if x > 500.0 { 150.0 } else { 40.0 };
+            drag(&mut m, "c", "One", (x, y));
+            drop_on(&mut m, "One");
+            assert_eq!(order(&m), [expected], "{x}");
+        }
+    }
+
+    /// What is not shown keeps its place, and is no neighbour.
+    #[test]
+    fn a_tile_is_beside_those_that_are_shown() {
+        let mut m = two_groups();
+        // There is no such app now.
+        let ids = ["a", "gone", "b", "c"].map(String::from);
+        m.tiles.ingest("One", &ids, 1);
+        drag(
             &mut m,
-            LauncherMsg::ReorderTile {
-                source: "ghost".into(),
-                target: "firefox".into(),
-            },
+            "a",
+            "One",
+            (f64::from(TILE_PX + TILE_GAP_PX) + 20.0, 40.0),
         );
-        assert!(matches!(cmd, Cmd::None));
-        assert_eq!(
-            m.tiles.groups()[0].ids,
-            before,
-            "an unknown source changes nothing"
-        );
+        assert!(marks(&m).is_empty(), "it is there");
+        drop_on(&mut m, "One");
+        assert_eq!(order(&m)[0], "agonebc");
+        drag(&mut m, "a", "One", (f64::from(3 * TILE_PX), 40.0));
+        assert_eq!(marks(&m), ["after tile_c"]);
+        drop_on(&mut m, "One");
+        assert_eq!(order(&m)[0], "gonebca");
+    }
+
+    /// A drag that leaves the tiles, ends, or is of a tile that is gone since, moves none.
+    // Mutation checks: leave out `on_drag_leave`; have `TileDragEnded` do nothing, or `open`.
+    #[test]
+    fn a_drag_that_comes_to_nothing_leaves_no_line() {
+        use icedtea_ui::view::EventKind;
+        let start = |m: &mut LauncherModel| {
+            drag(m, "c", "Two", (20.0, 40.0));
+            assert_eq!(marks(m), ["before tile_x"]);
+        };
+        let mut m = two_groups();
+        start(&mut m);
+        say(&mut m, "tile_grid_Two", |on| {
+            on.fire_unit(EventKind::DragLeave)
+        });
+        assert!(marks(&m).is_empty(), "it left");
+        start(&mut m);
+        say(&mut m, "tile_c", |on| {
+            on.fire_bool(EventKind::DragEnd, false)
+        });
+        assert!(marks(&m).is_empty(), "it ended");
+        start(&mut m);
+        m.tiles.remove("c");
+        drop_on(&mut m, "Two");
+        assert_eq!(order(&m), ["abdef", "xy"]);
+        let mut m = two_groups();
+        start(&mut m);
+        m.dirs = Vec::new();
+        m.scanned = Some(fingerprint(&m.dirs));
+        m.open();
+        assert!(marks(&m).is_empty(), "the menu closed meanwhile");
     }
 
     #[test]
