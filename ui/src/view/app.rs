@@ -13,6 +13,7 @@ use crate::dnd::{DragOutcome, DragPayload, DragSession, DragTransition, SeatDrag
 use crate::icons::{IconEnv, IconTheme};
 use crate::layout::{Container, LayoutError, LayoutTree, Measure};
 use crate::paint::{ImageCache, PaintCx};
+use crate::scale::Scale;
 use crate::text::FontDatabase;
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Event, EventCx, Phase};
@@ -31,6 +32,8 @@ use crate::window::{InputEvent, SurfaceError, SurfaceTarget};
 mod comparison;
 mod frame;
 mod held;
+#[cfg(test)]
+mod sharp;
 mod tooltip;
 
 pub use frame::Painting;
@@ -453,7 +456,7 @@ pub enum ScriptStep<Msg> {
     Icons(Box<IconTheme>),
     /// The window has another size, and its output another scale.
     #[cfg(test)]
-    Output((u32, u32), u32),
+    Output((u32, u32), Scale),
     /// Time goes by, with no frame until the next step.
     #[cfg(test)]
     Later(Duration),
@@ -1588,8 +1591,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 #[cfg(test)]
                 ScriptStep::Output(to, scale) => {
                     size = to;
-                    icons.set_scale(scale);
-                    rt.touch_all();
+                    rt.set_scale(scale);
                 }
                 #[cfg(test)]
                 ScriptStep::Later(delta) => {
@@ -1696,6 +1698,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                             &mut icons,
                             &dyn_clock,
                         );
+                        rt.set_scale(rt.shown.scale());
                         if let Some(msg) = popup_msg(&self, PopupEvent::Opened(key)) {
                             rt.queue.push_back(msg);
                         }
@@ -1743,10 +1746,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 write_probe_report(path, &lines, &mut probe_reported, &mut probe_frame);
             }
 
+            let pixels = rt.shown.picture_size();
             let (mut tree, images) = rt.tree_and_images();
             tree.draw(&mut look, images, now, holds)?;
             let mut surface = match tree.picture().filter(|_| capture) {
-                Some(picture) => Some(frame::copy(picture, size)?),
+                Some(picture) => Some(frame::copy(picture, pixels)?),
                 None => None,
             };
             // Offscreen a popup is painted over the window the way the
@@ -1764,7 +1768,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             tooltip::update_offscreen(&mut rt, surface.as_mut(), size, &mut look)?;
 
             if let Some(surface) = &surface {
-                frames.frames.push(read_rgba(surface, size));
+                frames.frames.push(read_rgba(surface, pixels));
             }
             if rt.quit {
                 break;
@@ -3814,10 +3818,6 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         _ => rt.quit = true,
                     }
                 }
-                // HiDPI: the output scale is what icons rasterise at.
-                if let InputEvent::ScaleChanged(factor) = event {
-                    icons.set_scale(u32::try_from(*factor).unwrap_or(1));
-                }
                 if let Some(key) = tooltip::on_input(&mut rt, event, clock.now()) {
                     window.close_popup(key);
                 }
@@ -4013,7 +4013,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 rt.touch_all();
             }
             rt.touched |= window.is_dirty(None);
+            rt.shown.set_scale(window.exact_scale());
             for popup in &mut rt.popups {
+                let target = SurfaceTarget::Popup(popup.key);
+                popup.shown.set_scale(window.scale_of(target));
                 popup.touched |= window.is_dirty(Some(popup.key));
                 popup.size = window.popup_size(popup.key).unwrap_or(popup.size);
             }

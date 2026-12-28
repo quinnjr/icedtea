@@ -702,9 +702,8 @@ impl TextEditState {
                 width: content.width + 1.0,
                 ..content
             };
-            let op = skia_rs_safe::canvas::ClipOp::Intersect;
             canvas.save();
-            crate::paint::geometry::clip_rounded(canvas, shown, &[[0.0; 2]; 4], op);
+            crate::scale::clip_rect(canvas, &shown, true);
         }
         let origin = (content.x - self.scroll_offset, content.y);
         let selected = self.selection();
@@ -712,7 +711,7 @@ impl TextEditState {
         for rect in self.layout.selection_rects(selected) {
             let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
             let placed = crate::layout::Rect::new(x, y, rect.width, rect.height);
-            canvas.draw_rect(&placed.to_skia(), &selection_paint(style, cx));
+            crate::scale::draw_rect(canvas, &placed, &selection_paint(style, cx));
         }
         self.layout.draw(canvas, origin, style.color());
         self.paint_placeholder(canvas, &content, style, cx);
@@ -750,7 +749,7 @@ impl TextEditState {
         let caret = self.caret();
         let x = content.x - self.scroll_offset + caret.x;
         let placed = crate::layout::Rect::new(x, content.y + caret.y, 1.0, caret.height);
-        canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+        crate::scale::draw_rect(canvas, &placed, &crate::paint::fill_paint(style.color()));
     }
 
     /// Paint the placeholder at the content origin while the buffer and any

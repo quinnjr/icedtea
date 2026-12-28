@@ -71,13 +71,15 @@ fn paint_layer(
     if origin.is_empty() {
         return;
     }
-    let len_ctx = cx.base_length_ctx();
+    let len_ctx = cx.pixel_length_ctx();
+    let scale = crate::scale::painting();
     let intrinsic = match &layer.image {
         Image::Url(url) => {
             let Some(size) = cx
                 .images
                 .get(url)
                 .map(|img| (img.width() as f32, img.height() as f32))
+                .map(|(width, height)| (width * scale.factor(), height * scale.factor()))
             else {
                 // Recorded unresolved: paints nothing, already logged once.
                 return;
@@ -86,7 +88,7 @@ fn paint_layer(
         }
         _ => None,
     };
-    let tile = layer_tile(layer, origin, intrinsic, &len_ctx);
+    let tile = layer_tile(layer, origin, intrinsic, &len_ctx).on_pixels(scale);
     if tile.rect.is_empty() {
         return;
     }
@@ -166,7 +168,7 @@ fn paint_tiles(
             paint.set_blend_mode(blend);
             if let Some(image) = cx.images.get(url) {
                 for rect in rects {
-                    canvas.draw_image_rect(image, None, &rect.to_skia(), Some(&paint));
+                    crate::paint::picture::draw_part(canvas, image, None, *rect, Some(&paint));
                 }
             }
         }
@@ -177,7 +179,7 @@ fn paint_tiles(
             // property, threaded in as `current` (contract §6).
             let palette = crate::icons::Palette::for_color(current);
             for rect in rects {
-                crate::paint::icon::paint_icon_image(canvas, icon, *rect, &palette, cx);
+                crate::paint::icon::paint_icon_in_pixels(canvas, icon, *rect, &palette, cx);
             }
         }
         // `cross-fade()` is stored by the registry and still paints nothing.
@@ -326,7 +328,7 @@ pub fn paint_gradient(
     // box has a 20px line, so the 2px band is 0.10 of it and was read as
     // 0.05. Only the *percentage basis* moves; `em`/`rem`/`ex` inside a stop
     // position still resolve against the same environment.
-    let base_ctx = cx.base_length_ctx();
+    let base_ctx = cx.pixel_length_ctx();
     let len_ctx = &base_ctx;
     let line_length = gradient.line_length_for_box(origin.width, origin.height, len_ctx);
     let color_ctx = cx.color_ctx(current);
@@ -434,6 +436,23 @@ pub struct Tile {
     pub step_x: f32,
     /// Vertical distance between copies.
     pub step_y: f32,
+}
+
+impl Tile {
+    /// The same in whole pixels, so that no copy has a seam to the next: at any scale but 1,
+    /// where it is as the theme has it.
+    fn on_pixels(self, scale: crate::scale::Scale) -> Tile {
+        if scale.is_one() || self.rect.is_empty() {
+            return self;
+        }
+        let side = |length: f32| length.round().max(1.0);
+        let (width, height) = (side(self.rect.width), side(self.rect.height));
+        Tile {
+            rect: Rect::new(self.rect.x.round(), self.rect.y.round(), width, height),
+            step_x: width,
+            step_y: height,
+        }
+    }
 }
 
 /// Size and place one layer's image inside `origin`.
@@ -1295,6 +1314,7 @@ mod tests {
             ex_ratio: 0.5,
             dpi: 96.0,
             percent_basis: None,
+            scale: 1.0,
         };
         // 40x20 box, centred: fx = 20, fy = 10 -> rx = 28.28, ry = 14.14.
         let along_x = gradient_t(&gradient, 40.0, 20.0, 20.0 + 28.284_27, 10.0, &ctx);

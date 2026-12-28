@@ -321,6 +321,7 @@ mod tests {
             ex_ratio: 0.5,
             dpi: 96.0,
             percent_basis: None,
+            scale: 1.0,
         }
     }
 

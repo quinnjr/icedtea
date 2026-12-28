@@ -535,7 +535,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogC {
             if !Self::cell_is_painted(content, rect) {
                 continue;
             }
-            canvas.draw_rect(&rect.to_skia(), &crate::paint::fill_paint(colour));
+            crate::scale::draw_rect(canvas, &rect, &crate::paint::fill_paint(colour));
             painted = true;
         }
         painted

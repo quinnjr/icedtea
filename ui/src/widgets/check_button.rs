@@ -284,11 +284,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
                 a: colour.a * 0.15,
                 ..colour
             };
-            canvas.draw_rect(&indicator.to_skia(), &crate::paint::fill_paint(fill));
-            let mut border = crate::paint::fill_paint(style.border_colors()[0]);
-            border.set_style(skia_rs_safe::paint::Style::Stroke);
-            border.set_stroke_width(1.0);
-            canvas.draw_rect(&indicator.to_skia(), &border);
+            crate::scale::draw_rect(canvas, &indicator, &crate::paint::fill_paint(fill));
+            let border = crate::paint::fill_paint(style.border_colors()[0]);
+            crate::scale::stroke_rect(canvas, &indicator, 1.0, border);
             return true;
         }
         // The indicator's own allocation is the `check` node's, and the glyph

@@ -8,6 +8,7 @@ pub mod effects;
 pub mod geometry;
 pub mod icon;
 pub mod outline;
+pub(crate) mod picture;
 pub mod shadow;
 pub mod text;
 
@@ -29,6 +30,7 @@ use crate::css::value::{
 };
 use crate::icons::IconTheme;
 use crate::layout::Allocation;
+use crate::scale::{Scale, in_pixels};
 use crate::text::{FontDatabase, ShapedText};
 
 pub use crate::css::computed::BackgroundLayer;
@@ -81,6 +83,15 @@ impl PaintCx<'_> {
     #[must_use]
     pub fn base_length_ctx(&self) -> LengthCtx {
         self.env.base_length_ctx()
+    }
+
+    /// [`Self::base_length_ctx`] for what is painted in the pixels of the buffer.
+    #[must_use]
+    pub(crate) fn pixel_length_ctx(&self) -> LengthCtx {
+        LengthCtx {
+            scale: crate::scale::painting().factor(),
+            ..self.base_length_ctx()
+        }
     }
 }
 
@@ -320,8 +331,44 @@ pub fn paint_node_with_children<'cx>(
     };
 
     let save = effects::begin_effects(canvas, style, alloc, &cx.base_length_ctx());
-    let len_ctx = cx.base_length_ctx();
+    in_pixels(canvas, |canvas, scale| {
+        paint_boxes(canvas, node, style, alloc, scale, cx);
+    });
+
+    // `-gtk-icon-source` is the node's own glyph, drawn over its box and
+    // under its children -- the one place `node` is read at paint time, and
+    // what makes `check`, `radio`, `arrow` and `expander` subnodes draw
+    // anything at all.
+    icon::paint_icon_source(canvas, node, alloc.content_box, style, cx);
+
+    if let Some(shaped) = cx.text {
+        text::paint_text(
+            canvas,
+            shaped,
+            alloc.content_box,
+            style,
+            &cx.base_length_ctx(),
+        );
+    }
+
+    children(canvas, cx);
+
+    effects::end_effects(canvas, save);
+}
+
+/// Paint what a node has around its content, `alloc`, with `canvas` in pixels of the buffer.
+fn paint_boxes(
+    canvas: &mut Canvas<'_>,
+    node: &Node,
+    style: &ComputedStyle,
+    alloc: &Allocation,
+    scale: Scale,
+    cx: &mut PaintCx<'_>,
+) {
+    let len_ctx = cx.pixel_length_ctx();
     let radii = style.border_radii(alloc.border_box.width, alloc.border_box.height);
+    let radii = scale.radii(radii);
+    let alloc = &scale.allocation(alloc);
     let current = style.color();
     let shadows = style.box_shadows();
 
@@ -368,7 +415,7 @@ pub fn paint_node_with_children<'cx>(
         border::paint_borders(
             canvas,
             alloc,
-            style.border_widths(),
+            style.border_widths().map(|width| scale.thickness(width)),
             style.border_colors(),
             style.border_styles(),
             &radii,
@@ -384,26 +431,12 @@ pub fn paint_node_with_children<'cx>(
     outline::paint_outline(
         canvas,
         alloc,
-        outline_width,
-        outline_offset,
+        scale.thickness(outline_width),
+        scale.thickness(outline_offset),
         outline::outline_on(node, style, outline_offset, outline_color),
         outline_style,
         &radii,
     );
-
-    // `-gtk-icon-source` is the node's own glyph, drawn over its box and
-    // under its children -- the one place `node` is read at paint time, and
-    // what makes `check`, `radio`, `arrow` and `expander` subnodes draw
-    // anything at all.
-    icon::paint_icon_source(canvas, node, alloc.content_box, style, cx);
-
-    if let Some(shaped) = cx.text {
-        text::paint_text(canvas, shaped, alloc.content_box, style, &len_ctx);
-    }
-
-    children(canvas, cx);
-
-    effects::end_effects(canvas, save);
 }
 
 #[cfg(test)]

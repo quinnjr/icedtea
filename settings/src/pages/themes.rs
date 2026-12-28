@@ -247,7 +247,7 @@ fn gtk_picture(colours: Colours) -> View<Msg> {
     w::drawing_area(move |canvas, rect, _cx| {
         for ((x, y, width, height), colour) in parts {
             let part = Rect::new(rect.x + x, rect.y + y, width, height);
-            canvas.draw_rect(&part.to_skia(), &paint(colour));
+            icedtea_ui::scale::draw_rect(canvas, &part, &paint(colour));
         }
     })
     .content_width(width)

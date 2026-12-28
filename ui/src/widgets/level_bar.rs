@@ -274,7 +274,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LevelBarC {
             let rect = crate::layout::Rect::new(x, content.y, block_width, content.height);
             if !rect.is_empty() {
                 let color = if is_filled { filled_color } else { empty_color };
-                canvas.draw_rect(&rect.to_skia(), &crate::paint::fill_paint(color));
+                crate::scale::draw_rect(canvas, &rect, &crate::paint::fill_paint(color));
                 painted = true;
             }
             x += block_width + gap;

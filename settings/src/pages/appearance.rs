@@ -113,10 +113,10 @@ const SWATCH_H: i32 = 22;
 pub fn swatch(rgba: Rgba) -> View<Msg> {
     w::drawing_area(move |canvas, rect, cx| {
         let edge = crate::pages::displays::canvas::colour(cx, "control_border");
-        canvas.draw_rect(&rect.to_skia(), &fill_paint(edge));
+        icedtea_ui::scale::draw_rect(canvas, &rect, &fill_paint(edge));
         let (w, h) = (rect.width - 2.0, rect.height - 2.0);
         let inner = Rect::new(rect.x + 1.0, rect.y + 1.0, w, h);
-        canvas.draw_rect(&inner.to_skia(), &fill_paint(rgba));
+        icedtea_ui::scale::draw_rect(canvas, &inner, &fill_paint(rgba));
     })
     .content_width(SWATCH_W)
     .content_height(SWATCH_H)
@@ -261,7 +261,7 @@ fn preview(scheme: ColorScheme, accent: Rgba) -> View<Msg> {
     w::drawing_area(move |canvas, rect, _cx| {
         for ((x, y, width, height), colour) in parts {
             let part = Rect::new(rect.x + x, rect.y + y, width, height);
-            canvas.draw_rect(&part.to_skia(), &fill_paint(colour));
+            icedtea_ui::scale::draw_rect(canvas, &part, &fill_paint(colour));
         }
     })
     .content_width(width)

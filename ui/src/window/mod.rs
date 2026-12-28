@@ -11,6 +11,7 @@ pub mod keyboard;
 pub mod layer;
 pub mod pointer;
 pub mod popup;
+mod scaling;
 pub mod selection;
 pub mod toplevel;
 
@@ -53,11 +54,13 @@ use crate::css::cascade::CompiledSheet;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::{Node, PseudoStates};
 use crate::damage::Damage;
+use crate::scale::Scale;
 use crate::shm::{BufferPool, BufferSlot};
 use crate::text::FontDatabase;
 use keyboard::{KeyEvent, Keymap};
 use pointer::{CursorShape, Scroll, ScrollSource};
 use popup::{Popup, PopupAnchorPoint, PopupKey, PopupWindow, Positioner};
+use scaling::{Output, Scales, Scaling};
 use selection::{Clipboard, ClipboardShared};
 
 /// A node's identity, as a key for per-frame caches.
@@ -409,19 +412,20 @@ pub fn may_attach(phase: MapPhase) -> bool {
 /// once after `Window::open`'s first configure and again from every
 /// `Window::pump` that saw a `Configure` or `ScaleChanged` event.
 fn sync_surface_from_state(surface: &mut Surface, state: &WindowState) {
+    let scale = state.whole_scale();
     match surface {
         Surface::Toplevel(t) => {
             if let Some(size) = state.configured {
                 t.size = size;
             }
             t.states = state.states;
-            t.scale = state.scale;
+            t.scale = scale;
         }
         Surface::Layer(l) => {
             if let Some(size) = state.configured {
                 l.size = size;
             }
-            l.scale = state.scale;
+            l.scale = scale;
         }
         // A popup's geometry never comes from `WindowState::configured` --
         // `xdg_popup.configure` carries its own position and size, which
@@ -470,6 +474,7 @@ impl Surface {
         }
     }
 
+    /// The next whole one of the scale that it is drawn at.
     #[must_use]
     pub fn scale(&self) -> i32 {
         match self {
@@ -566,8 +571,13 @@ impl Surface {
     ///
     /// [`SurfaceError::Shm`] if no buffer is free and the pool cannot grow, or
     /// if the upload fails.
-    pub(crate) fn commit_buffer(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "what the window has, piece by piece"
+    )]
+    fn commit_buffer(
         &mut self,
+        (scaling, scales): (&mut Scaling, &Scales),
         skia: &mut skia_rs_safe::canvas::Surface,
         damage: &Damage,
         buffers: &mut BufferPool,
@@ -575,7 +585,17 @@ impl Surface {
         qh: &QueueHandle<WindowState>,
     ) -> Result<bool, SurfaceError> {
         let target = self.target();
-        commit_buffer_to(self.wl_surface(), target, skia, damage, buffers, shm, qh)
+        let (size, scale) = (self.size(), scales.of(target));
+        commit_buffer_to(
+            |surface| scaling.apply(surface, scales, size, scale, qh),
+            self.wl_surface(),
+            target,
+            skia,
+            damage,
+            buffers,
+            shm,
+            qh,
+        )
     }
 }
 
@@ -585,6 +605,25 @@ fn damage_buffer(surface: &wl_surface::WlSurface, damage: &Damage, size: (i32, i
     for part in damage.parts(size) {
         surface.damage_buffer(part.left, part.top, part.width(), part.height());
     }
+}
+
+/// The size of the buffer for a surface of `size`.
+fn buffer_size(size: (u32, u32), scale: Scale) -> (i32, i32) {
+    let (width, height) = scale.buffer_size(size);
+    let side = |side: u32| i32::try_from(side).unwrap_or(i32::MAX);
+    (side(width), side(height))
+}
+
+/// The buffers of a surface, and the picture that is copied to them.
+fn backing(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<WindowState>,
+    (width, height): (i32, i32),
+) -> Result<(BufferPool, skia_rs_safe::canvas::Surface), SurfaceError> {
+    let buffers = BufferPool::new(shm, qh, width, height).map_err(SurfaceError::Shm)?;
+    let skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(width, height)
+        .ok_or(SurfaceError::Render("the raster surface to paint into"))?;
+    Ok((buffers, skia))
 }
 
 /// Upload, attach, damage and commit onto `wl_surface`, requesting a frame
@@ -600,7 +639,12 @@ fn damage_buffer(surface: &wl_surface::WlSurface, damage: &Damage, size: (i32, i
 ///
 /// [`SurfaceError::Shm`] if no buffer is free and the pool cannot grow, or if
 /// the upload fails.
-pub(crate) fn commit_buffer_to(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what the window has, piece by piece"
+)]
+fn commit_buffer_to(
+    say_scale: impl FnOnce(&wl_surface::WlSurface),
     wl_surface: &wl_surface::WlSurface,
     target: SurfaceTarget,
     skia: &mut skia_rs_safe::canvas::Surface,
@@ -621,6 +665,7 @@ pub(crate) fn commit_buffer_to(
         .map_err(SurfaceError::Shm)?;
     wl_surface.attach(Some(buffers.wl_buffer(index)), 0, 0);
     damage_buffer(wl_surface, damage, buffers.size());
+    say_scale(wl_surface);
     // The frame request is double-buffered like the attach, so it is only
     // sent on the path that actually commits: a deferred frame (above) must
     // not leave a request queued that the *next* commit would then apply
@@ -715,6 +760,8 @@ pub enum InputEvent {
         size: (u32, u32),
         states: SurfaceStates,
     },
+    /// The window, or a popup of it, has another scale. This is the next whole one of the
+    /// window's.
     ScaleChanged(i32),
     /// The compositor is ready for the next frame of `target`.
     Frame {
@@ -847,14 +894,8 @@ pub(crate) struct WindowState {
     /// floor produces from a `Some((0, 0))`.
     default_size: (u32, u32),
     states: SurfaceStates,
-    /// The output scale the compositor last announced through
-    /// `wl_surface.preferred_buffer_scale`.
-    ///
-    /// Read by [`sync_surface_from_state`] (so every role's `scale()` agrees
-    /// with it) and by [`Window::open`], which seeds the icon theme's
-    /// rasterisation scale from it; later changes arrive as
-    /// [`InputEvent::ScaleChanged`] and go through [`Window::pump`].
-    scale: i32,
+    /// What the scale of each surface is. Changes arrive as [`InputEvent::ScaleChanged`].
+    scales: Scales,
     closed: bool,
     /// Something the caller must repaint for happened that is no
     /// [`InputEvent`]: a popup was configured, or the buffer a deferred paint
@@ -913,7 +954,7 @@ impl WindowState {
             configured: None,
             default_size: (1, 1),
             states: SurfaceStates::empty(),
-            scale: 1,
+            scales: Scales::default(),
             closed: false,
             repaint_due: false,
             starved: false,
@@ -928,6 +969,11 @@ impl WindowState {
     #[cfg(test)]
     fn new_for_test() -> Self {
         Self::new()
+    }
+
+    /// The next whole one of the window's scale.
+    fn whole_scale(&self) -> i32 {
+        i32::try_from(self.scales.of(SurfaceTarget::Window).ceil()).unwrap_or(1)
     }
 
     /// Record that the compositor closed the surface. Idempotent: a `Closed`
@@ -1323,6 +1369,8 @@ pub struct Window {
     /// `Window::render` reallocates the buffer pool through this on a resize.
     qh: QueueHandle<WindowState>,
     state: WindowState,
+    /// Before the surface, as it goes before that.
+    scaling: Scaling,
     surface: Surface,
     /// `Window::render` reallocates the buffer pool through this on a resize.
     shm: wl_shm::WlShm,
@@ -1448,9 +1496,11 @@ impl Window {
         queue
             .roundtrip(&mut state)
             .map_err(SurfaceError::Dispatch)?;
+        state.scales.ask_outputs(&qh);
         queue
             .roundtrip(&mut state)
             .map_err(SurfaceError::Dispatch)?;
+        state.scales.guess();
 
         let compositor = state
             .compositor
@@ -1461,6 +1511,7 @@ impl Window {
             .clone()
             .ok_or(SurfaceError::MissingGlobal("wl_shm"))?;
         let wl_surface = compositor.create_surface(&qh, SurfaceTarget::Window);
+        let scaling = state.scales.listen(&wl_surface, SurfaceTarget::Window, &qh);
         state
             .surface_targets
             .push((wl_surface.id(), SurfaceTarget::Window));
@@ -1537,22 +1588,14 @@ impl Window {
             &Watches::default(),
             |state| state.configured.is_some(),
         )?;
-        let (width, height) = state.configured.map_or((width, height), |(w, h)| {
-            (
-                i32::try_from(w.max(1)).unwrap_or(width),
-                i32::try_from(h.max(1)).unwrap_or(height),
-            )
-        });
         sync_surface_from_state(&mut surface, &state);
 
-        let buffers = BufferPool::new(&shm, &qh, width, height).map_err(SurfaceError::Shm)?;
-        let skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(width, height)
-            .ok_or(SurfaceError::Render("the raster surface to paint into"))?;
+        let scale = state.scales.of(SurfaceTarget::Window);
+        let (buffers, skia) = backing(&shm, &qh, buffer_size(surface.size(), scale))?;
         let root = Node::with_classes("window", &["background"]);
-        // The user's real icon theme, at whatever output scale the first
-        // `wl_surface.preferred_buffer_scale` already reported.
+        // The user's real icon theme.
         let mut icons = crate::icons::IconTheme::from_env();
-        icons.set_scale(u32::try_from(state.scale).unwrap_or(1));
+        icons.set_exact_scale(scale.as_120ths());
         let mut watches = Watches::default();
         let icon_news = match crate::view::Inbox::new() {
             Ok((inbox, _)) => inbox.watch_fd().ok().map(|fd| {
@@ -1570,6 +1613,7 @@ impl Window {
             queue,
             qh,
             state,
+            scaling,
             surface,
             shm,
             buffers,
@@ -1661,13 +1705,14 @@ impl Window {
                     sync_surface_from_state(&mut self.surface, &self.state);
                     self.dirty = true;
                 }
-                InputEvent::ScaleChanged(factor) => {
+                InputEvent::ScaleChanged(_) => {
                     sync_surface_from_state(&mut self.surface, &self.state);
                     // HiDPI icons: the rasterisation scale is the output
                     // scale (contract §10 P7-D42 / deviation 3). Without
                     // this the theme stays at 1 forever and a 2x display
                     // gets 16 px icons stretched to 32.
-                    self.icons.set_scale(u32::try_from(*factor).unwrap_or(1));
+                    self.icons
+                        .set_exact_scale(self.state.scales.of(SurfaceTarget::Window).as_120ths());
                     self.dirty = true;
                     for popup in &mut self.popups {
                         popup.dirty = true;
@@ -1802,7 +1847,7 @@ impl Window {
     /// one in here. `App::run` does exactly this so the window and the
     /// reactive loop resolve icons through the same theme.
     pub fn set_icon_theme(&mut self, mut icons: crate::icons::IconTheme) {
-        icons.set_scale(u32::try_from(self.state.scale).unwrap_or(1));
+        icons.set_exact_scale(self.exact_scale().as_120ths());
         tell_of_icons(&mut icons, self.icon_news.as_ref());
         self.icons = icons;
         self.dirty = true;
@@ -1920,10 +1965,20 @@ impl Window {
         self.surface.size()
     }
 
-    /// The whole scale that the main surface is drawn at.
+    /// The next whole one of the scale that the main surface is drawn at.
     #[must_use]
     pub fn scale(&self) -> i32 {
         self.surface.scale()
+    }
+
+    /// The scale that the main surface is drawn at.
+    #[must_use]
+    pub fn exact_scale(&self) -> Scale {
+        self.scale_of(SurfaceTarget::Window)
+    }
+
+    pub(crate) fn scale_of(&self, target: SurfaceTarget) -> Scale {
+        self.state.scales.of(target)
     }
 
     /// Have [`crate::view::App::run`] ask `may_show` right before the window comes on screen, once
@@ -2156,6 +2211,7 @@ impl Window {
             width: taffy::AvailableSpace::Definite(width as f32),
             height: taffy::AvailableSpace::Definite(height as f32),
         };
+        let scale = self.exact_scale();
         let mut measure = TextMeasure {
             texts: &self.texts,
             fonts: &mut self.fonts,
@@ -2175,7 +2231,9 @@ impl Window {
         self.skia
             .canvas()
             .clear(skia_rs_safe::core::Color::TRANSPARENT);
+        self.icons.set_exact_scale(scale.as_120ths());
         paint_tree(
+            scale,
             &mut self.skia,
             &self.root,
             &self.layout,
@@ -2189,6 +2247,7 @@ impl Window {
             &self.texts,
         );
         if !self.surface.commit_buffer(
+            (&mut self.scaling, &self.state.scales),
             &mut self.skia,
             &Damage::All,
             &mut self.buffers,
@@ -2285,6 +2344,10 @@ impl Window {
         let target = self.surface.target();
         wl_surface.attach(Some(self.buffers.wl_buffer(index)), 0, 0);
         damage_buffer(&wl_surface, damage, self.buffers.size());
+        let (size, scale) = (self.surface.size(), self.exact_scale());
+        let scales = &self.state.scales;
+        self.scaling
+            .apply(&wl_surface, scales, size, scale, &self.qh);
         wl_surface.frame(&self.qh, target);
         wl_surface.commit();
         self.commits.fetch_add(1, Ordering::Relaxed);
@@ -2396,22 +2459,15 @@ impl Window {
     }
 
     /// Reallocate the buffer pool and the raster surface after a configure
-    /// changed the size.
+    /// changed the size, or the compositor the scale.
     fn resize_backing(&mut self) -> Result<bool, SurfaceError> {
-        let (width, height) = self.surface.size();
-        let (want_w, want_h) = (
-            i32::try_from(width.max(1)).unwrap_or(i32::MAX),
-            i32::try_from(height.max(1)).unwrap_or(i32::MAX),
-        );
-        if self.buffers.size() == (want_w, want_h) {
+        let wanted = buffer_size(self.surface.size(), self.exact_scale());
+        if self.buffers.size() == wanted {
             return Ok(false);
         }
         // A fresh pool, not a resized one: the compositor may still hold the
         // old buffers, and a `wl_shm_pool` cannot shrink.
-        self.buffers =
-            BufferPool::new(&self.shm, &self.qh, want_w, want_h).map_err(SurfaceError::Shm)?;
-        self.skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(want_w, want_h)
-            .ok_or(SurfaceError::Render("the raster surface to paint into"))?;
+        (self.buffers, self.skia) = backing(&self.shm, &self.qh, wanted)?;
         Ok(true)
     }
 
@@ -2475,13 +2531,17 @@ impl Window {
         self.next_popup_key += 1;
 
         let xdg_positioner = wm_base.create_positioner(&self.qh, ());
-        positioner.apply(&xdg_positioner);
+        let target = SurfaceTarget::Popup(key);
+        let scale = self.scale_of(target);
+        let size = scale.whole_size(positioner.size);
+        Positioner { size, ..positioner }.apply(&xdg_positioner);
         let wl_surface = self
             .state
             .compositor
             .clone()
             .ok_or(SurfaceError::MissingGlobal("wl_compositor"))?
             .create_surface(&self.qh, SurfaceTarget::Popup(key));
+        let scaling = self.state.scales.listen(&wl_surface, target, &self.qh);
         let xdg_surface = wm_base.get_xdg_surface(&wl_surface, &self.qh, SurfaceTarget::Popup(key));
         // The parent is the topmost popup if there is one: a nested menu
         // hangs off its opener, not off the window. A layer surface has no
@@ -2511,8 +2571,8 @@ impl Window {
             xdg_surface,
             xdg_popup,
             position: (0, 0),
-            size: positioner.size,
-            scale: 1,
+            size,
+            scale: self.state.whole_scale(),
             // A shared handle on the window's one cursor-shape device, so a
             // popup can answer `Surface::set_cursor_shape` from `self`. Only
             // the window's own role destroys it -- see `Popup::cursor`.
@@ -2541,20 +2601,18 @@ impl Window {
             .surface_targets
             .push((wl_surface.id(), SurfaceTarget::Popup(key)));
 
-        let (w, h) = (
-            i32::try_from(positioner.size.0).unwrap_or(1).max(1),
-            i32::try_from(positioner.size.1).unwrap_or(1).max(1),
-        );
+        let wanted = buffer_size(size, scale);
+        let (buffers, skia) = backing(&self.shm, &self.qh, wanted)?;
         self.popups.push(PopupWindow {
             key,
+            scaling,
             surface: Surface::Popup(popup),
             root: tooltip.unwrap_or_else(|| Node::with_classes("popup", &["background"])),
             layout: crate::layout::LayoutTree::new(),
             styles: StyleMap::new(),
             anim: AnimationState::new(),
-            buffers: BufferPool::new(&self.shm, &self.qh, w, h).map_err(SurfaceError::Shm)?,
-            skia: skia_rs_safe::canvas::Surface::new_raster_n32_premul(w, h)
-                .ok_or(SurfaceError::Render("the popup's raster surface"))?,
+            buffers,
+            skia,
             dirty: true,
             positioner,
         });
@@ -2574,6 +2632,7 @@ impl Window {
             let removed = self.popups.pop().expect("the index is in range");
             let id = removed.surface.wl_surface().id();
             self.state.surface_targets.retain(|(got, _)| *got != id);
+            self.state.scales.forget(SurfaceTarget::Popup(removed.key));
             self.state
                 .pending_ack
                 .retain(|(t, _)| *t != SurfaceTarget::Popup(removed.key));
@@ -2680,7 +2739,8 @@ impl Window {
             return Ok(());
         };
         let positioner = wm_base.create_positioner(&self.qh, ());
-        wanted.apply(&positioner);
+        let size = self.scale_of(SurfaceTarget::Popup(key)).whole_size(size);
+        Positioner { size, ..wanted }.apply(&positioner);
         role.reposition(&positioner, 0);
         positioner.destroy();
         self.conn.flush().map_err(socket_error)
@@ -2750,20 +2810,15 @@ impl Window {
         let Some(popup) = self.popups.iter_mut().find(|p| p.key == key) else {
             return Ok(false);
         };
-        let (width, height) = popup.surface.size();
-        let (w, h) = (
-            i32::try_from(width).unwrap_or(1).max(1),
-            i32::try_from(height).unwrap_or(1).max(1),
-        );
-        if popup.buffers.size() != (w, h) {
-            popup.buffers =
-                BufferPool::new(&self.shm, &self.qh, w, h).map_err(SurfaceError::Shm)?;
-            popup.skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(w, h)
-                .ok_or(SurfaceError::Render("the popup's raster surface"))?;
+        let scale = self.state.scales.of(SurfaceTarget::Popup(key));
+        let wanted = buffer_size(popup.surface.size(), scale);
+        if popup.buffers.size() != wanted {
+            (popup.buffers, popup.skia) = backing(&self.shm, &self.qh, wanted)?;
             damage = &Damage::All;
         }
         f(&mut popup.skia, damage);
         if !popup.surface.commit_buffer(
+            (&mut popup.scaling, &self.state.scales),
             &mut popup.skia,
             damage,
             &mut popup.buffers,
@@ -2855,16 +2910,11 @@ impl Window {
             if !should_paint(popup.dirty, popup.anim.is_active(now)) {
                 continue;
             }
-            let (width, height) = popup.surface.size();
-            let (w, h) = (
-                i32::try_from(width).unwrap_or(1).max(1),
-                i32::try_from(height).unwrap_or(1).max(1),
-            );
-            if popup.buffers.size() != (w, h) {
-                popup.buffers =
-                    BufferPool::new(&self.shm, &self.qh, w, h).map_err(SurfaceError::Shm)?;
-                popup.skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(w, h)
-                    .ok_or(SurfaceError::Render("the popup's raster surface"))?;
+            let (w, h) = popup.surface.size();
+            let scale = self.state.scales.of(SurfaceTarget::Popup(popup.key));
+            let wanted = buffer_size((w, h), scale);
+            if popup.buffers.size() != wanted {
+                (popup.buffers, popup.skia) = backing(&self.shm, &self.qh, wanted)?;
             }
             let available = taffy::Size {
                 width: taffy::AvailableSpace::Definite(w as f32),
@@ -2890,7 +2940,9 @@ impl Window {
                 .skia
                 .canvas()
                 .clear(skia_rs_safe::core::Color::TRANSPARENT);
+            self.icons.set_exact_scale(scale.as_120ths());
             paint_tree(
+                scale,
                 &mut popup.skia,
                 &popup.root,
                 &popup.layout,
@@ -2904,6 +2956,7 @@ impl Window {
                 &self.texts,
             );
             if !popup.surface.commit_buffer(
+                (&mut popup.scaling, &self.state.scales),
                 &mut popup.skia,
                 &Damage::All,
                 &mut popup.buffers,
@@ -3050,6 +3103,7 @@ impl crate::layout::Measure for TextMeasure<'_> {
 // function rather than growing a context struct for one caller.
 #[allow(clippy::too_many_arguments)]
 fn paint_tree(
+    scale: Scale,
     skia: &mut skia_rs_safe::canvas::Surface,
     root: &Node,
     layout: &crate::layout::LayoutTree,
@@ -3089,16 +3143,19 @@ fn paint_tree(
         text: None,
     };
     let mut canvas = skia.canvas();
-    paint_subtree(
-        &mut canvas,
-        root,
-        layout,
-        styles,
-        Some(overrides),
-        &mut cx,
-        0,
-        &shaped_texts,
-    );
+    crate::scale::with_painting(scale, || {
+        crate::scale::scale_canvas(&mut canvas);
+        paint_subtree(
+            &mut canvas,
+            root,
+            layout,
+            styles,
+            Some(overrides),
+            &mut cx,
+            0,
+            &shaped_texts,
+        );
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3198,6 +3255,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             // rectangle, commit, enter/leave, preedit/commit/delete, done)
             // is version 1. Version 2 only adds IME actions and language
             // reporting, which no entry-family widget needs.
+            // How fine an output is.
+            "wp_fractional_scale_manager_v1" => {
+                state.scales.fraction_manager = Some(registry.bind(name, 1, qh, ()));
+            }
+            "wp_viewporter" => state.scales.viewporter = Some(registry.bind(name, 1, qh, ())),
+            "zxdg_output_manager_v1" if !state.scales.is_guessed() => {
+                let manager = registry.bind(name, version.min(3), qh, ());
+                state.scales.output_manager = Some(manager);
+            }
+            "wl_output" if !state.scales.is_guessed() => {
+                let output = registry.bind(name, version.min(4), qh, name);
+                state.scales.outputs.push(Output::new(name, output));
+            }
             "zwp_text_input_manager_v3" => {
                 state.text_input_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 maybe_create_text_input(state, qh);
@@ -3437,16 +3507,14 @@ impl Dispatch<wl_surface::WlSurface, SurfaceTarget> for WindowState {
         state: &mut Self,
         _: &wl_surface::WlSurface,
         event: wl_surface::Event,
-        _: &SurfaceTarget,
+        target: &SurfaceTarget,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_surface::Event::PreferredBufferScale { factor } = event
             && factor > 0
-            && factor != state.scale
         {
-            state.scale = factor;
-            state.events.push(InputEvent::ScaleChanged(factor));
+            state.told_whole_scale(*target, factor);
         }
     }
 }

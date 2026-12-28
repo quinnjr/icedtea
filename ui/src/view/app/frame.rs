@@ -7,6 +7,7 @@ use super::*;
 use crate::css::computed::ComputedStyle;
 use crate::damage::{Damage, Lacks};
 use crate::layout::{Rect, is_viewport_chrome};
+use crate::scale::with_painting;
 use crate::shm::{Memory, POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS, Slot, SlotPool};
 use crate::view::render::{Restyled, drawn, has_effect, paint_tree_part, restyle_changed};
 use crate::window::node_addr;
@@ -60,6 +61,14 @@ pub(super) struct Look<'a> {
 }
 
 impl<Msg> Runtime<Msg> {
+    /// Have all of it painted at `scale`, without a window that has one for each surface.
+    pub(super) fn set_scale(&mut self, scale: Scale) {
+        self.shown.set_scale(scale);
+        for popup in &mut self.popups {
+            popup.shown.set_scale(scale);
+        }
+    }
+
     /// The window's tree.
     pub(super) fn tree(&mut self) -> Tree<'_, Msg> {
         self.tree_and_images().0
@@ -100,12 +109,15 @@ impl<Msg> PopupSurface<Msg> {
 #[derive(Default)]
 pub(super) struct Shown {
     version: (u64, u64, u64),
+    /// In pixels of its own, as it is laid out.
     size: (u32, u32),
+    /// How many pixels of the buffer there are to one of those.
+    scale: Scale,
     /// Where every node is, to tell whether a frame moved any.
     geometry: Vec<Option<crate::layout::Allocation>>,
     /// As [`FramePump::settle`] is for all of them.
     pub owed: bool,
-    /// What is another than on the picture.
+    /// What is another than on the picture, in pixels of that.
     pub damage: Damage,
     /// Something has moved by itself since then, and that is not in `damage` yet.
     pub moving_since: Option<Duration>,
@@ -155,6 +167,24 @@ fn buffer(size: (u32, u32)) -> Memory {
 }
 
 impl Shown {
+    /// Have it painted at `scale` from now on.
+    pub(super) fn set_scale(&mut self, scale: Scale) {
+        if self.scale != scale {
+            (self.scale, self.damage) = (scale, Damage::All);
+            // Where it was, in the pixels of the old picture.
+            self.moving = Damage::default();
+        }
+    }
+
+    pub(super) fn scale(&self) -> Scale {
+        self.scale
+    }
+
+    /// The size of its picture.
+    pub(super) fn picture_size(&self) -> (u32, u32) {
+        self.scale.buffer_size(self.size)
+    }
+
     /// Whether an image has come since all was painted, which may be on more than what has it now.
     pub(super) fn is_late(&self, images: &ImageCache) -> bool {
         self.images != images.late()
@@ -343,6 +373,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
     /// Where `node` is drawn, and was with the style `old`. That is anywhere if it is not painted
     /// as it is where it is, or something that it is in is not.
     fn drawn(&mut self, node: &Node, old: Option<&ComputedStyle>, look: &mut Look<'_>) -> Damage {
+        let scale = self.shown.scale;
         let mut clip: Option<Rect> = None;
         let mut at = Some(node.clone());
         let mut inner: Option<Node> = None;
@@ -355,6 +386,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             // The bars of a scroller are over what it clips.
             let is_clipped = inner.is_some_and(|inner| !is_viewport_chrome(&inner));
             if let Some(view) = self.layout.viewport_clip(&it).filter(|_| is_clipped) {
+                let view = scale.rect(view);
                 clip = Some(clip.map_or(view, |clip| clip.intersection(&view)));
             }
             // It is painted over all, whatever it is in.
@@ -380,9 +412,9 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         // One with another font is laid out again, and then everything is painted.
         let content = ink(self.instances, node, alloc.content_box, &style, look.fonts);
         for style in std::iter::once(&*style).chain(old) {
-            let rect = drawn(style, &alloc, content, &lengths);
+            let rect = drawn(style, &alloc, content, &lengths, scale);
             let rect = clip.map_or(rect, |clip| clip.intersection(&rect));
-            damage.add_rect(rect, self.shown.size);
+            damage.add_rect(rect, self.shown.picture_size());
         }
         damage
     }
@@ -405,7 +437,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
                 self.paint_over(look, images, now, surface, (0.0, 0.0));
             }
             Damage::Parts(parts) => {
-                let width = i32::try_from(self.shown.size.0.max(1)).unwrap_or(i32::MAX);
+                let width = i32::try_from(self.shown.picture_size().0).unwrap_or(i32::MAX);
                 for part in parts {
                     for y in part.top..part.bottom {
                         surface.pixels_mut()[part.row(y, width)].fill(0);
@@ -419,7 +451,8 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         }
     }
 
-    /// Paint it over what is on `surface`, with its top left corner at `origin`.
+    /// Paint it over what is on `surface`, with its top left corner at `origin`, which is not in
+    /// pixels of the picture but in its own.
     pub(super) fn paint_over(
         &mut self,
         look: &mut Look<'_>,
@@ -449,7 +482,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             text: None,
         };
         PAINTS.with(|n| n.set(n.get() + 1));
-        PIXELS.with(|n| n.set(n.get() + pixels(part, self.shown.size)));
+        PIXELS.with(|n| n.set(n.get() + pixels(part, self.shown.picture_size())));
         let mut painter = ControllerPainter {
             instances: &mut *self.instances,
         };
@@ -458,18 +491,24 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             let within = skia_rs_safe::canvas::ClipOp::Intersect;
             canvas.clip_rect(&part.to_skia(), within, false);
         }
-        paint_tree_part(
-            &mut canvas,
-            self.root,
-            self.styles,
-            self.layout,
-            self.anims,
-            now,
-            origin,
-            &mut cx,
-            &mut painter,
-            part,
-        );
+        let scale = self.shown.scale;
+        // Another surface may have had another.
+        cx.icons.set_exact_scale(scale.as_120ths());
+        with_painting(scale, || {
+            crate::scale::scale_canvas(&mut canvas);
+            paint_tree_part(
+                &mut canvas,
+                self.root,
+                self.styles,
+                self.layout,
+                self.anims,
+                now,
+                origin,
+                &mut cx,
+                &mut painter,
+                part,
+            )
+        });
     }
 
     /// Bring the picture that is kept without a window up to date, and check it if that is asked
@@ -481,7 +520,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         now: Duration,
         holds: bool,
     ) -> Result<(), AppError> {
-        let size = self.shown.size;
+        let size = self.shown.picture_size();
         let mut picture = match self.shown.picture.take() {
             Some(picture) if is_of(&picture, size) => picture,
             _ => {
@@ -601,7 +640,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         if !self.shown.damage.is_empty() {
             return Ok(());
         }
-        let mut want = new_picture(self.shown.size).expect("as large as the other");
+        let mut want = new_picture(self.shown.picture_size()).expect("as large as the other");
         self.paint(look, images, now, &mut want, &Damage::All);
         // This has found an image, and a frame with it is owed now.
         if self.shown.is_late(images) {
@@ -628,11 +667,14 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         let Some((first, (is, want))) = differ.first() else {
             return;
         };
-        let width = self.shown.size.0 as usize;
+        let width = self.shown.picture_size().0 as usize;
         let at = |index: usize| (index % width, index / width);
         let (x, y) = at(*first);
         #[allow(clippy::cast_precision_loss, reason = "a pixel of a surface")]
-        let point = (x as f32 + 0.5, y as f32 + 0.5);
+        let point = {
+            let scale = self.shown.scale.factor();
+            ((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale)
+        };
         let under: Vec<_> = self
             .root
             .descendants()

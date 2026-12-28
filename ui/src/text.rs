@@ -1659,8 +1659,9 @@ impl TextLayout {
             if origin.0.is_finite() { origin.0 } else { 0.0 },
             if origin.1.is_finite() { origin.1 } else { 0.0 },
         );
+        let scale = crate::scale::painting();
         for line in &self.lines {
-            let baseline = oy + line.top + line.baseline;
+            let baseline = scale.baseline(oy + line.top + line.baseline);
             for run in &line.runs {
                 let paint = crate::paint::fill_paint(run.color.unwrap_or(color));
                 let (x, size) = (ox + run.x, run.shaped.size_px);
@@ -1683,7 +1684,8 @@ impl TextLayout {
                 if run.underline && run.width > 0.0 {
                     let thick = (size / 14.0).round().max(1.0);
                     let y = (baseline + size * 0.1).round();
-                    canvas.draw_rect(&Rect::new(x, y, run.width, thick).to_skia(), &paint);
+                    let line = Rect::new(x, y, run.width, thick);
+                    crate::scale::draw_rect(canvas, &line, &paint);
                 }
             }
         }

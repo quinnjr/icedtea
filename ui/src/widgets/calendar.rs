@@ -476,12 +476,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
                     a: color.a * 0.3,
                     ..color
                 };
-                canvas.draw_rect(&cell.to_skia(), &fill_paint(tint));
+                crate::scale::draw_rect(canvas, &cell, &fill_paint(tint));
             }
             // Adwaita's `label.today { box-shadow: inset 0 -2px }`.
             if (self.marks >> day) & 1 == 1 {
                 let line = Rect::new(cell.x, cell.bottom() - 2.0, cell.width, 2.0);
-                canvas.draw_rect(&line.to_skia(), &fill_paint(color));
+                crate::scale::draw_rect(canvas, &line, &fill_paint(color));
             }
         }
         self.texts = Some(texts);

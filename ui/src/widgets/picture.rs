@@ -169,7 +169,7 @@ impl DecodedPicture {
     pub(super) fn draw(&self, canvas: &mut Canvas<'_>, rect: Rect) {
         let dest = contain(rect, self.width() as f32, self.height() as f32);
         if !dest.is_empty() {
-            canvas.draw_image_rect(&self.image, None, &dest.to_skia(), Some(&Paint::new()));
+            crate::paint::picture::draw(canvas, &self.image, dest, &Paint::new());
         }
     }
 }
@@ -400,10 +400,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
             return false;
         }
         // One that covers the box is larger than that is.
-        let op = skia_rs_safe::canvas::ClipOp::Intersect;
         canvas.save();
-        crate::paint::geometry::clip_rounded(canvas, alloc.content_box, &[[0.0; 2]; 4], op);
-        canvas.draw_image_rect(image, None, &dest.to_skia(), Some(&Paint::new()));
+        crate::scale::clip_rect(canvas, &alloc.content_box, true);
+        crate::paint::picture::draw(canvas, image, dest, &Paint::new());
         canvas.restore();
         true
     }

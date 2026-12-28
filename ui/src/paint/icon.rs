@@ -27,7 +27,8 @@ use crate::layout::Rect;
 
 use super::PaintCx;
 use super::effects::color_matrix_for;
-use super::shadow::blit_blurred;
+use super::shadow::{blit_blurred, whole_px};
+use crate::scale::{Scale, in_pixels};
 
 /// How deep `-gtk-scaled()`/`-gtk-recolor()` nesting may go.
 ///
@@ -129,11 +130,12 @@ fn resolve_inner(
     cx: &mut PaintCx<'_>,
     depth: u8,
 ) -> Option<Handle> {
+    let logical = size;
     if depth >= MAX_ICON_NESTING {
         tracing::debug!("icon reference nests deeper than the limit; nothing drawn");
         return None;
     }
-    let scale = cx.icons.scale();
+    let (size, scale) = asked(size, cx);
     match icon {
         IconRef::Theme { name } => {
             let symbolic = wants_symbolic(style, name);
@@ -152,10 +154,38 @@ fn resolve_inner(
             cx.icons.render_path(path, size, scale, true, &palette)
         }
         IconRef::Scaled { lo, hi } => {
-            let chosen = if scale >= 2 { hi } else { lo };
-            resolve_css_image(chosen, size, style, palette, cx, depth + 1)
+            let chosen = if cx.icons.scale() >= 2 { hi } else { lo };
+            resolve_css_image(chosen, logical, style, palette, cx, depth + 1)
         }
     }
+}
+
+/// The size and the scale to ask the theme for an icon by that is `size` on the surface: it knows
+/// whole scales only, and for any other is asked for one that has the pixels by itself.
+fn asked(size: u32, cx: &PaintCx<'_>) -> (u32, u32) {
+    let scale = crate::scale::painting();
+    match scale.as_whole() {
+        Some(_) => (size, cx.icons.scale()),
+        None => (icon_side(size as f32, scale) as u32, 1),
+    }
+}
+
+/// How many pixels an icon takes that is `size` on the surface.
+fn icon_side(size: f32, scale: Scale) -> f32 {
+    if scale.is_one() {
+        size
+    } else {
+        (size * scale.factor()).round().max(1.0)
+    }
+}
+
+/// `dst` in pixels: a square of as many as its icon is drawn with.
+fn icon_box_in_pixels(dst: SkRect, scale: Scale) -> SkRect {
+    if scale.is_one() {
+        return dst;
+    }
+    let side = icon_side(dst.width(), scale);
+    SkRect::from_xywh(scale.edge(dst.left), scale.edge(dst.top), side, side)
 }
 
 /// The `-gtk-scaled()` arms are whole `<image>`s, not `IconRef`s.
@@ -175,8 +205,8 @@ fn resolve_css_image(
         CssImage::Icon(icon) => resolve_inner(icon, size, style, palette, cx, depth),
         CssImage::Url(url) => {
             let path = cx.images.resolve_path(url);
-            cx.icons
-                .render_path(path, size, cx.icons.scale(), false, palette)
+            let (size, scale) = asked(size, cx);
+            cx.icons.render_path(path, size, scale, false, palette)
         }
         _ => None,
     }
@@ -224,12 +254,29 @@ pub fn paint_icon_image(
     palette: &Palette,
     cx: &mut PaintCx<'_>,
 ) {
+    in_pixels(canvas, |canvas, scale| {
+        paint_icon_in_pixels(canvas, icon, scale.rect(rect), palette, cx);
+    });
+}
+
+/// [`paint_icon_image`], with `canvas` and `rect` in pixels of the buffer.
+pub(crate) fn paint_icon_in_pixels(
+    canvas: &mut Canvas<'_>,
+    icon: &IconRef,
+    rect: Rect,
+    palette: &Palette,
+    cx: &mut PaintCx<'_>,
+) {
     let Some(dst) = icon_box(rect, MAX_ICON_PX) else {
         return;
     };
-    let size = dst.width().max(1.0) as u32;
+    let (size, scale) = match crate::scale::painting().as_whole() {
+        Some(1) => (dst.width(), cx.icons.scale()),
+        Some(whole) => (dst.width() / whole as f32, cx.icons.scale()),
+        None => (dst.width(), 1),
+    };
+    let size = size.max(1.0) as u32;
     let symbolic = matches!(icon, IconRef::Theme { name } if name.ends_with("-symbolic"));
-    let scale = cx.icons.scale();
     let image = match icon {
         IconRef::Theme { name } => cx.icons.render(name, size, scale, symbolic, palette),
         IconRef::File { path } => {
@@ -245,11 +292,11 @@ pub fn paint_icon_image(
             cx.icons.render_path(path, size, scale, true, &palette)
         }
         IconRef::Scaled { lo, hi } => {
-            let chosen = if scale >= 2 { hi } else { lo };
+            let chosen = if cx.icons.scale() >= 2 { hi } else { lo };
             match chosen.as_ref() {
                 CssImage::Icon(inner) => {
                     let inner = std::rc::Rc::clone(inner);
-                    return paint_icon_image(canvas, &inner, rect, palette, cx);
+                    return paint_icon_in_pixels(canvas, &inner, rect, palette, cx);
                 }
                 CssImage::Url(url) => {
                     let path = cx.images.resolve_path(url);
@@ -262,8 +309,13 @@ pub fn paint_icon_image(
     let Some(image) = image else {
         return;
     };
-    let paint = Paint::new();
-    canvas.draw_image_rect(&image, None, &dst, Some(&paint));
+    draw_image(canvas, &image, dst);
+}
+
+/// Draw `image` into `dst`, in pixels.
+fn draw_image(canvas: &mut Canvas<'_>, image: &skia_rs_safe::codec::Image, dst: SkRect) {
+    let to = Rect::new(dst.left, dst.top, dst.width(), dst.height());
+    super::picture::draw_part(canvas, image, None, to, Some(&Paint::new()));
 }
 
 /// The single entry point every icon-shaped paint goes through: CSS
@@ -286,9 +338,11 @@ pub fn paint_icon(
     let Some(image) = resolve_icon(icon, size, style, cx) else {
         return;
     };
-    with_icon_effects(canvas, style, dst, cx, |canvas| {
-        let paint = Paint::new();
-        canvas.draw_image_rect(&image, None, &dst, Some(&paint));
+    in_pixels(canvas, |canvas, scale| {
+        let dst = icon_box_in_pixels(dst, scale);
+        with_icon_effects(canvas, style, dst, cx, |canvas| {
+            draw_image(canvas, &image, dst);
+        });
     });
 }
 
@@ -314,7 +368,7 @@ pub(crate) fn icon_transform(
     let origin = (dst.left + dst.width() / 2.0, dst.top + dst.height() / 2.0);
     Some(transform_list_matrix(
         &functions,
-        &cx.base_length_ctx(),
+        &cx.pixel_length_ctx(),
         basis,
         origin,
     ))
@@ -382,7 +436,7 @@ fn paint_icon_shadows(
     if shadows.is_empty() {
         return;
     }
-    let ctx = cx.base_length_ctx();
+    let ctx = cx.pixel_length_ctx();
     let current = style.color();
     for shadow in shadows.iter().rev() {
         // `computed` has already resolved `@name` and `currentColor` for a
@@ -400,7 +454,10 @@ fn paint_icon_shadows(
                 .filter(|value| value.is_finite())
                 .unwrap_or(0.0)
         };
-        let (dx, dy) = (px(&shadow.offset_x), px(&shadow.offset_y));
+        let (dx, dy) = (
+            whole_px(&shadow.offset_x, &ctx),
+            whole_px(&shadow.offset_y, &ctx),
+        );
         let blur = px(&shadow.blur).max(0.0);
         let matrix = tint_matrix(color);
         if blur <= 0.0 {
@@ -465,9 +522,12 @@ pub fn paint_builtin(
         return;
     };
     let color = style.color();
-    let box_rect = Rect::new(dst.left, dst.top, dst.width(), dst.height());
-    with_icon_effects(canvas, style, dst, &*cx, move |canvas| {
-        builtin.draw(canvas, box_rect, color);
+    in_pixels(canvas, |canvas, scale| {
+        let dst = icon_box_in_pixels(dst, scale);
+        let box_rect = Rect::new(dst.left, dst.top, dst.width(), dst.height());
+        with_icon_effects(canvas, style, dst, &*cx, move |canvas| {
+            builtin.draw(canvas, box_rect, color);
+        });
     });
 }
 

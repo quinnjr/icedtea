@@ -60,6 +60,7 @@ impl ResolveEnv {
             ex_ratio: 0.5,
             dpi: self.dpi,
             percent_basis: None,
+            scale: 1.0,
         }
     }
 }
@@ -136,6 +137,7 @@ impl ComputedStyle {
             ex_ratio: env.ex_ratio,
             dpi: env.dpi,
             percent_basis: None,
+            scale: 1.0,
         };
         let table = super::value::color::ColorTable::new();
         let current = {
@@ -250,6 +252,7 @@ impl ComputedStyle {
             ex_ratio: env.ex_ratio,
             dpi: self.dpi(),
             percent_basis,
+            scale: 1.0,
         }
     }
 
@@ -690,6 +693,7 @@ impl ComputedStyle {
             ex_ratio: env.ex_ratio,
             dpi: env.dpi,
             percent_basis: None,
+            scale: 1.0,
         };
         let seed_colors = ColorCtx {
             table: &sheet.colors,
@@ -710,6 +714,7 @@ impl ComputedStyle {
             ex_ratio: env.ex_ratio,
             dpi,
             percent_basis: Some(parent_font_size),
+            scale: 1.0,
         };
         (
             values[Prop::FontSize.slot()],
@@ -737,6 +742,7 @@ impl ComputedStyle {
             ex_ratio: env.ex_ratio,
             dpi,
             percent_basis: None,
+            scale: 1.0,
         };
         (values[Prop::Color.slot()], specified[Prop::Color.slot()]) =
             compute_one(Prop::Color, &cascaded, parent, &length_ctx, &seed_colors);
@@ -1400,6 +1406,7 @@ mod tests {
             ex_ratio: 0.5,
             dpi: 96.0,
             percent_basis: None,
+            scale: 1.0,
         };
         let px = |text: &str| {
             parse_declaration_value(Prop::PaddingTop, text)
@@ -1834,6 +1841,7 @@ mod tests {
                 ex_ratio: env.ex_ratio,
                 dpi: env.dpi,
                 percent_basis: None,
+                scale: 1.0,
             };
             let table = crate::css::value::color::ColorTable::new();
             let color = crate::css::value::color::ColorCtx {

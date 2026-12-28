@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use skia_rs_safe::codec::Image;
 
@@ -74,6 +74,19 @@ pub(crate) const MAX_RENDER_CACHE: usize = 256;
 
 /// The output scales that any theme of this program draws for, a bit each.
 static SCALES: AtomicU32 = AtomicU32::new(0);
+
+/// Those that are no whole number, in 120ths, the latest at the end.
+static FRACTIONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The most of them that are remembered.
+const MAX_FRACTIONS: usize = 4;
+
+/// How many pixels an icon has that is `size` on an output with `scale` 120ths.
+#[must_use]
+pub fn side_at(size: u32, scale: u32) -> u32 {
+    let side = (u64::from(size) * u64::from(scale) + 60) / 120;
+    u32::try_from(side).unwrap_or(u32::MAX).max(1)
+}
 
 /// The size at which an icon is looked for that cannot be drawn at another.
 const PROBE_SIZE: u32 = 48;
@@ -240,6 +253,23 @@ impl IconTheme {
         let clamped = scale.clamp(1, MAX_SCALE);
         SCALES.fetch_or(1 << clamped, Ordering::Relaxed);
         self.scale = clamped;
+    }
+
+    /// Set the output scale, in 120ths. For one that is no whole number, icons are asked for by
+    /// [the pixels they have](side_at), at scale 1. [`Self::scale`] is the next whole one.
+    pub fn set_exact_scale(&mut self, scale: u32) {
+        if scale.is_multiple_of(120) {
+            self.set_scale(scale / 120);
+            return;
+        }
+        self.scale = scale.div_ceil(120).clamp(1, MAX_SCALE);
+        let mut used = FRACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        if used.last() != Some(&scale) {
+            used.retain(|is| *is != scale);
+            used.push(scale);
+            let old = used.len().saturating_sub(MAX_FRACTIONS);
+            used.drain(..old);
+        }
     }
 
     /// The themed roots, in search order.
@@ -603,11 +633,18 @@ impl IconTheme {
         if super::helper::installed().is_none() {
             return Ok(false);
         }
-        let used = SCALES.load(Ordering::Relaxed).max(1 << 1);
+        let fractions = FRACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        let fractions = fractions.clone();
+        let mut used = SCALES.load(Ordering::Relaxed);
+        if used == 0 && fractions.is_empty() {
+            used = 1 << 1;
+        }
         let scales = (1..=MAX_SCALE).filter(|scale| used & (1 << scale) != 0);
-        let sizes: Vec<Size> = scales
-            .flat_map(|scale| sizes.iter().map(move |size| (*size, scale)))
-            .collect();
+        let whole = scales.flat_map(|scale| sizes.iter().map(move |size| (*size, scale)));
+        let exact = fractions
+            .into_iter()
+            .flat_map(|scale| sizes.iter().map(move |size| (side_at(*size, scale), 1)));
+        let sizes: Vec<Size> = whole.chain(exact).collect();
         let icon = match icon {
             AppIcon::Named(name) => name.as_ref(),
             AppIcon::Path(path) => path.as_os_str(),

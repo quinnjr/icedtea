@@ -373,7 +373,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         if used.is_empty() {
             return painted;
         }
-        canvas.draw_rect(&used.to_skia(), &crate::paint::fill_paint(style.color()));
+        crate::scale::draw_rect(canvas, &used, &crate::paint::fill_paint(style.color()));
         true
     }
 }
