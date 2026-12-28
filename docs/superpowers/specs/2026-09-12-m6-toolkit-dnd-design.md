@@ -117,8 +117,11 @@ keeps the press, and no drag begins around it.
 While a drag hovers an accepting target, `GenericC` adds the
 `drop-target-active` class (`dnd::DROP_ACTIVE_CLASS`) and removes it on
 `DragLeave`/`Drop`/cancel — the same next-frame-restyle path `:hover` uses.
-Theme styling of the class is theme business (Adwaita has none); the
-toolkit guarantees the class, tests assert it.
+The source has the `drag-source` class (`dnd::DRAG_SOURCE_CLASS`) from
+`DragStart` to `DragEnd`. A source that is a target too can have both, as a drag
+begins over it. Theme styling of the classes is theme business (Adwaita has
+none, the start menu's sheet has the source's for its tiles); the toolkit guarantees the
+classes, tests assert them.
 
 ## 5. Runtime routing (`view/app.rs`, additive arms in `route_input`)
 
@@ -134,7 +137,8 @@ toolkit guarantees the class, tests assert it.
   dragging, deliver `Drop` (negotiated payload) to the target if any, then
   `DragEnd{dropped}` to the source, and clear.
 - `Escape` keypress while dragging cancels (`DragLeave` + `DragEnd{false}`,
-  clear) before normal key routing.
+  clear) and does nothing else: neither a widget nor a popup hears of that
+  press, its repeats or its release. The next one is a key like any other.
 
 Deviation D1 (documented, not hidden): during a drag the source *also*
 keeps its normal grabbed motion/up events. Rationale: the grab owns button
@@ -147,20 +151,18 @@ clear, covered by a deletion-verified test.
 
 - **Dedicated widget controllers — adopted in part (shipped).** v1
   sources/targets were `GenericC` nodes only (deviation M6-D2: e.g.
-  `ListBoxRow`; `Button`/`Box`/`Label` have their own controllers whose trait
+  `ListBoxRow`; `Button`/`Box`/`Label` had their own controllers whose trait
   defaults kept them out). The follow-up ships: the three fields and the six
   `Event` arms live in a shared `DndState` that a dedicated controller holds,
   and `Event::PointerCancel` clears that controller's own press latch before
   `DragStart` (so a drag is never also a click). Adopted: `ButtonC`, `EntryC`,
-  `LabelC`, `ListBoxC`. The rest of the kind table is the same two-line
+  `LabelC`, `ListBoxC`, `BoxC`. The rest of the kind table is the same two-line
   delegation (`self.dnd.set_prop`, `self.dnd.on_event`); it is left to the
   widget owners as the remaining mechanical work.
 - **Touch drags.** Pointer only. (M4.2 covers touch crate-side; a toolkit
   touch-drag arm is a follow-up, same shape as §5's motion arm.)
-- **Drag icons / drag cursors.** No pixmap follows the pointer: `start_drag`
-  passes no icon surface, so M4.2's `wlr_scene_drag_icon` has nothing to
-  render. Noted as the first visual follow-up (needs paint-layer work, not
-  input work).
+- **Drag icons / drag cursors.** No pixmap follows the pointer. Noted as the
+  first visual follow-up (needs paint-layer work, not input work).
 - **Popup-grab interaction.** Starting a drag out of an open popup, or
   opening a popup mid-drag, is unspecified v1 (same as GTK's "don't do
   that" — no crash path: the popup grab and the drag slot are independent
@@ -173,61 +175,36 @@ clear, covered by a deletion-verified test.
 ## 7. The toolkit/compositor cut (explicit)
 
 **Toolkit-internal:** everything in §§2–5 — one surface, no Wayland
-round-trip, no seat involvement — still runs when there is no seat. The
-press serial is *recorded* in the armed slot and handed to the seat at the
-threshold crossing.
+round-trip, no seat involvement. The press serial is *recorded* in the armed
+slot and handed to the seat, if there is one, at the threshold crossing.
 
-**Compositor seam (now implemented, source half):** cross-surface drags use
-M4.2's machine:
+**Compositor seam:** a drag to another program would use M4.2's machine. No
+window does so, and each drag stays within its app, on its window and popups.
 
-1. At the threshold crossing the runtime offers the drag to
-   `dnd::DragSeat` — `offer_drag(&SeatDragRequest{serial, payload})` (the
-   MIME list is derived from the payload via `SeatDragRequest::mimes()`) —
-   with the recorded arming press serial, the offered MIME list, and the
-   bytes. The offer is issued whenever a seat is present. `Accepted` means
-   only that `wl_data_device.start_drag` was *called* (the compositor may
-   still reject it); it does **not** suppress the toolkit's own in-surface
-   hit-testing, because §7's destination half is not wired and disabling the
-   in-surface path would leave every drop dead.
-2. `ui/src/window/selection.rs`'s `ClientSeat` is the real implementation:
-   it creates a `wl_data_source`, offers the MIMEs, stashes the payload for
-   `wl_data_source.send`, and calls `wl_data_device.start_drag` on the
-   window's surface. wlroots validates the serial against M4.2 decision 3's
-   grant table and emits the seat events; the compositor routes
-   `enter`/`motion`/`drop` across surfaces. The toolkit source's `send`
-   serves the bytes (the drag half of the existing `WlDataSource` handler).
-3. `App::run` builds this seat off the window's data device
-   (`Window::take_drag_seat`); `App::with_drag_seat` lets a test inject a
-   scripted one. `StubSeat` still tests the toolkit half.
+1. At the threshold crossing the runtime offers the drag to a `dnd::DragSeat`,
+   if there is one: `offer_drag(&SeatDragRequest{serial, payload})`, with the
+   serial of the arming press and the payload (the MIME list is
+   `SeatDragRequest::mimes()`). `Accepted` means only that a request was issued.
+   It does **not** end the toolkit's own hit-testing.
+2. `App::with_drag_seat` is the only way to one, and only tests have used it. Unit
+   tests prove the request shape (serial = the arming press serial; MIME list =
+   the offered list; bytes = the payload) against a recording one.
+3. `App::run` gives a window none. It did at first, one that called
+   `wl_data_device.start_drag` for each drag. The compositor then takes the
+   pointer away from the window: no motion and no release reach the toolkit any
+   more, only `wl_data_device.enter`/`motion`/`drop`, which nothing here takes. So
+   in a real session each drop was lost, also one on the window itself.
 
-**Compositor/toolkit remainder (NOT implemented):**
+**What a drag to other programs needs (NOT implemented):**
 
-- **Destination-in routing.** A drag delivered *into* this client from
-  elsewhere is not routed to toolkit targets yet: `wl_data_device.enter`/
-  `motion`/`drop` on the destination side are ignored by `WindowState`. The
-  source half works, and a same-surface drop keeps using §§2–5: the toolkit
-  always runs its own in-surface hit-testing, and offloading the source to
-  the seat does not turn that off (the compositor's destination half would
-  otherwise be the only delivery path, and it does not exist yet).
-  Cross-surface drops into this client remain the gap.
-- **Drag icon.** `start_drag` passes `None` for the icon surface, so M4.2's
-  `wlr_scene_drag_icon` has nothing to render. A toolkit drag image is the
-  paint-layer follow-up §6 names.
-- **Compositor-reported outcome.** When a drag is offloaded, the toolkit's
-  own `DragEnd{dropped}` still reports its in-surface result (now the real
-  outcome of a same-surface drop, since in-surface routing continues); for a
-  cross-surface drop the authoritative drop is the compositor's
-  (`wl_data_source` `dnd_drop_performed`/`dnd_finished`), which `ClientSeat`
-  uses only to retire the source. Folding that back into a model message is
-  the follow-up.
-
-The seam: `dnd::DragSeat` — `offer_drag(&SeatDragRequest{serial,
-payload}) -> SeatDragResult` (MIMEs via `SeatDragRequest::mimes()`) — with
-`StubSeat` (scripted accept/refuse + call log) for the toolkit half and
-`ClientSeat` for a live window. Unit tests prove the request shape (serial =
-the arming press serial; MIME list = the offered list; bytes = the payload)
-against a recording stub; an accepting stub no longer changes the toolkit
-half, because its result does not gate in-surface routing.
+- **Destination-in routing first.** `wl_data_device.enter`/`motion`/`drop` have to
+  reach the toolkit's targets, for drags of its own as for others'. Until then a
+  seat that starts a drag of the compositor's takes away the drops within the app.
+- **A seat for a window**, with a `wl_data_source` that serves the payload.
+- **Drag icon.** With an icon surface M4.2's `wlr_scene_drag_icon` has something
+  to render. A toolkit drag image is the paint-layer follow-up §6 names.
+- **Compositor-reported outcome.** For a drop on another program `DragEnd{dropped}`
+  has to go by `wl_data_source`'s `dnd_drop_performed`/`dnd_finished`.
 
 ## 8. Tests
 
@@ -253,8 +230,10 @@ half, because its result does not gate in-surface routing.
      sees the request shape (serial = the arming press serial, mimes, bytes);
      an `Accepted` seat issues the offer but leaves the toolkit's in-surface
      routing unchanged, so `DragEnter`/`DragMotion`/`Drop` still reach the
-     target (`Accepted` means "start_drag was called", not "the compositor
+     target (`Accepted` means "a request was issued", not "the compositor
      took over delivery").
+- `shell/tests/tile_drag.rs`: a tile of the start menu on a real compositor, with a
+  picture of the drag. Offscreen no compositor can take the pointer away.
 - Deletion-verified: drop the `DragStart` latch-clear ⇒ the post-drag
   release clicks (test 1's click-counter assertion fails).
 

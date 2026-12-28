@@ -418,7 +418,8 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
 
 /// The menu had the beginning of a word and the window gets nothing of the rest, until a pause. So
 /// it is not for a menu that the user has closed: what follows is for the window then.
-// Mutation checks: lose nothing; lose it whatever the surface was, or was closed by;
+// Mutation checks: lose nothing; lose it whatever the surface was, or was closed by; hold for an
+// Escape with a button held;
 // forget the menu when the shell's name goes, or have it lose what is typed then;
 // wait for the menu of the shell before though it has no keyboard, or do not though it has.
 fn when_the_menu_goes_while_typing(registry: &Registry) {
@@ -569,6 +570,26 @@ fn when_the_menu_goes_while_typing(registry: &Registry) {
         it.unmap(menu);
         it.heard();
     }
+
+    // With a button held it ends a drag in the menu. The next one closes that, however soon.
+    let mut menu = open(&mut it);
+    it.click(on_menu);
+    let had = menu.keys_pressed().len();
+    for (is_pressed, keys) in [(true, &[C, ESCAPE][..]), (false, &[ESCAPE, A])] {
+        it.pointer.button(LEFT, is_pressed);
+        it.pointer.frame();
+        it.pointer.pump();
+        it.compositor.settle();
+        it.type_keys(keys);
+    }
+    menu.pump();
+    assert_eq!(
+        menu.keys_pressed()[had..],
+        [C, ESCAPE, ESCAPE],
+        "Escape in a drag"
+    );
+    it.unmap(menu);
+    assert_eq!(it.heard(), [A], "Escape in a drag");
 
     // After a pause, and in what is no menu.
     let menu = open(&mut it);

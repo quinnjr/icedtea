@@ -108,7 +108,8 @@ fn what_the_menu_took_is_given_back() {
             std::thread::sleep(Duration::from_millis(30));
         }
         // While it is open: what it leaves may be given back at any time after.
-        taken = memory(shell.0.id()).0 - at_start;
+        // The most of any round: on a busy machine the search may not have run yet.
+        taken = f64::max(taken, memory(shell.0.id()).0 - at_start);
         // The first one only clears the search.
         wait_for("the menu to close", || {
             keyboard.key_press(ESCAPE);

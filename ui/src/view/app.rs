@@ -703,10 +703,9 @@ pub struct App<M, Msg> {
     active_hook: Option<fn(bool) -> Msg>,
     /// Where Tab goes on from, if not from the focus. See [`App::with_tab_from`].
     tab_hook: Option<fn(&M) -> Option<String>>,
-    /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
-    /// threshold is offered to it and, on [`crate::dnd::SeatDragResult::Accepted`],
-    /// the compositor owns the rest of the drag. `None` (the default, and
-    /// every offscreen run) keeps the drag entirely toolkit-internal.
+    /// The compositor-seat seam (M6 §7), see [`App::with_drag_seat`]. `None` is
+    /// the default: nobody else hears of a drag. With one the app still has it
+    /// too, whatever the seat answers.
     drag_seat: Option<Box<dyn crate::dnd::DragSeat>>,
     painting: Painting,
 }
@@ -758,6 +757,9 @@ struct Runtime<Msg> {
     /// cancelled, until released: that release is not the end of a click;
     /// see [`dismiss_popup_on_press`].
     spent_clicks: Vec<u32>,
+    /// The key that ended a drag, until released: held on, it repeats, and does nothing else;
+    /// see [`ends_drag`].
+    spent_key: Option<u32>,
     /// The last pointer position in window-frame space, so a button event
     /// (which carries none) can be aimed and localised.
     last_pointer: (f32, f32),
@@ -793,8 +795,8 @@ struct Runtime<Msg> {
     /// common case — no press is tracked and routing is exactly what it was
     /// before M6.
     dnd: Option<ActiveDrag>,
-    /// The compositor-seat seam, from [`App::with_drag_seat`] (or the live
-    /// window's data device under `App::run`). `None` on every offscreen run.
+    /// The compositor-seat seam, from [`App::with_drag_seat`] and nowhere else:
+    /// a window has none of its own.
     seat: Option<Box<dyn crate::dnd::DragSeat>>,
     /// C4 opt-in, copied from [`App::with_autofocus_first`]: whether the
     /// `KeyboardEnter`-when-empty arm below may focus the first widget.
@@ -1192,10 +1194,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
 
     /// Inject the compositor-seat seam (§7 of the M6 DnD design).
     ///
-    /// A windowed run builds the real seat from its live `wl_data_device`; a
-    /// test injects a scripted one to prove the toolkit offers the drag (the
-    /// arming serial and the offered payload) at the threshold crossing.
-    /// `run_offscreen` without this keeps every drag toolkit-internal.
+    /// It is offered every drag (the arming serial and the offered payload) at
+    /// the threshold crossing. Without one, as every program of ours is, a drag
+    /// stays within the app, on its window and popups. One that has the
+    /// compositor start a drag (`wl_data_device.start_drag`) has it take the
+    /// pointer away for that, so the app itself gets no drop then.
     #[must_use]
     pub fn with_drag_seat(mut self, seat: Box<dyn crate::dnd::DragSeat>) -> Self {
         self.drag_seat = Some(seat);
@@ -1453,6 +1456,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -1944,6 +1948,22 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
     }
 }
 
+/// Whether `key` is an Escape that puts an end to a drag, and to nothing else: neither a popup nor
+/// a widget hears of it.
+fn ends_drag<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
+    key.pressed
+        && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape
+        && rt
+            .dnd
+            .as_ref()
+            .is_some_and(|drag| drag.session.is_dragging())
+}
+
+/// Whether `key` is still the press that ended a drag: its repeats and its release.
+fn is_spent<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
+    rt.spent_key == Some(key.keycode) && (key.repeat || !key.pressed)
+}
+
 /// Escape on a popup surface dismisses it client-side, the popup half of
 /// [`crate::window::focus::Binding::Dismiss`] ("a popup destroys itself
 /// client-side; a window ignores it").
@@ -1960,7 +1980,10 @@ fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Op
     let InputEvent::Key(key) = event else {
         return None;
     };
-    if !matches!(window_binding(key), Some(Binding::Dismiss)) {
+    if !matches!(window_binding(key), Some(Binding::Dismiss))
+        || ends_drag(rt, key)
+        || is_spent(rt, key)
+    {
         return None;
     }
     let SurfaceTarget::Popup(popup) = rt.keyboard_target else {
@@ -2386,6 +2409,17 @@ fn route<Msg: Clone + 'static>(
         }
         return Vec::new();
     }
+    if let InputEvent::Key(key) = event {
+        if is_spent(rt, key) {
+            if !key.pressed {
+                rt.spent_key = None;
+            }
+            return Vec::new();
+        }
+        if rt.spent_key == Some(key.keycode) {
+            rt.spent_key = None;
+        }
+    }
     let target = match event {
         InputEvent::PointerEnter { target, .. } => {
             rt.pointer_target = *target;
@@ -2442,6 +2476,8 @@ fn route<Msg: Clone + 'static>(
             rt.focus.set_away(true);
             was
         }
+        // The drag is where the pointer is.
+        InputEvent::Key(key) if ends_drag(rt, key) => rt.pointer_target,
         InputEvent::Key(_) => rt.keyboard_target,
         // Comes before the keyboard does, so it names the surface itself.
         InputEvent::TextInputEnter { target } | InputEvent::TextInputLeave { target } => *target,
@@ -2947,24 +2983,18 @@ fn route_surface<Msg: Clone + 'static>(
                 pending.push((node, Event::Scroll(*scroll)));
             }
         }
-        InputEvent::Key(key) => {
-            // M6: `Escape` cancels an in-flight drag before normal key
-            // routing. A merely-armed press clears silently (no drag began,
-            // so the source owes nothing); a dragging session notifies the
-            // target and the source, then every path below sees no drag.
-            if key.pressed
-                && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape
-                && let Some(drag) = rt.dnd.take()
-                && drag.session.is_dragging()
-            {
-                rt.spent_clicks.push(crate::window::layer::BTN_LEFT);
-                let ActiveDrag {
-                    source, mut target, ..
-                } = drag;
-                if let Some(node) = target.take() {
-                    pending.push((node, Event::DragLeave));
-                }
+        InputEvent::Key(key) if ends_drag(rt, key) => {
+            rt.spent_key = Some(key.keycode);
+            rt.spent_clicks.push(crate::window::layer::BTN_LEFT);
+            if let Some(ActiveDrag { source, target, .. }) = rt.dnd.take() {
+                pending.extend(target.map(|node| (node, Event::DragLeave)));
                 pending.push((source, Event::DragEnd { dropped: false }));
+            }
+        }
+        InputEvent::Key(key) => {
+            // No drag begins from a press that was held through an Escape.
+            if key.pressed && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape {
+                rt.dnd = None;
             }
             // GTK's focus-visible rule (`_gtk_window_update_focus_visible`),
             // fed every key both ways *before* the key is acted on, so the
@@ -3574,6 +3604,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -3596,12 +3627,6 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         };
 
         rebuild(&mut self, &mut rt, &sheet, &mut fonts, &mut icons, &clock);
-
-        // §7: a windowed run with no injected seat gets the real one off the
-        // window's data device, so a drag can cross surfaces.
-        if rt.seat.is_none() {
-            rt.seat = window.take_drag_seat();
-        }
 
         // M5-D9, P0-D4: lines written by `write_probe_report` only when they
         // differ from what is already here.
@@ -4467,6 +4492,7 @@ mod tests {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,

@@ -318,6 +318,22 @@ window.launcher-surface {
     background-color: @control_hover_bg;
 }
 
+/* While a tile is dragged: a line at the edge of the one beside which it would land, and the
+   tile itself. */
+#launcher button.launcher-tile.drop-before {
+    box-shadow: inset 3px 0 @accent;
+}
+
+#launcher button.launcher-tile.drop-after {
+    box-shadow: inset -3px 0 @accent;
+}
+
+#launcher button.launcher-tile.drag-source {
+    background-color: @raised_bg;
+    opacity: 0.4;
+    outline: none;
+}
+
 /* The top hit and the keyboard selection: the accent outline, not a fill,
    so the selection reads on a tile and a row alike. */
 #launcher button.suggested-action {

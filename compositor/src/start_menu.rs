@@ -397,8 +397,11 @@ impl State {
             self.start_menu.surface.map(PopupRoot::Layer) == Some(entry.root)
                 && (entry.grabbing || self.wayland.popup_has_grab(*key))
         });
-        let is_for_menu =
-            self.start_menu_has_keyboard() && !has_popup && !self.start_menu.has_chosen;
+        // With a button held it ends the drag of a tile, and leaves the menu.
+        let is_for_menu = self.start_menu_has_keyboard()
+            && !has_popup
+            && !self.start_menu.has_chosen
+            && self.held_buttons.is_empty();
         let window = self.window_manager.focused_window().map(|window| window.id);
         if let Some(runtime) = self.wayland.runtime()
             && is_for_menu

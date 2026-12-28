@@ -488,8 +488,10 @@ impl DndState {
     }
 
     /// Add or remove [`crate::dnd::DROP_ACTIVE_CLASS`] to match the current
-    /// hover state. Idempotent, so a controller that rewrites its whole class
-    /// list (as [`GenericC`] does) can call it again without duplicating.
+    /// hover state, and [`crate::dnd::DRAG_SOURCE_CLASS`] to match whether a
+    /// drag of this node's is in flight. Idempotent, so a controller that
+    /// rewrites its whole class list (as [`GenericC`] does) can call it again
+    /// without duplicating.
     pub fn sync_highlight(&self, node: &Node) {
         if self
             .target
@@ -499,6 +501,11 @@ impl DndState {
             node.add_class(crate::dnd::DROP_ACTIVE_CLASS);
         } else {
             node.remove_class(crate::dnd::DROP_ACTIVE_CLASS);
+        }
+        if self.dragging {
+            node.add_class(crate::dnd::DRAG_SOURCE_CLASS);
+        } else {
+            node.remove_class(crate::dnd::DRAG_SOURCE_CLASS);
         }
     }
 
@@ -516,6 +523,7 @@ impl DndState {
                 // The press itself ended with `Event::PointerCancel`; this
                 // only records that a drag is in flight.
                 self.dragging = true;
+                self.sync_highlight(cx.node);
                 cx.handled = true;
                 Some(
                     cx.handlers
@@ -590,8 +598,11 @@ impl DndState {
                 Some(msgs)
             }
             Event::DragEnd { dropped } => {
-                self.drag_text.as_ref()?;
-                self.dragging = false;
+                // The prop may have gone since it began.
+                if !std::mem::replace(&mut self.dragging, false) {
+                    return None;
+                }
+                self.sync_highlight(cx.node);
                 cx.handled = true;
                 Some(
                     cx.handlers
@@ -718,12 +729,12 @@ impl GenericC {
 
     /// Rewrite the node's whole class list: the kind's base classes, then the
     /// `Classes` prop's, then [`FOCUSABLE_CLASS`] when the node takes focus,
-    /// then [`crate::dnd::DROP_ACTIVE_CLASS`] while a drag hovers a target.
+    /// then the classes of a drag ([`DndState::sync_highlight`]).
     ///
-    /// One function writes all four because `Node::set_classes` replaces the
+    /// One function writes them all because `Node::set_classes` replaces the
     /// list wholesale, so `Classes` and `Focusable` arriving in either prop
-    /// order must produce the same result. The DnD highlight is re-asserted
-    /// after the wholesale rewrite from [`DndState::sync_highlight`].
+    /// order must produce the same result. Those of a drag are re-asserted
+    /// after the wholesale rewrite.
     fn sync_classes(&self, node: &Node) {
         let mut list: Vec<&str> = self.kind.base_classes().to_vec();
         list.extend(self.extra_classes.iter().map(|c| &**c));
