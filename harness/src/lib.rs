@@ -3976,6 +3976,11 @@ impl TestClient {
         unanswered.len()
     }
 
+    /// Say which part of the surface is the window. That goes with the next commit.
+    pub fn set_window_geometry(&mut self, (x, y): (i32, i32), (w, h): (i32, i32)) {
+        self.xdg_surface.set_window_geometry(x, y, w, h);
+    }
+
     /// Draw this size, whatever the window was configured to have.
     pub fn draw(&mut self, (w, h): (i32, i32)) {
         let _ = self.queue.roundtrip(&mut self.state);

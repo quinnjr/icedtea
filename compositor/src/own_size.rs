@@ -71,9 +71,6 @@ pub struct OwnSize {
     home_free: Rectangle,
     /// Whether it is there now, wherever its output went.
     is_home: bool,
-    /// The size that the window has while its client is told what it was given in place of that, and
-    /// has not drawn since it acknowledged it.
-    asked_at: Option<(i32, i32)>,
 }
 
 impl OwnSize {
@@ -91,7 +88,6 @@ impl OwnSize {
             home: None,
             home_free: room.free,
             is_home: false,
-            asked_at: None,
         }
     }
 
@@ -110,7 +106,6 @@ impl OwnSize {
             home: None,
             home_free: frame,
             is_home: false,
-            asked_at: None,
         }
     }
 
@@ -118,20 +113,9 @@ impl OwnSize {
         self.given == self.size
     }
 
-    /// Have the client be told again what it was given, as it has made this `size` of it. Returns
-    /// whether there is anything to tell.
-    pub fn ask_again(&mut self, size: (i32, i32)) -> bool {
-        self.asked_at = Some(size).filter(|size| *size != self.given);
-        self.asked_at.is_some()
-    }
-
-    /// What the client is to be told of a window that has this `size`.
-    pub fn to_tell(&self, size: (i32, i32)) -> (i32, i32) {
-        if self.asked_at == Some(size) {
-            self.given
-        } else {
-            size
-        }
+    /// What it was given last, if that is not this `size`.
+    pub fn given_but(&self, size: (i32, i32)) -> Option<(i32, i32)> {
+        Some(self.given).filter(|given| *given != size)
     }
 
     /// The size for this much `room`, for a window that has the size `is`.
@@ -230,7 +214,6 @@ impl OwnSize {
 
     /// The client has drawn the window `now`, and acknowledged before that what it was told.
     pub fn hear(&mut self, now: Instant) {
-        self.asked_at = None;
         if !self.is_heard {
             self.is_heard = true;
             self.told_at = Some(now);

@@ -124,6 +124,98 @@ fn every_side_and_corner_resizes_the_window() {
     client.detach();
 }
 
+/// Foot may acknowledge a size and say that it is its window before it has drawn that, and does not
+/// say it again as it draws. The window is what it has drawn in the end, and across from the edges
+/// that were dragged it stays where it was. So it is for one that draws a shadow, with a size that
+/// it chooses.
+// Mutation checks: go by what wlroots makes of it; take the shadow for a part of the window; have
+// the edges, or what it was told, be forgotten with a commit that draws nothing; or never.
+#[test]
+fn a_window_is_what_was_drawn_after_its_size_was_acknowledged() {
+    let say = |desk: &mut Desk, client: &mut TestClient, shadow: i32, size: (i32, i32)| {
+        client.set_window_geometry((shadow, shadow), size);
+        client.commit();
+        client.pump();
+        desk.settle();
+    };
+    let draw = |desk: &mut Desk, client: &mut TestClient, shadow: i32, (w, h): (i32, i32)| {
+        client.attach_pattern_buffer(w + 2 * shadow, h + 2 * shadow, |_, _| 0);
+        client.commit();
+        client.pump();
+        desk.settle();
+    };
+    let mut desk = Desk::new();
+    let other = desk.map("other");
+    let mut client = desk.map("late");
+    client.answer_later();
+    say(&mut desk, &mut client, 0, (500, 300));
+    draw(&mut desk, &mut client, 0, (500, 300));
+    desk.place("late", (300, 150));
+    // The right bottom corner, and the left top one.
+    for (spot, by) in [
+        (7, (80, 60)),
+        (7, (-90, -40)),
+        (4, (-70, -50)),
+        (4, (90, 60)),
+        (4, (-30, 20)),
+    ] {
+        let case = format!("{spot} by {by:?}");
+        let was = desk.frame("late");
+        desk.drag(spots(was)[spot].0, by);
+        client.pump();
+        let asked = desk.frame("late");
+        let told = (asked.width, asked.height - TITLE_BAR);
+        assert_eq!(client.last_configure(), Some(told), "{case}: control");
+        assert_ne!(asked, was, "{case}: control");
+        while client.ack_next() > 0 {}
+        say(&mut desk, &mut client, 0, told);
+        // What it is told as the focus moves meanwhile is the same still.
+        for name in ["other", "late"] {
+            desk.send(DbCommand::Focus(desk.id(name)));
+            client.pump();
+            assert_eq!(client.last_configure(), Some(told), "{case}, {name}");
+            while client.ack_next() > 0 {}
+            client.commit();
+            client.pump();
+            desk.settle();
+        }
+        draw(&mut desk, &mut client, 0, told);
+        assert_eq!(desk.frame("late"), asked, "{case}");
+    }
+    // One that does not take what it is told, and draws that, is not told so any more.
+    let has = desk.frame("late");
+    desk.drag(spots(has)[7].0, (5, 5));
+    client.pump();
+    while client.ack_next() > 0 {}
+    client.commit();
+    client.pump();
+    let size = (has.width, has.height - TITLE_BAR);
+    draw(&mut desk, &mut client, 0, size);
+    assert_eq!(desk.frame("late"), has, "it has what it draws");
+    for name in ["other", "late"] {
+        desk.send(DbCommand::Focus(desk.id(name)));
+        client.pump();
+        assert_eq!(client.last_configure(), Some(size), "{name}");
+    }
+    client.detach();
+    other.detach();
+
+    let mut client = desk.map("shadow");
+    for (round, size) in [(400, 250), (500, 350), (450, 300), (520, 310)]
+        .into_iter()
+        .enumerate()
+    {
+        say(&mut desk, &mut client, 20, size);
+        draw(&mut desk, &mut client, 20, size);
+        // It had none before the first, so nothing tells that yet.
+        if round > 0 {
+            let is = desk.frame("shadow");
+            assert_eq!((is.width, is.height - TITLE_BAR), size, "a shadow");
+        }
+    }
+    client.detach();
+}
+
 /// A terminal is as large as before after any number of changes of the scale, and where it was:
 /// one that fits at each, one that does not, and one that the user has made larger by an edge.
 /// Also if it hears of the scale long after it was told what size it has, as one that was covered.
