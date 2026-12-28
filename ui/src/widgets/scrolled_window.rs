@@ -882,6 +882,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
         self.drag.is_some()
     }
 
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         self.adopt_extent(cx.tree);
         let scroll = match ev {

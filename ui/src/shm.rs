@@ -26,6 +26,8 @@ use skia_rs_safe::canvas::Surface;
 use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
 use wayland_client::{Dispatch, QueueHandle};
 
+use crate::damage::{Damage, Lacks, Part};
+
 /// Convert Skia's physical RGBA-premultiplied bytes into `Argb8888` bytes.
 ///
 /// Copies `min(src.len(), dst.len()) / 4` whole pixels; a partial trailing
@@ -47,10 +49,9 @@ pub fn skia_rgba_to_shm_argb(src: &[u8], dst: &mut [u8]) {
 /// How much of a picture is converted at a time, in bytes. Whole pixels.
 const PIECE: usize = 64 * 1024;
 
-/// Write Skia's `pixels` to the beginning of `file` as `Argb8888`.
-fn write_as_argb(file: &File, pixels: &[u8]) -> io::Result<()> {
+/// Write Skia's `pixels` to `file` as `Argb8888`, from byte `at` on.
+fn write_as_argb(file: &File, pixels: &[u8], mut at: u64) -> io::Result<()> {
     let mut piece = vec![0; PIECE.min(pixels.len())];
-    let mut at = 0;
     for part in pixels.chunks(PIECE) {
         let piece = &mut piece[..part.len()];
         skia_rgba_to_shm_argb(part, piece);
@@ -188,13 +189,103 @@ pub fn pixel_rgb(
     Some((pixel[order[0]], pixel[order[1]], pixel[order[2]]))
 }
 
-/// A memfd-backed `wl_shm` buffer in `Argb8888`.
-pub struct ShmBuffer {
+/// The memory of a buffer in `Argb8888`, which a compositor can be given.
+pub(crate) struct Memory {
     file: File,
-    pool: wl_shm_pool::WlShmPool,
-    buffer: wl_buffer::WlBuffer,
     width: i32,
     height: i32,
+}
+
+impl Memory {
+    /// Memory for `width` x `height` pixels.
+    pub(crate) fn new(width: i32, height: i32) -> io::Result<Self> {
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::other("shm buffer stride overflows"))?;
+        let len = stride
+            .checked_mul(height)
+            .and_then(|len| u64::try_from(len).ok())
+            .filter(|len| *len > 0)
+            .ok_or_else(|| io::Error::other("shm buffer size is not positive"))?;
+        let fd: OwnedFd =
+            rustix::fs::memfd_create("icedtea-ui-shm", rustix::fs::MemfdFlags::CLOEXEC)?;
+        rustix::fs::ftruncate(&fd, len)?;
+        let file = File::from(fd);
+        Ok(Self {
+            file,
+            width,
+            height,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+
+    /// Copy `surface`'s pixels into it.
+    ///
+    /// Writes through the file rather than an mmap: the pool is `MAP_SHARED`
+    /// on the compositor side, so a `pwrite` is visible there,
+    /// and this keeps the whole path in safe Rust. It goes in pieces: a second
+    /// copy of the picture would stay with each buffer.
+    pub(crate) fn upload(&mut self, surface: &Surface) -> io::Result<()> {
+        let pixels = surface.pixels();
+        write_as_argb(&self.file, &pixels[..self.len().min(pixels.len())], 0)
+    }
+
+    /// Copy only what `damage` has of `surface`, which is as large as this.
+    pub(crate) fn upload_damage(&mut self, surface: &Surface, damage: &Damage) -> io::Result<()> {
+        let (Damage::Parts(parts), true) = (damage, surface.pixels().len() == self.len()) else {
+            return self.upload(surface);
+        };
+        parts
+            .iter()
+            .try_for_each(|part| self.upload_part(surface, part))
+    }
+
+    /// Copy what this, the memory of the buffer at `index`, lacks of `surface`, of which `damage`
+    /// is another than at the last upload to any of them.
+    pub(crate) fn upload_lacking(
+        &mut self,
+        surface: &Surface,
+        damage: &Damage,
+        lacks: &mut Lacks,
+        index: usize,
+    ) -> io::Result<()> {
+        let written = self.upload_damage(surface, &lacks.changed(damage, index));
+        if written.is_err() {
+            lacks.failed(index);
+        }
+        written
+    }
+
+    fn upload_part(&mut self, surface: &Surface, part: &Part) -> io::Result<()> {
+        let pixels = surface.pixels();
+        // Rows that are whole are one piece.
+        if part.width() == self.width {
+            let rows =
+                part.row(part.top, self.width).start..part.row(part.bottom - 1, self.width).end;
+            return write_as_argb(&self.file, &pixels[rows.clone()], rows.start as u64);
+        }
+        (part.top..part.bottom).try_for_each(|y| {
+            let row = part.row(y, self.width);
+            write_as_argb(&self.file, &pixels[row.clone()], row.start as u64)
+        })
+    }
+
+    /// What is in it, to check it.
+    pub(crate) fn read(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; self.len()];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        Ok(bytes)
+    }
+}
+
+/// A memfd-backed `wl_shm` buffer in `Argb8888`.
+pub struct ShmBuffer {
+    memory: Memory,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
 }
 
 impl ShmBuffer {
@@ -217,27 +308,15 @@ impl ShmBuffer {
             + Dispatch<wl_buffer::WlBuffer, BufferSlot>
             + 'static,
     {
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| io::Error::other("shm buffer stride overflows"))?;
-        let len = stride
-            .checked_mul(height)
-            .and_then(|len| usize::try_from(len).ok())
-            .filter(|len| *len > 0)
-            .ok_or_else(|| io::Error::other("shm buffer size is not positive"))?;
-        let fd: OwnedFd =
-            rustix::fs::memfd_create("icedtea-ui-shm", rustix::fs::MemfdFlags::CLOEXEC)?;
-        rustix::fs::ftruncate(&fd, len as u64)?;
-        let file = File::from(fd);
-        let pool = shm.create_pool(file.as_fd(), stride * height, qh, ());
+        let memory = Memory::new(width, height)?;
+        let stride = width * 4;
+        let pool = shm.create_pool(memory.file.as_fd(), stride * height, qh, ());
         let buffer =
             pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, slot);
         Ok(Self {
-            file,
+            memory,
             pool,
             buffer,
-            width,
-            height,
         })
     }
 
@@ -250,29 +329,22 @@ impl ShmBuffer {
     /// Buffer dimensions in pixels.
     #[must_use]
     pub fn size(&self) -> (i32, i32) {
-        (self.width, self.height)
+        (self.memory.width, self.memory.height)
     }
 
     /// Copy `surface`'s pixels into this buffer.
-    ///
-    /// Writes through the file rather than an mmap: the pool is `MAP_SHARED`
-    /// on the compositor side, so a `pwrite` at offset 0 is visible there,
-    /// and this keeps the whole path in safe Rust. It goes in pieces: a second
-    /// copy of the picture would stay with each buffer.
     ///
     /// # Errors
     ///
     /// Returns the `pwrite` error if the backing memfd cannot be written.
     pub fn upload(&mut self, surface: &Surface) -> io::Result<()> {
-        let len = self.width as usize * self.height as usize * 4;
-        let pixels = surface.pixels();
-        write_as_argb(&self.file, &pixels[..len.min(pixels.len())])
+        self.memory.upload(surface)
     }
 }
 
 impl Drop for ShmBuffer {
     /// Give the compositor back everything this buffer holds: the
-    /// `wl_buffer`, then its `wl_shm_pool`, then the memfd (dropping `file`
+    /// `wl_buffer`, then its `wl_shm_pool`, then the memfd (dropping `memory`
     /// closes it). Without this a client that reopens its window leaks a
     /// pool and an fd per buffer for the compositor's whole lifetime.
     fn drop(&mut self) {
@@ -292,6 +364,9 @@ pub struct BufferPool {
     slots: SlotPool,
     width: i32,
     height: i32,
+    /// The one that was written last.
+    last: Option<usize>,
+    lacks: Lacks,
 }
 
 impl BufferPool {
@@ -319,6 +394,8 @@ impl BufferPool {
             slots: SlotPool::new(POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS),
             width,
             height,
+            last: None,
+            lacks: Lacks::default(),
         };
         for _ in 0..POOL_INITIAL_BUFFERS {
             let slot = BufferSlot(pool.buffers.len());
@@ -385,7 +462,28 @@ impl BufferPool {
     ///
     /// If `index` was not handed out by [`Self::acquire`].
     pub fn upload(&mut self, index: usize, surface: &Surface) -> io::Result<()> {
-        self.buffers[index].upload(surface)
+        self.upload_damage(index, surface, &Damage::All)
+    }
+
+    /// Copy into the buffer at `index` what it lacks of `surface`, of which `damage` is another
+    /// than at the last upload.
+    pub(crate) fn upload_damage(
+        &mut self,
+        index: usize,
+        surface: &Surface,
+        damage: &Damage,
+    ) -> io::Result<()> {
+        self.last = Some(index);
+        let memory = &mut self.buffers[index].memory;
+        memory.upload_lacking(surface, damage, &mut self.lacks, index)
+    }
+
+    /// What is in the buffer that was written last, to check it.
+    pub(crate) fn read_last(&self) -> io::Result<Vec<u8>> {
+        match self.last {
+            Some(index) => self.buffers[index].memory.read(),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Buffer dimensions in pixels.
@@ -426,9 +524,10 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::{
-        PIECE, POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS, Slot, SlotPool, pixel_rgb,
+        Memory, PIECE, POOL_INITIAL_BUFFERS, POOL_MAX_BUFFERS, Slot, SlotPool, pixel_rgb,
         skia_rgba_to_shm_argb, write_as_argb,
     };
+    use crate::damage::{Damage, Part};
     use skia_rs_safe::canvas::Surface;
     use skia_rs_safe::core::{Color, Rect};
     use skia_rs_safe::paint::{Paint, Style};
@@ -482,8 +581,51 @@ mod tests {
         let mut whole = vec![0; pixels.len()];
         skia_rgba_to_shm_argb(&pixels, &mut whole);
         let file = tempfile::NamedTempFile::new().expect("a file");
-        write_as_argb(file.as_file(), &pixels).expect("written");
+        write_as_argb(file.as_file(), &pixels, 0).expect("written");
         assert!(std::fs::read(file.path()).expect("read") == whole);
+    }
+
+    /// Only what a buffer lacks is copied to it, and it is where it belongs.
+    // Mutation checks: write each row where the first one is; take each part for one that is as
+    // wide as the buffer; write all, or only the last part.
+    #[test]
+    fn a_buffer_is_given_the_parts_that_it_lacks() {
+        let (width, height) = (60, 40);
+        let picture = |first: u32| {
+            let mut surface = Surface::new_raster_n32_premul(width, height).expect("surface");
+            for (at, pixel) in surface
+                .pixels_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                *pixel = (first + at as u32).to_le_bytes();
+            }
+            surface
+        };
+        let (old, new) = (picture(0), picture(1_000_000));
+        let part = |left, top, right, bottom| Part {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let parts = vec![part(3, 2, 50, 9), part(0, 20, width, 31)];
+        let mut memory = Memory::new(width, height).expect("memory");
+        memory.upload(&old).expect("written");
+        let damage = Damage::Parts(parts.clone());
+        memory.upload_damage(&new, &damage).expect("written");
+        let is = memory.read().expect("read");
+        for (at, pixel) in is.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (at as i32 % width, at as i32 / width);
+            let holds =
+                |it: &Part| (it.left..it.right).contains(&x) && (it.top..it.bottom).contains(&y);
+            let from = if parts.iter().any(holds) { &new } else { &old };
+            let mut want = [0; 4];
+            skia_rgba_to_shm_argb(&from.pixels()[at * 4..][..4], &mut want);
+            assert_eq!(*pixel, want, "{x} {y}");
+        }
     }
 
     #[test]

@@ -109,6 +109,12 @@ impl<Msg> Inbox<Msg> {
         }
     }
 
+    /// Whether a message comes within `wait`, or is there already.
+    pub(crate) fn is_waiting(&self, wait: rustix::event::Timespec) -> bool {
+        let read = rustix::event::PollFd::new(&self.read, rustix::event::PollFlags::IN);
+        matches!(rustix::event::poll(&mut [read], Some(&wait)), Ok(1..))
+    }
+
     /// Every queued message, in send order, without blocking.
     pub(crate) fn drain_into(&self, out: &mut VecDeque<Msg>) {
         while let Ok(msg) = self.rx.try_recv() {

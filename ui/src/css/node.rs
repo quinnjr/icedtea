@@ -240,6 +240,8 @@ pub(crate) struct NodeInner {
     tree: RefCell<Rc<TreeToken>>,
     /// The value `tree` held when this node was last touched.
     self_generation: Cell<u64>,
+    /// And when it was for something else than its [`states`](Node::states).
+    identity_generation: Cell<u64>,
 }
 
 /// A styled node: name, id, classes, pseudo-class state, direction, children.
@@ -294,6 +296,7 @@ impl Node {
             children: RefCell::new(Vec::new()),
             tree: RefCell::new(TreeToken::new(1)),
             self_generation: Cell::new(1),
+            identity_generation: Cell::new(1),
         }))
     }
 
@@ -322,7 +325,7 @@ impl Node {
             return;
         }
         *self.0.id.borrow_mut() = next;
-        self.touch();
+        self.touch_identity();
     }
 
     /// Add a style class. `false` if it was already present (nothing changed).
@@ -334,7 +337,7 @@ impl Node {
             }
             classes.push(CssString::new(class));
         }
-        self.touch();
+        self.touch_identity();
         true
     }
 
@@ -347,7 +350,7 @@ impl Node {
             };
             classes.remove(position);
         }
-        self.touch();
+        self.touch_identity();
         true
     }
 
@@ -358,7 +361,7 @@ impl Node {
             return;
         }
         *self.0.classes.borrow_mut() = next;
-        self.touch();
+        self.touch_identity();
     }
 
     /// This node's pseudo-class state, derived flags included.
@@ -433,7 +436,7 @@ impl Node {
             return;
         }
         self.0.direction.set(direction);
-        self.touch();
+        self.touch_identity();
     }
 
     /// The direction `:dir()` matches against: this node's own, else the nearest
@@ -622,8 +625,8 @@ impl Node {
         if focused > 0 {
             self.add_focus_count(focused);
         }
-        self.touch();
-        child.touch();
+        self.touch_identity();
+        child.touch_identity();
     }
 
     /// Remove `child`. `false` if it was not a child of this node.
@@ -650,8 +653,8 @@ impl Node {
         let token = TreeToken::new(self.0.tree.borrow().generation.get() + 1);
         adopt_tree(child, &token);
 
-        self.touch();
-        child.touch();
+        self.touch_identity();
+        child.touch_identity();
         true
     }
 
@@ -696,6 +699,21 @@ impl Node {
     pub(crate) fn version(&self) -> (u64, u64, u64) {
         let tree = self.0.tree.borrow();
         (tree.id, tree.generation.get(), tree.looks.get())
+    }
+
+    /// What a selector asks of this node by itself, to tell whether that has changed: the
+    /// generation of its name, id, classes, direction and children, and its states as they are.
+    ///
+    /// They come and go: as the pointer moves from one widget to the next, all that both are in
+    /// hear of it leave and then enter.
+    pub(crate) fn identity(&self) -> (u64, PseudoStates) {
+        (self.0.identity_generation.get(), self.states())
+    }
+
+    /// [`touch`](Self::touch) for something else than its states.
+    fn touch_identity(&self) {
+        self.touch();
+        self.0.identity_generation.set(self.0.self_generation.get());
     }
 
     /// Bump the tree generation and stamp it onto this node.

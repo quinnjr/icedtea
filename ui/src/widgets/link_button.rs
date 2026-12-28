@@ -129,6 +129,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for LinkButtonC {
         view_count + 1
     }
 
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         // Shift+F10 and Menu open the context menu; its only entry is
         // `clipboard.copy`, which the controller performs directly.

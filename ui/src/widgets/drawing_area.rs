@@ -114,6 +114,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for DrawingAreaC {
         Some((self.content.0.max(0) as f32, self.content.1.max(0) as f32))
     }
 
+    fn ink(&self, _content: crate::layout::Rect) -> crate::layout::Rect {
+        crate::view::controller::ANYWHERE
+    }
+
     fn paint(
         &mut self,
         canvas: &mut Canvas<'_>,
