@@ -21,6 +21,8 @@ use std::collections::HashMap;
 
 use icedtea_contract::{Rectangle, WindowId};
 
+use crate::pixels::Cell;
+
 /// Identifies one client toplevel.
 ///
 /// A transparent wrapper around the compositor library's own id, which is
@@ -567,8 +569,7 @@ struct SsdVisual {
 /// per pointer motion. `generation` names these exact pixels; see
 /// `SsdVisual::title_generation`.
 pub struct TitleRaster<'a> {
-    pub width: i32,
-    pub height: i32,
+    pub cell: Cell,
     pub generation: u64,
     pub pixels: &'a [u8],
 }
@@ -576,8 +577,7 @@ pub struct TitleRaster<'a> {
 /// A rasterized button symbol, borrowed from the caller's own memo -- the
 /// glyph analogue of [`TitleRaster`], `generation` included.
 pub struct GlyphRaster<'a> {
-    pub width: i32,
-    pub height: i32,
+    pub cell: Cell,
     pub generation: u64,
     pub pixels: &'a [u8],
 }
@@ -1248,8 +1248,14 @@ impl Wayland {
         let make_ssd_rect = |w: i32, h: i32, color: [f32; 4]| -> Option<wlr::RectId> {
             backend.make_ssd_rect(&runtime, w, h, color)
         };
-        let make_ssd_buffer = |w: i32, h: i32, px: &[u8]| -> Option<wlr::BufferId> {
+        let make_ssd_buffer = |(w, h): (i32, i32), px: &[u8]| -> Option<wlr::BufferId> {
             backend.make_ssd_buffer(&runtime, w, h, px)
+        };
+        // It has the pixels of the output, but takes as much room as it was laid out for.
+        let show_at = |buffer: Option<wlr::BufferId>, cell: Cell| {
+            if let Some(buffer) = buffer {
+                runtime.set_buffer_dest_size(buffer, cell.size.0, cell.size.1);
+            }
         };
         let width = bar.width.max(1);
         let height = bar.height.max(1);
@@ -1326,23 +1332,20 @@ impl Wayland {
                         || visual.button_glyph_generations[i] != Some(raster.generation)
                     {
                         let updated = visual.button_glyphs[i].and_then(|buffer| {
-                            runtime.update_buffer(
-                                buffer,
-                                raster.width,
-                                raster.height,
-                                raster.pixels,
-                            )
+                            let (width, height) = raster.cell.px;
+                            runtime.update_buffer(buffer, width, height, raster.pixels)
                         });
                         if updated.is_none() {
                             if let Some(stale) = visual.button_glyphs[i].take() {
                                 runtime.remove_buffer(stale);
                             }
                             visual.button_glyphs[i] =
-                                make_ssd_buffer(raster.width, raster.height, raster.pixels);
+                                make_ssd_buffer(raster.cell.px, raster.pixels);
                             if let Some(buffer) = visual.button_glyphs[i] {
                                 place(runtime.buffer_node(buffer), rect);
                             }
                         }
+                        show_at(visual.button_glyphs[i], raster.cell);
                         visual.button_glyph_generations[i] =
                             visual.button_glyphs[i].map(|_| raster.generation);
                     }
@@ -1373,17 +1376,19 @@ impl Wayland {
                     // (its parent toplevel was torn down), so the node is
                     // dropped and rebuilt.
                     let updated = visual.title.and_then(|buffer| {
-                        runtime.update_buffer(buffer, raster.width, raster.height, raster.pixels)
+                        let (width, height) = raster.cell.px;
+                        runtime.update_buffer(buffer, width, height, raster.pixels)
                     });
                     if updated.is_none() {
                         if let Some(stale) = visual.title.take() {
                             runtime.remove_buffer(stale);
                         }
-                        visual.title = make_ssd_buffer(raster.width, raster.height, raster.pixels);
+                        visual.title = make_ssd_buffer(raster.cell.px, raster.pixels);
                         if let Some(buffer) = visual.title {
                             place(runtime.buffer_node(buffer), visual.band);
                         }
                     }
+                    show_at(visual.title, raster.cell);
                     // Only claim the generation if a node actually holds it:
                     // a refused `add_buffer_in_toplevel` must be retried on
                     // the next sync, not remembered as up to date.
@@ -1675,8 +1680,7 @@ mod tests {
             [0.1, 0.1, 0.1, 1.0],
             [[1.0, 0.0, 0.0, 1.0]; 3],
             Some(TitleRaster {
-                width: bar.width,
-                height: bar.height,
+                cell: Cell::new((bar.width, bar.height), 8, 1.0),
                 generation: 1,
                 pixels: &px,
             }),

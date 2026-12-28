@@ -127,6 +127,40 @@ pub fn snapped_geometry(output: Rectangle, zone: SnapZone, gap: i32) -> Rectangl
     }
 }
 
+/// [`snapped_geometry`], where two windows beside each other meet at a place that is `step` or a
+/// multiple of it from `start`, so that both are on whole pixels.
+#[must_use]
+pub fn snapped_on_pixels(
+    output: Rectangle,
+    zone: SnapZone,
+    gap: i32,
+    start: (i32, i32),
+    step: i32,
+) -> Rectangle {
+    use SnapZone::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
+    let mut at = snapped_geometry(output, zone, gap);
+    let past = |half: i32, start: i32| (half + gap - start).rem_euclid(step.max(1));
+    let across = past(output.x + output.width / 2, start.0);
+    let down = past(output.y + output.height / 2, start.1);
+    match zone {
+        Left | TopLeft | BottomLeft => at.width -= across,
+        Right | TopRight | BottomRight => {
+            at.x -= across;
+            at.width += across;
+        }
+        Top | Bottom => {}
+    }
+    match zone {
+        Top | TopLeft | TopRight => at.height -= down,
+        Bottom | BottomLeft | BottomRight => {
+            at.y -= down;
+            at.height += down;
+        }
+        Left | Right => {}
+    }
+    at
+}
+
 /// The geometry a maximized window occupies: the output rect inset by
 /// `gap` on every side (review finding I5 -- maximize had no geometry
 /// concept at all before).

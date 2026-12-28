@@ -26,6 +26,7 @@ use wayland_protocols::wp::security_context::v1::client::{
 
 use icedtea_contract::{LockScreenState, Rectangle};
 
+use crate::pixels::Cell;
 use crate::state::State;
 
 /// The record's file, in the unit's runtime directory.
@@ -539,7 +540,7 @@ pub(crate) struct LockScreen {
     notice_nodes: Vec<wlr::BufferId>,
     notice_backs: Vec<wlr::RectId>,
     /// The outputs that the notice was placed on.
-    notice_areas: Vec<Rectangle>,
+    notice_areas: Vec<(Rectangle, f64)>,
 }
 
 impl LockScreen {
@@ -965,7 +966,8 @@ impl State {
             }
             Notice::Asked => &ASKED,
         };
-        let areas: Vec<Rectangle> = self.outputs.values().map(|o| o.geometry).collect();
+        let areas = self.outputs.values().map(|o| o.geometry);
+        let areas: Vec<_> = areas.map(|area| (area, self.scale_at(area))).collect();
         if areas == self.lock_screen.notice_areas {
             return;
         }
@@ -984,26 +986,23 @@ impl State {
             return;
         };
         let height = crate::ime_overlay::OVERLAY_HEIGHT;
-        let lines: Vec<(i32, Vec<u8>)> = text
-            .iter()
-            .filter_map(|text| {
-                // The last glyph may reach a little past its advance.
-                let width = crate::ime_overlay::measure_preedit(fonts, text, 0).width + 2;
-                let pixels = crate::text::rasterize_title(
-                    fonts,
-                    swash,
-                    text,
-                    width,
-                    height,
-                    0,
-                    NOTICE_COLOR,
-                )?;
-                Some((width, pixels))
-            })
-            .collect();
-        let widest = lines.iter().map(|(width, _)| *width).max().unwrap_or(0);
-        let tallest = height * lines.len() as i32;
-        for area in &areas {
+        // The last glyph may reach a little past its advance.
+        let mut width_of = |text| crate::ime_overlay::measure_preedit(fonts, text, 0).width + 2;
+        let lines: Vec<(i32, &str)> = text.iter().map(|text| (width_of(text), *text)).collect();
+        let mut pictures = Vec::new();
+        for (_, scale) in &areas {
+            let mut draw = |(width, text): &(i32, &str)| {
+                let cell = Cell::new((*width, height), 0, *scale);
+                let (width, height) = cell.px;
+                crate::text::rasterize_title(fonts, swash, text, width, height, 0, NOTICE_COLOR)
+                    .map(|pixels| (cell, pixels))
+            };
+            pictures.push(lines.iter().filter_map(&mut draw).collect::<Vec<_>>());
+        }
+        for ((area, _), lines) in areas.iter().zip(&pictures) {
+            let widest = lines.iter().map(|(cell, _)| cell.size.0).max();
+            let widest = widest.unwrap_or(0);
+            let tallest = height * lines.len() as i32;
             let left = |width: i32| area.x + (area.width - width) / 2;
             let top = area.y + (area.height - tallest) / 2;
             // To be read on whatever the lock screen shows.
@@ -1015,12 +1014,20 @@ impl State {
                 }
                 Err(err) => tracing::warn!(%err, "no background for the lock notice"),
             }
-            for ((width, pixels), line) in lines.iter().zip(0..) {
-                let Some(node) = rt.add_buffer_in_band(wlr::Band::Lock, *width, height, pixels)
+            for ((cell, pixels), line) in lines.iter().zip(0..) {
+                let ((across, down), width) = (cell.px, cell.size.0);
+                let Some(node) = rt.add_buffer_in_band(wlr::Band::Lock, across, down, pixels)
                 else {
                     continue;
                 };
-                rt.set_buffer_position(node, left(*width), top + line * height);
+                rt.set_buffer_dest_size(node, width, height);
+                let at = self.on_pixels(Rectangle {
+                    x: left(width),
+                    y: top + line * height,
+                    width,
+                    height,
+                });
+                rt.set_buffer_position(node, at.x, at.y);
                 self.lock_screen.notice_nodes.push(node);
             }
         }
