@@ -2,12 +2,45 @@
 
 use crate::input::MIN_WINDOW_SIZE;
 use icedtea_contract::Rectangle;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// For how long after it was told a size a client may still be making up its mind on it: a
 /// terminal has whole lines, others do not get as small as they are told, and some draw more than
 /// once until they have it. What a client does later it does by itself.
 pub const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+
+/// What [`ANSWERS_WITHIN`] goes by. A test has it stand still but for what it lets pass, so that a
+/// slow machine makes no difference.
+#[derive(Clone, Debug, Default)]
+pub struct AnswerClock {
+    /// Since when it is held, and the milliseconds that have passed.
+    held: Option<(Instant, Arc<AtomicU64>)>,
+}
+
+impl AnswerClock {
+    pub fn held() -> Self {
+        Self {
+            held: Some((Instant::now(), Arc::default())),
+        }
+    }
+
+    pub fn now(&self) -> Instant {
+        self.held
+            .as_ref()
+            .map_or_else(Instant::now, |(at, passed)| {
+                *at + Duration::from_millis(passed.load(Ordering::SeqCst))
+            })
+    }
+
+    /// Have this much time pass, for one that is held.
+    pub fn pass(&self, millis: u64) {
+        if let Some((_, passed)) = &self.held {
+            passed.fetch_add(millis, Ordering::SeqCst);
+        }
+    }
+}
 
 /// `size` made no larger than `room`, but for what it has to be at least: the client's `min`, and
 /// what the user can still take hold of. It is never larger than it was.

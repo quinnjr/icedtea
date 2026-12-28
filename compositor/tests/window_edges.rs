@@ -529,6 +529,123 @@ fn what_is_yet_to_be_drawn_is_not_mixed_up_with_all_of_the_screen() {
     }
 }
 
+/// A client that has not drawn for long what it was told does not take it, as a terminal does not that
+/// is made larger by less than a cell, and only says that it heard. Its window is where it was after
+/// it was maximized, fullscreen or snapped, and not where it would have been with that size. Before
+/// that it may still draw it.
+// Mutation checks: have it be on its way for good; have it take its time anew with each commit.
+#[test]
+fn a_size_that_was_refused_moves_nothing() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_LEFT: u32 = 105;
+    for state in ["maximized", "fullscreen", "snapped"] {
+        for (by, wait) in [((-5, -7), 1000), ((-80, -60), 1000), ((-80, -60), 0)] {
+            let case = format!("{state}, {by:?}, twice {wait} ms");
+            let mut desk = Desk::new();
+            let mut keyboard = VirtualKeyboardClient::spawn(&desk.comp.socket);
+            let mut client = desk.map("refuses");
+            client.answer_later();
+            client.set_window_geometry((0, 0), (500, 300));
+            draw_late(&mut desk, &mut client, (500, 300));
+            desk.place("refuses", (300, 150));
+            let id = desk.id("refuses");
+            let was = desk.frame("refuses");
+            desk.drag(spots(was)[4].0, by);
+            let asked = desk.frame("refuses");
+            assert_ne!(asked, was, "{case}: control");
+            client.pump();
+            commit_bare(&mut desk, &mut client, None);
+            assert_eq!(desk.frame("refuses"), was, "{case}: control");
+            desk.comp.pass(wait);
+            // It says something else of the same picture, which is no answer either.
+            commit_bare(&mut desk, &mut client, Some((490, 295)));
+            commit_bare(&mut desk, &mut client, Some((500, 300)));
+            desk.comp.pass(wait);
+            let now = desk.frame("refuses");
+            assert_eq!(now, was, "{case}: control");
+
+            let mut turn = |desk: &mut Desk, client: &mut TestClient, is_on: bool| {
+                match state {
+                    "maximized" => desk.send(DbCommand::Maximize(id, is_on)),
+                    "fullscreen" => desk.send(DbCommand::Fullscreen(id, is_on)),
+                    _ => {
+                        keyboard.key_down(KEY_LEFTMETA);
+                        if !is_on {
+                            keyboard.key_down(KEY_LEFTSHIFT);
+                        }
+                        keyboard.key_press(KEY_LEFT);
+                        if !is_on {
+                            keyboard.key_up(KEY_LEFTSHIFT);
+                        }
+                        keyboard.key_up(KEY_LEFTMETA);
+                        keyboard.pump();
+                        desk.settle();
+                    }
+                }
+                client.pump();
+                let told = client.last_configure().expect("a size");
+                commit_bare(desk, client, Some(told));
+                draw_late(desk, client, told);
+            };
+            turn(&mut desk, &mut client, true);
+            let there = desk.frame("refuses");
+            assert!(there.x < 10 && there.height > 600, "{case}: {there:?}");
+            turn(&mut desk, &mut client, false);
+            let expected = if wait > 0 { was } else { asked };
+            assert_eq!(desk.frame("refuses"), expected, "{case}");
+            client.detach();
+        }
+    }
+}
+
+/// A window that was made larger by its left top corner is where that has it, however the client draws
+/// it while it is dragged by its title bar, and Escape ends that.
+// Mutation check: have the edges be forgotten with a commit that draws nothing.
+#[test]
+fn escape_from_a_drag_leaves_the_edges_as_they_were_made() {
+    for (bare_during, draws_during) in [(true, false), (true, true), (false, false)] {
+        let case = format!("bare {bare_during}, drawn {draws_during} during the drag");
+        let mut desk = Desk::new();
+        let mut keyboard = VirtualKeyboardClient::spawn(&desk.comp.socket);
+        let mut client = desk.map("escapes");
+        client.answer_later();
+        client.set_window_geometry((0, 0), (500, 300));
+        draw_late(&mut desk, &mut client, (500, 300));
+        desk.place("escapes", (300, 150));
+        let was = desk.frame("escapes");
+        desk.drag(spots(was)[4].0, (-80, -60));
+        let asked = desk.frame("escapes");
+        assert_ne!(asked, was, "{case}: control");
+        client.pump();
+        let told = client.last_configure().expect("a size");
+        desk.go((asked.x + 100, asked.y + 10));
+        desk.button(LEFT, true);
+        desk.go((asked.x + 200, asked.y + 90));
+        client.pump();
+        if bare_during {
+            commit_bare(&mut desk, &mut client, None);
+            let is = desk.frame("escapes");
+            assert_eq!((is.width, is.height), (was.width, was.height), "{case}");
+        }
+        if draws_during {
+            client.set_window_geometry((0, 0), told);
+            draw_late(&mut desk, &mut client, told);
+        }
+        keyboard.key_press(KEY_ESC);
+        desk.settle();
+        desk.button(LEFT, false);
+        client.pump();
+        if !draws_during {
+            commit_bare(&mut desk, &mut client, None);
+            client.set_window_geometry((0, 0), told);
+            draw_late(&mut desk, &mut client, told);
+        }
+        assert_eq!(desk.frame("escapes"), asked, "{case}");
+        client.detach();
+    }
+}
+
 /// A client that takes nothing of a drag to the left, and does not say so by drawing, chooses
 /// another size much later. That has nothing to do with the drag any more.
 // Mutation checks: have the edges stay for good; have them be forgotten with the first commit.
@@ -546,7 +663,7 @@ fn the_edges_of_a_drag_do_not_count_for_ever() {
         client.pump();
         commit_bare(&mut desk, &mut client, None);
         assert_eq!(desk.frame("silent"), was, "{wait} ms: control");
-        std::thread::sleep(std::time::Duration::from_millis(wait));
+        desk.comp.pass(wait);
         client.set_window_geometry((0, 0), (600, 380));
         draw_late(&mut desk, &mut client, (600, 380));
         let (x, y) = if is_left { (200, 70) } else { (300, 150) };
@@ -601,7 +718,7 @@ fn a_terminal_does_not_get_smaller_with_each_scale() {
             for next in [second, first] {
                 scale(&mut desk, next);
                 terminal.answer(&desk.comp, false);
-                std::thread::sleep(std::time::Duration::from_millis(2100));
+                desk.comp.pass(2100);
                 terminal.answer(&desk.comp, true);
             }
             assert_eq!(desk.frame("cells"), before, "{case}, late");
@@ -615,7 +732,6 @@ fn a_terminal_does_not_get_smaller_with_each_scale() {
 // Mutation checks: tell it what it was given; have a larger one be its answer.
 #[test]
 fn a_client_has_the_size_that_it_chooses() {
-    use std::time::Duration;
     for wait in [0, 500, 1500, 2300] {
         let desk = Desk::new();
         let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
@@ -628,7 +744,7 @@ fn a_client_has_the_size_that_it_chooses() {
         scale(1.25);
         window.catch_up(&desk.comp);
         assert!(window.answer_once(true), "{wait} ms: control");
-        std::thread::sleep(Duration::from_millis(wait));
+        desk.comp.pass(wait);
         window.resize((800, 450));
         let heard = window.client.sizes().len();
         let mut assert_has_it = |when: &str| {
@@ -667,7 +783,6 @@ fn a_client_has_the_size_that_it_chooses() {
 // drawn itself.
 #[test]
 fn a_terminal_may_draw_later_than_it_acknowledges() {
-    use std::time::Duration;
     for (first, second) in [(1.0, 1.75), (1.25, 1.5)] {
         for (is_focus, is_late, rounds, wait) in [
             (true, false, 10, 0),
@@ -687,7 +802,7 @@ fn a_terminal_may_draw_later_than_it_acknowledges() {
             let before = desk.frame("cells");
             for round in 0..rounds {
                 for next in [second, first] {
-                    std::thread::sleep(Duration::from_millis(wait));
+                    desk.comp.pass(wait);
                     scale(next);
                     terminal.catch_up(&desk.comp);
                     terminal.ack();
@@ -722,7 +837,6 @@ fn a_terminal_may_draw_later_than_it_acknowledges() {
 // Mutation check: go by the buffer alone.
 #[test]
 fn a_film_is_not_drawn_for_another_scale() {
-    use std::time::Duration;
     for (is_changed, wait) in [(false, 0), (true, 0), (true, 2300)] {
         let case = format!("changed {is_changed}, {wait} ms");
         let desk = Desk::new();
@@ -741,7 +855,7 @@ fn a_film_is_not_drawn_for_another_scale() {
             window.answer(&desk.comp, true);
         }
         assert!((window.scale - 1.25).abs() < 0.01, "{case}: control");
-        std::thread::sleep(Duration::from_millis(wait));
+        desk.comp.pass(wait);
         let heard = window.client.sizes().len();
         window.show_film((400, 200), (800, 400));
         window.catch_up(&desk.comp);

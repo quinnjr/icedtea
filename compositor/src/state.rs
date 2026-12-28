@@ -842,6 +842,8 @@ struct Undrawn {
     /// Whether that was for a window that does not float. As it comes off its place, or gets there,
     /// it is told something else, and may have this very size by its old picture.
     is_snapped: bool,
+    /// When its client first left it at that. It may never draw what it was told.
+    since: Instant,
 }
 
 /// What the user has made of a window by its edges, and its client has yet to answer.
@@ -955,6 +957,8 @@ pub struct State {
     /// The windows whose client has yet to draw the size that it was told, and may have acknowledged
     /// it.
     undrawn: HashMap<WindowId, Undrawn>,
+    /// The time that clients take to answer goes by this.
+    pub answer_clock: own_size::AnswerClock,
     /// Alt-tab cycling state, driven by `apply_action("cycle:alt_tab")` and
     /// ended by `end_alt_tab` (see its doc for the chosen end condition --
     /// driving this from a real keyboard filter is task 5's job).
@@ -1849,6 +1853,7 @@ impl State {
             drawn_scales: HashMap::new(),
             drawn: HashMap::new(),
             undrawn: HashMap::new(),
+            answer_clock: own_size::AnswerClock::default(),
             alt_tab: input::AltTabMachine::new(),
             drag: input::DragMachine::new(),
             resize: input::ResizeMachine::new(),
@@ -4085,16 +4090,26 @@ impl State {
     /// Take note that the client of window `id`, which `has` a size, was `told` another one.
     fn note_undrawn(&mut self, id: WindowId, has: (i32, i32), told: (i32, i32)) {
         let is_snapped = self.floating.contains_key(&id);
+        let before = self.undrawn.get(&id);
+        let before = before.filter(|it| it.told == told && it.is_snapped == is_snapped);
         let undrawn = Undrawn {
             has,
             told,
             is_snapped,
+            since: before.map_or_else(|| self.answer_clock.now(), |it| it.since),
         };
         self.undrawn.insert(id, undrawn);
     }
 
     /// Where window `id`, which is at `frame`, will be once its client has drawn what it was told.
+    /// One that has not done so for long does not want to, and stays as it is.
     fn frame_to_be(&self, id: WindowId, frame: Rectangle) -> Rectangle {
+        let now = self.answer_clock.now();
+        let is_over =
+            |it: &Undrawn| now.saturating_duration_since(it.since) >= own_size::ANSWERS_WITHIN;
+        if self.undrawn.get(&id).is_some_and(is_over) {
+            return frame;
+        }
         let (width, height) = self.size_to_tell(id, (frame.width, frame.height));
         let resized = self.resized.get(&id).filter(|it| it.frame == frame);
         let edges = resized.map(|it| it.edges).unwrap_or_default();
@@ -4112,8 +4127,9 @@ impl State {
     /// so, unless it has yet to draw what it was told.
     fn told_frame(&mut self, id: WindowId, frame: Rectangle) -> Rectangle {
         let (width, height) = self.size_to_tell(id, (frame.width, frame.height));
+        let now = self.answer_clock.now();
         if let Some(own) = self.own_sizes.get_mut(&id) {
-            own.tell((width, height), Instant::now());
+            own.tell((width, height), now);
         }
         Rectangle {
             width,
@@ -4168,7 +4184,7 @@ impl State {
         };
         let own = self.own_sizes.get(&id).copied();
         let mut own = own.unwrap_or_else(|| self.new_own_size(id, frame, room));
-        own.rescale(Instant::now());
+        own.rescale(self.answer_clock.now());
         self.own_sizes.insert(id, own);
         true
     }
@@ -4217,11 +4233,11 @@ impl State {
             return;
         }
         let min = self.frame_limits(id).min;
+        let now = self.answer_clock.now();
         let window = self.window_manager.get(id);
         let (Some(w), Some(own)) = (window, self.own_sizes.get_mut(&id)) else {
             return;
         };
-        let now = Instant::now();
         if has_drawn {
             own.hear(now);
         }
@@ -8679,7 +8695,7 @@ impl State {
         if self.resize.window_id() == Some(window_id) {
             return;
         }
-        let now = Instant::now();
+        let now = self.answer_clock.now();
         let resized = self.resized.remove(&window_id);
         // What it draws long after it heard of the resize is no answer to that.
         let mut resized = resized.filter(|it| !it.is_over(now));

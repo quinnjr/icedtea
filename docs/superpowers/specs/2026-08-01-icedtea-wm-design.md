@@ -297,6 +297,8 @@ and what the window's client draws there itself.
   surface goes by the surface, less the shadow that it had. Until it draws it has not answered,
   and is told the same size still, and its old picture is no choice of a size. The edges of a
   resize are forgotten two seconds after it first heard of that.
+  A window that is maximized, snapped or fullscreen before it drew comes back with what it was
+  told; after those two seconds that was refused, and it comes back as it is.
 - A touch on an edge does nothing yet: `wlr` does not say where a touch was.
 - As its screen gets smaller, by another mode or scale, or by a panel, or as it goes to another
   screen because its own is lost, a window that no longer fits gets as small as what is left, or

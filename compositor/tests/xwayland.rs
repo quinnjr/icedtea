@@ -651,9 +651,9 @@ fn an_x11_window_is_no_larger_than_the_screen() {
         assert_is_all((width / 2, height / 2));
     }
     // It is one later on. To be granted what it asked for gives it no more time.
-    std::thread::sleep(Duration::from_millis(1200));
+    comp.pass(1200);
     ask((told.0 - 5, told.1 - 7));
-    std::thread::sleep(Duration::from_millis(1200));
+    comp.pass(1200);
     ask((500, 300));
     scale(1.0);
     comp.settle();
