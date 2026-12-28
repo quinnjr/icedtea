@@ -1358,6 +1358,8 @@ pub struct Window {
     repaint_due: bool,
     /// See [`Window::commits`].
     commits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// See [`Window::show_if`]. Gone once it is on screen.
+    may_show: Option<Box<dyn FnMut() -> bool>>,
     /// Open popups, innermost (most recently opened) last -- the order
     /// `close_popup` must tear down in, and the order a nested `get_popup`
     /// picks its parent from.
@@ -1587,6 +1589,7 @@ impl Window {
             dirty: true,
             repaint_due: false,
             commits: std::sync::Arc::default(),
+            may_show: None,
             popups: Vec::new(),
             next_popup_key: 1,
             clipboard: None,
@@ -1938,6 +1941,15 @@ impl Window {
         self.surface.scale()
     }
 
+    /// Have [`crate::view::App::run`] ask `may_show` right before the window comes on screen, once
+    /// its first frame is painted. It does not come for as long as that says no.
+    ///
+    /// That is where one that is told to go at the same time can still be kept from it: a message
+    /// is not read before the frame that is under way is done.
+    pub fn show_if(&mut self, may_show: impl FnMut() -> bool + 'static) {
+        self.may_show = Some(Box::new(may_show));
+    }
+
     /// Limit where the main surface takes pointer and touch input to `rects`,
     /// in surface-local pixels; `None` gives it back the whole surface.
     ///
@@ -2279,6 +2291,11 @@ impl Window {
         self.buffers
             .upload_damage(index, &self.skia, damage)
             .map_err(SurfaceError::Shm)?;
+        if self.may_show.as_mut().is_some_and(|may_show| !may_show()) {
+            self.buffers.release(crate::shm::BufferSlot(index));
+            return Ok(false);
+        }
+        self.may_show = None;
         let wl_surface = self.surface.wl_surface().clone();
         let target = self.surface.target();
         wl_surface.attach(Some(self.buffers.wl_buffer(index)), 0, 0);
@@ -4525,6 +4542,33 @@ mod tests {
             window.paint_with(|_| {}).expect("paint"),
             "and there is one"
         );
+    }
+
+    // Mutation checks: do not ask; go on asking once it is there; keep the buffers.
+    #[test]
+    fn a_window_does_not_come_before_it_may() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let (_compositor, mut window) = live_window();
+        let commits = window.commits();
+        let commits = || commits.load(std::sync::atomic::Ordering::Relaxed);
+        let (may, asked) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        window.show_if({
+            let (may, asked) = (Rc::clone(&may), Rc::clone(&asked));
+            move || {
+                asked.set(asked.get() + 1);
+                may.get()
+            }
+        });
+        let count = crate::shm::POOL_MAX_BUFFERS + 1;
+        for _ in 0..count {
+            assert!(!window.paint_with(|_| {}).expect("paint"));
+        }
+        assert_eq!((commits(), asked.get()), (0, count));
+        may.set(true);
+        assert!(window.paint_with(|_| {}).expect("paint"));
+        assert!(window.paint_with(|_| {}).expect("paint"));
+        assert_eq!((commits(), asked.get()), (2, count + 1));
     }
 
     /// A buffer that comes back is given all that has changed since it was written, and that is
