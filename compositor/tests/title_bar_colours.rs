@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use desk::*;
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_compositor::decoration::button_rects;
+use icedtea_compositor::pixels::at_scale;
 use icedtea_contract::{Event, Rectangle};
 use icedtea_harness::{
-    CapturedFrame, Compositor, PopupAnchor, PopupGravity, PopupSpec, ScreencopyClient, TestClient,
-    VirtualPointerClient,
+    CapturedFrame, Compositor, OutputChange, OutputManagerClient, PopupAnchor, PopupGravity,
+    PopupSpec, ScreencopyClient, TestClient, VirtualPointerClient,
 };
 use icedtea_registry::{Registry, Store, Value};
 use icedtea_registry_schema::{Palette, appearance};
@@ -43,6 +44,7 @@ struct Bars {
     desk: Desk,
     screen: ScreencopyClient,
     registry: Registry,
+    scale: f64,
 }
 
 impl Bars {
@@ -64,7 +66,23 @@ impl Bars {
                 comp,
             },
             registry,
+            scale: 1.0,
         }
+    }
+
+    /// The same desktop on an output that shows it with more pixels.
+    fn at(scale: f64) -> Self {
+        let mut bars = Bars::new();
+        let (width, height) = bars.desk.size;
+        let [width, height] = [width, height].map(|side| at_scale(side, scale));
+        let socket = &bars.desk.comp.socket;
+        let name = OutputManagerClient::outputs(socket)[0].name.clone();
+        let change = OutputChange::ResizeScaled(width, height, scale);
+        OutputManagerClient::apply(socket, &name, change);
+        bars.desk.comp.settle();
+        assert_eq!(bars.desk.comp.output_size(), bars.desk.size);
+        bars.scale = scale;
+        bars
     }
 
     /// Have these settings be the ones that count.
@@ -84,6 +102,12 @@ impl Bars {
     /// The colour of a button of the window, and the whole of it with its symbol.
     fn button(&mut self, app_id: &str, index: usize) -> ([u8; 3], Vec<[u8; 3]>) {
         let at = button_rects(self.desk.frame(app_id))[index];
+        let at = Rectangle {
+            x: at_scale(at.x, self.scale),
+            y: at_scale(at.y, self.scale),
+            width: at_scale(at.width, self.scale),
+            height: at_scale(at.height, self.scale),
+        };
         let frame = self.screen.capture();
         let corner = frame.rgb(at.x as usize + 2, at.y as usize + 2);
         (corner, picture(&frame, at))
@@ -147,7 +171,20 @@ fn is_close(one: [u8; 3], other: [u8; 3]) -> bool {
 // it with the pointer on any button.
 #[test]
 fn only_the_active_window_has_an_accent() {
-    let mut bars = Bars::new();
+    only_the_active_one_at(1.0);
+}
+
+/// So it is where a title bar has more pixels than the desktop.
+// Mutation check: leave out the size that the symbols are shown at.
+#[test]
+fn only_the_active_window_has_an_accent_at_other_scales() {
+    for scale in [1.25, 1.75] {
+        only_the_active_one_at(scale);
+    }
+}
+
+fn only_the_active_one_at(scale: f64) {
+    let mut bars = Bars::at(scale);
     let [_one, _two] = ["one", "two"].map(|app_id| bars.desk.map(app_id));
     bars.desk.place("two", (500, 300));
     bars.desk.place("one", (60, 60));
