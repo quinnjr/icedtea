@@ -31,7 +31,7 @@ const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const MAX_WAITING: usize = 64;
 /// The most of each list that is kept.
 const MAX_KEPT: usize = 256;
-/// A server that takes longer than this for an answer hangs.
+/// A server that takes longer than this for an answer hangs, once it has let us in.
 const ANSWER: Duration = Duration::from_secs(10);
 /// The version of the protocol that we speak, though servers know up to 35. From
 /// 15 on, the lists have the states and ports of the devices as well: nothing
@@ -328,11 +328,7 @@ impl Session {
 
     /// Do what is due.
     pub fn go_on(&mut self, now: Instant) -> Result<(), String> {
-        if self
-            .waiting
-            .values()
-            .any(|(since, _)| *since + ANSWER <= now)
-        {
+        if self.answers_due().any(|at| at <= now) {
             return Err("it does not answer".to_owned());
         }
         if self.rest.is_some_and(|until| until <= now) {
@@ -356,9 +352,17 @@ impl Session {
 
     /// When [`Self::go_on`] has something to do again, if nothing comes.
     pub fn due(&self) -> Option<Instant> {
-        let answer = self.waiting.values().map(|(since, _)| *since + ANSWER);
         let round = self.rest.filter(|_| !self.stale.is_empty());
-        answer.chain(round).min()
+        self.answers_due().chain(round).min()
+    }
+
+    /// When the answers have to be there. For the first there is no limit: until it
+    /// comes there may be nobody but systemd, who holds the socket for a server.
+    fn answers_due(&self) -> impl Iterator<Item = Instant> {
+        self.waiting
+            .values()
+            .filter(|(_, waiting)| !matches!(waiting, Waiting::Auth))
+            .map(|(since, _)| *since + ANSWER)
     }
 
     /// The state, if it may be a new one.
@@ -421,7 +425,7 @@ impl Session {
 
     pub fn asked(&mut self, ask: Ask<Command>) {
         if !self.started {
-            let text = "the sound server is starting";
+            let text = "the sound server does not answer";
             return ask.answer(Err(fail(SystemError::NotAvailable, text)));
         }
         if self.waiting.len() >= MAX_WAITING {
@@ -635,11 +639,21 @@ mod tests {
         assert!(session.incoming.is_empty());
     }
 
-    /// Mutation check: have no limit in `go_on`.
+    /// Mutation check: have no limit in `go_on`, or have one for the first answer.
     #[test]
-    fn a_server_that_hangs_is_left() {
+    fn a_server_that_hangs_is_left_once_it_has_let_us_in() {
         let mut session = Session::new();
-        assert!(session.go_on(Instant::now()).is_ok());
+        let now = Instant::now();
+        assert!(session.go_on(now + ANSWER * 100).is_ok());
+        assert_eq!(session.due(), None);
+        let mut said = Vec::new();
+        let auth = AuthReply {
+            version: VERSION,
+            ..AuthReply::default()
+        };
+        pulse::write_reply_message(&mut said, 0, &auth, VERSION).unwrap();
+        session.received(&said, now).unwrap();
+        assert!(session.go_on(now).is_ok());
         let due = session.due().expect("an answer is due");
         assert!(session.go_on(due).is_err());
     }

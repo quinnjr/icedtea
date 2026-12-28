@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::system::SYSTEM_BUS_NAME;
 use support::client::Network;
-use support::{private_bus, wait, world};
+use support::{Mock, Reply, private_bus, sleeps, wait, world};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 fn daemon(world: &support::World) -> Command {
@@ -105,8 +105,10 @@ fn zbus_is_kept_quiet_whatever_is_asked_for() {
     let client = world.start();
     let network = Network::new(&client).unwrap();
     network.get_state().unwrap();
-    let log = world.log();
-    assert!(log.contains("DEBUG icedtea_system"), "{log}");
+    // It may have its name before it has said anything.
+    let log = wait("its own words", || {
+        Some(world.log()).filter(|log| log.contains("DEBUG icedtea_system"))
+    });
     for line in log.lines() {
         // The words after the time: the level, and who says it.
         let mut words = line.split_whitespace().skip(1);
@@ -114,20 +116,6 @@ fn zbus_is_kept_quiet_whatever_is_asked_for() {
             assert!(words.next().unwrap().starts_with("icedtea"), "{line}");
         }
     }
-}
-
-/// How often the threads of a process have gone to sleep.
-fn sleeps(process: u32) -> u64 {
-    let threads = std::fs::read_dir(format!("/proc/{process}/task")).unwrap();
-    threads
-        .filter_map(|thread| {
-            let status = std::fs::read_to_string(thread.ok()?.path().join("status")).ok()?;
-            let sleeps = status
-                .lines()
-                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
-            sleeps?.trim().parse::<u64>().ok()
-        })
-        .sum()
 }
 
 /// Mutation check: look at the clock now and then, or at the bus.
@@ -152,5 +140,37 @@ fn it_does_not_wake_while_nothing_happens() {
             (count, last) = (now, began.elapsed());
             woke.push(last);
         }
+    }
+}
+
+/// NetworkManager, BlueZ and UPower stop: that is told by the bus, and so is their return.
+// Mutation check: ask now and then whether a service is there again.
+#[test]
+fn it_does_not_wake_for_services_that_have_stopped() {
+    let Some(mut world) = world() else { return };
+    let services = [
+        ("org.freedesktop.NetworkManager", "GetManagedObjects"),
+        ("org.bluez", "GetManagedObjects"),
+        ("org.freedesktop.UPower", "GetAll"),
+    ];
+    let services = services.map(|(name, asked)| {
+        let mock = Mock::new(world.system(), name, |_, _, _, _| Reply::Paths(Vec::new()));
+        mock.appear();
+        (mock, asked)
+    });
+    let _client = world.start();
+    for (mock, asked) in &services {
+        mock.wait_for(asked);
+    }
+    for (mock, _) in &services {
+        mock.vanish();
+    }
+    world.is_quiet(Duration::from_secs(8), || {});
+    for (mock, asked) in &services {
+        let before = mock.called(asked).len();
+        mock.appear();
+        wait("to be asked again", || {
+            (mock.called(asked).len() > before).then_some(())
+        });
     }
 }
