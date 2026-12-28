@@ -275,15 +275,24 @@ fn private_runtime_dir() -> std::path::PathBuf {
 ///
 /// So another one waits for the first to be gone, and one that is asked for by
 /// the thread that has the first, which would wait for ever, is an error. A
-/// runner with a process for each test, like nextest, never has them wait.
+/// runner with a process for each test, like nextest, never has them wait. A
+/// test that builds its compositor without [`Compositor`] takes a [`Turn`]
+/// itself.
 static RUNNING: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
 static GONE: std::sync::Condvar = std::sync::Condvar::new();
 
-/// Held by a compositor for as long as it runs: see [`RUNNING`].
-struct Turn;
+/// Held for as long as there is a compositor: see [`RUNNING`].
+pub struct Turn(());
 
 impl Turn {
-    fn take() -> Turn {
+    /// Wait until there is no compositor in this process. To be dropped after all that belongs to
+    /// the one it is taken for.
+    ///
+    /// # Panics
+    ///
+    /// If this thread has one.
+    #[must_use]
+    pub fn take() -> Turn {
         let own = std::thread::current().id();
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(thread) = *running {
@@ -294,7 +303,7 @@ impl Turn {
             running = GONE.wait(running).unwrap_or_else(|e| e.into_inner());
         }
         *running = Some(own);
-        Turn
+        Turn(())
     }
 }
 
@@ -322,8 +331,6 @@ pub struct Compositor {
     /// in `Until::Stop`'s `dispatch(-1)`.
     wake: UnixStream,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Dropped after `drop` below has waited for the thread.
-    _turn: Turn,
 }
 
 impl Compositor {
@@ -357,6 +364,9 @@ impl Compositor {
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<DbCommand>();
 
         let thread = std::thread::spawn(move || {
+            // The first of its locals, and so the last to go, whoever still waits for it.
+            let _turn = turn;
+
             // Same order as `lib.rs::run()`, and load-bearing for the same
             // reasons documented there.
             let display = wlr::Display::new().expect("display");
@@ -564,7 +574,6 @@ impl Compositor {
             commands: cmd_tx,
             wake,
             thread: Some(thread),
-            _turn: turn,
         }
     }
 
@@ -7870,8 +7879,8 @@ mod tests {
         entry
     }
 
-    /// Mutation check: do not wait in `Turn::take`; or drop the turn before the
-    /// thread is waited for.
+    /// Mutation check: do not wait in `Turn::take`; or give the turn back once
+    /// it has started.
     #[test]
     fn another_compositor_waits_for_the_first_to_be_gone() {
         let first = Compositor::spawn();
