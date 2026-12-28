@@ -51,6 +51,7 @@ const PICTURE: u8 = 2;
 const NAME: u8 = 3;
 const DONE: u8 = 4;
 const SIZE: u8 = 5;
+const CHANGED: u8 = 6;
 /// The most bytes of a packet.
 const MOST: usize = 1024;
 
@@ -71,6 +72,8 @@ pub enum Found {
     Name(String),
     /// That was all, until something changes.
     Done,
+    /// Something has, and this one ends.
+    Changed,
 }
 
 impl Found {
@@ -95,6 +98,7 @@ impl Found {
             }
             Self::Name(name) => send(socket, NAME, name.as_bytes(), None),
             Self::Done => send(socket, DONE, &[], None),
+            Self::Changed => send(socket, CHANGED, &[], None),
         }
     }
 
@@ -127,6 +131,7 @@ impl Found {
             }
             NAME => Some(Self::Name(wire::plain(str::from_utf8(rest).ok()?))),
             DONE => rest.is_empty().then_some(Self::Done),
+            CHANGED => rest.is_empty().then_some(Self::Changed),
             _ => None,
         }
     }
@@ -184,7 +189,9 @@ fn receive(socket: impl AsFd) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
     let read = loop {
         let mut parts = [IoSliceMut::new(&mut packet)];
         match rustix::net::recvmsg(&socket, &mut parts, &mut more, flags) {
-            Err(Errno::INTR) => {}
+            // The other end has gone without reading all. This is told once, and before what it has
+            // said last.
+            Err(Errno::INTR | Errno::CONNRESET) => {}
             read => break read?.bytes,
         }
     };
@@ -333,6 +340,13 @@ impl Look {
             Ok(Found::Done) => {
                 running.is_done = true;
                 self.has_failed = false;
+                None
+            }
+            // Even if it was asked for one more picture meanwhile, which the next one gives.
+            Ok(Found::Changed) => {
+                running.is_done = true;
+                self.has_failed = false;
+                self.ends(now);
                 None
             }
             Ok(found) => Some(found),
@@ -523,7 +537,7 @@ fn look(socket: &OwnedFd) -> io::Result<()> {
             let _ = rustix::io::read(&changed, &mut [0; 8]);
             // One that cannot be read now is looked for by the next one.
             if load(&registry).map_or(true, |now| now != shown) {
-                return Ok(());
+                return Found::Changed.send(socket);
             }
         }
     }
@@ -693,6 +707,7 @@ pub mod tests {
             &[COLORS; 26],
             &[NAME, 0xff],
             &[DONE, 0],
+            &[CHANGED, 0],
             &[SIZE],
             &[0],
         ] {
@@ -856,6 +871,36 @@ pub mod tests {
             next_at: None,
             has_failed: false,
             ended: Vec::new(),
+        }
+    }
+
+    /// An output has another size just as the wallpaper changes: the next one is asked for all
+    /// pictures, as this one has not failed.
+    // Mutation checks: take it for a failure; go by whether it was done; forget the new size; hear
+    // only that it has gone.
+    #[test]
+    fn a_change_is_no_failure_while_it_is_asked_for_more() {
+        let now = Duration::from_secs(5);
+        for is_heard_first in [false, true] {
+            let (mut look, socket) = running();
+            look.want(1, 1, now);
+            Found::Done.send(&socket).expect("send");
+            assert!(look.hear(now).is_none());
+            Found::Changed.send(&socket).expect("send");
+            if is_heard_first {
+                assert!(look.hear(now).is_none());
+                look.want(2, 1, now);
+            } else {
+                look.want(2, 1, now);
+                // It goes without having read that.
+                drop(socket);
+                assert!(look.hear(now).is_none());
+            }
+            assert!(look.running.is_none());
+            assert!(!look.has_failed, "the next one is asked for pictures");
+            assert_eq!(look.due().map(|at| at <= now + PAUSE), Some(true));
+            assert_eq!(look.sizes, [(1, 1), (2, 1)]);
+            end(look);
         }
     }
 
