@@ -2,6 +2,7 @@
 
 use crate::css::node::Node;
 use crate::layout::{BoxDirection, Container};
+use crate::view::controller::DndState;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{BaselinePosition, Orientation};
 use crate::widgets::{Universal, WidgetEnum as _, prop_bool, prop_i64, prop_u16};
@@ -17,6 +18,7 @@ pub struct BoxC {
     /// Where extra space goes when children have baselines.
     pub baseline_position: BaselinePosition,
     universal: Universal,
+    dnd: DndState,
 }
 
 impl BoxC {
@@ -65,12 +67,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for BoxC {
                 u16::try_from(props.int(PropName::BaselinePosition, 1)).unwrap_or(1),
             ),
             universal: Universal::new(node, Kind::Box),
+            dnd: DndState::default(),
         };
         me.apply(node);
         me
     }
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
+        if self.dnd.set_prop(node, name, value) {
+            return;
+        }
         match name {
             PropName::Orientation => {
                 self.orientation = Orientation::from_prop(Some(value), Orientation::Horizontal);
@@ -98,7 +104,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for BoxC {
         matches!(ev, Event::Key(_))
     }
 
+    fn drag_offer(&self) -> Option<crate::dnd::DragPayload> {
+        self.dnd.offer()
+    }
+
+    fn drop_accepts(&self, offered: &[&str]) -> bool {
+        self.dnd.accepts(offered)
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if let Some(out) = self.dnd.on_event(ev, cx) {
+            return out;
+        }
         // Reconciliation (Task 8 fix-round, recorded as P3-D9): matches
         // `GenericC::on_event`'s own `Event::Key` arm. `Kind::Box` (this
         // controller) is not the catch-all `GenericC` — `build_controller`

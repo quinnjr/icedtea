@@ -725,6 +725,9 @@ struct Runtime<Msg> {
     /// cancelled, until released: that release is not the end of a click;
     /// see [`dismiss_popup_on_press`].
     spent_clicks: Vec<u32>,
+    /// The key that ended a drag, until released: held on, it repeats, and does nothing else;
+    /// see [`ends_drag`].
+    spent_key: Option<u32>,
     /// The last pointer position in window-frame space, so a button event
     /// (which carries none) can be aimed and localised.
     last_pointer: (f32, f32),
@@ -1377,6 +1380,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -1947,6 +1951,22 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
     }
 }
 
+/// Whether `key` is an Escape that puts an end to a drag, and to nothing else: neither a popup nor
+/// a widget hears of it.
+fn ends_drag<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
+    key.pressed
+        && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape
+        && rt
+            .dnd
+            .as_ref()
+            .is_some_and(|drag| drag.session.is_dragging())
+}
+
+/// Whether `key` is still the press that ended a drag: its repeats and its release.
+fn is_spent<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
+    rt.spent_key == Some(key.keycode) && (key.repeat || !key.pressed)
+}
+
 /// Escape on a popup surface dismisses it client-side, the popup half of
 /// [`crate::window::focus::Binding::Dismiss`] ("a popup destroys itself
 /// client-side; a window ignores it").
@@ -1963,7 +1983,10 @@ fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Op
     let InputEvent::Key(key) = event else {
         return None;
     };
-    if !matches!(window_binding(key), Some(Binding::Dismiss)) {
+    if !matches!(window_binding(key), Some(Binding::Dismiss))
+        || ends_drag(rt, key)
+        || is_spent(rt, key)
+    {
         return None;
     }
     let SurfaceTarget::Popup(popup) = rt.keyboard_target else {
@@ -2453,6 +2476,17 @@ fn route<Msg: Clone + 'static>(
         }
         return Vec::new();
     }
+    if let InputEvent::Key(key) = event {
+        if is_spent(rt, key) {
+            if !key.pressed {
+                rt.spent_key = None;
+            }
+            return Vec::new();
+        }
+        if rt.spent_key == Some(key.keycode) {
+            rt.spent_key = None;
+        }
+    }
     let target = match event {
         InputEvent::PointerEnter { target, .. } => {
             rt.pointer_target = *target;
@@ -2509,6 +2543,8 @@ fn route<Msg: Clone + 'static>(
             rt.focus.set_away(true);
             was
         }
+        // The drag is where the pointer is.
+        InputEvent::Key(key) if ends_drag(rt, key) => rt.pointer_target,
         InputEvent::Key(_) => rt.keyboard_target,
         // Comes before the keyboard does, so it names the surface itself.
         InputEvent::TextInputEnter { target } | InputEvent::TextInputLeave { target } => *target,
@@ -2998,24 +3034,18 @@ fn route_surface<Msg: Clone + 'static>(
                 pending.push((node, Event::Scroll(*scroll)));
             }
         }
-        InputEvent::Key(key) => {
-            // M6: `Escape` cancels an in-flight drag before normal key
-            // routing. A merely-armed press clears silently (no drag began,
-            // so the source owes nothing); a dragging session notifies the
-            // target and the source, then every path below sees no drag.
-            if key.pressed
-                && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape
-                && let Some(drag) = rt.dnd.take()
-                && drag.session.is_dragging()
-            {
-                rt.spent_clicks.push(crate::window::layer::BTN_LEFT);
-                let ActiveDrag {
-                    source, mut target, ..
-                } = drag;
-                if let Some(node) = target.take() {
-                    pending.push((node, Event::DragLeave));
-                }
+        InputEvent::Key(key) if ends_drag(rt, key) => {
+            rt.spent_key = Some(key.keycode);
+            rt.spent_clicks.push(crate::window::layer::BTN_LEFT);
+            if let Some(ActiveDrag { source, target, .. }) = rt.dnd.take() {
+                pending.extend(target.map(|node| (node, Event::DragLeave)));
                 pending.push((source, Event::DragEnd { dropped: false }));
+            }
+        }
+        InputEvent::Key(key) => {
+            // No drag begins from a press that was held through an Escape.
+            if key.pressed && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape {
+                rt.dnd = None;
             }
             // GTK's focus-visible rule (`_gtk_window_update_focus_visible`),
             // fed every key both ways *before* the key is acted on, so the
@@ -3646,6 +3676,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -4616,6 +4647,7 @@ mod tests {
             window_focus_at: FocusPlace::default(),
             focused_below: None,
             spent_clicks: Vec::new(),
+            spent_key: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,

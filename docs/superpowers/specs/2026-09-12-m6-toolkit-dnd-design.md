@@ -120,7 +120,7 @@ While a drag hovers an accepting target, `GenericC` adds the
 The source has the `drag-source` class (`dnd::DRAG_SOURCE_CLASS`) from
 `DragStart` to `DragEnd`. A source that is a target too can have both, as a drag
 begins over it. Theme styling of the classes is theme business (Adwaita has
-none, the start menu's sheet has it for its tiles); the toolkit guarantees the
+none, the start menu's sheet has the source's for its tiles); the toolkit guarantees the
 classes, tests assert them.
 
 ## 5. Runtime routing (`view/app.rs`, additive arms in `route_input`)
@@ -137,7 +137,8 @@ classes, tests assert them.
   dragging, deliver `Drop` (negotiated payload) to the target if any, then
   `DragEnd{dropped}` to the source, and clear.
 - `Escape` keypress while dragging cancels (`DragLeave` + `DragEnd{false}`,
-  clear) before normal key routing.
+  clear) and does nothing else: neither a widget nor a popup hears of that
+  press, its repeats or its release. The next one is a key like any other.
 
 Deviation D1 (documented, not hidden): during a drag the source *also*
 keeps its normal grabbed motion/up events. Rationale: the grab owns button
@@ -150,12 +151,12 @@ clear, covered by a deletion-verified test.
 
 - **Dedicated widget controllers — adopted in part (shipped).** v1
   sources/targets were `GenericC` nodes only (deviation M6-D2: e.g.
-  `ListBoxRow`; `Button`/`Box`/`Label` have their own controllers whose trait
+  `ListBoxRow`; `Button`/`Box`/`Label` had their own controllers whose trait
   defaults kept them out). The follow-up ships: the three fields and the six
   `Event` arms live in a shared `DndState` that a dedicated controller holds,
   and `Event::PointerCancel` clears that controller's own press latch before
   `DragStart` (so a drag is never also a click). Adopted: `ButtonC`, `EntryC`,
-  `LabelC`, `ListBoxC`. The rest of the kind table is the same two-line
+  `LabelC`, `ListBoxC`, `BoxC`. The rest of the kind table is the same two-line
   delegation (`self.dnd.set_prop`, `self.dnd.on_event`); it is left to the
   widget owners as the remaining mechanical work.
 - **Touch drags.** Pointer only. (M4.2 covers touch crate-side; a toolkit

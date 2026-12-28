@@ -388,6 +388,121 @@ fn escape_mid_drag_cancels_and_clears_the_highlight() {
     );
 }
 
+/// The Escape that ends a drag does nothing else, however long it is held: a menu in which a tile
+/// is dragged stays open. The next one is one for the menu again.
+// Mutation checks: leave out `is_spent` in `route`, or have `ends_drag` say no.
+#[test]
+fn the_escape_that_ends_a_drag_is_no_other_key() {
+    let (chip, target) = geometry();
+    let log: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = Rc::clone(&log);
+    let escape = |pressed: bool, repeat: bool| {
+        let mut key = Headless::key("Escape");
+        (key.pressed, key.repeat) = (pressed, repeat);
+        ScriptStep::Event(InputEvent::Key(key))
+    };
+    App::new(
+        (),
+        move |(): &mut (), msg: Msg| -> Cmd<Msg> {
+            sink.borrow_mut().push(format!("{msg:?}"));
+            Cmd::None
+        },
+        |model: &()| {
+            box_::<Msg>(Orientation::Vertical, [dnd_view(model)])
+                .focusable(true)
+                .on_key(|key| {
+                    let what = if key.pressed { "pressed" } else { "released" };
+                    Some(Msg::Dropped(what.to_owned()))
+                })
+        },
+    )
+    .with_sheet(sheet())
+    .with_fonts(FontDatabase::probe_only())
+    .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()))
+    .run_offscreen(
+        (240, 120),
+        Rc::new(ManualClock::new()),
+        vec![
+            ScriptStep::Event(InputEvent::KeyboardEnter {
+                serial: 1,
+                target: SurfaceTarget::Window,
+            }),
+            enter(chip.0, chip.1, 1),
+            button(true, 2),
+            motion(chip.0 + 15.0, chip.1),
+            motion(target.0, target.1),
+            escape(true, false),
+            escape(true, true),
+            escape(false, false),
+            button(false, 3),
+            escape(true, false),
+        ],
+    )
+    .expect("the offscreen loop runs");
+    assert_eq!(
+        log.borrow().as_slice(),
+        [
+            "DragStarted",
+            "Entered",
+            "Moved",
+            "Left",
+            "DragEnded(false)",
+            "Dropped(\"pressed\")"
+        ]
+    );
+}
+
+/// A box takes a drop anywhere in it, also beside what is in it, and the drag's place in it.
+// Mutation check: have `BoxC` leave out `drop_accepts`.
+#[test]
+fn a_box_is_a_target_too() {
+    fn view(_: &()) -> View<Msg> {
+        box_::<Msg>(
+            Orientation::Vertical,
+            [
+                widget::<Msg>(Kind::ListBoxRow)
+                    .key("chip")
+                    .drag_source("chip-payload"),
+                box_::<Msg>(Orientation::Horizontal, [widget::<Msg>(Kind::ListBoxRow)])
+                    .key("target")
+                    .drop_accept("text/plain")
+                    .on_drag_motion(|x, y| Msg::Dropped(format!("{x} {y}")))
+                    .on_drop(|text: &str| Msg::Dropped(text.to_owned())),
+            ],
+        )
+    }
+    let (chip, target) = geometry_of(view);
+    let log: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = Rc::clone(&log);
+    App::new(
+        (),
+        move |(): &mut (), msg: Msg| -> Cmd<Msg> {
+            sink.borrow_mut().push(format!("{msg:?}"));
+            Cmd::None
+        },
+        view,
+    )
+    .with_sheet(sheet())
+    .with_fonts(FontDatabase::probe_only())
+    .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()))
+    .run_offscreen(
+        (240, 120),
+        Rc::new(ManualClock::new()),
+        vec![
+            enter(chip.0, chip.1, 1),
+            button(true, 2),
+            motion(chip.0 + 15.0, chip.1),
+            motion(target.0, target.1),
+            button(false, 3),
+        ],
+    )
+    .expect("the offscreen loop runs");
+    let log = log.borrow();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(log[0].ends_with(" 12\")"), "it is 24 high: {log:?}");
+    assert_eq!(log[1], "Dropped(\"chip-payload\")");
+}
+
 #[test]
 fn a_dedicated_button_source_drops_onto_a_dedicated_entry_target() {
     let (chip, target) = geometry_of(dedicated_dnd_view);
