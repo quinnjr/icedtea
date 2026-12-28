@@ -34,12 +34,12 @@ use crate::compositor_client::CompositorCommands;
 use crate::launcher::TaskbarPin;
 use crate::launcher_view::{in_full, row_text, text_cells};
 use crate::switcher::{Switcher, name_of};
-use crate::system_client::{NoSystem, SystemCommands, Task};
+use crate::system_client::{NoSystem, Setting, SystemCommands, Task};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 use crate::tray::{Side, SystemUpdate, Target, Tray};
 use crate::tray_items::{ItemUpdate, Order};
 use crate::tray_keys::{Keys, KeysMsg};
-use crate::tray_popup::{self, PopupMsg};
+use crate::tray_popup::{self, Focus, PopupMsg};
 use crate::tray_store::TrayStore;
 use crate::tray_view::{self, TrayMsg};
 
@@ -1000,7 +1000,12 @@ fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
             tray.side(&name) == Some(Side::Behind) && tray.step(&name, step)
         }
         TrayMsg::Wheel(notches) => {
-            tray_popup::wheel(&mut m.tray.borrow_mut(), notches, &*m.commands);
+            tray_popup::wheel(
+                &mut m.tray.borrow_mut(),
+                Setting::Output,
+                notches,
+                &*m.commands,
+            );
             return Cmd::None;
         }
         TrayMsg::Mute => {
@@ -1013,15 +1018,11 @@ fn update_tray(m: &mut PanelModel, msg: TrayMsg) -> Cmd<Msg> {
             if is_pressed {
                 return close_popover(m);
             }
-            return both(sync_tray(m), focus_on(focus));
+            return both(sync_tray(m), Focus::cmd(focus));
         }
         msg => tray_view::drag(&mut m.tray.borrow_mut(), msg),
     };
     moved_in_tray(m, has_moved)
-}
-
-fn focus_on(id: Option<&'static str>) -> Cmd<Msg> {
-    id.map_or(Cmd::None, |id| Cmd::FocusId(id.to_string()))
 }
 
 fn save_tray(m: &PanelModel, places: Places) {
@@ -1193,7 +1194,7 @@ fn take(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 _ => {}
             }
             let focus = tray_popup::news(&mut m.tray.borrow_mut(), news, &*m.commands);
-            both(sync_tray(m), focus_on(focus))
+            both(sync_tray(m), Focus::cmd(focus))
         }
         Msg::TrayPlaces(places) => {
             m.tray_keys.tell(KeysMsg::Places(places.clone()));
@@ -1432,7 +1433,10 @@ fn take(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 }
                 Opener::TrayIcon => {
                     let resize = sync_tray(m);
-                    both(resize, in_popover(m, focus_on(Some(tray_popup::FIRST))))
+                    both(
+                        resize,
+                        in_popover(m, Focus::cmd(Some(Focus::To(tray_popup::FIRST)))),
+                    )
                 }
             }
         }

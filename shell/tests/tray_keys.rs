@@ -12,7 +12,10 @@ use icedtea_contract::system::{
     AUDIO_IFACE, AudioDevice, AudioState, BLUETOOTH_IFACE, BluetoothState, POWER_IFACE, PowerState,
     SYSTEM_BUS_NAME, SYSTEM_PATH,
 };
-use icedtea_harness::{Compositor, SessionLockClient, TestClient, VirtualKeyboardClient};
+use icedtea_harness::{
+    Compositor, ScreencopyClient, SessionLockClient, TestClient, VirtualKeyboardClient,
+    VirtualPointerClient,
+};
 use rustix::process::{Pid, Signal, kill_process};
 
 mod support;
@@ -26,6 +29,7 @@ const B: u32 = 48;
 const RIGHT: u32 = 106;
 const DOWN: u32 = 108;
 const SUPER: u32 = 125;
+const LEFT: u32 = 0x110;
 
 macro_rules! device {
     ($name:ident, $state:ty, $iface:expr) => {
@@ -97,6 +101,7 @@ impl Drop for Shell {
 struct Desktop {
     shell: Shell,
     keyboard: VirtualKeyboardClient,
+    pointer: VirtualPointerClient,
     window: TestClient,
     compositor: Compositor,
     /// What the bar says of its last frame, and what the surface does.
@@ -154,6 +159,54 @@ impl Desktop {
                 since = Instant::now();
             }
         }
+    }
+
+    /// Where the middle of this is that is in the bar, which is at the bottom.
+    fn on_bar(&self, id: &str) -> (f64, f64) {
+        let report = std::fs::read_to_string(&self.bar).unwrap_or_default();
+        let place = |id: &str| -> Vec<f64> {
+            let start = format!("alloc {id} ");
+            let line = report.lines().rev().find_map(|it| it.strip_prefix(&start));
+            let numbers = line.expect("it is there").split_whitespace();
+            numbers.filter_map(|it| it.parse().ok()).collect()
+        };
+        let (it, bar) = (place(id), place("bar"));
+        let below = f64::from(self.compositor.output_size().1) - bar[3];
+        (it[0] + it[2] / 2.0, below + it[1] + it[3] / 2.0)
+    }
+
+    /// What is on the screen above the bar, once that stays as it is.
+    fn above_bar(&self) -> Vec<u8> {
+        let mut client = ScreencopyClient::spawn(&self.compositor.socket);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last = Vec::new();
+        loop {
+            assert!(Instant::now() < deadline, "it moves all the time");
+            let mut frame = client.capture();
+            let rows = frame.height as usize - 80;
+            frame.bytes.truncate(rows * frame.stride as usize);
+            if frame.bytes == last {
+                return last;
+            }
+            last = frame.bytes;
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    fn point(&mut self, (x, y): (f64, f64)) {
+        let (width, height) = self.compositor.output_size();
+        self.pointer
+            .motion_absolute(x, y, width as u32, height as u32);
+        self.pointer.frame();
+        self.pointer.pump();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    fn button(&mut self, is_pressed: bool) {
+        self.pointer.button(LEFT, is_pressed);
+        self.pointer.frame();
+        self.pointer.pump();
+        self.settle();
     }
 
     /// The icons in the bar, from the left.
@@ -241,6 +294,7 @@ fn desktop(home: &TempDir, hold: Duration) -> Desktop {
     let mut it = Desktop {
         shell: start(home, &compositor),
         keyboard: compositor.keyboard(),
+        pointer: compositor.pointer(),
         window: TestClient::map_decorated_toplevel(&compositor.socket, "a", "A"),
         compositor,
         area: bar.with_extension("tray"),
@@ -252,11 +306,49 @@ fn desktop(home: &TempDir, hold: Duration) -> Desktop {
     it
 }
 
+/// An icon in the bar is where the user leaves it, but for Escape: that ends the drag, and the
+/// window hears nothing of it.
+// Mutation checks: have the compositor send Escape on; have the bar go on with the drag.
+fn when_an_icon_is_dragged(it: &mut Desktop) {
+    for (is_escaped, after) in [(true, ["sound", "battery"]), (false, ["battery", "sound"])] {
+        let before = it.window.key_events();
+        let (from, to) = (it.on_bar("tray_icon_battery"), it.on_bar("tray_icon_sound"));
+        it.point(from);
+        it.button(true);
+        for part in 1..=8 {
+            let to = to.0 - 8.0;
+            it.point((from.0 + (to - from.0) * f64::from(part) / 8.0, from.1));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        if is_escaped {
+            it.keyboard.key_press(ESCAPE);
+        }
+        it.button(false);
+        let case = format!("a drag, Escape: {is_escaped}");
+        it.wait_for_bar(&case, &after);
+        std::thread::sleep(Duration::from_millis(500));
+        it.settle();
+        assert_eq!(it.in_bar(), after, "{case}");
+        assert_eq!(it.window.key_events(), before, "{case}");
+        assert!(it.window.toplevel_has_keyboard(), "{case}");
+    }
+    // As it was.
+    let (from, to) = (it.on_bar("tray_icon_sound"), it.on_bar("tray_icon_battery"));
+    it.point(from);
+    it.button(true);
+    for part in 1..=8 {
+        let to = to.0 - 8.0;
+        it.point((from.0 + (to - from.0) * f64::from(part) / 8.0, from.1));
+    }
+    it.button(false);
+    it.wait_for_bar("back again", &["sound", "battery"]);
+}
+
 /// The shortcut opens it, and all that is typed from then on is for it, however long it takes to
 /// come: icons are moved with it alone. It is gone with Escape, the shortcut again, or the shell,
 /// and each time the window has the keyboard again, and every key that comes after.
 // Mutation checks: hold nothing for it; do not answer the shortcut; leave the surface open for the
-// second shortcut; do not tell the bar what was moved.
+// second shortcut; do not tell the bar what was moved; have no ring after the popup.
 #[test]
 fn the_keyboard_has_the_notification_area_to_itself() {
     let Some(bus) = private_bus::spawn() else {
@@ -269,6 +361,8 @@ fn the_keyboard_has_the_notification_area_to_itself() {
     // For a machine that is slow by itself.
     let mut it = desktop(&home, Duration::from_secs(10));
     it.wait_held();
+
+    when_an_icon_is_dragged(&mut it);
 
     // To the second icon, and that behind the arrow.
     let before = it.window.keys_pressed().len();
@@ -285,10 +379,17 @@ fn the_keyboard_has_the_notification_area_to_itself() {
     // It is still there. The icon has the keyboard, and goes back.
     it.with(CTRL, DOWN);
     it.wait_for_bar("back", &["sound", "battery"]);
-    // Its popup takes the first Escape.
+    // Its popup takes the first Escape, and the icon has its ring again.
+    let before_it = it.above_bar();
     it.type_keys(&[ENTER]);
     std::thread::sleep(Duration::from_millis(500));
+    assert_ne!(it.above_bar(), before_it, "its popup is there");
     it.type_keys(&[ESCAPE]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while it.above_bar() != before_it {
+        assert!(Instant::now() < deadline, "it is not as it was: no ring");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     std::thread::sleep(Duration::from_millis(500));
     it.window.pump();
     assert!(!it.window.toplevel_has_keyboard(), "the area is there");

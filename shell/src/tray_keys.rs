@@ -21,10 +21,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use xkbcommon::xkb;
 
 use crate::panel::{LauncherStage, Msg};
-use crate::system_client::SystemCommands;
+use crate::system_client::{Setting, SystemCommands};
 use crate::tray::{Side, SystemUpdate, Target, Tray};
 use crate::tray_items::{ItemUpdate, Order};
-use crate::tray_popup::{self, PopupMsg};
+use crate::tray_popup::{self, Focus, PopupMsg};
 use crate::tray_view::{self, TrayMsg};
 
 /// What the surface is told: by the bar, and by the user.
@@ -416,10 +416,6 @@ fn update(m: &mut KeysModel, msg: KeysMsg) -> Cmd<KeysMsg> {
     cmd
 }
 
-fn focus_on(id: Option<&'static str>) -> Cmd<KeysMsg> {
-    id.map_or(Cmd::None, |id| Cmd::FocusId(id.to_string()))
-}
-
 fn take(m: &mut KeysModel, msg: KeysMsg) -> Cmd<KeysMsg> {
     let chosen = m.tray.borrow().chosen.clone();
     match msg {
@@ -429,7 +425,7 @@ fn take(m: &mut KeysModel, msg: KeysMsg) -> Cmd<KeysMsg> {
                 return m.activated(name, *is_done);
             }
             let focus = tray_popup::news(&mut m.tray.borrow_mut(), news, &*m.commands);
-            Cmd::Batch(vec![m.changed(chosen.as_deref()), focus_on(focus)])
+            Cmd::Batch(vec![m.changed(chosen.as_deref()), Focus::cmd(focus)])
         }
         KeysMsg::Places(places) => {
             let mut tray = m.tray.borrow_mut();
@@ -449,7 +445,10 @@ fn take(m: &mut KeysModel, msg: KeysMsg) -> Cmd<KeysMsg> {
         KeysMsg::Popup(PopupEvent::Opened(key)) => {
             m.popup = Some(key);
             // It may be another size by now.
-            Cmd::Batch(vec![m.changed(None), focus_on(Some(tray_popup::FIRST))])
+            Cmd::Batch(vec![
+                m.changed(None),
+                Focus::cmd(Some(Focus::To(tray_popup::FIRST))),
+            ])
         }
         KeysMsg::Popup(_) => {
             (m.popup, m.popup_of) = (None, None);
@@ -531,7 +530,7 @@ fn update_tray(m: &mut KeysModel, msg: TrayMsg) -> Cmd<KeysMsg> {
             tray.step(&name, step)
         }
         TrayMsg::Wheel(notches) => {
-            tray_popup::wheel(&mut tray, notches, &*m.commands);
+            tray_popup::wheel(&mut tray, Setting::Output, notches, &*m.commands);
             return Cmd::None;
         }
         TrayMsg::Mute => {
@@ -545,7 +544,7 @@ fn update_tray(m: &mut KeysModel, msg: TrayMsg) -> Cmd<KeysMsg> {
             if is_pressed {
                 return Cmd::Quit;
             }
-            return Cmd::Batch(vec![m.changed(None), focus_on(focus)]);
+            return Cmd::Batch(vec![m.changed(None), Focus::cmd(focus)]);
         }
         // With a pointer the icons can be dragged here too.
         msg => tray_view::drag(&mut tray, msg),

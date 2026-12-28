@@ -233,6 +233,11 @@
     background-color: @control_active_bg;
 }
 
+/* An entry of a program's menu that can't be chosen now. */
+#tray_popup button.tray-row.unavailable {
+    color: @text_disabled;
+}
+
 #tray_popup button.tray-row:focus-visible {
     outline: 2px solid @text;
     outline-offset: -2px;

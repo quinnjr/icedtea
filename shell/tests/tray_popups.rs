@@ -20,9 +20,11 @@ use icedtea_ui::gallery::Theme;
 use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use support::Panel;
 
+const KEY_ESCAPE: u32 = 1;
 const KEY_1: u32 = 2;
 const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
+const KEY_MENU: u32 = 127;
 
 fn tell(panel: &Panel, news: SystemUpdate) {
     panel.send(Msg::System(Arc::new(news)));
@@ -250,10 +252,105 @@ fn a_network_is_joined_with_its_password() {
     wait_there(&panel, "tray_passphrase");
 }
 
+/// The field that is there again after a password was refused has the keyboard, whenever the
+/// service comes to say so; unless the user has gone elsewhere, where it stays.
+// Mutation checks: ask for it before it is there, or not again; take the keyboard from another row.
+#[test]
+fn a_refused_password_is_typed_again() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+    seed(&panel);
+    open(&mut panel, "network", 0);
+    wait_told(&panel, &["[] Scan"]);
+    let (x, y) = panel.popup_point("tray_row_1");
+    panel.click(x, y);
+    wait_there(&panel, "tray_passphrase");
+    let state = |link| {
+        let mut home = wifi("Home", WifiSecurity::Personal, 82, "1");
+        home.link = Link::On;
+        let mut cafe = wifi("Cafe on the corner", WifiSecurity::Personal, 55, "");
+        cafe.link = link;
+        SystemUpdate::Network(NetworkState {
+            available: true,
+            enabled: true,
+            reach: Reach::Online,
+            has_wifi: true,
+            wifi_enabled: true,
+            networks: vec![home, cafe],
+            ..NetworkState::default()
+        })
+    };
+    let pause = || std::thread::sleep(Duration::from_millis(300));
+    // Type a password and have it tried. The row, if it was.
+    let mut try_one = |panel: &Panel| {
+        pause();
+        for _ in 0..8 {
+            keyboard.key_press(KEY_A);
+        }
+        pause();
+        keyboard.key_press(KEY_ENTER);
+        pause();
+        let task = told(panel).pop()?;
+        assert!(task.contains("Join {"), "{task}");
+        Some(task[1..].split("] ").next()?.to_string())
+    };
+    let row = try_one(&panel).expect("the first one is tried");
+    let refuse = |panel: &Panel, is_late: bool| {
+        if is_late {
+            tell(panel, state(Link::Connecting));
+        }
+        pause();
+        let wrong = Err(Some(SystemError::BadPassphrase));
+        tell(panel, SystemUpdate::Done(row.clone(), wrong));
+        pause();
+        if is_late {
+            tell(panel, state(Link::Off));
+        }
+        wait_there(panel, "tray_passphrase");
+    };
+    for is_late in [false, true, true] {
+        refuse(&panel, is_late);
+        let again = try_one(&panel);
+        assert_eq!(again.as_ref(), Some(&row), "late: {is_late}");
+    }
+    // The user goes to another row, and presses that.
+    let (x, y) = panel.popup_point("tray_row_0");
+    panel.click(x, y);
+    pause();
+    panel.click(x, y);
+    refuse_quietly(&panel, &row);
+    pause();
+    assert_eq!(try_one(&panel), None, "it is elsewhere");
+}
+
+fn refuse_quietly(panel: &Panel, row: &str) {
+    let wrong = Err(Some(SystemError::BadPassphrase));
+    tell(panel, SystemUpdate::Done(row.to_string(), wrong));
+}
+
+/// The wheel over a slider is for that, and does not scroll the pop-up.
+// Mutation check: leave the wheel to what is around the slider.
+#[test]
+fn the_wheel_turns_the_slider_below_it() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    seed(&panel);
+    open(&mut panel, "sound", 0);
+    told(&panel);
+    for (slider, to) in [
+        ("Output", "Output 40"),
+        ("Stream(2)", "Stream(2) 50"),
+        ("Input", "Input 75"),
+    ] {
+        let (x, y) = panel.popup_point(&format!("tray_slider_{slider}"));
+        panel.wheel(x, y);
+        wait_told(&panel, &[to]);
+    }
+}
+
 /// The right button and the Menu key show what else can be done with a network or a device. One
 /// that is in use is asked about, and stays unless the user says so once more.
 // Mutation checks: show it for one that is not saved; have the keyboard do nothing; do not ask; ask
-// about one that is not in use; have the keyboard on what forgets it.
+// about one that is not in use; have the keyboard on what forgets it, or on nothing after it.
 #[test]
 fn what_is_known_can_be_forgotten() {
     let mut panel = Panel::spawn(Theme::Dark);
@@ -286,6 +383,15 @@ fn what_is_known_can_be_forgotten() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(told(&panel).is_empty(), "it is kept");
+    // The row has the keyboard again.
+    std::thread::sleep(Duration::from_millis(300));
+    keyboard.key_press(KEY_MENU);
+    wait_there(&panel, "tray_more_of_row");
+    keyboard.key_press(KEY_ESCAPE);
+    panel.wait_until(|_| panel.popup_report().is_empty(), "it closes");
+    open(&mut panel, "network", 0);
+    wait_told(&panel, &["[] Scan"]);
+    wait_there(&panel, "tray_row_0");
     panel.click_button(x, y, BTN_RIGHT);
     wait_there(&panel, "tray_more_of_row");
     let (x, y) = panel.popup_point("tray_more_of_row");

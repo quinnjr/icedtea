@@ -16,7 +16,7 @@ use icedtea_ui::view::builders::{
     BoxExt, ImageExt, LabelExt, PasswordEntryExt, ScaleExt, ScrolledWindowExt, box_, button,
     button_from, entry, image_named, label, password_entry, scale, scrolled_window, switch,
 };
-use icedtea_ui::view::{EventKind, Handler, View};
+use icedtea_ui::view::{Cmd, EventKind, Handler, View};
 use icedtea_ui::widgets::{Orientation, Policy};
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::pointer::BTN_RIGHT;
@@ -24,7 +24,7 @@ use xkbcommon::xkb::keysyms;
 
 use crate::panel::clamp_label;
 use crate::system_client::{Secret, Setting, SystemCommands, Task};
-use crate::tray::{Side, System, SystemUpdate, Tray, signal_image, sound_image};
+use crate::tray::{Side, System, SystemUpdate, Tray, reach, signal_image, sound_image};
 use crate::tray_items::{Entry, EntryKind, ItemUpdate, Order};
 use crate::tray_view::{PUT_BEHIND, TrayMsg, Wrap};
 
@@ -76,6 +76,9 @@ pub struct Open {
     is_asked: bool,
     /// The saved network whose password was wrong: it asks for another one.
     refused: Option<String>,
+    /// The field of the unfolded row came back by itself, or is about to: it is to have the
+    /// keyboard, until the user does something else.
+    wants_keyboard: bool,
     /// The name of a network that does not tell it.
     ssid: String,
     passphrase: Secret,
@@ -95,6 +98,8 @@ pub struct Open {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PopupMsg {
     Set(Setting, u32),
+    /// The wheel over the slider for this, by so many notches up.
+    Wheel(Setting, f64),
     /// Show more of this row, or no more.
     Unfold(String),
     /// Show what else can be done with this row, or no more.
@@ -141,9 +146,78 @@ pub fn show(tray: &mut Tray, name: Option<&str>, commands: &dyn SystemCommands) 
     }
 }
 
-/// Take news of the devices, and do what follows from it for the pop-up that is open. The id of
-/// what is to have the keyboard then, if that is another.
-pub fn news(
+/// What is to have the keyboard next.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Focus {
+    /// This, wherever it was.
+    To(&'static str),
+    /// `id`, if the keyboard is with nothing any more, or with `from`.
+    Back { id: String, from: Option<String> },
+}
+
+impl Focus {
+    pub fn cmd<Msg>(it: Option<Self>) -> Cmd<Msg> {
+        match it {
+            None => Cmd::None,
+            Some(Self::To(id)) => Cmd::FocusId(id.to_string()),
+            Some(Self::Back { id, from }) => Cmd::FocusBack { id, from },
+        }
+    }
+}
+
+/// What had the keyboard below this row may have gone: then the row has it.
+fn back_to(tray: &Tray, row: &str) -> Option<Focus> {
+    let id = row_id(tray, row)?;
+    Some(Focus::Back { id, from: None })
+}
+
+/// The id that this row has in the pop-up that is open.
+fn row_id(tray: &Tray, row: &str) -> Option<String> {
+    let rows = Parts::<TrayMsg>::of(tray, tray.open.name.as_deref()?, |msg| msg).rows;
+    let number = rows.iter().position(|it| it == row)?;
+    Some(format!("tray_row_{number}"))
+}
+
+/// Whether this row has a field for a password now.
+fn has_field(tray: &Tray, row: &str) -> bool {
+    let is_off = network_of(tray, row).is_some_and(|it| it.link == Link::Off);
+    let asks = row == HIDDEN || (is_off && asks_passphrase(tray, row));
+    asks && !tray.open.is_menu && !tray.busy.contains(row)
+}
+
+/// Take news of the devices, and do what follows from it for the pop-up that is open. What is to
+/// have the keyboard then, if that is another.
+pub fn news(tray: &mut Tray, update: SystemUpdate, commands: &dyn SystemCommands) -> Option<Focus> {
+    let done = match &update {
+        SystemUpdate::Done(row, _) => Some(row.clone()),
+        _ => None,
+    };
+    let field_of = |tray: &Tray| {
+        let row = tray.open.unfolded.clone();
+        row.filter(|row| has_field(tray, row))
+    };
+    let before = field_of(tray);
+    if let Some(id) = take(tray, update, commands) {
+        return Some(Focus::To(id));
+    }
+    let row = tray.open.unfolded.clone();
+    let field = field_of(tray);
+    // It is given once, or the user could not leave the field for its row. The service may say only
+    // later that the network is not being joined any more, and the field go for as long.
+    tray.open.wants_keyboard |= before.is_some() && before == row && field.is_none();
+    if let Some(row) = field.as_ref()
+        && std::mem::take(&mut tray.open.wants_keyboard)
+    {
+        return Some(Focus::Back {
+            id: PASSPHRASE.to_string(),
+            from: row_id(tray, row),
+        });
+    }
+    back_to(tray, &done.or(row)?)
+}
+
+/// See [`news`]. The id of what is to have the keyboard whatever has it now.
+fn take(
     tray: &mut Tray,
     update: SystemUpdate,
     commands: &dyn SystemCommands,
@@ -207,7 +281,7 @@ pub fn news(
                 }
                 let is_unfolded = tray.open.unfolded.as_ref() == Some(row) && !tray.open.is_menu;
                 if is_unfolded && (row == HIDDEN || asks_passphrase(tray, row)) {
-                    focus = Some(PASSPHRASE);
+                    tray.open.wants_keyboard = true;
                 }
             }
             if outcome.is_ok() {
@@ -238,10 +312,15 @@ pub fn news(
     focus
 }
 
-/// A turn of the wheel over the sound's icon, up or down.
-pub fn wheel(tray: &mut Tray, notches: f64, commands: &dyn SystemCommands) {
-    let now = f64::from(tray.value(Setting::Output));
-    let to = (now + notches * WHEEL).max(0.0);
+/// The least that a slider goes to. A screen without any light can't be read.
+fn least(setting: Setting) -> u32 {
+    u32::from(setting == Setting::Brightness)
+}
+
+/// A turn of the wheel over the sound's icon, or over the slider for this, up or down.
+pub fn wheel(tray: &mut Tray, setting: Setting, notches: f64, commands: &dyn SystemCommands) {
+    let now = f64::from(tray.value(setting));
+    let to = (now + notches * WHEEL).max(f64::from(least(setting)));
     // Louder than all is for the other tools, and stays as it is.
     let to = if notches > 0.0 {
         to.min(now.max(100.0))
@@ -249,7 +328,7 @@ pub fn wheel(tray: &mut Tray, notches: f64, commands: &dyn SystemCommands) {
         to
     };
     if to != now {
-        set(tray, Setting::Output, to as u32, commands);
+        set(tray, setting, to as u32, commands);
     }
 }
 
@@ -286,21 +365,43 @@ fn fold(open: &mut Open) {
     open.unfolded = None;
     open.is_menu = false;
     open.is_asked = false;
+    open.wants_keyboard = false;
     open.ssid = String::new();
     open.passphrase = Secret::default();
     open.entry = open.entry.wrapping_add(1);
 }
 
-/// Do what the user wants. The id of what is to have the keyboard then, if that is another.
-pub fn update(
-    tray: &mut Tray,
-    msg: PopupMsg,
-    commands: &dyn SystemCommands,
-) -> Option<&'static str> {
+/// Do what the user wants. What is to have the keyboard then, if that is another.
+pub fn update(tray: &mut Tray, msg: PopupMsg, commands: &dyn SystemCommands) -> Option<Focus> {
+    tray.open.wants_keyboard = false;
+    let row = match &msg {
+        PopupMsg::Unfold(row)
+        | PopupMsg::More(row)
+        | PopupMsg::Ask(row)
+        | PopupMsg::Join(row)
+        | PopupMsg::Do(row, _) => Some(row.clone()),
+        PopupMsg::JoinHidden => Some(HIDDEN.to_string()),
+        PopupMsg::Answer(..) => {
+            let question = tray.open.question.as_ref();
+            question.map(|question| device_row(&question.address))
+        }
+        _ => None,
+    };
+    act(tray, msg, commands)
+        .map(Focus::To)
+        .or_else(|| back_to(tray, &row?))
+}
+
+/// See [`update`]. The id of what is to have the keyboard whatever has it now.
+fn act(tray: &mut Tray, msg: PopupMsg, commands: &dyn SystemCommands) -> Option<&'static str> {
     match msg {
         PopupMsg::Set(setting, value) => {
             tray.open.problem = None;
             set(tray, setting, value, commands);
+        }
+        PopupMsg::Wheel(setting, notches) => {
+            tray.open.problem = None;
+            wheel(tray, setting, notches, commands);
         }
         PopupMsg::Unfold(row) => {
             let is_shown = tray.open.unfolded.as_ref() == Some(&row);
@@ -437,6 +538,21 @@ fn asks_passphrase(tray: &Tray, row: &str) -> bool {
     })
 }
 
+/// What a connection that is on, by its uuid, is good for.
+fn connected(state: &NetworkState, uuid: &str) -> &'static str {
+    let mut connections = state.connections.iter();
+    let is_vpn = connections.any(|it| it.uuid == uuid && it.kind == ConnectionKind::Vpn);
+    // It is about what the traffic goes over, or could.
+    if is_vpn && state.primary != uuid {
+        return "Connected";
+    }
+    match reach(state) {
+        Reach::Limited => "Connected, without internet",
+        Reach::Portal => "Connected, a web page wants a login",
+        _ => "Connected",
+    }
+}
+
 /// Why there can be no networks, with the switch for Wi-Fi on or not.
 fn why_no_networks(state: &NetworkState, is_on: bool) -> Option<&'static str> {
     if state.wifi_blocked {
@@ -463,14 +579,14 @@ struct Parts<'a, Msg> {
     tray: &'a Tray,
     wrap: Wrap<Msg>,
     parts: Vec<Part<Msg>>,
-    /// How many can be pressed as a whole.
-    rows: u32,
+    /// What can be pressed as a whole, by what it is for.
+    rows: Vec<String>,
 }
 
 /// How large the pop-up of an icon is.
 #[must_use]
 pub fn size(tray: &Tray, name: &str) -> (u32, u32) {
-    let parts = parts::<TrayMsg>(tray, name, |msg| msg);
+    let parts = Parts::<TrayMsg>::of(tray, name, |msg| msg).parts;
     let height: i32 = parts.iter().map(|part| part.1).sum();
     let height = height.min(MOST) + 2 * AROUND;
     (WIDTH.unsigned_abs(), height.unsigned_abs())
@@ -478,7 +594,7 @@ pub fn size(tray: &Tray, name: &str) -> (u32, u32) {
 
 /// The pop-up of an icon.
 pub fn view<Msg: Clone + 'static>(tray: &Tray, name: &str, wrap: Wrap<Msg>) -> View<Msg> {
-    let parts = parts(tray, name, wrap).into_iter();
+    let parts = Parts::of(tray, name, wrap).parts.into_iter();
     let rows = parts.map(|Part(view, height)| view.height_request(height).halign(Align::Fill));
     let body = scrolled_window(box_(Orientation::Vertical, rows).width_request(INNER))
         .hscrollbar_policy(Policy::Never)
@@ -488,23 +604,6 @@ pub fn view<Msg: Clone + 'static>(tray: &Tray, name: &str, wrap: Wrap<Msg>) -> V
         .id("tray_popup")
         .halign(Align::Fill)
         .vexpand(true)
-}
-
-fn parts<Msg: Clone + 'static>(tray: &Tray, name: &str, wrap: Wrap<Msg>) -> Vec<Part<Msg>> {
-    let mut parts = Parts {
-        tray,
-        wrap,
-        parts: Vec::new(),
-        rows: 0,
-    };
-    match name {
-        "network" => parts.network(),
-        "sound" => parts.sound(),
-        "battery" => parts.battery(),
-        "bluetooth" => parts.bluetooth(),
-        _ => parts.other(name),
-    }
-    parts.parts
 }
 
 fn row<Msg: Clone + 'static>(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
@@ -529,9 +628,32 @@ fn two_lines<Msg: Clone + 'static>(name: &str, state: &str) -> View<Msg> {
     box_(Orientation::Vertical, lines).hexpand(true)
 }
 
-impl<Msg: Clone + 'static> Parts<'_, Msg> {
+impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
+    /// Those of the pop-up of this icon.
+    fn of(tray: &'a Tray, name: &str, wrap: Wrap<Msg>) -> Self {
+        let mut parts = Parts {
+            tray,
+            wrap,
+            parts: Vec::new(),
+            rows: Vec::new(),
+        };
+        match name {
+            "network" => parts.network(),
+            "sound" => parts.sound(),
+            "battery" => parts.battery(),
+            "bluetooth" => parts.bluetooth(),
+            _ => parts.other(name),
+        }
+        parts
+    }
+
     fn msg(&self, msg: PopupMsg) -> Msg {
         (self.wrap)(TrayMsg::Popup(msg))
+    }
+
+    /// One that comes and goes. What has the keyboard in it has it in no other then.
+    fn add_for(&mut self, row: &str, what: &str, view: View<Msg>, height: i32) {
+        self.add(view.key(format!("{what} of {row}")), height);
     }
 
     fn add(&mut self, view: View<Msg>, height: i32) {
@@ -598,9 +720,9 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
         let is_busy = self.tray.busy.contains(id);
         let button = button_from(content)
             .key(id)
-            .id(&format!("tray_row_{}", self.rows))
+            .id(&format!("tray_row_{}", self.rows.len()))
             .class("tray-row");
-        self.rows += 1;
+        self.rows.push(id.to_string());
         let button = match does {
             Some(does) if !is_busy => button.on_click(self.msg(does)),
             _ => button.sensitive(false),
@@ -625,14 +747,15 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
     fn slider(&mut self, start: View<Msg>, name: &str, setting: Setting) {
         let wrap = self.wrap;
         let value = self.tray.value(setting);
-        let least = u32::from(setting == Setting::Brightness);
         let set = move |to: f64| PopupMsg::Set(setting, to.round().clamp(0.0, 100.0) as u32);
-        let slider = scale(f64::from(least), 100.0)
+        let slider = scale(f64::from(least(setting)), 100.0)
+            .id(&format!("tray_slider_{setting:?}"))
             .value(f64::from(value.min(100)))
             .draw_value(false)
             .accessible_name(name)
             .hexpand(true)
-            .on_value_changed(move |to| wrap(TrayMsg::Popup(set(to))));
+            .on_value_changed(move |to| wrap(TrayMsg::Popup(set(to))))
+            .on_scale_wheel(move |notches| wrap(TrayMsg::Popup(PopupMsg::Wheel(setting, notches))));
         let percent = label(&format!("{value} %")).width_request(46).xalign(1.0);
         self.add(row([start, slider, percent]), ROW);
     }
@@ -713,17 +836,17 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             let mark = mark.map(|name| self.image(name));
             let content = row(std::iter::once(text).chain(mark)).margin(0, 0, 0, level * 16);
             let mut button = button_from(content)
-                .key(format!("entry {level} {}", self.rows))
+                .key(format!("entry {level} {}", self.rows.len()))
                 .id(&format!("tray_entry_{}", entry.id))
                 .class("tray-row");
-            self.rows += 1;
+            self.rows.push(format!("entry {}", entry.id));
             if matches!(entry.kind, EntryKind::Check(true)) {
                 button = button.accessible_name(&format!("{}, on", entry.label));
             }
             let button = if entry.is_enabled {
                 button.on_click(self.msg(does))
             } else {
-                button.sensitive(false)
+                button.sensitive(false).class("unavailable")
             };
             self.add(button, ENTRY);
             if let EntryKind::Menu(below) = &entry.kind
@@ -735,9 +858,10 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
     }
 
     /// The button below a row: what it does, by which words.
-    fn below(&mut self, words: &str, does: PopupMsg) {
+    fn below(&mut self, id: &str, words: &str, does: PopupMsg) {
         let button = button(words).id(MORE).hexpand(true);
-        self.add(row([button.on_click(self.msg(does))]), ROW);
+        let button = button.on_click(self.msg(does));
+        self.add_for(id, "below", row([button]), ROW);
     }
 
     /// To forget what this row is for. One in use is asked about first, as a slip would cost it. The
@@ -745,7 +869,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
     fn forget(&mut self, id: &str, words: &str, does: Task, is_used: bool, question: &str) {
         let does = PopupMsg::Do(id.to_string(), does);
         if !is_used && !self.tray.open.is_asked {
-            self.below(words, does);
+            self.below(id, words, does);
             return;
         }
         // What keeps it comes where this one was, so a double click forgets nothing.
@@ -753,16 +877,16 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             let ask = self.msg(PopupMsg::Ask(id.to_string()));
             let ask = button(words).id(MORE).on_click(ask);
             let rest = box_(Orientation::Horizontal, Vec::new()).hexpand(true);
-            self.add(row([ask.width_request(HALF), rest]), ROW);
+            self.add_for(id, "below", row([ask.width_request(HALF), rest]), ROW);
             return;
         }
         let question = label(question).id("tray_sure").wrap(true).xalign(0.0);
-        self.add(row([question.hexpand(true)]), 44);
+        self.add_for(id, "question", row([question.hexpand(true)]), 44);
         let yes = button(words).id(MORE).on_click(self.msg(does));
         let keep = self.msg(PopupMsg::More(id.to_string()));
         let keep = button("Keep").id(KEEP).on_click(keep);
         let both = [keep, yes].map(|button| button.width_request(HALF));
-        self.add(row(both), ROW);
+        self.add_for(id, "answers", row(both), ROW);
     }
 
     fn network(&mut self) {
@@ -803,7 +927,10 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             };
             let (about, task) = match other.link {
                 _ if self.tray.busy.contains(&id) => ("One moment…", None),
-                Link::On => ("Connected", Some(Task::Deactivate(other.uuid.clone()))),
+                Link::On => (
+                    connected(state, &other.uuid),
+                    Some(Task::Deactivate(other.uuid.clone())),
+                ),
                 Link::Connecting => ("Connecting…", Some(Task::Deactivate(other.uuid.clone()))),
                 Link::Off => ("Not connected", Some(Task::Activate(other.uuid.clone()))),
             };
@@ -826,7 +953,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
                 });
             }
             for network in &state.networks {
-                self.network_row(network, state.reach);
+                self.network_row(network);
             }
             self.hidden_row();
         }
@@ -855,16 +982,16 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
                 let end = text.floor_char_boundary(MAX_SSID);
                 wrap(TrayMsg::Popup(PopupMsg::Ssid(text[..end].to_string())))
             });
-        self.add(row([name]), ROW);
+        self.add_for(HIDDEN, "name", row([name]), ROW);
         // One without a password has none here.
         let length = self.tray.open.passphrase.expose().len();
         let is_enough = length == 0 || length >= MIN_PASSPHRASE;
         let is_named = !self.tray.open.ssid.is_empty();
-        self.passphrase_field(PopupMsg::JoinHidden, is_named && is_enough);
+        self.passphrase_field(HIDDEN, PopupMsg::JoinHidden, is_named && is_enough);
     }
 
     /// A field for a password, and the button that joins with it.
-    fn passphrase_field(&mut self, join: PopupMsg, can_join: bool) {
+    fn passphrase_field(&mut self, id: &str, join: PopupMsg, can_join: bool) {
         let wrap = self.wrap;
         // It is told nothing of the text, which would then be there once more.
         let field = password_entry("")
@@ -888,10 +1015,10 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
         } else {
             (field, connect.sensitive(false))
         };
-        self.add(row([field, connect]), ROW);
+        self.add_for(id, "password", row([field, connect]), ROW);
     }
 
-    fn network_row(&mut self, network: &WifiNetwork, reach: Reach) {
+    fn network_row(&mut self, network: &WifiNetwork) {
         let id = network_row(network);
         let is_saved = !network.uuid.is_empty();
         let is_open = network.security == WifiSecurity::Open;
@@ -901,11 +1028,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
         );
         let about = match network.link {
             Link::Connecting => "Connecting…",
-            Link::On => match reach {
-                Reach::Limited => "Connected, without internet",
-                Reach::Portal => "Connected, a web page wants a login",
-                _ => "Connected",
-            },
+            Link::On => connected(&self.tray.system.network, &network.uuid),
             Link::Off if self.tray.busy.contains(&id) => "Connecting…",
             Link::Off if is_open => "Open, anyone can listen in",
             Link::Off if is_saved => "Saved",
@@ -949,10 +1072,10 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             self.forget(&id, "Forget", forget, network.link != Link::Off, &question);
         } else if network.link != Link::Off {
             let leave = Task::Deactivate(network.uuid.clone());
-            self.below("Disconnect", PopupMsg::Do(id, leave));
+            self.below(&id, "Disconnect", PopupMsg::Do(id.clone(), leave));
         } else if asks_passphrase(self.tray, &id) {
             let length = self.tray.open.passphrase.expose().len();
-            self.passphrase_field(PopupMsg::Join(id), length >= MIN_PASSPHRASE);
+            self.passphrase_field(&id, PopupMsg::Join(id.clone()), length >= MIN_PASSPHRASE);
         }
     }
 
@@ -1235,7 +1358,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
                 format!("{} ({address})", question.name)
             };
             let who = label(&who).id("tray_who_asks").wrap(true).xalign(0.0);
-            self.add(row([who.hexpand(true)]), 40);
+            self.add_for(&question.address, "who", row([who.hexpand(true)]), 40);
         }
         let (words, yes) = match question.kind {
             PairingKind::Compare => (
@@ -1279,7 +1402,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
                 } else {
                     field
                 };
-                self.add(row([field]), ROW);
+                self.add_for(&question.address, "code", row([field]), ROW);
             }
             PairingKind::Authorize => {}
         }
@@ -1288,7 +1411,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             // There is nothing to answer, but it can be ended.
             let task = PopupMsg::Do("bluetooth".to_string(), Task::CancelPairing);
             let end = button("Cancel").on_click(self.msg(task));
-            self.add(row([end]), ROW);
+            self.add_for(&question.address, "cancel", row([end]), ROW);
             return;
         };
         let yes = button(yes).class("suggested-action");
@@ -1298,7 +1421,7 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             yes.sensitive(false)
         };
         let rest = box_(Orientation::Horizontal, Vec::new()).hexpand(true);
-        self.add(row([yes, no, rest]), ROW);
+        self.add_for(&question.address, "answer", row([yes, no, rest]), ROW);
     }
 }
 
@@ -1437,9 +1560,50 @@ pub(crate) mod tests {
         assert_eq!(tray.value(Setting::Output), 61);
     }
 
+    /// Mutation checks: turn the volume with each; have no light left.
+    #[test]
+    fn the_wheel_is_for_the_slider_that_it_is_over() {
+        use Setting::{Brightness, Input, Output, Stream};
+        let (mut tray, told) = tray();
+        let audio = &mut tray.system.audio;
+        audio.outputs[0].volume = 45;
+        let input = AudioDevice {
+            volume: 80,
+            is_default: true,
+            ..AudioDevice::default()
+        };
+        audio.inputs = vec![input];
+        audio.streams = vec![AudioStream {
+            index: 7,
+            volume: 55,
+            ..AudioStream::default()
+        }];
+        tray.system.brightness = BrightnessState {
+            available: true,
+            percent: 8,
+            levels: 100,
+        };
+        for (setting, notches, to) in [
+            (Output, 1.0, 50),
+            (Input, 1.0, 85),
+            (Stream(7), -2.0, 45),
+            (Brightness, -1.0, 3),
+            (Brightness, -1.0, 1),
+        ] {
+            update(&mut tray, PopupMsg::Wheel(setting, notches), &told);
+            assert_eq!(told.all(), [format!("{setting:?} {to}")]);
+            assert_eq!(tray.value(setting), to);
+        }
+        update(&mut tray, PopupMsg::Wheel(Brightness, -1.0), &told);
+        assert!(told.all().is_empty());
+    }
+
     /// Mutation checks: go past 100; take what is louder down to 100; go below nothing.
     #[test]
     fn the_wheel_stays_between_none_and_all() {
+        let wheel = |tray: &mut Tray, notches, told: &Told| {
+            super::wheel(tray, Setting::Output, notches, told);
+        };
         let (mut tray, told) = tray();
         for (from, notches, to) in [(45, 1.0, 50), (45, -2.0, 35), (98, 1.0, 100), (3, -1.0, 0)] {
             tray.system.audio.outputs[0].volume = from;
@@ -1482,7 +1646,8 @@ pub(crate) mod tests {
         let (mut tray, told, row) = secured();
         let typed = || PopupMsg::Passphrase(Secret::new("open sesame"));
         let unfold = || PopupMsg::Unfold(row.clone());
-        assert_eq!(update(&mut tray, unfold(), &told), Some(PASSPHRASE));
+        let first = update(&mut tray, unfold(), &told);
+        assert_eq!(first, Some(Focus::To(PASSPHRASE)));
         update(&mut tray, typed(), &told);
         assert!(!format!("{:?} {:?}", tray, typed()).contains("sesame"));
         let entry = tray.open.entry;
@@ -1493,8 +1658,7 @@ pub(crate) mod tests {
         update(&mut tray, PopupMsg::Join(row.clone()), &told);
         assert!(told.all().is_empty());
         let wrong = Err(Some(SystemError::BadPassphrase));
-        let focus = news(&mut tray, SystemUpdate::Done(row.clone(), wrong), &told);
-        assert_eq!(focus, Some(PASSPHRASE));
+        news(&mut tray, SystemUpdate::Done(row.clone(), wrong), &told);
         let problem = tray.open.problem.clone();
         assert_eq!(problem, Some((row.clone(), "The password is wrong.")));
 
@@ -1512,6 +1676,52 @@ pub(crate) mod tests {
         update(&mut tray, typed(), &told);
         news(&mut tray, SystemUpdate::Network(laptop().network), &told);
         assert!(tray.open.passphrase.is_empty() && tray.open.unfolded.is_none());
+    }
+
+    /// The field that is there again after a password was refused has the keyboard, also if the
+    /// service says only later that the network is off. Where the user has gone it stays.
+    // Mutation checks: ask before the field is there; ask each time; ask once and for all; go on
+    // after the user did something else; take the keyboard from wherever it is.
+    #[test]
+    fn a_field_that_is_there_again_has_the_keyboard() {
+        let back = |tray: &Tray, row: &str| {
+            Some(Focus::Back {
+                id: PASSPHRASE.into(),
+                from: row_id(tray, row),
+            })
+        };
+        let link = |tray: &mut Tray, link| {
+            let mut network = tray.system.network.clone();
+            network.networks.last_mut().unwrap().link = link;
+            SystemUpdate::Network(network)
+        };
+        let (mut tray, told, row) = secured();
+        update(&mut tray, PopupMsg::Unfold(row.clone()), &told);
+        let join = PopupMsg::Join(row.clone());
+        assert_eq!(update(&mut tray, join, &told), back_to(&tray, &row));
+        let connecting = link(&mut tray, Link::Connecting);
+        assert_eq!(news(&mut tray, connecting, &told), back_to(&tray, &row));
+        let wrong = || SystemUpdate::Done(row.clone(), Err(Some(SystemError::BadPassphrase)));
+        assert_eq!(news(&mut tray, wrong(), &told), back_to(&tray, &row));
+        for _ in 0..2 {
+            let off = link(&mut tray, Link::Off);
+            assert_eq!(news(&mut tray, off, &told), back(&tray, &row));
+            // From there the user may go to the row.
+            let off = link(&mut tray, Link::Off);
+            assert_eq!(news(&mut tray, off, &told), back_to(&tray, &row));
+            let connecting = link(&mut tray, Link::Connecting);
+            assert_eq!(news(&mut tray, connecting, &told), back_to(&tray, &row));
+        }
+        // Something else was done.
+        let typed = PopupMsg::Passphrase(Secret::new("o"));
+        assert_eq!(update(&mut tray, typed, &told), None);
+        let off = link(&mut tray, Link::Off);
+        assert_eq!(news(&mut tray, off, &told), back_to(&tray, &row));
+
+        // Not over another one that the user has gone to.
+        update(&mut tray, PopupMsg::Join(row.clone()), &told);
+        update(&mut tray, PopupMsg::Unfold(HIDDEN.into()), &told);
+        assert_eq!(news(&mut tray, wrong(), &told), back_to(&tray, &row));
     }
 
     /// A network that is saved goes by what is saved, until that is wrong. Then it asks for
@@ -1532,11 +1742,13 @@ pub(crate) mod tests {
 
         update(&mut tray, begin(), &told);
         update(&mut tray, PopupMsg::Unfold(other_row.clone()), &told);
-        assert_eq!(news(&mut tray, wrong(), &told), None);
+        let focus = news(&mut tray, wrong(), &told);
+        assert_eq!(focus, back_to(&tray, &row));
         assert_eq!(tray.open.unfolded.as_ref(), Some(&other_row));
         update(&mut tray, PopupMsg::Unfold(other_row), &told);
         update(&mut tray, begin(), &told);
-        assert_eq!(news(&mut tray, wrong(), &told), Some(PASSPHRASE));
+        let focus = news(&mut tray, wrong(), &told);
+        assert!(matches!(focus, Some(Focus::Back { id, .. }) if id == PASSPHRASE));
         assert_eq!(tray.open.unfolded.as_ref(), Some(&row));
 
         told.all();
@@ -1549,7 +1761,8 @@ pub(crate) mod tests {
         // Another way for it to fail is not about the password.
         update(&mut tray, begin(), &told);
         let far = SystemUpdate::Done(row.clone(), Err(Some(SystemError::NotFound)));
-        assert_eq!(news(&mut tray, far, &told), None);
+        news(&mut tray, far, &told);
+        assert!(!tray.open.wants_keyboard);
         assert!(tray.open.unfolded.is_none() && !asks_passphrase(&tray, &row));
     }
 
@@ -1589,7 +1802,8 @@ pub(crate) mod tests {
     fn a_network_is_joined_by_its_name() {
         let (mut tray, told, _) = secured();
         let unfold = || PopupMsg::Unfold(HIDDEN.into());
-        assert_eq!(update(&mut tray, unfold(), &told), Some(SSID));
+        let first = update(&mut tray, unfold(), &told);
+        assert_eq!(first, Some(Focus::To(SSID)));
         update(&mut tray, PopupMsg::Ssid("Attic".into()), &told);
         let typed = PopupMsg::Passphrase(Secret::new("open sesame"));
         update(&mut tray, typed, &told);
@@ -1598,7 +1812,8 @@ pub(crate) mod tests {
         let task = format!("[{HIDDEN}] JoinHidden {{ ssid: {ssid}, passphrase: Secret }}");
         assert_eq!(told.all(), [format!("{task} open sesame")]);
         let far = SystemUpdate::Done(HIDDEN.into(), Err(Some(SystemError::NotFound)));
-        assert_eq!(news(&mut tray, far, &told), Some(PASSPHRASE));
+        let focus = news(&mut tray, far, &told);
+        assert!(matches!(focus, Some(Focus::Back { id, .. }) if id == PASSPHRASE));
         let sentence = tray.open.problem.as_ref().map(|it| it.1);
         assert_eq!(sentence, Some("No network answers to that name."));
         assert_eq!(tray.open.ssid, "Attic", "it can be mended");
@@ -1608,7 +1823,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             update(&mut tray, PopupMsg::More(device_row("A")), &told),
-            Some(MORE)
+            Some(Focus::To(MORE))
         );
         news(&mut tray, SystemUpdate::Audio(laptop().audio), &told);
         assert!(tray.open.unfolded.is_none(), "there is no such device");
@@ -1628,11 +1843,13 @@ pub(crate) mod tests {
         let more = || PopupMsg::More(row.clone());
         let ask = || PopupMsg::Ask(row.clone());
         update(&mut tray, PopupMsg::Unfold(row.clone()), &told);
-        assert_eq!(update(&mut tray, ask(), &told), None);
+        update(&mut tray, ask(), &told);
         assert_eq!(is(&tray), (true, false, false));
-        assert_eq!(update(&mut tray, more(), &told), Some(MORE));
+        let focus = update(&mut tray, more(), &told);
+        assert_eq!(focus, Some(Focus::To(MORE)));
         assert_eq!(is(&tray), (true, true, false));
-        assert_eq!(update(&mut tray, ask(), &told), Some(KEEP));
+        let focus = update(&mut tray, ask(), &told);
+        assert_eq!(focus, Some(Focus::To(KEEP)));
         assert_eq!(is(&tray), (true, true, true));
         update(&mut tray, PopupMsg::Unfold(row.clone()), &told);
         assert_eq!(is(&tray), (true, false, false));
@@ -1710,7 +1927,7 @@ pub(crate) mod tests {
             tray: &tray,
             wrap: |msg| msg,
             parts: Vec::new(),
-            rows: 0,
+            rows: Vec::new(),
         };
         let devices = &tray.system.bluetooth.devices;
         let alike = devices
@@ -1797,6 +2014,175 @@ pub(crate) mod tests {
             "Charging, full in about 5 minutes"
         );
         assert_eq!(said(Charge::Holding, 0), "Plugged in, not charging");
+    }
+
+    /// The icon says what the panel says: of what the traffic goes over, of a cable that leads to
+    /// no internet, whatever the service makes of it, and of a tunnel beside it.
+    // Mutation checks: follow the primary connection alone, or any that is on; have the panel go by
+    // the service's word alone.
+    #[test]
+    fn the_icon_and_the_panel_say_the_same() {
+        use ConnectionKind::{Other, Vpn, Wired};
+        let connection = |name: &str, kind| Connection {
+            uuid: name.into(),
+            name: name.into(),
+            kind,
+            link: Link::On,
+        };
+        let without = "Connected, without internet";
+        for (kinds, primary, reach, icon, about, said) in [
+            (
+                &[Wired][..],
+                "0",
+                Reach::Online,
+                "wired",
+                ": 0",
+                "Connected",
+            ),
+            (
+                &[Wired],
+                "",
+                Reach::Offline,
+                "wired-no-route",
+                ": 0, no internet",
+                without,
+            ),
+            (
+                &[Wired],
+                "",
+                Reach::Limited,
+                "wired-no-route",
+                ": 0, no internet",
+                without,
+            ),
+            (
+                &[Wired],
+                "",
+                Reach::Online,
+                "wired-no-route",
+                ": 0, no internet",
+                without,
+            ),
+            (
+                &[Wired],
+                "0",
+                Reach::Limited,
+                "wired-no-route",
+                ": 0, no internet",
+                without,
+            ),
+            (
+                &[Vpn, Wired],
+                "1",
+                Reach::Limited,
+                "wired-no-route",
+                ": 1, no internet",
+                "Connected",
+            ),
+            (
+                &[Other],
+                "",
+                Reach::Offline,
+                "wired-disconnected",
+                ": not connected",
+                "",
+            ),
+        ] {
+            let (mut tray, _) = tray();
+            let connections = kinds.iter().enumerate();
+            tray.apply(SystemUpdate::Network(NetworkState {
+                available: true,
+                enabled: true,
+                reach,
+                primary: primary.into(),
+                connections: connections
+                    .map(|(n, kind)| connection(&n.to_string(), *kind))
+                    .collect(),
+                ..NetworkState::default()
+            }));
+            let shown = tray.icon("network").expect("an icon");
+            let case = format!("{kinds:?} {primary} {reach:?}");
+            assert_eq!(shown.name, format!("Network{about}"), "{case}");
+            assert_eq!(shown.image, format!("network-{icon}-symbolic"), "{case}");
+            if !said.is_empty() {
+                assert_eq!(connected(&tray.system.network, "0"), said, "{case}");
+            }
+        }
+    }
+
+    /// An entry that can't be chosen now looks so, in each theme.
+    // Mutation check: have it look as the others.
+    #[test]
+    fn an_entry_that_is_off_is_dimmed() {
+        use icedtea_ui::css::computed::{ComputedStyle, ResolveEnv};
+        use icedtea_ui::css::node::Node;
+        use icedtea_ui::css::registry::Prop;
+        use icedtea_ui::css::select::MatchCx;
+        use icedtea_ui::css::value::Rgba;
+        use icedtea_ui::gallery::Theme;
+
+        let (mut tray, _) = tray();
+        tray.open.name = Some("app:mail".into());
+        let entry = |id, is_enabled| Entry {
+            id,
+            label: "Words".into(),
+            is_enabled,
+            kind: EntryKind::Plain,
+        };
+        tray.open.menu = Some(vec![entry(1, true), entry(2, false)]);
+        for theme in [Theme::Dark, Theme::Light, Theme::HighContrast] {
+            let sheet = crate::style::sheet_for(theme);
+            let body = std::cell::RefCell::new(Some(view(&tray, "app:mail", |msg| msg)));
+            let probe = icedtea_ui::view::App::new(
+                (),
+                |(), _: TrayMsg| Cmd::None,
+                move |()| body.borrow_mut().take().expect("built once"),
+            )
+            .probe(
+                (400, 400),
+                crate::style::sheet_for(theme),
+                icedtea_ui::text::FontDatabase::probe_only(),
+                icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
+            )
+            .expect("it lays out");
+            // Of the words in the button, as it is over the pop-up.
+            let contrast = |id: &str| {
+                let mut nodes = probe.root().descendants();
+                let button = nodes
+                    .find(|it| it.id().is_some_and(|it| it.as_str() == id))
+                    .expect("a button");
+                let words = button.descendants();
+                let words = words.filter(|it| *it.name().to_string() == *"label").last();
+                let words = words.expect("its words");
+                let mut path: Vec<Node> = words.ancestors().collect();
+                path.reverse();
+                path.push(words);
+                let (mut style, mut on) = (
+                    None,
+                    Rgba {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                );
+                for node in path {
+                    let env = ResolveEnv::default();
+                    let cx = &mut MatchCx::new();
+                    let next = ComputedStyle::resolve(&sheet, &node, style.as_ref(), &env, cx);
+                    let own: Rgba = next.get(Prop::BackgroundColor);
+                    if own.a > 0.99 {
+                        on = own;
+                    }
+                    style = Some(next);
+                }
+                let color: Rgba = style.expect("a style").get(Prop::Color);
+                color.contrast_on(on)
+            };
+            let (plain, off) = (contrast("tray_entry_1"), contrast("tray_entry_2"));
+            assert!(plain > 1.8 * off && off > 2.0, "{theme:?}: {plain} {off}");
+        }
     }
 
     /// However much there is, it fits on a small screen, and what is there has room.
