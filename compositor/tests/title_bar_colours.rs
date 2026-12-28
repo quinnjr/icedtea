@@ -10,7 +10,10 @@ use desk::*;
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_compositor::decoration::button_rects;
 use icedtea_contract::{Event, Rectangle};
-use icedtea_harness::{CapturedFrame, Compositor, ScreencopyClient, VirtualPointerClient};
+use icedtea_harness::{
+    CapturedFrame, Compositor, PopupAnchor, PopupGravity, PopupSpec, ScreencopyClient, TestClient,
+    VirtualPointerClient,
+};
 use icedtea_registry::{Registry, Store, Value};
 use icedtea_registry_schema::{Palette, appearance};
 
@@ -260,4 +263,57 @@ fn a_resting_pointer_is_on_what_is_below_it_now() {
     bars.focus("one");
     bars.desk.send(DbCommand::Minimize(id, true));
     bars.close_is("below", &accent, 1.35);
+}
+
+/// A panel or a menu covers the half of a close button where the pointer is. The other half has
+/// no accent then, whether the pointer moves on it or not, and has it again once that is gone.
+// Mutation checks: go by the windows alone at the end of a turn; do not look again when a layer
+// surface goes, or a popup.
+#[test]
+fn a_button_below_something_else_has_no_accent() {
+    let mut bars = Bars::new();
+    let [_two, mut one] = ["two", "one"].map(|app_id| bars.desk.map(app_id));
+    bars.desk.place("one", (60, 60));
+    bars.focus("two");
+    bars.desk.place("two", (500, 300));
+    let [minimize, _, close] = button_rects(bars.desk.frame("one"));
+    let (upper, lower) = (close.y + 4, close.y + close.height - 4);
+    let is_marked = |bars: &mut Bars, y: i32| {
+        let frame = bars.screen.capture();
+        let [close, other] = [close, minimize].map(|at| frame.rgb(at.x as usize + 2, y as usize));
+        !is_same(close, other)
+    };
+    let x = close.x + close.width / 2;
+    let hover = |bars: &mut Bars, y: i32, sees: i32| {
+        bars.desk.go((x, y));
+        assert!(is_marked(bars, sees), "control");
+    };
+
+    hover(&mut bars, upper, lower);
+    let half = close.y + close.height / 2;
+    let mut panel = TestClient::map_layer_cover(&bars.desk.comp.socket, half as u32);
+    bars.desk.settle();
+    assert!(!is_marked(&mut bars, lower), "a panel has come");
+    bars.desk.go((x + 1, upper));
+    assert!(!is_marked(&mut bars, lower), "on a panel");
+    panel.unmap();
+    panel.pump();
+    bars.desk.settle();
+    assert!(is_marked(&mut bars, lower), "the panel has gone");
+
+    hover(&mut bars, lower, upper);
+    let width = bars.desk.frame("one").width;
+    let menu = PopupSpec::new(close.width, close.height / 2)
+        .anchor_rect(width - close.width, 0, 1, 1)
+        .anchor(PopupAnchor::TopLeft)
+        .gravity(PopupGravity::TopRight);
+    one.open_popup(menu);
+    bars.desk.settle();
+    assert!(!is_marked(&mut bars, upper), "a menu has come");
+    bars.desk.go((x, lower));
+    assert!(!is_marked(&mut bars, upper), "on a menu");
+    one.unmap_popup();
+    one.pump();
+    bars.desk.settle();
+    assert!(is_marked(&mut bars, upper), "the menu has gone");
 }

@@ -1410,8 +1410,8 @@ pub struct State {
     /// but never emits a `contract::Event` -- there is no model mutation
     /// here, only a color the seam draws.
     ssd_hover: Option<(WindowId, usize)>,
-    /// Whether any window may be elsewhere, or above another, since [`Self::keep_button_hover`]
-    /// has last looked.
+    /// Whether any window, or what the shell or a client has above them, may be elsewhere, or
+    /// above another, since [`Self::keep_button_hover`] has last looked.
     windows_changed: bool,
     /// The title-bar button, if any, currently held down -- set for the
     /// span of `handle_pointer_press`'s own button-action branch, so the
@@ -2375,6 +2375,7 @@ impl State {
     /// wlr-layer-shell's own definition (see [`LayerEntry::exclusive`]'s
     /// doc).
     pub fn arrange_layers(&mut self) {
+        self.windows_changed = true;
         self.fit_background();
         self.place_lock_notice();
         for output in self.outputs.values_mut() {
@@ -2624,6 +2625,7 @@ impl State {
     /// `layer_surface_destroyed` already takes the same posture towards.
     ///
     pub(crate) fn forget_popup(&mut self, popup: crate::wayland::PopupKey) {
+        self.windows_changed = true;
         self.popups.remove(&popup);
         self.popup_stack.retain(|key| *key != popup);
     }
@@ -4445,10 +4447,10 @@ impl State {
     }
 
     /// Have the cursor of an edge be there still after all else that this turn of the loop did:
-    /// the window may be gone from below the pointer, and a client that the pointer leaves for
-    /// the edge takes the cursor's shape with it.
+    /// the window may be gone from below the pointer, or its edge have come there, and a client
+    /// that the pointer leaves for the edge takes the cursor's shape with it.
     fn keep_grip_cursor(&mut self) {
-        if self.grip.is_none() {
+        if self.grip.is_none() && !self.windows_changed {
             return;
         }
         if let Some((x, y)) = self.pointer_at {
@@ -4481,7 +4483,7 @@ impl State {
         let over = if is_taken {
             None
         } else {
-            self.window_hit(x, y)
+            self.window_open_at(x, y)
         };
         self.update_ssd_hover((x as i32, y as i32), over);
         // By that itself, which moves nothing.
@@ -5467,6 +5469,7 @@ impl State {
         }
         self.override_redirect
             .insert(sid, OverrideRedirectSurface { geometry });
+        self.windows_changed = true;
         if wants_focus {
             self.focus_override_redirect(sid);
         }
@@ -5529,6 +5532,7 @@ impl State {
         if self.override_redirect.remove(&sid).is_none() {
             return;
         }
+        self.windows_changed = true;
         let was_holder = self.or_keyboard_stack.last() == Some(&sid);
         self.or_keyboard_stack.retain(|&id| id != sid);
         if was_holder {
@@ -9250,6 +9254,14 @@ impl State {
             .or_else(|| self.window_at_point((x as i32, y as i32)))
     }
 
+    /// [`Self::window_hit`], unless something is above the windows there, which a press goes to.
+    fn window_open_at(&self, x: f64, y: f64) -> Option<WindowId> {
+        match self.press_above_windows(x, y) {
+            Some(_) => None,
+            None => self.window_hit(x, y),
+        }
+    }
+
     /// The topmost model window at `point` (frame space), or `None`.
     ///
     /// The model is the authority on this rather than the scene: the scene
@@ -10936,6 +10948,7 @@ impl wlr::ToplevelHandler for State {
     /// The popup now has a buffer on screen: it starts answering
     /// `popup_at_point`, and its committed geometry is finally readable.
     fn popup_mapped(&mut self, id: wlr::PopupId) {
+        self.windows_changed = true;
         let key = crate::wayland::PopupKey::new(id);
         if let Some(entry) = self.popups.get_mut(&key) {
             entry.mapped = true;
@@ -10959,6 +10972,7 @@ impl wlr::ToplevelHandler for State {
     /// The popup is no longer displayed. Not a destroy -- the entry survives,
     /// mirroring `layer_surface_unmapped`.
     fn popup_unmapped(&mut self, id: wlr::PopupId) {
+        self.windows_changed = true;
         if let Some(entry) = self.popups.get_mut(&crate::wayland::PopupKey::new(id)) {
             entry.mapped = false;
             // Its grab ends with that. It can ask for another before it is
@@ -10981,6 +10995,7 @@ impl wlr::ToplevelHandler for State {
         }
         self.configure_popup_now(key);
         self.refresh_popup_geometry(key);
+        self.windows_changed = true;
     }
 
     /// The popup is gone for good. Panic-free on an id this handler was never
@@ -11133,6 +11148,7 @@ impl wlr::ToplevelHandler for State {
             if let Some(rt) = self.wayland.runtime() {
                 rt.set_xwayland_surface_position(id, x, y);
             }
+            self.windows_changed = true;
             return;
         }
         // A managed X11 client self-positioning/resizing. icedtea is a floating
@@ -11820,7 +11836,7 @@ impl wlr::SeatHandler for State {
         self.show_grip(there);
         // The title bar below an edge has no button to press there.
         let is_on_edge = there.or(self.grip).is_some();
-        let over = self.window_hit(x, y).filter(|_| !is_on_edge);
+        let over = self.window_open_at(x, y).filter(|_| !is_on_edge);
         self.handle_pointer_motion_with_hit(pointer, over);
         self.emit_pending();
     }
