@@ -1,8 +1,6 @@
 //! Rounded-rectangle path construction.
 //!
-//! `skia-rs-safe` 0.4.0 has an `RRect` value type but nothing that draws or
-//! clips one: there is no `draw_rrect`, no `draw_drrect` and no
-//! `clip_rrect`, and `PathBuilder::add_round_rect` takes a single uniform
+//! `skia-rs-safe` draws a rounded rectangle, but with a single uniform
 //! `(rx, ry)`. CSS needs four independent elliptical corners, so every
 //! rounded shape in this crate is built here, out of straight segments and
 //! SVG-form elliptical arcs.
@@ -93,10 +91,9 @@ pub fn inner_radii(radii: &[[f32; 2]; 4], sides: [f32; 4]) -> [[f32; 2]; 4] {
 
 /// Clip `canvas` to `rect` with rounded corners, or to all but that.
 ///
-/// The rasterizer finds a path's coverage by testing sixteen points in every
-/// pixel of the surface against it, which for a window-sized box takes longer
-/// than all of the rest of its painting. Most boxes that size are square, and
-/// a rectangle's coverage is simple arithmetic.
+/// A path's coverage is a mask of the shape, or for all but the shape of
+/// whatever is not clipped away yet. Most large boxes are square, and a
+/// rectangle's coverage is simple arithmetic.
 pub fn clip_rounded(canvas: &mut Canvas<'_>, rect: Rect, radii: &[[f32; 2]; 4], op: ClipOp) {
     let square = radii
         .iter()
@@ -125,7 +122,7 @@ fn clip_to_path(canvas: &mut Canvas<'_>, shape: &Path, op: ClipOp) {
 
 #[cfg(test)]
 thread_local! {
-    /// How many clips tested every pixel of the surface: see [`clip_rounded`].
+    /// How many clips needed a mask: see [`clip_rounded`].
     pub(crate) static SURFACE_CLIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -214,7 +211,7 @@ pub(crate) fn draw_clipped_to_path(
 /// Run `draw`, which stays within `area`, clipped to `shape`, or to all but
 /// that.
 ///
-/// At the cost of the box rather than of the surface: the drawing goes to an
+/// At the cost of the box, whatever else is visible: the drawing goes to an
 /// offscreen no larger than what of `area` is visible, which is then trimmed.
 /// Only for drawing that blends as `SrcOver`, which is what makes drawing it
 /// apart the same thing. Where an offscreen would not line up with the

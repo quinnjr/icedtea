@@ -15,7 +15,7 @@ icedtea-contract = { path = "../contract" }
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 icedtea-ui = { path = "../ui" }
-skia-rs-safe = { version = "0.4.0", default-features = false, features = [
+skia-rs-safe = { version = "0.6.0", default-features = false, features = [
     "std",
 ] }
 crossbeam-channel.workspace = true
