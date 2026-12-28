@@ -1696,6 +1696,8 @@ fn a_window_that_is_shown_again_has_the_keyboard_where_the_user_is() {
         comp.settle();
         client.pump();
         client.unmap();
+        // What it is told from here on is not for the window that it has just hidden.
+        client.pump();
         assert!(client.wait_until(|c| !c.toplevel_has_keyboard()), "{what}");
         comp.send(DbCommand::SetWorkspace(workspace));
         client.remap();
