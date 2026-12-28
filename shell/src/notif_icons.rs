@@ -414,6 +414,25 @@ mod tests {
         }
     }
 
+    /// An icon has the pixels of its output, however many those are.
+    ///
+    /// Mutation checks: have `job_for` ask for the next whole scale, or
+    /// `from_pixels` draw for that.
+    #[test]
+    fn an_icon_is_drawn_for_the_exact_scale() {
+        let of = |scale| {
+            let scale = Scale::from_120ths(scale);
+            let pixels = Pixels::new(90, 60, vec![200; 90 * 60 * 4]);
+            let picture = from_pixels(pixels, scale).expect("a picture");
+            (job_for("/a/b.png", scale).sizes, picture.width())
+        };
+        assert_eq!(of(120), (vec![(20, 1)], 20));
+        assert_eq!(of(150), (vec![(25, 1)], 25));
+        assert_eq!(of(180), (vec![(30, 1)], 30));
+        assert_eq!(of(210), (vec![(35, 1)], 35));
+        assert_eq!(of(240), (vec![(20, 2)], 40));
+    }
+
     /// Mutation check: have `may_start` forget the app, the limit, or that one has
     /// ended while others have not.
     #[test]

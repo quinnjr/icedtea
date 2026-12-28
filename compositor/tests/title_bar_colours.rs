@@ -175,7 +175,7 @@ fn only_the_active_window_has_an_accent() {
 }
 
 /// So it is where a title bar has more pixels than the desktop.
-// Mutation check: leave out the size that the symbols are shown at.
+// Mutation check: the accent without the focus.
 #[test]
 fn only_the_active_window_has_an_accent_at_other_scales() {
     for scale in [1.25, 1.75] {
