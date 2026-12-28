@@ -37,7 +37,9 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{Icon, NotificationKey, Pixels};
 use icedtea_ui::icons::helper::{self, End, Helper, Job, Piece};
+use icedtea_ui::icons::theme::side_at;
 use icedtea_ui::icons::{Palette, Picture};
+use icedtea_ui::scale::Scale;
 use icedtea_ui::widgets::picture::DecodedPicture;
 
 /// A card icon's side, in logical pixels. Every icon is drawn into this box,
@@ -167,18 +169,23 @@ enum Drawn {
 
 /// What a helper is asked for to have `name` for an output of this `scale`.
 #[must_use]
-pub fn job_for(name: &str, scale: u32) -> Job {
+pub fn job_for(name: &str, scale: Scale) -> Job {
+    // It knows of whole scales only.
+    let size = match scale.as_whole() {
+        Some(scale) => (ICON_SIZE, scale),
+        None => (side_at(ICON_SIZE, scale.as_120ths()), 1),
+    };
     Job {
         icon: OsString::from(format!("{NOTIFICATION}{name}")),
         symbolic: false,
-        sizes: vec![(ICON_SIZE, scale)],
+        sizes: vec![size],
         known: Vec::new(),
     }
 }
 
 /// Have `helper` draw `name` for an output of this `scale`, by `deadline` or not
 /// at all.
-fn ask(helper: &Helper, name: &str, scale: u32, deadline: Instant) -> Drawn {
+fn ask(helper: &Helper, name: &str, scale: Scale, deadline: Instant) -> Drawn {
     let mut drawing = helper.draw(&job_for(name, scale), deadline);
     match (drawing.end, drawing.pieces.pop()) {
         (End::Finished, Some(Piece::Picture { picture, .. })) => Drawn::Image(picture),
@@ -192,7 +199,7 @@ fn ask(helper: &Helper, name: &str, scale: u32, deadline: Instant) -> Drawn {
 #[derive(Clone, Debug)]
 pub struct IconJob {
     pub key: NotificationKey,
-    pub scale: u32,
+    pub scale: Scale,
     pub app: String,
     pub icon: Icon,
 }
@@ -201,7 +208,7 @@ pub struct IconJob {
 #[derive(Clone, Debug)]
 pub struct LoadedIcon {
     pub key: NotificationKey,
-    pub scale: u32,
+    pub scale: Scale,
     /// `None`: nothing it named was drawn.
     pub image: Option<DecodedPicture>,
     /// A name before the one that `image` is of was late ([`Drawn::Late`]):
@@ -210,8 +217,8 @@ pub struct LoadedIcon {
 }
 
 /// `pixels`, as a card on an output of this `scale` draws them.
-pub(crate) fn from_pixels(pixels: Option<Pixels>, scale: u32) -> Option<DecodedPicture> {
-    DecodedPicture::from_pixels(pixels?, ICON_SIZE * scale)
+pub(crate) fn from_pixels(pixels: Option<Pixels>, scale: Scale) -> Option<DecodedPicture> {
+    DecodedPicture::from_pixels(pixels?, side_at(ICON_SIZE, scale.as_120ths()))
 }
 
 /// Makes the icons of the cards on screen, a few at a time; see the module's
@@ -228,7 +235,7 @@ struct Shared {
 struct Queue {
     wanted: Vec<IconJob>,
     /// The app, notification and scale of each job that has a thread.
-    running: Vec<(String, NotificationKey, u32)>,
+    running: Vec<(String, NotificationKey, Scale)>,
     /// The apps that had a turn, the last one last.
     served: VecDeque<String>,
     /// The helpers that were killed and may not be gone, and their apps.
@@ -266,7 +273,7 @@ impl Queue {
         self.stuck.len() < MAX_STUCK && self.stuck.iter().all(|(of, _)| of != app)
     }
 
-    fn is_running(&self, key: NotificationKey, scale: u32) -> bool {
+    fn is_running(&self, key: NotificationKey, scale: Scale) -> bool {
         self.running
             .iter()
             .any(|(_, k, s)| (*k, *s) == (key, scale))
@@ -433,7 +440,7 @@ mod tests {
         let apps = ["hog", "hog", "pest", "pest", "chat"];
         let job = |app: &str, id| IconJob {
             key: test_key(id),
-            scale: 1,
+            scale: Scale::ONE,
             app: app.to_string(),
             icon: Icon::default(),
         };

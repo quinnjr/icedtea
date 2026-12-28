@@ -12,6 +12,7 @@ use icedtea_shell::notif_client::test_key;
 use icedtea_shell::notif_icons::{IconJob, IconLoader, LoadedIcon, job_for};
 use icedtea_ui::icons::helper::{End, Helper, Piece};
 use icedtea_ui::icons::{Palette, Picture};
+use icedtea_ui::scale::Scale;
 
 #[path = "../../icons/tests/support/hostile.rs"]
 #[allow(dead_code)]
@@ -33,7 +34,7 @@ fn shell() -> Helper {
 /// Draw `name`, however long that takes a loaded machine.
 fn draw(name: &str) -> Option<Picture> {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut drawing = shell().draw(&job_for(name, 2), deadline);
+    let mut drawing = shell().draw(&job_for(name, Scale::whole(2)), deadline);
     assert_eq!(drawing.end, End::Finished, "{name}");
     match drawing.pieces.pop() {
         Some(Piece::Picture { picture, .. }) => Some(picture),
@@ -136,7 +137,7 @@ fn a_symbolic_icon_stands_in_for_the_one_there_is_not() {
     assert!(is_red(draw("only")));
     assert_eq!(is_symbolic("both"), Some(false));
     assert_eq!(is_symbolic("neither"), None);
-    let mut app = job_for("only", 2);
+    let mut app = job_for("only", Scale::whole(2));
     app.icon = "both".into();
     let drawing = shell().draw(&app, Instant::now() + Duration::from_secs(20));
     assert!(matches!(drawing.pieces[..], [Piece::Picture { .. }]));
@@ -154,7 +155,7 @@ fn loader(helper: Helper) -> (IconLoader, Receiver<LoadedIcon>) {
 fn job(app: &str, id: u32, names: &[&str]) -> IconJob {
     IconJob {
         key: test_key(id),
-        scale: 2,
+        scale: Scale::whole(2),
         app: app.into(),
         icon: Icon {
             names: names.iter().map(ToString::to_string).collect(),

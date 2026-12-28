@@ -2041,7 +2041,7 @@ pub fn menu_frame_hook(
 ) -> impl FnMut(&Window) {
     let mut last_surface = None;
     move |w: &Window| {
-        if crate::panel::is_another(&mut last_surface, (w.size(), w.scale())) {
+        if crate::panel::is_another(&mut last_surface, (w.size(), w.exact_scale())) {
             let _ = tx.send(LauncherMsg::SurfaceChanged);
         }
         let node = pending.borrow().as_ref().map(|(node, _)| node.clone());
