@@ -407,7 +407,7 @@ being limited to fills and strokes.
   off, and when it is on but `FcInit` fails (a machine with no fontconfig), so
   the UI always has a face.
 - **Three caches, dropped together by `clear_caches`:** query → `FontFace`,
-  `(path, index)` → `Typeface`, and `ShapeKey` → `ShapedText`. A shaping key
+  `(path, face in the file)` → `Typeface`, and `ShapeKey` → `ShapedText`. A shaping key
   covers the text, face, size, letter-spacing, feature and variation settings
   and `text-transform` — every input that can change the run.
 - **`text-transform` runs before shaping**, as it does in GTK, including

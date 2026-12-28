@@ -273,7 +273,7 @@ pub struct FontDatabase {
     fontconfig: Option<fontconfig::Fontconfig>,
     #[cfg(feature = "fontconfig")]
     matched: Arc<Matched>,
-    typefaces: BoundedCache<(PathBuf, i32), Option<Arc<Typeface>>>,
+    typefaces: BoundedCache<(PathBuf, u32), Option<Arc<Typeface>>>,
     faces: BoundedCache<String, Option<FontFace>>,
     shapes: BoundedCache<OwnedShapeKey, Rc<ShapedText>>,
     shaper: Shaper,
@@ -381,14 +381,14 @@ impl FontDatabase {
         face
     }
 
-    /// The loaded typeface for `face`, cached by `(path, index)` up to
-    /// `FACE_CACHE_CAPACITY` entries.
+    /// The loaded typeface for `face`, cached by its place in the file up to
+    /// `FACE_CACHE_CAPACITY` entries: the instances of a variable font are one.
     pub fn typeface(&mut self, face: &FontFace) -> Option<Arc<Typeface>> {
-        let key = (face.path.clone(), face.index);
+        let key = (face.path.clone(), face.in_file());
         if let Some(cached) = self.typefaces.get(&key) {
             return cached.clone();
         }
-        let loaded = load_typeface(&face.path, face.in_file());
+        let loaded = load_typeface(&key.0, key.1);
         self.typefaces.insert(key, loaded.clone());
         loaded
     }
@@ -3161,6 +3161,15 @@ mod tests {
             "the typeface cache handed out two different allocations for one face"
         );
         assert_eq!(first.family_name(), face.family);
+        let instance = FontFace {
+            index: 3 << 16,
+            ..face.clone()
+        };
+        let third = db.typeface(&instance).expect("typeface");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &third),
+            "an instance of a variable font was read for itself"
+        );
 
         db.clear_caches();
         let third = db.typeface(&face).expect("typeface");

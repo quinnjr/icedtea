@@ -1,7 +1,8 @@
 //! Gaussian-ish blur, written here from a time when `skia-rs-safe` had none
-//! that painted, and kept: it is cut to what is repainted and cached.
+//! that painted, and kept: a box's shadow has the box cut out of
+//! it, and is cached.
 //!
-//! Shadows and blurred effects render into an offscreen premultiplied
+//! Shadows render into an offscreen premultiplied
 //! buffer, get blurred by the three box passes below (the standard
 //! three-box Gaussian approximation, with the radius split three ways so
 //! the passes' variances sum to one Gaussian of the target sigma instead of

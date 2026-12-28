@@ -328,8 +328,8 @@ pub(crate) const MAX_BLUR_SURFACE: f32 = 8192.0;
 /// The box a shadow is kept out of, or inside of.
 ///
 /// It is cut from the shadow's own bitmap rather than clipped to: clipping to
-/// a rounded box costs a pass over the whole surface, for every shadow of
-/// every node, on every frame. Cut once, the bitmap is cached without it.
+/// all but a rounded box costs a mask of all that is visible, for every shadow
+/// of every node, on every frame. Cut once, the bitmap is cached without it.
 struct Cut<'a> {
     rect: Rect,
     radii: &'a [[f32; 2]; 4],

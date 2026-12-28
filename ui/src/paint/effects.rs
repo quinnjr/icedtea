@@ -2,9 +2,8 @@
 //!
 //! Opacity and the eight colour-matrix filter functions are the layer paint's
 //! alpha and colour filter. `blur()` and `drop-shadow()` would be image
-//! filters, which reach beyond the box they are on, and what is repainted does
-//! not allow for that: they are computed and animated but not painted, and
-//! warn once.
+//! filters, which nothing here builds yet: they are computed and animated but
+//! not painted, and warn once.
 
 use std::sync::{Arc, Once};
 
