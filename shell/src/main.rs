@@ -421,9 +421,10 @@ mod tests {
         let (value_tx, value_rx) = async_channel::unbounded::<u32>();
         let handle = super::forward(value_rx, tx, Msg::WorkspaceClicked);
         drop(inbox);
-        // Enough traffic that the thread must attempt at least one send.
+        // Enough traffic that the thread must attempt at least one send. It may have ended after the
+        // first one already.
         for i in 0..4 {
-            value_tx.send_blocking(i).expect("queue");
+            let _ = value_tx.send_blocking(i);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while !handle.is_finished() && Instant::now() < deadline {

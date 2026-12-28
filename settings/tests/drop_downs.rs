@@ -77,10 +77,17 @@ fn is_found(driver: &SettingsDriver) -> bool {
         .any(|line| line.starts_with("msg ThemesListed"))
 }
 
-/// Wait until the settings know what is installed. The lists on the page are off before.
+/// Wait until the page shows what is installed. The lists on it are off before, and in other places.
 fn wait_found(driver: &SettingsDriver) {
+    let is_painted = || {
+        let lines = driver.lines();
+        let mut lines = lines
+            .iter()
+            .skip_while(|line| !line.starts_with("msg ThemesListed"));
+        lines.any(|line| line.starts_with("frame "))
+    };
     let started = Instant::now();
-    while !is_found(driver) {
+    while !is_painted() {
         assert!(started.elapsed() < REACT * 4, "nothing is found");
         std::thread::sleep(POLL);
     }
