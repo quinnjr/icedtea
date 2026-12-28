@@ -1283,8 +1283,9 @@ pub struct State {
     /// The name of the output that a surface was on before it went to another one because that
     /// was gone. It goes back there.
     layer_homes: HashMap<wlr::LayerSurfaceId, String>,
-    /// The layer surfaces that are on screen, the last one to come at the end.
-    layers_on_screen: Vec<wlr::LayerSurfaceId>,
+    /// The layer surfaces on screen that the user has not left for a window since they came, or had
+    /// the keyboard. The last one is next if the one with the keyboard goes.
+    next_layers: Vec<wlr::LayerSurfaceId>,
     pub(crate) start_menu: crate::start_menu::StartMenu,
     /// The process whose icon was clicked in the notification area, and until when it may have the
     /// keyboard for that.
@@ -1893,7 +1894,7 @@ impl State {
             opening: HashMap::new(),
             layers: HashMap::new(),
             layer_homes: HashMap::new(),
-            layers_on_screen: Vec::new(),
+            next_layers: Vec::new(),
             start_menu: Default::default(),
             tray_activated: None,
             hidden_bars: HashSet::new(),
@@ -2942,26 +2943,28 @@ impl State {
     }
 
     /// The layer surface that had the keyboard goes, or wants it no more. The last to come of
-    /// those that want it for themselves is next, and the window only if there is none.
+    /// those that want it for themselves is next, and the window only if there is none, or if the
+    /// user went to that since. Behind a lock, or while a popup has it, that is only noted.
     fn keyboard_leaves_layer(&mut self) {
-        self.layer_focus = None;
-        let next = self.wayland.runtime().and_then(|rt| {
-            let mut on_screen = self.layers_on_screen.iter().rev().copied();
-            on_screen.find(|id| rt.layer_surface_wants_keyboard_now(*id))
+        self.layer_focus = self.wayland.runtime().and_then(|rt| {
+            let mut next = self.next_layers.iter().rev().copied();
+            next.find(|id| rt.layer_surface_wants_keyboard_now(*id))
         });
-        if let Some(id) = next
-            && self.focus_new_layer(id) == Some(true)
+        self.sync_seat_focus();
+        if let Some(id) = self.layer_focus
+            && !self.seat_sync_owed
+            && !self.session_locked
         {
-            self.set_layer_focus(id);
             self.hand_keys_to_start_menu(id, true);
-        } else {
-            self.sync_seat_focus();
         }
     }
 
     /// Note that layer surface `id` was given the keyboard.
     fn set_layer_focus(&mut self, id: wlr::LayerSurfaceId) {
         self.layer_focus = Some(id);
+        if !self.next_layers.contains(&id) {
+            self.next_layers.push(id);
+        }
         self.layer_over_menus = true;
         self.window_over_menus = None;
     }
@@ -3487,6 +3490,10 @@ impl State {
     ) {
         if now_interactive && !was_interactive {
             let mapped = self.layers.get(&id).is_some_and(|e| e.mapped);
+            if mapped {
+                self.next_layers.retain(|it| *it != id);
+                self.next_layers.push(id);
+            }
             if !mapped
                 || layer_holds_keyboard_focus(self.layer_focus, &self.layers)
                 || self.is_menu_too_late(id)
@@ -4619,6 +4626,7 @@ impl State {
     /// guard reads.
     fn release_layer_focus(&mut self) {
         self.layer_focus = None;
+        self.next_layers.clear();
     }
 
     /// Reconcile a focus transition all the way out to the clients.
@@ -10357,7 +10365,7 @@ impl wlr::ToplevelHandler for State {
     fn layer_surface_mapped(&mut self, id: wlr::LayerSurfaceId) {
         if let Some(entry) = self.layers.get_mut(&id) {
             entry.mapped = true;
-            self.layers_on_screen.push(id);
+            self.next_layers.push(id);
         }
         self.arrange_layers();
         let Some(entry) = self.layers.get(&id) else {
@@ -10403,7 +10411,7 @@ impl wlr::ToplevelHandler for State {
     /// keyboard target from `window_manager` rather than leaving it
     /// pointed at a surface that just stopped being shown.
     fn layer_surface_unmapped(&mut self, id: wlr::LayerSurfaceId) {
-        self.layers_on_screen.retain(|it| *it != id);
+        self.next_layers.retain(|it| *it != id);
         if let Some(entry) = self.layers.get_mut(&id) {
             entry.mapped = false;
             // Review finding I1: wlroots resets the surface's `initialized`
@@ -10435,7 +10443,7 @@ impl wlr::ToplevelHandler for State {
     /// told about (the trait's own doc: this can happen) -- both the
     /// focus check and `HashMap::remove` are no-ops on a miss.
     fn layer_surface_destroyed(&mut self, id: wlr::LayerSurfaceId) {
-        self.layers_on_screen.retain(|it| *it != id);
+        self.next_layers.retain(|it| *it != id);
         self.forget_popups_of_root(PopupRoot::Layer(id));
         if self.layer_focus == Some(id) {
             self.start_menu_loses_keyboard();

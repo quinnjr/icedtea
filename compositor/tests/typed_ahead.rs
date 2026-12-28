@@ -211,6 +211,7 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     when_the_menu_is_late(&registry);
     when_the_menu_goes_while_typing(&registry);
     when_it_is_the_notification_area(&registry);
+    when_another_program_wants_the_keyboard(&registry);
     // For a machine that is slow by itself.
     let mut it = Desktop::new(&registry, Duration::from_secs(10));
 
@@ -782,6 +783,84 @@ fn when_it_is_the_notification_area(registry: &Registry) {
             "{case}: {heard:?}"
         );
     }
+
+    shell.release_name(SHELL_BUS_NAME).expect("the name");
+}
+
+/// A surface of another program that wants the keyboard for itself has it again when the menu goes,
+/// unless the user went to a window since. No popup is closed for that, and the lock screen loses
+/// no key to it.
+// Mutation checks: never give it back; also if the user has left it; not if it asks anew; close the
+// popup; forget it behind the lock, or give it the keyboard there.
+fn when_another_program_wants_the_keyboard(registry: &Registry) {
+    let shell = icedtea_bus::Connection::session().expect("the bus");
+    shell.request_name(SHELL_BUS_NAME).expect("the name");
+    let mut it = Desktop::new(registry, Duration::from_secs(10));
+    it.wait_for_shell(&shell);
+    let mut bar = TestClient::map_layer_panel(&it.compositor.socket, 40);
+    let open = |it: &mut Desktop| {
+        it.type_keys(&[SUPER]);
+        let menu = it.map(LAUNCHER_NAMESPACE, false);
+        it.answer(&shell, true);
+        menu
+    };
+    let has_it = LayerPanelClient::panel_has_keyboard;
+    let mut other = it.map("other", false);
+    drop(open(&mut it));
+    assert!(other.wait_until(has_it), "the menu went");
+
+    // Only noted while a popup has the keyboard.
+    let menu = open(&mut it);
+    it.click((100, 10));
+    bar.pump();
+    let click = bar.last_pointer_serial().expect("a click");
+    bar.open_popup(PopupSpec::new(50, 50).grab(click));
+    assert!(bar.wait_until(LayerPanelClient::popup_has_keyboard));
+    drop(menu);
+    it.compositor.settle();
+    bar.pump();
+    assert!(!bar.popup_done() && bar.popup_has_keyboard(), "the popup");
+    bar.destroy_popup();
+    assert!(other.wait_until(has_it), "after the popup");
+
+    // And behind the lock.
+    let menu = open(&mut it);
+    let mut locker = SessionLockClient::spawn(&it.compositor.socket);
+    locker.lock();
+    assert!(locker.wait_locked());
+    drop(menu);
+    it.compositor.settle();
+    let before = locker.key_events();
+    other.pump();
+    let had = other.key_events();
+    it.type_keys(&[A]);
+    other.pump();
+    assert!(locker.key_events() >= before + 2, "the lock screen");
+    assert_eq!(other.key_events(), had, "behind the lock");
+    locker.unlock();
+    it.compositor
+        .wait_event(|event| *event == Event::SessionLockChanged(false));
+    assert!(other.wait_until(has_it), "after the lock");
+
+    // The user goes to the window, and is there again after the menu.
+    let window = it.compositor.snapshot().windows[0].geometry;
+    it.click((window.x + 40, window.y + 60));
+    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+    let menu = open(&mut it);
+    it.heard();
+    it.type_keys(&[ESCAPE, B]);
+    it.unmap(menu);
+    it.type_keys(&[C]);
+    assert_eq!(it.heard(), [B, C], "the user has left the other");
+
+    // It asks for it anew.
+    other.set_takes_keyboard(false);
+    other.commit();
+    other.set_takes_keyboard(true);
+    assert!(other.wait_until(has_it), "anew");
+    drop(open(&mut it));
+    assert!(other.wait_until(has_it), "the menu went, anew");
+    it.unmap(other);
 
     shell.release_name(SHELL_BUS_NAME).expect("the name");
 }
