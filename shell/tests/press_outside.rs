@@ -567,7 +567,8 @@ fn a_click_on_its_button_minimizes_the_active_window() {
 }
 
 fn clicks_minimize_and_bring_up(mut it: Desktop, _keyboard: VirtualKeyboardClient, report: &Path) {
-    let mut second = TestClient::map_decorated_toplevel(&it.compositor.socket, "b", "B");
+    let second = TestClient::map_decorated_toplevel(&it.compositor.socket, "b", "B");
+    let second = std::cell::RefCell::new(second);
     let id = |it: &Desktop, app_id: &str| {
         let windows = it.compositor.snapshot().windows;
         let mut windows = windows.iter().filter(|it| it.app_id == app_id);
@@ -581,15 +582,21 @@ fn clicks_minimize_and_bring_up(mut it: Desktop, _keyboard: VirtualKeyboardClien
     // Its place may change with each frame of the bar.
     let button = |app: usize| on_bar(report, &buttons[app]);
     let (a, b) = (0, 1);
-    let mut expect = |it: &mut Desktop, are: &str, case: &str| {
-        it.wait(&format!("{case}: {are}"), |it| windows(it) == are);
+    let have_keyboard = |it: &mut Desktop| {
+        let mut second = second.borrow_mut();
+        second.pump();
+        it.window.pump();
+        [&it.window, &*second].map(TestClient::toplevel_has_keyboard)
+    };
+    let expect = |it: &mut Desktop, are: &str, case: &str| {
+        let have = [are.contains("a*"), are.contains("b*")];
+        it.wait(&format!("{case}: {are}"), |it| {
+            windows(it) == are && have_keyboard(it) == have
+        });
         // The shell hears of it a little later, and nothing else happens.
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(windows(it), are, "{case}");
-        second.pump();
-        it.window.pump();
-        let have = [&it.window, &second].map(TestClient::toplevel_has_keyboard);
-        assert_eq!(have, [are.contains("a*"), are.contains("b*")], "{case}");
+        assert_eq!(have_keyboard(it), have, "{case}");
     };
     expect(&mut it, "a b*", "at first");
     it.click(LEFT, button(b));
@@ -617,7 +624,8 @@ fn clicks_minimize_and_bring_up(mut it: Desktop, _keyboard: VirtualKeyboardClien
     }
 
     // It has the keyboard again only after the click.
-    it.open(on_bar(report, "start"), "a click on the active one");
+    it.click(LEFT, on_bar(report, "start"));
+    it.wait("the menu", |it| have_keyboard(it) == [false, false]);
     it.click(LEFT, button(b));
     expect(&mut it, "a b*", "with the menu open");
     let popover = report.with_extension("popups");
@@ -684,6 +692,7 @@ fn clicks_minimize_and_bring_up(mut it: Desktop, _keyboard: VirtualKeyboardClien
     it.wait("the one with a menu", |it| windows(it) == "a b*");
     let (Rectangle { x, y, .. }, _) = geometry(&it);
     it.go((f64::from(x + 50), f64::from(y + 60)));
+    let mut second = second.into_inner();
     let had = second.pointer_buttons().len();
     it.button(LEFT, true);
     it.wait("a press in it", |_| {
