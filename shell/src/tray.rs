@@ -5,6 +5,7 @@
 //! What it looks like is for [`crate::tray_view`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use icedtea_contract::system::{
     AudioDevice, AudioState, BluetoothState, BrightnessState, Charge, Connection, ConnectionKind,
@@ -147,6 +148,8 @@ pub struct Tray {
     pub next: BTreeMap<String, Task>,
     /// What there is only while a pop-up of an icon is open.
     pub open: Open,
+    /// What time it is.
+    pub clock: fn() -> Instant,
 }
 
 impl Default for Tray {
@@ -165,6 +168,7 @@ impl Default for Tray {
             busy: BTreeSet::new(),
             next: BTreeMap::new(),
             open: Open::default(),
+            clock: Instant::now,
         }
     }
 }
@@ -181,6 +185,7 @@ impl Tray {
             has_images: self.has_images,
             wishes: self.wishes.clone(),
             busy: self.busy.clone(),
+            clock: self.clock,
             ..Tray::default()
         }
     }

@@ -5,10 +5,12 @@
 //! together ([`size`]).
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use icedtea_contract::system::{
-    BluetoothDevice, Charge, Connection, ConnectionKind, Link, NetworkState, PairingKind,
-    PairingRequest, PeripheralKind, PowerState, Reach, SystemError, WifiNetwork, WifiSecurity,
+    BluetoothDevice, BrightnessState, Charge, Connection, ConnectionKind, Link, NetworkState,
+    PairingKind, PairingRequest, PeripheralKind, PowerState, Reach, SystemError, WifiNetwork,
+    WifiSecurity,
 };
 use icedtea_ui::layout::Align;
 use icedtea_ui::text::Ellipsize;
@@ -42,6 +44,8 @@ const ENTRY: i32 = 32;
 
 /// How many percent a notch of the wheel is.
 const WHEEL: f64 = 5.0;
+/// For how long after a question of a device its row takes no press.
+const SETTLING: Duration = Duration::from_secs(1);
 
 /// The most of an answer to a device: that is a PIN.
 const MAX_CODE: usize = 16;
@@ -89,6 +93,11 @@ pub struct Open {
     problem: Option<(String, &'static str)>,
     question: Option<PairingRequest>,
     code: String,
+    /// The row of the device that asked last.
+    pairing: Option<String>,
+    /// When something came of what that asked: a press that was for the question may still come,
+    /// and that row has the keyboard by then.
+    settled: Option<Instant>,
     /// The menu of another program's icon, once it has said it, and which of its menus are unfolded.
     menu: Option<Vec<Entry>>,
     menus: BTreeSet<i32>,
@@ -204,7 +213,11 @@ pub fn news(tray: &mut Tray, update: SystemUpdate, commands: &dyn SystemCommands
     let field = field_of(tray);
     // It is given once, or the user could not leave the field for its row. The service may say only
     // later that the network is not being joined any more, and the field go for as long.
-    tray.open.wants_keyboard |= before.is_some() && before == row && field.is_none();
+    if before.is_some() && before == row && field.is_none() {
+        tray.open.wants_keyboard = true;
+        // The next one is empty, and joins with nothing that can't be seen.
+        forget_passphrase(&mut tray.open);
+    }
     if let Some(row) = field.as_ref()
         && std::mem::take(&mut tray.open.wants_keyboard)
     {
@@ -241,6 +254,8 @@ fn take(
                 question.code = question.code.chars().take(MAX_CODE).collect();
                 let asks = [PairingKind::EnterPin, PairingKind::EnterPasskey];
                 focus = asks.contains(&question.kind).then_some(CODE);
+                tray.open.pairing = Some(device_row(&question.address));
+                tray.open.settled = None;
                 tray.open.question = Some(question);
                 tray.open.code = String::new();
             } else {
@@ -263,6 +278,9 @@ fn take(
             let asked = tray.open.question.as_ref();
             if asked.is_some_and(|question| device_row(&question.address) == *row) {
                 tray.open.question = None;
+            }
+            if tray.open.pairing.as_ref() == Some(row) {
+                tray.open.settled = Some((tray.clock)());
             }
             if let Err(err) = outcome
                 && tray.open.name.is_some()
@@ -301,7 +319,11 @@ fn take(
         }
         _ => {}
     }
+    let before = pairing_state(tray);
     tray.apply(update);
+    if pairing_state(tray) != before {
+        tray.open.settled = Some((tray.clock)());
+    }
     if is_bluetooth && !was_on && tray.system.bluetooth.powered {
         commands.set(Setting::Search, 1);
     }
@@ -319,8 +341,21 @@ fn least(setting: Setting) -> u32 {
 
 /// A turn of the wheel over the sound's icon, or over the slider for this, up or down.
 pub fn wheel(tray: &mut Tray, setting: Setting, notches: f64, commands: &dyn SystemCommands) {
-    let now = f64::from(tray.value(setting));
-    let to = (now + notches * WHEEL).max(f64::from(least(setting)));
+    let now = tray.value(setting);
+    if setting == Setting::Brightness {
+        let shown = BrightnessState {
+            percent: now,
+            ..tray.system.brightness
+        };
+        // One level at least, of which some screens have few. The darkest is not that dark.
+        let to = shown.step((notches * WHEEL) as i32);
+        if (notches > 0.0 && to > now) || (notches < 0.0 && to < now) {
+            set(tray, setting, to, commands);
+        }
+        return;
+    }
+    let now = f64::from(now);
+    let to = (now + notches * WHEEL).max(0.0);
     // Louder than all is for the other tools, and stays as it is.
     let to = if notches > 0.0 {
         to.min(now.max(100.0))
@@ -367,12 +402,43 @@ fn fold(open: &mut Open) {
     open.is_asked = false;
     open.wants_keyboard = false;
     open.ssid = String::new();
+    forget_passphrase(open);
+}
+
+/// Another entry is there from now on, or none.
+fn forget_passphrase(open: &mut Open) {
     open.passphrase = Secret::default();
     open.entry = open.entry.wrapping_add(1);
 }
 
+/// Whether this is a press on the row of the device that asked something, and may still be meant
+/// for the question. The row would end the connection that has just come of that.
+fn is_too_soon(tray: &Tray, msg: &PopupMsg) -> bool {
+    use Task::{Connect, Disconnect, Pair};
+    let PopupMsg::Do(row, Connect(_) | Disconnect(_) | Pair(_)) = msg else {
+        return false;
+    };
+    let is_new = |at| (tray.clock)().saturating_duration_since(at) < SETTLING;
+    tray.open.pairing.as_ref() == Some(row) && tray.open.settled.is_some_and(is_new)
+}
+
+/// What is known of the device that asked last: whether it is connected, and paired.
+fn pairing_state(tray: &Tray) -> Option<(bool, bool)> {
+    let row = tray.open.pairing.as_ref()?;
+    let mut devices = tray.system.bluetooth.devices.iter();
+    let device = devices.find(|it| device_row(&it.address) == *row)?;
+    Some((device.connected, device.paired))
+}
+
 /// Do what the user wants. What is to have the keyboard then, if that is another.
 pub fn update(tray: &mut Tray, msg: PopupMsg, commands: &dyn SystemCommands) -> Option<Focus> {
+    if is_too_soon(tray, &msg) {
+        return None;
+    }
+    if matches!(&msg, PopupMsg::Do(row, _) if tray.open.pairing.as_ref() == Some(row)) {
+        // What comes of this is no news to the user.
+        tray.open.pairing = None;
+    }
     tray.open.wants_keyboard = false;
     let row = match &msg {
         PopupMsg::Unfold(row)
@@ -461,6 +527,8 @@ fn act(tray: &mut Tray, msg: PopupMsg, commands: &dyn SystemCommands) -> Option<
             // Another one may have come just before the press.
             let question = tray.open.question.take_if(|question| question.id == id)?;
             let code = std::mem::take(&mut tray.open.code);
+            // Many are connected before they ask.
+            tray.open.settled = Some((tray.clock)());
             commands.run("", Task::Answer(question.id, yes, code));
         }
         PopupMsg::Menu(id) => {
@@ -1470,7 +1538,7 @@ fn time_left(state: &PowerState) -> String {
 pub(crate) mod tests {
     use std::sync::Mutex;
 
-    use icedtea_contract::system::{AudioDevice, AudioStream, BatteryWarning, BrightnessState};
+    use icedtea_contract::system::{AudioDevice, AudioStream, BatteryWarning};
 
     use super::*;
     use crate::tray::tests::laptop;
@@ -1598,6 +1666,32 @@ pub(crate) mod tests {
         assert!(told.all().is_empty());
     }
 
+    /// A screen with few levels goes to the next one with each notch, from where the slider is, and
+    /// never the other way.
+    // Mutation checks: go by percent alone; go from what the screen says; go up to the darkest.
+    #[test]
+    fn a_notch_is_a_level_at_least() {
+        let (mut tray, told) = tray();
+        tray.system.brightness = BrightnessState {
+            available: true,
+            percent: 43,
+            levels: 7,
+        };
+        // The screen has said nothing yet of the first when the second comes.
+        for (notches, to) in [(1.0, 57), (1.0, 71), (-1.0, 57), (-9.0, 12), (-1.0, 12)] {
+            update(
+                &mut tray,
+                PopupMsg::Wheel(Setting::Brightness, notches),
+                &told,
+            );
+            assert_eq!(tray.value(Setting::Brightness), to, "{notches}");
+        }
+        assert_eq!(told.all().len(), 4);
+        tray.wish(Setting::Brightness, 100);
+        update(&mut tray, PopupMsg::Wheel(Setting::Brightness, 1.0), &told);
+        assert!(told.all().is_empty());
+    }
+
     /// Mutation checks: go past 100; take what is louder down to 100; go below nothing.
     #[test]
     fn the_wheel_stays_between_none_and_all() {
@@ -1722,6 +1816,112 @@ pub(crate) mod tests {
         update(&mut tray, PopupMsg::Join(row.clone()), &told);
         update(&mut tray, PopupMsg::Unfold(HIDDEN.into()), &told);
         assert_eq!(news(&mut tray, wrong(), &told), back_to(&tray, &row));
+    }
+
+    /// The field goes while something else joins the network, and the one that comes after it is
+    /// empty: nothing is left that Enter would send unseen.
+    // Mutation checks: keep what was typed; keep the entry; forget it with any news.
+    #[test]
+    fn what_was_typed_goes_with_its_field() {
+        let (mut tray, told, row) = secured();
+        update(&mut tray, PopupMsg::Unfold(row.clone()), &told);
+        let typed = PopupMsg::Passphrase(Secret::new("open sesame"));
+        update(&mut tray, typed, &told);
+        let entry = tray.open.entry;
+        for (link, is_kept) in [
+            (Link::Off, true),
+            (Link::Connecting, false),
+            (Link::Off, false),
+        ] {
+            let mut network = tray.system.network.clone();
+            network.networks.last_mut().unwrap().link = link;
+            news(&mut tray, SystemUpdate::Network(network), &told);
+            assert_eq!(tray.open.passphrase.is_empty(), !is_kept, "{link:?}");
+            assert_eq!(tray.open.entry == entry, is_kept, "{link:?}");
+        }
+        assert_eq!(tray.open.unfolded, Some(row), "it is asked for again");
+        assert!(told.all().is_empty());
+    }
+
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+
+    /// The row of a device has the keyboard once its question is answered. Enter pressed once more
+    /// for that does not end the connection that comes of it, whenever it comes. A moment later the
+    /// row does as always, and other rows do so all the time.
+    // Mutation checks: take any press; count from the answer alone, from the end alone, or from
+    // the device's state alone; take none ever after; have it hold for each row, or for what is not
+    // done by the row; go on after the user has pressed it.
+    #[test]
+    fn a_second_enter_does_not_end_what_was_just_paired() {
+        let later = |by: u64| NOW.set(NOW.get() + Duration::from_millis(by));
+        let leave = |of: &str| PopupMsg::Do(device_row(of), Task::Disconnect(of.into()));
+        let devices = |is_connected: bool, is_paired: bool| {
+            let device = |address: &str, connected, paired| BluetoothDevice {
+                address: address.into(),
+                connected,
+                paired,
+                ..BluetoothDevice::default()
+            };
+            let mut state = laptop().bluetooth;
+            state.powered = true;
+            state.devices = vec![
+                device("A", is_connected, is_paired),
+                device("B", true, true),
+            ];
+            SystemUpdate::Bluetooth(state)
+        };
+        let open = || {
+            let (mut tray, told) = tray();
+            tray.clock = || NOW.get();
+            show(&mut tray, Some("bluetooth"), &told);
+            news(&mut tray, devices(false, false), &told);
+            let question = PairingRequest {
+                id: 7,
+                address: "A".into(),
+                name: "Mouse".into(),
+                kind: PairingKind::EnterPin,
+                code: String::new(),
+            };
+            news(&mut tray, SystemUpdate::Question(question), &told);
+            (tray, told)
+        };
+        let done = || SystemUpdate::Done(device_row("A"), Ok(()));
+        for (case, end) in [
+            ("the answer", None),
+            ("the end", Some(done())),
+            ("connected", Some(devices(true, false))),
+            ("paired", Some(devices(false, true))),
+        ] {
+            let (mut tray, told) = open();
+            let focus = update(&mut tray, PopupMsg::Answer(7, true), &told);
+            assert_eq!(focus, back_to(&tray, &device_row("A")), "{case}");
+            if let Some(end) = end {
+                later(5000);
+                news(&mut tray, end, &told);
+            }
+            told.all();
+            later(900);
+            assert_eq!(update(&mut tray, leave("A"), &told), None, "{case}");
+            assert!(told.all().is_empty() && tray.busy.is_empty(), "{case}");
+            let forget = PopupMsg::Do(device_row("A"), Task::Remove("A".into()));
+            for (msg, is_for) in [(leave("B"), "Disconnect(\"B\")"), (forget, "Remove")] {
+                let mut other = (tray.clone(), Told::default());
+                update(&mut other.0, msg, &other.1);
+                assert!(other.1.all()[0].contains(is_for), "{case}");
+            }
+            later(200);
+            update(&mut tray, leave("A"), &told);
+            assert_eq!(told.all(), [r#"[device A] Disconnect("A")"#], "{case}");
+            // It is gone, as the user wanted, and can be had back at once.
+            news(&mut tray, devices(true, true), &told);
+            news(&mut tray, devices(false, true), &told);
+            news(&mut tray, done(), &told);
+            let back = PopupMsg::Do(device_row("A"), Task::Connect("A".into()));
+            update(&mut tray, back, &told);
+            assert_eq!(told.all(), [r#"[device A] Connect("A")"#], "{case}");
+        }
     }
 
     /// A network that is saved goes by what is saved, until that is wrong. Then it asks for
