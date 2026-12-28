@@ -135,12 +135,27 @@ pub fn connect_in_time() -> Result<Registry, RegistryError> {
 
 fn open(connect: fn() -> Result<Registry, RegistryError>) -> Result<Registry, RegistryError> {
     if let Some(path) = std::env::var_os("ICEDTEA_REGISTRY_DB") {
-        let store = icedtea_registry::Store::open(Path::new(&path), schema())?;
-        return Ok(Registry::direct(std::sync::Arc::new(
-            std::sync::Mutex::new(store),
-        )));
+        return open_file(Path::new(&path));
     }
     connect()
+}
+
+/// The store at `path`. A file is open once at a time, so all of a process that have it at the
+/// same time share it.
+fn open_file(path: &Path) -> Result<Registry, RegistryError> {
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
+    type Open = (std::path::PathBuf, Weak<Mutex<icedtea_registry::Store>>);
+    static LAST: Mutex<Option<Open>> = Mutex::new(None);
+
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let shared = last.as_ref().filter(|(of, _)| of == path);
+    if let Some(store) = shared.and_then(|(_, store)| store.upgrade()) {
+        return Ok(Registry::direct(store));
+    }
+    let store = icedtea_registry::Store::open(path, schema())?;
+    let store = Arc::new(Mutex::new(store));
+    *last = Some((path.to_path_buf(), Arc::downgrade(&store)));
+    Ok(Registry::direct(store))
 }
 
 impl Config {
@@ -603,6 +618,26 @@ fn wrong(path: &str, expected: &str, got: Value) -> RegistryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The threads of the shell each open the settings, and none keeps another from them.
+    // Mutation check: open the file each time.
+    #[test]
+    fn a_file_that_is_open_is_shared() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("registry.redb");
+        let (one, other) = (open_file(&file), open_file(&file));
+        let (one, other) = (one.expect("open"), other.expect("open too"));
+        let config = LauncherConfig {
+            pinned: vec!["app".into()],
+            ..LauncherConfig::default()
+        };
+        let damaged = config.save_changes(&LauncherConfig::default(), &one);
+        assert_eq!(damaged.expect("written"), [""; 0]);
+        assert_eq!(LauncherConfig::load(&other).expect("read"), config);
+        drop((one, other));
+        let next = open_file(&file).expect("open again");
+        assert_eq!(LauncherConfig::load(&next).expect("read"), config);
+    }
 
     /// A row left by a newer build used to fail every load, which means
     /// defaults, and then every save that would have repaired it.
