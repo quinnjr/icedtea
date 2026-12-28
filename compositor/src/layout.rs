@@ -234,7 +234,7 @@ mod tests {
         let output = Rectangle {
             x: 3,
             y: 9,
-            width: 1097,
+            width: 1099,
             height: 583,
         };
         for gap in [0, 8] {

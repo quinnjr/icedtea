@@ -24,7 +24,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 /// The size of a window that is whole pixels at each of the scales.
 const WHOLE: (u32, u32) = (304, 44);
-const TOP: zwlr_layer_surface_v1::Anchor = zwlr_layer_surface_v1::Anchor::Top;
+const TOP: zwlr_layer_surface_v1::Anchor =
+    zwlr_layer_surface_v1::Anchor::Top.union(zwlr_layer_surface_v1::Anchor::Left);
 const SCALES: [f64; 4] = [1.25, 1.5, 1.75, 2.0];
 
 type Rgb = [u8; 3];
@@ -50,11 +51,11 @@ fn bars<Msg: Clone + 'static>() -> View<Msg> {
     box_(Orientation::Horizontal, bars)
 }
 
-/// An app with a window in a corner, at the top or `at` the bottom, which opens a menu at a click. Gives how many frames it has
+/// An app with a window in the corner that `anchor` says, which opens a menu at a click. Gives how many frames it has
 /// drawn.
 fn open(
     compositor: &Compositor,
-    at: zwlr_layer_surface_v1::Anchor,
+    anchor: zwlr_layer_surface_v1::Anchor,
     size: (u32, u32),
 ) -> Arc<AtomicU64> {
     let socket = compositor.socket_path().to_path_buf();
@@ -63,7 +64,7 @@ fn open(
         let spec = SurfaceSpec {
             role: Role::Layer(LayerSpec {
                 layer: zwlr_layer_shell_v1::Layer::Top,
-                anchor: at | zwlr_layer_surface_v1::Anchor::Left,
+                anchor,
                 margin: [0; 4],
                 exclusive_zone: 0,
                 keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::None,
@@ -237,14 +238,14 @@ fn between_pixels(first: f64) {
         .name
         .clone();
     let scale = |scale: f64| {
-        let change = OutputChange::ResizeScaled(1282, 723, scale);
+        let change = OutputChange::ResizeScaled(1283, 723, scale);
         OutputManagerClient::apply(&compositor.socket, &output, change);
         compositor.settle();
     };
     scale(first);
     let _frames = open(
         &compositor,
-        zwlr_layer_surface_v1::Anchor::Bottom,
+        zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Right,
         (301, 41),
     );
     let mut screen = ScreencopyClient::spawn(&compositor.socket);
@@ -253,7 +254,7 @@ fn between_pixels(first: f64) {
     });
     let [left, _, _, bottom] = bounds(&screen.capture(), WINDOW[1]).expect("it is there");
     let mut pointer = VirtualPointerClient::spawn(&compositor.socket);
-    pointer.motion_absolute(left as f64 + 20.0, bottom as f64 - 5.0, 1282, 723);
+    pointer.motion_absolute(left as f64 + 20.0, bottom as f64 - 5.0, 1283, 723);
     pointer.frame();
     pointer.pump();
     compositor.settle();
