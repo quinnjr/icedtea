@@ -224,6 +224,50 @@ mod tests {
         assert_eq!(g.height, 800 - 16);
     }
 
+    /// Two windows meet as far from where the output begins as the step says, and leave as much
+    /// free between them and around as ever.
+    // Mutation checks: count from 0; move only one of the two.
+    #[test]
+    fn snapped_windows_meet_on_a_whole_pixel() {
+        use SnapZone::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
+        let start = (3, 5);
+        let output = Rectangle {
+            x: 3,
+            y: 9,
+            width: 1097,
+            height: 583,
+        };
+        for gap in [0, 8] {
+            let at = |zone| snapped_on_pixels(output, zone, gap, start, 4);
+            for (left, right) in [
+                (Left, Right),
+                (TopLeft, TopRight),
+                (BottomLeft, BottomRight),
+            ] {
+                let (left, right) = (at(left), at(right));
+                assert_eq!((right.x - start.0) % 4, 0, "{right:?}");
+                assert_eq!(left.x + left.width + 2 * gap, right.x);
+            }
+            for (top, bottom) in [
+                (Top, Bottom),
+                (TopLeft, BottomLeft),
+                (TopRight, BottomRight),
+            ] {
+                let (top, bottom) = (at(top), at(bottom));
+                assert_eq!((bottom.y - start.1) % 4, 0, "{bottom:?}");
+                assert_eq!(top.y + top.height + 2 * gap, bottom.y);
+            }
+            for zone in [Right, TopRight, BottomRight] {
+                let (is, plain) = (at(zone), snapped_geometry(output, zone, gap));
+                assert_eq!(is.x + is.width, plain.x + plain.width, "{zone:?}");
+            }
+            for zone in [Left, Top, BottomRight] {
+                let is = snapped_on_pixels(output, zone, gap, start, 1);
+                assert_eq!(is, snapped_geometry(output, zone, gap), "at scale 1");
+            }
+        }
+    }
+
     #[test]
     fn quadrant_geometry() {
         let g = snapped_geometry(OUTPUT, SnapZone::TopRight, 0);

@@ -23,8 +23,8 @@ const LEFT: u32 = 0x110;
 const APP: &str = "square";
 const TITLE: &str = "Hill, Mimi";
 const GREEN: [u8; 3] = [0, 160, 0];
-/// Those that Settings offers, and one between.
-const SCALES: [f64; 5] = [1.25, 1.5, 1.75, 2.0, 1.0];
+/// Those that Settings offers. At the first a window can be anywhere, which the next has to mend.
+const SCALES: [f64; 5] = [2.0, 1.25, 1.5, 1.75, 1.0];
 
 /// Have an app called [`APP`] with an icon that is a green square, and window symbols that are
 /// squares as well.
@@ -175,7 +175,7 @@ impl Hand {
 /// The icon, the title and the buttons have all the pixels of the output, from where the window
 /// opens to wherever it is dragged to, and each time that the scale changes.
 // Mutation checks: draw any of the three for scale 1; leave out the size that it is shown at; do not
-// move the window to whole pixels where it opens, as it is let go of, or as its left edge is.
+// move the window to whole pixels as the scale changes, as it is let go of, or as its left edge is.
 #[test]
 fn a_title_bar_is_drawn_for_the_pixels_of_its_output() {
     let dir = tempfile::tempdir().expect("tempdir");

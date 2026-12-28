@@ -16579,10 +16579,31 @@ mod tests {
         );
     }
 
+    /// A window opens below a panel of another program that is no whole number of pixels high.
+    // Mutation check: leave out `on_pixels` in `new_toplevel`.
+    #[test]
+    fn a_window_opens_on_whole_pixels() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.create_output(0, DEFAULT_GEO);
+        let output = state.outputs.get_mut(&0).expect("the output");
+        output.scale = 1.25;
+        output.usable.y += 30;
+        output.usable.height -= 30;
+        let key = crate::wayland::ToplevelKey::for_test(9);
+        state.new_toplevel(key, "plain.app", "t", 1);
+        let id = state.wayland.window_for(key).expect("bound at map");
+        let at = state.window_manager.get(id).expect("a window").geometry;
+        assert!(at.y >= DEFAULT_GEO.y + 30, "below the panel: {at:?}");
+        assert_eq!((at.x - DEFAULT_GEO.x) % 4, 0, "{at:?}");
+        assert_eq!((at.y - DEFAULT_GEO.y) % 4, 0, "{at:?}");
+    }
+
     /// On an output that gets another scale, a title bar stays as it is until its icons are there
     /// for that, and does not show others in between. What was drawn for the old one goes.
     // Mutation checks: leave out `is_awaited`; have `button_raster` go by the exact cell alone;
-    // have `rescaled` stay empty; keep the symbols of the old scale, there or in the icons.
+    // have `rescaled` stay empty; keep the symbols of the old scale, there or in the icons, or have
+    // `fit_outputs` say nothing of the sizes.
     #[test]
     fn a_title_bar_keeps_its_icons_until_those_for_another_scale_are_there() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -16611,6 +16632,11 @@ mod tests {
         });
         assert_eq!(draw(&mut state), (16, 16));
         for (scale, was, is) in [(1.25, 16, 20), (2.0, 20, 32)] {
+            // The stand-in is there first.
+            state
+                .title_icons
+                .icon(icedtea_icons::desktop::GENERIC_APP_ICON, is, fg[0]);
+            state.title_icons.settle();
             state.outputs.get_mut(&0).expect("the output").scale = scale;
             assert_eq!(draw(&mut state), (was, was), "not there yet");
             state.title_icons.settle();
@@ -16619,7 +16645,7 @@ mod tests {
             let mut sizes: Vec<_> = state.button_glyph_cache.keys().map(|k| k.1.icon).collect();
             sizes.dedup();
             assert_eq!(sizes, [is], "of the symbols that are kept");
-            state.title_icons.keep_sizes(&state.icon_sizes());
+            state.fit_outputs();
             assert_eq!(state.title_icons.sizes(), [is], "of the icons");
         }
     }
