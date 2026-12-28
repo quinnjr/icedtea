@@ -643,7 +643,6 @@ fn an_x11_window_is_no_larger_than_the_screen() {
     for asks in [
         [(told.0 - 5, told.1 - 7), told],
         [(told.0 - 5, told.1 - 7), (told.0 - 2, told.1 - 2)],
-        [(2000, 1500), told],
     ] {
         asks.into_iter().for_each(ask);
         scale(0.4);
@@ -659,6 +658,17 @@ fn an_x11_window_is_no_larger_than_the_screen() {
     scale(1.0);
     comp.settle();
     assert_has((500, 300));
+    // A larger one always is.
+    ask((600, 300));
+    scale(2.0);
+    comp.settle();
+    assert_has((600, 300));
+    scale(4.0);
+    assert_is_all((width / 4, height / 4));
+    ask((330, 100));
+    scale(1.0);
+    comp.settle();
+    assert_has((330, 100));
 }
 
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM

@@ -2,6 +2,8 @@
 
 #[path = "support/desk.rs"]
 mod desk;
+#[path = "support/terminal.rs"]
+mod terminal;
 #[allow(dead_code)]
 #[path = "support/x11.rs"]
 mod x11;
@@ -13,6 +15,7 @@ use icedtea_harness::{
     OutputChange, OutputManagerClient, PopupAnchor, PopupGravity, PopupSpec, ScreencopyClient,
     SessionLockClient, TestClient, VirtualKeyboardClient,
 };
+use terminal::{CELL, NO_CELL, Terminal};
 use x11::*;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
@@ -121,92 +124,10 @@ fn every_side_and_corner_resizes_the_window() {
     client.detach();
 }
 
-/// A terminal, as foot is one: it has whole cells, which are whole pixels at any scale, so what it
-/// makes of a size is another one with each. It draws anew when it hears of a scale, from the size
-/// that it has then, and as it is told a size.
-struct Terminal {
-    client: TestClient,
-    viewport: wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport,
-    has: (i32, i32),
-    scale: f64,
-    heard: usize,
-}
-
-impl Terminal {
-    fn open(desk: &Desk, size: (i32, i32)) -> Self {
-        let mut client = TestClient::map_decorated_toplevel(&desk.comp.socket, "cells", "cells");
-        client.get_fractional_scale();
-        let viewport = client.get_viewport();
-        let mut it = Terminal {
-            client,
-            viewport,
-            has: (0, 0),
-            scale: 1.0,
-            heard: 0,
-        };
-        it.client.pump();
-        it.scale = it.preferred();
-        it.draw(size);
-        it.heard = it.client.sizes().len();
-        it.answer(desk, true);
-        it
-    }
-
-    fn preferred(&self) -> f64 {
-        self.client
-            .preferred_scale()
-            .map_or(1.0, |it| f64::from(it) / 120.0)
-    }
-
-    fn draw(&mut self, (width, height): (i32, i32)) {
-        let pixels = |size: i32, cell: f64| {
-            let cell = (cell * self.scale).round();
-            ((f64::from(size) * self.scale).round() / cell).floor() * cell
-        };
-        let (width, height) = (pixels(width, 7.5), pixels(height, 13.4));
-        let logical = |pixels: f64| (pixels / self.scale).round() as i32;
-        self.has = (logical(width), logical(height));
-        self.viewport.set_destination(self.has.0, self.has.1);
-        self.client.draw((width as i32, height as i32));
-    }
-
-    /// What each side has sent has reached the other, and so has the answer to it.
-    fn catch_up(&mut self, desk: &Desk) {
-        for _ in 0..4 {
-            self.client.pump();
-            let _ = desk.comp.snapshot();
-        }
-        self.client.pump();
-    }
-
-    /// Draw for whatever it heard until there is no more; for another scale only if it `sees` it.
-    fn answer(&mut self, desk: &Desk, sees: bool) {
-        for round in 0.. {
-            assert!(round < 20, "it goes on for ever");
-            self.catch_up(desk);
-            let is_new = sees && self.preferred() != self.scale;
-            if is_new {
-                self.scale = self.preferred();
-                self.draw(self.has);
-            }
-            let sizes = self.client.sizes();
-            let is_told = sizes.len() > self.heard;
-            if is_told {
-                self.heard = sizes.len();
-                let told = *sizes.last().expect("it was told one");
-                self.draw(told);
-            }
-            if !is_new && !is_told {
-                return;
-            }
-        }
-    }
-}
-
 /// A terminal is as large as before after any number of changes of the scale, and where it was:
 /// one that fits at each, one that does not, and one that the user has made larger by an edge.
 /// Also if it hears of the scale long after it was told what size it has, as one that was covered.
-// Mutation checks: tell it the size that it has; have what it draws for another scale be a choice
+// Mutation checks: always tell it the size that it has; have what it draws for another scale be a choice
 // of its size.
 #[test]
 fn a_terminal_does_not_get_smaller_with_each_scale() {
@@ -222,7 +143,7 @@ fn a_terminal_does_not_get_smaller_with_each_scale() {
                 desk.size = desk.comp.output_size();
             };
             scale(&mut desk, first);
-            let mut terminal = Terminal::open(&desk, size);
+            let mut terminal = Terminal::open(&desk.comp, "cells", CELL, size);
             assert!((terminal.scale - first).abs() < 0.01, "{case}: control");
             // Somewhere that it cannot stay with the other scale.
             desk.drag((100, 10), (60, 44));
@@ -230,30 +151,80 @@ fn a_terminal_does_not_get_smaller_with_each_scale() {
             if by > 0 {
                 let at = desk.frame("cells");
                 desk.drag(spots(at)[3].0, (by, 0));
-                terminal.answer(&desk, true);
+                terminal.answer(&desk.comp, true);
                 assert!(desk.frame("cells").width > at.width + by - 10, "{case}");
             }
             let before = desk.frame("cells");
             let mut between = None;
             for round in 0..10 {
                 scale(&mut desk, second);
-                terminal.answer(&desk, true);
+                terminal.answer(&desk.comp, true);
                 let is = desk.frame("cells");
                 assert_eq!(*between.get_or_insert(is), is, "{case}, {round}");
                 scale(&mut desk, first);
-                terminal.answer(&desk, true);
+                terminal.answer(&desk.comp, true);
                 assert_eq!(desk.frame("cells"), before, "{case}, {round}");
             }
             assert!((terminal.scale - first).abs() < 0.01, "{case}: control");
             for next in [second, first] {
                 scale(&mut desk, next);
-                terminal.answer(&desk, false);
+                terminal.answer(&desk.comp, false);
                 std::thread::sleep(std::time::Duration::from_millis(2100));
-                terminal.answer(&desk, true);
+                terminal.answer(&desk.comp, true);
             }
             assert_eq!(desk.frame("cells"), before, "{case}, late");
             terminal.client.detach();
         }
+    }
+}
+
+/// A size that a client chooses is its own from then on, however soon after another scale that is,
+/// and it is told no other: not at once, not as the focus moves, and not with the next scale.
+// Mutation checks: tell it what it was given; have a larger one be its answer.
+#[test]
+fn a_client_has_the_size_that_it_chooses() {
+    use std::time::Duration;
+    for wait in [0, 500, 1500, 2300] {
+        let desk = Desk::new();
+        let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+            .name
+            .clone();
+        let scale = |scale: f64| {
+            OutputManagerClient::apply(&desk.comp.socket, &name, OutputChange::Scale(scale));
+        };
+        let mut window = Terminal::open(&desk.comp, "chooses", NO_CELL, (600, 300));
+        scale(1.25);
+        window.catch_up(&desk.comp);
+        assert!(window.answer_once(true), "{wait} ms: control");
+        std::thread::sleep(Duration::from_millis(wait));
+        window.resize((800, 450));
+        let heard = window.client.sizes().len();
+        let mut assert_has_it = |when: &str| {
+            window.answer(&desk.comp, true);
+            let is = desk.frame("chooses");
+            assert_eq!(
+                (is.width, is.height - TITLE_BAR),
+                (800, 450),
+                "{wait} ms, {when}"
+            );
+        };
+        assert_has_it("at once");
+        let mut other = TestClient::map_decorated_toplevel(&desk.comp.socket, "other", "other");
+        assert_has_it("without the focus");
+        other.pump();
+        other.detach();
+        desk.comp.settle();
+        assert_has_it("with it again");
+        for next in [1.0, 1.25, 1.0] {
+            scale(next);
+            assert_has_it("another scale");
+        }
+        let told = &window.client.sizes()[heard..];
+        assert!(
+            told.iter().all(|size| *size == (800, 450)),
+            "{wait} ms: {told:?}"
+        );
+        window.client.detach();
     }
 }
 

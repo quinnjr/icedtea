@@ -3995,22 +3995,13 @@ impl State {
             .set_size(id, crate::decoration::content_rect(told, ssd));
     }
 
-    /// What the client of window `id`, which is at `frame`, is about to be told of that.
-    ///
-    /// Where the window floats that is the size that we gave it. Its client may have made another
-    /// one of that, and would make yet another of its own one at another scale. An X11 client has
-    /// what it asked for.
+    /// What the client of window `id`, which is at `frame`, is about to be told of that: that it is
+    /// so, unless it has just drawn for another scale. See [`OwnSize`].
     fn told_frame(&mut self, id: WindowId, frame: Rectangle) -> Rectangle {
-        let is_x11 = self.xwayland_windows.values().any(|it| *it == id);
-        let is_resized = self.resize.window_id() == Some(id);
-        let w = self.window_manager.get(id);
-        let is_placed = w.is_none_or(|w| w.maximized || w.fullscreen);
-        let floats = !is_placed && !is_resized && !self.floating.contains_key(&id);
         let Some(own) = self.own_sizes.get_mut(&id) else {
             return frame;
         };
-        let size = (frame.width, frame.height);
-        let (width, height) = if floats && !is_x11 { own.given() } else { size };
+        let (width, height) = own.take_due().unwrap_or((frame.width, frame.height));
         own.tell((width, height), Instant::now());
         Rectangle {
             width,
@@ -4067,6 +4058,7 @@ impl State {
         if self.floating.contains_key(&id) {
             return;
         }
+        let min = self.frame_limits(id).min;
         let window = self.window_manager.get(id);
         let (Some(w), Some(own)) = (window, self.own_sizes.get_mut(&id)) else {
             return;
@@ -4075,9 +4067,10 @@ impl State {
         if has_drawn {
             own.hear(now);
         }
-        if own.is_outdone_by(size, (w.geometry.width, w.geometry.height), now) {
+        let had = (w.geometry.width, w.geometry.height);
+        if own.is_outdone_by(size, had, min, now) {
             self.own_sizes.remove(&id);
-        } else if !has_drawn {
+        } else {
             own.grant(size);
         }
     }
@@ -8530,8 +8523,14 @@ impl State {
             ssd,
         );
         let was = w.geometry;
-        self.note_client_size(window_id, (frame.width, frame.height), true);
+        let size = (frame.width, frame.height);
+        self.note_client_size(window_id, size, true);
+        let own = self.own_sizes.get_mut(&window_id);
+        let is_due = own.is_some_and(|own| own.is_due(size));
         if (drawn.width, drawn.height) == (content.width, content.height) {
+            if is_due {
+                self.sync_window_to_scene(window_id);
+            }
             return;
         }
         // Not once something else has placed it.
@@ -17329,9 +17328,16 @@ mod tests {
         assert_eq!(frame_of(&state, id), all, "it was the client's answer");
         state.adopt_drawn_size(id, drawn(600, 700));
 
-        // Others are not as small as they are told.
+        // Others are not as small as they are told, and say so as they draw.
         takes(&mut state, 500);
+        let limits = |height| input::SizeLimits {
+            min: (0, height),
+            max: (0, 0),
+        };
+        let bar = crate::decoration::TITLE_BAR_HEIGHT;
+        state.size_limits.insert(id, limits(450 - bar));
         state.adopt_drawn_size(id, drawn(600, 450));
+        state.size_limits.insert(id, limits(0));
         takes(&mut state, 0);
         assert_eq!(frame_of(&state, id), all, "it cannot be smaller");
 
@@ -17486,17 +17492,16 @@ mod tests {
             state.note_drawn_scale(id, (pixels(w), pixels(h)), (w, h));
             state.adopt_drawn_size(id, drawn(width, height));
         };
-        let told = |state: &mut State| {
-            let frame = state.window_manager.get(id).unwrap().geometry;
-            let told = state.told_frame(id, frame);
-            (told.width, told.height)
-        };
+        let told = |state: &State| state.own_sizes[&id].told();
         draw(&mut state, 1.0, (600, 700));
         assert!(state.own_sizes.is_empty(), "it is the first");
         state.outputs.get_mut(&0).unwrap().scale = 1.75;
         for (scale, size) in [(1.75, (597, 690)), (1.0, (590, 680))] {
             draw(&mut state, scale, size);
-            assert_eq!(told(&mut state), (600, 700), "{scale}");
+            assert_eq!(told(&state), (600, 700), "{scale}");
+            // It is told so once.
+            state.sync_window_to_scene(id);
+            assert_eq!(told(&state), size, "{scale}");
             assert_eq!(frame_of(&state, id), (100, 50, size.0, size.1));
             state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
             state.outputs.get_mut(&0).unwrap().scale = 1.0;
@@ -17511,17 +17516,30 @@ mod tests {
         // As an X11 client asks for a size.
         state.note_client_size(id, (390, 300), false);
         let zone = frame_of(&state, id);
-        assert_eq!(told(&mut state), (zone.2, zone.3), "it is snapped");
+        state.sync_window_to_scene(id);
+        assert_eq!(told(&state), (zone.2, zone.3), "it is snapped");
         state.snap_restore(id).unwrap();
         takes(&mut state, 0);
         assert_eq!(frame_of(&state, id), (100, 50, 600, 700));
+
+        // It may be as large as it is, and that not what it was given.
+        draw(&mut state, 1.5, (600, 690));
+        state.sync_window_to_scene(id);
+        state.outputs.get_mut(&0).unwrap().scale = 1.0;
+        draw(&mut state, 1.0, (600, 690));
+        assert_eq!(told(&state), (600, 700));
+        state.sync_window_to_scene(id);
+        state.outputs.get_mut(&0).unwrap().scale = 1.5;
+        draw(&mut state, 1.5, (600, 700));
+        draw(&mut state, 1.5, (600, 680));
+        assert_eq!(told(&state), (600, 680), "it had what it was given");
 
         // A film.
         state.own_sizes.get_mut(&id).unwrap().hear(Instant::now());
         state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
         state.note_drawn_scale(id, (320.0, 200.0), (500, 400));
         state.adopt_drawn_size(id, drawn(500, 400));
-        assert_eq!(told(&mut state), (500, 400));
+        assert!(!state.own_sizes.contains_key(&id), "that is its choice");
     }
 
     /// Longer than a client is given to answer.
@@ -17530,7 +17548,7 @@ mod tests {
     /// A client may draw more than once until it has the size that it was told, or the one that it
     /// takes for it, and that is all its answer. It has two seconds for it from when it first drew
     /// after it was told, however late that was. To draw what it was told, or the same as before,
-    /// is no choice at any time. It is the same behind the lock.
+    /// is no choice at any time, and to draw a larger one always is. It is the same behind the lock.
     // Mutation checks: go by the first that it draws alone; do not note what it is told while the
     // session is locked; count from when it was told, or from each that it draws; have what it was
     // told, or has, be a choice later on; have nothing be one.
@@ -17540,8 +17558,6 @@ mod tests {
         for (sizes, is_late, is_locked) in [
             (vec![(595, 593), given], false),
             (vec![(595, 593), (598, 598)], false),
-            // The old one once more.
-            (vec![(600, 700), given], false),
             (vec![(595, 593), given], true),
             (vec![(595, 593), (595, 593)], true),
         ]
@@ -17625,13 +17641,15 @@ mod tests {
             "user, snapped",
             "client",
             "client, back",
+            "client, larger",
+            "client, wider",
             "user, large",
         ] {
             let (mut state, id, takes) = state_with_panel();
             takes(&mut state, 200);
             state.adopt_drawn_size(id, drawn(600, 600));
-            if who.starts_with("client") {
-                // The user is believed at once.
+            if ["client", "client, back"].contains(&who) {
+                // The user is believed at once, and so is one that takes more than it was given.
                 state.own_sizes.get_mut(&id).unwrap().wait(PAST_ANSWER);
             }
             let drag = |state: &mut State, edges, from: (i32, i32), to| {
@@ -17657,6 +17675,14 @@ mod tests {
                 "client" => {
                     state.adopt_drawn_size(id, drawn(500, 300));
                     (100, 0, 500, 300)
+                }
+                "client, larger" => {
+                    state.adopt_drawn_size(id, drawn(600, 650));
+                    (100, 0, 600, 650)
+                }
+                "client, wider" => {
+                    state.adopt_drawn_size(id, drawn(610, 300));
+                    (100, 0, 610, 300)
                 }
                 "client, back" => {
                     state.adopt_drawn_size(id, drawn(500, 300));

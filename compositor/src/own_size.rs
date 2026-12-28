@@ -45,8 +45,10 @@ pub struct Room {
 /// is room anywhere else. So it does not matter what was in between. The same goes for its place:
 /// it is back there once what it had to make room for is gone, unless it was moved since.
 ///
-/// What its client is told is always worked out from that size, and never from what it made of it
-/// before: a terminal has other cells with each scale, and would lose a line with each change.
+/// Its client is told the size that the window has, whatever that is, but for two reasons: that this
+/// one gives it another, or that it has just drawn for another scale. That is worked out from this
+/// size and not from what the client made of it before: a terminal has other cells with each scale,
+/// and would lose a line with each change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OwnSize {
     size: (i32, i32),
@@ -69,6 +71,8 @@ pub struct OwnSize {
     home_free: Rectangle,
     /// Whether it is there now, wherever its output went.
     is_home: bool,
+    /// Whether its client is to be told anew what it was given.
+    is_due: bool,
 }
 
 impl OwnSize {
@@ -86,6 +90,7 @@ impl OwnSize {
             home: None,
             home_free: room.free,
             is_home: false,
+            is_due: false,
         }
     }
 
@@ -104,6 +109,7 @@ impl OwnSize {
             home: None,
             home_free: frame,
             is_home: false,
+            is_due: false,
         }
     }
 
@@ -111,9 +117,15 @@ impl OwnSize {
         self.given == self.size
     }
 
-    /// The size that its client is told: not the one that it made of that.
-    pub fn given(&self) -> (i32, i32) {
-        self.given
+    /// What it was given, if its client is to be told that anew. It is so once.
+    pub fn take_due(&mut self) -> Option<(i32, i32)> {
+        std::mem::take(&mut self.is_due).then_some(self.given)
+    }
+
+    /// Whether its client is to be told anew what it was given, as it has made this `size` of it.
+    pub fn is_due(&mut self, size: (i32, i32)) -> bool {
+        self.is_due &= size != self.given;
+        self.is_due
     }
 
     /// The size for this much `room`, for a window that has the size `is`.
@@ -222,22 +234,39 @@ impl OwnSize {
     /// be that before it is told a size or, as the window was out of sight, much later. So this is
     /// no choice, and neither is what it makes then of the size that it is told.
     pub fn rescale(&mut self, now: Instant) {
+        self.is_due = true;
         self.told_at = Some(now);
         self.is_heard = true;
     }
 
-    /// The client is told in turn that the window has this `size`, for which it asked. That is
-    /// nothing new to it.
+    /// The client is told in turn that the window has this `size`, which it drew or asked for. That
+    /// is nothing new to it.
     pub fn grant(&mut self, size: (i32, i32)) {
         self.told = size;
     }
 
     /// The client has the window, which `had` another size maybe, be of this `size` now. Returns
     /// whether it chose that by itself, and so this is its own size no more.
-    pub fn is_outdone_by(&self, size: (i32, i32), had: (i32, i32), now: Instant) -> bool {
+    ///
+    /// It did if that is larger than what it was given, and than its smallest size `min`. A smaller
+    /// one is its answer for as long as it may take for that.
+    pub fn is_outdone_by(
+        &self,
+        size: (i32, i32),
+        had: (i32, i32),
+        min: (i32, i32),
+        now: Instant,
+    ) -> bool {
         let since = self.told_at.map(|at| now.saturating_duration_since(at));
-        let is_answer = since.is_some_and(|since| since < ANSWERS_WITHIN);
-        !is_answer && size != had && size != self.given
+        let is_in_time = since.is_some_and(|since| since < ANSWERS_WITHIN);
+        let is_larger = size.0 > self.given.0.max(min.0) || size.1 > self.given.1.max(min.1);
+        (is_larger || !is_in_time) && size != had && size != self.given
+    }
+
+    /// What its client was told last.
+    #[cfg(test)]
+    pub fn told(&self) -> (i32, i32) {
+        self.told
     }
 
     /// As if this much time had passed.
