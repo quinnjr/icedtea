@@ -918,8 +918,9 @@ pub struct State {
     /// What size each window has of its own where it floats, or will. It is from when they were
     /// first placed anew, and until somebody else than [`Self::settle_windows`] sizes them.
     own_sizes: HashMap<WindowId, OwnSize>,
-    /// The scale that each client has last drawn its window for, as far as that is one of ours.
-    drawn_scales: HashMap<WindowId, f64>,
+    /// The scale that each client has last drawn its window for, as far as that is one of ours, and
+    /// the one that it was told then.
+    drawn_scales: HashMap<WindowId, (f64, f64)>,
     /// Alt-tab cycling state, driven by `apply_action("cycle:alt_tab")` and
     /// ended by `end_alt_tab` (see its doc for the chosen end condition --
     /// driving this from a real keyboard filter is task 5's job).
@@ -4011,7 +4012,8 @@ impl State {
     }
 
     /// The client of window `id` has drawn it with `buffer` pixels for a surface of this `size`.
-    /// If that is for another scale than before, it did not choose the size that it has now.
+    /// If that is for another scale than before, as it was told of another one, it did not choose the
+    /// size that it has now.
     fn note_drawn_scale(&mut self, id: WindowId, buffer: (f64, f64), size: (i32, i32)) {
         if self.resize.window_id() == Some(id) || size.0 <= 0 || size.1 <= 0 {
             return;
@@ -4023,7 +4025,7 @@ impl State {
             is_near(buffer.0, size.0) && is_near(buffer.1, size.1)
         };
         let was = self.drawn_scales.get(&id).copied();
-        if was.is_some_and(is_for) {
+        if was.is_some_and(|(drawn, _)| is_for(drawn)) {
             return;
         }
         // One that knows no fractions draws for the next whole one. And one that shows a film may
@@ -4033,10 +4035,18 @@ impl State {
         let Some(scale) = scales.find(|scale| is_for(*scale)) else {
             return;
         };
-        self.drawn_scales.insert(id, scale);
-        let Some(w) = self.window_manager.get(id).filter(|_| was.is_some()) else {
+        let Some(w) = self.window_manager.get(id) else {
             return;
         };
+        // wlroots tells it the largest one of the outputs that it is on.
+        let shown = self.shown_geometry(w);
+        let on = self.outputs.values();
+        let on = on.filter(|on| remoteness(shown, on.geometry).0 < 0);
+        let told = on.map(|on| on.scale).fold(0.0, f64::max);
+        self.drawn_scales.insert(id, (scale, told));
+        if was.is_none_or(|(_, before)| before == told) {
+            return;
+        }
         if w.maximized || w.fullscreen || self.floating.contains_key(&id) {
             return;
         }

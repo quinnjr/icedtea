@@ -50,6 +50,13 @@ impl Terminal {
         self.client.draw(pixels);
     }
 
+    /// Have this size with a buffer of any other, as one that shows a film.
+    pub fn show_film(&mut self, size: (i32, i32), buffer: (i32, i32)) {
+        self.has = size;
+        self.viewport.set_destination(size.0, size.1);
+        self.client.draw(buffer);
+    }
+
     pub fn preferred(&self) -> f64 {
         self.client
             .preferred_scale()

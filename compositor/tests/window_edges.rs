@@ -228,6 +228,45 @@ fn a_client_has_the_size_that_it_chooses() {
     }
 }
 
+/// A film has a buffer of any size, and that may be by chance what the window would have at another
+/// scale. It is not drawn for that, as nobody told it of one.
+// Mutation check: go by the buffer alone.
+#[test]
+fn a_film_is_not_drawn_for_another_scale() {
+    use std::time::Duration;
+    for (is_changed, wait) in [(false, 0), (true, 0), (true, 2300)] {
+        let case = format!("changed {is_changed}, {wait} ms");
+        let desk = Desk::new();
+        let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+            .name
+            .clone();
+        let scale = || {
+            OutputManagerClient::apply(&desk.comp.socket, &name, OutputChange::Scale(1.25));
+        };
+        if !is_changed {
+            scale();
+        }
+        let mut window = Terminal::open(&desk.comp, "film", NO_CELL, (600, 300));
+        if is_changed {
+            scale();
+            window.answer(&desk.comp, true);
+        }
+        assert!((window.scale - 1.25).abs() < 0.01, "{case}: control");
+        std::thread::sleep(Duration::from_millis(wait));
+        let heard = window.client.sizes().len();
+        window.show_film((400, 200), (800, 400));
+        window.catch_up(&desk.comp);
+        let is = desk.frame("film");
+        assert_eq!((is.width, is.height - TITLE_BAR), (400, 200), "{case}");
+        let told = &window.client.sizes()[heard..];
+        assert!(
+            told.iter().all(|size| *size == (400, 200)),
+            "{case}: {told:?}"
+        );
+        window.client.detach();
+    }
+}
+
 /// Whatever is above a grip has the pointer there: a window, the bar, a menu. What is below has it
 /// right beyond the grip. The window whose edge is taken comes to the front, and one that shows
 /// where the pointer goes meanwhile hears nothing of the button.

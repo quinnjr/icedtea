@@ -1,5 +1,6 @@
 //! What needs two outputs. The harness reads how many there are once for all tests of a process.
 
+#[allow(dead_code)]
 #[path = "support/terminal.rs"]
 mod terminal;
 #[path = "support/x11.rs"]
