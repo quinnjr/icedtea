@@ -293,6 +293,28 @@ and what the window's client draws there itself.
   has answered the resize or something else has placed the window. The title bar
   does not leave the screen for that.
 - A touch on an edge does nothing yet: `wlr` does not say where a touch was.
+- As its screen gets smaller, by another mode or scale, or by a panel, or as it goes to another
+  screen because its own is lost, a window that no longer fits gets as small as what is left, or
+  as its client allows, but not below 160 by 80, and is moved in. One that opens larger than the
+  screen does so too. What fits keeps its size.
+- Such a window has the size that it had before again as far as there is room. One that was moved
+  in, made smaller or not, is back at its place if it was not moved since and that is free and in
+  reach. That happens as the screen changes. A window that the user puts down on a screen with
+  more room gets its size back there as well.
+- That size is its own until the user or the client gives it another one: by an edge, or by
+  drawing or asking for another size than it was told. A larger one than that, and than the
+  client's smallest, is always a choice, but for its own size from before, which may have been on
+  the way still. A smaller one that a client draws or asks for within two
+  seconds of being told a size is its answer, as a terminal takes only whole lines. So is one that
+  it draws for another scale, whenever it does. A move is no choice of a size, nor is to be
+  snapped, maximized, fullscreen or minimized.
+- A client is told the size that its window has, and the desktop does not argue with it about one
+  that it chose. It is not told of one that it has just drawn itself. A Wayland client that has
+  drawn for another scale is told again the size that is the window's own, or what there is room
+  for, with all that it is told until it has answered: with cells that change with the scale a
+  terminal would get smaller each time.
+- A window that the user has larger than the screen stays so wherever there is as much room as
+  there was then.
 
 Shortcuts act on the press of their key. A modifier that has an action of its
 own (Super opens the start menu) acts on its release, and only if nothing else

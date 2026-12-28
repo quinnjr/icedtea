@@ -1696,6 +1696,8 @@ fn a_window_that_is_shown_again_has_the_keyboard_where_the_user_is() {
         comp.settle();
         client.pump();
         client.unmap();
+        // What it is told from here on is not for the window that it has just hidden.
+        client.pump();
         assert!(client.wait_until(|c| !c.toplevel_has_keyboard()), "{what}");
         comp.send(DbCommand::SetWorkspace(workspace));
         client.remap();
@@ -1966,6 +1968,169 @@ fn a_large_window_opens_on_the_output() {
     first.detach();
     beside.detach();
     larger.detach();
+}
+
+/// A window that no longer fits on its output, which has another scale now, is told to be as small
+/// as that, but not smaller than its client lets it be. It has its own size and place again as
+/// there is room, also if its client takes only whole lines of what it is told.
+// Mutation checks: have it follow at the size it has; pass over its least size; have it stay so;
+// take what the client answers for its choice.
+#[test]
+fn a_window_gets_as_small_as_its_output() {
+    use icedtea_harness::{OutputChange, OutputManagerClient};
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let mut fits = TestClient::map_toplevel(&comp.socket, "fits", "fits");
+    fits.draw((300, 200));
+    let mut lines = TestClient::map_toplevel_drawn(&comp.socket, "lines", "lines", (260, 180));
+    let mut large = TestClient::map_toplevel_drawn(&comp.socket, "large", "large", (260, 180));
+    let mut stiff = TestClient::map_toplevel_drawn(&comp.socket, "stiff", "stiff", (260, 180));
+    stiff.set_size_limits((800, 100), (0, 0));
+    comp.settle();
+    let frame = |app: &str| {
+        let snapshot = comp.snapshot();
+        let window = snapshot.windows.iter().find(|w| w.app_id == app);
+        let frame = window.expect("a window").geometry;
+        (frame.x, frame.y, frame.width, frame.height)
+    };
+    let bar = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+    let fits_before = frame("fits");
+    let apps = ["large", "stiff", "lines"];
+    let before = apps.map(frame);
+    assert_eq!((frame("large").2, frame("stiff").2), (900, 900));
+
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    let scale = |scale| {
+        OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(scale));
+        comp.settle();
+    };
+    scale(2.0);
+    let (width, height) = (width / 2, height / 2);
+    for (client, app, width) in [(&mut large, "large", width), (&mut stiff, "stiff", 800)] {
+        let content = (width, height - bar);
+        assert!(
+            client.wait_until(|c| c.last_configure() == Some(content)),
+            "{app}: {:?}",
+            client.last_configure()
+        );
+        client.redraw();
+    }
+    comp.settle();
+    let is = [frame("large"), frame("stiff"), frame("fits")];
+    assert_eq!(is[0], (0, 0, width, height));
+    assert_eq!(is[1], (0, 0, 800, height));
+    assert_eq!((is[2].2, is[2].3), (fits_before.2, fits_before.3));
+    lines.pump();
+    lines.draw((width - 7, height - bar - 11));
+    comp.settle();
+    assert_eq!(frame("lines"), (0, 0, width - 7, height - 11));
+    lines.pump();
+    lines.redraw();
+    scale(1.0);
+    assert_eq!(apps.map(frame), before);
+    assert_eq!(frame("fits"), is[2]);
+    fits.detach();
+    large.detach();
+    stiff.detach();
+    lines.detach();
+}
+
+/// A client that acknowledges the smaller size may have a frame of its old one on the way still, and
+/// draw that once more. It has that size back all the same as there is room.
+// Mutation check: have the old size be a choice as any larger one is.
+#[test]
+fn a_window_that_draws_its_old_size_once_more_gets_it_back() {
+    draws_its_old_size(true);
+}
+
+/// One that stays at its old size has it, and is not told another as the focus moves.
+// Mutation check: tell it what it was given with whatever else it is told.
+#[test]
+fn a_window_that_stays_at_its_old_size_has_it() {
+    draws_its_old_size(false);
+}
+
+fn draws_its_old_size(once: bool) {
+    use icedtea_harness::{OutputChange, OutputManagerClient};
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "a", "a");
+    client.draw((900, 600));
+    comp.settle();
+    let frame = || {
+        let windows = comp.snapshot().windows;
+        let window = windows.iter().find(|w| w.app_id == "a");
+        window.expect("a window").geometry
+    };
+    let bar = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+    let content = || (frame().width, frame().height - bar);
+    let before = frame();
+    assert_eq!(content(), (900, 600));
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(2.0));
+    let small = (width / 2, height / 2 - bar);
+    assert!(client.wait_until(|c| c.last_configure() == Some(small)));
+    client.draw((900, 600));
+    comp.settle();
+    assert_eq!(content(), (900, 600), "it is contradicted");
+    if once {
+        client.pump();
+        client.draw(small);
+        comp.settle();
+        assert_eq!(content(), small);
+    } else {
+        let other = TestClient::map_toplevel(&comp.socket, "other", "other");
+        comp.settle();
+        other.detach();
+        comp.settle();
+        client.pump();
+        assert_eq!(client.last_configure(), Some((900, 600)));
+        assert_eq!(content(), (900, 600));
+    }
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(1.0));
+    comp.settle();
+    assert_eq!(frame(), before);
+    client.detach();
+}
+
+/// Behind the lock as well: what the client draws next is not taken for its answer, and it is told
+/// at once.
+// Mutation check: tell it nothing while the session is locked.
+#[test]
+fn a_window_gets_as_small_as_its_output_behind_the_lock() {
+    use icedtea_harness::{OutputChange, OutputManagerClient};
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let mut client = TestClient::map_toplevel(&comp.socket, "a", "a");
+    client.draw((900, 600));
+    comp.settle();
+    let before = comp.snapshot().windows[0].geometry;
+    assert_eq!(before.width, 900);
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session never locked");
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    client.answer_later();
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(2.0));
+    comp.settle();
+    // It has not heard of it yet.
+    client.draw((900, 600));
+    comp.settle();
+    let bar = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+    let content = (width / 2, height / 2 - bar);
+    assert!(client.wait_until(|c| c.last_configure() == Some(content)));
+    while client.answer_next(content) > 0 {}
+    locker.unlock();
+    comp.settle();
+    let is = comp.snapshot().windows[0].geometry;
+    assert_eq!(
+        (is.x, is.y, is.width, is.height),
+        (0, 0, width / 2, height / 2)
+    );
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(1.0));
+    comp.settle();
+    assert_eq!(comp.snapshot().windows[0].geometry, before);
+    client.detach();
 }
 
 /// So does a window that comes back larger. One that is no larger stays where the user has put
@@ -5840,7 +6005,8 @@ fn constraint_lock_freezes_model_pointer() {
 /// terminal snapping to its cell grid, a client honouring its own minimum)
 /// gets a frame that follows what it drew, keeping its top-left corner: the
 /// title bar's buttons end where the content ends, and a bigger window is not
-/// left overrunning a frame it outgrew.
+/// left overrunning a frame it outgrew. The client is not told of what it has just drawn.
+// Mutation check: tell it.
 #[test]
 fn the_window_frame_follows_the_size_the_client_commits() {
     let comp = Compositor::spawn();
@@ -5865,8 +6031,6 @@ fn the_window_frame_follows_the_size_the_client_commits() {
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while geometry() != want && std::time::Instant::now() < deadline {
-            // Round-trips the client meanwhile, so the compositor's reply
-            // configure is acked as it would be by a real client.
             let _ = client.wait_until_timeout(std::time::Duration::from_millis(20), |_| false);
         }
         assert_eq!(
@@ -5876,15 +6040,95 @@ fn the_window_frame_follows_the_size_the_client_commits() {
             w + dw,
             h + dh
         );
-        // The reframe is told to the client as a configure of the size it
-        // drew; a real client acks it before its next commit, which is what
-        // lets that commit be adopted in turn.
-        assert!(
-            client.wait_until(|c| c.configure_count() > seen),
-            "the reframe reaches the client as a configure"
-        );
-        assert_eq!(client.last_configure(), Some((w + dw, h + dh)));
+        comp.settle();
+        client.pump();
+        assert_eq!(client.configure_count(), seen, "it is told what it drew");
     }
+}
+
+/// Whatever a client asks for, what it is told then comes with the size that it has chosen, and not
+/// with one from before: for a state that it has already or may not have, for its title bar, and as
+/// it is shown again. As a client does what it is told, it would lose its size.
+// Mutation checks: leave a request to maximize, or for fullscreen, that changes nothing to wlroots.
+#[test]
+fn a_client_keeps_its_size_whatever_it_asks_for() {
+    const TITLE_BAR: i32 = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+    type Ask = fn(&mut TestClient);
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "asks", "asks");
+    let mut locker = None;
+    // What it asks for, and how tall our title bar is then.
+    let asks: [(&str, i32, Ask); 14] = [
+        ("unset maximized", TITLE_BAR, |c| c.request_maximize(false)),
+        ("unset fullscreen", TITLE_BAR, |c| {
+            c.request_fullscreen(false);
+        }),
+        ("maximize and back", TITLE_BAR, |c| {
+            c.request_maximize(true);
+            c.pump();
+            c.request_maximize(false);
+        }),
+        ("fullscreen and back", TITLE_BAR, |c| {
+            c.request_fullscreen(true);
+            c.pump();
+            c.request_fullscreen(false);
+        }),
+        ("shown again", TITLE_BAR, |c| {
+            c.unmap();
+            c.pump();
+            c.remap();
+        }),
+        ("its own title bar", 0, |c| c.ask_title_bar(Some(false))),
+        ("its own once more", 0, |c| c.ask_title_bar(Some(false))),
+        ("ours", TITLE_BAR, |c| c.ask_title_bar(Some(true))),
+        ("ours once more", TITLE_BAR, |c| c.ask_title_bar(Some(true))),
+        ("either", TITLE_BAR, |c| c.ask_title_bar(None)),
+        ("locked, unset maximized", TITLE_BAR, |c| {
+            c.request_maximize(false);
+        }),
+        ("locked, maximize", TITLE_BAR, |c| c.request_maximize(true)),
+        ("locked, fullscreen", TITLE_BAR, |c| {
+            c.request_fullscreen(true);
+        }),
+        ("no title bar", 0, TestClient::drop_decoration),
+    ];
+    let frame = || comp.snapshot().windows[0].geometry;
+    for (i, (what, bar, ask)) in (0..).zip(asks) {
+        if what.starts_with("locked") && locker.is_none() {
+            let mut new = SessionLockClient::spawn(&comp.socket);
+            new.lock();
+            assert!(new.wait_locked(), "not locked");
+            locker = Some(new);
+        }
+        comp.settle();
+        client.pump();
+        // A size that nobody told it.
+        client.draw((700 + 10 * i, 400 + 10 * i));
+        comp.settle();
+        let chosen = frame();
+        assert_eq!(chosen.width, 700 + 10 * i, "{what}: control");
+        let before = client.configure_count();
+        let heard = client.sizes().len();
+        ask(&mut client);
+        comp.settle();
+        client.pump();
+        assert!(client.configure_count() > before, "{what}: no answer");
+        let told = Some((chosen.width, chosen.height - bar));
+        assert_eq!(client.last_configure(), told, "{what}");
+        if !what.ends_with("and back") {
+            let sizes = &client.sizes()[heard..];
+            assert!(
+                sizes.iter().all(|size| Some(*size) == told),
+                "{what}: {sizes:?}"
+            );
+        }
+        client.redraw();
+        comp.settle();
+        let is = frame();
+        let size = (chosen.width, chosen.height);
+        assert_eq!((is.width, is.height), size, "{what}");
+    }
+    client.detach();
 }
 
 /// A commit that still answers an older configure is not adopted: the

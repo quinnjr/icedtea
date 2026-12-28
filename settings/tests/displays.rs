@@ -248,17 +248,74 @@ fn a_drop_down_list_fits_inside_the_settings_window() {
     driver.wait_shown("displays_resolution_list", false);
 }
 
+/// Have the scale be what these `keys` write, with time for the model to answer each by its value.
+fn type_scale(driver: &mut SettingsDriver, keys: &[(u32, &str)]) {
+    const BACKSPACE: u32 = 14;
+    const END: u32 = 107;
+    let scale = driver.scrolled_to("displays_scale");
+    driver.click(scale.x + 10, scale.y + scale.h / 2);
+    driver.keyboard.key_press(END);
+    for _ in 0.."1.00".len() {
+        driver.keyboard.key_press(BACKSPACE);
+    }
+    for (key, value) in keys {
+        driver.keyboard.key_press(*key);
+        assert!(
+            driver.wait_state("displays.scale", value, REACT),
+            "{value} was not typed: {:?}",
+            driver.state("displays.scale")
+        );
+    }
+}
+
+/// At 175 % the screen is lower than the window was. Apply is on it all the same, and gets one back.
+// Mutation checks: do not have the window get smaller; ask for a least height of 700.
+#[test]
+fn apply_is_on_the_screen_after_the_scale_is_another() {
+    use icedtea_harness::{Compositor, OutputChange, OutputManagerClient, TestClient};
+    const BAR: i32 = 40;
+    let compositor = Compositor::spawn();
+    let socket = compositor.socket.clone();
+    let output = OutputManagerClient::outputs(&socket).remove(0);
+    let large = OutputChange::Resize(1680, 1050);
+    OutputManagerClient::apply(&socket, &output.name, large);
+    let bar = TestClient::map_layer_panel(&socket, BAR);
+    let mut driver = SettingsDriver::open_in(compositor, TEST_THEME, "displays", None);
+    assert!(driver.wait_state("displays.scale", "1", REACT));
+    let window = |driver: &SettingsDriver| driver.compositor.snapshot().windows[0].geometry;
+    let opened = window(&driver);
+    assert!(opened.height > 600, "there is nothing to see: {opened:?}");
+
+    // 1 . 7 5, and 1 .
+    let first = [(2, "1"), (52, "1"), (8, "1.7"), (6, "1.75")];
+    let back = [(2, "1")];
+    for (keys, height) in [(&first[..], 1050), (&back[..], 600)] {
+        type_scale(&mut driver, keys);
+        driver.wait_shown("apply", true);
+        let is = window(&driver);
+        assert!(is.y >= BAR && is.y + is.height <= height, "{is:?}");
+        let apply = driver.at_rest("apply");
+        assert!(apply.y + apply.h <= is.y + is.height, "{apply:?}, {is:?}");
+        driver.click(apply.x + apply.w / 2, apply.y + apply.h / 2);
+        assert!(driver.wait_state("displays.dirty", "false", REACT));
+        assert!(driver.wait_state("displays.in_flight", "false", REACT));
+        driver.wait_shown("footer", false);
+        driver.find_window();
+    }
+    let now = OutputManagerClient::outputs(&socket).remove(0);
+    assert_eq!(now.scale, 1.0);
+    // Before the compositor, which it is a client of.
+    drop(bar);
+}
+
 /// A scale is typed one key at a time, and the model repeats each value it gets;
 /// one that it changes itself is shown.
 ///
 /// Mutation check: have `SpinButtonC` write out every value it is given.
 #[test]
 fn a_scale_can_be_typed_and_reverted() {
-    const BACKSPACE: u32 = 14;
-    const END: u32 = 107;
     let mut driver = SettingsDriver::open(TEST_THEME, "displays");
     assert!(driver.wait_state("displays.scale", "1", REACT));
-    let scale = driver.alloc("displays_scale");
     // The text alone: a stepper shows where the pointer is. The page is not
     // always at the same height.
     let text = |driver: &mut SettingsDriver| -> Vec<_> {
@@ -284,20 +341,8 @@ fn a_scale_can_be_typed_and_reverted() {
         same = if now == before { same + 1 } else { 0 };
         before = now;
     }
-    driver.click(scale.x + 10, scale.y + scale.h / 2);
-    driver.keyboard.key_press(END);
-    for _ in 0.."1.00".len() {
-        driver.keyboard.key_press(BACKSPACE);
-    }
-    // 1 . 2 5, with time for the model to answer each.
-    for (key, value) in [(2, "1"), (52, "1"), (3, "1.2"), (6, "1.25")] {
-        driver.keyboard.key_press(key);
-        assert!(
-            driver.wait_state("displays.scale", value, REACT),
-            "{value} was not typed: {:?}",
-            driver.state("displays.scale")
-        );
-    }
+    // 1 . 2 5
+    type_scale(&mut driver, &[(2, "1"), (52, "1"), (3, "1.2"), (6, "1.25")]);
     // The model answers before the window shows it.
     let deadline = std::time::Instant::now() + REACT;
     while text(&mut driver) == before {
