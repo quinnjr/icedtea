@@ -366,6 +366,169 @@ fn what_is_yet_to_be_drawn_outlasts_a_scale() {
     }
 }
 
+/// A window that is dragged off its half of the screen before it has drawn that has the size that it
+/// had before, and is told so, whatever the scale does meanwhile. Back on it by Escape it is told that
+/// one again, drawn or not in between.
+// Mutation checks: go on telling it the size of the half once it is off that; forget that as it comes
+// off; have it be back with the size of its old picture.
+#[test]
+fn a_window_may_come_off_its_half_before_it_has_drawn_that() {
+    for (escapes, scales, draws) in [
+        (false, &[][..], false),
+        (false, &[2.0, 1.0], false),
+        (true, &[], false),
+        (true, &[], true),
+    ] {
+        let case = format!("escapes {escapes}, {scales:?}, draws {draws}");
+        let mut desk = Desk::new();
+        let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+            .name
+            .clone();
+        let mut keyboard = VirtualKeyboardClient::spawn(&desk.comp.socket);
+        let mut client = desk.map("half");
+        client.answer_later();
+        client.set_window_geometry((0, 0), (500, 250));
+        draw_late(&mut desk, &mut client, (500, 250));
+        let at = desk.frame("half");
+        desk.drag((at.x + 100, at.y + 10), (-at.x - 100, 300));
+        client.pump();
+        let half = client.last_configure().expect("a size");
+        assert_ne!(half, (500, 250), "{case}: control");
+        commit_bare(&mut desk, &mut client, None);
+        let at = desk.frame("half");
+        assert_eq!((at.width, at.height - TITLE_BAR), (500, 250), "{case}");
+        desk.go((at.x + 100, at.y + 10));
+        desk.button(LEFT, true);
+        desk.go((at.x + 300, at.y + 100));
+        client.pump();
+        assert_eq!(client.last_configure(), Some((500, 250)), "{case}: off");
+        commit_bare(&mut desk, &mut client, None);
+        if draws {
+            draw_late(&mut desk, &mut client, (500, 250));
+        }
+        if escapes {
+            keyboard.key_press(KEY_ESC);
+            desk.settle();
+        }
+        desk.button(LEFT, false);
+        for scale in scales {
+            let scale = OutputChange::Scale(*scale);
+            OutputManagerClient::apply(&desk.comp.socket, &name, scale);
+            desk.comp.settle();
+            client.pump();
+            commit_bare(&mut desk, &mut client, None);
+        }
+        client.pump();
+        let size = if escapes { half } else { (500, 250) };
+        assert_eq!(client.last_configure(), Some(size), "{case}: at the end");
+        client.set_window_geometry((0, 0), size);
+        draw_late(&mut desk, &mut client, size);
+        let is = desk.frame("half");
+        assert_eq!((is.width, is.height - TITLE_BAR), size, "{case}");
+        client.detach();
+    }
+}
+
+/// To be fullscreen for a while is nothing to a window that has yet to draw its half of the screen.
+// Mutation check: have it go back to its old picture.
+#[test]
+fn a_window_goes_back_to_the_half_that_it_has_yet_to_draw() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("half");
+    client.answer_later();
+    client.set_window_geometry((0, 0), (500, 250));
+    draw_late(&mut desk, &mut client, (500, 250));
+    let at = desk.frame("half");
+    desk.drag((at.x + 100, at.y + 10), (-at.x - 100, 300));
+    client.pump();
+    let place = desk.frame("half");
+    let half = client.last_configure().expect("a size");
+    commit_bare(&mut desk, &mut client, None);
+    assert_ne!(desk.frame("half"), place, "control");
+    let id = desk.id("half");
+    for (is_on, size) in [(true, desk.size), (false, half)] {
+        desk.send(DbCommand::Fullscreen(id, is_on));
+        client.pump();
+        assert_eq!(client.last_configure(), Some(size), "fullscreen {is_on}");
+        commit_bare(&mut desk, &mut client, Some(size));
+        draw_late(&mut desk, &mut client, size);
+    }
+    assert_eq!(desk.frame("half"), place);
+    client.detach();
+}
+
+/// The same for one that is maximized or fullscreen, with our title bar or its own: it is told all
+/// of that again if it is back there before it has drawn anything else, and its own size after it.
+/// That is what the user has made of it by an edge, also if it has yet to draw that, and there.
+// Mutation checks: tell it the other size there; have what it goes back to be its old picture, or
+// be where that was.
+#[test]
+fn what_is_yet_to_be_drawn_is_not_mixed_up_with_all_of_the_screen() {
+    type Command = fn(icedtea_contract::WindowId, bool) -> DbCommand;
+    for (name, command) in [
+        ("maximized", DbCommand::Maximize as Command),
+        ("fullscreen", DbCommand::Fullscreen as Command),
+    ] {
+        for bar in [TITLE_BAR, 0] {
+            let case = format!("{name}, with {bar}");
+            let mut desk = Desk::new();
+            let mut client = if bar > 0 {
+                desk.map("all")
+            } else {
+                TestClient::map_toplevel_with_own_bar(&desk.comp.socket, "all", "all", 0)
+            };
+            client.answer_later();
+            client.set_window_geometry((0, 0), (500, 250));
+            draw_late(&mut desk, &mut client, (500, 250));
+            let at = desk.frame("all");
+            let id = desk.id("all");
+            let told = |desk: &mut Desk, client: &mut TestClient, is_on| {
+                desk.send(command(id, is_on));
+                client.pump();
+                client.last_configure().expect("a size")
+            };
+            let all = told(&mut desk, &mut client, true);
+            assert_ne!(all, (500, 250), "{case}: control");
+            client.set_window_geometry((0, 0), all);
+            commit_bare(&mut desk, &mut client, None);
+            draw_late(&mut desk, &mut client, all);
+            for round in 0..2 {
+                let is = told(&mut desk, &mut client, false);
+                assert_eq!(is, (500, 250), "{case}: {round}");
+                commit_bare(&mut desk, &mut client, None);
+                let is = told(&mut desk, &mut client, true);
+                assert_eq!(is, all, "{case}: {round}, there again");
+                commit_bare(&mut desk, &mut client, None);
+            }
+            assert_eq!(told(&mut desk, &mut client, false), (500, 250), "{case}");
+            commit_bare(&mut desk, &mut client, Some((500, 250)));
+            draw_late(&mut desk, &mut client, (500, 250));
+            assert_eq!(desk.frame("all"), at, "{case}: as it was");
+            if bar == 0 {
+                client.detach();
+                continue;
+            }
+
+            desk.place("all", (300, 150));
+            let was = desk.frame("all");
+            desk.drag(spots(was)[4].0, (-80, -40));
+            let asked = desk.frame("all");
+            assert_ne!(asked, was, "{case}: control");
+            client.pump();
+            commit_bare(&mut desk, &mut client, None);
+            assert_eq!(told(&mut desk, &mut client, true), all, "{case}");
+            commit_bare(&mut desk, &mut client, Some(all));
+            draw_late(&mut desk, &mut client, all);
+            let size = (asked.width, asked.height - TITLE_BAR);
+            assert_eq!(told(&mut desk, &mut client, false), size, "{case}");
+            commit_bare(&mut desk, &mut client, Some(size));
+            draw_late(&mut desk, &mut client, size);
+            assert_eq!(desk.frame("all"), asked, "{case}: by an edge");
+            client.detach();
+        }
+    }
+}
+
 /// A client that takes nothing of a drag to the left, and does not say so by drawing, chooses
 /// another size much later. That has nothing to do with the drag any more.
 // Mutation checks: have the edges stay for good; have them be forgotten with the first commit.

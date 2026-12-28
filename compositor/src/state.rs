@@ -834,6 +834,16 @@ struct Opening {
     fullscreen: bool,
 }
 
+/// The size of a window whose client was told another one, and has yet to draw that.
+#[derive(Clone, Copy)]
+struct Undrawn {
+    has: (i32, i32),
+    told: (i32, i32),
+    /// Whether that was for a window that does not float. As it comes off its place, or gets there,
+    /// it is told something else, and may have this very size by its old picture.
+    is_snapped: bool,
+}
+
 /// What the user has made of a window by its edges, and its client has yet to answer.
 #[derive(Clone, Copy)]
 struct Resized {
@@ -943,8 +953,8 @@ pub struct State {
     /// What the client of a Wayland window has drawn last.
     drawn: HashMap<WindowId, Drawn>,
     /// The windows whose client has yet to draw the size that it was told, and may have acknowledged
-    /// it: the size that such a one has until then, and the other, which its client is told still.
-    undrawn: HashMap<WindowId, [(i32, i32); 2]>,
+    /// it.
+    undrawn: HashMap<WindowId, Undrawn>,
     /// Alt-tab cycling state, driven by `apply_action("cycle:alt_tab")` and
     /// ended by `end_alt_tab` (see its doc for the chosen end condition --
     /// driving this from a real keyboard filter is task 5's job).
@@ -4062,8 +4072,40 @@ impl State {
 
     /// What the client of window `id` is told as that has this `size`: see [`Self::undrawn`].
     fn size_to_tell(&self, id: WindowId, size: (i32, i32)) -> (i32, i32) {
-        let undrawn = self.undrawn.get(&id).filter(|[has, _]| *has == size);
-        undrawn.map_or(size, |[_, told]| *told)
+        let is_all = |w: &crate::window::Window| w.fullscreen || w.maximized;
+        if self.window_manager.get(id).is_none_or(is_all) {
+            return size;
+        }
+        let is_snapped = self.floating.contains_key(&id);
+        let undrawn = self.undrawn.get(&id);
+        let undrawn = undrawn.filter(|it| it.has == size && it.is_snapped == is_snapped);
+        undrawn.map_or(size, |it| it.told)
+    }
+
+    /// Take note that the client of window `id`, which `has` a size, was `told` another one.
+    fn note_undrawn(&mut self, id: WindowId, has: (i32, i32), told: (i32, i32)) {
+        let is_snapped = self.floating.contains_key(&id);
+        let undrawn = Undrawn {
+            has,
+            told,
+            is_snapped,
+        };
+        self.undrawn.insert(id, undrawn);
+    }
+
+    /// Where window `id`, which is at `frame`, will be once its client has drawn what it was told.
+    fn frame_to_be(&self, id: WindowId, frame: Rectangle) -> Rectangle {
+        let (width, height) = self.size_to_tell(id, (frame.width, frame.height));
+        let resized = self.resized.get(&id).filter(|it| it.frame == frame);
+        let edges = resized.map(|it| it.edges).unwrap_or_default();
+        let right = if edges.left { frame.width - width } else { 0 };
+        let down = if edges.top { frame.height - height } else { 0 };
+        Rectangle {
+            x: frame.x + right,
+            y: frame.y + down,
+            width,
+            height,
+        }
     }
 
     /// What the client of window `id`, which is at `frame`, is about to be told of that: that it is
@@ -4161,7 +4203,7 @@ impl State {
         let size = (w.geometry.width, w.geometry.height);
         let given = self.own_sizes.get(&id).map(OwnSize::given);
         if let Some(given) = given.filter(|given| *given != size) {
-            self.undrawn.insert(id, [size, given]);
+            self.note_undrawn(id, size, given);
             self.tell_size(id);
         }
     }
@@ -5480,12 +5522,11 @@ impl State {
             .output_for_window(geometry)
             .and_then(|idx| self.outputs.get(&idx))
             .map(|o| o.geometry)?;
+        let to_be = self.frame_to_be(id, geometry);
         self.window_manager.set_fullscreen(id, target)?;
         if target {
             // Save current geometry before entering fullscreen
-            if let Some(w) = self.window_manager.get(id) {
-                self.fullscreen_saved_geometry.insert(id, w.geometry);
-            }
+            self.fullscreen_saved_geometry.insert(id, to_be);
             self.window_manager.set_geometry(id, output_geo)?;
         } else {
             // Restore saved geometry when exiting fullscreen
@@ -5565,6 +5606,7 @@ impl State {
     /// Remember where window `id` floats, if it does, as it is about not to.
     fn unfloat(&mut self, id: WindowId, snapped: Option<SnapZone>) {
         if let Some(geometry) = self.placement(id) {
+            let geometry = self.frame_to_be(id, geometry);
             let floating = Floating { geometry, snapped };
             self.floating.entry(id).or_insert(floating).snapped = snapped;
         }
@@ -8397,8 +8439,13 @@ impl State {
         if right.abs().max(down.abs()) < LOOSEN_AFTER {
             return false;
         }
+        // It goes back there as it was told to be, whatever it draws until then.
+        let to_be = Held {
+            geometry: self.frame_to_be(id, frame),
+            ..was
+        };
         let loosened = Loosened {
-            was,
+            was: to_be,
             floating: self.floating.remove(&id),
         };
         let Rectangle { width, height, .. } = loosened.floating.map_or(frame, |to| to.geometry);
@@ -8691,8 +8738,7 @@ impl State {
         if !is_new {
             // It has yet to answer that, and a resize.
             let told = self.size_to_tell(window_id, (was.width, was.height));
-            self.undrawn
-                .insert(window_id, [(frame.width, frame.height), told]);
+            self.note_undrawn(window_id, (frame.width, frame.height), told);
             if let Some(resized) = resized {
                 self.resized.insert(window_id, Resized { frame, ..resized });
             }
