@@ -9,6 +9,7 @@ pub mod backend;
 pub mod config_combo;
 pub mod dbus;
 pub mod decoration;
+mod drawn;
 pub mod icons;
 pub mod ime_overlay;
 pub mod input;

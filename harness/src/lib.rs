@@ -330,6 +330,7 @@ pub struct Compositor {
     /// Write half of the command wake pipe, so a send reaches a loop blocked
     /// in `Until::Stop`'s `dispatch(-1)`.
     wake: UnixStream,
+    answer_clock: icedtea_compositor::own_size::AnswerClock,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -362,6 +363,8 @@ impl Compositor {
         let (boot_tx, boot_rx) = crossbeam_channel::bounded::<(String, UnixStream)>(1);
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<SeqEvent>();
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<DbCommand>();
+        let answer_clock = icedtea_compositor::own_size::AnswerClock::held();
+        let clock = answer_clock.clone();
 
         let thread = std::thread::spawn(move || {
             // The first of its locals, and so the last to go, whoever still waits for it.
@@ -508,6 +511,7 @@ impl Compositor {
             // it a `Runtime` clone, which must not outlive the `Display`.
             let mut state = icedtea_compositor::state::State::new(config, event_tx);
             state.use_runtime(runtime.clone());
+            state.answer_clock = clock;
             prepare(&mut state);
 
             // Same "harness cannot degrade" tone as the globals above, and
@@ -573,6 +577,7 @@ impl Compositor {
             events: event_rx,
             commands: cmd_tx,
             wake,
+            answer_clock,
             thread: Some(thread),
         }
     }
@@ -990,6 +995,14 @@ impl Compositor {
             let _ = self.snapshot();
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Have this much time pass, in milliseconds, for what a client may still take to answer what
+    /// it was told: see `own_size::ANSWERS_WITHIN`. It stands still otherwise. What the compositor
+    /// has been sent before counts as before that.
+    pub fn pass(&self, millis: u64) {
+        self.settle();
+        self.answer_clock.pass(millis);
     }
 
     /// A keyboard that counts at the lock screen as well, as the user's own does. One
@@ -3983,6 +3996,18 @@ impl TestClient {
         let serial = unanswered.pop_front().expect("nothing to answer");
         self.xdg_surface.ack_configure(serial);
         unanswered.len()
+    }
+
+    /// Ack all configures that are not, and draw nothing yet.
+    pub fn ack_all(&mut self) {
+        while !self.state.unanswered.get_or_insert_default().is_empty() {
+            self.ack_next();
+        }
+    }
+
+    /// Say which part of the surface is the window. That goes with the next commit.
+    pub fn set_window_geometry(&mut self, (x, y): (i32, i32), (w, h): (i32, i32)) {
+        self.xdg_surface.set_window_geometry(x, y, w, h);
     }
 
     /// Draw this size, whatever the window was configured to have.

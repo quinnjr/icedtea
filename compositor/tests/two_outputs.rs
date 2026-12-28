@@ -673,7 +673,7 @@ fn a_window_keeps_its_size_between_two_scales() {
     window.answer(&comp, false);
     assert!(window.preferred() > 1.4, "control: {}", window.preferred());
     window.answer(&comp, true);
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    comp.pass(100);
     window.resize((500, 400));
     let heard = window.client.sizes().len();
     window.answer(&comp, true);
