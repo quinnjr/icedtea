@@ -5410,8 +5410,7 @@ mod tests {
             }
 
             fn children(&self) -> Vec<Pid> {
-                let mut state = self.0.lock().unwrap();
-                let has_left = std::mem::replace(&mut state.left_early, true);
+                let has_left = self.0.lock().unwrap().left_early;
                 has_left
                     .then(|| Pid::from_raw(2))
                     .flatten()
@@ -5427,7 +5426,9 @@ mod tests {
                 false
             }
 
-            fn is_between(&self) {}
+            fn is_between(&self) {
+                self.0.lock().unwrap().left_early = true;
+            }
         }
 
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
