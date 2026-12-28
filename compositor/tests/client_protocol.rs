@@ -6046,6 +6046,91 @@ fn the_window_frame_follows_the_size_the_client_commits() {
     }
 }
 
+/// Whatever a client asks for, what it is told then comes with the size that it has chosen, and not
+/// with one from before: for a state that it has already or may not have, for its title bar, and as
+/// it is shown again. As a client does what it is told, it would lose its size.
+// Mutation checks: leave a request to maximize, or for fullscreen, that changes nothing to wlroots.
+#[test]
+fn a_client_keeps_its_size_whatever_it_asks_for() {
+    const TITLE_BAR: i32 = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+    type Ask = fn(&mut TestClient);
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "asks", "asks");
+    let mut locker = None;
+    // What it asks for, and how tall our title bar is then.
+    let asks: [(&str, i32, Ask); 14] = [
+        ("unset maximized", TITLE_BAR, |c| c.request_maximize(false)),
+        ("unset fullscreen", TITLE_BAR, |c| {
+            c.request_fullscreen(false);
+        }),
+        ("maximize and back", TITLE_BAR, |c| {
+            c.request_maximize(true);
+            c.pump();
+            c.request_maximize(false);
+        }),
+        ("fullscreen and back", TITLE_BAR, |c| {
+            c.request_fullscreen(true);
+            c.pump();
+            c.request_fullscreen(false);
+        }),
+        ("shown again", TITLE_BAR, |c| {
+            c.unmap();
+            c.pump();
+            c.remap();
+        }),
+        ("its own title bar", 0, |c| c.ask_title_bar(Some(false))),
+        ("its own once more", 0, |c| c.ask_title_bar(Some(false))),
+        ("ours", TITLE_BAR, |c| c.ask_title_bar(Some(true))),
+        ("ours once more", TITLE_BAR, |c| c.ask_title_bar(Some(true))),
+        ("either", TITLE_BAR, |c| c.ask_title_bar(None)),
+        ("locked, unset maximized", TITLE_BAR, |c| {
+            c.request_maximize(false);
+        }),
+        ("locked, maximize", TITLE_BAR, |c| c.request_maximize(true)),
+        ("locked, fullscreen", TITLE_BAR, |c| {
+            c.request_fullscreen(true);
+        }),
+        ("no title bar", 0, TestClient::drop_decoration),
+    ];
+    let frame = || comp.snapshot().windows[0].geometry;
+    for (i, (what, bar, ask)) in (0..).zip(asks) {
+        if what.starts_with("locked") && locker.is_none() {
+            let mut new = SessionLockClient::spawn(&comp.socket);
+            new.lock();
+            assert!(new.wait_locked(), "not locked");
+            locker = Some(new);
+        }
+        comp.settle();
+        client.pump();
+        // A size that nobody told it.
+        client.draw((700 + 10 * i, 400 + 10 * i));
+        comp.settle();
+        let chosen = frame();
+        assert_eq!(chosen.width, 700 + 10 * i, "{what}: control");
+        let before = client.configure_count();
+        let heard = client.sizes().len();
+        ask(&mut client);
+        comp.settle();
+        client.pump();
+        assert!(client.configure_count() > before, "{what}: no answer");
+        let told = Some((chosen.width, chosen.height - bar));
+        assert_eq!(client.last_configure(), told, "{what}");
+        if !what.ends_with("and back") {
+            let sizes = &client.sizes()[heard..];
+            assert!(
+                sizes.iter().all(|size| Some(*size) == told),
+                "{what}: {sizes:?}"
+            );
+        }
+        client.redraw();
+        comp.settle();
+        let is = frame();
+        let size = (chosen.width, chosen.height);
+        assert_eq!((is.width, is.height), size, "{what}");
+    }
+    client.detach();
+}
+
 /// A commit that still answers an older configure is not adopted: the
 /// compositor has asked for a new size (here a maximize) the client has not
 /// acked yet, and reframing to the old size would undo the request.

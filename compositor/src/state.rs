@@ -4001,6 +4001,14 @@ impl State {
             .set_size(id, crate::decoration::content_rect(told, ssd));
     }
 
+    /// Have the bare configure that the client of `key` gets now come with the size that its window
+    /// has. wlroots goes by what it was told last, and it is not told of what it draws itself.
+    fn renew_told_size(&mut self, key: crate::wayland::ToplevelKey) {
+        if let Some(id) = self.wayland.window_for(key) {
+            self.tell_size(id);
+        }
+    }
+
     /// What the client of window `id`, which is at `frame`, is about to be told of that: that it is
     /// so, unless it has yet to answer what it was told after it drew for another scale.
     fn told_frame(&mut self, id: WindowId, frame: Rectangle) -> Rectangle {
@@ -10288,7 +10296,7 @@ impl wlr::ToplevelHandler for State {
             // already at the requested state) -- the dispatch layer answers
             // with a bare configure regardless, so xdg-shell's "every
             // request gets a configure" contract is honored either way.
-            // Nothing to do here.
+            self.renew_told_size(key);
         }
         self.restage_opening(key, toplevel);
     }
@@ -10298,6 +10306,7 @@ impl wlr::ToplevelHandler for State {
         if !self.reconcile_fullscreen(key, fullscreen) {
             // Same contract as `request_maximize` above: dispatch already
             // answers with a bare configure when the model didn't change.
+            self.renew_told_size(key);
         }
         self.restage_opening(key, toplevel);
     }
