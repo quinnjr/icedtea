@@ -17548,16 +17548,19 @@ mod tests {
     /// A client may draw more than once until it has the size that it was told, or the one that it
     /// takes for it, and that is all its answer. It has two seconds for it from when it first drew
     /// after it was told, however late that was. To draw what it was told, or the same as before,
-    /// is no choice at any time, and to draw a larger one always is. It is the same behind the lock.
+    /// is no choice at any time, nor is its own size from before. To draw another larger one always
+    /// is. It is the same behind the lock.
     // Mutation checks: go by the first that it draws alone; do not note what it is told while the
     // session is locked; count from when it was told, or from each that it draws; have what it was
-    // told, or has, be a choice later on; have nothing be one.
+    // told, has, or had, be a choice later on; have nothing be one.
     #[test]
     fn a_client_may_take_more_than_one_frame_to_answer() {
         let given = (600, 600);
         for (sizes, is_late, is_locked) in [
             (vec![(595, 593), given], false),
             (vec![(595, 593), (598, 598)], false),
+            // The old one once more.
+            (vec![(600, 700), given], false),
             (vec![(595, 593), given], true),
             (vec![(595, 593), (595, 593)], true),
         ]

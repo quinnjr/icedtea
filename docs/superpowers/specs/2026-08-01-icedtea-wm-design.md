@@ -303,7 +303,8 @@ and what the window's client draws there itself.
   more room gets its size back there as well.
 - That size is its own until the user or the client gives it another one: by an edge, or by
   drawing or asking for another size than it was told. A larger one than that, and than the
-  client's smallest, is always a choice. A smaller one that a client draws or asks for within two
+  client's smallest, is always a choice, but for its own size from before, which may have been on
+  the way still. A smaller one that a client draws or asks for within two
   seconds of being told a size is its answer, as a terminal takes only whole lines. So is one that
   it draws for another scale, whenever it does. A move is no choice of a size, nor is to be
   snapped, maximized, fullscreen or minimized.

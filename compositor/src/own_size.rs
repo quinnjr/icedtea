@@ -249,7 +249,8 @@ impl OwnSize {
     /// whether it chose that by itself, and so this is its own size no more.
     ///
     /// It did if that is larger than what it was given, and than its smallest size `min`. A smaller
-    /// one is its answer for as long as it may take for that.
+    /// one is its answer for as long as it may take for that. And this very size is nothing new: its
+    /// client may have had that on the way still.
     pub fn is_outdone_by(
         &self,
         size: (i32, i32),
@@ -260,7 +261,7 @@ impl OwnSize {
         let since = self.told_at.map(|at| now.saturating_duration_since(at));
         let is_in_time = since.is_some_and(|since| since < ANSWERS_WITHIN);
         let is_larger = size.0 > self.given.0.max(min.0) || size.1 > self.given.1.max(min.1);
-        (is_larger || !is_in_time) && size != had && size != self.given
+        (is_larger || !is_in_time) && ![had, self.given, self.size].contains(&size)
     }
 
     /// What its client was told last.

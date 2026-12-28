@@ -2035,6 +2035,64 @@ fn a_window_gets_as_small_as_its_output() {
     lines.detach();
 }
 
+/// A client that acknowledges the smaller size may have a frame of its old one on the way still, and
+/// draw that once more. It has that size back all the same as there is room.
+// Mutation check: have the old size be a choice as any larger one is.
+#[test]
+fn a_window_that_draws_its_old_size_once_more_gets_it_back() {
+    draws_its_old_size(true);
+}
+
+/// One that stays at its old size has it, and is not told another as the focus moves.
+// Mutation check: tell it what it was given with whatever else it is told.
+#[test]
+fn a_window_that_stays_at_its_old_size_has_it() {
+    draws_its_old_size(false);
+}
+
+fn draws_its_old_size(once: bool) {
+    use icedtea_harness::{OutputChange, OutputManagerClient};
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "a", "a");
+    client.draw((900, 600));
+    comp.settle();
+    let frame = || {
+        let windows = comp.snapshot().windows;
+        let window = windows.iter().find(|w| w.app_id == "a");
+        window.expect("a window").geometry
+    };
+    let bar = icedtea_compositor::decoration::TITLE_BAR_HEIGHT;
+    let content = || (frame().width, frame().height - bar);
+    let before = frame();
+    assert_eq!(content(), (900, 600));
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(2.0));
+    let small = (width / 2, height / 2 - bar);
+    assert!(client.wait_until(|c| c.last_configure() == Some(small)));
+    client.draw((900, 600));
+    comp.settle();
+    assert_eq!(content(), (900, 600), "it is contradicted");
+    if once {
+        client.pump();
+        client.draw(small);
+        comp.settle();
+        assert_eq!(content(), small);
+    } else {
+        let other = TestClient::map_toplevel(&comp.socket, "other", "other");
+        comp.settle();
+        other.detach();
+        comp.settle();
+        client.pump();
+        assert_eq!(client.last_configure(), Some((900, 600)));
+        assert_eq!(content(), (900, 600));
+    }
+    OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(1.0));
+    comp.settle();
+    assert_eq!(frame(), before);
+    client.detach();
+}
+
 /// Behind the lock as well: what the client draws next is not taken for its answer, and it is told
 /// at once.
 // Mutation check: tell it nothing while the session is locked.
