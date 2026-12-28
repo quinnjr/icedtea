@@ -490,6 +490,27 @@ fn every_card_paints_at_rest(theme: Theme) {
         );
     }
 
+    // A card is as square as the windows and panels are.
+    let colour = |(x, y): (i32, i32)| support::pixel(&frame, x as u32, y as u32);
+    for id in ["notif_1", "notif_2"] {
+        let (x, y, w, h) = stack.alloc(id).expect("laid out");
+        let side = colour((x, y + h / 2)).expect("inside the frame");
+        assert!(!support::same(side, background), "{id} has a border");
+        let (right, bottom) = (x + w - 1, y + h - 1);
+        for corner in [(x, y), (right, y), (x, bottom), (right, bottom)] {
+            let got = colour(corner).expect("inside the frame");
+            assert!(
+                support::same(got, side),
+                "{}: {id} has {got:?} in its corner at {corner:?}, not {side:?}",
+                theme.name()
+            );
+        }
+    }
+    if let Some(dir) = std::env::var_os("ICEDTEA_PICTURES") {
+        let name = format!("notifications-{}.ppm", theme.name());
+        support::write_ppm(&frame, &std::path::Path::new(&dir).join(name));
+    }
+
     // The surface is transparent beyond the stack: a point inside the
     // surface but below the last card shows the backdrop.
     let (sx, sy, sw, sh) = stack.wait_for_alloc("notifications");

@@ -385,7 +385,6 @@ window.launcher-surface {
     background-color: @raised_bg;
     color: @text;
     border: 1px solid @line;
-    border-radius: 10px;
     padding: 6px 8px;
 }
 
