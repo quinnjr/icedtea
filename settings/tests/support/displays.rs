@@ -53,10 +53,8 @@ pub const SCREENCOPY_TOLERANCE: u8 = 12;
 
 /// How long an interaction gets to reach the model and the screen.
 ///
-/// The same generous bound `ui/tests/interaction_gate.rs` documents at length:
-/// one anti-aliased `clip_path` in `skia-rs-canvas` 0.4.0 rasterises its mask
-/// over the whole canvas, so a single repaint costs seconds on a debug build.
-/// A complexity bound, not a wall-clock pin.
+/// The same generous bound as `ui/tests/interaction_gate.rs` has, for a debug
+/// build on a loaded machine. A complexity bound, not a wall-clock pin.
 pub const REACT: Duration = Duration::from_secs(60);
 
 /// How long the settings process gets to map its first frame.

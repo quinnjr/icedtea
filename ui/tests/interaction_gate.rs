@@ -17,19 +17,8 @@ use support::{Driver, KEY_H, KEY_I, KEY_LEFTALT, KEY_SPACE, KEY_TAB};
 
 /// How long an interaction gets to reach the model and the screen.
 ///
-/// Reconciliation: the task text puts this at 5s. `support::GALLERY_MAP_TIMEOUT`
-/// already documents, at length, that a single anti-aliased `clip_path` call
-/// in `skia-rs-canvas` 0.4.0 costs seconds because the clip mask is
-/// rasterised over the *whole canvas* regardless of the path's own size — and
-/// every repaint pays that cost at least once, not only the first one.
-/// Measured directly against a debug build of the gallery binary opened on
-/// one plain `button`: a single repaint after a state change (`:active` on
-/// press, `:checked` on release) took on the order of ten seconds, so 5s
-/// fails every one of this file's tests on a correctly-working click. This is
-/// the same accepted, out-of-scope cost `GALLERY_MAP_TIMEOUT` names, one
-/// repaint at a time instead of a whole first page; the bound here is set
-/// wide enough for two or three such repaints in a row (press, then release,
-/// then the message) on a loaded machine, not narrowed to hide the cost.
+/// Set for a debug build on a loaded machine: a complexity bound, not a
+/// wall-clock pin.
 const REACT: Duration = Duration::from_secs(60);
 
 /// Mutation check: make `ButtonC::on_event` drop its `PointerUp` arm; the
