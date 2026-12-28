@@ -865,7 +865,10 @@ fn no_fault_of_a_try_unlocks() {
         ("yes after no", WRONG),
     ] {
         session.set_fault(fault);
-        user.types("\u{1b}x\n");
+        // First what came of the one before is gone, or it would pass for what comes of this one.
+        user.types("\u{1b}x");
+        user.sees("that it is ready again", READY);
+        user.types("\n");
         user.sees(fault, tone);
         assert!(session.is_locked(), "{fault}");
         if tone == BUSY {
