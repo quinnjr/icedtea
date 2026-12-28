@@ -1166,6 +1166,8 @@ impl LockFlow {
                 }
             }
             self.bell.called_off(requests);
+            // Before it is read which was the last: what a newer one puts there is not among them.
+            let adopted = self.adopted();
             // The keeper may have started one for them since, or be about to.
             let (is_for_them, last, locker) = {
                 let mut state = self.state();
@@ -1180,7 +1182,7 @@ impl LockFlow {
             };
             if is_for_them {
                 self.end_locker(locker, "external unlock");
-                self.end_adopted(&self.adopted(), last);
+                self.end_adopted(&adopted, last);
             }
             return;
         };
@@ -1404,6 +1406,7 @@ impl LockFlow {
     /// One look at the lock. Returns how long to wait for the next.
     fn keep(&self, keeper: &mut Keeper) -> Option<Duration> {
         let adopted = self.adopted();
+        world::is_between();
         let policy = self.policy();
         // All at once, and before the screen: the bell rings for what changes after.
         let (locker, is_ending, left_early, command, last) = {
@@ -1491,7 +1494,7 @@ impl LockFlow {
                 }
                 let command = policy.locker_command.as_deref().unwrap_or_default();
                 let request = (screen == LockScreen::Unlocked).then(|| keeper.request());
-                match self.spawn_locker(command, request) {
+                match self.spawn_locker(command, request, Some(last.1)) {
                     LockAttempt::Refused => keeper.failed(world::now()),
                     LockAttempt::Spawned(generation) => keeper.started(generation, world::now()),
                     _ => {}
@@ -1577,7 +1580,7 @@ impl LockFlow {
                 let command = policy.locker_command.as_deref().unwrap_or_default();
                 self.bell.tried(command);
                 // It is heard of next.
-                self.spawn_locker(command, Some(self.bell.requests() + 1))
+                self.spawn_locker(command, Some(self.bell.requests() + 1), None)
             }
             Decision::NoOp(why) => {
                 tracing::warn!(reason = ?reason, why, "not locking");
@@ -1699,7 +1702,10 @@ impl LockFlow {
     /// It is for this `request` for a lock, and is not started if that has had its lock by
     /// now, or is called off. With none it is for a session that is locked, and is not started
     /// if that is over, or nobody knows.
-    fn spawn_locker(&self, command: &str, request: Option<u64>) -> LockAttempt {
+    ///
+    /// Nor is it if there was another `since` the one of that generation, which may be in the
+    /// background by now.
+    fn spawn_locker(&self, command: &str, request: Option<u64>, since: Option<u64>) -> LockAttempt {
         let is_locked = request.is_none();
         // The configured string is shell-interpreted so it may carry its own
         // arguments (and, in tests, compound steps). This is deliberately NOT
@@ -1740,6 +1746,10 @@ impl LockFlow {
         let _children = self.children.lock().unwrap_or_else(|e| e.into_inner());
         if is_over(&self.state()) {
             return LockAttempt::Over;
+        }
+        // Only who holds the children starts one.
+        if since.is_some_and(|last| last != self.state().active_generation) {
+            return LockAttempt::AlreadyRunning;
         }
         let mut child = match world::spawn_locker(&mut shell) {
             Ok(child) => child,
@@ -2643,7 +2653,7 @@ mod tests {
         };
 
         assert_eq!(
-            flow.spawn_locker("sleep 30", Some(1)),
+            flow.spawn_locker("sleep 30", Some(1), None),
             LockAttempt::AlreadyRunning,
             "a second spawn must lose the race"
         );
@@ -2677,7 +2687,10 @@ mod tests {
         let mut flow = test_flow(logind);
         flow.locker_shell = Some("/nonexistent/icedtea-test-shell");
 
-        assert_eq!(flow.spawn_locker("sleep 30", Some(1)), LockAttempt::Refused);
+        assert_eq!(
+            flow.spawn_locker("sleep 30", Some(1), None),
+            LockAttempt::Refused
+        );
         let state = flow.state();
         assert!(
             state.locker.is_none(),
@@ -4472,7 +4485,7 @@ mod tests {
                     since.bell.lock_requested(None, false);
                 }
                 let request = Some(since.bell.requests());
-                let started = since.spawn_locker("exec sleep 30", request);
+                let started = since.spawn_locker("exec sleep 30", request, None);
                 assert!(matches!(started, LockAttempt::Spawned(_)));
             }));
             flow.on_unlock();
@@ -5381,7 +5394,7 @@ mod tests {
     // Mutation check: go by the first look alone.
     #[test]
     fn a_locker_that_goes_into_the_background_during_a_look_is_not_doubled() {
-        struct Leaves(std::cell::Cell<bool>);
+        struct Leaves(Arc<Mutex<FlowState>>);
 
         impl world::World for Leaves {
             fn now(&self) -> Instant {
@@ -5397,7 +5410,8 @@ mod tests {
             }
 
             fn children(&self) -> Vec<Pid> {
-                let has_left = self.0.replace(true);
+                let mut state = self.0.lock().unwrap();
+                let has_left = std::mem::replace(&mut state.left_early, true);
                 has_left
                     .then(|| Pid::from_raw(2))
                     .flatten()
@@ -5419,8 +5433,7 @@ mod tests {
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
         let flow = test_flow(logind);
         flow.adopts.store(true, Ordering::Relaxed);
-        flow.state().left_early = true;
-        let leaves = Leaves(std::cell::Cell::new(false));
+        let leaves = Leaves(Arc::clone(&flow.state));
         world::OTHER.set(Some(std::rc::Rc::new(leaves)));
         let next = flow.keep(&mut Keeper::asked());
         world::OTHER.set(None);
