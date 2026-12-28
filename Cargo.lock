@@ -4348,9 +4348,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wlr"
-version = "0.20.44"
+version = "0.20.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0fbb3aaf110e666cb3ec2933ece31eeb77906f3eab5f29a29cc5a773ab416e4"
+checksum = "d56cd182901cd482da6c0dc9e48694acb904b78dadc878c739ade95ee992c9ae"
 dependencies = [
  "pkg-config",
  "wayland-sys",
