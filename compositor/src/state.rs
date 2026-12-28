@@ -1428,6 +1428,9 @@ pub struct State {
     /// but never emits a `contract::Event` -- there is no model mutation
     /// here, only a color the seam draws.
     ssd_hover: Option<(WindowId, usize)>,
+    /// Whether any window, or what the shell or a client has above them, may be elsewhere, or
+    /// above another, since [`Self::keep_button_hover`] has last looked.
+    windows_changed: bool,
     /// The title-bar button, if any, currently held down -- set for the
     /// span of `handle_pointer_press`'s own button-action branch, so the
     /// pressed color is what that press's `sync_window_to_scene` call sees
@@ -1972,6 +1975,7 @@ impl State {
             seat_sync_owed: false,
             button_glyph_cache: HashMap::new(),
             ssd_hover: None,
+            windows_changed: false,
             ssd_press: None,
             xwayland_windows: HashMap::new(),
             override_redirect: HashMap::new(),
@@ -2393,6 +2397,7 @@ impl State {
     /// wlr-layer-shell's own definition (see [`LayerEntry::exclusive`]'s
     /// doc).
     pub fn arrange_layers(&mut self) {
+        self.windows_changed = true;
         self.fit_background();
         self.place_lock_notice();
         for output in self.outputs.values_mut() {
@@ -2642,6 +2647,7 @@ impl State {
     /// `layer_surface_destroyed` already takes the same posture towards.
     ///
     pub(crate) fn forget_popup(&mut self, popup: crate::wayland::PopupKey) {
+        self.windows_changed = true;
         self.popups.remove(&popup);
         self.popup_stack.retain(|key| *key != popup);
     }
@@ -3996,6 +4002,7 @@ impl State {
 
     /// [`Self::sync_window_to_scene`], and whether its client is `told` of it.
     fn sync_window(&mut self, id: WindowId, told: bool) {
+        self.windows_changed = true;
         self.end_stale_grab();
         // While the session is locked, the crate already refuses normal
         // toplevel focus and routes input to lock surfaces only (see
@@ -4318,7 +4325,7 @@ impl State {
         // ends and the client's content begins.
         let bar = crate::decoration::title_bar_rect(geo);
         let bar_color = crate::render::hex_to_rgba(&self.config.appearance.palette.background);
-        let button_colors = self.button_colors();
+        let button_colors = self.button_colors(id, focused);
         // Only rasterize for a window that will actually show a band: a CSD
         // or fullscreen window's title is never drawn, and shaping it would
         // be pure waste on the most common client kind there is.
@@ -4488,10 +4495,10 @@ impl State {
     }
 
     /// Have the cursor of an edge be there still after all else that this turn of the loop did:
-    /// the window may be gone from below the pointer, and a client that the pointer leaves for
-    /// the edge takes the cursor's shape with it.
+    /// the window may be gone from below the pointer, or its edge have come there, and a client
+    /// that the pointer leaves for the edge takes the cursor's shape with it.
     fn keep_grip_cursor(&mut self) {
-        if self.grip.is_none() {
+        if self.grip.is_none() && !self.windows_changed {
             return;
         }
         if let Some((x, y)) = self.pointer_at {
@@ -4504,6 +4511,31 @@ impl State {
         if runtime.is_some_and(|rt| rt.cursor_shape() != Some(shape)) {
             self.apply_cursor_shape(shape);
         }
+    }
+
+    /// Have the title-bar button be the hovered one that is under the pointer after all that this
+    /// turn of the loop did: while the pointer rests, a window may go from below it, or come there.
+    fn keep_button_hover(&mut self) {
+        let has_changed = std::mem::take(&mut self.windows_changed);
+        if !has_changed && self.ssd_hover.is_none() || self.session_locked {
+            return;
+        }
+        let Some((x, y)) = self.pointer_at else {
+            return;
+        };
+        // As in `pointer_motion`.
+        let is_taken = self.drag.window_id().is_some()
+            || self.pointer_locked_for_focus()
+            || self.grip.is_some()
+            || self.grip_at(x, y).is_some();
+        let over = if is_taken {
+            None
+        } else {
+            self.window_open_at(x, y)
+        };
+        self.update_ssd_hover((x as i32, y as i32), over);
+        // By that itself, which moves nothing.
+        self.windows_changed = false;
     }
 
     /// Begin to resize window `id` by `edges`, with the pointer at `pointer`.
@@ -4605,11 +4637,14 @@ impl State {
         }
     }
 
-    /// The three title-bar button colors, in `decoration::button_rects`'
-    /// order: minimize, maximize, close.
+    /// The three title-bar button colors of window `id`, in `decoration::button_rects`'
+    /// order: minimize, maximize, close, as they are at rest: a hovered or pressed one is
+    /// shifted from that.
     ///
     /// Close is the palette's accent -- it is the destructive one and the
-    /// one a user aims at without looking. The other two are the foreground
+    /// one a user aims at without looking -- where the window has the focus, or
+    /// the button the pointer. Otherwise it is like the other two, so that the
+    /// active window can be told from the rest. Those are the foreground
     /// color at 20% alpha, which reads as a subdued chip against the band
     /// whatever the palette is, without inventing two more color names the
     /// config has no field for.
@@ -4618,11 +4653,17 @@ impl State {
     /// wlroots scene graph composites premultiplied alpha, so scaling only
     /// the alpha channel and leaving RGB at full strength would paint the
     /// chips brighter than opaque foreground rather than fainter.
-    fn button_colors(&self) -> [[f32; 4]; 3] {
+    fn button_colors(&self, id: WindowId, focused: bool) -> [[f32; 4]; 3] {
         let fg = crate::render::hex_to_rgba(&self.config.appearance.palette.foreground);
         let accent = crate::render::hex_to_rgba(&self.config.appearance.palette.accent);
         let chip = premultiply(fg, 0.2);
-        [chip, chip, accent]
+        let has_accent = self.stresses_close(id, focused);
+        [chip, chip, if has_accent { accent } else { chip }]
+    }
+
+    /// Whether the close button of window `id` stands out from the other two.
+    fn stresses_close(&self, id: WindowId, focused: bool) -> bool {
+        focused || matches!(self.active_button(id), Some((2, _)))
     }
 
     /// Whichever button window `id` currently shows pressed, or failing that
@@ -4637,10 +4678,14 @@ impl State {
     }
 
     /// The colors of the button symbols of window `id`, in the buttons' order:
-    /// the text's, but the close button's is one that shows on that button.
+    /// the text's, but the close button's is one that shows on that button, where it has a color
+    /// of its own.
     fn button_fg(&self, id: WindowId, focused: bool) -> [[u8; 4]; 3] {
         let fg = self.title_fg(focused);
-        let mut close = self.button_colors()[2];
+        if !self.stresses_close(id, focused) {
+            return [fg; 3];
+        }
+        let mut close = self.button_colors(id, focused)[2];
         if let Some((2, state)) = self.active_button(id) {
             close = crate::wayland::shift_button_color(close, state);
         }
@@ -5118,6 +5163,7 @@ impl State {
     /// Raise `id` above all other windows. Nothing else does, so that the model knows
     /// the order they are painted in.
     fn raise(&mut self, id: WindowId) {
+        self.windows_changed = true;
         self.wayland.raise(id);
         self.window_manager.raise(id);
     }
@@ -5474,6 +5520,7 @@ impl State {
         }
         self.override_redirect
             .insert(sid, OverrideRedirectSurface { geometry });
+        self.windows_changed = true;
         if wants_focus {
             self.focus_override_redirect(sid);
         }
@@ -5536,6 +5583,7 @@ impl State {
         if self.override_redirect.remove(&sid).is_none() {
             return;
         }
+        self.windows_changed = true;
         let was_holder = self.or_keyboard_stack.last() == Some(&sid);
         self.or_keyboard_stack.retain(|&id| id != sid);
         if was_holder {
@@ -9280,6 +9328,14 @@ impl State {
             .or_else(|| self.window_at_point((x as i32, y as i32)))
     }
 
+    /// [`Self::window_hit`], unless something is above the windows there, which a press goes to.
+    fn window_open_at(&self, x: f64, y: f64) -> Option<WindowId> {
+        match self.press_above_windows(x, y) {
+            Some(_) => None,
+            None => self.window_hit(x, y),
+        }
+    }
+
     /// The topmost model window at `point` (frame space), or `None`.
     ///
     /// The model is the authority on this rather than the scene: the scene
@@ -10368,6 +10424,7 @@ impl wlr::LoopHandler for State {
         self.drain_title_icons();
         self.tell_of_inhibitors();
         self.keep_grip_cursor();
+        self.keep_button_hover();
         self.quitting
     }
 }
@@ -10970,6 +11027,7 @@ impl wlr::ToplevelHandler for State {
     /// The popup now has a buffer on screen: it starts answering
     /// `popup_at_point`, and its committed geometry is finally readable.
     fn popup_mapped(&mut self, id: wlr::PopupId) {
+        self.windows_changed = true;
         let key = crate::wayland::PopupKey::new(id);
         if let Some(entry) = self.popups.get_mut(&key) {
             entry.mapped = true;
@@ -10993,6 +11051,7 @@ impl wlr::ToplevelHandler for State {
     /// The popup is no longer displayed. Not a destroy -- the entry survives,
     /// mirroring `layer_surface_unmapped`.
     fn popup_unmapped(&mut self, id: wlr::PopupId) {
+        self.windows_changed = true;
         if let Some(entry) = self.popups.get_mut(&crate::wayland::PopupKey::new(id)) {
             entry.mapped = false;
             // Its grab ends with that. It can ask for another before it is
@@ -11015,6 +11074,7 @@ impl wlr::ToplevelHandler for State {
         }
         self.configure_popup_now(key);
         self.refresh_popup_geometry(key);
+        self.windows_changed = true;
     }
 
     /// The popup is gone for good. Panic-free on an id this handler was never
@@ -11167,6 +11227,7 @@ impl wlr::ToplevelHandler for State {
             if let Some(rt) = self.wayland.runtime() {
                 rt.set_xwayland_surface_position(id, x, y);
             }
+            self.windows_changed = true;
             return;
         }
         // A managed X11 client self-positioning/resizing. icedtea is a floating
@@ -11872,7 +11933,7 @@ impl wlr::SeatHandler for State {
         self.show_grip(there);
         // The title bar below an edge has no button to press there.
         let is_on_edge = there.or(self.grip).is_some();
-        let over = self.window_hit(x, y).filter(|_| !is_on_edge);
+        let over = self.window_open_at(x, y).filter(|_| !is_on_edge);
         self.handle_pointer_motion_with_hit(pointer, over);
         self.emit_pending();
     }
@@ -16795,7 +16856,8 @@ mod tests {
 
     /// The close button's symbol has at least 3:1 on the button, whatever the
     /// palette and whatever state the window and the button are in; and it has
-    /// the text's color where that will do.
+    /// the text's color where that will do. At rest in a window without the focus
+    /// it is one of three that are alike.
     // Mutation check: draw it in `title_fg`, or only look at the button at
     // rest, or leave out what the alpha does.
     #[test]
@@ -16842,7 +16904,7 @@ mod tests {
             state.config.appearance.palette.accent = accent.into();
             let band = crate::render::hex_to_rgba(band);
             let id = state.window_manager.add_window("plain.app", "t", 1, bar);
-            let rest = state.button_colors()[2];
+            let rest = state.button_colors(id, true)[2];
             let hover =
                 crate::wayland::shift_button_color(rest, crate::wayland::ButtonState::Hover);
             let press =
@@ -16854,7 +16916,14 @@ mod tests {
             ] {
                 (state.ssd_hover, state.ssd_press) = (hovered, pressed);
                 for focused in [true, false] {
-                    let [text, _, close] = state.button_fg(id, focused);
+                    let [text, other, close] = state.button_fg(id, focused);
+                    let [chip, _, button] = state.button_colors(id, focused);
+                    if !focused && hovered.or(pressed).is_none() {
+                        assert_eq!((button, close), (chip, text));
+                        assert_eq!(text, other);
+                        continue;
+                    }
+                    assert_eq!(button, rest);
                     let on =
                         std::array::from_fn(|i| background[i] + band[i] * (1.0 - background[3]));
                     let ratio = contrast(close, on);
@@ -16876,7 +16945,8 @@ mod tests {
     fn button_colors_are_premultiplied() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let state = State::new(default_config(), tx);
-        for color in state.button_colors() {
+        let colors = [true, false].map(|focused| state.button_colors(WindowId(1), focused));
+        for color in colors.as_flattened() {
             for channel in &color[..3] {
                 assert!(
                     *channel <= color[3] + f32::EPSILON,

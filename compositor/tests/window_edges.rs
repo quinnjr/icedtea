@@ -1007,6 +1007,25 @@ fn the_bar_wins_over_an_edge() {
     client.detach();
 }
 
+/// The pointer rests where an edge is, while a panel comes over it and goes.
+// Mutation check: look only while there is an edge.
+#[test]
+fn an_edge_below_a_resting_pointer_is_shown_once_nothing_covers_it() {
+    let mut desk = Desk::new();
+    let client = desk.map("a.app");
+    desk.place("a.app", (300, 60));
+    desk.go((500, 58));
+    assert_eq!(desk.comp.cursor_shape(), "NResize", "control");
+    let mut panel = TestClient::map_layer_cover(&desk.comp.socket, 80);
+    desk.settle();
+    assert_eq!(desk.comp.cursor_shape(), "Default", "covered");
+    panel.unmap();
+    panel.pump();
+    desk.settle();
+    assert_eq!(desk.comp.cursor_shape(), "NResize", "it is there again");
+    client.detach();
+}
+
 /// A window that fills the screen has no edge to take, nor one that is not to be resized. A snapped one has those that are not the screen's. Nor is there one on a locked
 /// screen, or where a window was that is gone from there.
 // Mutation checks: leave out each of them; have a snapped window have all edges, or none; take a fixed width

@@ -356,10 +356,11 @@ Layout and behaviour follow the Win10 spec; the look changes:
 - A 16 px app icon (section 2) sits 8 px from the left of the title bar, the
   title text shifted to follow it.
 - The close button's symbol has at least 3:1 contrast with the button
-  (WCAG 2.2, 1.4.11), whatever the palette is and whether the window has the
-  focus or the button is hovered or pressed. It is in the text's colour where
-  that is enough, or else in the text's of a focused window, or else black or
-  white.
+  (WCAG 2.2, 1.4.11), whatever the palette is, while the window has the focus or
+  the button is hovered or pressed. Otherwise the button and its symbol look like
+  the other two, so that the active window can be told from the rest. The symbol
+  is in the text's colour where that is enough, or else in the text's of a focused
+  window, or else black or white.
 - Icons are found and drawn on a worker thread: the compositor's own never
   reads an icon or a directory. The worker answers with pictures, and the title
   bar colours a symbolic one itself. Until the answer is in it shows the last

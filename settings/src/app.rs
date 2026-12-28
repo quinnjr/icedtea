@@ -194,6 +194,9 @@ const CLOSING_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
 
 const APPLYING: &str = "Applying\u{2026}";
 
+/// What there is to say of settings that this window shows and has not changed itself.
+const CHANGED_ELSEWHERE: &str = "The settings were changed elsewhere";
+
 /// What there is to say until a Revert is answered.
 const READING: &str = "Reading your saved settings\u{2026}";
 
@@ -491,7 +494,8 @@ impl SettingsModel {
         }))
     }
 
-    /// Show what is `loaded`, but for what the user has changed here.
+    /// Show what is `loaded`, but for what the user has changed here. It is said if there is
+    /// something in it that did not come from here.
     fn follow(&mut self, (saved, damaged): crate::model::Loaded) {
         let model = &mut self.model;
         model.damaged = damaged;
@@ -501,11 +505,17 @@ impl SettingsModel {
             tracing::warn!("the settings were changed elsewhere, which is not shown");
             return;
         };
+        let is_ours = before.iter().any(|ours| ours.has_user_settings_of(&saved));
         model.working = working;
         model.saved = (*saved).clone();
         // If one of them is written yet, that is another change.
         self.maybe_applied.clear();
         self.failures.retain(|(what, _)| *what != Failure::Read);
+        if !is_ours {
+            // What failed may be over with that.
+            self.settle();
+            self.mention(CHANGED_ELSEWHERE);
+        }
     }
 
     /// `working != saved`, the one dirty rule.
@@ -748,8 +758,6 @@ pub enum Msg {
         number: u64,
         result: Result<crate::model::Loaded, String>,
     },
-    /// The compositor emitted `ConfigReloaded`.
-    ConfigReloaded,
     /// The registry has other settings than before, by an Apply here or by something else.
     SettingsChanged,
 
@@ -1212,14 +1220,6 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.fail(Failure::Worker, worker_text(m));
             m.read_for_revert()
         }
-        Msg::ConfigReloaded => {
-            // An Apply causes it as well: that is not done yet, and what is wrong after
-            // it still is.
-            if m.applying.is_empty() {
-                m.mention("Compositor reloaded its configuration");
-            }
-            Cmd::None
-        }
         Msg::SettingsChanged => {
             m.is_stale = true;
             Cmd::None
@@ -1647,7 +1647,6 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::Applied { .. }
         | Msg::ApplyDropped { .. }
         | Msg::ConfigLoaded { .. }
-        | Msg::ConfigReloaded
         | Msg::SettingsChanged
         | Msg::ColorPickerOpened(_)
         | Msg::ColorPickerClosed
@@ -1956,8 +1955,8 @@ fn bar(m: &SettingsModel) -> Option<View<Msg>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        APPLYING, ColorSlot, Failure, Msg, SettingsModel, UNSAVED, WallpaperSet, bar_text,
-        footer_text, update, view,
+        APPLYING, CHANGED_ELSEWHERE, ColorSlot, Failure, Msg, SettingsModel, UNSAVED, WallpaperSet,
+        bar_text, footer_text, update, view,
     };
     use crate::compositor_reload::ReloadOutcome;
     use crate::pages::{self, PageId};
@@ -1995,9 +1994,8 @@ pub(crate) mod tests {
 
     /// The worker queues a [`test_model`] hands its `Cmd::Task`s to.
     ///
-    /// No thread and no D-Bus: `ipc::spawn` (which this used to call) opens a
-    /// `ConfigReloaded` subscription on the developer's *live* session bus
-    /// and blocking-calls `ReloadConfig` on whatever owns
+    /// No thread and no D-Bus: `ipc::spawn` (which this used to call) blocking-calls
+    /// `ReloadConfig` on whatever owns
     /// `org.icedtea.Compositor` there — a unit test that forced a real
     /// compositor to reload (finding 15). `handles_for_test` (P1-D8) is the
     /// sanctioned shape; [`TestWorkers::settle`] plays the queued filesystem
@@ -2365,8 +2363,6 @@ pub(crate) mod tests {
         for path in &damaged {
             assert_eq!(status.matches(&**path).count(), 1, "{path} in {status}");
         }
-        update(&mut m, Msg::ConfigReloaded);
-        assert_eq!(footer_text(&m), status, "the reload it caused hides it");
         let stored = Config::load(&registry).expect("it loads");
         m.model.working.behavior.terminal = behavior::DEFAULT_TERMINAL.to_string();
         assert_eq!(stored, m.model.working);
@@ -2689,7 +2685,7 @@ pub(crate) mod tests {
                 Msg::CaptureArmed("close".to_string()),
                 Msg::WallpaperBrowse,
                 Msg::WallpaperChosen("/a.png".into()),
-                Msg::ConfigReloaded,
+                Msg::SettingsChanged,
             ] {
                 assert!(is_idle(&update(&mut m, msg)));
             }
@@ -2776,7 +2772,6 @@ pub(crate) mod tests {
             let (mut m, _workers) = failed();
             let msg = come(&m);
             update(&mut m, msg);
-            update(&mut m, Msg::ConfigReloaded);
             update(&mut m, Msg::WallpaperPickerCancelled);
             let line = footer_text(&m);
             assert!(
@@ -3328,7 +3323,7 @@ pub(crate) mod tests {
             let (mut m, workers) = test_model();
             run_task(&update(&mut m, Msg::Revert));
             update(&mut m, chosen());
-            update(&mut m, Msg::ConfigReloaded);
+            update(&mut m, Msg::SettingsChanged);
             assert_eq!(m.wallpaper_text(), "", "it still reads");
             match next {
                 Some(msg) => {
@@ -3555,20 +3550,6 @@ pub(crate) mod tests {
         assert_eq!(m.status, "Applying\u{2026}");
     }
 
-    #[test]
-    fn a_config_reloaded_signal_only_notes_itself() {
-        let (mut m, _dir, _workers) = model();
-        m.model.working.appearance.palette.accent = "#ff00aa".to_string();
-        update(&mut m, Msg::ConfigReloaded);
-        assert!(
-            m.is_dirty(),
-            "an external reload must not touch the working copy"
-        );
-        m.model.saved = m.model.working.clone();
-        update(&mut m, Msg::ConfigReloaded);
-        assert_eq!(m.status, "Compositor reloaded its configuration");
-    }
-
     /// Run what there is to run of `cmd`, if anything.
     pub(crate) fn run_tasks(cmd: &Cmd<Msg>) {
         match cmd {
@@ -3679,10 +3660,9 @@ pub(crate) mod tests {
             result: Ok((outcome, Vec::new())),
         };
         type Well<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
-        let successes: [Well; 5] = [
+        let successes: [Well; 4] = [
             &|m| applied(m, ReloadOutcome::Reloaded),
             &|m| applied(m, ReloadOutcome::CompositorAbsent),
-            &|_| Msg::ConfigReloaded,
             &|_| Msg::WallpaperPickerCancelled,
             &|_| Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded)),
         ];
@@ -3757,11 +3737,11 @@ pub(crate) mod tests {
         assert_eq!(bar_text(&m), UNSAVED);
     }
 
-    /// What was said before is over with a reload, but for what is wrong and for an Apply
-    /// that is not done, which causes one itself.
-    // Mutation check: keep whatever is said, or nothing, or only the warnings.
+    /// What was said before is over with a change from elsewhere, but for what is wrong and for
+    /// an Apply that is not done.
+    // Mutation check: say it whatever is wrong.
     #[test]
-    fn a_reload_takes_the_place_of_what_is_over() {
+    fn a_change_from_elsewhere_takes_the_place_of_what_is_over() {
         let applied = |m: &SettingsModel, outcome, left: &[&str]| Msg::Applied {
             shipped: std::sync::Arc::new(m.model.working.clone()),
             result: Ok((
@@ -3777,16 +3757,16 @@ pub(crate) mod tests {
         type Said<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
         let reloaded = ReloadOutcome::Reloaded;
         let absent = ReloadOutcome::CompositorAbsent;
-        let cases: [(Said, bool); 10] = [
+        let cases: [(Said, bool); 9] = [
             (&|_| Msg::Apply, true),
             (&|m| applied(m, reloaded, &[]), false),
             (&|m| applied(m, absent, &[]), false),
             (&|_| Msg::WallpaperPickerCancelled, false),
             (&|_| Msg::WallpaperPickerEnded, true),
-            (&|_| Msg::ConfigReloaded, false),
             (&|m| applied(m, reloaded, &[terminal]), true),
             (&|m| applied(m, absent, &[terminal]), true),
-            (&|m| failed(m), true),
+            // There is nothing left to save.
+            (&|m| failed(m), false),
             (
                 &|_| Msg::WallpaperPickerFailed("no portal".to_string()),
                 true,
@@ -3799,13 +3779,20 @@ pub(crate) mod tests {
             update(&mut m, msg);
             let before = m.said();
             assert!(!before.is_empty(), "{what}");
-            update(&mut m, Msg::ConfigReloaded);
+            hear_of_other_settings(&mut m);
             let expected = match stays {
                 true => before.as_str(),
-                false => "Compositor reloaded its configuration",
+                false => CHANGED_ELSEWHERE,
             };
             assert_eq!(m.said(), expected, "{what}");
         }
+
+        let (mut m, _dir, _workers) = model();
+        m.model.working.appearance.bar_height = 60;
+        let msg = failed(&m);
+        update(&mut m, msg);
+        hear_of_other_settings(&mut m);
+        assert_eq!(m.said(), "Failed to save: disk on fire");
 
         let (mut m, _dir, _workers) = model();
         update(&mut m, Msg::Apply);
@@ -3815,13 +3802,152 @@ pub(crate) mod tests {
         for (left, says) in [
             (&[terminal][..], ["Applying\u{2026}"; 2]),
             (&[], ["Applying\u{2026}"; 2]),
-            (&[], ["Applied", "Compositor reloaded its configuration"]),
+            (&[], ["Applied", CHANGED_ELSEWHERE]),
         ] {
             let done = applied(&m, reloaded, left);
             update(&mut m, done);
             assert_eq!(m.said(), says[0]);
-            update(&mut m, Msg::ConfigReloaded);
+            hear_of_other_settings(&mut m);
             assert_eq!(m.said(), says[1]);
+        }
+    }
+
+    /// The registry has other settings than before, which are not from here. They are read, unless
+    /// something of ours is under way.
+    fn hear_of_other_settings(m: &mut SettingsModel) -> Cmd<Msg> {
+        let read = update(m, Msg::SettingsChanged);
+        if m.follows.is_none() {
+            assert!(!m.applying.is_empty() || !m.can_edit());
+            return read;
+        }
+        let mut now = m.model.saved.clone();
+        now.appearance.snap_gap += 1;
+        let loaded = (Arc::new(now), m.model.damaged.clone());
+        let msg = Msg::ConfigLoaded {
+            number: m.asked,
+            result: Ok(loaded),
+        };
+        update(m, msg)
+    }
+
+    /// Whatever is applied here changes the registry too, which is told of like any other change.
+    /// That it is applied stays the last word, as nothing was changed elsewhere.
+    // Mutation check: say it of whatever is read.
+    #[test]
+    fn what_is_applied_here_is_not_changed_elsewhere() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = a_real_image(dir.path(), "a.png");
+        let count = changes(&test_model().0, &image).len();
+        let mut applied = 0;
+        for at in 0..count {
+            let (mut m, workers) = test_model();
+            let all = changes(&m, &image).swap_remove(at);
+            let what = format!("{all:?}");
+            for msg in all {
+                run_tasks(&update(&mut m, msg));
+            }
+            workers.settle(&mut m);
+            if !m.is_dirty() {
+                // It is one of a display.
+                continue;
+            }
+            applied += 1;
+            run_tasks(&update(&mut m, Msg::Apply));
+            apply_as_the_worker(&mut m, &workers);
+            assert_eq!(bar_text(&m), "Applied", "{what}");
+            run_tasks(&update(&mut m, Msg::SettingsChanged));
+            workers.settle(&mut m);
+            assert!(m.follows.is_none() && !m.is_stale, "it is read");
+            assert_eq!(bar_text(&m), "Applied", "{what}");
+        }
+        assert!(applied > 20, "{applied}");
+    }
+
+    /// Answer the Apply that waits.
+    fn apply_as_the_worker(m: &mut SettingsModel, workers: &TestWorkers) {
+        let request = workers.reload.try_recv().expect("an Apply");
+        let crate::ipc::reload::ReloadRequest::Apply {
+            cfg,
+            since,
+            registry,
+            ..
+        } = request
+        else {
+            panic!("another request");
+        };
+        let since: Vec<_> = since.iter().collect();
+        let left = crate::model::apply(&cfg, &since, &registry).expect("it is written");
+        let result = Ok((ReloadOutcome::Reloaded, left));
+        let shipped = cfg;
+        run_tasks(&update(m, Msg::Applied { shipped, result }));
+    }
+
+    /// It is said of what this window has, once it is read. What the start menu keeps, or the
+    /// compositor of the displays, is no setting of these, and what an Apply wrote that seemed to
+    /// fail is ours.
+    // Mutation checks: say it of all that is stored; do not say it; forget what may be applied.
+    #[test]
+    fn only_settings_that_are_changed_elsewhere_are_said_to_be() {
+        type Change = fn(&mut icedtea_registry_schema::Config);
+        let ours: Change = |cfg| cfg.appearance.bar_height = 60;
+        let cases: [(&str, Change, &str); 6] = [
+            ("nothing", |_| {}, ""),
+            (
+                "the mode",
+                |cfg| cfg.appearance.color_scheme = icedtea_registry_schema::ColorScheme::Light,
+                CHANGED_ELSEWHERE,
+            ),
+            (
+                "a shortcut",
+                |cfg| drop(cfg.keybindings.remove("close")),
+                CHANGED_ELSEWHERE,
+            ),
+            (
+                "a pinned program",
+                |cfg| cfg.launcher.pinned.push("another.desktop".to_string()),
+                "",
+            ),
+            (
+                "a display",
+                |cfg| {
+                    cfg.displays.push(icedtea_registry_schema::DisplayConfig {
+                        name: "DP-9".to_string(),
+                        enabled: true,
+                        width: 1920,
+                        height: 1080,
+                        refresh_mhz: 60000,
+                        place: None,
+                        scale: 1.0,
+                        transform: 0,
+                    });
+                },
+                "",
+            ),
+            ("ours", ours, ""),
+        ];
+        for (what, change, says) in cases {
+            let (mut m, workers) = test_model();
+            let mut now = m.model.saved.clone();
+            change(&mut now);
+            if what == "ours" {
+                m.maybe_applied.push(now.clone());
+                m.model.working = now.clone();
+            }
+            let read = update(&mut m, Msg::SettingsChanged);
+            assert_eq!(footer_text(&m), if what == "ours" { UNSAVED } else { "" });
+            drop(read);
+            let msg = Msg::ConfigLoaded {
+                number: m.asked,
+                result: Ok((Arc::new(now.clone()), Vec::new())),
+            };
+            update(&mut m, msg);
+            assert_eq!(m.model.saved, now, "{what}");
+            assert_eq!(footer_text(&m), says, "{what}");
+            // What the user is about to apply is of more use to them.
+            update(&mut m, Msg::BarHeightChanged(90.0));
+            hear_of_other_settings(&mut m);
+            assert_eq!(footer_text(&m), UNSAVED, "{what}");
+            workers.settle(&mut m);
         }
     }
 
@@ -4116,7 +4242,7 @@ pub(crate) mod tests {
 
         let (mut m, _workers) = test_model();
         m.fail(Failure::Chooser, "It did not work");
-        assert!(waits(&update(&mut m, Msg::ConfigReloaded)).is_none());
+        assert!(waits(&hear_of_other_settings(&mut m)).is_none());
         assert!(bar_text(&m).contains("It did not work"));
     }
 
