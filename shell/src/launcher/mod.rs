@@ -394,7 +394,7 @@ pub fn resolve_taskbar_pins(ids: &[String], dirs: &[PathBuf]) -> Vec<TaskbarPin>
 ///
 /// The group shape is `icedtea_registry_schema::TileGroup` (single owner: the config
 /// crate persists it, this core operates on it).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct TileStore {
     groups: Vec<TileGroup>,
 }

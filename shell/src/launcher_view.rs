@@ -466,7 +466,8 @@ pub struct LauncherModel {
     pub(crate) index: DesktopIndex,
     pins: PinStore,
     tiles: TileStore,
-    /// The tile that is being dragged, if any. Never persisted.
+    /// The tile that is being dragged, if any. Never persisted. It ends with what may take the
+    /// tiles away: a node that is gone hears neither of the drag's end nor that it left.
     tile_drag: Option<TileDrag>,
     recency: RecencyStore,
     query: String,
@@ -806,7 +807,11 @@ impl LauncherModel {
         let is_top_hit = selected.is_none();
         let opens = selected.or_else(|| self.top_hit(&before));
         let opens = opens.map(|result| (result.kind, result.id.clone()));
+        let tiles = self.tiles.clone();
         change(self);
+        if self.tiles != tiles {
+            self.tile_drag = None;
+        }
         // The rows may be in another order now.
         let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
         let now = self.results().iter().position(is_it);
@@ -1459,6 +1464,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 Mode::Results
             };
             m.query = query;
+            m.tile_drag = None;
             m.deselect();
             Cmd::None
         }
@@ -1526,6 +1532,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.status = Some(format!("Unknown application: {id}"));
             } else {
                 m.tiles.remove(&id);
+                m.tile_drag = None;
                 m.settle();
                 m.save();
             }
@@ -1534,11 +1541,13 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::AllAppsToggled => {
             m.mode = Mode::AllApps;
             m.query.clear();
+            m.tile_drag = None;
             m.deselect();
             Cmd::None
         }
         LauncherMsg::BackToPinned => {
             m.mode = Mode::Pinned;
+            m.tile_drag = None;
             // It named a row of the list being left.
             m.deselect();
             Cmd::None
@@ -5726,6 +5735,57 @@ mod tests {
         m.scanned = Some(fingerprint(&m.dirs));
         m.open();
         assert!(marks(&m).is_empty(), "the menu closed meanwhile");
+    }
+
+    /// Tiles that go during a drag are not told of its end, and have no line when they are back.
+    /// What is still said of it moves none.
+    // Mutation checks: leave out any one of what ends the drag in `update`, or the one in
+    // `keep_selection`; have that end it for whatever comes.
+    #[test]
+    fn a_drag_ends_with_the_tiles_that_go_meanwhile() {
+        let search = |text: &str| LauncherMsg::SearchChanged(text.to_string());
+        let drag_c = |m: &mut LauncherModel| {
+            drag(m, "c", "Two", (20.0, 40.0));
+            assert_eq!(marks(m), ["before tile_x"]);
+        };
+        let stored = |m: &LauncherModel, ids: &str| {
+            let mut now = m.snapshot();
+            now.tile_groups[0].ids = ids.chars().map(String::from).collect();
+            LauncherMsg::StoreChanged(Arc::new((m.snapshot(), now)))
+        };
+        let first = two_groups();
+        let cases = [
+            ("a search", vec![search("zz"), search("")]),
+            ("all apps", vec![LauncherMsg::AllAppsToggled]),
+            ("back", vec![LauncherMsg::BackToPinned]),
+            ("no tile", vec![LauncherMsg::UnpinFromStart("c".into())]),
+            ("another store", vec![stored(&first, "abdefc")]),
+        ];
+        for (case, msgs) in cases {
+            let mut m = two_groups();
+            drag_c(&mut m);
+            for msg in msgs {
+                let _ = update(&mut m, msg);
+            }
+            m.mode = Mode::Pinned;
+            assert!(marks(&m).is_empty(), "{case}");
+            let before = order(&m);
+            let _ = update(
+                &mut m,
+                LauncherMsg::TileDraggedTo(Some(TilePlace {
+                    shown: Arc::from(["x".to_string()]),
+                    index: 0,
+                    is_after: false,
+                })),
+            );
+            drop_on(&mut m, "Two");
+            assert_eq!(order(&m), before, "{case}");
+        }
+        let mut m = two_groups();
+        drag_c(&mut m);
+        let same = stored(&m, "abcdef");
+        let _ = update(&mut m, same);
+        assert_eq!(marks(&m), ["before tile_x"], "no other tiles");
     }
 
     #[test]
