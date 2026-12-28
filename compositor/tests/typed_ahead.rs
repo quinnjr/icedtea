@@ -862,6 +862,15 @@ fn when_something_is_dragged_on_the_bar(registry: &Registry) {
         assert_eq!(bar.keys_pressed(), expected, "{case}");
         assert_eq!(it.window.toplevel_has_keyboard(), !is_bars, "{case}");
         if is_bars {
+            // Also if a window comes, which is to have the keyboard after that.
+            let other = TestClient::map_toplevel(&it.compositor.socket, "other", "other");
+            it.compositor.settle();
+            it.window.pump_checked();
+            bar.pump();
+            assert!(bar.panel_has_keyboard(), "{case}");
+            assert!(!it.window.toplevel_has_keyboard(), "{case}");
+            drop(other);
+            it.compositor.settle();
             // It has the keyboard for this one key.
             key(&mut it, A, true);
             bar.pump();
