@@ -1,8 +1,6 @@
 //! Rounded-rectangle path construction.
 //!
-//! `skia-rs-safe` 0.4.0 has an `RRect` value type but nothing that draws or
-//! clips one: there is no `draw_rrect`, no `draw_drrect` and no
-//! `clip_rrect`, and `PathBuilder::add_round_rect` takes a single uniform
+//! `skia-rs-safe` draws a rounded rectangle, but with a single uniform
 //! `(rx, ry)`. CSS needs four independent elliptical corners, so every
 //! rounded shape in this crate is built here, out of straight segments and
 //! SVG-form elliptical arcs.

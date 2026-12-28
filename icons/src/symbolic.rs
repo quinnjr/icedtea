@@ -175,7 +175,7 @@ mod tests {
         parse_svg(&text).expect("fixture parses")
     }
 
-    // `SvgPaint` (skia-rs-svg 0.4.0) derives `Debug`/`Clone` but not
+    // `SvgPaint` derives `Debug`/`Clone` but not
     // `PartialEq`, so fills are compared through their `Debug` rendering
     // rather than `assert_eq!` on the enum directly (reconciliation: the
     // plan's test compared `Vec<Option<SvgPaint>>` with `==`).

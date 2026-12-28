@@ -824,31 +824,6 @@ pub fn probe_points_open(theme: &str, widget: &str, size: (u32, u32)) -> Vec<Pro
 /// A generous complexity bound, not a wall-clock pin: it covers compiling a
 /// ~1,900-line Adwaita sheet, matching fonts and painting 64 widgets on a
 /// loaded CI box.
-///
-/// Reconciliation: the task text puts this at 20s. The gallery's first frame
-/// takes about two minutes, and the reason is now measured rather than
-/// guessed. Instrumenting `paint_node_with_children` (temporarily; the
-/// instrumentation is not committed) over a live first paint gives ~275ms per
-/// node in `paint_box_shadows` and ~195ms in `paint_backgrounds`. Drilling
-/// into `paint_outset` puts effectively all of that in the single
-/// `canvas.clip_path(.., ClipOp::Difference, true)` call, at **~4 seconds for
-/// one call**; `paint_backgrounds`' anti-aliased `clip_path(.., Intersect,
-/// true)` is the same cost in smaller form. `skia-rs-canvas` 0.4.0's
-/// `ClipStack::clip_path` builds `ClipMask::from_path_aa(path,
-/// device_bounds)` with `device_bounds = IRect::new(0, 0, canvas.width,
-/// canvas.height)` — the mask is rasterised over the *whole canvas* however
-/// small the path is — so the cost is O(surface area) per anti-aliased clip
-/// and no call-site change short of dropping anti-aliasing (which would
-/// change every pinned pixel in `themed_button_offscreen.rs` and
-/// `widget_pixels.rs`) can avoid it. Setting `opt-level = 2` for
-/// `icedtea-ui` and `skia-rs-safe` in the dev profile changed nothing,
-/// confirming it is algorithmic and not codegen.
-///
-/// So this is a real, reproducible cost and not a hang — every widget does
-/// eventually paint — and it belongs to a paint-pipeline task (or an upstream
-/// fix bounding that mask by the path), not to wiring `gallery::run`. The
-/// bound is set wide enough for a cold page on a machine that is also running
-/// the rest of `cargo test`, rather than narrowed to hide it.
 pub const GALLERY_MAP_TIMEOUT: Duration = Duration::from_secs(480);
 
 /// Capture until `probe` stops showing `before` — the gallery's first frame.

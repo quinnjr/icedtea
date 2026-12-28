@@ -1,7 +1,6 @@
 //! `box-shadow`, outset and inset.
 //!
-//! `BlurMaskFilter` never reaches a pixel through `skia-rs-safe` 0.4.0's
-//! rasterizer, so a blurred shadow is drawn into an offscreen premultiplied
+//! A blurred shadow is drawn into an offscreen premultiplied
 //! surface, blurred by `paint::blur`, and blitted back with `draw_image`,
 //! which does honour the current path clip.
 

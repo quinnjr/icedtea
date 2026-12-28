@@ -1,11 +1,10 @@
 //! `opacity`, `transform` and `filter`, as one save-layer.
 //!
-//! `skia-rs-canvas` 0.4.0's `composite_layer` applies a layer paint's alpha,
-//! blend mode and *colour* filter, and says in-source that an image filter
-//! "is not yet applied here". The rasterizer, in turn, reads only
-//! `Paint::shader`. So opacity and the eight colour-matrix filter functions
-//! work here; `blur()` and `drop-shadow()` are computed and animated but
-//! cannot paint in M2, and warn once.
+//! Opacity and the eight colour-matrix filter functions are the layer paint's
+//! alpha and colour filter. `blur()` and `drop-shadow()` would be image
+//! filters, which reach beyond the box they are on, and what is repainted does
+//! not allow for that: they are computed and animated but not painted, and
+//! warn once.
 
 use std::sync::{Arc, Once};
 
@@ -222,8 +221,8 @@ pub fn color_matrix_for(filters: &[FilterFn]) -> Option<[f32; 20]> {
             None => {
                 IMAGE_FILTER_WARNED.call_once(|| {
                     tracing::warn!(
-                        "filter: blur() and drop-shadow() are computed and animated but cannot \
-                         paint: skia-rs-safe 0.4.0's layer composite ignores image filters"
+                        "filter: blur() and drop-shadow() are computed and animated but not \
+                         painted"
                     );
                 });
             }
@@ -414,8 +413,8 @@ mod tests {
 
     #[test]
     fn blur_and_drop_shadow_filters_paint_unchanged_and_do_not_panic() {
-        // Contract deviation 4: skia-rs-safe 0.4.0's layer composite ignores
-        // image filters, so these two are logged once and skipped. Mutation
+        // Contract deviation 4: these two are not painted (see the module's
+        // description), so they are logged once and skipped. Mutation
         // check: returning None for the whole list when one entry is a blur
         // would drop the colour-matrix entries too.
         let surface = painted("box { filter: blur(4px) }");
