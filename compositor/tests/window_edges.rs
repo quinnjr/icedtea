@@ -216,6 +216,183 @@ fn a_window_is_what_was_drawn_after_its_size_was_acknowledged() {
     client.detach();
 }
 
+/// Commit without a new picture, having said that this is the window, if anything.
+fn commit_bare(desk: &mut Desk, client: &mut TestClient, says: Option<(i32, i32)>) {
+    client.ack_all();
+    if let Some(size) = says {
+        client.set_window_geometry((0, 0), size);
+    }
+    client.commit();
+    client.pump();
+    desk.settle();
+}
+
+/// Draw all of the window, and say nothing of it.
+fn draw_late(desk: &mut Desk, client: &mut TestClient, (w, h): (i32, i32)) {
+    client.attach_pattern_buffer(w, h, |_, _| 0);
+    client.commit();
+    client.pump();
+    desk.settle();
+}
+
+/// A drag may turn round before the client has drawn any of it. What it drew last had no shadow.
+// Mutation check: take what is left over of the old picture for a shadow.
+#[test]
+fn a_drag_that_turns_round_is_followed() {
+    let mut desk = Desk::new();
+    let mut client = desk.map("turns");
+    client.answer_later();
+    client.set_window_geometry((0, 0), (500, 300));
+    draw_late(&mut desk, &mut client, (500, 300));
+    for steps in [[-60, 20], [-8, 8], [40, -50], [-60, -10]] {
+        let was = desk.frame("turns");
+        let at = spots(was)[7].0;
+        desk.go(at);
+        desk.button(LEFT, true);
+        for by in steps {
+            desk.go((at.0 + by, at.1 + by));
+            let is = desk.frame("turns");
+            assert_eq!((is.width, is.height), (was.width + by, was.height + by));
+            client.pump();
+            let told = client.last_configure();
+            commit_bare(&mut desk, &mut client, told);
+        }
+        desk.button(LEFT, false);
+        client.pump();
+        let told = client.last_configure();
+        commit_bare(&mut desk, &mut client, told);
+        let told = client.last_configure().unwrap();
+        draw_late(&mut desk, &mut client, told);
+        let is = desk.frame("turns");
+        assert_eq!((is.width, is.height - TITLE_BAR), told, "{steps:?}");
+    }
+    client.detach();
+}
+
+/// The old picture is no choice of a size, also where there is no room for it. So a window that
+/// had to be small has its size again after that, and is told so.
+// Mutation checks: have what a client has not drawn be its choice; go on telling it the size from
+// before the last change.
+#[test]
+fn an_old_picture_is_no_choice() {
+    for says in [true, false] {
+        for between in [&[2.0][..], &[2.0, 3.0], &[2.0, 3.0, 2.0]] {
+            // Whether it draws what it is told, and whether it draws the first small size at all.
+            for (is_exact, draws) in [(true, false), (false, false), (false, true)] {
+                let case = format!("says {says}, {between:?}, exact {is_exact}, draws {draws}");
+                let mut desk = Desk::new();
+                let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+                    .name
+                    .clone();
+                let mut client = desk.map("old");
+                client.answer_later();
+                if says {
+                    client.set_window_geometry((0, 0), (900, 600));
+                }
+                draw_late(&mut desk, &mut client, (900, 600));
+                for (step, scale) in between.iter().chain(&[1.0]).enumerate() {
+                    let scale = OutputChange::Scale(*scale);
+                    OutputManagerClient::apply(&desk.comp.socket, &name, scale);
+                    desk.comp.settle();
+                    client.pump();
+                    let told = client.last_configure().filter(|_| says);
+                    commit_bare(&mut desk, &mut client, told);
+                    if draws && step == 0 {
+                        let (w, h) = client.last_configure().expect("a size");
+                        if says {
+                            client.set_window_geometry((0, 0), (w - 4, h - 10));
+                        }
+                        draw_late(&mut desk, &mut client, (w - 4, h - 10));
+                    }
+                }
+                assert_eq!(client.last_configure(), Some((900, 600)), "{case}");
+                // It takes a little less.
+                let size = if is_exact { (900, 600) } else { (896, 590) };
+                if says {
+                    client.set_window_geometry((0, 0), size);
+                }
+                draw_late(&mut desk, &mut client, size);
+                let is = desk.frame("old");
+                assert_eq!((is.width, is.height - TITLE_BAR), size, "{case}");
+                client.detach();
+            }
+        }
+    }
+}
+
+/// What a client was told and has yet to draw outlasts a change of the scale: what the user has made
+/// of the window by an edge, and its half of the screen.
+// Mutation checks: have the old picture be the window's own size; have a snapped one that has its
+// old picture be there already.
+#[test]
+fn what_is_yet_to_be_drawn_outlasts_a_scale() {
+    for is_snapped in [false, true] {
+        let mut desk = Desk::new();
+        let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+            .name
+            .clone();
+        let mut client = desk.map("yet");
+        client.answer_later();
+        client.set_window_geometry((0, 0), (500, 250));
+        draw_late(&mut desk, &mut client, (500, 250));
+        let at = desk.frame("yet");
+        if is_snapped {
+            desk.drag((at.x + 100, at.y + 10), (-at.x - 100, 300));
+        } else {
+            desk.drag(spots(at)[3].0, (80, 0));
+        }
+        client.pump();
+        let told = client.last_configure().expect("a size");
+        assert_ne!(told, (500, 250), "control");
+        if is_snapped {
+            client.set_window_geometry((0, 0), told);
+            draw_late(&mut desk, &mut client, told);
+        }
+        commit_bare(&mut desk, &mut client, None);
+        for scale in [2.0, 1.0] {
+            let scale = OutputChange::Scale(scale);
+            OutputManagerClient::apply(&desk.comp.socket, &name, scale);
+            desk.comp.settle();
+            client.pump();
+            commit_bare(&mut desk, &mut client, None);
+        }
+        client.pump();
+        assert_eq!(client.last_configure(), Some(told), "snapped {is_snapped}");
+        client.set_window_geometry((0, 0), told);
+        draw_late(&mut desk, &mut client, told);
+        let is = desk.frame("yet");
+        assert_eq!((is.width, is.height - TITLE_BAR), told);
+        client.detach();
+    }
+}
+
+/// A client that takes nothing of a drag to the left, and does not say so by drawing, chooses
+/// another size much later. That has nothing to do with the drag any more.
+// Mutation checks: have the edges stay for good; have them be forgotten with the first commit.
+#[test]
+fn the_edges_of_a_drag_do_not_count_for_ever() {
+    for (wait, is_left) in [(0, true), (2100, false)] {
+        let mut desk = Desk::new();
+        let mut client = desk.map("silent");
+        client.answer_later();
+        client.set_window_geometry((0, 0), (500, 300));
+        draw_late(&mut desk, &mut client, (500, 300));
+        desk.place("silent", (300, 150));
+        let was = desk.frame("silent");
+        desk.drag(spots(was)[4].0, (-40, -30));
+        client.pump();
+        commit_bare(&mut desk, &mut client, None);
+        assert_eq!(desk.frame("silent"), was, "{wait} ms: control");
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        client.set_window_geometry((0, 0), (600, 380));
+        draw_late(&mut desk, &mut client, (600, 380));
+        let (x, y) = if is_left { (200, 70) } else { (300, 150) };
+        let expected = rectangle(x, y, 600, 380 + TITLE_BAR);
+        assert_eq!(desk.frame("silent"), expected, "{wait} ms");
+        client.detach();
+    }
+}
+
 /// A terminal is as large as before after any number of changes of the scale, and where it was:
 /// one that fits at each, one that does not, and one that the user has made larger by an edge.
 /// Also if it hears of the scale long after it was told what size it has, as one that was covered.

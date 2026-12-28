@@ -295,7 +295,8 @@ and what the window's client draws there itself.
 - A client may say which part of its surface is the window before it has drawn that. wlroots
   then cuts it off at the old picture and does not look again, so a window that ended with its
   surface goes by the surface, less the shadow that it had. Until it draws it has not answered,
-  and is told the same size still.
+  and is told the same size still, and its old picture is no choice of a size. The edges of a
+  resize are forgotten two seconds after it first heard of that.
 - A touch on an edge does nothing yet: `wlr` does not say where a touch was.
 - As its screen gets smaller, by another mode or scale, or by a panel, or as it goes to another
   screen because its own is lost, a window that no longer fits gets as small as what is left, or

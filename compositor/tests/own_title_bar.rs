@@ -575,3 +575,53 @@ fn a_hidden_window_comes_back_with_the_title_bar_it_asked_for_and_not_minimized(
         other.detach();
     }
 }
+
+/// Its shadow is no part of the window, also if it draws only after it has said how large that is.
+// Mutation checks: take the shadow for a part of the window; go by what wlroots makes of it.
+#[test]
+fn a_window_with_a_shadow_may_draw_later_than_it_answers() {
+    let mut desk = Desk::new();
+    let mut own = desk.map_own("own", SHADOW);
+    own.answer_later();
+    let at = desk.frame("own");
+    let size = (at.width - 200, at.height - 200);
+    own.draw(size);
+    desk.settle();
+    // Each time once more before it draws, the other way.
+    for steps in [&[(60, 40)][..], &[(-50, -30)], &[(-60, -40), (90, 70)]] {
+        let mut told = None;
+        for by in steps {
+            let was = desk.frame("own");
+            let corner = (was.x + was.width + 3, was.y + was.height + 3);
+            desk.go(corner);
+            desk.button(LEFT, true);
+            own.pump();
+            let serial = own.last_pointer_serial().expect("a press");
+            own.request_resize(serial, ResizeEdge::BottomRight);
+            desk.settle();
+            desk.go((corner.0 + by.0, corner.1 + by.1));
+            desk.button(LEFT, false);
+            let is = desk.frame("own");
+            assert_eq!(
+                (is.width - was.width, is.height - was.height),
+                *by,
+                "control"
+            );
+            own.pump();
+            let size = own.last_configure().expect("a size");
+            while own.ack_next() > 0 {}
+            own.set_window_geometry((SHADOW, SHADOW), size);
+            own.commit();
+            own.pump();
+            desk.settle();
+            told = Some(size);
+        }
+        let (w, h) = told.expect("a size");
+        own.attach_pattern_buffer(w + 2 * SHADOW, h + 2 * SHADOW, |_, _| 0);
+        own.commit();
+        own.pump();
+        desk.settle();
+        assert_eq!(desk.frame("own"), rectangle(at.x, at.y, w, h), "{steps:?}");
+    }
+    own.detach();
+}

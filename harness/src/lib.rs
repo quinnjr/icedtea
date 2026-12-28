@@ -3976,6 +3976,13 @@ impl TestClient {
         unanswered.len()
     }
 
+    /// Ack all configures that are not, and draw nothing yet.
+    pub fn ack_all(&mut self) {
+        while !self.state.unanswered.get_or_insert_default().is_empty() {
+            self.ack_next();
+        }
+    }
+
     /// Say which part of the surface is the window. That goes with the next commit.
     pub fn set_window_geometry(&mut self, (x, y): (i32, i32), (w, h): (i32, i32)) {
         self.xdg_surface.set_window_geometry(x, y, w, h);

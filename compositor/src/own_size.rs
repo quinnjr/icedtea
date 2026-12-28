@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 /// For how long after it was told a size a client may still be making up its mind on it: a
 /// terminal has whole lines, others do not get as small as they are told, and some draw more than
 /// once until they have it. What a client does later it does by itself.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+pub const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 
 /// `size` made no larger than `room`, but for what it has to be at least: the client's `min`, and
 /// what the user can still take hold of. It is never larger than it was.
@@ -113,9 +113,9 @@ impl OwnSize {
         self.given == self.size
     }
 
-    /// What it was given last, if that is not this `size`.
-    pub fn given_but(&self, size: (i32, i32)) -> Option<(i32, i32)> {
-        Some(self.given).filter(|given| *given != size)
+    /// What it was given last.
+    pub fn given(&self) -> (i32, i32) {
+        self.given
     }
 
     /// The size for this much `room`, for a window that has the size `is`.

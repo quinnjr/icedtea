@@ -35,7 +35,7 @@ use crate::drawn::Drawn;
 use crate::input;
 use crate::layout::{self, SnapZone};
 use crate::lock::LockKey;
-use crate::own_size::{OwnSize, Room, no_larger};
+use crate::own_size::{self, OwnSize, Room, no_larger};
 use crate::render::{self, WallpaperState};
 use crate::window::WindowManager;
 
@@ -834,6 +834,24 @@ struct Opening {
     fullscreen: bool,
 }
 
+/// What the user has made of a window by its edges, and its client has yet to answer.
+#[derive(Clone, Copy)]
+struct Resized {
+    edges: input::ResizeEdges,
+    /// What it got by that.
+    frame: Rectangle,
+    /// When its client first committed after that.
+    heard_at: Option<Instant>,
+}
+
+impl Resized {
+    /// Whether what its client does `now` is no answer any more.
+    fn is_over(&self, now: Instant) -> bool {
+        let since = self.heard_at.map(|at| now.saturating_duration_since(at));
+        since.is_some_and(|since| since >= own_size::ANSWERS_WITHIN)
+    }
+}
+
 /// What of a window decides where it is, as long as the pointer holds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Held {
@@ -992,7 +1010,7 @@ pub struct State {
     /// The edges by which a window was resized, and the frame that it got. Its client has not said
     /// yet what size it takes, and the other edges stay where they are for that. It holds only
     /// while the window has that frame.
-    resized: HashMap<WindowId, (input::ResizeEdges, Rectangle)>,
+    resized: HashMap<WindowId, Resized>,
     /// The modifier key that was pressed last, if it has an action of its own and nothing else
     /// happened since. See [`input::match_tap`].
     tapping: Option<u32>,
@@ -3563,6 +3581,9 @@ impl State {
             let (shown, is_maximized, is_fullscreen) = (w.geometry, w.maximized, w.fullscreen);
             let floating = self.floating.get(&id).copied();
             let was_on = self.window_outputs.get(&id).copied();
+            let told = self.size_to_tell(id, (below.width, below.height));
+            let given = |state: &Self| state.own_sizes.get(&id).map_or(told, OwnSize::given);
+            let was_given = given(self);
             // Only what it has when it floats is its own.
             let followed = match floating {
                 None => self.followed_with_size(id, below, was_on),
@@ -3573,13 +3594,16 @@ impl State {
             };
             window_outputs.insert(id, on);
             let output = &self.outputs[&on];
-            let place = match floating.map(|floating| floating.snapped) {
-                None if !is_maximized => moved,
+            let is_new = |place: Rectangle| (place, (place.width, place.height) != told);
+            let (place, is_told_anew) = match floating.map(|floating| floating.snapped) {
+                None if !is_maximized => (moved, given(self) != was_given),
                 // Its client may draw it smaller than its zone. That is no reason to ask again.
-                _ if is_settled(output) && moved == below => below,
-                Some(Some(zone)) => layout::snapped_geometry(output.usable, zone, gap),
-                _ => layout::maximized_geometry(output.usable, gap),
+                _ if is_settled(output) && moved == below => (below, false),
+                Some(Some(zone)) => is_new(layout::snapped_geometry(output.usable, zone, gap)),
+                _ => is_new(layout::maximized_geometry(output.usable, gap)),
             };
+            // It may be as large as that by its old picture alone.
+            let is_told_anew = is_told_anew && self.undrawn.remove(&id).is_some();
             if place != below {
                 self.place(id, place);
             }
@@ -3600,7 +3624,8 @@ impl State {
                     },
                 );
             }
-            if self.window_manager.get(id).map(|w| w.geometry) != Some(shown) {
+            let is = self.window_manager.get(id).map(|w| w.geometry);
+            if is_told_anew || is != Some(shown) {
                 self.sync_window_to_scene(id);
             }
         }
@@ -3744,6 +3769,22 @@ impl State {
         Some((on, was))
     }
 
+    /// That of window `id`, which floats at `frame` or will: what its client was told, if it has
+    /// yet to draw that.
+    fn new_own_size(&self, id: WindowId, frame: Rectangle, room: Room) -> OwnSize {
+        let mut size = (frame.width, frame.height);
+        if !self.floating.contains_key(&id) {
+            size = self.size_to_tell(id, size);
+        }
+        let (width, height) = size;
+        let frame = Rectangle {
+            width,
+            height,
+            ..frame
+        };
+        OwnSize::new(frame, room)
+    }
+
     /// [`Self::followed`] for window `id`, which floats at `frame` or will.
     fn followed_with_size(
         &mut self,
@@ -3753,7 +3794,7 @@ impl State {
     ) -> Option<(u32, Rectangle)> {
         let (_, was) = self.output_of(frame, was_on)?;
         let own = self.own_sizes.get(&id).copied();
-        let mut own = own.unwrap_or_else(|| OwnSize::new(frame, was));
+        let mut own = own.unwrap_or_else(|| self.new_own_size(id, frame, was));
         let (on, place) = self.followed(frame, was_on, Some((id, &mut own)))?;
         own.put((place.x, place.y), self.outputs[&on].geometry);
         self.own_sizes.insert(id, own);
@@ -4083,17 +4124,24 @@ impl State {
         let Some((_, room)) = self.output_of(frame, was_on) else {
             return false;
         };
-        let own = self.own_sizes.entry(id);
-        let own = own.or_insert_with(|| OwnSize::new(frame, room));
+        let own = self.own_sizes.get(&id).copied();
+        let mut own = own.unwrap_or_else(|| self.new_own_size(id, frame, room));
         own.rescale(Instant::now());
+        self.own_sizes.insert(id, own);
         true
     }
 
-    /// The client of window `id` has committed it. Returns the size that it has drawn.
-    fn note_drawn(&mut self, id: WindowId, toplevel: &wlr::Toplevel<'_>) -> (i32, i32) {
+    /// The client of window `id` has committed it, with something new to show if `is_new`. Returns
+    /// the size that it has drawn, and that.
+    fn note_drawn(
+        &mut self,
+        id: WindowId,
+        toplevel: &wlr::Toplevel<'_>,
+        is_new: bool,
+    ) -> ((i32, i32), bool) {
         let drawn = self.drawn.entry(id).or_default();
-        drawn.commit(toplevel.window_geometry(), toplevel.current_size());
-        drawn.size()
+        drawn.commit(toplevel.window_geometry(), toplevel.current_size(), is_new);
+        (drawn.size(), is_new)
     }
 
     /// The client of window `id` has drawn it, with `buffer` pixels for a surface of this `size`. If
@@ -4111,8 +4159,8 @@ impl State {
             return;
         };
         let size = (w.geometry.width, w.geometry.height);
-        let own = self.own_sizes.get(&id);
-        if let Some(given) = own.and_then(|own| own.given_but(size)) {
+        let given = self.own_sizes.get(&id).map(OwnSize::given);
+        if let Some(given) = given.filter(|given| *given != size) {
             self.undrawn.insert(id, [size, given]);
             self.tell_size(id);
         }
@@ -8425,7 +8473,12 @@ impl State {
             self.floating.remove(&id);
             self.own_sizes.remove(&id);
             self.undrawn.remove(&id);
-            self.resized.insert(id, (edges, geometry));
+            let resized = Resized {
+                edges,
+                frame: geometry,
+                heard_at: None,
+            };
+            self.resized.insert(id, resized);
         }
         self.sync_window_to_scene(id);
         self.emit_pending();
@@ -8579,7 +8632,13 @@ impl State {
         if self.resize.window_id() == Some(window_id) {
             return;
         }
+        let now = Instant::now();
         let resized = self.resized.remove(&window_id);
+        // What it draws long after it heard of the resize is no answer to that.
+        let mut resized = resized.filter(|it| !it.is_over(now));
+        if let Some(resized) = &mut resized {
+            resized.heard_at.get_or_insert(now);
+        }
         let Some(w) = self.window_manager.get(window_id) else {
             return;
         };
@@ -8598,7 +8657,10 @@ impl State {
             ssd,
         );
         let was = w.geometry;
-        self.note_client_size(window_id, (frame.width, frame.height), is_new);
+        // The old picture is no choice.
+        if is_new {
+            self.note_client_size(window_id, (frame.width, frame.height), true);
+        }
         if drawn == (content.width, content.height) {
             if let Some(resized) = resized.filter(|_| !is_new) {
                 self.resized.insert(window_id, resized);
@@ -8606,8 +8668,8 @@ impl State {
             return;
         }
         // Not once something else has placed it.
-        let resized = resized.filter(|(_, frame)| *frame == was);
-        if let Some((edges, _)) = resized {
+        let resized = resized.filter(|it| it.frame == was);
+        if let Some(Resized { edges, .. }) = resized {
             if edges.left {
                 frame.x = was.x + was.width - frame.width;
             }
@@ -8631,8 +8693,8 @@ impl State {
             let told = self.size_to_tell(window_id, (was.width, was.height));
             self.undrawn
                 .insert(window_id, [(frame.width, frame.height), told]);
-            if let Some((edges, _)) = resized {
-                self.resized.insert(window_id, (edges, frame));
+            if let Some(resized) = resized {
+                self.resized.insert(window_id, Resized { frame, ..resized });
             }
         }
         if self.drag.window_id() == Some(window_id) {
@@ -10219,8 +10281,8 @@ impl wlr::ToplevelHandler for State {
             tracing::info!(?id, ?window_id, "toplevel remapped");
             self.open_again(window_id);
             let was = self.window_manager.get(window_id).map(|w| w.geometry);
-            let drawn = self.note_drawn(window_id, toplevel);
-            self.adopt_drawn_size(window_id, (drawn, true));
+            let drawn = self.note_drawn(window_id, toplevel, true);
+            self.adopt_drawn_size(window_id, drawn);
             self.tell_size(window_id);
             let is = self.window_manager.get(window_id).map(|w| w.geometry);
             // One that is no larger stays where the user has put it.
@@ -10259,8 +10321,8 @@ impl wlr::ToplevelHandler for State {
         // it rather than following it.
         if let Some(window_id) = window {
             self.note_size_limits(window_id, toplevel.state());
-            let drawn = self.note_drawn(window_id, toplevel);
-            self.adopt_drawn_size(window_id, (drawn, true));
+            let drawn = self.note_drawn(window_id, toplevel, true);
+            self.adopt_drawn_size(window_id, drawn);
             self.tell_size(window_id);
             self.fit_on_output(window_id, self.usable_geo_for_pointer());
         }
@@ -10409,7 +10471,9 @@ impl wlr::ToplevelHandler for State {
         };
         self.note_size_limits(window_id, toplevel.state());
         // All of them count, as what wlroots says of one depends on those before it.
-        let drawn = self.note_drawn(window_id, &toplevel);
+        // It may only acknowledge a size, and draw it later.
+        let is_new = !surface.effective_damage().is_empty();
+        let drawn = self.note_drawn(window_id, &toplevel, is_new);
         // The commit that hides a window comes with the size of the frame before it, and what it
         // was then is discarded by now. `mapped` adopts the next one.
         if toplevel.configure_pending() || self.window_manager.is_hidden(window_id) {
@@ -10417,9 +10481,7 @@ impl wlr::ToplevelHandler for State {
         }
         let buffer = surface.buffer_source_box();
         let buffer = (buffer.width, buffer.height);
-        // It may have acknowledged a size, and draw it only later.
-        let is_new = !surface.effective_damage().is_empty();
-        self.note_drawing(window_id, buffer, surface.current_size(), (drawn, is_new));
+        self.note_drawing(window_id, buffer, surface.current_size(), drawn);
     }
 
     /// Locked-session gate, for the same reason as `Self::request_move`.
