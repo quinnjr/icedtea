@@ -141,6 +141,14 @@ impl Desktop {
         });
     }
 
+    /// Wait until the context menu of an app is there, or has gone.
+    fn wait_context_menu(&self, is_there: bool) {
+        let report = self.menu.with_extension("menus");
+        wait(if is_there { "it opens" } else { "it goes" }, || {
+            icedtea_ui::report::read(&report).is_ok_and(|lines| lines.is_empty() != is_there)
+        });
+    }
+
     fn assert_open(&mut self, when: &str) {
         std::thread::sleep(Duration::from_millis(700));
         self.window.pump();
@@ -231,14 +239,17 @@ fn the_open_menu_is_on_the_screen_at_another_scale() {
     assert!(lowest[1] > screen.surface() / 2.0, "{lowest:?}");
     let app = screen.in_menu(middle(lowest));
     it.click(RIGHT, app, screen);
+    it.wait_context_menu(true);
     it.assert_open("a context menu");
-    // That there is one shows in that it takes this.
     keyboard.key_press(ESCAPE);
+    it.wait_context_menu(false);
     it.assert_open("the end of the context menu");
     it.click(RIGHT, app, screen);
+    it.wait_context_menu(true);
     it.assert_open("another context menu");
     let screen = it.scale(1.5);
     it.wait_laid_out(screen);
+    it.wait_context_menu(false);
     it.assert_open("another scale");
     keyboard.key_press(ESCAPE);
     it.wait_closed("Escape closes the menu, as nothing is open in it");
