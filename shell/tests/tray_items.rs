@@ -72,7 +72,8 @@ impl Icon {
 
     #[zbus(property)]
     fn menu(&self) -> OwnedObjectPath {
-        OwnedObjectPath::try_from("/Menu").expect("a path")
+        let path = if self.id == "no-menu" { "/" } else { "/Menu" };
+        OwnedObjectPath::try_from(path).expect("a path")
     }
 
     #[zbus(signal)]
@@ -364,6 +365,14 @@ fn a_menu_is_read_when_it_is_asked_for() {
     stage.nothing_comes();
     stage.items.order("app:mail", Order::OpenMenu);
     assert_eq!(stage.next(), ItemUpdate::NoMenu("app:mail".into()));
+
+    // One that has none is not said to keep it back.
+    let (icon, _hears) = icon("no-menu");
+    let _other = stage.program(vec![icon]);
+    assert!(!stage.next_is().1.has_menu);
+    stage.items.order("app:no-menu", Order::OpenMenu);
+    let nothing = ItemUpdate::Menu("app:no-menu".into(), Vec::new());
+    assert_eq!(stage.next(), nothing);
 }
 
 /// A program that has only a menu says so to a click; one that hangs has it.

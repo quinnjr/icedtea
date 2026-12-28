@@ -740,13 +740,14 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
         self.add(row([button.on_click(self.msg(does))]), ROW);
     }
 
-    /// To forget what this row is for. One in use is asked about first, as a slip would cost it.
-    fn forget(&mut self, id: &str, words: &str, does: Task, question: Option<&str>) {
+    /// To forget what this row is for. One in use is asked about first, as a slip would cost it. The
+    /// question stays if it is used no longer: what forgets it would come where "Keep" was.
+    fn forget(&mut self, id: &str, words: &str, does: Task, is_used: bool, question: &str) {
         let does = PopupMsg::Do(id.to_string(), does);
-        let Some(question) = question else {
+        if !is_used && !self.tray.open.is_asked {
             self.below(words, does);
             return;
-        };
+        }
         // What keeps it comes where this one was, so a double click forgets nothing.
         if !self.tray.open.is_asked {
             let ask = self.msg(PopupMsg::Ask(id.to_string()));
@@ -944,9 +945,8 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
             } else {
                 format!("Forget {name}? It needs its password again.")
             };
-            let question = (network.link != Link::Off).then_some(question.as_str());
             let forget = Task::Forget(network.uuid.clone());
-            self.forget(&id, "Forget", forget, question);
+            self.forget(&id, "Forget", forget, network.link != Link::Off, &question);
         } else if network.link != Link::Off {
             let leave = Task::Deactivate(network.uuid.clone());
             self.below("Disconnect", PopupMsg::Do(id, leave));
@@ -1209,9 +1209,8 @@ impl<Msg: Clone + 'static> Parts<'_, Msg> {
         if self.tray.open.unfolded.as_ref() == Some(&id) && !is_busy {
             let name = clamp_label(name);
             let question = format!("Remove {name}? It has to be paired again.");
-            let question = device.connected.then_some(question.as_str());
             let remove = Task::Remove(device.address.clone());
-            self.forget(&id, "Remove", remove, question);
+            self.forget(&id, "Remove", remove, device.connected, &question);
         }
         if let Some(question) = question {
             self.question(question);
@@ -1642,6 +1641,40 @@ pub(crate) mod tests {
         }
         assert_eq!(is(&tray), (false, false, false), "it is kept");
         assert!(told.all().is_empty());
+    }
+
+    /// What was asked stays asked, with all in its place, when the connection drops meanwhile.
+    /// Mutation checks: go by the connection alone; for networks, or for devices.
+    #[test]
+    fn a_question_outlives_the_connection() {
+        let (mut tray, told, row) = secured();
+        let link = |tray: &mut Tray, link| {
+            let network = tray.system.network.networks.last_mut().unwrap();
+            (network.uuid, network.link) = ("9".into(), link);
+        };
+        link(&mut tray, Link::On);
+        update(&mut tray, PopupMsg::More(row.clone()), &told);
+        update(&mut tray, PopupMsg::Ask(row), &told);
+        let asked = size(&tray, "network");
+        link(&mut tray, Link::Off);
+        assert_eq!(size(&tray, "network"), asked, "a network");
+
+        let (mut tray, told) = self::tray();
+        tray.system.bluetooth.powered = true;
+        tray.system.bluetooth.devices = vec![BluetoothDevice {
+            address: "A".into(),
+            name: "Mouse".into(),
+            paired: true,
+            connected: true,
+            ..BluetoothDevice::default()
+        }];
+        update(&mut tray, PopupMsg::More(device_row("A")), &told);
+        let before = size(&tray, "bluetooth");
+        update(&mut tray, PopupMsg::Ask(device_row("A")), &told);
+        let asked = size(&tray, "bluetooth");
+        assert_ne!(asked, before, "control");
+        tray.system.bluetooth.devices[0].connected = false;
+        assert_eq!(size(&tray, "bluetooth"), asked, "a device");
     }
 
     /// Mutation checks: wait for ever; drop the menu that is there.

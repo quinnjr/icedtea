@@ -954,7 +954,8 @@ async fn carry_out(
                 Some(menu) => within(ANSWER * 2, read_menu(&menu, unfolded))
                     .await
                     .flatten(),
-                None => None,
+                // It has none, and so nothing in it.
+                None => Some(Vec::new()),
             };
             return Event::Done(match entries {
                 Some(entries) => Some(ItemUpdate::Menu(name, entries)),
