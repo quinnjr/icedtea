@@ -1021,6 +1021,11 @@ pub struct State {
     pressed_on: Option<(WindowId, (i32, i32))>,
     /// Every button that is held.
     pub(crate) held_buttons: HashSet<u32>,
+    /// The shell's bar, if the first button of those was pressed on it.
+    pub(crate) pressed_bar: Option<wlr::LayerSurfaceId>,
+    /// The Escape that is down, by its keycode, if that has the bar have the keyboard. See
+    /// [`State::escaped_on_bar`].
+    pub(crate) bar_escape: Option<u32>,
     /// The edges that the pointer is on, or that it has hold of. Its cursor says so.
     grip: Option<input::ResizeEdges>,
     /// It is over all that there is while the button is held that took an edge. No client gets to
@@ -1880,6 +1885,8 @@ impl State {
             pointer_pressed: false,
             pressed_on: None,
             held_buttons: HashSet::new(),
+            pressed_bar: None,
+            bar_escape: None,
             grip: None,
             grip_shield: None,
             size_limits: HashMap::new(),
@@ -4871,10 +4878,12 @@ impl State {
     /// unconditionally. The library compares against the seat's current focus
     /// and does nothing when it already matches, so an ordinary geometry sync
     /// does not churn leave/enter pairs at the client.
-    fn sync_seat_focus(&mut self) {
+    pub(crate) fn sync_seat_focus(&mut self) {
         // See `session_locked`'s doc: don't reassert toplevel/layer keyboard
         // focus the crate is already refusing while locked.
-        if self.session_locked {
+        // Nor what is focused while the bar has the keyboard for a key: it would take that for one
+        // that is down.
+        if self.session_locked || self.bar_escape.is_some() {
             return;
         }
         // Focus rule 1 (contract §2.2): while an explicit seat grab is up --
@@ -11543,7 +11552,10 @@ impl State {
     /// focus push in this file routes through here so a mid-compose focus
     /// change can never leave a stale overlay behind. Returns `f`'s value
     /// (`None` with no runtime attached, in which case `f` never runs).
-    fn change_keyboard_focus<R>(&mut self, f: impl FnOnce(&wlr::Runtime) -> R) -> Option<R> {
+    pub(crate) fn change_keyboard_focus<R>(
+        &mut self,
+        f: impl FnOnce(&wlr::Runtime) -> R,
+    ) -> Option<R> {
         let before = self.wayland.runtime().map(|rt| rt.input_method_active());
         let rt = self.wayland.runtime()?;
         let out = f(rt);
@@ -11746,7 +11758,11 @@ impl wlr::SeatHandler for State {
 
         // Releases are never consumed: a client that is sent a press but not
         // its release believes the key is still held forever.
+        // But for one that it was not sent the press of.
         if !event.pressed() {
+            if self.bar_escape_ends(event.keycode()) {
+                return true;
+            }
             if tapping == Some(event.keysym()) && self.may_tap() {
                 let action = input::match_tap(&self.config.keybindings, event.keysym());
                 if let Some(action) = action {
@@ -11774,8 +11790,16 @@ impl wlr::SeatHandler for State {
         }
 
         // Not a binding, and so not for an inhibitor to have: the pointer is ours meanwhile.
-        if event.keysym() == xkbcommon::xkb::keysyms::KEY_Escape && self.cancel_grab() {
+        let is_escape = event.keysym() == xkbcommon::xkb::keysyms::KEY_Escape;
+        if is_escape && self.cancel_grab() {
             return true;
+        }
+        // The bar has the keyboard for that one key.
+        if self.bar_escape.is_some() {
+            return true;
+        }
+        if is_escape && self.escaped_on_bar(event.keycode()) {
+            return false;
         }
 
         // M8: while a shortcuts inhibitor is active the compositor's own

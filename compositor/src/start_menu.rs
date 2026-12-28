@@ -355,9 +355,12 @@ impl<Id: Copy + Eq + std::hash::Hash> StartMenu<Id> {
     /// Whether a press on `layer`, or outside of all of them, has the shell close a menu that is
     /// to come. One on a notification does not.
     fn closes_for(&self, layer: Option<Id>, is_outside: bool) -> bool {
-        let bar = layer.and_then(|id| self.bars.get(&id).copied());
-        let is_on_bar = bar.is_some() && bar == self.shell;
+        let is_on_bar = layer.is_some_and(|id| self.is_shells_bar(id));
         is_outside || (is_on_bar && self.asked.is_some())
+    }
+
+    fn is_shells_bar(&self, id: Id) -> bool {
+        self.is_shell(self.bars.get(&id).copied())
     }
 
     /// Which menu a surface of `pid` is that says it is for `namespace`.
@@ -485,6 +488,32 @@ impl State {
         false
     }
 
+    /// Escape was pressed. With a button held that was pressed on the bar it belongs to what is
+    /// dragged there, though the bar takes no keyboard: it has that until the key is let go. So it
+    /// hears of the key before it does of the button, and whatever had the keyboard of neither the
+    /// press nor the release. Whether that is so. A popup of the bar that has the keyboard hears of
+    /// it without this.
+    pub(crate) fn escaped_on_bar(&mut self, keycode: u32) -> bool {
+        let Some(bar) = self.pressed_bar.filter(|_| !self.held_buttons.is_empty()) else {
+            return false;
+        };
+        let took = self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(bar));
+        let is_there = took.flatten().is_some();
+        if is_there {
+            self.bar_escape = Some(keycode);
+        }
+        is_there
+    }
+
+    /// A key was let go. Whether it is the one that the bar had the keyboard for.
+    pub(crate) fn bar_escape_ends(&mut self, keycode: u32) -> bool {
+        let is_it = self.bar_escape.take_if(|it| *it == keycode).is_some();
+        if is_it {
+            self.sync_seat_focus();
+        }
+        is_it
+    }
+
     /// A button was pressed. The shell closes the menu for a press outside, and for one on the
     /// bar as well.
     pub(crate) fn pressed_with_start_menu(&mut self, x: f64, y: f64, is_outside: bool) {
@@ -494,6 +523,8 @@ impl State {
         let is_on_bar = layer.is_some_and(|id| self.start_menu.bars.contains_key(&id));
         self.start_menu_pressed(!is_outside && !is_on_bar);
         self.tray_activated = None;
+        let is_the_shells = |id: &wlr::LayerSurfaceId| self.start_menu.is_shells_bar(*id);
+        self.pressed_bar = layer.filter(is_the_shells);
         if self.start_menu.closes_for(layer, is_outside) {
             self.start_menu_closes();
         }
