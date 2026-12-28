@@ -12239,7 +12239,8 @@ pub(crate) fn with_headless_outputs(
     then: impl FnOnce(&mut State, &wlr::Runtime) + 'static,
 ) {
     static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = ENVIRONMENT
+    // Kept until the end: there can be one compositor in a process at a time.
+    let _guard = ENVIRONMENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime_dir = tempfile::tempdir().expect("tempdir");
@@ -12256,7 +12257,6 @@ pub(crate) fn with_headless_outputs(
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
     runtime.create_seat(&display, "seat0").expect("seat0");
-    drop(guard);
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(icedtea_registry_schema::default_config(), tx);
     state.wayland.attach(runtime.clone());
