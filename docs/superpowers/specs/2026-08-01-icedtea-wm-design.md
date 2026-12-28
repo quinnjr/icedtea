@@ -309,9 +309,10 @@ and what the window's client draws there itself.
   it draws for another scale, whenever it does. A move is no choice of a size, nor is to be
   snapped, maximized, fullscreen or minimized.
 - A client is told the size that its window has, and the desktop does not argue with it about one
-  that it chose. Only as the window is given a size, or as a Wayland client has just drawn for
-  another scale, it is told that size or what there is room for, and not its own last answer: with
-  cells that change with the scale a terminal would get smaller each time.
+  that it chose. It is not told of one that it has just drawn itself. A Wayland client that has
+  drawn for another scale is told again the size that is the window's own, or what there is room
+  for, with all that it is told until it has answered: with cells that change with the scale a
+  terminal would get smaller each time.
 - A window that the user has larger than the screen stays so wherever there is as much room as
   there was then.
 

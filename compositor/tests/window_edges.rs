@@ -228,6 +228,63 @@ fn a_client_has_the_size_that_it_chooses() {
     }
 }
 
+/// Foot acknowledges a size at once and draws it some time later. What it is told meanwhile, as the
+/// focus moves, is the same size still, and to draw its old one once more loses nothing. Also if the
+/// scale changes only long after.
+// Mutation checks: tell it the size that it has with what else it is told; tell it what it has just
+// drawn itself.
+#[test]
+fn a_terminal_may_draw_later_than_it_acknowledges() {
+    use std::time::Duration;
+    for (first, second) in [(1.0, 1.75), (1.25, 1.5)] {
+        for (is_focus, is_late, rounds, wait) in [
+            (true, false, 10, 0),
+            (false, true, 10, 0),
+            (true, false, 2, 4000),
+        ] {
+            let case = format!("{first} and {second}, focus {is_focus}, late {is_late}, {wait}");
+            let desk = Desk::new();
+            let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+                .name
+                .clone();
+            let scale = |scale: f64| {
+                OutputManagerClient::apply(&desk.comp.socket, &name, OutputChange::Scale(scale));
+            };
+            scale(first);
+            let mut terminal = Terminal::open(&desk.comp, "cells", CELL, (336, 208));
+            let before = desk.frame("cells");
+            for round in 0..rounds {
+                for next in [second, first] {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    scale(next);
+                    terminal.catch_up(&desk.comp);
+                    terminal.ack();
+                    terminal.redraw();
+                    terminal.catch_up(&desk.comp);
+                    let mut told = terminal.ack();
+                    if is_late {
+                        terminal.redraw();
+                    }
+                    if is_focus {
+                        let other = TestClient::map_toplevel(&desk.comp.socket, "other", "other");
+                        terminal.catch_up(&desk.comp);
+                        told = terminal.ack().or(told);
+                        other.detach();
+                        terminal.catch_up(&desk.comp);
+                        told = terminal.ack().or(told);
+                    }
+                    if let Some(told) = told {
+                        terminal.resize(told);
+                    }
+                    terminal.answer(&desk.comp, true);
+                }
+                assert_eq!(desk.frame("cells"), before, "{case}: {round}");
+            }
+            terminal.client.detach();
+        }
+    }
+}
+
 /// A film has a buffer of any size, and that may be by chance what the window would have at another
 /// scale. It is not drawn for that, as nobody told it of one.
 // Mutation check: go by the buffer alone.

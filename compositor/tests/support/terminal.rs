@@ -26,13 +26,14 @@ impl Terminal {
         let viewport = client.get_viewport();
         client.pump();
         client.answer_later();
+        let heard = client.sizes().len();
         Terminal {
             client,
             viewport,
             has: (0, 0),
             scale: 1.0,
             cell,
-            heard: 0,
+            heard,
         }
     }
 
@@ -83,6 +84,22 @@ impl Terminal {
             let _ = comp.snapshot();
         }
         self.client.pump();
+    }
+
+    /// Acknowledge what it was told, and draw nothing yet. Returns that.
+    pub fn ack(&mut self) -> Option<(i32, i32)> {
+        let sizes = self.client.sizes();
+        let told = *sizes[self.heard..].last()?;
+        self.heard = sizes.len();
+        while self.client.ack_next() > 0 {}
+        Some(told)
+    }
+
+    /// Draw anew what it has, or for another scale if it was told of one.
+    pub fn redraw(&mut self) {
+        self.scale = self.preferred();
+        let has = self.has;
+        self.resize(has);
     }
 
     /// Draw for whatever it heard until there is no more; for another scale only if it `sees` it.

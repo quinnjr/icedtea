@@ -45,10 +45,10 @@ pub struct Room {
 /// is room anywhere else. So it does not matter what was in between. The same goes for its place:
 /// it is back there once what it had to make room for is gone, unless it was moved since.
 ///
-/// Its client is told the size that the window has, whatever that is, but for two reasons: that this
-/// one gives it another, or that it has just drawn for another scale. That is worked out from this
-/// size and not from what the client made of it before: a terminal has other cells with each scale,
-/// and would lose a line with each change.
+/// Its client is told the size that the window has, but not of one that it has just drawn itself.
+/// Once it has drawn for another scale it is told again what it was given, until it has answered:
+/// a terminal has other cells with each scale, and would lose a line with each change if that went
+/// by what it made of its size before.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OwnSize {
     size: (i32, i32),
@@ -71,8 +71,9 @@ pub struct OwnSize {
     home_free: Rectangle,
     /// Whether it is there now, wherever its output went.
     is_home: bool,
-    /// Whether its client is to be told anew what it was given.
-    is_due: bool,
+    /// The size that the window has while its client is told what it was given in place of that, and
+    /// has not drawn since it acknowledged it.
+    asked_at: Option<(i32, i32)>,
 }
 
 impl OwnSize {
@@ -90,7 +91,7 @@ impl OwnSize {
             home: None,
             home_free: room.free,
             is_home: false,
-            is_due: false,
+            asked_at: None,
         }
     }
 
@@ -109,7 +110,7 @@ impl OwnSize {
             home: None,
             home_free: frame,
             is_home: false,
-            is_due: false,
+            asked_at: None,
         }
     }
 
@@ -117,15 +118,20 @@ impl OwnSize {
         self.given == self.size
     }
 
-    /// What it was given, if its client is to be told that anew. It is so once.
-    pub fn take_due(&mut self) -> Option<(i32, i32)> {
-        std::mem::take(&mut self.is_due).then_some(self.given)
+    /// Have the client be told again what it was given, as it has made this `size` of it. Returns
+    /// whether there is anything to tell.
+    pub fn ask_again(&mut self, size: (i32, i32)) -> bool {
+        self.asked_at = Some(size).filter(|size| *size != self.given);
+        self.asked_at.is_some()
     }
 
-    /// Whether its client is to be told anew what it was given, as it has made this `size` of it.
-    pub fn is_due(&mut self, size: (i32, i32)) -> bool {
-        self.is_due &= size != self.given;
-        self.is_due
+    /// What the client is to be told of a window that has this `size`.
+    pub fn to_tell(&self, size: (i32, i32)) -> (i32, i32) {
+        if self.asked_at == Some(size) {
+            self.given
+        } else {
+            size
+        }
     }
 
     /// The size for this much `room`, for a window that has the size `is`.
@@ -224,6 +230,7 @@ impl OwnSize {
 
     /// The client has drawn the window `now`, and acknowledged before that what it was told.
     pub fn hear(&mut self, now: Instant) {
+        self.asked_at = None;
         if !self.is_heard {
             self.is_heard = true;
             self.told_at = Some(now);
@@ -234,13 +241,11 @@ impl OwnSize {
     /// be that before it is told a size or, as the window was out of sight, much later. So this is
     /// no choice, and neither is what it makes then of the size that it is told.
     pub fn rescale(&mut self, now: Instant) {
-        self.is_due = true;
         self.told_at = Some(now);
         self.is_heard = true;
     }
 
-    /// The client is told in turn that the window has this `size`, which it drew or asked for. That
-    /// is nothing new to it.
+    /// The window has this `size`, which the client drew or asked for. That is nothing new to it.
     pub fn grant(&mut self, size: (i32, i32)) {
         self.told = size;
     }

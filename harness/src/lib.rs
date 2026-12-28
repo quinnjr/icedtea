@@ -3963,12 +3963,17 @@ impl TestClient {
     /// Ack the oldest configure that is not, and draw this size for it. Returns how many more
     /// there were to answer.
     pub fn answer_next(&mut self, size: (i32, i32)) -> usize {
-        let unanswered = self.state.unanswered.as_mut().expect("it acks them all");
-        let serial = unanswered.pop_front().expect("nothing to answer");
-        let left = unanswered.len();
-        self.xdg_surface.ack_configure(serial);
+        let left = self.ack_next();
         self.draw(size);
         left
+    }
+
+    /// Ack the oldest configure that is not, and draw nothing yet. Returns how many more there are.
+    pub fn ack_next(&mut self) -> usize {
+        let unanswered = self.state.unanswered.as_mut().expect("it acks them all");
+        let serial = unanswered.pop_front().expect("nothing to answer");
+        self.xdg_surface.ack_configure(serial);
+        unanswered.len()
     }
 
     /// Draw this size, whatever the window was configured to have.

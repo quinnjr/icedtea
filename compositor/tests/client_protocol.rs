@@ -6005,7 +6005,8 @@ fn constraint_lock_freezes_model_pointer() {
 /// terminal snapping to its cell grid, a client honouring its own minimum)
 /// gets a frame that follows what it drew, keeping its top-left corner: the
 /// title bar's buttons end where the content ends, and a bigger window is not
-/// left overrunning a frame it outgrew.
+/// left overrunning a frame it outgrew. The client is not told of what it has just drawn.
+// Mutation check: tell it.
 #[test]
 fn the_window_frame_follows_the_size_the_client_commits() {
     let comp = Compositor::spawn();
@@ -6030,8 +6031,6 @@ fn the_window_frame_follows_the_size_the_client_commits() {
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while geometry() != want && std::time::Instant::now() < deadline {
-            // Round-trips the client meanwhile, so the compositor's reply
-            // configure is acked as it would be by a real client.
             let _ = client.wait_until_timeout(std::time::Duration::from_millis(20), |_| false);
         }
         assert_eq!(
@@ -6041,14 +6040,9 @@ fn the_window_frame_follows_the_size_the_client_commits() {
             w + dw,
             h + dh
         );
-        // The reframe is told to the client as a configure of the size it
-        // drew; a real client acks it before its next commit, which is what
-        // lets that commit be adopted in turn.
-        assert!(
-            client.wait_until(|c| c.configure_count() > seen),
-            "the reframe reaches the client as a configure"
-        );
-        assert_eq!(client.last_configure(), Some((w + dw, h + dh)));
+        comp.settle();
+        client.pump();
+        assert_eq!(client.configure_count(), seen, "it is told what it drew");
     }
 }
 

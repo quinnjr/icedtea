@@ -3879,6 +3879,11 @@ impl State {
     /// `forget_window` calls `sync_focus_change(None)` explicitly for exactly
     /// that reason.
     pub fn sync_window_to_scene(&mut self, id: WindowId) {
+        self.sync_window(id, true);
+    }
+
+    /// [`Self::sync_window_to_scene`], and whether its client is `told` of it.
+    fn sync_window(&mut self, id: WindowId, told: bool) {
         self.end_stale_grab();
         // While the session is locked, the crate already refuses normal
         // toplevel focus and routes input to lock surfaces only (see
@@ -3887,7 +3892,9 @@ impl State {
         // is told of its size, though: what it draws next would be taken for
         // its answer, and the window have the size that it had before.
         if self.session_locked {
-            self.tell_size(id);
+            if told {
+                self.tell_size(id);
+            }
             return;
         }
         if !self.wayland.is_backed(id) {
@@ -3964,15 +3971,13 @@ impl State {
                 self.sync_hidden_bars();
             }
         }
-        let told = self.told_frame(id, geo);
-        self.wayland.configure(
-            id,
-            crate::decoration::content_rect(told, ssd),
-            focused && visible,
-            maximized,
-            fullscreen,
-            tiled,
-        );
+        if told {
+            let frame = self.told_frame(id, geo);
+            let content = crate::decoration::content_rect(frame, ssd);
+            let activated = focused && visible;
+            self.wayland
+                .configure(id, content, activated, maximized, fullscreen, tiled);
+        }
 
         // Keyboard focus is the other half of "focus reached the client".
         self.sync_seat_focus();
@@ -3997,12 +4002,12 @@ impl State {
     }
 
     /// What the client of window `id`, which is at `frame`, is about to be told of that: that it is
-    /// so, unless it has just drawn for another scale. See [`OwnSize`].
+    /// so, unless it has yet to answer what it was told after it drew for another scale.
     fn told_frame(&mut self, id: WindowId, frame: Rectangle) -> Rectangle {
         let Some(own) = self.own_sizes.get_mut(&id) else {
             return frame;
         };
-        let (width, height) = own.take_due().unwrap_or((frame.width, frame.height));
+        let (width, height) = own.to_tell((frame.width, frame.height));
         own.tell((width, height), Instant::now());
         Rectangle {
             width,
@@ -4013,10 +4018,10 @@ impl State {
 
     /// The client of window `id` has drawn it with `buffer` pixels for a surface of this `size`.
     /// If that is for another scale than before, as it was told of another one, it did not choose the
-    /// size that it has now.
-    fn note_drawn_scale(&mut self, id: WindowId, buffer: (f64, f64), size: (i32, i32)) {
+    /// size that it has now. Returns whether that is so.
+    fn note_drawn_scale(&mut self, id: WindowId, buffer: (f64, f64), size: (i32, i32)) -> bool {
         if self.resize.window_id() == Some(id) || size.0 <= 0 || size.1 <= 0 {
-            return;
+            return false;
         }
         // The size is whole pixels, and so is the buffer.
         let is_for = |scale: f64| {
@@ -4026,17 +4031,17 @@ impl State {
         };
         let was = self.drawn_scales.get(&id).copied();
         if was.is_some_and(|(drawn, _)| is_for(drawn)) {
-            return;
+            return false;
         }
         // One that knows no fractions draws for the next whole one. And one that shows a film may
         // have a buffer of any size, whatever the scale.
         let scales = self.outputs.values().map(|on| on.scale);
         let mut scales = scales.flat_map(|scale| [scale, scale.ceil()]);
         let Some(scale) = scales.find(|scale| is_for(*scale)) else {
-            return;
+            return false;
         };
         let Some(w) = self.window_manager.get(id) else {
-            return;
+            return false;
         };
         // wlroots tells it the largest one of the outputs that it is on.
         let shown = self.shown_geometry(w);
@@ -4045,19 +4050,41 @@ impl State {
         let told = on.map(|on| on.scale).fold(0.0, f64::max);
         self.drawn_scales.insert(id, (scale, told));
         if was.is_none_or(|(_, before)| before == told) {
-            return;
+            return false;
         }
         if w.maximized || w.fullscreen || self.floating.contains_key(&id) {
-            return;
+            return false;
         }
         let frame = w.geometry;
         let was_on = self.window_outputs.get(&id).copied();
         let Some((_, room)) = self.output_of(frame, was_on) else {
-            return;
+            return false;
         };
         let own = self.own_sizes.entry(id);
         let own = own.or_insert_with(|| OwnSize::new(frame, room));
         own.rescale(Instant::now());
+        true
+    }
+
+    /// The client of window `id` has drawn it, with `buffer` pixels for a surface of this `size`. If
+    /// that was for another scale it is told once more what it was given.
+    fn note_drawing(
+        &mut self,
+        id: WindowId,
+        buffer: (f64, f64),
+        size: (i32, i32),
+        drawn: wlr::Box2D,
+    ) {
+        let is_rescaled = self.note_drawn_scale(id, buffer, size);
+        self.adopt_drawn_size(id, drawn);
+        let Some(w) = self.window_manager.get(id).filter(|_| is_rescaled) else {
+            return;
+        };
+        let size = (w.geometry.width, w.geometry.height);
+        let own = self.own_sizes.get_mut(&id);
+        if own.is_some_and(|own| own.ask_again(size)) {
+            self.tell_size(id);
+        }
     }
 
     /// The client of window `id` has it be of this `size`. That is the window's own then, unless
@@ -8533,14 +8560,8 @@ impl State {
             ssd,
         );
         let was = w.geometry;
-        let size = (frame.width, frame.height);
-        self.note_client_size(window_id, size, true);
-        let own = self.own_sizes.get_mut(&window_id);
-        let is_due = own.is_some_and(|own| own.is_due(size));
+        self.note_client_size(window_id, (frame.width, frame.height), true);
         if (drawn.width, drawn.height) == (content.width, content.height) {
-            if is_due {
-                self.sync_window_to_scene(window_id);
-            }
             return;
         }
         // Not once something else has placed it.
@@ -8567,7 +8588,8 @@ impl State {
         if self.drag.window_id() == Some(window_id) {
             self.held = self.held_as_it_is(window_id);
         }
-        self.sync_window_to_scene(window_id);
+        // It knows what it has drawn.
+        self.sync_window(window_id, false);
         self.emit_pending();
     }
 
@@ -10148,6 +10170,7 @@ impl wlr::ToplevelHandler for State {
             self.open_again(window_id);
             let was = self.window_manager.get(window_id).map(|w| w.geometry);
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
+            self.tell_size(window_id);
             let is = self.window_manager.get(window_id).map(|w| w.geometry);
             // One that is no larger stays where the user has put it.
             if let (Some(was), Some(is)) = (was, is)
@@ -10186,6 +10209,7 @@ impl wlr::ToplevelHandler for State {
         if let Some(window_id) = window {
             self.note_size_limits(window_id, toplevel.state());
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
+            self.tell_size(window_id);
             self.fit_on_output(window_id, self.usable_geo_for_pointer());
         }
     }
@@ -10335,8 +10359,8 @@ impl wlr::ToplevelHandler for State {
         }
         let buffer = surface.buffer_source_box();
         let buffer = (buffer.width, buffer.height);
-        self.note_drawn_scale(window_id, buffer, surface.current_size());
-        self.adopt_drawn_size(window_id, toplevel.window_geometry());
+        let drawn = toplevel.window_geometry();
+        self.note_drawing(window_id, buffer, surface.current_size(), drawn);
     }
 
     /// Locked-session gate, for the same reason as `Self::request_move`.
@@ -17499,8 +17523,8 @@ mod tests {
         let draw = |state: &mut State, scale: f64, (width, height): (i32, i32)| {
             let (w, h) = (width, height - crate::decoration::TITLE_BAR_HEIGHT);
             let pixels = |size: i32| (f64::from(size) * scale).round();
-            state.note_drawn_scale(id, (pixels(w), pixels(h)), (w, h));
-            state.adopt_drawn_size(id, drawn(width, height));
+            let buffer = (pixels(w), pixels(h));
+            state.note_drawing(id, buffer, (w, h), drawn(width, height));
         };
         let told = |state: &State| state.own_sizes[&id].told();
         draw(&mut state, 1.0, (600, 700));
@@ -17509,7 +17533,10 @@ mod tests {
         for (scale, size) in [(1.75, (597, 690)), (1.0, (590, 680))] {
             draw(&mut state, scale, size);
             assert_eq!(told(&state), (600, 700), "{scale}");
-            // It is told so once.
+            // It is told so with all else until it has answered.
+            state.sync_window_to_scene(id);
+            assert_eq!(told(&state), (600, 700), "{scale}");
+            draw(&mut state, scale, size);
             state.sync_window_to_scene(id);
             assert_eq!(told(&state), size, "{scale}");
             assert_eq!(frame_of(&state, id), (100, 50, size.0, size.1));
@@ -17538,7 +17565,14 @@ mod tests {
         state.outputs.get_mut(&0).unwrap().scale = 1.0;
         draw(&mut state, 1.0, (600, 690));
         assert_eq!(told(&state), (600, 700));
-        state.sync_window_to_scene(id);
+        // Not if the window has another size by then.
+        state.snap(id, SnapZone::Left).unwrap();
+        let zone = frame_of(&state, id);
+        assert_eq!(told(&state), (zone.2, zone.3));
+        state.snap_restore(id).unwrap();
+        takes(&mut state, 200);
+        assert_eq!(told(&state), (600, 600));
+        takes(&mut state, 0);
         state.outputs.get_mut(&0).unwrap().scale = 1.5;
         draw(&mut state, 1.5, (600, 700));
         draw(&mut state, 1.5, (600, 680));
