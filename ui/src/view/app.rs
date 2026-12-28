@@ -2006,6 +2006,7 @@ fn close_popup<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, key: PopupKey) {
             rt.keyboard_target = SurfaceTarget::Window;
             rt.focus.set_away(true);
         }
+        rt.focus.note_closed(false);
         rt.popups.truncate(index);
         crate::icons::heap::closed();
     }
@@ -2063,6 +2064,8 @@ fn dismiss_popup_on_escape<Msg: Clone + 'static>(
         return None;
     }
     close_popup(rt, popup);
+    // It has not heard of the key.
+    rt.focus.note_closed(true);
     Some(popup)
 }
 
@@ -3333,7 +3336,10 @@ fn drain<M: 'static, Msg: Clone + 'static>(
             Cmd::Focus(node) => rt
                 .focus
                 .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
-            Cmd::FocusId(id) => focus = Some(id),
+            Cmd::FocusId(id) => focus = Some((id, None)),
+            // What the user does goes before what comes by itself.
+            Cmd::FocusBack { id, from } if focus.is_none() => focus = Some((id, Some(from))),
+            Cmd::FocusBack { .. } => {}
             Cmd::Quit | Cmd::CloseWindow => rt.quit = true,
             // Outside `update`, after every queued message has been folded
             // (M5-D3). Not window-bound, so it is never returned to `run`.
@@ -3369,14 +3375,26 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         close_disabled_layers(rt, fonts, icons, clipboard, clock);
     }
     // It may name what only the new view has.
-    if let Some(id) = focus {
+    if let Some((id, back)) = focus {
         // The popup on top first: it is what the user is looking at.
         let popups = rt.popups.iter().rev().map(|popup| &popup.root);
-        let node = popups
-            .chain([&rt.root])
-            .flat_map(Node::descendants)
-            .find(|node| node.id().is_some_and(|have| have.as_str() == id));
-        match node {
+        let roots: Vec<&Node> = popups.chain([&rt.root]).collect();
+        let find = |id: &str| {
+            let mut nodes = roots.iter().flat_map(|root| root.descendants());
+            nodes.find(|node| node.id().is_some_and(|have| have.as_str() == id))
+        };
+        let is_elsewhere = back.as_ref().is_some_and(|from| {
+            let from = from.as_deref().and_then(find);
+            let is_from = |node: &Node| {
+                let mut from = from.iter();
+                from.any(|from| from.ptr_eq(node) || from.is_ancestor_of(node))
+            };
+            let focus = rt.focus.focus();
+            focus.is_some_and(|node| roots[0].is_ancestor_of(&node) && !is_from(&node))
+        });
+        match find(&id) {
+            _ if is_elsewhere => {}
+            None if back.is_some() => {}
             Some(node) => rt
                 .focus
                 .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
@@ -4845,6 +4863,85 @@ mod tests {
         assert!(rt.cmds.is_empty());
     }
 
+    /// What comes by itself takes the focus only from where it may, or if nothing has it.
+    // Mutation checks: take it from everywhere, or from nowhere; let it go before what the user
+    // does; go by the widget alone and not by what is in it.
+    #[test]
+    fn the_focus_goes_back_unless_the_user_has_it_elsewhere() {
+        type Back = Vec<Cmd<Asked>>;
+        #[derive(Clone)]
+        struct Asked(Rc<dyn Fn() -> Back>);
+        fn update(_model: &mut (), msg: Asked) -> Cmd<Asked> {
+            Cmd::Batch((msg.0)())
+        }
+        fn view(_model: &()) -> crate::view::View<Asked> {
+            let named = |id: &str| widget::<Asked>(Kind::Button).key(id.to_string()).id(id);
+            let row = widget::<Asked>(Kind::Box).key("row").id("row");
+            let all = [named("field"), named("other"), row.child(named("in_row"))];
+            widget::<Asked>(Kind::Box).key("root").children(all)
+        }
+        fn back(id: &str, from: Option<&str>) -> Cmd<Asked> {
+            Cmd::FocusBack {
+                id: id.into(),
+                from: from.map(Into::into),
+            }
+        }
+
+        let mut app = App::new((), update, view);
+        let mut sheet = Rc::new(CompiledSheet::compile("box { color: #000; }"));
+        let mut fonts = crate::text::FontDatabase::probe_only();
+        let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
+        let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
+        let mut clipboard = crate::window::selection::Clipboard::offscreen();
+        let mut rt = runtime(Node::new("window"), Vec::new());
+        let mut run = |has: Option<&str>, asked: Rc<dyn Fn() -> Back>| {
+            let find = |root: &Node, id: &str| {
+                let mut nodes = root.descendants();
+                nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id))
+            };
+            for asked in [Rc::new(Vec::new) as Rc<dyn Fn() -> Back>, asked] {
+                let node = has.and_then(|id| find(&rt.root, id));
+                rt.focus.set_focus(node.as_ref(), FocusCause::Keyboard);
+                rt.queue.push_back(Asked(asked));
+                drain(
+                    &mut app,
+                    &mut rt,
+                    &mut sheet,
+                    &mut fonts,
+                    &mut icons,
+                    &mut clipboard,
+                    &clock,
+                    Duration::ZERO,
+                );
+            }
+            let focus = rt.focus.focus();
+            focus.and_then(|node| node.id().map(|id| id.as_str().to_string()))
+        };
+        let field = Some("field".to_string());
+        assert_eq!(run(None, Rc::new(|| vec![back("field", None)])), field);
+        let has = |id: &str| Some(id.to_string());
+        let asked: Rc<dyn Fn() -> Back> = Rc::new(|| vec![back("field", None)]);
+        assert_eq!(run(Some("other"), asked), has("other"));
+        for from in ["in_row", "row"] {
+            let asked = Rc::new(move || vec![back("field", Some(from))]);
+            assert_eq!(run(Some("in_row"), asked), field, "{from}");
+        }
+        let asked = Rc::new(|| vec![back("field", Some("row"))]);
+        assert_eq!(run(Some("other"), asked), has("other"));
+        let asked = Rc::new(|| vec![back("nothing", None)]);
+        assert_eq!(run(None, asked), None);
+        for is_first in [true, false] {
+            let asked = Rc::new(move || {
+                let mut both = vec![back("field", None), Cmd::FocusId("other".into())];
+                if !is_first {
+                    both.reverse();
+                }
+                both
+            });
+            assert_eq!(run(None, asked), has("other"), "{is_first}");
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq)]
     enum Count {
         Inc,
@@ -6083,6 +6180,58 @@ mod tests {
         assert!(run(&[inside, Down, title, Up]).is_empty());
         assert!(run(&[title, Down, inside, Up]).is_empty());
         assert_eq!(run(&[title, Down, inside, title, Up]), ["title"]);
+    }
+
+    /// Escape on a popup gives the ring to whatever has the focus after it, though the key that
+    /// opened it had hidden that.
+    // Mutation check: leave the ring as it was.
+    #[test]
+    fn escape_on_a_popup_leaves_a_ring() {
+        let mut rt = runtime::<()>(Node::new("window"), Vec::new());
+        rt.popups = vec![PopupSurface::<()> {
+            key: PopupKey(1),
+            root: Node::new("popover"),
+            instances: Vec::new(),
+            styles: StyleMap::new(),
+            anims: Animations::new(),
+            containers: HashMap::new(),
+            layout: LayoutTree::new(),
+            origin: (0.0, 0.0),
+            size: (1, 1),
+            view: Rc::new(|| crate::view::builders::label("")),
+            touched: false,
+            shown: Shown::default(),
+        }];
+        rt.keyboard_target = SurfaceTarget::Popup(PopupKey(1));
+        rt.focus.set_focus(None, FocusCause::Pointer);
+        assert!(!rt.focus.focus_visible());
+        let keysym = xkbcommon::xkb::Keysym::Escape;
+        let none = crate::window::keyboard::Mods::empty();
+        let key = crate::window::keyboard::KeyEvent {
+            keysym,
+            base: keysym,
+            keycode: 1,
+            utf8: None,
+            mods: none,
+            consumed: none,
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        };
+        let escape = InputEvent::Key(key.clone());
+        assert_eq!(dismiss_popup_on_escape(&mut rt, &escape), Some(PopupKey(1)));
+        assert!(!rt.focus.focus_visible(), "no surface has the keyboard");
+        rt.focus.set_away(false);
+        assert!(rt.focus.focus_visible());
+        // The window hears of the key too, and of its release.
+        for pressed in [true, false] {
+            rt.focus.note_key(&crate::window::keyboard::KeyEvent {
+                pressed,
+                ..key.clone()
+            });
+            assert!(rt.focus.focus_visible(), "{pressed}");
+        }
     }
 
     /// A popup that closes under the pointer takes the pointer with it, also

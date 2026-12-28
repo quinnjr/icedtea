@@ -155,6 +155,8 @@ pub struct FocusRing {
     default: Option<Node>,
     /// The focus as it was when the current key went down, if one is down.
     key_focus: Option<Option<Node>>,
+    /// The key that is down has closed a popup.
+    has_closed: bool,
 }
 
 impl Default for FocusRing {
@@ -167,6 +169,7 @@ impl Default for FocusRing {
             is_away: false,
             default: None,
             key_focus: None,
+            has_closed: false,
         }
     }
 }
@@ -225,11 +228,16 @@ impl FocusRing {
         }
         if ev.pressed {
             self.key_focus = Some(self.focus.clone());
+            // The Escape that closed one may come here after that.
+            self.has_closed &= ev.keysym == xkb::Keysym::Escape;
             return;
         }
         let Some(remembered) = self.key_focus.take() else {
             return;
         };
+        if std::mem::take(&mut self.has_closed) {
+            return;
+        }
         let moved = match (&remembered, &self.focus) {
             (None, None) => false,
             (Some(a), Some(b)) => !a.ptr_eq(b),
@@ -262,6 +270,16 @@ impl FocusRing {
         self.key_focus = Some(None);
         self.focus_visible = true;
         self.apply_visible();
+    }
+
+    /// A popup closed, after which what had the focus before may have it. If that comes of a key,
+    /// that is of one that is down, the user goes on with the keys and looks for where they are.
+    pub fn note_closed(&mut self, by_key: bool) {
+        if self.key_focus.is_some() || by_key {
+            self.has_closed = true;
+            self.focus_visible = true;
+            self.apply_visible();
+        }
     }
 
     pub fn set_default(&mut self, node: Option<&Node>) {
@@ -894,6 +912,47 @@ mod tests {
         ring.set_focus(None, FocusCause::Programmatic);
         assert!(!second.states().contains(PseudoStates::FOCUS));
         assert!(!grid.container.states().contains(PseudoStates::FOCUS_WITHIN));
+    }
+
+    /// Enter on an icon hides the ring, as it moves nothing. When the popup that it opened is
+    /// closed by a key the user looks for where they are, and not when a click closes it.
+    // Mutation check: go by neither.
+    #[test]
+    fn the_ring_is_there_after_a_key_has_closed_a_popup() {
+        for by_key in [true, false] {
+            let mut ring = <FocusRing as Default>::default();
+            ring.set_focus(Some(&Node::new("button")), FocusCause::Keyboard);
+            for pressed in [true, false] {
+                ring.note_key(&key(
+                    xkb::Keysym::Return,
+                    Mods::empty(),
+                    Mods::empty(),
+                    pressed,
+                ));
+            }
+            assert!(!ring.focus_visible());
+            if by_key {
+                ring.note_key(&key(
+                    xkb::Keysym::Escape,
+                    Mods::empty(),
+                    Mods::empty(),
+                    true,
+                ));
+            }
+            // Nothing has the focus for a moment.
+            ring.set_focus(None, FocusCause::Programmatic);
+            ring.note_closed(false);
+            assert_eq!(ring.focus_visible(), by_key);
+            if by_key {
+                ring.note_key(&key(
+                    xkb::Keysym::Escape,
+                    Mods::empty(),
+                    Mods::empty(),
+                    false,
+                ));
+                assert!(ring.focus_visible());
+            }
+        }
     }
 
     #[test]
