@@ -123,6 +123,17 @@ impl Rect {
         )
     }
 
+    /// The smallest box that both are in, of which one can be empty.
+    #[must_use]
+    pub fn united(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let (right, bottom) = (
+            self.right().max(other.right()),
+            self.bottom().max(other.bottom()),
+        );
+        Self::new(x, y, right - x, bottom - y)
+    }
+
     /// Whether `self` and `other` share any area -- `GtkFlowBox`'s
     /// rubberband selection test, an edge or corner touch does not count.
     #[must_use]
@@ -1125,13 +1136,12 @@ impl LayoutTree {
         self.write_taffy_style(id);
     }
 
-    /// Let go of the styles, each of which is given anew before the next layout. While the nodes
+    /// Let go of the style of `node`, which is given anew before the next layout. While the nodes
     /// are restyled there would be all the old ones besides the new ones.
-    pub(crate) fn drop_styles(&mut self) {
-        for &id in self.ids.values() {
-            if let Some(ctx) = self.tree.get_node_context_mut(id) {
-                ctx.style = Rc::clone(&self.initial);
-            }
+    pub(crate) fn drop_style(&mut self, node: &Node) {
+        let id = self.ids.get(&node.opaque());
+        if let Some(ctx) = id.and_then(|id| self.tree.get_node_context_mut(*id)) {
+            ctx.style = Rc::clone(&self.initial);
         }
     }
 
@@ -1265,6 +1275,13 @@ impl LayoutTree {
     /// row of buttons (the taskbar) or any other fixed content must do.
     pub fn set_root_width_capped(&mut self, on: bool) {
         self.root_width_capped = on;
+    }
+
+    /// An empty tree that lays out as this one does.
+    pub(crate) fn fresh(&self) -> Self {
+        let mut fresh = Self::new();
+        fresh.set_root_width_capped(self.root_width_capped);
+        fresh
     }
 
     /// The width cap [`LayoutTree::set_root_width_capped`] puts on the
@@ -1822,6 +1839,8 @@ impl LayoutTree {
         available: taffy::Size<taffy::AvailableSpace>,
         measure: &mut dyn Measure,
     ) -> Result<(), LayoutError> {
+        #[cfg(test)]
+        LAYOUTS.with(|n| n.set(n.get() + 1));
         let root_id = *self.ids.get(&root.opaque()).ok_or(LayoutError::Unsynced)?;
         // `taffy`'s own dirty tracking only fires from `set_style`: a leaf's
         // measured content can change (a new label, a new `Measure` impl)
@@ -1933,6 +1952,12 @@ impl LayoutTree {
             padding,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a tree has been laid out.
+    pub(crate) static LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

@@ -113,6 +113,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinnerC {
         self.spinning.then_some(Duration::ZERO)
     }
 
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
+    }
+
     fn on_event(&mut self, _ev: &Event, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         Vec::new()
     }

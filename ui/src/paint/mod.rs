@@ -80,13 +80,7 @@ impl PaintCx<'_> {
     /// the DPI and an explicit percentage basis matter.
     #[must_use]
     pub fn base_length_ctx(&self) -> LengthCtx {
-        LengthCtx {
-            font_size_px: self.env.root_font_size,
-            root_font_size_px: self.env.root_font_size,
-            ex_ratio: 0.5,
-            dpi: self.env.dpi,
-            percent_basis: None,
-        }
+        self.env.base_length_ctx()
     }
 }
 
@@ -125,6 +119,8 @@ pub struct ImageCache {
     /// the only thing a sheet with no path of its own can mean.
     base_dir: PathBuf,
     entries: HashMap<(PathBuf, String), CacheEntry>,
+    /// How many have come that were missed first.
+    late: u64,
 }
 
 impl Default for ImageCache {
@@ -140,6 +136,7 @@ impl ImageCache {
         Self {
             base_dir: PathBuf::new(),
             entries: HashMap::new(),
+            late: 0,
         }
     }
 
@@ -176,15 +173,24 @@ impl ImageCache {
         self.resolve(url)
     }
 
-    /// Forget every recorded miss, as [`IMAGE_MISS_COOLDOWN`] passing does.
+    /// Have every recorded miss be as old as [`IMAGE_MISS_COOLDOWN`].
     ///
     /// Test-only: the cooldown is measured against a real `Instant`, and a
     /// test that slept through five seconds to prove a miss expires would be
     /// five seconds of nothing.
     #[cfg(test)]
-    fn expire_misses_for_test(&mut self) {
-        self.entries
-            .retain(|_, entry| matches!(entry, CacheEntry::Decoded(_)));
+    pub(crate) fn expire_misses_for_test(&mut self) {
+        for entry in self.entries.values_mut() {
+            if let CacheEntry::Missed(at) = entry {
+                *at -= IMAGE_MISS_COOLDOWN;
+            }
+        }
+    }
+
+    /// How many have come that were not there when they were asked for first. A surface that was
+    /// painted when there were fewer may be without one.
+    pub(crate) fn late(&self) -> u64 {
+        self.late
     }
 
     /// The decoded image for `url`, decoding it on first use.
@@ -197,12 +203,16 @@ impl ImageCache {
             None => true,
         };
         if retry {
+            let was_missed = self.entries.contains_key(&key);
             let path = self.resolve(url);
             let decoded = std::fs::read(&path).ok().and_then(|bytes| {
                 crate::icons::decode::decode(&bytes, crate::icons::decode::Bounds::CHOSEN)
             });
             let entry = match decoded {
-                Some(image) => CacheEntry::Decoded(image),
+                Some(image) => {
+                    self.late += u64::from(was_missed);
+                    CacheEntry::Decoded(image)
+                }
                 None => {
                     tracing::debug!(
                         url,
@@ -397,7 +407,7 @@ pub fn paint_node_with_children<'cx>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{ImageCache, PaintCx, paint_node};
     use crate::css::cascade::CompiledSheet;
     use crate::css::computed::{ComputedStyle, ResolveEnv};
@@ -584,6 +594,22 @@ mod tests {
         );
     }
 
+    /// The picture that was painted without one is to be painted again, but not for each new one.
+    // Mutation check: never say so, or say so for the first time that one is asked for.
+    #[test]
+    fn an_image_that_was_missed_is_told_of_once_it_has_come() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("there.png"), RED_3X3_PNG).expect("write");
+        let mut cache = ImageCache::new();
+        cache.set_base_dir(dir.path());
+        assert!(cache.get("there.png").is_some() && cache.get("late.png").is_none());
+        assert_eq!(cache.late(), 0);
+        std::fs::write(dir.path().join("late.png"), RED_3X3_PNG).expect("write");
+        cache.expire_misses_for_test();
+        assert!(cache.get("late.png").is_some() && cache.get("late.png").is_some());
+        assert_eq!(cache.late(), 1);
+    }
+
     #[test]
     fn two_base_directories_do_not_share_a_relative_urls_pixels() {
         // The key is `(base directory, url)`: one `ImageCache` outlives a
@@ -605,7 +631,7 @@ mod tests {
     }
 
     /// A 3x3 opaque-red PNG, as in `paint::border`'s tests.
-    const RED_3X3_PNG: &[u8] = &[
+    pub(crate) const RED_3X3_PNG: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x08, 0x06, 0x00, 0x00, 0x00, 0x56,
         0x28, 0xb5, 0xbf, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
