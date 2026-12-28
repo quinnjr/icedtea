@@ -408,6 +408,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
         Some((7.0 * DAY_CELL, height))
     }
 
+    fn ink(&self, _content: crate::layout::Rect) -> crate::layout::Rect {
+        crate::view::controller::ANYWHERE
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,

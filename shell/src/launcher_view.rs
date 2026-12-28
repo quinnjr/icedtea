@@ -56,7 +56,7 @@ use crate::launcher::{
     power_timeout_message, power_waiting_message, rank_results,
     run_power_command as core_run_power_command,
 };
-use crate::panel::{LauncherCtl, clamp_label};
+use crate::panel::{LauncherCtl, LauncherStage, clamp_label};
 
 /// The launcher panel's size: a Win10-Start-shaped menu. Fixed so the
 /// layer surface never resizes under the compositor mid-session.
@@ -3297,6 +3297,7 @@ pub fn supervise(
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: String,
     icons: IconWorker,
+    stage: Arc<LauncherStage>,
 ) {
     // The bar's pinned prefix tracks the launcher live, not just at login.
     let pins_tx = panel_tx.clone();
@@ -3311,6 +3312,7 @@ pub fn supervise(
         power: PowerLine::default(),
         folders: FolderReader::new(Places::from_env()),
         opener: Opener::default(),
+        stage,
     };
     // A reopen that arrives while the old menu is still tearing down (an
     // `Open` during shutdown) cannot spawn yet — the slot is held — so the
@@ -3377,6 +3379,8 @@ struct Shared {
     power: PowerLine,
     folders: FolderReader,
     opener: Opener,
+    /// What the bar goes by as well.
+    stage: Arc<LauncherStage>,
 }
 
 /// Spawn one launcher surface into `running`: the `supervise` loop's spawn
@@ -3498,6 +3502,7 @@ fn run_surface(
         power,
         folders,
         opener,
+        stage,
     } = shared;
     let notify = {
         let panel_tx = panel_tx.clone();
@@ -3541,7 +3546,9 @@ fn run_surface(
         crate::style::sheet_in(&crate::style::look(), crate::style::For::Panel),
         icedtea_ui::text::FontDatabase::new(),
     ) {
-        Ok(window) => {
+        Ok(mut window) => {
+            let stage = Arc::clone(stage);
+            window.show_if(move || stage.enter(number));
             // Only the panel takes input, and the shadow's room around it is
             // see-through: the root's `.launcher-surface` drops the theme's
             // window background (`style.css`).
@@ -3574,6 +3581,7 @@ fn run_surface(
     opener.menu_opened(inbox.sender());
     let _listening = crate::style::on_change(move || drop(look_tx.send(LauncherMsg::LookChanged)));
     let mut on_frame = menu_frame_hook(menu_open, menu_pending, menu_boxes, frame_tx);
+    let commits = window.commits();
     let mut is_shown = false;
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_sheet_from(crate::style::following(crate::style::For::Panel))
@@ -3592,7 +3600,9 @@ fn run_surface(
         // handler's point is node-local); this hook does, then asks `update`
         // to open the popup.
         .on_frame(move |window| {
-            if !std::mem::replace(&mut is_shown, true) {
+            let has_come = || commits.load(std::sync::atomic::Ordering::Relaxed) > 0;
+            if !is_shown && has_come() {
+                is_shown = true;
                 let _ = panel_tx.send(crate::panel::Msg::LauncherShown(number));
             }
             on_frame(window);
@@ -6990,8 +7000,15 @@ mod tests {
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
         let (tx, rx) = crossbeam_channel::unbounded();
-        let handle =
-            std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
+        let handle = std::thread::spawn(move || {
+            supervise(
+                rx,
+                panel_tx,
+                "bottom".to_string(),
+                no_icons(),
+                Arc::default(),
+            )
+        });
         drop(tx);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !handle.is_finished() && Instant::now() < deadline {
@@ -7022,7 +7039,15 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let supervisor = std::thread::Builder::new()
             .name(NAME.to_string())
-            .spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()))
+            .spawn(move || {
+                supervise(
+                    rx,
+                    panel_tx,
+                    "bottom".to_string(),
+                    no_icons(),
+                    Arc::default(),
+                )
+            })
             .expect("a thread");
         std::thread::sleep(Duration::from_millis(300));
         let before = sleeps();
@@ -7041,8 +7066,15 @@ mod tests {
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
         let (tx, rx) = crossbeam_channel::unbounded();
-        let handle =
-            std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
+        let handle = std::thread::spawn(move || {
+            supervise(
+                rx,
+                panel_tx,
+                "bottom".to_string(),
+                no_icons(),
+                Arc::default(),
+            )
+        });
         tx.send(LauncherCtl::Close).expect("control channel");
         std::thread::sleep(Duration::from_millis(200));
         assert!(

@@ -50,7 +50,7 @@ fn the_bar_looks_its_pins_up_as_a_menu_opens_and_closes() {
             IconTheme::with_name_and_roots("none", Vec::new()),
         )
     });
-    std::thread::spawn(move || supervise(asked, bar, "top".to_string(), icons));
+    std::thread::spawn(move || supervise(asked, bar, "top".to_string(), icons, Arc::default()));
     // How often it looks until it has, and then for a while, and whether a menu has closed.
     let looks = || {
         let (mut looks, mut has_closed) = (0, false);

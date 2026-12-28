@@ -52,6 +52,7 @@ use crate::anim::{AnimationState, Clock, MonotonicClock};
 use crate::css::cascade::CompiledSheet;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::{Node, PseudoStates};
+use crate::damage::Damage;
 use crate::shm::{BufferPool, BufferSlot};
 use crate::text::FontDatabase;
 use keyboard::{KeyEvent, Keymap};
@@ -568,12 +569,21 @@ impl Surface {
     pub(crate) fn commit_buffer(
         &mut self,
         skia: &mut skia_rs_safe::canvas::Surface,
+        damage: &Damage,
         buffers: &mut BufferPool,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<WindowState>,
     ) -> Result<bool, SurfaceError> {
         let target = self.target();
-        commit_buffer_to(self.wl_surface(), target, skia, buffers, shm, qh)
+        commit_buffer_to(self.wl_surface(), target, skia, damage, buffers, shm, qh)
+    }
+}
+
+/// Tell the compositor what of a buffer of `size` px is another than in the one before. The rest
+/// it may take from that.
+fn damage_buffer(surface: &wl_surface::WlSurface, damage: &Damage, size: (i32, i32)) {
+    for part in damage.parts(size) {
+        surface.damage_buffer(part.left, part.top, part.width(), part.height());
     }
 }
 
@@ -594,6 +604,7 @@ pub(crate) fn commit_buffer_to(
     wl_surface: &wl_surface::WlSurface,
     target: SurfaceTarget,
     skia: &mut skia_rs_safe::canvas::Surface,
+    damage: &Damage,
     buffers: &mut BufferPool,
     shm: &wl_shm::WlShm,
     qh: &QueueHandle<WindowState>,
@@ -605,10 +616,11 @@ pub(crate) fn commit_buffer_to(
         tracing::debug!("every shm buffer is still held; deferring this frame");
         return Ok(false);
     };
-    let (width, height) = buffers.size();
-    buffers.upload(index, skia).map_err(SurfaceError::Shm)?;
+    buffers
+        .upload_damage(index, skia, damage)
+        .map_err(SurfaceError::Shm)?;
     wl_surface.attach(Some(buffers.wl_buffer(index)), 0, 0);
-    wl_surface.damage_buffer(0, 0, width, height);
+    damage_buffer(wl_surface, damage, buffers.size());
     // The frame request is double-buffered like the attach, so it is only
     // sent on the path that actually commits: a deferred frame (above) must
     // not leave a request queued that the *next* commit would then apply
@@ -1346,6 +1358,8 @@ pub struct Window {
     repaint_due: bool,
     /// See [`Window::commits`].
     commits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// See [`Window::show_if`]. Gone once it is on screen.
+    may_show: Option<Box<dyn FnMut() -> bool>>,
     /// Open popups, innermost (most recently opened) last -- the order
     /// `close_popup` must tear down in, and the order a nested `get_popup`
     /// picks its parent from.
@@ -1575,6 +1589,7 @@ impl Window {
             dirty: true,
             repaint_due: false,
             commits: std::sync::Arc::default(),
+            may_show: None,
             popups: Vec::new(),
             next_popup_key: 1,
             clipboard: None,
@@ -1911,6 +1926,15 @@ impl Window {
         self.surface.scale()
     }
 
+    /// Have [`crate::view::App::run`] ask `may_show` right before the window comes on screen, once
+    /// its first frame is painted. It does not come for as long as that says no.
+    ///
+    /// That is where one that is told to go at the same time can still be kept from it: a message
+    /// is not read before the frame that is under way is done.
+    pub fn show_if(&mut self, may_show: impl FnMut() -> bool + 'static) {
+        self.may_show = Some(Box::new(may_show));
+    }
+
     /// Limit where the main surface takes pointer and touch input to `rects`,
     /// in surface-local pixels; `None` gives it back the whole surface.
     ///
@@ -2164,10 +2188,13 @@ impl Window {
             &mut self.icons,
             &self.texts,
         );
-        if !self
-            .surface
-            .commit_buffer(&mut self.skia, &mut self.buffers, &self.shm, &self.qh)?
-        {
+        if !self.surface.commit_buffer(
+            &mut self.skia,
+            &Damage::All,
+            &mut self.buffers,
+            &self.shm,
+            &self.qh,
+        )? {
             self.state.starved = true;
             return Ok(false);
         }
@@ -2207,6 +2234,25 @@ impl Window {
         &mut self,
         f: impl FnOnce(&mut skia_rs_safe::canvas::Surface),
     ) -> Result<bool, SurfaceError> {
+        self.paint_damage_with(&Damage::All, |surface, _| {
+            surface
+                .canvas()
+                .clear(skia_rs_safe::core::Color::TRANSPARENT);
+            f(surface);
+        })
+    }
+
+    /// [`Self::paint_with`] for a picture that is another than the last only in `damage`. `f` is
+    /// given what it has to paint, which is all of it if the last one is gone, and clears that.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::paint_with`].
+    pub(crate) fn paint_damage_with(
+        &mut self,
+        damage: &Damage,
+        f: impl FnOnce(&mut skia_rs_safe::canvas::Surface, &Damage),
+    ) -> Result<bool, SurfaceError> {
         if self.is_closed() {
             return Err(SurfaceError::Closed);
         }
@@ -2215,7 +2261,8 @@ impl Window {
             return Ok(false);
         }
         self.drain_releases();
-        self.resize_backing()?;
+        let is_new = self.resize_backing()?;
+        let damage = if is_new { &Damage::All } else { damage };
         let Some(index) = self
             .buffers
             .acquire(&self.shm, &self.qh)
@@ -2225,24 +2272,48 @@ impl Window {
             self.state.starved = true;
             return Ok(false);
         };
-        self.skia
-            .canvas()
-            .clear(skia_rs_safe::core::Color::TRANSPARENT);
-        f(&mut self.skia);
-        let (width, height) = self.buffers.size();
+        f(&mut self.skia, damage);
         self.buffers
-            .upload(index, &self.skia)
+            .upload_damage(index, &self.skia, damage)
             .map_err(SurfaceError::Shm)?;
+        if self.may_show.as_mut().is_some_and(|may_show| !may_show()) {
+            self.buffers.release(crate::shm::BufferSlot(index));
+            return Ok(false);
+        }
+        self.may_show = None;
         let wl_surface = self.surface.wl_surface().clone();
         let target = self.surface.target();
         wl_surface.attach(Some(self.buffers.wl_buffer(index)), 0, 0);
-        wl_surface.damage_buffer(0, 0, width, height);
+        damage_buffer(&wl_surface, damage, self.buffers.size());
         wl_surface.frame(&self.qh, target);
         wl_surface.commit();
         self.commits.fetch_add(1, Ordering::Relaxed);
         self.conn.flush().map_err(socket_error)?;
         self.dirty = false;
         Ok(true)
+    }
+
+    /// Whether an icon came that is not painted yet, or is about to.
+    pub(crate) fn has_other_icons(&self) -> bool {
+        let wait = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        let news = self.icon_news.as_ref();
+        news.is_some_and(|(inbox, _)| inbox.is_waiting(wait))
+    }
+
+    /// The picture that was painted last on the window, or on popup `key`, and what is in the
+    /// buffer the compositor has of it, to check them.
+    pub(crate) fn painted(
+        &self,
+        key: Option<PopupKey>,
+    ) -> Option<(&skia_rs_safe::canvas::Surface, std::io::Result<Vec<u8>>)> {
+        let Some(key) = key else {
+            return Some((&self.skia, self.buffers.read_last()));
+        };
+        let popup = self.popups.iter().find(|popup| popup.key == key)?;
+        Some((&popup.skia, popup.buffers.read_last()))
     }
 
     /// Mark `node`'s tree as needing a repaint.
@@ -2326,14 +2397,14 @@ impl Window {
 
     /// Reallocate the buffer pool and the raster surface after a configure
     /// changed the size.
-    fn resize_backing(&mut self) -> Result<(), SurfaceError> {
+    fn resize_backing(&mut self) -> Result<bool, SurfaceError> {
         let (width, height) = self.surface.size();
         let (want_w, want_h) = (
             i32::try_from(width.max(1)).unwrap_or(i32::MAX),
             i32::try_from(height.max(1)).unwrap_or(i32::MAX),
         );
         if self.buffers.size() == (want_w, want_h) {
-            return Ok(());
+            return Ok(false);
         }
         // A fresh pool, not a resized one: the compositor may still hold the
         // old buffers, and a `wl_shm_pool` cannot shrink.
@@ -2341,7 +2412,7 @@ impl Window {
             BufferPool::new(&self.shm, &self.qh, want_w, want_h).map_err(SurfaceError::Shm)?;
         self.skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(want_w, want_h)
             .ok_or(SurfaceError::Render("the raster surface to paint into"))?;
-        Ok(())
+        Ok(true)
     }
 
     /// Open a popup anchored to a node or a rect of this window.
@@ -2647,6 +2718,25 @@ impl Window {
         key: PopupKey,
         f: impl FnOnce(&mut skia_rs_safe::canvas::Surface),
     ) -> Result<bool, SurfaceError> {
+        self.paint_popup_damage_with(key, &Damage::All, |surface, _| {
+            surface
+                .canvas()
+                .clear(skia_rs_safe::core::Color::TRANSPARENT);
+            f(surface);
+        })
+    }
+
+    /// [`Self::paint_damage_with`] for popup `key`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::paint_popup_with`].
+    pub(crate) fn paint_popup_damage_with(
+        &mut self,
+        key: PopupKey,
+        mut damage: &Damage,
+        f: impl FnOnce(&mut skia_rs_safe::canvas::Surface, &Damage),
+    ) -> Result<bool, SurfaceError> {
         self.drain_releases();
         self.fold_popup_configures();
         let configured = self
@@ -2670,16 +2760,16 @@ impl Window {
                 BufferPool::new(&self.shm, &self.qh, w, h).map_err(SurfaceError::Shm)?;
             popup.skia = skia_rs_safe::canvas::Surface::new_raster_n32_premul(w, h)
                 .ok_or(SurfaceError::Render("the popup's raster surface"))?;
+            damage = &Damage::All;
         }
-        popup
-            .skia
-            .canvas()
-            .clear(skia_rs_safe::core::Color::TRANSPARENT);
-        f(&mut popup.skia);
-        if !popup
-            .surface
-            .commit_buffer(&mut popup.skia, &mut popup.buffers, &self.shm, &self.qh)?
-        {
+        f(&mut popup.skia, damage);
+        if !popup.surface.commit_buffer(
+            &mut popup.skia,
+            damage,
+            &mut popup.buffers,
+            &self.shm,
+            &self.qh,
+        )? {
             self.state.starved = true;
             return Ok(false);
         }
@@ -2815,6 +2905,7 @@ impl Window {
             );
             if !popup.surface.commit_buffer(
                 &mut popup.skia,
+                &Damage::All,
                 &mut popup.buffers,
                 &self.shm,
                 &self.qh,
@@ -4436,6 +4527,81 @@ mod tests {
             window.paint_with(|_| {}).expect("paint"),
             "and there is one"
         );
+    }
+
+    // Mutation checks: do not ask; go on asking once it is there; keep the buffers.
+    #[test]
+    fn a_window_does_not_come_before_it_may() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let (_compositor, mut window) = live_window();
+        let commits = window.commits();
+        let commits = || commits.load(std::sync::atomic::Ordering::Relaxed);
+        let (may, asked) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        window.show_if({
+            let (may, asked) = (Rc::clone(&may), Rc::clone(&asked));
+            move || {
+                asked.set(asked.get() + 1);
+                may.get()
+            }
+        });
+        let count = crate::shm::POOL_MAX_BUFFERS + 1;
+        for _ in 0..count {
+            assert!(!window.paint_with(|_| {}).expect("paint"));
+        }
+        assert_eq!((commits(), asked.get()), (0, count));
+        may.set(true);
+        assert!(window.paint_with(|_| {}).expect("paint"));
+        assert!(window.paint_with(|_| {}).expect("paint"));
+        assert_eq!((commits(), asked.get()), (2, count + 1));
+    }
+
+    /// A buffer that comes back is given all that has changed since it was written, and that is
+    /// more than what the paint is for that takes it.
+    // Mutation check: have a buffer lack only what the last frame has changed.
+    #[test]
+    fn a_buffer_coming_back_is_given_what_was_painted_without_it() {
+        use crate::damage::Damage;
+        let (_compositor, mut window) = live_window();
+        let part = |index: usize| {
+            let mut damage = Damage::default();
+            let (x, y) = (index % 8 * 8, index / 8 * 8);
+            damage.add_rect(
+                crate::layout::Rect::new(x as f32, y as f32, 5.0, 5.0),
+                (64, 48),
+            );
+            damage
+        };
+        let paint = |window: &mut super::Window, damage: &Damage, shade: u8| {
+            let fill = |surface: &mut skia_rs_safe::canvas::Surface, damage: &Damage| {
+                let size = (surface.width(), surface.height());
+                for part in damage.parts(size) {
+                    for y in part.top..part.bottom {
+                        surface.pixels_mut()[part.row(y, size.0)].fill(shade);
+                    }
+                }
+            };
+            window.paint_damage_with(damage, fill).expect("paint")
+        };
+        // Without a pump in between no buffer comes back. The first of them has least of it.
+        let mut count = 0;
+        while paint(&mut window, &part(count), 100 + count as u8) {
+            count += 1;
+            assert!(count <= crate::shm::POOL_MAX_BUFFERS, "never held");
+        }
+        assert!(count > 1, "there is only one");
+        let mut owed = part(count);
+        for more in 1..=count {
+            owed.add(&part(count + more));
+            while !paint(&mut window, &owed, 200 + more as u8) {
+                wait_for_repaint_due(&mut window, "one more");
+            }
+            owed = Damage::default();
+            let (picture, buffer) = window.painted(None).expect("it was painted");
+            let mut want = vec![0; picture.pixels().len()];
+            crate::shm::skia_rgba_to_shm_argb(picture.pixels(), &mut want);
+            assert!(buffer.expect("its memory") == want, "at paint {more}");
+        }
     }
 
     // A popup cannot be painted before its first configure, and no event says

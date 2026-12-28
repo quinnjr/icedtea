@@ -279,6 +279,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         })
     }
 
+    /// The nodes say all that the pointer does to it.
+    fn follows_pointer(&self) -> bool {
+        false
+    }
+
     fn on_event(&mut self, _ev: &Event, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         Vec::new()
     }
@@ -316,6 +321,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
             Controller::<Msg>::measure_styled(label, available, style, cx);
         }
         Controller::<Msg>::measure(self, available, cx)
+    }
+
+    fn ink(&self, content: crate::layout::Rect) -> crate::layout::Rect {
+        let label = self.label.as_ref();
+        let label = label.map(|label| Controller::<Msg>::ink(label, content));
+        label.map_or(content, |label| content.united(&label))
     }
 
     fn paint(

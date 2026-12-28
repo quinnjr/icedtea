@@ -792,6 +792,19 @@ pub(crate) fn paint_row(
     drew
 }
 
+/// Where [`paint_row`] draws, as [`Controller::ink`](crate::view::Controller::ink) says.
+pub(crate) fn row_ink(
+    node: &Node,
+    content: crate::layout::Rect,
+    style: &crate::css::computed::ComputedStyle,
+    fonts: &mut crate::text::FontDatabase,
+) -> crate::layout::Rect {
+    let width = shaped_row(node, style, fonts).map_or(0.0, |(_, shaped)| shaped.metrics.width);
+    // The text is somewhere in the box, or past either end of it.
+    let over = (width - content.width).max(0.0);
+    content.outset([0.0, over, 0.0, over])
+}
+
 /// Record which *model* index a pooled row currently displays -- never its
 /// pool slot, which changes on every scroll while the row's identity does
 /// not.
