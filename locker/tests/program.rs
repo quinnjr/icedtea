@@ -78,12 +78,15 @@ fn main() -> ExitCode {
             // SAFETY: the path is a string of C's.
             unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
         }
-        if let [ask, socket, _] = &arguments[..]
+        if let [ask, socket, locker] = &arguments[..]
             && ask == "--ask"
             && let Ok(fault) = std::fs::read_to_string(directory.join(FAULT))
             && let Ok(socket) = socket.parse()
         {
-            be_faulty(&fault, socket, &directory);
+            // One that was killed before this has begun does not end it.
+            if std::os::unix::process::parent_id().to_string() == *locker {
+                be_faulty(&fault, socket, &directory);
+            }
             return ExitCode::SUCCESS;
         }
         return match std::env::var(ROLE).as_deref() {
