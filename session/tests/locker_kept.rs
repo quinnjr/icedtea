@@ -15,6 +15,7 @@ use icedtea_session::flow::LockFlow;
 use icedtea_session::logind::{LogindCall, RecordingLogind};
 use icedtea_session::notice::Trouble;
 use icedtea_session::wm_client::{LockCount, LockScreen, LockState, WmClient};
+use rustix::process::{Pid, Signal, kill_process};
 
 #[path = "support/alone.rs"]
 mod alone;
@@ -193,12 +194,11 @@ impl Session {
     }
 }
 
-fn kill(signal: &str, pid: &str) {
-    let status = std::process::Command::new("kill")
-        .args([signal, pid])
-        .status()
-        .expect("kill");
-    assert!(status.success());
+/// Not by the program of that name: a flow that adopts lockers takes that for one, and waits for it
+/// before this can.
+fn kill(signal: Signal, pid: &str) {
+    let pid = Pid::from_raw(pid.parse().expect("a process")).expect("not 0");
+    kill_process(pid, signal).expect("kill");
 }
 
 impl Drop for Session {
@@ -224,7 +224,7 @@ fn a_locker_that_is_killed_from_outside_is_replaced() {
     let session = Session::new(LOCKED, "exec sleep 60");
     let first = session.wait_for_lockers(1);
     session.no_more_lockers_than(1);
-    kill("-KILL", &first[0].1);
+    kill(Signal::KILL, &first[0].1);
     session.wait_for_lockers(2);
     session.no_more_lockers_than(2);
 }
@@ -278,7 +278,7 @@ fn a_broken_lock_screen_is_replaced_wherever_its_locker_is() {
         session.wm.set(SHOWN);
         session.no_more_lockers_than(2);
         assert_eq!(session.unlocks(), 0);
-        kill("-KILL", &session.lockers()[1].1);
+        kill(Signal::KILL, &session.lockers()[1].1);
     }
 }
 
@@ -288,7 +288,7 @@ fn a_restarted_compositor_gets_a_locker_on_its_own_socket() {
     let first = session.wait_for_lockers(1);
     assert_eq!(first[0].0, "wayland-1");
     session.wm.set(LockScreen::Unreachable);
-    kill("-TERM", &first[0].1);
+    kill(Signal::TERM, &first[0].1);
     session.no_more_lockers_than(1);
     *session.wm.display.lock().unwrap() = "wayland-2".to_string();
     session.wm.set(LOCKED);
@@ -390,7 +390,7 @@ fn a_lock_that_is_asked_for_while_the_old_locker_ends_is_kept() {
     session.wm.set(LockScreen::Unlocked);
     session.flow.on_lock();
     session.no_more_lockers_than(1);
-    kill("-TERM", &first[0].1);
+    kill(Signal::TERM, &first[0].1);
     session.wait_for_lockers(2);
 }
 
@@ -537,7 +537,7 @@ fn a_changed_locker_command_is_the_next_one_to_be_started() {
     let first = session.wait_for_lockers(1);
     session.flow.set_policy(session.policy("other"));
     session.no_more_lockers_than(1);
-    kill("-KILL", &first[0].1);
+    kill(Signal::KILL, &first[0].1);
     assert_eq!(session.wait_for_lockers(2)[1].0, "other");
 }
 
