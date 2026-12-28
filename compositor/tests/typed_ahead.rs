@@ -853,13 +853,23 @@ fn when_another_program_wants_the_keyboard(registry: &Registry) {
     it.type_keys(&[C]);
     assert_eq!(it.heard(), [B, C], "the user has left the other");
 
-    // It asks for it anew.
+    // It asks for it anew, while the menu has it, and while that is nowhere.
     other.set_takes_keyboard(false);
     other.commit();
+    let mut menu = open(&mut it);
+    other.set_takes_keyboard(true);
+    other.commit();
+    it.compositor.settle();
+    menu.pump();
+    other.pump();
+    assert!(menu.panel_has_keyboard() && !other.panel_has_keyboard());
+    drop(menu);
+    assert!(other.wait_until(has_it), "anew, behind the menu");
+    other.set_takes_keyboard(false);
+    other.commit();
+    assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
     other.set_takes_keyboard(true);
     assert!(other.wait_until(has_it), "anew");
-    drop(open(&mut it));
-    assert!(other.wait_until(has_it), "the menu went, anew");
     it.unmap(other);
 
     shell.release_name(SHELL_BUS_NAME).expect("the name");
