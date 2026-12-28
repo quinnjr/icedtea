@@ -416,11 +416,8 @@ being limited to fills and strokes.
   `TextBlobBuilder::add_positioned_run`.
 - **Known limits of this shaper stack**, warned once at runtime rather than
   silently dropped: `font-feature-settings` and `font-variation-settings` cannot
-  reach `rustybuzz` through `skia-rs-text` 0.4.0 (its `Shaper` passes an empty
-  feature slice and exposes no variation axes), and a face index inside a font
-  collection cannot be selected (`Typeface::from_data` takes no index). Both
-  values still parse, compute and enter the shaping key, so the day the shaper
-  grows the API the cache is already keyed correctly.
+  reach the shaper. Both values still parse, compute and enter the shaping key,
+  so the day they are handed on the cache is already keyed correctly.
 
 ## Layout, paint and Wayland behaviour
 

@@ -7,10 +7,9 @@
 //! what `new` degrades to when `FcInit` fails. Both present the same API.
 //!
 //! `font-feature-settings` and `font-variation-settings` reach [`ShapeKey`]
-//! and stop there: `skia-rs-text` 0.4.0's `Shaper::shape` calls
-//! `rustybuzz::shape(&face, &[], buffer)` with a hardcoded empty feature
-//! slice and exposes no variation axes, so they are dropped at the shaper
-//! with a one-time warning rather than silently ignored.
+//! and stop there: nothing here hands them on to `skia-rs-text`'s
+//! `Shaper`, so they are dropped there with a one-time warning rather than
+//! silently ignored.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -65,10 +64,20 @@ pub struct TextMetrics {
 pub struct FontFace {
     /// Absolute path to the font file.
     pub path: PathBuf,
-    /// Face index within a collection; 0 for a single-face file.
+    /// Face index within a collection; 0 for a single-face file. In the upper
+    /// half fontconfig has the instance of a variable font: see
+    /// [`Self::in_file`].
     pub index: i32,
     /// The family name the face reports.
     pub family: String,
+}
+
+impl FontFace {
+    /// Which face of its file this is, without the instance of a variable font
+    /// in the upper half of `index`: the renderer has no use for that.
+    fn in_file(&self) -> u32 {
+        self.index as u32 & 0xFFFF
+    }
 }
 
 /// What the cascade asks the database for: a face, which is the same at any
@@ -268,7 +277,6 @@ pub struct FontDatabase {
     faces: BoundedCache<String, Option<FontFace>>,
     shapes: BoundedCache<OwnedShapeKey, Rc<ShapedText>>,
     shaper: Shaper,
-    warned_collection_index: bool,
 }
 
 impl Default for FontDatabase {
@@ -297,7 +305,6 @@ impl FontDatabase {
                     faces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
                     shaper: Shaper::new(),
-                    warned_collection_index: false,
                 }
             }
             None => {
@@ -331,7 +338,6 @@ impl FontDatabase {
             faces: BoundedCache::new(FACE_CACHE_CAPACITY),
             shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
             shaper: Shaper::new(),
-            warned_collection_index: false,
         }
     }
 
@@ -377,26 +383,12 @@ impl FontDatabase {
 
     /// The loaded typeface for `face`, cached by `(path, index)` up to
     /// `FACE_CACHE_CAPACITY` entries.
-    ///
-    /// `index` is kept even though `skia-rs-text` 0.4.0's `Typeface::from_data`
-    /// cannot select a face inside a collection: it is part of the cache
-    /// identity and of `fc-match` parity, so this warns once when it is
-    /// non-zero rather than pretending the right face was loaded.
     pub fn typeface(&mut self, face: &FontFace) -> Option<Arc<Typeface>> {
         let key = (face.path.clone(), face.index);
         if let Some(cached) = self.typefaces.get(&key) {
             return cached.clone();
         }
-        if face.index != 0 && !self.warned_collection_index {
-            self.warned_collection_index = true;
-            tracing::warn!(
-                path = %face.path.display(),
-                index = face.index,
-                "skia-rs-text 0.4.0 cannot select a face index inside a font collection; \
-                 loading face 0 instead"
-            );
-        }
-        let loaded = load_typeface(&face.path);
+        let loaded = load_typeface(&face.path, face.in_file());
         self.typefaces.insert(key, loaded.clone());
         loaded
     }
@@ -439,7 +431,7 @@ impl FontDatabase {
             FEATURES_WARNED.call_once(|| {
                 tracing::warn!(
                     "font-feature-settings and font-variation-settings are computed but cannot \
-                     reach rustybuzz through skia-rs-text 0.4.0; they are dropped at the shaper"
+                     reach the shaper; they are dropped"
                 );
             });
         }
@@ -705,7 +697,7 @@ fn probe_face(query: &FontQuery<'_>) -> Option<FontFace> {
 /// [`Typeface`] itself is not kept here -- [`FontDatabase::typeface`] owns
 /// that cache.
 fn face_from_file(path: &Path) -> Option<FontFace> {
-    let typeface = load_typeface(path)?;
+    let typeface = load_typeface(path, 0)?;
     Some(FontFace {
         path: path.to_path_buf(),
         index: 0,
@@ -713,10 +705,11 @@ fn face_from_file(path: &Path) -> Option<FontFace> {
     })
 }
 
-/// Read and parse one font file into a [`Typeface`], with no caching.
-fn load_typeface(path: &Path) -> Option<Arc<Typeface>> {
+/// Read a font file and parse the face `index` of it into a [`Typeface`],
+/// with no caching.
+fn load_typeface(path: &Path, index: u32) -> Option<Arc<Typeface>> {
     let data = std::fs::read(path).ok()?;
-    Typeface::from_data(data).map(Arc::new)
+    Typeface::from_data_with_index(data, index).map(Arc::new)
 }
 
 /// Small kana → their full-size form, for `text-transform: full-size-kana`.
@@ -1264,11 +1257,12 @@ impl Look {
     /// `style` and nothing else.
     fn new(style: TextStyle, fonts: &mut FontDatabase) -> Self {
         let face = fonts.match_face(&style.query());
-        // The same file is the same glyphs: the index of a variable font's
-        // instance is not something the renderer can act on (`load_typeface`).
+        // The same face of the same file is the same glyphs, whatever instance
+        // of a variable font it is.
+        let glyphs = |face: &FontFace| (face.path.clone(), face.in_file());
         let mut same_as = |other: TextStyle| {
             let other = fonts.match_face(&other.query());
-            face.as_ref().map(|face| &face.path) == other.as_ref().map(|face| &face.path)
+            face.as_ref().map(glyphs) == other.as_ref().map(glyphs)
         };
         let embolden = style.weight >= 600.0
             && same_as(TextStyle {
@@ -3176,6 +3170,67 @@ mod tests {
         );
     }
 
+    /// A collection of the font there is and the same with half the units to an
+    /// em, which makes it twice as wide.
+    ///
+    /// Mutation check: load face 0 whatever the index; or take the index with
+    /// the instance of a variable font in its upper half.
+    #[test]
+    fn a_face_of_a_collection_is_the_one_asked_for() {
+        let mut db = db();
+        let families = sans();
+        let query = FontQuery {
+            families: &families,
+            weight: 400.0,
+            style: FontStyle::Normal,
+            stretch: 100.0,
+        };
+        let single = db.match_face(&query).expect("system font");
+        let font = std::fs::read(&single.path).expect("the font");
+        assert_ne!(&font[..4], b"ttcf", "this font is one already");
+        let u16_at = |data: &[u8], at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+        let u32_at = |data: &[u8], at: usize| {
+            u32::from_be_bytes(data[at..at + 4].try_into().expect("four bytes"))
+        };
+        let mut file = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+        let starts = [20, (20 + font.len()).next_multiple_of(4)];
+        for start in starts {
+            file.extend((start as u32).to_be_bytes());
+        }
+        for (nth, start) in starts.into_iter().enumerate() {
+            file.resize(start, 0);
+            file.extend(&font);
+            for table in 0..usize::from(u16_at(&font, 4)) {
+                let record = 12 + table * 16;
+                let offset = u32_at(&font, record + 8) as usize;
+                let moved = (start + offset) as u32;
+                file[start + record + 8..][..4].copy_from_slice(&moved.to_be_bytes());
+                if nth == 1 && &font[record..record + 4] == b"head" {
+                    let half = u16_at(&font, offset + 18) / 2;
+                    file[start + offset + 18..][..2].copy_from_slice(&half.to_be_bytes());
+                }
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("two.ttc");
+        std::fs::write(&path, file).expect("write the collection");
+        let mut width = |index: i32| {
+            let face = FontFace {
+                path: path.clone(),
+                index,
+                family: String::new(),
+            };
+            let font = db.font(&face, 20.0).expect("a face of the collection");
+            font.measure_text("Hill")
+        };
+        let (first, second) = (width(0), width(1));
+        assert!(
+            first > 0.0 && (second / first - 2.0).abs() < 0.01,
+            "{first} {second}"
+        );
+        assert_eq!(width(1 | 3 << 16), second, "an instance of the second");
+    }
+
     #[test]
     fn a_font_carries_the_requested_size_and_an_x_height_ratio() {
         // Mutation check: returning `x_height / PROBE_SIZE` unconditionally in
@@ -4601,8 +4656,8 @@ mod tests {
         assert_ne!(paint("<i>Hill mill</i>"), plain);
     }
 
-    /// A variable font's bold is another index into the same file, which is as
-    /// good as the same face: only the default instance is ever loaded. It is
+    /// A variable font's bold is another instance of the same face, which is as
+    /// good as the same: only the default instance is ever loaded. It is
     /// made up for a paragraph that is bold itself as for a span, and once.
     ///
     /// Mutation check: compare the whole face in `Look::new`; compare with the
@@ -4630,7 +4685,7 @@ mod tests {
         {
             let face = FontFace {
                 path: path.into(),
-                index: index as i32,
+                index: (index as i32) << 16,
                 family: String::new(),
             };
             let key = super::match_cache_key(&styled(weight, slope).query());
@@ -4676,6 +4731,16 @@ mod tests {
         assert_eq!(made_up(&own), (false, false));
         let own = Look::new(styled(700.0, italic), &mut fonts);
         assert_eq!(made_up(&own), (false, true));
+        // Another face of a collection is one of its own.
+        let key = super::match_cache_key(&styled(700.0, upright).query());
+        let face = FontFace {
+            path: "/upright.ttf".into(),
+            index: 1,
+            family: String::new(),
+        };
+        fonts.faces.insert(key, Some(face));
+        let own = Look::new(styled(700.0, upright), &mut fonts);
+        assert_eq!(made_up(&own), (false, false));
     }
 
     /// Wrapping, ellipsizing, carets and drawing measure what is drawn: the
