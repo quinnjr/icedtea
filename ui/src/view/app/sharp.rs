@@ -127,8 +127,7 @@ fn boxes((): &()) -> View<()> {
 
 /// A border of 1 px is whole pixels everywhere, and as many on each side of each box: never one
 /// that is half of two, nor two for one box and one for the next.
-// Mutation checks: in `Scale::allocation`, leave the borders as they are times the scale; in
-// `paint_node_with_children`, do not go to pixels.
+// Mutation check: in `paint_node_with_children`, do not go to pixels.
 #[test]
 fn borders_are_whole_pixels() {
     let css = "label { min-width: 5px; min-height: 9px; margin: 1px; border: 1px solid #000; }";
@@ -283,8 +282,7 @@ fn an_icon_is_drawn_for_its_pixels() {
 
 /// A surface that comes to another output is as if it had been there from the start, and what is
 /// painted after that, too.
-// Mutation checks: in `Shown::set_scale`, do not have all painted; take the damage in pixels of
-// the surface.
+// Mutation check: take the damage in pixels of the surface.
 #[test]
 fn another_scale_is_heeded_at_once() {
     let view = |(): &()| -> View<()> {

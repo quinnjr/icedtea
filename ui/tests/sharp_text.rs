@@ -225,6 +225,13 @@ fn a_new_surface_is_drawn_for_its_output_at_once() {
 // or for the menu then.
 #[test]
 fn what_is_between_pixels_is_sharp_all_the_same() {
+    // What is whole at the one still is at the others, but not what is at scale 1.
+    for first in [1.25, 1.0] {
+        between_pixels(first);
+    }
+}
+
+fn between_pixels(first: f64) {
     let compositor = Compositor::spawn();
     let output = OutputManagerClient::outputs(&compositor.socket)[0]
         .name
@@ -234,14 +241,16 @@ fn what_is_between_pixels_is_sharp_all_the_same() {
         OutputManagerClient::apply(&compositor.socket, &output, change);
         compositor.settle();
     };
-    scale(1.75);
+    scale(first);
     let _frames = open(
         &compositor,
         zwlr_layer_surface_v1::Anchor::Bottom,
         (301, 41),
     );
     let mut screen = ScreencopyClient::spawn(&compositor.socket);
-    wait_for("the window", || flaw(&screen.capture(), WINDOW, 1));
+    wait_for(&format!("the window at {first}"), || {
+        flaw(&screen.capture(), WINDOW, 1)
+    });
     let [left, _, _, bottom] = bounds(&screen.capture(), WINDOW[1]).expect("it is there");
     let mut pointer = VirtualPointerClient::spawn(&compositor.socket);
     pointer.motion_absolute(left as f64 + 20.0, bottom as f64 - 5.0, 1282, 723);
@@ -253,7 +262,9 @@ fn what_is_between_pixels_is_sharp_all_the_same() {
         pointer.frame();
     }
     pointer.pump();
-    wait_for("the menu", || flaw(&screen.capture(), MENU, 1));
+    wait_for(&format!("the menu at {first}"), || {
+        flaw(&screen.capture(), MENU, 1)
+    });
     for new in [1.25, 1.5, 2.0, 1.75] {
         scale(new);
         for (name, colours) in [("window", WINDOW), ("menu", MENU)] {

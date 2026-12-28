@@ -320,6 +320,26 @@ mod tests {
         }
     }
 
+    /// What is inside a border begins where the border that is painted ends.
+    // Mutation check: leave the borders as they are times the scale.
+    #[test]
+    fn a_box_has_borders_of_whole_pixels() {
+        let border_box = Rect::new(3.0, 5.0, 40.0, 20.0);
+        let alloc = Allocation {
+            border_box,
+            content_box: border_box.inset([3.0; 4]),
+            border: [1.0; 4],
+            padding: [2.0; 4],
+        };
+        for (scale, thick) in SCALES.into_iter().zip([1.0, 1.0, 1.0, 2.0]) {
+            let scale = Scale::from_120ths(scale);
+            let is = scale.allocation(&alloc);
+            assert_eq!(is.border, [thick; 4], "{scale:?}");
+            let left = is.border_box.x + is.border[3] + is.padding[3];
+            assert_eq!(left, is.content_box.x, "{scale:?}");
+        }
+    }
+
     /// A line is as thick wherever it is, and one of 1 px is one of the screen's below twice the
     /// scale.
     // Mutation checks: take a thin rectangle by both its edges; round the thickness up.
