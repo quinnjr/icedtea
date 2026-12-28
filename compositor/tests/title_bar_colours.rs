@@ -213,3 +213,51 @@ fn a_pressed_button_stays_what_it_is_without_the_focus() {
     assert_eq!(bars.button("one", CLOSE).0, held);
     assert!(!bars.is_plain("one"));
 }
+
+/// The pointer rests where a close button is, while the window goes from below it, is covered, or
+/// comes there: the button has the accent only as long as it is under the pointer.
+// Mutation checks: look only when the pointer moves; only while a button is hovered; only while
+// none is.
+#[test]
+fn a_resting_pointer_is_on_what_is_below_it_now() {
+    let mut bars = Bars::new();
+    let accent = bars.set(&[]).accent;
+    let [_below, _two, mut one] = ["below", "two", "one"].map(|app_id| bars.desk.map(app_id));
+    for app_id in ["below", "one"] {
+        bars.focus(app_id);
+        bars.desk.place(app_id, (60, 60));
+    }
+    let at = button_rects(bars.desk.frame("one"))[CLOSE];
+    // It covers the half of the button where the pointer is.
+    let half = at.width / 2;
+    bars.focus("two");
+    bars.desk.place("two", (at.x + half, 30));
+    let is_marked = |bars: &mut Bars, app_id: &str| {
+        let [close, other] = [CLOSE, MINIMIZE].map(|index| bars.button(app_id, index).0);
+        !is_same(close, other)
+    };
+
+    bars.focus("one");
+    bars.desk.go((at.x + half + 10, at.y + 14));
+    bars.close_is("one", &accent, 1.35);
+    bars.focus("two");
+    assert!(!is_marked(&mut bars, "one"), "it is covered there");
+    bars.focus("one");
+    bars.close_is("one", &accent, 1.35);
+
+    // As by a shortcut.
+    let id = bars.desk.id("one");
+    bars.desk.send(DbCommand::Maximize(id, true));
+    one.pump();
+    bars.focus("two");
+    assert!(!is_marked(&mut bars, "one"), "it has gone from there");
+    bars.desk.send(DbCommand::Maximize(id, false));
+    one.pump();
+    bars.focus("one");
+    bars.close_is("one", &accent, 1.35);
+
+    bars.focus("below");
+    bars.focus("one");
+    bars.desk.send(DbCommand::Minimize(id, true));
+    bars.close_is("below", &accent, 1.35);
+}

@@ -1410,6 +1410,9 @@ pub struct State {
     /// but never emits a `contract::Event` -- there is no model mutation
     /// here, only a color the seam draws.
     ssd_hover: Option<(WindowId, usize)>,
+    /// Whether any window may be elsewhere, or above another, since [`Self::keep_button_hover`]
+    /// has last looked.
+    windows_changed: bool,
     /// The title-bar button, if any, currently held down -- set for the
     /// span of `handle_pointer_press`'s own button-action branch, so the
     /// pressed color is what that press's `sync_window_to_scene` call sees
@@ -1950,6 +1953,7 @@ impl State {
             seat_sync_owed: false,
             button_glyph_cache: HashMap::new(),
             ssd_hover: None,
+            windows_changed: false,
             ssd_press: None,
             xwayland_windows: HashMap::new(),
             override_redirect: HashMap::new(),
@@ -3948,6 +3952,7 @@ impl State {
 
     /// [`Self::sync_window_to_scene`], and whether its client is `told` of it.
     fn sync_window(&mut self, id: WindowId, told: bool) {
+        self.windows_changed = true;
         self.end_stale_grab();
         // While the session is locked, the crate already refuses normal
         // toplevel focus and routes input to lock surfaces only (see
@@ -4456,6 +4461,31 @@ impl State {
         if runtime.is_some_and(|rt| rt.cursor_shape() != Some(shape)) {
             self.apply_cursor_shape(shape);
         }
+    }
+
+    /// Have the title-bar button be the hovered one that is under the pointer after all that this
+    /// turn of the loop did: while the pointer rests, a window may go from below it, or come there.
+    fn keep_button_hover(&mut self) {
+        let has_changed = std::mem::take(&mut self.windows_changed);
+        if !has_changed && self.ssd_hover.is_none() || self.session_locked {
+            return;
+        }
+        let Some((x, y)) = self.pointer_at else {
+            return;
+        };
+        // As in `pointer_motion`.
+        let is_taken = self.drag.window_id().is_some()
+            || self.pointer_locked_for_focus()
+            || self.grip.is_some()
+            || self.grip_at(x, y).is_some();
+        let over = if is_taken {
+            None
+        } else {
+            self.window_hit(x, y)
+        };
+        self.update_ssd_hover((x as i32, y as i32), over);
+        // By that itself, which moves nothing.
+        self.windows_changed = false;
     }
 
     /// Begin to resize window `id` by `edges`, with the pointer at `pointer`.
@@ -5080,6 +5110,7 @@ impl State {
     /// Raise `id` above all other windows. Nothing else does, so that the model knows
     /// the order they are painted in.
     fn raise(&mut self, id: WindowId) {
+        self.windows_changed = true;
         self.wayland.raise(id);
         self.window_manager.raise(id);
     }
@@ -10307,6 +10338,7 @@ impl wlr::LoopHandler for State {
         self.drain_title_icons();
         self.tell_of_inhibitors();
         self.keep_grip_cursor();
+        self.keep_button_hover();
         self.quitting
     }
 }
