@@ -573,24 +573,35 @@ mod tests {
         let memory = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
         let memory = Arc::new(Mutex::new(memory));
         let direct = Registry::direct(Arc::clone(&memory));
-        let writes = Arc::new(AtomicU8::new(0));
-        let tried = Arc::clone(&writes);
+        // How many more writes fail.
+        let fails = Arc::new(AtomicU8::new(0));
+        let left = Arc::clone(&fails);
         let registry = Registry::direct_failing(memory, move |what, _| {
             let is_write = ["set", "set_many", "commit"].contains(&what);
-            is_write && (1..5).contains(&tried.fetch_add(1, Ordering::SeqCst))
+            let fewer = |left: u8| left.checked_sub(1);
+            is_write
+                && left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
+                    .is_ok()
         });
         let store = store(&registry);
         let (opened, inbox) = open(&store);
         drop(inbox);
         let mut now = opened.clone();
         now.pinned = vec![String::new(); icedtea_registry::limits::MAX_LIST_LEN + 1];
-        now.taskbar_pinned = vec!["bar".to_string()];
         store.save(&opened, &now);
+        wait_for("it is not refused", || {
+            matches!(store.state().saving, Saving::Refused(_)).then_some(())
+        });
+        fails.store(4, Ordering::SeqCst);
+        let mut then = opened.clone();
+        then.taskbar_pinned = vec!["bar".to_string()];
+        store.save(&opened, &then);
         wait_for("it is never stored", || {
             let stored = LauncherConfig::load(&direct).expect("load");
-            (stored.taskbar_pinned == now.taskbar_pinned).then_some(())
+            (stored.taskbar_pinned == then.taskbar_pinned).then_some(())
         });
-        assert!(writes.load(Ordering::SeqCst) >= 5, "it was away");
+        assert_eq!(fails.load(Ordering::SeqCst), 0, "it was away");
         let (inbox, tx) = Inbox::new().expect("an inbox");
         let next = store.load(tx).expect("it is known");
         assert!(matches!(next.saving, Saving::Refused(_)), "{next:?}");
