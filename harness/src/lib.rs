@@ -4946,6 +4946,20 @@ impl TestClient {
         LayerPanelClient::spawn(socket, exclusive)
     }
 
+    /// Map a layer surface that covers this much of the output's top, above every window, and
+    /// reserves nothing.
+    pub fn map_layer_cover(socket: &str, height: u32) -> LayerPanelClient {
+        LayerPanelClient::spawn_with(
+            socket,
+            zwlr_layer_shell_v1::Layer::Top,
+            zwlr_layer_surface_v1::Anchor::Top
+                | zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Right,
+            -1,
+            (0, height),
+        )
+    }
+
     /// Map a layer surface that covers the whole output on the
     /// `Background` layer, beneath every window and every other layer, and
     /// reserves nothing: what a test needs to see where a click lands when no

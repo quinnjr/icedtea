@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use icedtea_contract::system::{
-    AudioDevice, AudioState, BluetoothState, BrightnessState, Charge, ConnectionKind, Link,
-    NetworkState, PairingRequest, PowerState, Reach,
+    AudioDevice, AudioState, BluetoothState, BrightnessState, Charge, Connection, ConnectionKind,
+    Link, NetworkState, PairingRequest, PowerState, Reach,
 };
 use icedtea_registry_schema::tray::Places;
 use icedtea_ui::widgets::picture::DecodedPicture;
@@ -472,16 +472,37 @@ pub fn signal_image(strength: u32) -> &'static str {
     }
 }
 
+/// The connection that the traffic goes over. Without any, one that leads somewhere, though not
+/// to the internet: a cable to a printer, say.
+fn in_use(state: &NetworkState) -> Option<&Connection> {
+    use ConnectionKind::{Mobile, Wifi, Wired};
+    let on = || state.connections.iter().filter(|it| it.link == Link::On);
+    let primary = on().find(|it| it.uuid == state.primary && !it.uuid.is_empty());
+    primary.or_else(|| on().find(|it| matches!(it.kind, Wired | Wifi | Mobile)))
+}
+
+/// How far what is connected gets. The service may take the one without a way to the internet for
+/// no connection.
+#[must_use]
+pub fn reach(state: &NetworkState) -> Reach {
+    let is_primary = |it: &Connection| it.uuid == state.primary && !it.uuid.is_empty();
+    match state.reach {
+        Reach::Offline | Reach::Online if in_use(state).is_some_and(|it| !is_primary(it)) => {
+            Reach::Limited
+        }
+        reach => reach,
+    }
+}
+
 fn network_icon(state: &NetworkState) -> Option<Icon> {
     if !state.available {
         return None;
     }
-    let mut connections = state.connections.iter();
-    let primary = connections.find(|it| it.uuid == state.primary && !it.uuid.is_empty());
-    let on = primary.filter(|it| it.link == Link::On);
+    let on = in_use(state);
     let wifi = state.networks.iter().find(|it| it.link == Link::On);
     let name = on.map(|it| crate::panel::clamp_label(&it.name));
-    let about = |name: Option<String>| match (state.reach, name) {
+    let reach = reach(state);
+    let about = |name: Option<String>| match (reach, name) {
         (Reach::Connecting, _) => "Network: connecting".to_string(),
         (Reach::Limited, Some(name)) => format!("Network: {name}, no internet"),
         (Reach::Portal, Some(name)) => format!("Network: {name}, sign in needed"),
@@ -489,7 +510,7 @@ fn network_icon(state: &NetworkState) -> Option<Icon> {
         (_, None) => "Network: not connected".to_string(),
     };
     let is_wired = on.is_some_and(|it| it.kind == ConnectionKind::Wired);
-    let image = match (state.reach, wifi) {
+    let image = match (reach, wifi) {
         (Reach::Connecting, _) if state.has_wifi && state.wifi_enabled => {
             "network-wireless-acquiring-symbolic"
         }
@@ -498,6 +519,7 @@ fn network_icon(state: &NetworkState) -> Option<Icon> {
         _ if is_wired => "network-wired-symbolic",
         (Reach::Limited, Some(_)) => "network-wireless-no-route-symbolic",
         (_, Some(wifi)) => signal_image(wifi.strength),
+        (Reach::Limited, None) if on.is_some() => "network-wired-no-route-symbolic",
         _ if on.is_some() => "network-wired-symbolic",
         _ if state.has_wifi => "network-wireless-offline-symbolic",
         _ => "network-wired-disconnected-symbolic",
@@ -905,6 +927,7 @@ pub(crate) mod tests {
                 it.reach = Reach::Offline;
                 it.primary.clear();
                 it.networks.clear();
+                it.connections[0].link = Link::Off;
             }),
             "network",
             "network-wireless-offline",

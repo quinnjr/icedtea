@@ -212,6 +212,7 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     when_the_menu_goes_while_typing(&registry);
     when_it_is_the_notification_area(&registry);
     when_another_program_wants_the_keyboard(&registry);
+    when_something_is_dragged_on_the_bar(&registry);
     // For a machine that is slow by itself.
     let mut it = Desktop::new(&registry, Duration::from_secs(10));
 
@@ -805,6 +806,104 @@ fn when_it_is_the_notification_area(registry: &Registry) {
         );
     }
 
+    shell.release_name(SHELL_BUS_NAME).expect("the name");
+}
+
+/// Escape with a button held that was pressed on the bar is for the bar, which hears of it before
+/// the button is let go. The window has the keyboard again after that, and hears neither of the
+/// press of the key nor of its release. Any other Escape is the window's.
+// Mutation checks: have the window get the key, or its release; go by the name of the surface
+// alone, or by any button that is held; tell the bar only of the next key; keep the keyboard there;
+// have the window come back while the key is down.
+fn when_something_is_dragged_on_the_bar(registry: &Registry) {
+    let shell = icedtea_bus::Connection::session().expect("the bus");
+    shell.request_name(SHELL_BUS_NAME).expect("the name");
+    let mut it = Desktop::new(registry, Duration::from_secs(10));
+    it.wait_for_shell(&shell);
+    let on_bar = (100, it.compositor.output_size().1 - 100);
+    let window = it.compositor.snapshot().windows[0].geometry;
+    let on_window = (window.x + 60, window.y + 60);
+    let hold = |it: &mut Desktop, (x, y): (i32, i32), is_pressed: bool| {
+        let (width, height) = it.compositor.output_size();
+        let (x, y) = (f64::from(x), f64::from(y));
+        it.pointer
+            .motion_absolute(x, y, width as u32, height as u32);
+        it.pointer.button(LEFT, is_pressed);
+        it.pointer.frame();
+        it.pointer.pump();
+        it.compositor.settle();
+    };
+    let key = |it: &mut Desktop, key: u32, is_down: bool| {
+        if is_down {
+            it.keyboard.key_down(key);
+        } else {
+            it.keyboard.key_up(key);
+        }
+        it.keyboard.pump();
+        it.compositor.settle();
+        it.window.pump_checked();
+    };
+    for (name, at, is_bars) in [
+        (BAR_NAMESPACE, on_bar, true),
+        ("icedtea-notifications", on_bar, false),
+        (BAR_NAMESPACE, on_window, false),
+    ] {
+        let case = format!("{name} at {at:?}");
+        let mut bar = LayerPanelClient::map_without_keyboard(&it.compositor.socket, name);
+        assert!(it.window.wait_until(TestClient::toplevel_has_keyboard));
+        it.type_keys(&[ESCAPE]);
+        assert_eq!(it.heard(), [ESCAPE], "{case}: nothing is held");
+        hold(&mut it, at, true);
+        it.heard();
+        let before = it.window.key_events();
+        key(&mut it, ESCAPE, true);
+        bar.pump();
+        let expected: &[u32] = if is_bars { &[ESCAPE] } else { &[] };
+        assert_eq!(bar.keys_pressed(), expected, "{case}");
+        assert_eq!(it.window.toplevel_has_keyboard(), !is_bars, "{case}");
+        if is_bars {
+            // It has the keyboard for this one key.
+            key(&mut it, A, true);
+            bar.pump();
+            assert_eq!(bar.keys_pressed(), expected, "{case}");
+            key(&mut it, A, false);
+        }
+        let before = if is_bars {
+            it.window.key_events()
+        } else {
+            before
+        };
+        key(&mut it, ESCAPE, false);
+        assert!(it.window.toplevel_has_keyboard(), "{case}");
+        let count = if is_bars { 0 } else { 2 };
+        assert_eq!(it.window.key_events(), before + count, "{case}");
+        // One more is for the same press.
+        if is_bars {
+            key(&mut it, ESCAPE, true);
+            key(&mut it, ESCAPE, false);
+            bar.pump();
+            assert_eq!(bar.keys_pressed(), [ESCAPE, ESCAPE], "{case}");
+            assert_eq!(it.heard(), [0; 0], "{case}");
+        }
+        hold(&mut it, at, false);
+        it.heard();
+        it.type_keys(&[ESCAPE, A]);
+        assert_eq!(it.heard(), [ESCAPE, A], "{case}: it was let go");
+        bar.pump();
+        assert!(!bar.panel_has_keyboard(), "{case}");
+    }
+
+    // Whatever comes on screen meanwhile, the window is not told of a key that is down.
+    let bar = LayerPanelClient::map_without_keyboard(&it.compositor.socket, BAR_NAMESPACE);
+    hold(&mut it, on_bar, true);
+    key(&mut it, ESCAPE, true);
+    drop(bar);
+    it.compositor.settle();
+    it.window.pump_checked();
+    assert!(!it.window.toplevel_has_keyboard(), "the key is down");
+    key(&mut it, ESCAPE, false);
+    assert!(it.window.toplevel_has_keyboard(), "the bar has gone");
+    hold(&mut it, on_bar, false);
     shell.release_name(SHELL_BUS_NAME).expect("the name");
 }
 

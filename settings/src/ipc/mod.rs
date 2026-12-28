@@ -279,7 +279,7 @@ pub fn spawn(tx: InboxSender<crate::app::Msg>) -> Workers {
     // The join handles are kept, not dropped: `Workers::shutdown` is what
     // makes an Apply survive the window closing under it.
     let (fs_tx, fs_rx) = crossbeam_channel::unbounded();
-    let reload = reload::spawn(reload_rx, tx.clone());
+    let reload = reload::spawn(reload_rx);
     let portal = portal::spawn(portal_rx, tx.clone());
     let fs = fs::spawn(fs_rx, tx.clone());
     Workers {
@@ -304,11 +304,9 @@ mod tests {
 
     /// The request round trip, with no D-Bus anywhere near it.
     ///
-    /// This used to call the real `spawn`, which opens a session-bus watcher
-    /// and blocking-calls `ReloadConfig` on whatever owns
+    /// This used to call the real `spawn`, which blocking-calls `ReloadConfig` on whatever owns
     /// `org.icedtea.Compositor` on the developer's *live* bus — a `cargo test
-    /// -p icedtea-settings` forced a real reload of the running compositor and
-    /// raced its `ConfigReloaded` against this test's own `Msg::Applied`.
+    /// -p icedtea-settings` forced a real reload of the running compositor.
     /// [`super::handles_for_test`] (P1-D8) is what a unit test uses; the
     /// worker's own end-to-end proof is `tests/live_apply.rs`, which runs
     /// against a real compositor deliberately.
@@ -337,8 +335,7 @@ mod tests {
     }
 
     /// The reload worker really does write the config and answer on the
-    /// inbox — over its own channel, with no `ipc::spawn` (so no
-    /// `ConfigReloaded` watcher) and against a bus address nothing is
+    /// inbox — over its own channel, with no `ipc::spawn`, and against a bus address nothing is
     /// listening on (so no `ReloadConfig` on the developer's live bus, which
     /// would make their running compositor re-read its configuration in the
     /// middle of `cargo test`). The write path is exercised in full; the
@@ -483,9 +480,6 @@ mod tests {
             }
             assert!(inbox.try_recv().is_none(), "{what}");
             assert!(m.applying.is_empty() && m.is_dirty(), "{what}");
-            let status = m.said();
-            update(&mut m, Msg::ConfigReloaded);
-            assert_eq!(m.said(), status, "{what}");
             m.model.working = before;
             assert_eq!(m.is_dirty(), has_begun, "{what}");
         }

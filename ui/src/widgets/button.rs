@@ -149,8 +149,7 @@ pub struct ButtonC {
     pointer: PointerState,
     /// Where the button was on its surface when it was pressed.
     pressed_at: Option<crate::layout::Rect>,
-    /// What was scrolled over it and is not a notch yet, in px.
-    wheeled: f32,
+    wheel: Notches,
     universal: Universal,
     /// M6 drag-and-drop: `Button` is a source/target when the view opts it in
     /// (a dedicated controller is no longer kept out by the trait defaults).
@@ -180,25 +179,48 @@ fn apply_content_classes(node: &Node, face: &Face) {
     }
 }
 
-impl ButtonC {
-    fn wheel<Msg: Clone + 'static>(
+/// What was scrolled over a widget and is not a notch yet, in px.
+#[derive(Debug, Default)]
+pub(crate) struct Notches(f32);
+
+impl Notches {
+    /// Tell the widget's `on_wheel`, if it has one. What it has to say, or `None` if the event is
+    /// not for that.
+    pub(crate) fn on_event<Msg: Clone + 'static>(
+        &mut self,
+        ev: &Event,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> Option<Vec<Msg>> {
+        match ev {
+            Event::Scroll(scroll) if cx.handlers.has(EventKind::Wheel) => {
+                Some(self.turn(scroll, cx))
+            }
+            Event::PointerLeave => {
+                self.0 = 0.0;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn turn<Msg: Clone + 'static>(
         &mut self,
         scroll: &Scroll,
         cx: &mut EventCx<'_, Msg>,
     ) -> Vec<Msg> {
-        // Sideways it is for whatever is around the button.
+        // Sideways it is for whatever is around the widget.
         cx.handled |= scroll.dy != 0.0;
         // Back again counts from where that begins.
-        if self.wheeled * scroll.dy < 0.0 || !scroll.dy.is_finite() {
-            self.wheeled = 0.0;
+        if self.0 * scroll.dy < 0.0 || !scroll.dy.is_finite() {
+            self.0 = 0.0;
         }
         if scroll.dy.is_finite() {
-            self.wheeled += scroll.dy;
+            self.0 += scroll.dy;
         }
-        let notches = (self.wheeled / WHEEL_STEP).trunc();
-        self.wheeled -= notches * WHEEL_STEP;
+        let notches = (self.0 / WHEEL_STEP).trunc();
+        self.0 -= notches * WHEEL_STEP;
         if scroll.stop {
-            self.wheeled = 0.0;
+            self.0 = 0.0;
         }
         if notches == 0.0 {
             return Vec::new();
@@ -250,7 +272,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
             activating_until: None,
             pointer: PointerState::default(),
             pressed_at: None,
-            wheeled: 0.0,
+            wheel: Notches::default(),
             universal: Universal::new(node, Kind::Button),
             dnd: DndState::default(),
         }
@@ -302,12 +324,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
         // routed to, since `deliver`'s D19 rule stops all bubbling once
         // this controller marks a target-phase event handled below.
         focus_on_press(ev, cx);
-        match ev {
-            Event::Scroll(scroll) if cx.handlers.has(EventKind::Wheel) => {
-                return self.wheel(scroll, cx);
-            }
-            Event::PointerLeave => self.wheeled = 0.0,
-            _ => {}
+        if let Some(told) = self.wheel.on_event(ev, cx) {
+            return told;
+        }
+        // Of a key that this has no use for whatever it is in hears, and the window: Enter presses.
+        if let Event::Key(key) = ev {
+            let told = cx.handlers.fire_key(EventKind::of_key(key), key);
+            cx.handled |= told.is_some();
+            return told.into_iter().collect();
         }
         let place = cx.tree.allocation(cx.node).map(|a| a.border_box);
         let was_pressed = self.pointer.pressed;
@@ -369,6 +393,38 @@ mod tests {
     use crate::widgets::build_widget;
     use crate::widgets::headless::Headless;
     use crate::window::pointer::ScrollSource;
+
+    /// A button hears of the keys while it has the focus, and keeps those that it has a use for.
+    // Mutation checks: hear of none; keep them all.
+    #[test]
+    fn a_button_is_told_of_keys() {
+        use crate::window::keyboard::{KeyEvent, Mods};
+        use xkbcommon::xkb::Keysym;
+        let built = build_widget::<i32>(crate::view::Kind::Button, &Props::default());
+        let mut button = built.controller;
+        let mut hx = Headless::new();
+        for (keysym, told) in [(Keysym::Menu, vec![7]), (Keysym::Return, vec![])] {
+            let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                let on_key = |key: &KeyEvent| (key.keysym == Keysym::Menu).then_some(7);
+                h.set(EventKind::KeyPressed, Handler::Key(Rc::new(on_key)));
+            });
+            let key = KeyEvent {
+                keysym,
+                base: keysym,
+                keycode: 0,
+                utf8: None,
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            };
+            let is_told = !told.is_empty();
+            assert_eq!(button.on_event(&Event::Key(key), &mut cx), told);
+            assert_eq!(cx.handled, is_told, "{keysym:?}");
+        }
+    }
 
     /// The ways of a touchpad add up to notches, and what is left of one is not for the next
     /// time, nor for the other direction.

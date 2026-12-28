@@ -74,6 +74,9 @@ pub trait ScaleExt<Msg>: Sized {
     fn inverted(self, on: bool) -> Self;
     /// `GtkRange::value-changed`.
     fn on_value_changed(self, f: impl Fn(f64) -> Msg + 'static) -> Self;
+    /// As [`ButtonExt::on_wheel`](crate::widgets::button::ButtonExt::on_wheel), instead of what
+    /// is around the scale being scrolled. What comes of it is up to the app.
+    fn on_scale_wheel(self, f: impl Fn(f64) -> Msg + 'static) -> Self;
 }
 
 impl<Msg: Clone + 'static> ScaleExt<Msg> for View<Msg> {
@@ -117,6 +120,9 @@ impl<Msg: Clone + 'static> ScaleExt<Msg> for View<Msg> {
     }
     fn on_value_changed(self, f: impl Fn(f64) -> Msg + 'static) -> Self {
         self.on(EventKind::ValueChanged, Handler::Float(Rc::new(f)))
+    }
+    fn on_scale_wheel(self, f: impl Fn(f64) -> Msg + 'static) -> Self {
+        self.on(EventKind::Wheel, Handler::Float(Rc::new(f)))
     }
 }
 
@@ -213,6 +219,7 @@ pub struct ScaleC {
     /// Around the trough, as of the last measure.
     margins: Margins,
     pointer: PointerState,
+    wheel: super::button::Notches,
 }
 
 /// `GtkScale:digits`, of which GTK draws one unless told otherwise.
@@ -588,6 +595,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             mark_texts: Vec::new(),
             margins: Margins::default(),
             pointer: PointerState::default(),
+            wheel: super::button::Notches::default(),
         };
         this.rebuild(node, props.bool(PropName::FillLevel, false), cx.env);
         this.apply(node);
@@ -655,6 +663,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         if is_for_child(ev, cx) {
             return Vec::new();
+        }
+        if let Some(told) = self.wheel.on_event(ev, cx) {
+            return told;
         }
         // `trough`/`slider`/`highlight` are subnodes this controller owns
         // directly rather than `View` children (see `ProgressBarC::measure`'s
@@ -846,6 +857,36 @@ mod tests {
 
     fn set(c: &mut ScaleC, node: &Node, hx: &mut Headless, name: PropName, value: &Prop) {
         Controller::<()>::set_prop(c, node, name, value, &mut hx.cx());
+    }
+
+    /// The wheel over a scale is for the app if that asked for it, and for what is around it
+    /// otherwise.
+    // Mutation checks: take it from everyone; tell nobody.
+    #[test]
+    fn a_wheel_over_a_scale_is_told() {
+        use crate::view::{Event, EventKind, Handler};
+        use crate::window::pointer::{Scroll, ScrollSource};
+        let built =
+            crate::widgets::build_widget::<i32>(crate::view::Kind::Scale, &Props::default());
+        let mut scale = built.controller;
+        for is_asked in [true, false] {
+            let mut hx = Headless::new();
+            let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                if is_asked {
+                    h.set(EventKind::Wheel, Handler::Float(Rc::new(|by| by as i32)));
+                }
+            });
+            let scroll = Scroll {
+                dx: 0.0,
+                dy: -crate::window::pointer::WHEEL_STEP,
+                source: ScrollSource::Wheel,
+                stop: false,
+                time_ms: 0,
+            };
+            let told = scale.on_event(&Event::Scroll(scroll), &mut cx);
+            assert_eq!(told, if is_asked { vec![1] } else { vec![] });
+            assert_eq!(cx.handled, is_asked);
+        }
     }
 
     /// What a live scale is told must come out as what a new one is built with.
