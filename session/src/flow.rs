@@ -1448,8 +1448,11 @@ impl LockFlow {
         if screen == LockScreen::Locked(LockScreenState::Shown) {
             keeper.covers(self.wm.is_locked());
         }
-        let in_background =
-            !running && left_early && !adopted.is_empty() && screen == LockScreen::Unlocked;
+        // It may have gone there since the first look at them.
+        let in_background = !running
+            && left_early
+            && screen == LockScreen::Unlocked
+            && !(adopted.is_empty() && self.adopted().is_empty());
         match keeper.next(screen, running || in_background, world::now()) {
             // Nobody tells when that ends.
             Next::Wait(Some(timeout)) if in_background => Some(timeout.min(BACKGROUND_POLL)),
@@ -5371,6 +5374,57 @@ mod tests {
             assert!(!flow.locker_running());
             assert!(kept.load(Ordering::SeqCst), "its pid was free");
         }
+    }
+
+    /// `swaylock &`: its shell ends just after the keeper has looked for lockers in the
+    /// background, and it is known how before the keeper asks for that.
+    // Mutation check: go by the first look alone.
+    #[test]
+    fn a_locker_that_goes_into_the_background_during_a_look_is_not_doubled() {
+        struct Leaves(std::cell::Cell<bool>);
+
+        impl world::World for Leaves {
+            fn now(&self) -> Instant {
+                Instant::now()
+            }
+
+            fn sleep(&self, _: Duration) {}
+
+            fn start(&self, _: Box<dyn FnOnce()>) {}
+
+            fn spawn_locker(&self) -> Box<dyn LockerChild + Send> {
+                panic!("a second locker");
+            }
+
+            fn children(&self) -> Vec<Pid> {
+                let has_left = self.0.replace(true);
+                has_left
+                    .then(|| Pid::from_raw(2))
+                    .flatten()
+                    .into_iter()
+                    .collect()
+            }
+
+            fn end_child(&self, _: Pid) {
+                panic!("it was ended");
+            }
+
+            fn is_child_gone(&self, _: Pid) -> bool {
+                false
+            }
+
+            fn is_between(&self) {}
+        }
+
+        let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
+        let flow = test_flow(logind);
+        flow.adopts.store(true, Ordering::Relaxed);
+        flow.state().left_early = true;
+        let leaves = Leaves(std::cell::Cell::new(false));
+        world::OTHER.set(Some(std::rc::Rc::new(leaves)));
+        let next = flow.keep(&mut Keeper::asked());
+        world::OTHER.set(None);
+        assert_eq!(next, Some(BACKGROUND_POLL));
     }
 
     #[test]
