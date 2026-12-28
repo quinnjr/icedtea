@@ -47,6 +47,10 @@ fn being_told_to_leave_is_not() {
             &icedtea_contract::Expiry::of_now(),
         )
     };
-    wait_for("the compositor to take a call", || quit().ok());
+    // It may be gone before its answer is.
+    wait_for("the compositor to take a call", || {
+        let is_taken = quit().is_ok();
+        (is_taken || compositor.0.try_wait().is_ok_and(|it| it.is_some())).then_some(())
+    });
     assert_eq!(exit(&mut compositor).code(), Some(0));
 }
