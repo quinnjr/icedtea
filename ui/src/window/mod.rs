@@ -1721,6 +1721,10 @@ impl Window {
                 _ => {}
             }
         }
+        let is_rescaled = |event: &InputEvent| matches!(event, InputEvent::ScaleChanged(_));
+        if batch.iter().any(is_rescaled) {
+            self.fit_rescaled()?;
+        }
         // The repeat clock is ours (see `wl_keyboard::Event::Key`'s dispatch
         // comment): arm it here, from the batch's Key events, so a held key
         // actually starts repeating. Every one of them in order, not just the
@@ -2049,9 +2053,7 @@ impl Window {
     /// or a popup.
     pub fn request_layer_size(&self, size: (u32, u32), exclusive_zone: i32) {
         if let Surface::Layer(layer) = &self.surface {
-            layer.layer_surface().set_size(size.0.max(1), size.1.max(1));
-            layer.set_exclusive_zone(exclusive_zone);
-            layer.wl_surface().commit();
+            layer.ask(size, exclusive_zone, self.exact_scale());
         }
     }
 
@@ -2731,6 +2733,32 @@ impl Window {
         };
         wanted.validate()?;
         popup.positioner = wanted;
+        self.place_popup(key)
+    }
+
+    /// The window or a popup has another scale. Have all of them be whole pixels again.
+    fn fit_rescaled(&mut self) -> Result<(), SurfaceError> {
+        if let Surface::Layer(layer) = &self.surface {
+            layer.rescale(self.exact_scale());
+        }
+        let is_whole = |popup: &PopupWindow| {
+            let scale = self.scale_of(SurfaceTarget::Popup(popup.key));
+            scale.whole_size(popup.positioner.size) == popup.surface.size()
+        };
+        let popups = self.popups.iter().filter(|popup| !is_whole(popup));
+        let popups: Vec<PopupKey> = popups.map(|popup| popup.key).collect();
+        for key in popups {
+            self.place_popup(key)?;
+        }
+        Ok(())
+    }
+
+    /// Have popup `key` placed by what its positioner says now.
+    fn place_popup(&mut self, key: PopupKey) -> Result<(), SurfaceError> {
+        let Some(popup) = self.popups.iter().find(|p| p.key == key) else {
+            return Ok(());
+        };
+        let wanted = popup.positioner;
         let Some(role) = popup.popup().map(|popup| popup.xdg_popup.clone()) else {
             return Ok(());
         };
@@ -2739,7 +2767,8 @@ impl Window {
             return Ok(());
         };
         let positioner = wm_base.create_positioner(&self.qh, ());
-        let size = self.scale_of(SurfaceTarget::Popup(key)).whole_size(size);
+        let scale = self.scale_of(SurfaceTarget::Popup(key));
+        let size = scale.whole_size(wanted.size);
         Positioner { size, ..wanted }.apply(&positioner);
         role.reposition(&positioner, 0);
         positioner.destroy();

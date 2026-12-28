@@ -282,10 +282,11 @@ mod tests {
     const SCALES: [u32; 4] = [150, 180, 210, 240];
 
     /// At scale 1 every number stays as it is, also one that is no whole pixel.
-    // Mutation checks: leave out any of the `is_one`.
+    // Mutation checks: leave out the `is_one` of `edge`, `thickness`, `rect` or `allocation`.
     #[test]
     fn nothing_changes_at_scale_one() {
         let one = Scale::ONE;
+        assert_eq!(one.edge(0.3), 0.3);
         let rect = Rect::new(0.3, 7.5, 10.4, 0.7);
         assert_eq!(one.rect(rect), rect);
         assert_eq!(one.thickness(0.4).to_bits(), 0.4_f32.to_bits());

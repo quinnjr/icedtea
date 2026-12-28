@@ -288,7 +288,7 @@ fn an_icon_is_drawn_for_its_pixels() {
 #[test]
 fn another_scale_is_heeded_at_once() {
     let view = |(): &()| -> View<()> {
-        let buttons = ["one", "two"].map(|text| button(text));
+        let buttons = ["one", "two"].map(button);
         box_(Orientation::Horizontal, buttons).halign(Align::Start)
     };
     let css = "button { border: 1px solid #000; padding: 3px; margin: 2px; }

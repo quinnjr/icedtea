@@ -22,6 +22,9 @@ use icedtea_ui::window::popup::{PopupAnchorPoint, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+/// The size of a window that is whole pixels at each of the scales.
+const WHOLE: (u32, u32) = (304, 44);
+const TOP: zwlr_layer_surface_v1::Anchor = zwlr_layer_surface_v1::Anchor::Top;
 const SCALES: [f64; 4] = [1.25, 1.5, 1.75, 2.0];
 
 type Rgb = [u8; 3];
@@ -47,21 +50,25 @@ fn bars<Msg: Clone + 'static>() -> View<Msg> {
     box_(Orientation::Horizontal, bars)
 }
 
-/// An app with a window in the corner, which opens a menu at a click. Gives how many frames it has
+/// An app with a window in a corner, at the top or `at` the bottom, which opens a menu at a click. Gives how many frames it has
 /// drawn.
-fn open(compositor: &Compositor) -> Arc<AtomicU64> {
+fn open(
+    compositor: &Compositor,
+    at: zwlr_layer_surface_v1::Anchor,
+    size: (u32, u32),
+) -> Arc<AtomicU64> {
     let socket = compositor.socket_path().to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let spec = SurfaceSpec {
             role: Role::Layer(LayerSpec {
                 layer: zwlr_layer_shell_v1::Layer::Top,
-                anchor: zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left,
+                anchor: at | zwlr_layer_surface_v1::Anchor::Left,
                 margin: [0; 4],
                 exclusive_zone: 0,
                 keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::None,
             }),
-            size: (301, 41),
+            size,
             title: "sharp".to_owned(),
             app_id: "org.icedtea.Sharp".to_owned(),
         };
@@ -129,7 +136,7 @@ fn wait_for(what: &str, mut is: impl FnMut() -> Option<String>) {
     }
 }
 
-/// The scale of the output changes while all of them are shown, and each is drawn once for that.
+/// The scale of the output changes while a window is shown, and it is drawn once for that.
 // Mutation checks: do not bind the viewporter; have `Scales::listen` ask for no fraction; give a
 // popup the size that was asked for.
 #[test]
@@ -138,7 +145,7 @@ fn a_surface_is_drawn_for_each_scale_its_output_gets() {
     let output = OutputManagerClient::outputs(&compositor.socket)[0]
         .name
         .clone();
-    let frames = open(&compositor);
+    let frames = open(&compositor, TOP, WHOLE);
     let mut screen = ScreencopyClient::spawn(&compositor.socket);
     wait_for("at 1", || flaw(&screen.capture(), WINDOW, 1));
     for scale in SCALES {
@@ -164,7 +171,7 @@ fn a_new_surface_is_drawn_for_its_output_at_once() {
             .name
             .clone();
         OutputManagerClient::apply(&compositor.socket, &output, OutputChange::Scale(scale));
-        let frames = open(&compositor);
+        let frames = open(&compositor, TOP, WHOLE);
         let commits = || {
             compositor.settle();
             std::thread::sleep(Duration::from_millis(300));
@@ -209,5 +216,50 @@ fn a_new_surface_is_drawn_for_its_output_at_once() {
         wait_for(&format!("the menu at {scale}"), || {
             flaw(&screen.capture(), MENU, thick)
         });
+    }
+}
+
+/// A surface that does not begin where a pixel does, for the output is not a whole number of them,
+/// and a menu that stays open as the scale changes.
+// Mutation checks: ask for the size as it is, for the window as it opens, or as the scale changes;
+// or for the menu then.
+#[test]
+fn what_is_between_pixels_is_sharp_all_the_same() {
+    let compositor = Compositor::spawn();
+    let output = OutputManagerClient::outputs(&compositor.socket)[0]
+        .name
+        .clone();
+    let scale = |scale: f64| {
+        let change = OutputChange::ResizeScaled(1282, 723, scale);
+        OutputManagerClient::apply(&compositor.socket, &output, change);
+        compositor.settle();
+    };
+    scale(1.75);
+    let _frames = open(
+        &compositor,
+        zwlr_layer_surface_v1::Anchor::Bottom,
+        (301, 41),
+    );
+    let mut screen = ScreencopyClient::spawn(&compositor.socket);
+    wait_for("the window", || flaw(&screen.capture(), WINDOW, 1));
+    let [left, _, _, bottom] = bounds(&screen.capture(), WINDOW[1]).expect("it is there");
+    let mut pointer = VirtualPointerClient::spawn(&compositor.socket);
+    pointer.motion_absolute(left as f64 + 20.0, bottom as f64 - 5.0, 1282, 723);
+    pointer.frame();
+    pointer.pump();
+    compositor.settle();
+    for is_down in [true, false] {
+        pointer.button(BTN_LEFT, is_down);
+        pointer.frame();
+    }
+    pointer.pump();
+    wait_for("the menu", || flaw(&screen.capture(), MENU, 1));
+    for new in [1.25, 1.5, 2.0, 1.75] {
+        scale(new);
+        for (name, colours) in [("window", WINDOW), ("menu", MENU)] {
+            wait_for(&format!("the {name} at {new}"), || {
+                flaw(&screen.capture(), colours, new as usize)
+            });
+        }
     }
 }
