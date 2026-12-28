@@ -322,6 +322,8 @@ struct Model {
     /// The locker that was started last, and when. `None` once anything has happened since that
     /// is a reason to try again at once, or that has others in its place.
     last_started: Cell<Option<(i32, Instant)>>,
+    /// The pid of the newest locker, however long ago that was.
+    newest: Cell<i32>,
     /// A lock is asked for just now, and no locker was started for that yet: one may be running.
     is_asked: Cell<bool>,
     /// When it failed to lock soon after that, unless there is a reason since to try again at once.
@@ -496,11 +498,22 @@ impl World for Here {
         if is_at_once && is_retry && !is_for_locked && !model.is_locked.get() {
             model.is_wrong("a locker that has just failed is tried again at once");
         }
+        // Without an answer as its shell ended it is not known to be there.
+        let is_known = !model.is_locked.get() && !model.was_silent.get();
+        let is_in_background = |it: &Process| {
+            let is_newest = it.is_adopted && it.locker == model.newest.get();
+            is_newest && it.state.load(Ordering::Relaxed) == RUNS
+        };
+        let is_keeper = model.runs.get() == Some(Who::Keeper);
+        if is_keeper && is_known && model.lockers.borrow().iter().any(is_in_background) {
+            model.is_wrong("a second locker beside the one in the background");
+        }
         model.was_started_locked.set(model.is_locked.get());
         model.started_at.set(model.locks.get());
         let locker = Arc::new(AtomicU8::new(RUNS));
         let pid = model.add_locker(&locker, None);
         model.last_started.set(Some((pid, model.now.get())));
+        model.newest.set(pid);
         if model.runs.get() == Some(Who::Logind) {
             model.is_asked.set(false);
         }
@@ -622,6 +635,7 @@ impl Model {
             was_started_locked: Cell::new(false),
             started_at: Cell::new(0),
             last_started: Cell::new(None),
+            newest: Cell::new(NO_PID),
             is_asked: Cell::new(false),
             failed_at: Cell::new(None),
             is_failure_seen: Cell::new(false),
@@ -1774,7 +1788,7 @@ const LONGER_SPLIT: [&[Event]; 25] = [
 ];
 
 /// How many points a thread may be slow at.
-const POINTS: u8 = 11;
+const POINTS: u8 = 12;
 
 /// The first of those that go wrong are as short as can be: nothing that begins with one of
 /// them is gone through. `MODEL_LENGTH=7` takes half a minute, and so does `MODEL_SPLIT=6`, for
