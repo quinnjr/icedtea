@@ -297,3 +297,24 @@ impl OwnSize {
         self.told_at = self.told_at.and_then(|at| at.checked_sub(time));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mutation check: have the default one be held; or have `pass` move what is not.
+    #[test]
+    fn only_a_held_clock_stands_still_and_is_moved_on() {
+        let real = AnswerClock::default();
+        real.pass(3_600_000);
+        let before = Instant::now();
+        assert!(real.now() >= before && real.now() <= Instant::now());
+
+        let held = AnswerClock::held();
+        let at = held.now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(held.now(), at);
+        held.clone().pass(2000);
+        assert_eq!(held.now(), at + Duration::from_secs(2));
+    }
+}
