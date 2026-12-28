@@ -15,6 +15,7 @@ pub mod input;
 pub mod input_method;
 pub mod layout;
 pub mod lock;
+pub mod own_size;
 pub mod render;
 mod sleep;
 mod start_menu;

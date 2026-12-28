@@ -24,8 +24,8 @@ mod x11;
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_contract::WindowId;
 use icedtea_harness::{
-    Compositor, DataControlClient, SessionLockClient, TestClient, VirtualPointerClient,
-    advertised_globals,
+    Compositor, DataControlClient, OutputChange, OutputManagerClient, SessionLockClient,
+    TestClient, VirtualPointerClient, advertised_globals,
 };
 use x11::*;
 use x11rb::connection::Connection;
@@ -559,6 +559,116 @@ fn an_x11_window_is_configured_before_it_is_mapped() {
     );
     let wait = Duration::from_secs(10);
     assert!(poll_x_geometry(&conn, win, wait, |g| (g.width, g.height) == (484, 316)));
+}
+
+/// An X11 window that opens larger than the screen is as large as that, and one that no longer
+/// fits is made smaller, behind the lock too. The X server has it so as well. It has its own size
+/// again where there is room, that which it asked for as it opened, or later.
+// Mutation checks: open it as large as it asks; have it follow at the size it has; do not remember
+// what it asked for as it opened; go on with that once it asks for another; have its first request
+// be a choice, or the second; tell it nothing while the session is locked.
+#[test]
+fn an_x11_window_is_no_larger_than_the_screen() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = map_managed_x11(&conn, &screen, 2000, 1500);
+    poll_for_window(&comp, map_timeout()).expect("no window");
+    let bar = i32::from(TITLE_BAR_HEIGHT);
+    let assert_is_all = |(width, height): (i32, i32)| {
+        let is = |it: &x11rb::protocol::xproto::GetGeometryReply| {
+            (i32::from(it.width), i32::from(it.height)) == (width, height - bar)
+        };
+        let is_told = poll_x_geometry(&conn, win, map_timeout(), is);
+        let frame = comp.snapshot().windows[0].geometry;
+        assert!(is_told, "{width}x{height}: {frame:?}");
+        assert_eq!((frame.x, frame.y), (0, 0));
+        assert_eq!((frame.width, frame.height), (width, height));
+    };
+    let (width, height) = comp.output_size();
+    assert_is_all((width, height));
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    let scale = |scale: f64| {
+        OutputManagerClient::apply(&comp.socket, name, OutputChange::Scale(scale));
+        // The scale is one of a hundred and twenty parts at most, so this is only nearly right.
+        let wanted = f64::from(width) / scale;
+        let deadline = Instant::now() + map_timeout();
+        while (f64::from(comp.output_size().0) - wanted).abs() > wanted / 50.0 {
+            assert!(
+                Instant::now() < deadline,
+                "{scale}: {:?}",
+                comp.output_size()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "not locked");
+    scale(2.0);
+    assert_is_all((width / 2, height / 2));
+    locker.unlock();
+    comp.settle();
+    let assert_has = |size: (i32, i32)| {
+        let is_told = poll_x_geometry(&conn, win, map_timeout(), |it| {
+            (i32::from(it.width), i32::from(it.height)) == size
+        });
+        let frame = comp.snapshot().windows[0].geometry;
+        assert!(is_told, "{size:?}: {frame:?}");
+        assert_eq!((frame.width, frame.height), (size.0, size.1 + bar));
+    };
+    scale(0.4);
+    assert_has((2000, 1500));
+    scale(2.0);
+    assert_is_all((width / 2, height / 2));
+    let ask = |(width, height): (i32, i32)| {
+        let size = ConfigureWindowAux::new()
+            .width(width as u32)
+            .height(height as u32);
+        conn.configure_window(win, &size).expect("ask");
+        conn.flush().expect("flush");
+        assert_has((width, height));
+    };
+    // What it makes of the size that it was told is no choice, in one go or in more.
+    let told = (width / 2, height / 2 - bar);
+    for asks in [
+        [(told.0 - 5, told.1 - 7), told],
+        [(told.0 - 5, told.1 - 7), (told.0 - 2, told.1 - 2)],
+    ] {
+        asks.into_iter().for_each(ask);
+        scale(0.4);
+        assert_has((2000, 1500));
+        scale(2.0);
+        assert_is_all((width / 2, height / 2));
+    }
+    // It is one later on. To be granted what it asked for gives it no more time.
+    std::thread::sleep(Duration::from_millis(1200));
+    ask((told.0 - 5, told.1 - 7));
+    std::thread::sleep(Duration::from_millis(1200));
+    ask((500, 300));
+    scale(1.0);
+    comp.settle();
+    assert_has((500, 300));
+    // A larger one always is.
+    ask((600, 300));
+    scale(2.0);
+    comp.settle();
+    assert_has((600, 300));
+    scale(4.0);
+    assert_is_all((width / 4, height / 4));
+    ask((330, 100));
+    scale(1.0);
+    comp.settle();
+    assert_has((330, 100));
 }
 
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM

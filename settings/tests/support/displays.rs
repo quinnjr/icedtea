@@ -273,21 +273,22 @@ impl SettingsDriver {
             screencopy,
             pointer,
             keyboard,
-            // The pointer goes all over them.
-            output: (
-                w as u32 * icedtea_harness::OUTPUTS.load(std::sync::atomic::Ordering::Relaxed),
-                h as u32,
-            ),
+            output: (0, 0),
             boot_background,
             page_root: page.to_string(),
             origin: (0, 0),
             window_size: (0, 0),
         };
         driver.wait_for_first_frame();
-        let (origin, size) = driver.wait_for_window_origin();
-        driver.origin = origin;
-        driver.window_size = size;
+        driver.find_window();
         driver
+    }
+
+    /// How large the outputs are together, which are side by side: the pointer goes all over them.
+    fn outputs_size(compositor: &Compositor) -> (u32, u32) {
+        let (w, h) = compositor.output_size();
+        let count = icedtea_harness::OUTPUTS.load(std::sync::atomic::Ordering::Relaxed);
+        (w as u32 * count, h as u32)
     }
 
     /// Press a key, by its evdev code, and let go of it.
@@ -296,8 +297,9 @@ impl SettingsDriver {
         self.keyboard.pump();
     }
 
-    /// Look where the window is: it goes along with its output.
+    /// Look where the window is, and how large the outputs are: it goes along with its own.
     pub fn find_window(&mut self) {
+        self.output = Self::outputs_size(&self.compositor);
         (self.origin, self.window_size) = self.wait_for_window_origin();
     }
 
@@ -689,6 +691,19 @@ impl SettingsDriver {
             }
             assert!(started.elapsed() < REACT, "#{id} does not come to rest");
             at = now;
+        }
+    }
+
+    /// Where `id` is, once the page is scrolled down as far as it has to be for all of it.
+    pub fn scrolled_to(&mut self, id: &str) -> Alloc {
+        let started = Instant::now();
+        loop {
+            let (at, pages) = (self.at_rest(id), self.alloc("pages"));
+            if at.y + at.h <= pages.y + pages.h {
+                return at;
+            }
+            assert!(started.elapsed() < REACT, "{at:?} is not in {pages:?}");
+            self.wheel(pages.x + 10, pages.y + pages.h / 2, 30.0);
         }
     }
 

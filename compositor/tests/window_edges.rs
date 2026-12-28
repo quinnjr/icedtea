@@ -2,6 +2,8 @@
 
 #[path = "support/desk.rs"]
 mod desk;
+#[path = "support/terminal.rs"]
+mod terminal;
 #[allow(dead_code)]
 #[path = "support/x11.rs"]
 mod x11;
@@ -13,6 +15,7 @@ use icedtea_harness::{
     OutputChange, OutputManagerClient, PopupAnchor, PopupGravity, PopupSpec, ScreencopyClient,
     SessionLockClient, TestClient, VirtualKeyboardClient,
 };
+use terminal::{CELL, NO_CELL, Terminal};
 use x11::*;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
@@ -119,6 +122,206 @@ fn every_side_and_corner_resizes_the_window() {
         assert_eq!(client.pointer_buttons().len(), clicks, "{cursor}");
     }
     client.detach();
+}
+
+/// A terminal is as large as before after any number of changes of the scale, and where it was:
+/// one that fits at each, one that does not, and one that the user has made larger by an edge.
+/// Also if it hears of the scale long after it was told what size it has, as one that was covered.
+// Mutation checks: always tell it the size that it has; have what it draws for another scale be a choice
+// of its size.
+#[test]
+fn a_terminal_does_not_get_smaller_with_each_scale() {
+    for (first, second) in [(1.0, 1.75), (1.25, 1.5)] {
+        for (size, by) in [((636, 364), 0), ((950, 500), 0), ((400, 300), 350)] {
+            let case = format!("{first} and {second}, {size:?} and {by}");
+            let mut desk = Desk::new();
+            let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+                .name
+                .clone();
+            let scale = |desk: &mut Desk, scale: f64| {
+                OutputManagerClient::apply(&desk.comp.socket, &name, OutputChange::Scale(scale));
+                desk.size = desk.comp.output_size();
+            };
+            scale(&mut desk, first);
+            let mut terminal = Terminal::open(&desk.comp, "cells", CELL, size);
+            assert!((terminal.scale - first).abs() < 0.01, "{case}: control");
+            // Somewhere that it cannot stay with the other scale.
+            desk.drag((100, 10), (60, 44));
+            assert!(desk.frame("cells").y > 0, "{case}: control");
+            if by > 0 {
+                let at = desk.frame("cells");
+                desk.drag(spots(at)[3].0, (by, 0));
+                terminal.answer(&desk.comp, true);
+                assert!(desk.frame("cells").width > at.width + by - 10, "{case}");
+            }
+            let before = desk.frame("cells");
+            let mut between = None;
+            for round in 0..10 {
+                scale(&mut desk, second);
+                terminal.answer(&desk.comp, true);
+                let is = desk.frame("cells");
+                assert_eq!(*between.get_or_insert(is), is, "{case}, {round}");
+                scale(&mut desk, first);
+                terminal.answer(&desk.comp, true);
+                assert_eq!(desk.frame("cells"), before, "{case}, {round}");
+            }
+            assert!((terminal.scale - first).abs() < 0.01, "{case}: control");
+            for next in [second, first] {
+                scale(&mut desk, next);
+                terminal.answer(&desk.comp, false);
+                std::thread::sleep(std::time::Duration::from_millis(2100));
+                terminal.answer(&desk.comp, true);
+            }
+            assert_eq!(desk.frame("cells"), before, "{case}, late");
+            terminal.client.detach();
+        }
+    }
+}
+
+/// A size that a client chooses is its own from then on, however soon after another scale that is,
+/// and it is told no other: not at once, not as the focus moves, and not with the next scale.
+// Mutation checks: tell it what it was given; have a larger one be its answer.
+#[test]
+fn a_client_has_the_size_that_it_chooses() {
+    use std::time::Duration;
+    for wait in [0, 500, 1500, 2300] {
+        let desk = Desk::new();
+        let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+            .name
+            .clone();
+        let scale = |scale: f64| {
+            OutputManagerClient::apply(&desk.comp.socket, &name, OutputChange::Scale(scale));
+        };
+        let mut window = Terminal::open(&desk.comp, "chooses", NO_CELL, (600, 300));
+        scale(1.25);
+        window.catch_up(&desk.comp);
+        assert!(window.answer_once(true), "{wait} ms: control");
+        std::thread::sleep(Duration::from_millis(wait));
+        window.resize((800, 450));
+        let heard = window.client.sizes().len();
+        let mut assert_has_it = |when: &str| {
+            window.answer(&desk.comp, true);
+            let is = desk.frame("chooses");
+            assert_eq!(
+                (is.width, is.height - TITLE_BAR),
+                (800, 450),
+                "{wait} ms, {when}"
+            );
+        };
+        assert_has_it("at once");
+        let mut other = TestClient::map_decorated_toplevel(&desk.comp.socket, "other", "other");
+        assert_has_it("without the focus");
+        other.pump();
+        other.detach();
+        desk.comp.settle();
+        assert_has_it("with it again");
+        for next in [1.0, 1.25, 1.0] {
+            scale(next);
+            assert_has_it("another scale");
+        }
+        let told = &window.client.sizes()[heard..];
+        assert!(
+            told.iter().all(|size| *size == (800, 450)),
+            "{wait} ms: {told:?}"
+        );
+        window.client.detach();
+    }
+}
+
+/// Foot acknowledges a size at once and draws it some time later. What it is told meanwhile, as the
+/// focus moves, is the same size still, and to draw its old one once more loses nothing. Also if the
+/// scale changes only long after.
+// Mutation checks: tell it the size that it has with what else it is told; tell it what it has just
+// drawn itself.
+#[test]
+fn a_terminal_may_draw_later_than_it_acknowledges() {
+    use std::time::Duration;
+    for (first, second) in [(1.0, 1.75), (1.25, 1.5)] {
+        for (is_focus, is_late, rounds, wait) in [
+            (true, false, 10, 0),
+            (false, true, 10, 0),
+            (true, false, 2, 4000),
+        ] {
+            let case = format!("{first} and {second}, focus {is_focus}, late {is_late}, {wait}");
+            let desk = Desk::new();
+            let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+                .name
+                .clone();
+            let scale = |scale: f64| {
+                OutputManagerClient::apply(&desk.comp.socket, &name, OutputChange::Scale(scale));
+            };
+            scale(first);
+            let mut terminal = Terminal::open(&desk.comp, "cells", CELL, (336, 208));
+            let before = desk.frame("cells");
+            for round in 0..rounds {
+                for next in [second, first] {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    scale(next);
+                    terminal.catch_up(&desk.comp);
+                    terminal.ack();
+                    terminal.redraw();
+                    terminal.catch_up(&desk.comp);
+                    let mut told = terminal.ack();
+                    if is_late {
+                        terminal.redraw();
+                    }
+                    if is_focus {
+                        let other = TestClient::map_toplevel(&desk.comp.socket, "other", "other");
+                        terminal.catch_up(&desk.comp);
+                        told = terminal.ack().or(told);
+                        other.detach();
+                        terminal.catch_up(&desk.comp);
+                        told = terminal.ack().or(told);
+                    }
+                    if let Some(told) = told {
+                        terminal.resize(told);
+                    }
+                    terminal.answer(&desk.comp, true);
+                }
+                assert_eq!(desk.frame("cells"), before, "{case}: {round}");
+            }
+            terminal.client.detach();
+        }
+    }
+}
+
+/// A film has a buffer of any size, and that may be by chance what the window would have at another
+/// scale. It is not drawn for that, as nobody told it of one.
+// Mutation check: go by the buffer alone.
+#[test]
+fn a_film_is_not_drawn_for_another_scale() {
+    use std::time::Duration;
+    for (is_changed, wait) in [(false, 0), (true, 0), (true, 2300)] {
+        let case = format!("changed {is_changed}, {wait} ms");
+        let desk = Desk::new();
+        let name = OutputManagerClient::outputs(&desk.comp.socket)[0]
+            .name
+            .clone();
+        let scale = || {
+            OutputManagerClient::apply(&desk.comp.socket, &name, OutputChange::Scale(1.25));
+        };
+        if !is_changed {
+            scale();
+        }
+        let mut window = Terminal::open(&desk.comp, "film", NO_CELL, (600, 300));
+        if is_changed {
+            scale();
+            window.answer(&desk.comp, true);
+        }
+        assert!((window.scale - 1.25).abs() < 0.01, "{case}: control");
+        std::thread::sleep(Duration::from_millis(wait));
+        let heard = window.client.sizes().len();
+        window.show_film((400, 200), (800, 400));
+        window.catch_up(&desk.comp);
+        let is = desk.frame("film");
+        assert_eq!((is.width, is.height - TITLE_BAR), (400, 200), "{case}");
+        let told = &window.client.sizes()[heard..];
+        assert!(
+            told.iter().all(|size| *size == (400, 200)),
+            "{case}: {told:?}"
+        );
+        window.client.detach();
+    }
 }
 
 /// Whatever is above a grip has the pointer there: a window, the bar, a menu. What is below has it
