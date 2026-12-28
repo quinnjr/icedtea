@@ -16,6 +16,7 @@ use crate::css::node::Node;
 use crate::layout::{Allocation, Rect};
 use crate::view::controller::{Controller, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
+use crate::widgets::picture::DecodedPicture;
 
 /// A `GtkDrawingArea` whose `draw_func` is `draw`.
 #[must_use]
@@ -55,6 +56,8 @@ pub struct DrawingAreaC {
         reason = "the contract's own Prop::Draw signature; a type alias would only hide it"
     )]
     pub draw: Rc<dyn Fn(&mut Canvas<'_>, Rect, &mut PaintCx<'_>)>,
+    /// Shown instead of what `draw` does.
+    picture: Option<DecodedPicture>,
     /// `(content-width, content-height)`, the intrinsic size.
     pub content: (i32, i32),
     /// The last allocation the callback saw, for the resize signal.
@@ -72,6 +75,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for DrawingAreaC {
                 Some(Prop::Draw(f)) => Rc::clone(f),
                 _ => Rc::new(|_, _, _| {}),
             },
+            picture: match props.get(PropName::DrawFn) {
+                Some(Prop::Picture(picture)) => Some(picture.clone()),
+                _ => None,
+            },
             content: (
                 i32::try_from(props.int(PropName::WidthRequest, 0)).unwrap_or(0),
                 i32::try_from(props.int(PropName::HeightRequest, 0)).unwrap_or(0),
@@ -82,7 +89,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for DrawingAreaC {
 
     fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match (name, value) {
-            (PropName::DrawFn, Prop::Draw(f)) => self.draw = Rc::clone(f),
+            (PropName::DrawFn, Prop::Draw(f)) => {
+                self.draw = Rc::clone(f);
+                self.picture = None;
+            }
+            (PropName::DrawFn, Prop::Picture(picture)) => self.picture = Some(picture.clone()),
             (PropName::WidthRequest, Prop::Int(px)) => {
                 self.content.0 = i32::try_from(*px).unwrap_or(0);
             }
@@ -114,8 +125,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for DrawingAreaC {
         Some((self.content.0.max(0) as f32, self.content.1.max(0) as f32))
     }
 
-    fn ink(&self, _content: crate::layout::Rect) -> crate::layout::Rect {
-        crate::view::controller::ANYWHERE
+    // An application's callback may look at the pointer. A picture does not.
+    fn follows_pointer(&self) -> bool {
+        self.picture.is_none()
+    }
+
+    fn ink(&self, content: Rect) -> Rect {
+        match self.picture {
+            Some(_) => content,
+            None => crate::view::controller::ANYWHERE,
+        }
     }
 
     fn paint(
@@ -130,6 +149,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for DrawingAreaC {
             return false;
         }
         self.last_size = (content.width, content.height);
+        if let Some(picture) = &self.picture {
+            picture.draw(canvas, content);
+            return true;
+        }
         // Cloned out of `self` first: the callback borrows nothing of the
         // controller, and holding `&self.draw` across the call would conflict
         // with the `&mut self` this method holds.

@@ -21,7 +21,7 @@ use crate::widgets::image::image_named;
 use crate::widgets::label::LabelExt as _;
 use crate::widgets::level_bar::level_bar;
 use crate::widgets::link_button::link_button;
-use crate::widgets::picture::picture;
+use crate::widgets::picture::{DecodedPicture, picture, picture_sized};
 use crate::widgets::progress_bar::progress_bar;
 use crate::widgets::separator::separator;
 use crate::widgets::spinner::{SpinnerExt as _, spinner};
@@ -221,6 +221,17 @@ fn view(model: &Model) -> View<Msg> {
     box_(Orientation::Horizontal, [side, main.hexpand(true)]).spacing(4)
 }
 
+/// A red picture or a blue one, larger than the button it is in.
+fn pixels(is_red: bool) -> DecodedPicture {
+    let colour = if is_red {
+        [200, 0, 0, 255]
+    } else {
+        [0, 0, 200, 128]
+    };
+    let pixels = icedtea_contract::Pixels::new(4, 3, colour.repeat(12));
+    DecodedPicture::from_pixels(pixels.expect("they are all there"), 64).expect("a picture")
+}
+
 /// The widgets that are not on the first page.
 fn others(
     model: &Model,
@@ -236,6 +247,21 @@ fn others(
         "1"
     };
     let bar = button("on it").class("toolbar").class("osd");
+    // Either is drawn by the same widget.
+    let drawing = match model.text % 3 {
+        2 => drawing_area(|canvas, at, _| {
+            let colour = crate::css::value::Rgba {
+                r: 0.0,
+                g: 0.5,
+                b: 0.0,
+                a: 1.0,
+            };
+            canvas.draw_rect(&at.to_skia(), &crate::paint::fill_paint(colour));
+        })
+        .width_request(21)
+        .height_request(17),
+        n => picture_sized(&pixels(n == 0), 21, 17),
+    };
     let sides = ["start", "middle", "end"].map(|it| button(it).class("row"));
     let [start, middle, end] = sides;
     box_(
@@ -245,6 +271,7 @@ fn others(
             with(5, box_(Orientation::Vertical, rows)),
             center_box(start, middle, end),
             check_button("to check"),
+            button_from(drawing).class("row"),
             separator(Orientation::Horizontal),
             with(6, toggle_button("to toggle")),
             frame(link.markup(true).on_activate_link(|_| Msg::Busy)),

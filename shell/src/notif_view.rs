@@ -1750,7 +1750,8 @@ mod tests {
     /// A symbolic icon on a card is in the colour of its text, also when that changes while the
     /// card is up; and in every frame, also in one that was begun just before.
     // Mutation checks: have neither `recolour` nor `card_icon` change its colour; have
-    // `text_palette` go by the look there is, and not by the view's.
+    // `text_palette` go by the look there is, and not by the view's; have a picture equal only its
+    // clones.
     #[test]
     fn a_symbolic_icon_has_the_colour_of_the_cards_text() {
         use icedtea_registry_schema::ColorScheme;
@@ -1781,6 +1782,19 @@ mod tests {
             a: 1.0,
         });
         let image = DecodedPicture::from_icon(&picture, &black);
+        // In the same colours it is the same one, however often it is asked for them.
+        let white = icedtea_ui::css::value::Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let in_white = || {
+            let image = image.as_ref().expect("a picture");
+            Some(image.in_colours(&Palette::for_color(white)))
+        };
+        assert_eq!(in_white(), in_white());
+        assert_ne!(in_white(), image);
 
         let n = mk("app", 1);
         let key = n.key;

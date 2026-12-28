@@ -448,9 +448,7 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             icons: &mut *look.icons,
             text: None,
         };
-        #[cfg(test)]
         PAINTS.with(|n| n.set(n.get() + 1));
-        #[cfg(test)]
         PIXELS.with(|n| n.set(n.get() + pixels(part, self.shown.size)));
         let mut painter = ControllerPainter {
             instances: &mut *self.instances,
@@ -696,7 +694,6 @@ pub(super) fn copy(picture: &Surface, size: (u32, u32)) -> Result<Surface, Surfa
     Ok(copy)
 }
 
-#[cfg(test)]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -707,7 +704,6 @@ fn pixels(part: Option<Rect>, size: (u32, u32)) -> usize {
     part.map_or(all, |part| (part.width * part.height) as usize)
 }
 
-#[cfg(test)]
 thread_local! {
     /// How many times a surface has been painted.
     pub(super) static PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

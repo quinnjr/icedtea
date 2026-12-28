@@ -11,7 +11,6 @@ use icedtea_ui::view::builders::{
 };
 use icedtea_ui::view::{Cmd, View};
 use icedtea_ui::widgets::Orientation;
-use icedtea_ui::widgets::picture::DecodedPicture;
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::layer::BTN_LEFT;
 use icedtea_ui::window::pointer::{BTN_MIDDLE, BTN_RIGHT};
@@ -44,8 +43,6 @@ pub const GROUP: &str = "tray";
 pub const ICON_WIDTH: i32 = 32;
 pub const ARROW_WIDTH: i32 = 24;
 const IMAGE: i32 = 16;
-/// For an output of scale 4.
-const LARGEST_IMAGE: u32 = 64;
 
 /// An icon behind the arrow is a square of this side, and there are so many in a row.
 const CELL: i32 = 40;
@@ -124,9 +121,8 @@ fn picture<Msg: Clone + 'static>(tray: &Tray, name: &str, icon: &Icon) -> View<M
     if !icon.image.is_empty() {
         return image_named(&icon.image).pixel_size(IMAGE);
     }
-    let pixels = icon.pixels.clone();
-    if let Some(picture) = pixels.and_then(|it| DecodedPicture::from_pixels(it, LARGEST_IMAGE)) {
-        return picture_sized(&picture, IMAGE, IMAGE);
+    if let Some(picture) = &icon.picture {
+        return picture_sized(picture, IMAGE, IMAGE);
     }
     // Its initial, as on the cards of notifications.
     let initial = icon.name.chars().next().unwrap_or('?');

@@ -606,6 +606,37 @@ mod tests {
         (m, told)
     }
 
+    /// An icon of pixels costs this surface no more than it does the bar.
+    // Mutation check: make its picture for each view.
+    #[test]
+    fn an_icon_of_pixels_costs_nothing_while_it_stays() {
+        use crate::tray::tests::{hover, laptop, mail, middle_of, updates, work_of};
+        use icedtea_ui::view::{ScriptStep, Work};
+        let _alone = crate::style::tests::alone();
+        let red = [200, 0, 0, 255];
+        let made = || {
+            let (m, _) = model();
+            m.tray.borrow_mut().apply(mail(red));
+            m
+        };
+        let size = tray_view::keys_size(&made().tray.borrow());
+        let app = || {
+            App::new(made(), update, view)
+                .with_sheet_from(crate::style::following(crate::style::For::Panel))
+        };
+        let same = || {
+            let news = updates(laptop()).into_iter().chain([mail(red)]);
+            news.map(|it| ScriptStep::Message(system(it))).collect()
+        };
+        assert_eq!(work_of(app, size, &[], same), Work::default());
+        let at = middle_of(app(), size, "tray_icon_app:mail");
+        let work = work_of(app, size, &[], || hover(at));
+        assert_eq!(work.layouts, 0);
+        assert!(work.paints > 0, "it lights up");
+        let initial = middle_of(app(), size, "tray_icon_app:chat");
+        assert_eq!(work_of(app, size, &[], || hover(initial)), work);
+    }
+
     fn system(news: SystemUpdate) -> KeysMsg {
         KeysMsg::System(Arc::new(news))
     }

@@ -6,12 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use icedtea_contract::Pixels;
 use icedtea_contract::system::{
     AudioDevice, AudioState, BluetoothState, BrightnessState, Charge, ConnectionKind, Link,
     NetworkState, PairingRequest, PowerState, Reach,
 };
 use icedtea_registry_schema::tray::Places;
+use icedtea_ui::widgets::picture::DecodedPicture;
 
 use crate::system_client::{Outcome, Setting, Task};
 use crate::tray_items::{Item, ItemUpdate};
@@ -108,6 +108,9 @@ pub enum Step {
     Across,
 }
 
+/// How large the picture of an icon is at most: for an output of scale 4.
+const LARGEST_IMAGE: u32 = 64;
+
 /// What an icon shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Icon {
@@ -116,7 +119,7 @@ pub struct Icon {
     /// Its tooltip and accessible name.
     pub name: String,
     /// Shown where there is no `image`.
-    pub pixels: Option<Pixels>,
+    pub picture: Option<DecodedPicture>,
 }
 
 #[derive(Clone, Debug)]
@@ -246,7 +249,7 @@ impl Tray {
                     let icon = Icon {
                         image: item.icon.clone(),
                         name: item.name.clone(),
-                        pixels: item.pixels.clone(),
+                        picture: self.picture(&name, &item),
                     };
                     self.icons.insert(name.clone(), icon);
                 }
@@ -263,6 +266,21 @@ impl Tray {
             }
             // It is for the pop-up that asked.
             ItemUpdate::Menu(..) | ItemUpdate::NoMenu(_) | ItemUpdate::Activated(..) => {}
+        }
+    }
+
+    /// The picture of `item`, if it is to be shown. The one that is there already stays for the
+    /// same pixels: another would have all of the bar painted again.
+    fn picture(&self, name: &str, item: &Item) -> Option<DecodedPicture> {
+        if !item.icon.is_empty() {
+            return None;
+        }
+        let pixels = item.pixels.as_ref()?;
+        let last = self.items.get(name).and_then(|last| last.pixels.as_ref());
+        let shown = self.icons.get(name).and_then(|icon| icon.picture.as_ref());
+        match shown.filter(|_| last == Some(pixels)) {
+            Some(shown) => Some(shown.clone()),
+            None => DecodedPicture::from_pixels(pixels.clone(), LARGEST_IMAGE),
         }
     }
 
@@ -438,7 +456,7 @@ fn icon(image: impl Into<String>, name: impl Into<String>) -> Option<Icon> {
     Some(Icon {
         image: image.into(),
         name: name.into(),
-        pixels: None,
+        picture: None,
     })
 }
 
@@ -554,6 +572,13 @@ pub(crate) mod tests {
     use icedtea_contract::system::{
         AudioDevice, BatteryWarning, BluetoothDevice, Connection, WifiNetwork,
     };
+    use icedtea_ui::anim::ManualClock;
+    use icedtea_ui::icons::IconTheme;
+    use icedtea_ui::text::FontDatabase;
+    use icedtea_ui::view::{App, Painting, ScriptStep, Work};
+    use icedtea_ui::window::{InputEvent, SurfaceTarget};
+    use std::rc::Rc;
+    use std::time::Duration;
 
     /// A laptop with all that there is an icon for.
     pub(crate) fn laptop() -> System {
@@ -616,6 +641,94 @@ pub(crate) mod tests {
             SystemUpdate::Power(system.power),
             SystemUpdate::Brightness(system.brightness),
         ]
+    }
+
+    /// A program's icon, which has only pixels, all of this colour.
+    pub(crate) fn mail(colour: [u8; 4]) -> SystemUpdate {
+        let item = Item {
+            name: "Mail".into(),
+            icon: String::new(),
+            pixels: icedtea_contract::Pixels::new(32, 32, colour.repeat(32 * 32)),
+            is_passive: false,
+            is_menu: false,
+            has_menu: false,
+        };
+        SystemUpdate::Item(ItemUpdate::Is("app:mail".into(), item))
+    }
+
+    /// What `last` costs an app after `begin`, once all that is owed for that is done.
+    pub(crate) fn work_of<M: 'static, Msg: Clone + 'static>(
+        app: impl Fn() -> App<M, Msg>,
+        size: (u32, u32),
+        begin: &[Msg],
+        last: impl Fn() -> Vec<ScriptStep<Msg>>,
+    ) -> Work {
+        let run = |last: Vec<ScriptStep<Msg>>| {
+            let settle = || (0..4).map(|_| ScriptStep::Advance(Duration::from_secs(1)));
+            let steps = begin.iter().cloned().map(ScriptStep::Message);
+            let steps = steps.chain(settle()).chain(last).collect();
+            let app = app().with_painting(Painting::Changes);
+            let frames = app.run_offscreen(size, Rc::new(ManualClock::new()), steps);
+            frames.expect("it runs").work()
+        };
+        run(last()).since(run(Vec::new()))
+    }
+
+    /// The pointer comes to there, and nothing is owed for it any more. Its tooltip is yet to come.
+    pub(crate) fn hover<Msg>((x, y): (f64, f64)) -> Vec<ScriptStep<Msg>> {
+        let enter = ScriptStep::Event(InputEvent::PointerEnter {
+            x,
+            y,
+            serial: 1,
+            target: SurfaceTarget::Window,
+        });
+        let settle = (0..4).map(|_| ScriptStep::Advance(Duration::from_millis(50)));
+        std::iter::once(enter).chain(settle).collect()
+    }
+
+    /// The middle of what has this id.
+    pub(crate) fn middle_of<M: 'static, Msg: Clone + 'static>(
+        app: App<M, Msg>,
+        size: (u32, u32),
+        id: &str,
+    ) -> (f64, f64) {
+        let sheet = crate::style::sheet_for(icedtea_ui::gallery::Theme::Dark);
+        let icons = IconTheme::with_name_and_roots("hicolor", Vec::new());
+        let clock = Rc::new(ManualClock::new());
+        let probe = app.probe(size, sheet, FontDatabase::new(), icons, clock);
+        let probe = probe.expect("it lays out");
+        let mut all = probe.root().descendants();
+        let node = all.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+        let at = probe.allocation(&node.expect("it is there"));
+        let at = at.expect("it has a place").border_box;
+        let middle = (at.x + at.width / 2.0, at.y + at.height / 2.0);
+        (middle.0.into(), middle.1.into())
+    }
+
+    /// The picture of an icon is made once, and again only for other pixels.
+    // Mutation checks: keep it whatever the pixels are; make it each time; make it of an icon that
+    // the theme has.
+    #[test]
+    fn the_picture_of_an_icon_is_there_for_as_long_as_its_pixels() {
+        let picture = |tray: &Tray| tray.icon("app:mail").and_then(|icon| icon.picture.clone());
+        let mut tray = tray();
+        tray.apply(mail([255, 0, 0, 255]));
+        let red = picture(&tray).expect("a picture");
+        tray.apply(mail([255, 0, 0, 255]));
+        assert_eq!(picture(&tray).as_ref(), Some(&red));
+        assert_eq!(picture(&tray.for_another_surface()).as_ref(), Some(&red));
+        tray.apply(mail([0, 0, 255, 255]));
+        let blue = picture(&tray).expect("another");
+        assert_ne!(blue, red);
+
+        let mut named = mail([0, 0, 255, 255]);
+        if let SystemUpdate::Item(ItemUpdate::Is(_, item)) = &mut named {
+            item.icon = "mail".into();
+        }
+        tray.apply(named);
+        assert_eq!(picture(&tray), None);
+        tray.apply(mail([0, 0, 255, 255]));
+        assert!(picture(&tray).is_some());
     }
 
     pub(crate) fn tray() -> Tray {

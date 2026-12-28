@@ -1839,7 +1839,6 @@ impl LayoutTree {
         available: taffy::Size<taffy::AvailableSpace>,
         measure: &mut dyn Measure,
     ) -> Result<(), LayoutError> {
-        #[cfg(test)]
         LAYOUTS.with(|n| n.set(n.get() + 1));
         let root_id = *self.ids.get(&root.opaque()).ok_or(LayoutError::Unsynced)?;
         // `taffy`'s own dirty tracking only fires from `set_style`: a leaf's
@@ -1954,7 +1953,6 @@ impl LayoutTree {
     }
 }
 
-#[cfg(test)]
 thread_local! {
     /// How many times a tree has been laid out.
     pub(crate) static LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

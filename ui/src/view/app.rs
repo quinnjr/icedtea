@@ -491,9 +491,48 @@ impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
 pub struct Frames {
     size: (u32, u32),
     frames: Vec<Vec<u8>>,
+    work: Work,
+}
+
+/// What a script had an app do, over all its surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// How often one was laid out.
+    pub layouts: usize,
+    /// How often one, or a part of one, was painted.
+    pub paints: usize,
+    /// How many pixels those had.
+    pub pixels: usize,
+}
+
+impl Work {
+    /// All of this thread so far.
+    fn so_far() -> Work {
+        Work {
+            layouts: crate::layout::LAYOUTS.get(),
+            paints: frame::PAINTS.get(),
+            pixels: frame::PIXELS.get(),
+        }
+    }
+
+    /// What it was more than `before`.
+    #[must_use]
+    pub fn since(self, before: Work) -> Work {
+        Work {
+            layouts: self.layouts - before.layouts,
+            paints: self.paints - before.paints,
+            pixels: self.pixels - before.pixels,
+        }
+    }
 }
 
 impl Frames {
+    /// What it took. A captured frame is painted once more than it would be.
+    #[must_use]
+    pub fn work(&self) -> Work {
+        self.work
+    }
+
     /// How many frames were captured.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1139,6 +1178,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         self
     }
 
+    /// Paint like this, whatever `ICEDTEA_PAINT` says.
+    #[must_use]
+    pub fn with_painting(mut self, painting: Painting) -> Self {
+        self.painting = painting;
+        self
+    }
+
     /// Write `probe <label> <x> <y>` and `alloc <id> <x> <y> <w> <h>` lines to
     /// `path`, once per frame in which they change.
     ///
@@ -1493,9 +1539,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             expect(unused_mut, reason = "only a test has one that holds")
         )]
         let mut holds = false;
+        let before = Work::so_far();
         let mut frames = Frames {
             size,
             frames: Vec::new(),
+            work: Work::default(),
         };
         // M5-D9, P0-D4: same report, same dedup, as `run` -- offscreen just
         // has no window to publish from.
@@ -1722,6 +1770,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 break;
             }
         }
+        frames.work = Work::so_far().since(before);
         Ok(frames)
     }
 }

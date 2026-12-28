@@ -2177,7 +2177,7 @@ pub fn frame_hook(
 mod tests {
     use super::*;
     use icedtea_contract::{Rectangle, Snapshot, WindowId, WorkspaceInfo};
-    use icedtea_ui::view::{EventKind, PropName};
+    use icedtea_ui::view::{EventKind, PropName, Work};
 
     /// Run a `Cmd`'s side effects the way the loop does: `Cmd::Task` bodies,
     /// in order, after the fold. Anything else is inert here — `Cmd::OpenPopup`
@@ -2941,6 +2941,67 @@ mod tests {
             ];
             looks::assert_one_frame(app, (400, 300), begin, Msg::LookChanged);
         }
+    }
+
+    /// An icon of pixels costs nothing for a message that changes nothing, and
+    /// only what is around its button when the pointer comes to it.
+    // Mutation checks: make its picture anew for each view, or for each message; have no picture
+    // equal itself; have it draw anywhere, or follow the pointer.
+    #[test]
+    fn an_icon_of_pixels_has_the_bar_painted_only_where_it_changes() {
+        use crate::tray::tests::{hover, laptop, mail, middle_of, updates, work_of};
+        use icedtea_ui::view::app::ScriptStep;
+        let _alone = crate::style::tests::alone();
+        const BAR: (u32, u32) = (1280, 40);
+        let red = [200, 0, 0, 255];
+        let app = |side: Side| {
+            move || {
+                let (mut m, _, _) = seeded();
+                m.bar_width = 1280;
+                let mut tray = m.tray.borrow_mut();
+                for news in updates(laptop()).into_iter().chain([mail(red)]) {
+                    tray.apply(news);
+                }
+                tray.put("app:mail", &Target::End(side));
+                drop(tray);
+                let hook = popup_hook(Rc::clone(&m.dismissed_popover));
+                icedtea_ui::view::App::new(m, update, view)
+                    .with_sheet_from(crate::style::following(crate::style::For::Panel))
+                    .on_popup(hook)
+            }
+        };
+        let tell = |news: SystemUpdate| Msg::System(Arc::new(news));
+        let same = || {
+            let news = updates(laptop()).into_iter().chain([mail(red)]);
+            news.map(|it| ScriptStep::Message(tell(it))).collect()
+        };
+        let opened = [Msg::Tray(TrayMsg::ArrowClicked)];
+        for (side, begin) in [(Side::Bar, &[][..]), (Side::Behind, &opened)] {
+            let work = work_of(app(side), BAR, begin, same);
+            assert_eq!(work, Work::default(), "{side:?}");
+            let other = || vec![ScriptStep::Message(tell(mail([0, 0, 200, 255])))];
+            let work = work_of(app(side), BAR, begin, other);
+            // Without a window a popup is only laid out.
+            assert!(work.layouts > 0, "{side:?}: other pixels are shown");
+        }
+
+        let at = middle_of(app(Side::Bar)(), BAR, "tray_icon_app:mail");
+        let work = work_of(app(Side::Bar), BAR, &[], || hover(at));
+        assert_eq!(work.layouts, 0);
+        assert!(work.paints > 0, "it lights up");
+        assert!(work.pixels < 1280 * 40 / 8, "{work:?}");
+        // On the picture itself, where nothing changes any more.
+        let more = || {
+            let motion = icedtea_ui::window::InputEvent::PointerMotion {
+                x: at.0 + 1.0,
+                y: at.1,
+                time_ms: 1,
+            };
+            let mut steps = hover(at);
+            steps.push(ScriptStep::Event(motion));
+            steps
+        };
+        assert_eq!(work_of(app(Side::Bar), BAR, &[], more), work);
     }
 
     /// The bar's buttons are spaced by `#bar button { margin: 0 2px }` alone:
