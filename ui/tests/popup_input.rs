@@ -99,6 +99,84 @@ fn an_app_learns_the_key_of_the_popup_it_opened_and_of_its_dismissal() {
     );
 }
 
+/// An Escape that ends a drag in a popup leaves the popup, and the next one closes it.
+// Mutation checks: leave `ends_drag` out of `dismiss_popup_on_escape`, or `is_spent`.
+#[test]
+fn an_escape_ends_a_drag_in_a_popup_before_it_closes_that() {
+    let log: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = Rc::clone(&log);
+    let app = App::new(
+        Model::default(),
+        move |_: &mut Model, msg: Msg| match msg {
+            Msg::Open => Cmd::OpenPopup {
+                anchor: PopupAnchorPoint::Rect(Rect::new(0.0, 0.0, 40.0, 20.0)),
+                positioner: Positioner::menu(Rect::new(0.0, 0.0, 40.0, 20.0), (80, 40)),
+                view: Rc::new(|| {
+                    let row = button::<Msg>("row")
+                        .drag_source("row")
+                        .on_drag_start(Msg::Picked(1))
+                        .on_drag_end(|_| Msg::Picked(2));
+                    box_(Orientation::Vertical, [row])
+                }),
+            },
+            other => {
+                sink.borrow_mut().push(format!("{other:?}"));
+                Cmd::None
+            }
+        },
+        |_: &Model| box_(Orientation::Horizontal, [button::<Msg>("clip")]),
+    )
+    .with_sheet(sheet())
+    .with_fonts(FontDatabase::probe_only())
+    .on_popup(|ev| match ev {
+        PopupEvent::Dismissed(key) => Some(Msg::Dismissed(key)),
+        _ => None,
+    });
+    let target = SurfaceTarget::Popup(PopupKey::from_raw(0));
+    let escape = |pressed: bool, repeat: bool| {
+        let mut key = icedtea_ui::widgets::headless::Headless::key("Escape");
+        (key.pressed, key.repeat) = (pressed, repeat);
+        ScriptStep::Event(InputEvent::Key(key))
+    };
+    app.run_offscreen(
+        (200, 60),
+        Rc::new(ManualClock::new()),
+        vec![
+            ScriptStep::Message(Msg::Open),
+            ScriptStep::Advance(Duration::from_millis(16)),
+            ScriptStep::Event(InputEvent::KeyboardEnter { serial: 1, target }),
+            ScriptStep::Event(InputEvent::PointerEnter {
+                x: 30.0,
+                y: 10.0,
+                serial: 1,
+                target,
+            }),
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: BTN_LEFT,
+                pressed: true,
+                serial: 2,
+                time_ms: 0,
+            }),
+            ScriptStep::Event(InputEvent::PointerMotion {
+                x: 50.0,
+                y: 10.0,
+                time_ms: 0,
+            }),
+            escape(true, false),
+            escape(true, true),
+            escape(false, false),
+            ScriptStep::Message(Msg::Picked(3)),
+            escape(true, false),
+        ],
+    )
+    .expect("offscreen run");
+    let closed = format!("{:?}", Msg::Dismissed(PopupKey::from_raw(0)));
+    assert_eq!(
+        log.borrow().as_slice(),
+        ["Picked(1)", "Picked(2)", "Picked(3)", closed.as_str()]
+    );
+}
+
 #[test]
 fn a_click_inside_a_popup_reaches_the_popups_own_handler() {
     let clock = Rc::new(ManualClock::new());

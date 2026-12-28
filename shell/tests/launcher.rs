@@ -862,13 +862,18 @@ fn tile_reorder_round_trips_through_save_and_reopen() {
         model.on_persist = Some(Rc::new(move |cfg| {
             persist_launcher_config(&reg, &opened, &cfg).expect("test write-back");
         }));
-        let _ = launcher_view::update(
-            &mut model,
-            LauncherMsg::ReorderTile {
-                source: "music".into(),
-                target: "firefox".into(),
-            },
-        );
+        let place = launcher_view::TilePlace {
+            shown: std::sync::Arc::from(["firefox".to_string(), "firetools".to_string()]),
+            index: 0,
+            is_after: false,
+        };
+        for msg in [
+            LauncherMsg::TileDragStarted("music".into()),
+            LauncherMsg::TileDraggedTo(Some(place)),
+            LauncherMsg::TileDropped,
+        ] {
+            let _ = launcher_view::update(&mut model, msg);
+        }
         let _ = launcher_view::update(&mut model, LauncherMsg::Close);
     }
 
