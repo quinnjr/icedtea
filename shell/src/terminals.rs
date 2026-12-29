@@ -108,7 +108,9 @@ fn switch_foot(scheme: ColorScheme, display: &OsStr) {
 /// configuration that is ready for the signals: they would end one that is still starting, and any
 /// other program. Of another user's nothing of this can be read.
 fn goes_by_us(process: &Path, display: &OsStr) -> bool {
-    if !is_foot(process) {
+    // What a foot starts is a foot too at first, and in the next moment the user's shell. In this
+    // order: one that has become the shell in between is no foot by the second look.
+    if !has_executed(process) || !is_foot(process) {
         return false;
     }
     let read = |name: &str| std::fs::read(process.join(name)).unwrap_or_default();
@@ -121,10 +123,6 @@ fn goes_by_us(process: &Path, display: &OsStr) -> bool {
     let caught = field("SigCgt:").and_then(|mask| u64::from_str_radix(mask, 16).ok());
     let both = [Signal::USR1, Signal::USR2].map(|signal| 1 << (signal.as_raw() - 1));
     if caught.is_none_or(|caught| both.iter().any(|one| caught & one == 0)) {
-        return false;
-    }
-    // What it starts is a foot too at first, and in the next moment the user's shell.
-    if field("PPid:").is_some_and(|parent| is_foot(&Path::new("/proc").join(parent))) {
         return false;
     }
     let environ = read("environ");
@@ -155,8 +153,8 @@ fn goes_by_us(process: &Path, display: &OsStr) -> bool {
 fn names_config<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> bool {
     /// Those with a value, but for the configuration.
     const SHORT: &[u8] = b"otTaDfwWpd";
-    const LONG: &str = "override term title app-id toplevel-tag working-directory font \
-        window-size-pixels window-size-chars pty log-level";
+    const LONG: &str = "override term title app-id class toplevel-tag working-directory font \
+        window-size-pixels window-size-chars pty print-pid log-level";
     while let Some(arg) = args.next() {
         let has_value_next = match arg {
             [b'-', b'c', ..] => return true,
@@ -172,6 +170,21 @@ fn names_config<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> bool {
         }
     }
     false
+}
+
+/// Whether it has begun to run a program since it was forked.
+fn has_executed(process: &Path) -> bool {
+    /// `PF_FORKNOEXEC` of the kernel.
+    const FORKED: u64 = 0x40;
+    let stat = std::fs::read(process.join("stat")).unwrap_or_default();
+    // The name of the program is in brackets, and may have some itself. The flags are the seventh
+    // after it (proc_pid_stat(5)).
+    let stat = String::from_utf8_lossy(&stat);
+    let flags = stat.rsplit_once(')').and_then(|(_, rest)| {
+        let flags = rest.split_ascii_whitespace().nth(6)?;
+        flags.parse::<u64>().ok()
+    });
+    flags.is_some_and(|flags| flags & FORKED == 0)
 }
 
 fn is_foot(process: &Path) -> bool {
@@ -282,6 +295,8 @@ mod tests {
             ("--config /a", true),
             ("-m -o font=x --config /a", true),
             ("--title x --font=y -c /a", true),
+            ("--class x -c /a", true),
+            ("--print-pid 3 -c /a", true),
             ("-m", false),
             ("sh -c true", false),
             ("--title x sh -c true", false),
@@ -314,6 +329,7 @@ mod tests {
         std::fs::write(at("early"), WAIT).expect("written");
         std::fs::write(at("half"), format!("trap : USR1\n{WAIT}")).expect("written");
         std::fs::write(at("starts"), "\"$HOME/foot\" \"$HOME/ready\"\nexit").expect("written");
+        std::fs::write(at("forks"), format!("({READY}\n{WAIT}) &\nwait")).expect("written");
         let display = format!("test-{}", std::process::id());
         let start = |log: &str, program: &str, script: &str, var: (&str, &str)| {
             let mut command = Command::new(at(program));
@@ -334,25 +350,32 @@ mod tests {
             ("another.log", "bar", "ready", none),
             ("early.log", "foot", "early", none),
             ("half.log", "foot", "half", none),
-            ("child.log", "foot", "starts", none),
+            ("forked.log", "foot", "forks", none),
             ("option.log", "foot", "option", none),
             ("display.log", "foot", "ready", ("WAYLAND_DISPLAY", "other")),
             ("dirs.log", "foot", "ready", ("XDG_CONFIG_DIRS", "/etc/xdg")),
             ("own.log", "foot", "ready", ("XDG_CONFIG_HOME", own)),
         ]
         .map(|(log, program, script, var)| (log, start(log, program, script, var)));
-        let _foot = start("foot.log", "foot", "ready", none);
+        // The second as a window that was opened from another.
+        let told = ["foot.log", "child.log"];
+        let _foot = start(told[0], "foot", "ready", none);
+        let _parent = start(told[1], "foot", "starts", none);
         let log = |name: &str| std::fs::read_to_string(at(name)).unwrap_or_default();
-        for name in others.iter().map(|other| other.0).chain(["foot.log"]) {
+        for name in others.iter().map(|other| other.0).chain(told) {
             until(name, || log(name) == "up\n");
         }
         let dir = at(DIR);
         let tell = |scheme| tell(&dir, scheme, OsStr::new(&display)).expect("told");
         tell(ColorScheme::Light);
-        until("light", || log("foot.log") == "up\nlight\n");
+        until("light", || {
+            told.iter().all(|name| log(name) == "up\nlight\n")
+        });
         tell(ColorScheme::Light);
         tell(ColorScheme::Dark);
-        until("dark", || log("foot.log") == "up\nlight\ndark\n");
+        until("dark", || {
+            told.iter().all(|name| log(name) == "up\nlight\ndark\n")
+        });
         for (name, child) in &mut others {
             assert_eq!(log(name), "up\n", "{name}");
             let ended = child.0.try_wait().expect("wait");
