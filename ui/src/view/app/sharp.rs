@@ -349,11 +349,11 @@ fn what_is_far_from_its_box_is_where_it_was() {
 fn a_caret_is_whole_pixels() {
     use crate::view::builders::{editable_label, entry, password_entry, search_entry, spin_button};
     let fields: [fn(&()) -> View<()>; 5] = [
-        |()| entry("mm").halign(Align::Start),
-        |()| search_entry("mm").halign(Align::Start),
-        |()| password_entry("mm").halign(Align::Start),
+        |()| entry("WW").halign(Align::Start),
+        |()| search_entry("WW").halign(Align::Start),
+        |()| password_entry("WW").halign(Align::Start),
         |()| spin_button(55.0, 0.0, 99.0).halign(Align::Start),
-        |()| editable_label("mm").halign(Align::Start),
+        |()| editable_label("WW").halign(Align::Start),
     ];
     let pointer = |x, y| InputEvent::PointerMotion { x, y, time_ms: 0 };
     let press = |pressed| InputEvent::PointerButton {
@@ -410,21 +410,30 @@ fn a_caret_is_whole_pixels() {
                     let inks = rows[first..=last]
                         .iter()
                         .filter(|row| row[start..start + wide].iter().any(|is| *is != BLACK));
-                    (is, inks.count())
+                    (is, inks.count(), rows)
                 };
-                let (thin, _) = caret(&["Home"]);
+                let (thin, _, without) = caret(&["Home"]);
                 assert_eq!(
                     thin.1,
                     scale.thickness(1.0) as usize,
                     "{scale:?}, field {index}"
                 );
-                let (block, inks) = caret(&["Home", "Insert"]);
+                let (block, inks, rows) = caret(&["Home", "Insert"]);
                 assert_eq!(block.0, thin.0, "{scale:?}, field {index}");
                 assert!(
                     block.1 > 4 && inks > 2,
                     "{scale:?}, field {index}: {block:?}, {inks}"
                 );
-                let (after, _) = caret(&["Home", "Insert", "Insert"]);
+                // The next letter is as it was, up to there.
+                let next = block.0 + block.1;
+                for (is, was) in rows.iter().zip(&without) {
+                    assert_eq!(
+                        is[next..],
+                        was[next..],
+                        "{scale:?}, field {index}, {margin}"
+                    );
+                }
+                let (after, ..) = caret(&["Home", "Insert", "Insert"]);
                 assert_eq!(after, thin, "{scale:?}, field {index}");
             }
         }
