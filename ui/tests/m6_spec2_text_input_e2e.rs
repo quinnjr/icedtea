@@ -454,3 +454,155 @@ fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
         "the entry has the keyboard again, but no session"
     );
 }
+
+/// What is typed into the fields of [`secrets_view`].
+#[derive(Clone, Debug, Default)]
+struct Secrets {
+    plain: String,
+    password: String,
+    /// Hidden from an `x` in it on, until there is a `z`.
+    turns: String,
+    typed: Arc<Mutex<[String; 3]>>,
+}
+
+fn secrets_view(model: &Secrets) -> View<(usize, String)> {
+    use icedtea_ui::view::builders::{box_, password_entry};
+    use icedtea_ui::widgets::entry::EntryExt as _;
+    use icedtea_ui::widgets::password_entry::PasswordEntryExt as _;
+    use icedtea_ui::widgets::types::Orientation;
+    let is_hidden = model.turns.contains('x') && !model.turns.contains('z');
+    let fields = [
+        entry(&model.plain),
+        password_entry(&model.password).show_peek_icon(true),
+        entry(&model.turns).visibility(!is_hidden),
+    ];
+    let fields = fields.into_iter().enumerate().map(|(index, field)| {
+        field
+            .id(&format!("field_{index}"))
+            .on_change(move |text: &str| (index, text.to_owned()))
+    });
+    box_(Orientation::Vertical, fields)
+}
+
+/// An input method that is there all the time gets nothing of a password, whether it is hidden or
+/// shown, nor of what an entry hides, and what it had before is void.
+// Mutation checks: tell of the text; let the session go on as the text is hidden; do not say that
+// it is hidden before the next key.
+#[test]
+fn an_input_method_gets_no_password() {
+    const TAB: u32 = 15;
+    const B: u32 = 48;
+    const C: u32 = 46;
+    const X: u32 = 45;
+    const Y: u32 = 21;
+    const Z: u32 = 44;
+    let compositor = Compositor::spawn();
+    let socket_path = compositor.socket_path().to_path_buf();
+    let typed: Arc<Mutex<[String; 3]>> = Arc::default();
+    let model = Secrets {
+        typed: typed.clone(),
+        ..Secrets::default()
+    };
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_entered = entered.clone();
+    std::thread::spawn(move || {
+        let window = open_window(&socket_path, "ime-secrets");
+        let update = |model: &mut Secrets, (index, text): (usize, String)| {
+            let fields = [&mut model.plain, &mut model.password, &mut model.turns];
+            fields
+                .into_iter()
+                .nth(index)
+                .expect("a field")
+                .clone_from(&text);
+            model.typed.lock().expect("typed")[index] = text;
+            Cmd::None
+        };
+        let _ = App::new(model, update, secrets_view)
+            .on_frame(move |window| {
+                let now = window.text_input_entered();
+                is_entered.store(now, std::sync::atomic::Ordering::SeqCst);
+            })
+            .run(window);
+    });
+    let mut vk = VirtualKeyboardClient::spawn(&compositor.socket);
+    let mut im = InputMethodClient::spawn(&compositor.socket);
+    let soon = || Instant::now() + Duration::from_secs(20);
+    assert!(
+        poll_until(soon(), || entered.load(std::sync::atomic::Ordering::SeqCst)),
+        "the text input never entered"
+    );
+    let has = |index: usize, text: &str| {
+        let is_there = || typed.lock().expect("typed")[index] == text;
+        assert!(poll_until(soon(), is_there), "{index} {text}: {typed:?}");
+    };
+    // The session begins with one word of the field, and goes on with another that has all of it.
+    // Before that what it says is out of date.
+    let begins = |im: &mut InputMethodClient, sessions: u32, content: (u32, u32)| {
+        let is_new = |im: &InputMethodClient| {
+            im.activates() >= sessions && im.content_types().ends_with(&[content; 2])
+        };
+        assert!(
+            im.wait_until(is_new),
+            "{sessions} {content:?}: {} {:?}",
+            im.activates(),
+            im.content_types()
+        );
+    };
+    let texts = |im: &InputMethodClient| -> Vec<String> {
+        im.surroundings()
+            .iter()
+            .map(|(text, ..)| text.clone())
+            .collect()
+    };
+
+    // A plain text it gets.
+    vk.key_press(TAB);
+    begins(&mut im, 1, (0, 0));
+    vk.key_press(KEY_A);
+    has(0, "a");
+    assert!(im.wait_until(|im| im.surroundings().last().is_some_and(|it| it.0 == "a")));
+
+    // Of a password nothing, by whatever way it comes in.
+    let before = (texts(&im), im.activates());
+    vk.key_press(TAB);
+    begins(&mut im, before.1 + 1, (0xc0, 8));
+    vk.key_press(B);
+    has(1, "b");
+    im.pump();
+    im.send_commit(None, Some("geheim"), None);
+    has(1, "bgeheim");
+    vk.key_press(C);
+    has(1, "bgeheimc");
+    std::thread::sleep(Duration::from_millis(200));
+    im.pump();
+    assert_eq!(texts(&im), before.0, "of the password");
+
+    // Then of an entry: all until it hides it, and nothing from there on, in another session.
+    let sessions = im.activates();
+    vk.key_press(TAB);
+    begins(&mut im, sessions + 1, (0, 0));
+    let sessions = im.activates();
+    vk.key_press(KEY_A);
+    has(2, "a");
+    vk.key_press(X);
+    has(2, "ax");
+    begins(&mut im, sessions + 1, (0xc0, 8));
+    let before = texts(&im);
+    vk.key_press(Y);
+    has(2, "axy");
+    im.pump();
+    im.send_commit(None, Some("geheim"), None);
+    has(2, "axygeheim");
+    std::thread::sleep(Duration::from_millis(200));
+    im.pump();
+    assert_eq!(texts(&im), before, "of what is hidden");
+    assert!(!before.iter().any(|text| text.contains('y')));
+    // Shown, it is a text as any other.
+    vk.key_press(Z);
+    has(2, "axygeheimz");
+    assert!(im.wait_until(|im| {
+        im.surroundings()
+            .last()
+            .is_some_and(|it| it.0 == "axygeheimz")
+    }));
+}

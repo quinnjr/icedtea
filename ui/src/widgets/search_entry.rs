@@ -335,7 +335,7 @@ mod tests {
                 Handler::Text(Rc::new(|text: &str| text.to_owned())),
             );
         });
-        let msgs = c.on_event(&Event::ImeCommit("に".to_owned()), &mut cx);
+        let msgs = c.on_event(&Event::ImeCommit("に".into()), &mut cx);
         assert_eq!(msgs, vec!["hiに".to_owned()]);
     }
 }

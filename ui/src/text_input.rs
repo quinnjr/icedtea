@@ -8,6 +8,8 @@
 //! map to the wire `content_type` values. The live proxy wrapper
 //! ([`TextInputConn`]) and the `Window` wiring sit on top of this.
 
+use zeroize::Zeroize as _;
+
 use crate::css::node::Node;
 use crate::layout::{LayoutTree, Rect};
 use crate::widgets::edit::clamp_to_boundary;
@@ -67,12 +69,49 @@ pub fn apply_delete_surrounding(
     (out, start)
 }
 
+/// What an IME has composed. It may be for a password: it is wiped when it is dropped, and only its
+/// length is printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Composed(String);
+
+impl std::ops::Deref for Composed {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Composed {
+    fn from(text: String) -> Self {
+        Composed(text)
+    }
+}
+
+impl From<&str> for Composed {
+    fn from(text: &str) -> Self {
+        Composed(text.to_owned())
+    }
+}
+
+impl std::fmt::Debug for Composed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
+impl Drop for Composed {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// An in-flight IME preedit: display-only text that never touches the buffer
 /// until a `commit_string` arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preedit {
     /// The composing text.
-    pub text: String,
+    pub text: Composed,
     /// Byte offset of the cursor within [`Preedit::text`].
     pub cursor_begin: i32,
     /// Selection end within [`Preedit::text`].
@@ -115,6 +154,12 @@ impl ContentHint {
     /// The text input is multiline.
     pub const MULTILINE: Self = Self(0x200);
 
+    /// This and `other`.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     /// The wire value.
     #[must_use]
     pub fn wire(self) -> u32 {
@@ -156,8 +201,8 @@ fn around(text: &str, cursor: usize, anchor: usize) -> std::ops::Range<usize> {
 #[derive(Debug, Default)]
 pub(crate) struct Said {
     /// What is being composed, and where the caret is in it.
-    pub(crate) preedit: Option<(String, i32, i32)>,
-    pub(crate) commit: Option<String>,
+    pub(crate) preedit: Option<(Composed, i32, i32)>,
+    pub(crate) commit: Option<Composed>,
     /// How many bytes to take away before the caret and after it.
     pub(crate) delete: (u32, u32),
     /// Whether something is being composed since the last `done`.
@@ -186,10 +231,11 @@ impl Said {
 }
 
 /// One snapshot of the double-buffered client state, as one `commit` sends.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    /// The text around the caret. The offsets are in this.
-    pub surrounding: String,
+    /// The text around the caret. The offsets are in this. Nothing of a password: the IME is not
+    /// told that there is one.
+    pub surrounding: Option<String>,
     /// Cursor byte offset, as the wire's `i32`.
     pub cursor: i32,
     /// Anchor byte offset (`== cursor` when there is no selection).
@@ -202,7 +248,38 @@ pub struct Snapshot {
     pub cursor_rect: (i32, i32, i32, i32),
 }
 
+impl std::fmt::Debug for Snapshot {
+    /// Of the text only the length.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("surrounding", &self.surrounding.as_ref().map(String::len))
+            .field("cursor", &self.cursor)
+            .field("anchor", &self.anchor)
+            .field("hint", &self.hint)
+            .field("purpose", &self.purpose)
+            .field("cursor_rect", &self.cursor_rect)
+            .finish()
+    }
+}
+
 impl Snapshot {
+    /// Of a field whose text is nobody's business, nor how long it is.
+    #[must_use]
+    pub fn without_text(
+        hint: ContentHint,
+        purpose: ContentPurpose,
+        cursor_rect: (i32, i32, i32, i32),
+    ) -> Self {
+        Snapshot {
+            surrounding: None,
+            cursor: 0,
+            anchor: 0,
+            hint: hint.wire(),
+            purpose: purpose.wire(),
+            cursor_rect,
+        }
+    }
+
     /// Build a snapshot from live widget state. Offsets are clamped to
     /// `char` boundaries and saturated to the wire's `i32`: controllers
     /// always hold valid offsets, but this is the trust boundary, so it
@@ -223,7 +300,7 @@ impl Snapshot {
         let anchor = clamp_to_boundary(buffer, anchor.unwrap_or(cursor));
         let part = around(buffer, cursor, anchor);
         Snapshot {
-            surrounding: sendable(&buffer[part.clone()]),
+            surrounding: Some(sendable(&buffer[part.clone()])),
             cursor: wire(cursor - part.start),
             anchor: wire(anchor.clamp(part.start, part.end) - part.start),
             hint: hint.wire(),
@@ -310,7 +387,7 @@ mod tests {
 
     fn snapshot(surrounding: &str) -> Snapshot {
         Snapshot {
-            surrounding: surrounding.to_owned(),
+            surrounding: Some(surrounding.to_owned()),
             cursor: surrounding.len() as i32,
             anchor: surrounding.len() as i32,
             hint: 0,
@@ -416,8 +493,8 @@ mod tests {
     fn what_an_ime_says_is_done_in_order() {
         use crate::window::InputEvent::{ImeCommit, ImeDelete, ImePreedit};
         let mut said = Said {
-            preedit: Some(("c".to_owned(), 0, 1)),
-            commit: Some("b".to_owned()),
+            preedit: Some(("c".into(), 0, 1)),
+            commit: Some("b".into()),
             delete: (3, 0),
             ..Said::default()
         };
@@ -433,7 +510,7 @@ mod tests {
         else {
             panic!("{all:?}");
         };
-        assert_eq!((put.as_str(), text.as_str()), ("b", "c"));
+        assert_eq!((&**put, &**text), ("b", "c"));
         let next: Vec<_> = said.done().collect();
         assert!(
             matches!(next.as_slice(), [ImePreedit { text, .. }] if text.is_empty()),
@@ -478,7 +555,7 @@ mod tests {
                 let (hint, purpose) = (ContentHint::NONE, ContentPurpose::Normal);
                 let sent = Snapshot::new(&text, cursor, Some(anchor), hint, purpose, (0, 0, 0, 0));
                 let (part, at, to) = (
-                    &sent.surrounding,
+                    sent.surrounding.as_ref().expect("a text"),
                     sent.cursor as usize,
                     sent.anchor as usize,
                 );

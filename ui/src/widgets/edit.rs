@@ -26,7 +26,7 @@ use zeroize::Zeroize as _;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::LayoutTree;
-use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode, step};
+use crate::text::{Ellipsize, FontDatabase, TextLayout, TextStyle, WrapMode, step};
 use crate::text_input::{
     ContentHint, ContentPurpose, Preedit, Snapshot, apply_delete_surrounding, caret_surface_rect,
 };
@@ -67,7 +67,7 @@ pub enum EditOutcome {
 }
 
 /// One recorded edit.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Edit {
     before: String,
     after: String,
@@ -159,6 +159,15 @@ impl UndoStack {
     /// Drop all steps.
     pub(crate) fn clear(&mut self) {
         *self = UndoStack::new(self.enabled);
+    }
+
+    /// Drop all steps, and leave nothing of them in memory.
+    fn wipe(&mut self) {
+        for step in &mut self.steps {
+            step.before.zeroize();
+            step.after.zeroize();
+        }
+        self.clear();
     }
 
     /// Record the transition from `before` to `after`, each a text and where the caret is in it.
@@ -259,7 +268,8 @@ pub struct TextEditState {
     pub undo: UndoStack,
     /// `GtkText:overwrite-mode`.
     pub overwrite: bool,
-    /// `GtkText:visibility`; `false` renders the invisible character.
+    /// `GtkText:visibility`; `false` renders the invisible character. See
+    /// [`TextEditState::set_visibility`].
     pub visibility: bool,
     /// `GtkText:max-length`; `None` is unlimited.
     pub max_length: Option<usize>,
@@ -279,6 +289,9 @@ pub struct TextEditState {
     has_focus: bool,
     /// See [`TextEditState::keep_secret`].
     is_secret: bool,
+    /// What [`TextEditState::visibility`] was as the input method was last told of the field, while
+    /// it is one for it.
+    told: Option<bool>,
 }
 
 impl TextEditState {
@@ -322,6 +335,7 @@ impl TextEditState {
             selection_node: None,
             has_focus: false,
             is_secret: false,
+            told: None,
         };
         this.reshape(cx);
         this
@@ -335,8 +349,17 @@ impl TextEditState {
         self.make_room(SECRET_ROOM);
     }
 
+    /// Show the text or hide it. What is typed while it is hidden is as secret as a password, and
+    /// no step of the undo stack brings a text over from the one to the other.
+    pub fn set_visibility(&mut self, on: bool) {
+        if self.visibility != on {
+            self.visibility = on;
+            self.undo.wipe();
+        }
+    }
+
     fn wipe(&self, mut text: String) {
-        if self.is_secret {
+        if !self.may_be_told() {
             text.zeroize();
         }
     }
@@ -349,7 +372,7 @@ impl TextEditState {
     /// Before the buffer grows: it would leave a copy behind where it was.
     fn make_room(&mut self, more: usize) {
         let needs = self.buffer.len() + more;
-        if self.is_secret && self.buffer.capacity() < needs {
+        if !self.may_be_told() && self.buffer.capacity() < needs {
             let mut larger = String::with_capacity(needs.max(SECRET_ROOM) * 2);
             larger.push_str(&self.buffer);
             self.replace_buffer(larger);
@@ -363,8 +386,10 @@ impl TextEditState {
 
     /// The buffer has changed from `before`: a step for the undo stack.
     fn record(&mut self, (before, caret): (String, usize), now: Duration) {
-        let after = (self.buffer.as_str(), self.cursor);
-        self.undo.record((&before, caret), after, now);
+        if self.may_be_told() {
+            let after = (self.buffer.as_str(), self.cursor);
+            self.undo.record((&before, caret), after, now);
+        }
         self.wipe(before);
     }
 
@@ -395,16 +420,23 @@ impl TextEditState {
     /// Shape the currently displayed string, unless the layout is of it.
     pub fn reshape(&mut self, cx: &mut BuildCx<'_>) {
         let display = self.display();
+        let is_secret = !self.may_be_told();
+        if is_secret && self.layout.text() != display {
+            self.layout.wipe();
+            self.layouts.forget();
+        }
         self.layouts.fit(&mut self.layout, &display, None, |style| {
-            TextLayout::build(
-                &display,
-                style,
-                cx.fonts,
-                None,
-                WrapMode::None,
-                Ellipsize::None,
-            )
+            let lay_out = |fonts: &mut FontDatabase| {
+                let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+                TextLayout::build(&display, style, fonts, None, wrap, ellipsize)
+            };
+            if is_secret {
+                cx.fonts.apart(lay_out)
+            } else {
+                lay_out(cx.fonts)
+            }
         });
+        self.wipe(display);
         self.placeholder_node.set_state(
             crate::css::node::PseudoStates::DISABLED,
             !self.buffer.is_empty(),
@@ -589,6 +621,7 @@ impl TextEditState {
         tree: &LayoutTree,
         node: &Node,
     ) -> [Cmd<Msg>; 2] {
+        let (hint, purpose) = self.content(hint, purpose);
         [
             Cmd::ImeEnable {
                 hint: hint.wire(),
@@ -598,8 +631,24 @@ impl TextEditState {
         ]
     }
 
+    /// What the input method is told that the field is for. It is not to learn or show what is
+    /// hidden.
+    fn content(&self, hint: ContentHint, purpose: ContentPurpose) -> (ContentHint, ContentPurpose) {
+        if self.may_be_told() {
+            return (hint, purpose);
+        }
+        let hint = hint.with(ContentHint::SENSITIVE_DATA);
+        let hint = if self.visibility {
+            hint
+        } else {
+            hint.with(ContentHint::HIDDEN_TEXT)
+        };
+        (hint, ContentPurpose::Password)
+    }
+
     /// The `ImeSync` a controller pushes whenever the buffer or the caret
-    /// moves while focused.
+    /// moves while focused. Of a text that is hidden, or a secret, there is nothing in it, and the
+    /// caret is where the text begins: how it moves tells of the length, or of the letters.
     pub fn ime_sync_cmd<Msg>(
         &self,
         hint: ContentHint,
@@ -607,31 +656,28 @@ impl TextEditState {
         tree: &LayoutTree,
         node: &Node,
     ) -> Cmd<Msg> {
-        let caret = self.caret();
+        let (hint, purpose) = self.content(hint, purpose);
+        let is_told = self.may_be_told();
+        let (caret, scroll) = if is_told {
+            let block = self.block.unwrap_or(0.0);
+            (self.caret(), self.scroll_for(self.shown_width, block))
+        } else {
+            (self.layout.caret_rect(0), 0.0)
+        };
         let above = tree.allocation(node).map_or(0.0, |at| {
             self.line_rect(at.content_box).y - at.content_box.y
         });
-        Cmd::ImeSync(Snapshot::new(
-            &self.buffer,
-            self.cursor,
-            self.anchor,
-            hint,
-            purpose,
-            caret_surface_rect(
-                tree,
-                node,
-                &caret,
-                (
-                    self.scroll_for(self.shown_width, self.block.unwrap_or(0.0)) - self.inset,
-                    -above,
-                ),
-            ),
-        ))
+        let at = caret_surface_rect(tree, node, &caret, (scroll - self.inset, -above));
+        Cmd::ImeSync(if is_told {
+            Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
+        } else {
+            Snapshot::without_text(hint, purpose, at)
+        })
     }
 
     /// Push the `ImeSync` for a buffer or caret move while focused.
     pub fn ime_resync<Msg>(
-        &self,
+        &mut self,
         cx: &mut EventCx<'_, Msg>,
         hint: ContentHint,
         purpose: ContentPurpose,
@@ -639,6 +685,27 @@ impl TextEditState {
         let tree = cx.tree;
         let node = cx.node;
         cx.cmds.push(self.ime_sync_cmd(hint, purpose, tree, node));
+        self.told = self.told.map(|_| self.visibility);
+    }
+
+    /// Whether the input method has still to be told that the text is hidden or shown now. A view
+    /// does that, which has no way to say so itself: the next tick does it, by
+    /// [`Self::ime_catch_up`].
+    #[must_use]
+    pub fn is_ime_behind(&self) -> bool {
+        self.told.is_some_and(|told| told != self.visibility)
+    }
+
+    /// See [`Self::is_ime_behind`].
+    pub fn ime_catch_up<Msg>(
+        &mut self,
+        cx: &mut EventCx<'_, Msg>,
+        hint: ContentHint,
+        purpose: ContentPurpose,
+    ) {
+        if self.is_ime_behind() {
+            self.ime_resync(cx, hint, purpose);
+        }
     }
 
     /// The caret is only there with the focus. [`Self::ime_event`] does this too.
@@ -676,14 +743,17 @@ impl TextEditState {
                 let node = cx.node;
                 cx.cmds
                     .extend(self.ime_enable_cmds(hint, purpose, tree, node));
+                self.told = Some(self.visibility);
                 Some(Vec::new())
             }
             Event::FocusOut => {
+                self.told = None;
                 self.apply_ime_preedit(None);
                 cx.cmds.push(Cmd::ImeDisable);
                 Some(Vec::new())
             }
             Event::TextInputLeave => {
+                self.told = None;
                 self.apply_ime_preedit(None);
                 Some(Vec::new())
             }
@@ -738,7 +808,7 @@ impl TextEditState {
     pub fn preedit_display(&self) -> Option<String> {
         self.preedit.as_ref().map(|preedit| {
             if self.visibility {
-                preedit.text.clone()
+                preedit.text.to_string()
             } else {
                 Self::INVISIBLE
                     .to_string()
@@ -842,8 +912,17 @@ impl TextEditState {
         style: &ComputedStyle,
         cx: &mut crate::paint::PaintCx<'_>,
     ) -> Option<TextLayout> {
-        self.preedit_display()
-            .map(|text| preedit_layout(&text, style, cx))
+        let text = self.preedit_display()?;
+        if self.may_be_told() {
+            return Some(preedit_layout(&text, style, cx));
+        }
+        let style = TextStyle::from_computed(style);
+        let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+        let layout = cx
+            .fonts
+            .apart(|fonts| TextLayout::build(&text, &style, fonts, None, wrap, ellipsize));
+        self.wipe(text);
+        Some(layout)
     }
 
     /// Paint the caret of a line that something else painted into `content`, if this has the
@@ -965,8 +1044,9 @@ impl TextEditState {
         true
     }
 
-    /// Whoever reads the clipboard is not told what is hidden, nor a secret that is shown.
-    fn may_be_copied(&self) -> bool {
+    /// Nobody is told what is hidden, nor a secret that is shown: not whoever reads the clipboard,
+    /// nor an input method.
+    pub(crate) fn may_be_told(&self) -> bool {
         self.visibility && !self.is_secret
     }
 
@@ -1003,7 +1083,7 @@ impl TextEditState {
         match clip {
             ClipKey::Paste => return self.paste(cx.clipboard, cx.clock.now()),
             ClipKey::Held => return EditOutcome::Moved,
-            _ if range.is_empty() || !self.may_be_copied() => return EditOutcome::Ignored,
+            _ if range.is_empty() || !self.may_be_told() => return EditOutcome::Ignored,
             ClipKey::Copy | ClipKey::Cut => {
                 cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
             }
@@ -1180,8 +1260,9 @@ impl TextEditState {
 
 impl Drop for TextEditState {
     fn drop(&mut self) {
-        if self.is_secret {
+        if !self.may_be_told() {
             self.buffer.zeroize();
+            self.layout.wipe();
         }
     }
 }
@@ -1667,7 +1748,7 @@ mod tests {
         // and a stale composition keeps painting.
         let (_hx, mut edit) = edit_with("hi");
         edit.apply_ime_preedit(Some(Preedit {
-            text: "に".to_owned(),
+            text: "に".into(),
             cursor_begin: 3,
             cursor_end: 3,
         }));
@@ -1699,7 +1780,7 @@ mod tests {
         // swap leaves a stale composition painting over the new text.
         let (mut hx, mut edit) = edit_with("hi");
         edit.apply_ime_preedit(Some(Preedit {
-            text: "に".to_owned(),
+            text: "に".into(),
             cursor_begin: 3,
             cursor_end: 3,
         }));

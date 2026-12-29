@@ -26,6 +26,8 @@ use skia_rs_safe::core::Point;
 use skia_rs_safe::paint::Paint;
 use skia_rs_safe::text::{Font, Shaper, TextBlob, TextBlobBuilder, Typeface};
 
+use zeroize::Zeroize;
+
 use crate::css::computed::ComputedStyle;
 use crate::css::registry::Prop;
 use crate::css::value::{
@@ -475,6 +477,24 @@ impl FontDatabase {
         } else {
             0.5
         }
+    }
+
+    /// Have `lay_out` keep nothing in the cache, for a text that is a password: what it shapes is
+    /// forgotten, and the text of that wiped.
+    pub(crate) fn apart<T>(&mut self, lay_out: impl FnOnce(&mut FontDatabase) -> T) -> T {
+        let own = BoundedCache::new(SHAPE_CACHE_CAPACITY);
+        let kept = std::mem::replace(&mut self.shapes, own);
+        let laid_out = lay_out(self);
+        let own = std::mem::replace(&mut self.shapes, kept);
+        let keys = own.entries.into_keys().chain(own.order);
+        keys.for_each(|mut key| key.text.zeroize());
+        laid_out
+    }
+
+    /// Whether there is a run in the cache with `text` in it.
+    #[cfg(test)]
+    pub(crate) fn has_shaped(&self, text: &str) -> bool {
+        self.shapes.order.iter().any(|key| key.text.contains(text))
     }
 
     /// Shape and measure a run, cached.
@@ -1757,6 +1777,13 @@ impl TextLayout {
     #[must_use]
     pub fn line_count(&self) -> usize {
         self.lines.len()
+    }
+
+    /// Have nothing of the text left in memory. There is nothing to draw any more.
+    pub(crate) fn wipe(&mut self) {
+        self.text.zeroize();
+        self.line_display.iter_mut().for_each(Zeroize::zeroize);
+        self.lines.clear();
     }
 
     /// The source text this layout was built from.

@@ -730,7 +730,7 @@ pub enum InputEvent {
     /// untouched until `ImeCommit`.
     ImePreedit {
         /// The composing text.
-        text: String,
+        text: crate::text_input::Composed,
         /// Byte offset of the cursor within `text`.
         cursor_begin: i32,
         /// Selection end within `text`.
@@ -747,7 +747,7 @@ pub enum InputEvent {
         target: SurfaceTarget,
     },
     /// An IME `commit_string` for the focused text field.
-    ImeCommit(String),
+    ImeCommit(crate::text_input::Composed),
     /// An IME `delete_surrounding_text` for the focused text field, as
     /// UTF-8 byte lengths around the cursor.
     ImeDelete {
@@ -869,6 +869,8 @@ pub(crate) struct WindowState {
     /// The double-buffered client state: staged snapshots are diffed so
     /// unchanged surrounding text is never re-sent.
     ime_pending: crate::text_input::PendingState,
+    /// Whether the IME was told of a text in this session.
+    ime_has_text: bool,
     /// What the IME has said since the last `zwp_text_input_v3.done`.
     ime_said: crate::text_input::Said,
     /// The events `pump` will hand up, in arrival order.
@@ -944,6 +946,7 @@ impl WindowState {
             ime_enabled: false,
             text_input_entered: false,
             ime_pending: crate::text_input::PendingState::new(),
+            ime_has_text: false,
             ime_said: crate::text_input::Said::default(),
             events: Vec::new(),
             released: Vec::new(),
@@ -2132,6 +2135,9 @@ impl Window {
     /// A no-op outside a session (`ime_enable` was never called, or
     /// `ime_disable` ended it) and without a text-input. Unchanged state is
     /// never re-sent: the snapshot is diffed against the last commit.
+    ///
+    /// A text that was told before stands until the session ends. So one without a text begins
+    /// another session.
     pub fn ime_sync(&mut self, snapshot: crate::text_input::Snapshot) {
         if !self.state.ime_enabled {
             return;
@@ -2139,12 +2145,19 @@ impl Window {
         let Some(text_input) = self.state.text_input.clone() else {
             return;
         };
+        if snapshot.surrounding.is_none() && self.state.ime_has_text {
+            self.ime_disable();
+            self.ime_enable(snapshot.hint, snapshot.purpose);
+        }
         self.state.ime_pending.stage(snapshot);
         let Some(commit) = self.state.ime_pending.take_commit() else {
             return;
         };
         let (x, y, width, height) = commit.cursor_rect;
-        text_input.set_surrounding_text(commit.surrounding, commit.cursor, commit.anchor);
+        if let Some(text) = commit.surrounding {
+            text_input.set_surrounding_text(text, commit.cursor, commit.anchor);
+            self.state.ime_has_text = true;
+        }
         text_input.set_content_type(wire_hint(commit.hint), wire_purpose(commit.purpose));
         text_input.set_cursor_rectangle(x, y, width, height);
         text_input.commit();
@@ -2157,6 +2170,7 @@ impl Window {
             return;
         }
         self.state.ime_enabled = false;
+        self.state.ime_has_text = false;
         if let Some(text_input) = self.state.text_input.clone() {
             text_input.disable();
             text_input.commit();
@@ -3956,11 +3970,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WindowState {
                 cursor_begin,
                 cursor_end,
             } => {
-                let text = text.unwrap_or_default();
+                let text = text.unwrap_or_default().into();
                 state.ime_said.preedit = Some((text, cursor_begin, cursor_end));
             }
             zwp_text_input_v3::Event::CommitString { text } => {
-                state.ime_said.commit = text;
+                state.ime_said.commit = text.map(Into::into);
             }
             zwp_text_input_v3::Event::DeleteSurroundingText {
                 before_length,
@@ -3977,6 +3991,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WindowState {
             zwp_text_input_v3::Event::Leave { surface } => {
                 state.text_input_entered = false;
                 state.ime_said = crate::text_input::Said::default();
+                state.ime_has_text = false;
                 let target = state.target_of(&surface);
                 state.events.push(InputEvent::TextInputLeave { target });
                 // wlroots takes an `enable` after the next enter for no change,

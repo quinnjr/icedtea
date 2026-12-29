@@ -12,6 +12,7 @@ use crate::css::node::Node;
 use crate::icons::IconTheme;
 use crate::layout::{Allocation, LayoutTree, Rect};
 use crate::text::FontDatabase;
+use crate::text_input::Composed;
 use crate::view::cmd::Cmd;
 use crate::view::reconcile::BuildCx;
 use crate::view::render::StyleMap;
@@ -106,14 +107,14 @@ pub enum Event {
     /// composing text, never written to the buffer.
     ImePreedit {
         /// The composing text.
-        text: String,
+        text: Composed,
         /// Byte offset of the cursor within `text`.
         cursor_begin: i32,
         /// Selection end within `text`.
         cursor_end: i32,
     },
     /// An IME `commit_string` landed for the focused node.
-    ImeCommit(String),
+    ImeCommit(Composed),
     /// An IME `delete_surrounding_text` landed for the focused node, as
     /// UTF-8 byte lengths around the cursor.
     ImeDelete {
