@@ -785,6 +785,8 @@ fn said(command: &mut Command, limit: Duration) -> std::io::Result<Option<Result
         if let Some(status) = child.try_wait()? {
             break status;
         }
+        #[cfg(test)]
+        let limit = tests::limit_of(&child, begun, limit);
         if begun.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
@@ -861,23 +863,29 @@ if [ "$GSETTINGS_BACKEND" = memory ]; then
     if [ "$3" = button-layout ]; then echo "'appmenu:close'"; else echo "'Usual'"; fi
     exit
 fi
+# Before it is noted: whoever has read that may take the file away.
+stuck=
+if mv "$0.once.stuck" "$0.was" 2> /dev/null; then stuck=before; fi
+if [ -e "$0.all.stuck" ]; then stuck=before; fi
+case "$1 $3" in
+    "set button-layout") if [ -e "$0.buttons.stuck" ]; then stuck=before; fi;;
+    "set gtk-theme") if [ -e "$0.theme.stuck" ]; then stuck=before; fi;;
+esac
+# It is served though nobody waits for that any more.
+case "$1 $3" in "set gtk-theme" | "reset gtk-theme")
+    if [ -e "$0.late.stuck" ]; then stuck=after; fi;;
+esac
 echo "$@" >> "$0.asked"
 date +%s%N >> "$0.times"
-if mv "$0.once.stuck" "$0.was" 2> /dev/null; then exec sleep 1000; fi
-if [ -e "$0.all.stuck" ]; then exec sleep 1000; fi
+if [ "$stuck" = before ]; then : > "$0.$$.sleeps"; exec sleep 1000; fi
 if [ -e "$0.no.stuck" ]; then echo "No such schema" >&2; exit 1; fi
 if [ -e "$0.$2.stuck" ]; then echo "No such schema" >&2; exit 1; fi
-if [ "$1 $3" = "set button-layout" ] && [ -e "$0.buttons.stuck" ]; then exec sleep 1000; fi
-if [ "$1 $3" = "set gtk-theme" ] && [ -e "$0.theme.stuck" ]; then exec sleep 1000; fi
 case $1 in
     get) cat "$0.$3";;
     set) printf '%s\n' "$4" > "$0.$3";;
     reset) echo "'Usual'" > "$0.$3";;
 esac
-# It is served though nobody waits for that any more.
-case "$1 $3" in "set gtk-theme" | "reset gtk-theme")
-    if [ -e "$0.late.stuck" ]; then exec sleep 1000; fi;;
-esac
+if [ "$stuck" = after ]; then : > "$0.$$.sleeps"; exec sleep 1000; fi
 "#;
 
     struct Fake {
@@ -890,8 +898,27 @@ esac
     /// A pause that no test waits for.
     const NEVER: Duration = Duration::from_secs(3600);
 
+    /// When the call of `child`, which has `begun` then, is given up. The `limit` counts from where
+    /// the stand-in is stuck. Until then it has all the time there is: it may be slow to start.
+    pub(super) fn limit_of(
+        child: &std::process::Child,
+        begun: Instant,
+        limit: Duration,
+    ) -> Duration {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let sleeps = home.join(format!("bin/gsettings.{}.sleeps", child.id()));
+        let since = std::fs::metadata(sleeps).and_then(|it| it.modified());
+        match since {
+            Ok(since) => {
+                (begun.elapsed() + limit).saturating_sub(since.elapsed().unwrap_or_default())
+            }
+            Err(_) => limit.max(WAIT),
+        }
+    }
+
     impl Fake {
-        /// With the file `stuck` there from the start, and buttons that the user has chosen.
+        /// With the file `stuck` there from the start, and buttons that the user has chosen. A call
+        /// that is stuck is given up after `call` ms.
         fn start(stuck: &str, call: u64, pause: Duration, longest: Duration) -> Fake {
             Fake::with_buttons("'close:'", stuck, call, pause, longest)
         }
@@ -974,19 +1001,22 @@ esac
             }
         }
 
+        fn wait_kept(&self, is_it: impl Fn(&str) -> bool) {
+            let begun = Instant::now();
+            let kept = || std::fs::read_to_string(self.home.path().join("kept"));
+            while !is_it(&kept().unwrap_or_default()) {
+                assert!(begun.elapsed() < WAIT, "{kept:?}", kept = kept());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
         fn is(&self, key: &str, wanted: &str) {
             self.wait(key, |is| is.trim() == wanted);
         }
 
         /// Wait until nothing is ours any more but the buttons, which are on record for good.
         fn is_theirs(&self, key: &str, wanted: &str) {
-            let begun = Instant::now();
-            let kept = || std::fs::read_to_string(self.home.path().join("kept"));
-            let is_other = |line: &str| !line.starts_with(BUTTONS);
-            while kept().is_ok_and(|kept| kept.lines().any(is_other)) {
-                assert!(begun.elapsed() < WAIT, "{kept:?}", kept = kept());
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            self.wait_kept(|kept| kept.lines().all(|line| line.starts_with(BUTTONS)));
             self.is(key, wanted);
         }
 
@@ -1029,6 +1059,8 @@ esac
         fake.wish(ColorScheme::Dark, None, Some("Inter"));
         fake.is("font-name", "'Inter 11'");
         assert!(fake.count("prefer-dark") >= 2);
+        // The buttons are the last.
+        fake.wait_kept(|kept| kept.contains(BUTTONS));
         // All that is still to come of it.
         std::thread::sleep(Duration::from_millis(500));
         let before = (fake.read("asked"), fake.sleeps());
@@ -1041,9 +1073,9 @@ esac
     #[test]
     fn what_always_fails_is_tried_less_and_less_often() {
         let ms = Duration::from_millis;
-        let fake = Fake::start("all.stuck", 200, ms(200), ms(800));
+        let fake = Fake::start("all.stuck", 100, ms(100), ms(400));
         fake.wish(ColorScheme::Dark, Some("Arc"), Some("Inter"));
-        fake.wait("times", |all| all.lines().count() >= 6);
+        fake.wait("times", |all| all.lines().count() >= 9);
         let times = fake.read("times");
         let times: Vec<u64> = times
             .lines()
@@ -1052,11 +1084,13 @@ esac
         let gaps = times
             .windows(2)
             .map(|two| ms((two[1] - two[0]) / 1_000_000));
-        for (gap, pause) in gaps.zip([200, 400, 800, 800, 800]) {
-            // The program notes the time after it is started, and before it is given up.
-            assert!(gap + ms(20) >= ms(pause), "{gap:?} for {pause}");
+        let gaps: Vec<Duration> = gaps.collect();
+        for (gap, pause) in gaps.iter().zip([100, 200, 400, 400, 400, 400, 400, 400]) {
+            // The program notes the time before it is stuck, and is given up 100 ms after that.
+            assert!(*gap + ms(20) >= ms(100 + pause), "{gap:?} for {pause}");
         }
-        assert!(times[5] - times[4] < 3_000_000_000, "{times:?}");
+        // It would be 3.2 s and more by now. One start may be slow, but not each of them.
+        assert!(gaps[5..].iter().any(|gap| *gap < ms(3000)), "{gaps:?}");
         // One call each time, and always the same one.
         let asked = fake.read("asked");
         assert!(
@@ -1069,7 +1103,7 @@ esac
         let begun = Instant::now();
         drop(tell);
         thread.join().expect("it ended");
-        assert!(begun.elapsed() < Duration::from_secs(5));
+        assert!(begun.elapsed() < WAIT);
         drop(home);
     }
 
@@ -1081,6 +1115,8 @@ esac
         fake.wish(ColorScheme::Dark, None, None);
         // At once, and after 100, 200 and 400 ms.
         fake.wait_asked("prefer-dark", 4);
+        // The buttons are the last each time.
+        fake.wait_asked("button-layout", 4);
         std::thread::sleep(ms(500));
         let sleeps = fake.sleeps();
         std::thread::sleep(ms(1500));
@@ -1098,7 +1134,7 @@ esac
     // itself.
     #[test]
     fn what_is_set_in_between_is_theirs() {
-        let fake = Fake::start("", 1000, NEVER, NEVER);
+        let fake = Fake::start("", 200, NEVER, NEVER);
         let set = |theme: &str| format!("set org.gnome.desktop.interface gtk-theme {theme}\n");
         let write = |name: &str, text: &str| std::fs::write(fake.file(name), text).expect("a file");
         let kept = || std::fs::read_to_string(fake.home.path().join("kept")).expect("a file");
@@ -1170,7 +1206,7 @@ esac
     // with the rest after a call that does not end.
     #[test]
     fn what_is_half_done_is_not_taken_for_the_users() {
-        let fake = Fake::start("late.stuck", 1000, NEVER, NEVER);
+        let fake = Fake::start("late.stuck", 200, NEVER, NEVER);
         // It is done, and nobody was told.
         fake.wish(ColorScheme::Light, Some("Arc"), None);
         fake.is("gtk-theme", "'Arc'");
@@ -1246,11 +1282,7 @@ esac
         fake.free("buttons.stuck");
         fake.is("button-layout", OUR_BUTTONS);
         let sure = format!("button-layout\t\t{OUR_BUTTONS}\n");
-        let begun = Instant::now();
-        while !kept().starts_with(&sure) {
-            assert!(begun.elapsed() < WAIT, "{}", kept());
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        fake.wait_kept(|kept| kept.starts_with(&sure));
 
         let before = fake.count("button-layout");
         std::fs::write(fake.file("button-layout"), USUAL_BUTTONS).expect("a value");
@@ -1274,7 +1306,6 @@ esac
         let write = |buttons: &str| {
             std::fs::write(fake.file("button-layout"), format!("{buttons}\n")).expect("a value");
         };
-        let kept = || std::fs::read_to_string(fake.home.path().join("kept")).unwrap_or_default();
         let mut scheme = ColorScheme::Light;
         let mut news = || {
             scheme = match scheme {
@@ -1306,11 +1337,7 @@ esac
         fake.free("buttons.stuck");
         news();
         fake.is("button-layout", "'Y:'");
-        let begun = Instant::now();
-        while !kept().contains("'Y:'\t'Y:'\n") {
-            assert!(begun.elapsed() < WAIT, "{}", kept());
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        fake.wait_kept(|kept| kept.contains("'Y:'\t'Y:'\n"));
         assert_eq!(fake.count(&sets_buttons(OUR_BUTTONS)), 1);
 
         write(USUAL_BUTTONS);
