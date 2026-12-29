@@ -1880,7 +1880,9 @@ impl Window {
                 shared,
             ));
         }
-        self.clipboard.as_mut().expect("just initialized above")
+        let clipboard = self.clipboard.as_mut().expect("just initialized above");
+        clipboard.note_serial(self.state.seat_serial.unwrap_or(0));
+        clipboard
     }
 
     #[must_use]

@@ -31,6 +31,9 @@ pub const TEXT_MIME: &str = "text/plain;charset=utf-8";
 /// a paste into an OOM.
 pub(crate) const MAX_OFFER_BYTES: usize = 16 * 1024 * 1024;
 
+/// How long whoever has the clipboard has got to hand it over. The user waits for it.
+pub const PASTE_WITHIN: Duration = Duration::from_millis(500);
+
 /// The most a [`wl_data_source::Event::Send`]/primary-selection `Send`
 /// handler will block trying to hand our payload to a requesting peer.
 ///
@@ -99,6 +102,8 @@ fn write_offer_fd(fd: OwnedFd, payload: &[u8], deadline: Duration) {
 
 /// Read a data offer's pipe to EOF, with a deadline.
 ///
+/// `None` if it does not come to its end by then: a part of a password is worse than none.
+///
 /// Non-blocking reads plus `poll(2)`, not `read_to_end`: the other end is
 /// another process and may never write, never close, or never stop.
 #[must_use]
@@ -113,7 +118,7 @@ pub fn read_offer_fd(fd: OwnedFd, deadline: Duration) -> Option<String> {
         let now = Instant::now();
         if now >= until {
             tracing::warn!("a selection offer did not finish within its deadline");
-            break;
+            return None;
         }
         let remaining = until - now;
         let borrowed = file.as_fd();
@@ -123,10 +128,10 @@ pub fn read_offer_fd(fd: OwnedFd, deadline: Duration) -> Option<String> {
             tv_nsec: i64::from(remaining.subsec_nanos()),
         };
         match rustix::event::poll(&mut fds, Some(&timespec)) {
-            Ok(0) => break,
+            Ok(0) => continue,
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => break,
+            Err(_) => return None,
         }
         match file.read(&mut chunk) {
             Ok(0) => break,
@@ -139,7 +144,7 @@ pub fn read_offer_fd(fd: OwnedFd, deadline: Duration) -> Option<String> {
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(_) => return None,
         }
     }
     // A truncation cut may have landed mid-codepoint; back up to the last
@@ -166,6 +171,7 @@ pub fn read_offer_fd(fd: OwnedFd, deadline: Duration) -> Option<String> {
 pub(crate) struct ClipboardShared {
     offer: Option<wl_data_offer::WlDataOffer>,
     offer_mimes: Vec<String>,
+    /// Ours, for as long as the clipboard is.
     source: Option<wl_data_source::WlDataSource>,
     payload: String,
 
@@ -188,6 +194,8 @@ pub(crate) struct ClipboardShared {
 /// which has no compositor to talk to (contract deviation D10).
 pub struct Clipboard {
     transport: Transport,
+    /// Of the last input. Without that of one it had, a client may not set the clipboard.
+    serial: u32,
 }
 
 /// Where a [`Clipboard`]'s text actually lives.
@@ -246,6 +254,7 @@ impl Clipboard {
             .as_ref()
             .map(|manager| manager.get_device(seat, &qh, ()));
         Self {
+            serial: 0,
             transport: Transport::Wayland(Box::new(Wayland {
                 conn,
                 qh,
@@ -267,8 +276,19 @@ impl Clipboard {
     #[must_use]
     pub fn offscreen() -> Clipboard {
         Clipboard {
+            serial: 0,
             transport: Transport::Offscreen(Offscreen::default()),
         }
+    }
+
+    pub(crate) fn note_serial(&mut self, serial: u32) {
+        self.serial = serial;
+    }
+
+    /// The serial of the last input, for [`Self::copy`] and [`Self::set_primary`].
+    #[must_use]
+    pub fn serial(&self) -> u32 {
+        self.serial
     }
 
     /// Own the clipboard: create a `wl_data_source` advertising
@@ -303,6 +323,13 @@ impl Clipboard {
             Transport::Wayland(wl) => wl,
             Transport::Offscreen(slots) => return slots.selection.clone(),
         };
+        {
+            // It is us who would have to answer, while we wait for that.
+            let shared = wl.shared.borrow();
+            if shared.source.is_some() {
+                return Some(shared.payload.clone());
+            }
+        }
         let offer = wl.shared.borrow().offer.clone()?;
         let (read, write) = std::io::pipe()
             .inspect_err(|err| tracing::warn!(%err, "could not create a pipe for a paste"))
@@ -351,6 +378,12 @@ impl Clipboard {
             Transport::Wayland(wl) => wl,
             Transport::Offscreen(slots) => return slots.primary.clone(),
         };
+        {
+            let shared = wl.shared.borrow();
+            if shared.primary_source.is_some() {
+                return Some(shared.primary_payload.clone());
+            }
+        }
         let offer = wl.shared.borrow().primary_offer.clone()?;
         let (read, write) = std::io::pipe()
             .inspect_err(|err| tracing::warn!(%err, "could not create a pipe for a primary paste"))
@@ -440,12 +473,22 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WindowState {
         let Some(shared) = state.clipboard_shared.as_ref() else {
             return;
         };
-        if let wl_data_source::Event::Send { mime_type, fd } = event
-            && mime_type == TEXT_MIME
-            && shared.borrow().source.as_ref() == Some(source)
-        {
-            let payload = shared.borrow().payload.clone();
-            write_offer_fd(fd, payload.as_bytes(), SEND_DEADLINE);
+        let is_ours = shared.borrow().source.as_ref() == Some(source);
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } if is_ours && mime_type == TEXT_MIME => {
+                let payload = shared.borrow().payload.clone();
+                write_offer_fd(fd, payload.as_bytes(), SEND_DEADLINE);
+            }
+            // Something else is on the clipboard now.
+            wl_data_source::Event::Cancelled => {
+                source.destroy();
+                if is_ours {
+                    let mut shared = shared.borrow_mut();
+                    shared.source = None;
+                    shared.payload = String::new();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -534,12 +577,23 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> 
         let Some(shared) = state.clipboard_shared.as_ref() else {
             return;
         };
-        if let zwp_primary_selection_source_v1::Event::Send { mime_type, fd } = event
-            && mime_type == TEXT_MIME
-            && shared.borrow().primary_source.as_ref() == Some(source)
-        {
-            let payload = shared.borrow().primary_payload.clone();
-            write_offer_fd(fd, payload.as_bytes(), SEND_DEADLINE);
+        let is_ours = shared.borrow().primary_source.as_ref() == Some(source);
+        match event {
+            zwp_primary_selection_source_v1::Event::Send { mime_type, fd }
+                if is_ours && mime_type == TEXT_MIME =>
+            {
+                let payload = shared.borrow().primary_payload.clone();
+                write_offer_fd(fd, payload.as_bytes(), SEND_DEADLINE);
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
+                source.destroy();
+                if is_ours {
+                    let mut shared = shared.borrow_mut();
+                    shared.primary_source = None;
+                    shared.primary_payload = String::new();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -573,10 +627,11 @@ mod tests {
         // The other end of a data offer is another client. It can be stopped
         // in a debugger, or malicious; a blocking read would hang the UI
         // thread forever.
-        let (read, write) = std::io::pipe().expect("pipe");
+        let (read, mut write) = std::io::pipe().expect("pipe");
+        write.write_all(b"half a pass").expect("write");
         let started = std::time::Instant::now();
         let text = read_offer_fd(read.into(), Duration::from_millis(120));
-        assert!(text.is_none() || text.as_deref() == Some(""), "{text:?}");
+        assert_eq!(text, None);
         assert!(started.elapsed() < Duration::from_secs(2), "it hung");
         drop(write);
     }

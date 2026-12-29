@@ -3321,14 +3321,14 @@ fn drain<M: 'static, Msg: Clone + 'static>(
     {
         match cmd {
             Cmd::After(delay, f) => rt.timers.push((now + delay, f)),
-            Cmd::Copy(text) => clipboard.copy(&text, 0),
+            Cmd::Copy(text) => clipboard.copy(&text, clipboard.serial()),
             Cmd::Paste(f) => {
-                let value = clipboard.paste(Duration::from_millis(50));
+                let value = clipboard.paste(crate::window::selection::PASTE_WITHIN);
                 rt.queue.push_back(f(value));
             }
-            Cmd::SetPrimary(text) => clipboard.set_primary(&text, 0),
+            Cmd::SetPrimary(text) => clipboard.set_primary(&text, clipboard.serial()),
             Cmd::Primary(f) => {
-                let value = clipboard.primary(Duration::from_millis(50));
+                let value = clipboard.primary(crate::window::selection::PASTE_WITHIN);
                 rt.queue.push_back(f(value));
             }
             Cmd::Focus(node) => rt
