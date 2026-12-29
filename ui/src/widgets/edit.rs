@@ -79,6 +79,49 @@ struct Edit {
 /// How long a password can be before its buffer has to grow.
 const SECRET_ROOM: usize = 128;
 
+/// The most that is pasted into one line, in bytes.
+const LONGEST_PASTE: usize = 64 * 1024;
+
+/// What a key does with the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipKey {
+    Copy,
+    Cut,
+    Paste,
+    /// It is a paste that is held. The first one was that.
+    Held,
+}
+
+impl ClipKey {
+    pub fn of(key: &KeyEvent) -> Option<ClipKey> {
+        use xkbcommon::xkb::keysyms;
+        let mods = key.effective_mods();
+        if !key.pressed || mods.intersects(Mods::ALT | Mods::LOGO) {
+            return None;
+        }
+        let (ctrl, shift) = (mods.contains(Mods::CTRL), mods.contains(Mods::SHIFT));
+        let (sym, shifted) = key.shortcut_letter();
+        let is = match sym {
+            keysyms::KEY_Insert if ctrl != shift => {
+                if ctrl {
+                    ClipKey::Copy
+                } else {
+                    ClipKey::Paste
+                }
+            }
+            keysyms::KEY_c if ctrl && !shifted => ClipKey::Copy,
+            keysyms::KEY_x if ctrl && !shifted => ClipKey::Cut,
+            keysyms::KEY_v if ctrl && !shifted => ClipKey::Paste,
+            _ => return None,
+        };
+        Some(if is == ClipKey::Paste && key.repeat {
+            ClipKey::Held
+        } else {
+            is
+        })
+    }
+}
+
 /// `GtkText`'s undo stack.
 pub struct UndoStack {
     steps: Vec<Edit>,
@@ -927,7 +970,8 @@ impl TextEditState {
         clipboard: &mut crate::window::selection::Clipboard,
         now: Duration,
     ) -> EditOutcome {
-        let Some(text) = clipboard.paste(crate::window::selection::PASTE_WITHIN) else {
+        let Some(text) = clipboard.paste(crate::window::selection::PASTE_WITHIN, LONGEST_PASTE)
+        else {
             return EditOutcome::Moved;
         };
         let mut line = String::with_capacity(text.len());
@@ -943,6 +987,27 @@ impl TextEditState {
         }
     }
 
+    fn clip<Msg: Clone + 'static>(
+        &mut self,
+        clip: ClipKey,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> EditOutcome {
+        let range = self.selection();
+        match clip {
+            ClipKey::Paste => return self.paste(cx.clipboard, cx.clock.now()),
+            ClipKey::Held => return EditOutcome::Moved,
+            _ if range.is_empty() || !self.may_be_copied() => return EditOutcome::Ignored,
+            ClipKey::Copy | ClipKey::Cut => {
+                cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
+            }
+        }
+        if clip == ClipKey::Copy {
+            return EditOutcome::Ignored;
+        }
+        self.insert("", cx.clock.now());
+        EditOutcome::Changed
+    }
+
     /// Apply one key from `GtkText`'s table.
     pub fn key<Msg: Clone + 'static>(
         &mut self,
@@ -954,12 +1019,16 @@ impl TextEditState {
             return EditOutcome::Ignored;
         }
         let now = cx.clock.now();
+        if let Some(clip) = ClipKey::of(key) {
+            let outcome = self.clip(clip, cx);
+            self.sync_selection_node();
+            return outcome;
+        }
         let mods = key.effective_mods();
         let ctrl = mods.contains(Mods::CTRL);
         let shift = mods.contains(Mods::SHIFT);
         // Then it is a shortcut: a notebook's, a menu's or the desktop's.
         let shortcut = mods.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO);
-        let is_other = mods.intersects(Mods::ALT | Mods::LOGO);
         let (sym, shifted) = key.shortcut_letter();
 
         let move_to = |this: &mut Self, to: usize| {
@@ -1030,30 +1099,6 @@ impl TextEditState {
                 }
                 None => EditOutcome::Ignored,
             },
-            keysyms::KEY_c | keysyms::KEY_Insert if ctrl && !shifted && !is_other => {
-                let range = self.selection();
-                if !range.is_empty() && self.may_be_copied() {
-                    cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
-                }
-                EditOutcome::Ignored
-            }
-            keysyms::KEY_v if ctrl && !shifted && !is_other => self.paste(cx.clipboard, now),
-            keysyms::KEY_Insert if shift && !ctrl && !is_other => self.paste(cx.clipboard, now),
-            keysyms::KEY_x if ctrl && !shifted => {
-                let range = self.selection();
-                if range.is_empty() || !self.may_be_copied() {
-                    EditOutcome::Ignored
-                } else {
-                    cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
-                    let (before, caret) = self.before();
-                    let range = self.selection();
-                    self.buffer.replace_range(range.clone(), "");
-                    self.cursor = range.start;
-                    self.anchor = None;
-                    self.record((before, caret), now);
-                    EditOutcome::Changed
-                }
-            }
             keysyms::KEY_Clear => {
                 let (before, caret) = self.before();
                 self.buffer.clear();
@@ -1548,6 +1593,23 @@ mod tests {
             cx.clipboard.copy(there, 0);
             edit.key(&Headless::key_with_mods("v", &["Control"]), &mut cx);
             assert_eq!(edit.buffer, expected, "{there:?}");
+        }
+    }
+
+    /// A paste that is held is one, and what is too long for a line is none.
+    // Mutation checks: paste with each repeat; leave out the limit.
+    #[test]
+    fn a_paste_is_once_and_not_endless() {
+        for (length, repeats, expected) in [(3, false, 6), (3, true, 3), (65_537, false, 3)] {
+            let (mut hx, mut edit) = edit_with("abc");
+            let node = Node::new("entry");
+            let mut cx = hx.event_cx::<()>(&node);
+            cx.clipboard.copy(&"x".repeat(length), 0);
+            let mut key = Headless::key_with_mods("v", &["Control"]);
+            key.repeat = repeats;
+            let outcome = edit.key(&key, &mut cx);
+            assert_ne!(outcome, super::EditOutcome::Ignored);
+            assert_eq!(edit.buffer.len(), expected);
         }
     }
 

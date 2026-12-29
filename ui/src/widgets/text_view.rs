@@ -28,7 +28,7 @@ use crate::text_input::{
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::edit::{UndoStack, clamp_to_boundary};
+use crate::widgets::edit::{ClipKey, UndoStack, clamp_to_boundary};
 use crate::widgets::layouts::Layouts;
 use crate::widgets::{
     PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
@@ -249,6 +249,55 @@ impl TextViewC {
         self.undo
             .record((&before, caret), (&self.buffer, self.cursor), now);
         self.sync_selection();
+        true
+    }
+
+    /// Copy, cut or paste. Returns `true` if the buffer changed.
+    fn clip<Msg: Clone + 'static>(&mut self, clip: ClipKey, cx: &mut EventCx<'_, Msg>) -> bool {
+        use crate::window::selection::{MAX_OFFER_BYTES, PASTE_WITHIN};
+        let range = self.selection_range();
+        if matches!(clip, ClipKey::Copy | ClipKey::Cut) && !range.is_empty() {
+            cx.cmds
+                .push(Cmd::Copy(self.buffer[range.clone()].to_owned()));
+        }
+        if !self.editable {
+            return false;
+        }
+        let text = match clip {
+            ClipKey::Copy => return false,
+            ClipKey::Cut => String::new(),
+            ClipKey::Held => {
+                cx.handled = true;
+                return false;
+            }
+            ClipKey::Paste => {
+                cx.handled = true;
+                let text = cx.clipboard.paste(PASTE_WITHIN, MAX_OFFER_BYTES);
+                let text = text.unwrap_or_default().replace("\r\n", "\n");
+                if text.is_empty() {
+                    return false;
+                }
+                let shown = |c: char| match c {
+                    '\r' => '\n',
+                    '\n' | '\t' => c,
+                    c if c.is_control() => ' ',
+                    c => c,
+                };
+                text.chars().map(shown).collect()
+            }
+        };
+        if text.is_empty() && range.is_empty() {
+            return false;
+        }
+        let before = self.buffer.clone();
+        self.buffer.replace_range(range.clone(), &text);
+        self.cursor = range.start + text.len();
+        self.anchor = None;
+        self.undo.record(
+            (&before, range.start),
+            (&self.buffer, self.cursor),
+            cx.clock.now(),
+        );
         true
     }
 
@@ -514,7 +563,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         }
         if let Event::Key(key) = ev {
             let caret = (self.cursor, self.anchor);
-            let changed = self.apply_key(key, cx.clock.now());
+            let changed = match ClipKey::of(key) {
+                Some(clip) => self.clip(clip, cx),
+                None => self.apply_key(key, cx.clock.now()),
+            };
             self.sync_selection();
             // As much its own as a letter is.
             cx.handled |= (self.cursor, self.anchor) != caret;

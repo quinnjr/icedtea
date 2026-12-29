@@ -2257,6 +2257,35 @@ fn a_field_copies_and_pastes() {
     }
 }
 
+/// So it does in a text of more lines, which stay as they are.
+// Mutation checks: cut nothing; keep the ends of lines of others; paste it over nothing.
+#[test]
+fn a_text_view_copies_cuts_and_pastes() {
+    let ctrl = |key| Do::With(Mods::CTRL, key);
+    let [all, copy, cut, paste] = [
+        keysyms::KEY_a,
+        keysyms::KEY_c,
+        keysyms::KEY_x,
+        keysyms::KEY_v,
+    ]
+    .map(ctrl);
+    let insert = Do::With(Mods::SHIFT, keysyms::KEY_Insert);
+    let undo = ctrl(keysyms::KEY_z);
+    let cases: [(&[Do], &[&str]); 5] = [
+        (&[all, copy, END, paste], &["a\nba\nb"]),
+        (&[all, cut, insert, paste], &["", "a\nb", "a\nba\nb"]),
+        (&[all, copy, paste], &["a\nb"]),
+        (&[all, cut, undo], &["", "a\nb"]),
+        (&[copy, cut, paste], &[]),
+    ];
+    for (keys, expected) in cases {
+        let view = || w::text_view("a\nb").on_change(str::to_owned);
+        let (told, _) = play("", view, &[&[TAB], keys].concat());
+        let expected: Vec<String> = expected.iter().map(|it| it.replace('\n', "\\n")).collect();
+        assert_eq!(told, expected);
+    }
+}
+
 /// Where the caret is seen to be a block, after `keys` in a `view` that has the focus then: from
 /// one x up to another. It has the height of a line, and what is below it can be read.
 fn block(view: impl Fn() -> View<String> + 'static, keys: &[Do]) -> (u32, u32) {

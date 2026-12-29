@@ -1150,18 +1150,19 @@ mod tests {
         // every `EventCx` needs a `&mut Clipboard`.
         let mut clipboard = crate::window::selection::Clipboard::offscreen();
         assert!(!clipboard.has_selection());
-        assert_eq!(clipboard.paste(Duration::from_millis(1)), None);
+        assert_eq!(clipboard.paste(Duration::from_millis(1), 5), None);
         clipboard.copy("hello", 1);
         assert!(clipboard.has_selection());
         assert_eq!(
-            clipboard.paste(Duration::from_millis(1)).as_deref(),
+            clipboard.paste(Duration::from_millis(1), 5).as_deref(),
             Some("hello")
         );
+        assert_eq!(clipboard.paste(Duration::from_millis(1), 4), None);
         assert!(!clipboard.has_primary());
         clipboard.set_primary("mid", 2);
         assert!(clipboard.has_primary());
         assert_eq!(
-            clipboard.primary(Duration::from_millis(1)).as_deref(),
+            clipboard.primary(Duration::from_millis(1), 5).as_deref(),
             Some("mid")
         );
     }

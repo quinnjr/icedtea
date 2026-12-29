@@ -87,3 +87,63 @@ fn a_field_shares_the_clipboard_with_other_programs() {
     ctrl(&mut keyboard, KEY_V);
     wait_for(&mut other, &format!("{twice}xyz"));
 }
+
+/// What is pasted is what is there, not what we would have there; and if that is no text, nothing.
+// Mutation checks: take ours for being offered; ask for a text that is not there.
+#[test]
+fn what_is_pasted_is_what_is_on_offer() {
+    let compositor = Compositor::spawn();
+    let spec = SurfaceSpec {
+        role: Role::Toplevel,
+        size: (240, 60),
+        title: "clipboard".to_string(),
+        app_id: "org.icedtea.Clipboard".to_string(),
+    };
+    let sheet = CompiledSheet::compile("window { background-color: #fff; }");
+    let path = compositor.socket_path();
+    let mut window =
+        Window::open_at_path(path, spec, sheet, FontDatabase::new()).expect("a window");
+    window.render().expect("the first frame");
+    let _keyboard = VirtualKeyboardClient::spawn(&compositor.socket);
+    let _ = window.clipboard();
+    let socket = compositor.socket.clone();
+    let (ask, asked) = std::sync::mpsc::channel::<(&str, &[u8])>();
+    let owner = std::thread::spawn(move || {
+        let mut other = DataControlClient::spawn(&socket);
+        loop {
+            match asked.try_recv() {
+                Ok((mime, text)) => other.set_clipboard(mime, text),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => return,
+            }
+            other.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    let within = Duration::from_secs(5);
+    let mut wait_for = |expected: Option<&str>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let _ = window.pump(Some(Duration::from_millis(20)));
+            let started = Instant::now();
+            // The compositor takes nothing with that serial.
+            window.clipboard().copy("mine", 0);
+            let is = window.clipboard().paste(within, 100);
+            assert_ne!(is.as_deref(), Some("mine"));
+            if is.as_deref() == expected && window.clipboard().has_selection() {
+                assert!(started.elapsed() < Duration::from_secs(1), "it waited");
+                return;
+            }
+            assert!(Instant::now() < deadline, "{expected:?}, not {is:?}");
+        }
+    };
+    ask.send(("UTF8_STRING", b"theirs")).expect("the other one");
+    wait_for(Some("theirs"));
+    ask.send(("image/png", b"a picture"))
+        .expect("the other one");
+    wait_for(None);
+    ask.send(("text/plain", b"a text")).expect("the other one");
+    wait_for(Some("a text"));
+    drop(ask);
+    owner.join().expect("the other one");
+}

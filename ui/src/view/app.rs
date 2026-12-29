@@ -24,7 +24,7 @@ use crate::window::focus::{
 };
 use crate::window::pointer::{ImplicitGrab, hit_chain};
 use crate::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
-use crate::window::selection::Clipboard;
+use crate::window::selection::{Clipboard, MAX_OFFER_BYTES, PASTE_WITHIN};
 use crate::window::{InputEvent, SurfaceError, SurfaceTarget};
 
 #[cfg(test)]
@@ -3335,12 +3335,12 @@ fn drain<M: 'static, Msg: Clone + 'static>(
             Cmd::After(delay, f) => rt.timers.push((now + delay, f)),
             Cmd::Copy(text) => clipboard.copy(&text, clipboard.serial()),
             Cmd::Paste(f) => {
-                let value = clipboard.paste(crate::window::selection::PASTE_WITHIN);
+                let value = clipboard.paste(PASTE_WITHIN, MAX_OFFER_BYTES);
                 rt.queue.push_back(f(value));
             }
             Cmd::SetPrimary(text) => clipboard.set_primary(&text, clipboard.serial()),
             Cmd::Primary(f) => {
-                let value = clipboard.primary(crate::window::selection::PASTE_WITHIN);
+                let value = clipboard.primary(PASTE_WITHIN, MAX_OFFER_BYTES);
                 rt.queue.push_back(f(value));
             }
             Cmd::Focus(node) => rt
