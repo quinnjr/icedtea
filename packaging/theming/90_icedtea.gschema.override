@@ -1,5 +1,8 @@
 # `:icedtea` limits this to programs with XDG_CURRENT_DESKTOP=icedtea: another
 # desktop on the same machine keeps its own. What the user sets comes first.
+#
+# The buttons of title bars are not here: the shell sets them, unless there are
+# others than GNOME's already.
 
 [org.gnome.desktop.interface:icedtea]
 gtk-theme='Adwaita'
@@ -8,7 +11,3 @@ cursor-theme='Adwaita'
 font-name='Adwaita Sans 11'
 document-font-name='Adwaita Sans 11'
 monospace-font-name='Adwaita Mono 11'
-
-# The buttons of our own title bars, for programs that draw theirs.
-[org.gnome.desktop.wm.preferences:icedtea]
-button-layout='icon:minimize,maximize,close'
