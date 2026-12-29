@@ -15,7 +15,7 @@ wrapper over wlroots 0.20.
 | `icedtea-clipboard` | Headless clipboard-history daemon (`org.icedtea.Clipboard`). |
 | `icedtea-notifications` | Notification daemon serving `org.freedesktop.Notifications` + an `org.icedtea.Notifications` query/DND surface. |
 | `icedtea-session` | logind/seat daemon serving `org.icedtea.Session`: lock/suspend/hibernate/poweroff/reboot, idle→lock, and sleep + power-key inhibitors. |
-| `icedtea-locker` | The lock screen: an `ext-session-lock-v1` client that checks the password with PAM. Each distribution's `/etc/pam.d/icedtea-locker` is in `locker/pam`. |
+| `icedtea-locker` | The lock screen: an `ext-session-lock-v1` client that checks the password with PAM. The session starts it, unless `locker_command` names another. Each distribution's `/etc/pam.d/icedtea-locker` is in `locker/pam`. |
 | `icedtea-system` | Sound, network, Bluetooth, power and brightness for the taskbar and the settings app, over `org.icedtea.System`. |
 | `icedtea-settings` | Settings & multi-monitor display-manager app. |
 | `icedtea-shell` | Shell surfaces (taskbar) driving the compositor over D-Bus. |
@@ -26,7 +26,6 @@ wrapper over wlroots 0.20.
 | `icedtea-registry-schema` | The first-party schema union, typed domain structs, and the one-shot `config.redb` importer. |
 | `icedtea-registryd` | The registry broker daemon — sole opener of `registry.redb`. |
 | `icedtea-registry-cli` | The generic `registry` CLI (`get/set/list/watch/dump/load/spec`). Belongs on `PATH`: notices tell the user which `registry` command to run. |
-| `icedtea-locker` | The lock screen, `icedtea-locker`: a Wayland client that asks PAM. Not finished: it has no text or picture yet, and nothing starts it by itself. |
 | `icedtea-harness` | Test harness that boots a headless compositor and drives it as a real Wayland/D-Bus client. |
 
 ## Status
