@@ -1038,6 +1038,8 @@ pub struct State {
     /// yet what size it takes, and the other edges stay where they are for that. It holds only
     /// while the window has that frame.
     resized: HashMap<WindowId, Resized>,
+    /// Where an X11 window last asked to be, and where it was put for that.
+    asked_places: HashMap<WindowId, ((i32, i32), (i32, i32))>,
     /// The modifier key that was pressed last, if it has an action of its own and nothing else
     /// happened since. See [`input::match_tap`].
     tapping: Option<u32>,
@@ -1916,6 +1918,7 @@ impl State {
             grip_shield: None,
             size_limits: HashMap::new(),
             resized: HashMap::new(),
+            asked_places: HashMap::new(),
             tapping: None,
             pointer_at: None,
             // M7 input mirrors, feeding `Snapshot.cursor_visible` /
@@ -4935,6 +4938,34 @@ impl State {
         crate::pixels::aligned(frame, output.geometry, output.usable, output.scale)
     }
 
+    /// `frame`, which X11 window `id` asked for, on whole pixels in the direction in which it goes.
+    fn asked_on_pixels(&mut self, id: WindowId, frame: Rectangle) -> Rectangle {
+        let near = self.on_pixels(frame);
+        let on = self.output_for_window(frame);
+        let output = on.and_then(|on| self.outputs.get(&on));
+        let (Some(output), Some(window)) = (output, self.window_manager.get(id)) else {
+            return near;
+        };
+        let (asked, from) = ((frame.x, frame.y), (window.geometry.x, window.geometry.y));
+        // One that asks again for what it did not quite get stays there, or it would go to and fro.
+        if self.asked_places.get(&id) == Some(&(asked, from)) {
+            return Rectangle {
+                x: from.0,
+                y: from.1,
+                ..frame
+            };
+        }
+        // With a button held, it follows the pointer by a count of its own: a place that is ahead
+        // of that would have it go back at the next step.
+        let is = if self.held_buttons.is_empty() {
+            crate::pixels::moved(from, frame, output.geometry, output.usable, output.scale)
+        } else {
+            near
+        };
+        self.asked_places.insert(id, (asked, (is.x, is.y)));
+        is
+    }
+
     /// Take in the icons the worker has found since, and draw the title bars
     /// that show another now.
     pub fn drain_title_icons(&mut self) {
@@ -5308,6 +5339,7 @@ impl State {
         self.window_manager.remove_window(id);
         self.size_limits.remove(&id);
         self.resized.remove(&id);
+        self.asked_places.remove(&id);
         self.own_sizes.remove(&id);
         self.drawn_scales.remove(&id);
         self.drawn.remove(&id);
@@ -11390,7 +11422,7 @@ impl wlr::ToplevelHandler for State {
         // drag handle and window buttons) off the top/edge of the output, the
         // same clamp map-time placement applies (review finding #9).
         let frame = self.clamp_frame_onto_output(crate::decoration::frame_rect(content, ssd));
-        let frame = self.on_pixels(frame);
+        let frame = self.asked_on_pixels(window_id, frame);
         self.note_client_size(window_id, (frame.width, frame.height), false);
         if self.window_manager.set_geometry(window_id, frame).is_some() {
             self.sync_window_to_scene(window_id);
