@@ -245,7 +245,12 @@ fn gtk_picture(colours: Colours) -> View<Msg> {
         icedtea_ui::scale::draw_framed(canvas, &whole, 1.0, &edge, &fill);
         for ((x, y, width, height), colour) in parts {
             let part = Rect::new(rect.x + x, rect.y + y, width, height);
-            icedtea_ui::scale::draw_rect(canvas, &part, &paint(colour));
+            // The lines of text are as thick as each other.
+            let draw = match height < 5.0 {
+                true => icedtea_ui::scale::draw_line,
+                false => icedtea_ui::scale::draw_rect,
+            };
+            draw(canvas, &part, &paint(colour));
         }
     })
     .content_width(width)
