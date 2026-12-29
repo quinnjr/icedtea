@@ -1,6 +1,6 @@
 pkgbase = icedtea-git
 	pkgdesc = Wayland desktop environment written in Rust
-	pkgver = 0.1.0.r1597.ge4a5e40
+	pkgver = 0.1.0.r1063.gd244e53
 	pkgrel = 1
 	url = https://github.com/quinnjr/icedtea
 	arch = x86_64
@@ -15,11 +15,12 @@ pkgbase = icedtea-git
 	makedepends = libxcb
 	makedepends = libxkbcommon
 	makedepends = mesa
+	makedepends = pam
 	makedepends = pixman
 	makedepends = pkgconf
 	makedepends = wayland
 	makedepends = wayland-protocols
-	makedepends = wlroots0.20
+	makedepends = wlroots0.20>=0.20.3
 	makedepends = xorg-xwayland
 	options = !lto
 	source = icedtea::git+https://github.com/quinnjr/icedtea.git#branch=develop
@@ -34,15 +35,18 @@ pkgname = icedtea-git
 	depends = glibc
 	depends = libxcb
 	depends = libxkbcommon
+	depends = pam
 	depends = pixman
 	depends = wayland
-	depends = wlroots0.20
+	depends = wlroots0.20>=0.20.3
 	depends = gawk
 	depends = coreutils
 	depends = dbus
+	depends = glib2
 	depends = systemd
 	depends = xdg-utils
 	depends = adwaita-icon-theme
+	depends = gsettings-desktop-schemas
 	depends = hicolor-icon-theme
 	depends = ttf-font
 	depends = polkit
@@ -54,17 +58,17 @@ pkgname = icedtea-git
 	optdepends = alacritty: terminal, opened if foot is not installed
 	optdepends = foot: small terminal that needs no OpenGL
 	optdepends = xorg-xwayland: programs for X11
-	optdepends = swaylock: lock the screen (set it as locker_command)
 	optdepends = xdg-desktop-portal-wlr: share the screen
-	optdepends = networkmanager: networks
-	optdepends = pipewire-pulse: sound
-	optdepends = wireplumber: sound devices
-	optdepends = bluez: Bluetooth
-	optdepends = upower: battery
-	optdepends = power-profiles-daemon: power modes
+	optdepends = networkmanager: networks and VPNs in the taskbar
+	optdepends = pipewire-pulse: sound in the taskbar
+	optdepends = wireplumber: sound devices, for pipewire-pulse
+	optdepends = bluez: Bluetooth in the taskbar
+	optdepends = upower: batteries in the taskbar
+	optdepends = power-profiles-daemon: power modes in the taskbar
 	optdepends = wdm-wayland: login manager (AUR)
-	provides = icedtea=0.1.0.r1597.ge4a5e40
+	provides = icedtea=0.1.0.r1063.gd244e53
 	conflicts = icedtea
+	backup = etc/pam.d/icedtea-locker
 
 pkgname = icedtea-theming-git
 	pkgdesc = One look for GTK, Qt and terminals in an icedtea session
@@ -86,7 +90,7 @@ pkgname = icedtea-theming-git
 	optdepends = adw-gtk-theme: GTK 3 theme that looks like libadwaita
 	optdepends = papirus-icon-theme: icons for many more programs
 	optdepends = nwg-look: choose GTK themes, icons and fonts
-	provides = icedtea-theming=0.1.0.r1597.ge4a5e40
+	provides = icedtea-theming=0.1.0.r1063.gd244e53
 	conflicts = icedtea-theming
 
 pkgname = icedtea-desktop-git
@@ -149,6 +153,5 @@ pkgname = icedtea-desktop-git
 	optdepends = cups-pk-helper: change printers without being root
 	optdepends = wdm-gtk-greeter: GTK 4 login screen (AUR)
 	optdepends = wdm-webkit-greeter: login screen with themes in HTML and CSS (AUR)
-	optdepends = swaylock: lock the screen (set it as locker_command)
-	provides = icedtea-desktop=0.1.0.r1597.ge4a5e40
+	provides = icedtea-desktop=0.1.0.r1063.gd244e53
 	conflicts = icedtea-desktop

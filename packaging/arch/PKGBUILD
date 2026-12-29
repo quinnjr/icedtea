@@ -4,14 +4,14 @@
 # pkgver(), and provides/conflicts, and take `#tag=v$pkgver` as the source.
 pkgbase=icedtea-git
 pkgname=(icedtea-git icedtea-theming-git icedtea-desktop-git)
-pkgver=0.1.0.r1597.ge4a5e40
+pkgver=0.1.0.r1063.gd244e53
 pkgrel=1
 pkgdesc='Wayland desktop environment written in Rust'
 arch=(x86_64)
 url='https://github.com/quinnjr/icedtea'
 license=('MIT OR Apache-2.0')
 makedepends=(
-  cargo
+  cargo # of Rust 1.100 or later, which it checks itself: rustup's has no version here
   clang # bindgen, for wlroots' headers
   dbus
   fontconfig
@@ -21,11 +21,12 @@ makedepends=(
   libxcb
   libxkbcommon
   mesa
+  pam
   pixman
   pkgconf
   wayland
   wayland-protocols
-  wlroots0.20
+  'wlroots0.20>=0.20.3' # older ones can crash when a screen is switched on
   xorg-xwayland
 )
 # Arch's flags have C compiled for GCC's LTO, which Rust's linker cannot read.
@@ -39,12 +40,14 @@ b2sums=('SKIP')
 _crates=(
   icedtea-clipboard
   icedtea-compositor
+  icedtea-locker
   icedtea-notifications
   icedtea-registry-cli
   icedtea-registryd
   icedtea-session
   icedtea-settings
   icedtea-shell
+  icedtea-system
 )
 
 pkgver() {
@@ -81,17 +84,20 @@ package_icedtea-git() {
     glibc
     libxcb
     libxkbcommon
+    pam
     pixman
     wayland
-    wlroots0.20
+    'wlroots0.20>=0.20.3'
     # Called: the units and their scripts, and what opens files.
     gawk
     coreutils
     dbus
+    glib2 # gsettings, which tells GTK programs of the theme and the mode
     systemd
     xdg-utils
     # Looked for: icons, and any font at all.
     adwaita-icon-theme
+    gsettings-desktop-schemas
     hicolor-icon-theme
     ttf-font
     # Asked: shutting down, the user's folders, and choosing a file.
@@ -106,18 +112,19 @@ package_icedtea-git() {
     'alacritty: terminal, opened if foot is not installed'
     'foot: small terminal that needs no OpenGL'
     'xorg-xwayland: programs for X11'
-    'swaylock: lock the screen (set it as locker_command)'
     'xdg-desktop-portal-wlr: share the screen'
-    'networkmanager: networks'
-    'pipewire-pulse: sound'
-    'wireplumber: sound devices'
-    'bluez: Bluetooth'
-    'upower: battery'
-    'power-profiles-daemon: power modes'
+    # Without one its icon is not in the taskbar, and all else works.
+    'networkmanager: networks and VPNs in the taskbar'
+    'pipewire-pulse: sound in the taskbar'
+    'wireplumber: sound devices, for pipewire-pulse'
+    'bluez: Bluetooth in the taskbar'
+    'upower: batteries in the taskbar'
+    'power-profiles-daemon: power modes in the taskbar'
     'wdm-wayland: login manager (AUR)'
   )
   provides=("icedtea=$pkgver")
   conflicts=(icedtea)
+  backup=(etc/pam.d/icedtea-locker)
 
   cd icedtea
   local crate unit program
@@ -143,14 +150,15 @@ After=seatd.service
 END
 
   install -Dm644 session/launch/icedtea.desktop -t "$pkgdir/usr/share/wayland-sessions"
-  install -Dm644 session/assets/default-wallpaper.png -t "$pkgdir/usr/share/icedtea"
+  # How the lock screen checks the password. The desktop does not lock without.
+  install -Dm644 locker/pam/arch "$pkgdir/etc/pam.d/icedtea-locker"
+  install -Dm644 session/assets/wallpapers/*.png -t "$pkgdir/usr/share/icedtea/wallpapers"
   install -Dm644 settings/data/org.icedtea.Settings.desktop -t "$pkgdir/usr/share/applications"
   install -d "$pkgdir/usr/share/icons"
   cp -r --no-preserve=ownership,mode {shell,settings}/data/icons/hicolor "$pkgdir/usr/share/icons/"
   # Who answers for the portals, and those of our own.
   install -Dm644 session/launch/portal/icedtea-portals.conf -t "$pkgdir/usr/share/xdg-desktop-portal"
-  find session/launch/portal -name '*.portal' \
-    -exec install -Dm644 -t "$pkgdir/usr/share/xdg-desktop-portal/portals" {} +
+  install -Dm644 session/launch/portal/icedtea.portal -t "$pkgdir/usr/share/xdg-desktop-portal/portals"
 
   # Arch has the texts of the other licences.
   install -Dm644 LICENSE-MIT -t "$pkgdir/usr/share/licenses/$pkgname"
@@ -271,7 +279,6 @@ package_icedtea-desktop-git() {
     'cups-pk-helper: change printers without being root'
     'wdm-gtk-greeter: GTK 4 login screen (AUR)'
     'wdm-webkit-greeter: login screen with themes in HTML and CSS (AUR)'
-    'swaylock: lock the screen (set it as locker_command)'
   )
   provides=("icedtea-desktop=$pkgver")
   conflicts=(icedtea-desktop)
