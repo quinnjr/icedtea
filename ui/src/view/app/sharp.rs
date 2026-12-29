@@ -341,6 +341,96 @@ fn what_is_far_from_its_box_is_where_it_was() {
     }
 }
 
+/// A caret is whole pixels wherever it is: a line, or a block while what is typed takes the place
+/// of what is there. What it is on is seen in it, and is what it was when it goes.
+// Mutation checks: in `paint_caret_now`, draw `placed` without `scale::draw_rect`, or clip to it
+// without `scale::clip_rect`.
+#[test]
+fn a_caret_is_whole_pixels() {
+    use crate::view::builders::{editable_label, entry, password_entry, search_entry, spin_button};
+    let fields: [fn(&()) -> View<()>; 5] = [
+        |()| entry("mm").halign(Align::Start),
+        |()| search_entry("mm").halign(Align::Start),
+        |()| password_entry("mm").halign(Align::Start),
+        |()| spin_button(55.0, 0.0, 99.0).halign(Align::Start),
+        |()| editable_label("mm").halign(Align::Start),
+    ];
+    let pointer = |x, y| InputEvent::PointerMotion { x, y, time_ms: 0 };
+    let press = |pressed| InputEvent::PointerButton {
+        button: crate::window::pointer::BTN_LEFT,
+        pressed,
+        serial: 0,
+        time_ms: 0,
+    };
+    let key = |name| InputEvent::Key(crate::widgets::headless::Headless::key(name));
+    let settle = || (0..4).map(|_| ScriptStep::Advance(Duration::from_millis(300)));
+    for scale in BETWEEN {
+        for (index, field) in fields.into_iter().enumerate() {
+            for margin in 0..4 {
+                // Room for the caret above the letters and below them.
+                let css = format!(
+                    "entry, search, password, spinbutton, editablelabel {{
+                         margin: {margin}px; font-size: 13px; line-height: 2; }}
+                     button {{ color: transparent; }}"
+                );
+                let caret = |keys: &[&'static str]| {
+                    let mut steps: Vec<_> = settle().collect();
+                    let click = [pointer(8.0, 14.0), press(true), press(false)];
+                    let events = click.into_iter().chain(keys.iter().map(|name| key(name)));
+                    for event in events {
+                        steps.push(ScriptStep::Event(event));
+                        steps.push(ScriptStep::Advance(Duration::ZERO));
+                    }
+                    steps.extend(settle());
+                    let picture = shown(scale, &css, field, steps);
+                    let about = format!("{scale:?}, field {index}, {margin}, {keys:?}");
+                    let rows: Vec<_> = picture.rows().map(<[_]>::to_vec).collect();
+                    let is_white = |row: &Vec<[u8; 4]>| row.iter().all(|is| *is == WHITE);
+                    let first = rows.iter().position(|row| !is_white(row));
+                    let last = rows.iter().rposition(|row| !is_white(row));
+                    let (first, last) = first.zip(last).expect(&about);
+                    // There is only the caret above the letters and below them.
+                    let across = |row: &[[u8; 4]]| {
+                        let runs = row.chunk_by(|a, b| a == b);
+                        let runs: Vec<_> = runs.map(|run| (run[0], run.len())).collect();
+                        let [before @ .., (BLACK, wide), (WHITE, _)] = &runs[..] else {
+                            panic!("{about}: {runs:?}");
+                        };
+                        let start: usize = before.iter().map(|(_, long)| long).sum();
+                        assert!(
+                            before.iter().all(|(is, _)| *is == WHITE),
+                            "{about}: {runs:?}"
+                        );
+                        (start, *wide)
+                    };
+                    let is = across(&rows[first]);
+                    assert_eq!(across(&rows[last]), is, "{about}");
+                    // Where what it is on is seen in it.
+                    let (start, wide) = is;
+                    let inks = rows[first..=last]
+                        .iter()
+                        .filter(|row| row[start..start + wide].iter().any(|is| *is != BLACK));
+                    (is, inks.count())
+                };
+                let (thin, _) = caret(&["Home"]);
+                assert_eq!(
+                    thin.1,
+                    scale.thickness(1.0) as usize,
+                    "{scale:?}, field {index}"
+                );
+                let (block, inks) = caret(&["Home", "Insert"]);
+                assert_eq!(block.0, thin.0, "{scale:?}, field {index}");
+                assert!(
+                    block.1 > 4 && inks > 2,
+                    "{scale:?}, field {index}: {block:?}, {inks}"
+                );
+                let (after, _) = caret(&["Home", "Insert", "Insert"]);
+                assert_eq!(after, thin, "{scale:?}, field {index}");
+            }
+        }
+    }
+}
+
 /// What marks a check box is in the middle of it, though its border is thinner than its share.
 // Mutation checks: leave out `with_inside` around `paint_icon_source`; have `icon_box_in_pixels`
 // go by `Scale::edge` at every scale; leave out the pixel more of `shape_box_in_pixels`.

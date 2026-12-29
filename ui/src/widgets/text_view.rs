@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::{LayoutTree, Rect};
-use crate::text::{Ellipsize, TextLayout, WrapMode};
+use crate::text::{Ellipsize, TextLayout, WrapMode, step};
 use crate::text_input::{
     ContentHint, ContentPurpose, Preedit, Snapshot, apply_commit_string, apply_delete_surrounding,
     caret_surface_rect,
@@ -28,7 +28,7 @@ use crate::text_input::{
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::edit::{UndoStack, clamp_to_boundary};
+use crate::widgets::edit::{ClipKey, UndoStack, clamp_to_boundary};
 use crate::widgets::layouts::Layouts;
 use crate::widgets::{
     PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
@@ -218,7 +218,7 @@ impl TextViewC {
     /// undo step, and consume any pending preedit. Returns whether the
     /// buffer changed.
     fn apply_ime_commit(&mut self, text: &str, now: Duration) -> bool {
-        let before = self.buffer.clone();
+        let (before, caret) = (self.buffer.clone(), self.selection_range().start);
         let (buffer, cursor) = apply_commit_string(&self.buffer, self.cursor, self.anchor, text);
         self.preedit = None;
         if buffer == before {
@@ -227,7 +227,8 @@ impl TextViewC {
         self.buffer = buffer;
         self.cursor = cursor;
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.undo
+            .record((&before, caret), (&self.buffer, self.cursor), now);
         self.sync_selection();
         true
     }
@@ -236,7 +237,7 @@ impl TextViewC {
     /// cursor, clamped to whole characters). Returns whether the buffer
     /// changed.
     fn apply_ime_delete(&mut self, before_len: u32, after_len: u32, now: Duration) -> bool {
-        let before = self.buffer.clone();
+        let (before, caret) = (self.buffer.clone(), self.selection_range().start);
         let (buffer, cursor) =
             apply_delete_surrounding(&self.buffer, self.cursor, before_len, after_len);
         if buffer == before {
@@ -245,8 +246,58 @@ impl TextViewC {
         self.buffer = buffer;
         self.cursor = cursor;
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.undo
+            .record((&before, caret), (&self.buffer, self.cursor), now);
         self.sync_selection();
+        true
+    }
+
+    /// Copy, cut or paste. Returns `true` if the buffer changed.
+    fn clip<Msg: Clone + 'static>(&mut self, clip: ClipKey, cx: &mut EventCx<'_, Msg>) -> bool {
+        use crate::window::selection::{MAX_OFFER_BYTES, PASTE_WITHIN};
+        let range = self.selection_range();
+        if matches!(clip, ClipKey::Copy | ClipKey::Cut) && !range.is_empty() {
+            cx.cmds
+                .push(Cmd::Copy(self.buffer[range.clone()].to_owned()));
+        }
+        if !self.editable {
+            return false;
+        }
+        let text = match clip {
+            ClipKey::Copy => return false,
+            ClipKey::Cut => String::new(),
+            ClipKey::Held => {
+                cx.handled = true;
+                return false;
+            }
+            ClipKey::Paste => {
+                cx.handled = true;
+                let text = cx.clipboard.paste(PASTE_WITHIN, MAX_OFFER_BYTES);
+                let text = text.unwrap_or_default().replace("\r\n", "\n");
+                if text.is_empty() {
+                    return false;
+                }
+                let shown = |c: char| match c {
+                    '\r' => '\n',
+                    '\n' | '\t' => c,
+                    c if c.is_control() => ' ',
+                    c => c,
+                };
+                text.chars().map(shown).collect()
+            }
+        };
+        if text.is_empty() && range.is_empty() {
+            return false;
+        }
+        let before = self.buffer.clone();
+        self.buffer.replace_range(range.clone(), &text);
+        self.cursor = range.start + text.len();
+        self.anchor = None;
+        self.undo.record(
+            (&before, range.start),
+            (&self.buffer, self.cursor),
+            cx.clock.now(),
+        );
         true
     }
 
@@ -288,18 +339,18 @@ impl TextViewC {
             },
             keysyms::KEY_Left => {
                 let to = if ctrl {
-                    self.layout.prev_word(self.cursor)
+                    step::prev_word(&self.buffer, self.cursor)
                 } else {
-                    self.layout.prev_grapheme(self.cursor)
+                    step::prev_grapheme(&self.buffer, self.cursor)
                 };
                 extend(self, to);
                 false
             }
             keysyms::KEY_Right => {
                 let to = if ctrl {
-                    self.layout.next_word(self.cursor)
+                    step::next_word(&self.buffer, self.cursor)
                 } else {
-                    self.layout.next_grapheme(self.cursor)
+                    step::next_grapheme(&self.buffer, self.cursor)
                 };
                 extend(self, to);
                 false
@@ -319,10 +370,10 @@ impl TextViewC {
                 false
             }
             keysyms::KEY_BackSpace if self.editable => {
-                let before = self.buffer.clone();
+                let (before, caret) = (self.buffer.clone(), self.selection_range().start);
                 let range = self.selection_range();
                 if range.is_empty() {
-                    let from = self.layout.prev_grapheme(self.cursor);
+                    let from = step::prev_grapheme(&self.buffer, self.cursor);
                     if from == self.cursor {
                         return false;
                     }
@@ -333,14 +384,15 @@ impl TextViewC {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.undo
+                    .record((&before, caret), (&self.buffer, self.cursor), now);
                 true
             }
             keysyms::KEY_Delete if self.editable => {
-                let before = self.buffer.clone();
+                let (before, caret) = (self.buffer.clone(), self.selection_range().start);
                 let range = self.selection_range();
                 if range.is_empty() {
-                    let to = self.layout.next_grapheme(self.cursor);
+                    let to = step::next_grapheme(&self.buffer, self.cursor);
                     if to == self.cursor {
                         return false;
                     }
@@ -350,7 +402,8 @@ impl TextViewC {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.undo
+                    .record((&before, caret), (&self.buffer, self.cursor), now);
                 true
             }
             _ => {
@@ -370,12 +423,13 @@ impl TextViewC {
                 if text.chars().all(|c| c.is_control() && c != '\n') {
                     return false;
                 }
-                let before = self.buffer.clone();
+                let (before, caret) = (self.buffer.clone(), self.selection_range().start);
                 let range = self.selection_range();
                 self.buffer.replace_range(range.clone(), text);
                 self.cursor = range.start + text.len();
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.undo
+                    .record((&before, caret), (&self.buffer, self.cursor), now);
                 true
             }
         }
@@ -509,7 +563,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         }
         if let Event::Key(key) = ev {
             let caret = (self.cursor, self.anchor);
-            let changed = self.apply_key(key, cx.clock.now());
+            let changed = match ClipKey::of(key) {
+                Some(clip) => self.clip(clip, cx),
+                None => self.apply_key(key, cx.clock.now()),
+            };
             self.sync_selection();
             // As much its own as a letter is.
             cx.handled |= (self.cursor, self.anchor) != caret;
@@ -705,7 +762,8 @@ mod tests {
             let text = Prop::Str(text.into());
             Controller::<()>::set_prop(c, &node, PropName::Text, &text, &mut hx.cx());
         };
-        c.undo.record("hello", "hello world", 11, Duration::ZERO);
+        c.undo
+            .record(("hello", 5), ("hello world", 11), Duration::ZERO);
         set(&mut c, "hello world");
         assert!(c.undo.can_undo());
         set(&mut c, "another");

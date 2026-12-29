@@ -12,7 +12,7 @@ use icedtea_contract::system::{
     Connection, ConnectionKind, Link, NetworkState, PairingKind, PairingRequest, Peripheral,
     PeripheralKind, PowerState, Reach, SystemError, WifiNetwork, WifiSecurity,
 };
-use icedtea_harness::VirtualKeyboardClient;
+use icedtea_harness::{DataControlClient, VirtualKeyboardClient};
 use icedtea_shell::panel::Msg;
 use icedtea_shell::tray::SystemUpdate;
 use icedtea_shell::tray_items::{Entry, EntryKind, Item, ItemUpdate};
@@ -23,7 +23,10 @@ use support::Panel;
 const KEY_ESCAPE: u32 = 1;
 const KEY_1: u32 = 2;
 const KEY_ENTER: u32 = 28;
+const KEY_CTRL: u32 = 29;
 const KEY_A: u32 = 30;
+const KEY_C: u32 = 46;
+const KEY_V: u32 = 47;
 const KEY_KP8: u32 = 72;
 const KEY_KP4: u32 = 75;
 const KEY_KP6: u32 = 77;
@@ -258,6 +261,60 @@ fn a_network_is_joined_with_its_password() {
     tell(&panel, SystemUpdate::Done(row, wrong));
     wait_there(&panel, "tray_problem");
     wait_there(&panel, "tray_passphrase");
+}
+
+/// A password that was copied elsewhere can be put in, and nobody is told it by that field.
+// Mutation checks: ask for it without the time to answer; copy what is hidden.
+#[test]
+fn a_password_is_pasted() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mime = "text/plain;charset=utf-8";
+    let mut panel = Panel::spawn(Theme::Dark);
+    let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+    let socket = panel.compositor.socket.clone();
+    let is_done = Arc::new(AtomicBool::new(false));
+    let until = Arc::clone(&is_done);
+    let owner = std::thread::spawn(move || {
+        let mut elsewhere = DataControlClient::spawn(&socket);
+        elsewhere.set_clipboard(mime, b"copied word\n");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !until.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            elsewhere.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        elsewhere.source_sends()
+    });
+    seed(&panel);
+    open(&mut panel, "network", 0);
+    wait_told(&panel, &["[] Scan"]);
+    let (x, y) = panel.popup_point("tray_row_1");
+    panel.click(x, y);
+    wait_there(&panel, "tray_passphrase");
+    let mut with_ctrl = |key| {
+        std::thread::sleep(Duration::from_millis(300));
+        keyboard.key_down(KEY_CTRL);
+        keyboard.key_press(key);
+        keyboard.key_up(KEY_CTRL);
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    with_ctrl(KEY_V);
+    // What was put in is no more on offer than before.
+    with_ctrl(KEY_A);
+    with_ctrl(KEY_C);
+    keyboard.key_press(KEY_ENTER);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let join = loop {
+        assert!(std::time::Instant::now() < deadline, "nothing is joined");
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(join) = told(&panel).pop() {
+            break join;
+        }
+    };
+    assert!(join.contains("Join {"), "{join}");
+    let given = panel.system.1.lock().expect("lock").clone();
+    assert_eq!(given, ["copied word"]);
+    is_done.store(true, Ordering::SeqCst);
+    assert_eq!(owner.join().expect("the owner"), 1);
 }
 
 /// The field that is there again after a password was refused has the keyboard, whenever the

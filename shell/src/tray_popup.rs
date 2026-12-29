@@ -61,7 +61,7 @@ const PASSPHRASE: &str = "tray_passphrase";
 const CODE: &str = "tray_code";
 const SSID: &str = "tray_ssid";
 /// What has the keyboard first.
-pub const FIRST: &str = "tray_first";
+const FIRST: &str = "tray_first";
 /// The first of what else can be done with a row.
 const MORE: &str = "tray_more_of_row";
 /// Leaves what is in use as it is.
@@ -167,6 +167,8 @@ pub fn show(tray: &mut Tray, name: Option<&str>, commands: &dyn SystemCommands) 
 pub enum Focus {
     /// This, wherever it was.
     To(&'static str),
+    /// The same, for a question. It is seen to have it.
+    Asked(&'static str),
     /// `id`, if the keyboard is with nothing any more, or with `from`.
     Back { id: String, from: Option<String> },
 }
@@ -176,9 +178,23 @@ impl Focus {
         match it {
             None => Cmd::None,
             Some(Self::To(id)) => Cmd::FocusId(id.to_string()),
+            Some(Self::Asked(id)) => Cmd::FocusShown(id.to_string()),
             Some(Self::Back { id, from }) => Cmd::FocusBack { id, from },
         }
     }
+}
+
+/// What has the keyboard first in the pop-up of this icon. Without a switch there is nothing that
+/// would be more likely than the rest, so nothing has it.
+#[must_use]
+pub fn first(tray: &Tray, name: &str) -> Option<Focus> {
+    let network = &tray.system.network;
+    let is_there = match name {
+        "network" => network.has_wifi && !network.wifi_blocked,
+        "sound" | "battery" => false,
+        _ => true,
+    };
+    is_there.then_some(Focus::To(FIRST))
 }
 
 /// What had the keyboard below this row may have gone: then the row has it.
@@ -214,7 +230,7 @@ pub fn news(tray: &mut Tray, update: SystemUpdate, commands: &dyn SystemCommands
     };
     let before = field_of(tray);
     if let Some(id) = take(tray, update, commands) {
-        return Some(Focus::To(id));
+        return Some(Focus::Asked(id));
     }
     let row = tray.open.unfolded.clone();
     let field = field_of(tray);
@@ -2250,7 +2266,7 @@ pub(crate) mod tests {
     /// A question has the keyboard on its field, or on what does no harm. What the user said no to is
     /// no news for them; what the device says no to is.
     // Mutation checks: focus the field alone, or No for all; tell of each end, or of none; hold on
-    // to a No for the next question, or for the next try.
+    // to a No for the next question, or for the next try; do not show that it has the keyboard.
     #[test]
     fn a_question_begins_with_no_and_says_nothing_of_it() {
         let ask = |kind| {
@@ -2272,7 +2288,9 @@ pub(crate) mod tests {
             (PairingKind::EnterPasskey, CODE),
         ] {
             let focus = news(&mut tray, ask(kind), &told);
-            assert_eq!(focus, Some(Focus::To(id)), "{kind:?}");
+            assert_eq!(focus, Some(Focus::Asked(id)), "{kind:?}");
+            let cmd = Focus::cmd::<TrayMsg>(focus);
+            assert!(matches!(cmd, Cmd::FocusShown(to) if to == id));
         }
 
         let refused = || SystemUpdate::Done(device_row("A"), Err(Some(SystemError::Refused)));
@@ -2493,6 +2511,45 @@ pub(crate) mod tests {
             let (plain, off) = (contrast("tray_entry_1"), contrast("tray_entry_2"));
             assert!(plain > 1.8 * off && off > 2.0, "{theme:?}: {plain} {off}");
         }
+    }
+
+    /// What is to have the keyboard first is there, and can have it.
+    // Mutation checks: ask for the switch in each; not in the network's, or whatever that has.
+    #[test]
+    fn what_has_the_keyboard_first_is_there() {
+        use icedtea_ui::css::node::PseudoStates;
+
+        let mut seen = Vec::new();
+        for (has_wifi, is_blocked) in [(true, false), (true, true), (false, false)] {
+            let (mut tray, _) = tray();
+            tray.system.network.has_wifi = has_wifi;
+            tray.system.network.wifi_blocked = is_blocked;
+            for name in ["network", "sound", "battery", "bluetooth", "app:mail"] {
+                tray.open.name = Some(name.into());
+                let body = std::cell::RefCell::new(Some(view(&tray, name, |msg| msg)));
+                let probe = icedtea_ui::view::App::new(
+                    (),
+                    |(), _: TrayMsg| Cmd::None,
+                    move |()| body.borrow_mut().take().expect("built once"),
+                )
+                .probe(
+                    (400, 400),
+                    crate::style::sheet_for(icedtea_ui::gallery::Theme::Dark),
+                    icedtea_ui::text::FontDatabase::probe_only(),
+                    icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                    std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
+                )
+                .expect("it lays out");
+                let is_there = probe.root().descendants().any(|node| {
+                    let is_it = node.id().is_some_and(|id| id.as_str() == FIRST);
+                    is_it && !node.states().contains(PseudoStates::DISABLED)
+                });
+                let first = first(&tray, name);
+                assert_eq!(first, is_there.then_some(Focus::To(FIRST)), "{name}");
+                seen.push(is_there);
+            }
+        }
+        assert_eq!(seen.iter().filter(|it| **it).count(), 7);
     }
 
     /// However much there is, it fits on a small screen, and what is there has room.

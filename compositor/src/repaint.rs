@@ -9,8 +9,11 @@ use std::time::{Duration, Instant};
 const FIRST: Duration = Duration::from_millis(10);
 /// It waits twice as long each time, but no longer than this.
 const LONGEST: Duration = Duration::from_secs(1);
-/// How often it is told of the same output.
-const TELL_EVERY: Duration = Duration::from_secs(10);
+/// How often the user is warned of the same output, if it fails now and then.
+const WARN_EVERY: Duration = Duration::from_secs(10);
+
+/// More failures in a row than this are worth telling when they are over.
+const FEW: u32 = 3;
 
 /// What went wrong with one output.
 #[derive(Debug, Default)]
@@ -19,30 +22,37 @@ struct Trouble {
     wait: Duration,
     /// When it is to be tried again.
     due: Option<Instant>,
-    told_at: Option<Instant>,
-    untold: u32,
+    /// How often it failed since it was given one.
+    failures: u32,
+    /// Whether the user was warned of these.
+    has_warned: bool,
+    warned_at: Option<Instant>,
 }
 
 impl Trouble {
-    /// It got no frame. If that is to be told, this says of how many before it was not.
-    fn failed(&mut self, now: Instant) -> Option<u32> {
+    /// It got no frame. Returns whether to warn of that.
+    fn failed(&mut self, now: Instant) -> bool {
         // If it still waits, something else asked for that frame, like a pointer that moves.
         if self.due.is_none_or(|due| due <= now) {
             self.wait = (self.wait * 2).clamp(FIRST, LONGEST);
             self.due = Some(now + self.wait);
         }
-        if self.told_at.is_some_and(|at| now < at + TELL_EVERY) {
-            self.untold = self.untold.saturating_add(1);
-            return None;
+        self.failures = self.failures.saturating_add(1);
+        let is_early = self.warned_at.is_some_and(|at| now < at + WARN_EVERY);
+        let warns = !self.has_warned && !is_early;
+        if warns {
+            self.has_warned = true;
+            self.warned_at = Some(now);
         }
-        self.told_at = Some(now);
-        Some(std::mem::take(&mut self.untold))
+        warns
     }
 
-    /// It got one. Returns whether it waited for that.
-    fn painted(&mut self) -> bool {
+    /// It got one. Returns how often it failed before.
+    fn painted(&mut self) -> u32 {
         self.wait = Duration::ZERO;
-        self.due.take().is_some()
+        self.due = None;
+        self.has_warned = false;
+        std::mem::take(&mut self.failures)
     }
 
     /// Whether it is to be tried again now, which is so once.
@@ -78,13 +88,8 @@ impl Repaint {
         }
     }
 
-    pub(crate) fn painted(&mut self, id: wlr::OutputId) {
-        if self.outputs.get_mut(&id).is_some_and(Trouble::painted) {
-            self.set_timer();
-        }
-    }
-
-    /// The output is off or gone.
+    /// The output is off or gone, as each is while the session is paused: `handle_session_active`
+    /// of wlroots' DRM backend destroys them, and announces new ones afterwards.
     pub(crate) fn forget(&mut self, id: wlr::OutputId) {
         if self.outputs.remove(&id).is_some() {
             self.set_timer();
@@ -93,6 +98,21 @@ impl Repaint {
 }
 
 impl State {
+    /// An output got its frame.
+    pub(crate) fn paint_worked(&mut self, id: wlr::OutputId) {
+        let trouble = self.repaint.outputs.get_mut(&id);
+        let failures = trouble.map_or(0, Trouble::painted);
+        if failures == 0 {
+            return;
+        }
+        self.repaint.set_timer();
+        if failures > FEW {
+            let output = self.output_ids.get(&id);
+            let name = output.and_then(|index| Some(&self.outputs.get(index)?.name));
+            tracing::info!(?name, failures, "an output gets its frames again");
+        }
+    }
+
     /// An output got no frame, though there was something new to show. What that was is not
     /// lost: the scene keeps it until a frame has it. But nothing asks for another one.
     pub(crate) fn paint_failed(&mut self, id: wlr::OutputId, err: &wlr::Error) {
@@ -101,9 +121,12 @@ impl State {
             return;
         };
         let trouble = self.repaint.outputs.entry(id).or_default();
-        if let Some(untold) = trouble.failed(Instant::now()) {
-            let name = &output.name;
-            tracing::warn!(%err, %name, untold, "an output got no frame; trying again");
+        let name = &output.name;
+        if trouble.failed(Instant::now()) {
+            tracing::warn!(%err, %name, "an output got no frame; trying again");
+        } else {
+            let failures = trouble.failures;
+            tracing::debug!(%err, %name, failures, "an output still gets no frame");
         }
         self.repaint.set_timer();
     }
@@ -163,23 +186,44 @@ mod tests {
             trouble.failed(now + Duration::from_millis(millis));
             assert_eq!(trouble.due, due);
         }
-        assert!(trouble.painted(), "it waited");
+        assert_eq!(trouble.painted(), 10);
         assert_eq!(trouble.due, None, "nothing wakes the loop any more");
-        assert!(!trouble.painted());
+        assert_eq!(trouble.painted(), 0);
     }
 
-    // Mutation checks: tell of each, or of the first after each frame that was painted.
+    /// One that begins too soon after a warning is told of when that is over, if it lasts.
+    // Mutation check: forget that it was not told of.
     #[test]
-    fn it_is_told_of_now_and_then() {
+    fn a_streak_that_began_too_early_is_told_of_later() {
+        let now = Instant::now();
+        let after = |second| now + Duration::from_secs(second);
+        let mut trouble = Trouble::default();
+        assert!(trouble.failed(now));
+        trouble.painted();
+        assert!(!trouble.failed(after(3)));
+        assert!(trouble.failed(after(11)));
+        assert!(!trouble.failed(after(12)));
+        assert!(!trouble.failed(after(30)));
+    }
+
+    // Mutation checks: warn of each failure; warn of the first one after each frame; or only of a
+    // first one.
+    #[test]
+    fn the_user_is_warned_once_of_a_streak() {
         let now = Instant::now();
         let mut trouble = Trouble::default();
-        assert_eq!(trouble.failed(now), Some(0));
+        assert!(trouble.failed(now));
+        assert!(!trouble.failed(now + WARN_EVERY), "it is the same trouble");
+        assert_eq!(trouble.painted(), 2);
+        assert!(trouble.failed(now + WARN_EVERY), "it is not");
+        // It fails every other time.
         for second in 1..10 {
-            trouble.painted();
-            assert_eq!(trouble.failed(now + Duration::from_secs(second)), None);
+            assert_eq!(trouble.painted(), 1);
+            assert!(!trouble.failed(now + WARN_EVERY + Duration::from_secs(second)));
         }
-        assert_eq!(trouble.failed(now + TELL_EVERY), Some(9));
-        assert_eq!(trouble.failed(now + TELL_EVERY), None);
+        // And then it goes on.
+        assert!(trouble.failed(now + 2 * WARN_EVERY));
+        assert!(!trouble.failed(now + 4 * WARN_EVERY));
     }
 
     /// Nor does one wait that is off: it is painted when it is switched on.

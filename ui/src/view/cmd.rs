@@ -63,6 +63,9 @@ pub enum Cmd<Msg> {
     /// window, which is how an app's `update` names one: it never sees a
     /// [`Node`].
     FocusId(String),
+    /// The same, for something that comes by itself and asks something, as a dialog does: the ring
+    /// is drawn, whatever the user did last. Else they would answer what they do not see.
+    FocusShown(String),
     /// Move the focus to the widget `id`, as [`Cmd::FocusId`] does, unless the user has it at
     /// another one by now: it is taken from `from` and what is in that, or if what had it is gone.
     /// For something that comes by itself. If there is no such widget yet, or any more, nothing
@@ -144,6 +147,7 @@ impl<Msg> std::fmt::Debug for Cmd<Msg> {
             }
             Cmd::Focus(node) => write!(f, "Focus({})", node.name()),
             Cmd::FocusId(id) => f.debug_tuple("FocusId").field(id).finish(),
+            Cmd::FocusShown(id) => f.debug_tuple("FocusShown").field(id).finish(),
             Cmd::FocusBack { id, from } => {
                 f.debug_tuple("FocusBack").field(id).field(from).finish()
             }

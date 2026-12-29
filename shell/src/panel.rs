@@ -1433,10 +1433,8 @@ fn take(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 }
                 Opener::TrayIcon => {
                     let resize = sync_tray(m);
-                    both(
-                        resize,
-                        in_popover(m, Focus::cmd(Some(Focus::To(tray_popup::FIRST)))),
-                    )
+                    let focus = tray_popup::first(&m.tray.borrow(), &m.tray_icon);
+                    both(resize, in_popover(m, Focus::cmd(focus)))
                 }
             }
         }

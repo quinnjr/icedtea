@@ -389,7 +389,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
                     return Vec::new();
                 }
                 let count = self.items.len();
-                match u32::from(key.keysym) {
+                match key.plain_keysym() {
                     keysyms::KEY_Down | keysyms::KEY_Up if count == 0 => {}
                     keysyms::KEY_Down => {
                         self.go_to(Some(self.cursor.map_or(0, |c| (c + 1).min(count - 1))));
@@ -513,6 +513,29 @@ mod tests {
         );
         assert_eq!(PopoverMenuC::mnemonic_of(c.as_ref(), 'o'), Some(0));
         assert_eq!(PopoverMenuC::mnemonic_of(c.as_ref(), 'z'), None);
+    }
+
+    /// Left goes back from a submenu, on the keypad too.
+    // Mutation checks: go by the other Left only; do so when none is open.
+    #[test]
+    fn left_closes_a_submenu() {
+        use crate::view::Cmd;
+        use crate::window::popup::PopupKey;
+        for name in ["Left", "KP_Left"] {
+            let mut built = build_widget::<()>(Kind::PopoverMenu, &props());
+            let any: &mut dyn std::any::Any = built.controller.as_mut();
+            let menu = any.downcast_mut::<PopoverMenuC>().expect("a menu");
+            menu.submenu = Some(PopupKey(7));
+            let mut hx = Headless::new();
+            for closes in [true, false] {
+                let mut cx = hx.event_cx::<()>(&built.node);
+                built
+                    .controller
+                    .on_event(&Event::Key(Headless::key(name)), &mut cx);
+                let closed = matches!(cx.cmds.as_slice(), [Cmd::ClosePopup(PopupKey(7))]);
+                assert_eq!((closed, cx.handled), (closes, closes), "{name}");
+            }
+        }
     }
 
     #[test]

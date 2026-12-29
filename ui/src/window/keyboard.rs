@@ -92,6 +92,7 @@ impl KeyEvent {
             keysyms::KEY_KP_End => keysyms::KEY_End,
             keysyms::KEY_KP_Prior => keysyms::KEY_Prior,
             keysyms::KEY_KP_Next => keysyms::KEY_Next,
+            keysyms::KEY_KP_Insert => keysyms::KEY_Insert,
             keysyms::KEY_KP_Delete => keysyms::KEY_Delete,
             other => other,
         }
@@ -993,6 +994,7 @@ mod tests {
             (79, xkb::Keysym::End),
             (80, xkb::Keysym::Down),
             (81, xkb::Keysym::Next),
+            (82, xkb::Keysym::Insert),
             (83, xkb::Keysym::Delete),
         ];
         let mut keymap = us();
