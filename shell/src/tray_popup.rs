@@ -66,6 +66,9 @@ pub const FIRST: &str = "tray_first";
 const MORE: &str = "tray_more_of_row";
 /// Leaves what is in use as it is.
 const KEEP: &str = "tray_keep";
+/// Lets a device be that asks something.
+const NO: &str = "tray_no";
+const YES: &str = "tray_yes";
 
 /// What there is while the pop-up of an icon is open, and goes with it.
 #[derive(Clone, Debug, Default)]
@@ -98,6 +101,8 @@ pub struct Open {
     /// When something came of what that asked: a press that was for the question may still come,
     /// and that row has the keyboard by then.
     settled: Option<Instant>,
+    /// The user said no to it, or put an end to it.
+    is_declined: bool,
     /// The menu of another program's icon, once it has said it, and which of its menus are unfolded.
     menu: Option<Vec<Entry>>,
     menus: BTreeSet<i32>,
@@ -126,6 +131,8 @@ pub enum PopupMsg {
     Code(String),
     /// The answer to the question of this number.
     Answer(u64, bool),
+    /// What has this id is to have the keyboard.
+    To(&'static str),
     /// This menu in a menu.
     Menu(i32),
     /// This entry of the menu: that closes it.
@@ -253,7 +260,13 @@ fn take(
                 question.name = clamp_label(&question.name);
                 question.code = question.code.chars().take(MAX_CODE).collect();
                 let asks = [PairingKind::EnterPin, PairingKind::EnterPasskey];
-                focus = asks.contains(&question.kind).then_some(CODE);
+                // Without a field to type in, on what does no harm.
+                focus = Some(if asks.contains(&question.kind) {
+                    CODE
+                } else {
+                    NO
+                });
+                tray.open.is_declined = false;
                 tray.open.pairing = Some(device_row(&question.address));
                 tray.open.settled = None;
                 tray.open.question = Some(question);
@@ -282,9 +295,12 @@ fn take(
             if tray.open.pairing.as_ref() == Some(row) {
                 tray.open.settled = Some((tray.clock)());
             }
+            // Nobody needs to be told what they have just said.
+            let is_own = tray.open.is_declined && tray.open.pairing.as_ref() == Some(row);
             if let Err(err) = outcome
                 && tray.open.name.is_some()
                 && !row.is_empty()
+                && !is_own
             {
                 tray.open.problem = Some((row.clone(), sentence(row, *err)));
                 let network = network_of(tray, row);
@@ -521,7 +537,11 @@ fn act(tray: &mut Tray, msg: PopupMsg, commands: &dyn SystemCommands) -> Option<
             tray.open.entry = tray.open.entry.wrapping_add(1);
             begin(tray, HIDDEN.to_string(), task, commands);
         }
-        PopupMsg::Do(row, task) => begin(tray, row, task, commands),
+        PopupMsg::To(id) => return Some(id),
+        PopupMsg::Do(row, task) => {
+            tray.open.is_declined |= task == Task::CancelPairing;
+            begin(tray, row, task, commands);
+        }
         PopupMsg::Code(code) => tray.open.code = code,
         PopupMsg::Answer(id, yes) => {
             // Another one may have come just before the press.
@@ -529,6 +549,7 @@ fn act(tray: &mut Tray, msg: PopupMsg, commands: &dyn SystemCommands) -> Option<
             let code = std::mem::take(&mut tray.open.code);
             // Many are connected before they ask.
             tray.open.settled = Some((tray.clock)());
+            tray.open.is_declined = !yes;
             commands.run("", Task::Answer(question.id, yes, code));
         }
         PopupMsg::Menu(id) => {
@@ -1415,6 +1436,7 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
     }
 
     fn question(&mut self, question: &PairingRequest) {
+        use keysyms::{KEY_Down, KEY_Left, KEY_Right, KEY_Up};
         let mut devices = self.tray.system.bluetooth.devices.iter();
         let in_list = devices.find(|it| it.address == question.address);
         // Below its row it is clear who asks, unless two have that name.
@@ -1470,26 +1492,54 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
                 } else {
                     field
                 };
-                self.add_for(&question.address, "code", row([field]), ROW);
+                let field = row([field]).on_key(self.stays(&[KEY_Up]));
+                self.add_for(&question.address, "code", field, ROW);
             }
             PairingKind::Authorize => {}
         }
-        let no = button("No").on_click(self.msg(PopupMsg::Answer(question.id, false)));
+        let no = button("No").id(NO);
+        let no = no.on_click(self.msg(PopupMsg::Answer(question.id, false)));
         let Some(yes) = yes else {
             // There is nothing to answer, but it can be ended.
             let task = PopupMsg::Do("bluetooth".to_string(), Task::CancelPairing);
-            let end = button("Cancel").on_click(self.msg(task));
-            self.add_for(&question.address, "cancel", row([end]), ROW);
+            let end = button("Cancel").id(NO).on_click(self.msg(task));
+            let end = row([end]).on_key(self.stays(&[KEY_Up, KEY_Down]));
+            self.add_for(&question.address, "cancel", end, ROW);
             return;
         };
-        let yes = button(yes).class("suggested-action");
+        let yes = button(yes).id(YES).class("suggested-action");
         let yes = if is_answer {
             yes.on_click(self.msg(PopupMsg::Answer(question.id, true)))
         } else {
             yes.sensitive(false)
         };
         let rest = box_(Orientation::Horizontal, Vec::new()).hexpand(true);
-        self.add_for(&question.address, "answer", row([yes, no, rest]), ROW);
+        // The arrows stay with the question: above it is what turns Bluetooth off. Tab goes on.
+        let asks = [PairingKind::EnterPin, PairingKind::EnterPasskey].contains(&question.kind);
+        // Up is where the code is typed, if there is one.
+        let ends: &[u32] = if asks {
+            &[KEY_Down]
+        } else {
+            &[KEY_Up, KEY_Down]
+        };
+        let stays = self.stays(ends);
+        let to = |id| self.msg(PopupMsg::To(id));
+        let (to_yes, to_no) = (is_answer.then(|| to(YES)), to(NO));
+        let answers = row([yes, no, rest]).on_key(move |key| match key.keysym.raw() {
+            KEY_Left if key.pressed => to_yes.clone(),
+            KEY_Right if key.pressed => Some(to_no.clone()),
+            _ => stays(key),
+        });
+        self.add_for(&question.address, "answer", answers, ROW);
+    }
+
+    /// Of these keys nobody else hears.
+    fn stays(&self, keys: &[u32]) -> impl Fn(&KeyEvent) -> Option<Msg> + 'static {
+        let (wrap, keys) = (self.wrap, keys.to_vec());
+        move |key| {
+            let is_one = key.pressed && keys.contains(&key.keysym.raw());
+            is_one.then(|| wrap(TrayMsg::Left))
+        }
     }
 }
 
@@ -2195,6 +2245,60 @@ pub(crate) mod tests {
         assert!(told.all().is_empty());
         news(&mut tray, bluetooth(true), &told);
         assert_eq!(told.all(), ["Search 1"]);
+    }
+
+    /// A question has the keyboard on its field, or on what does no harm. What the user said no to is
+    /// no news for them; what the device says no to is.
+    // Mutation checks: focus the field alone, or No for all; tell of each end, or of none; hold on
+    // to a No for the next question, or for the next try.
+    #[test]
+    fn a_question_begins_with_no_and_says_nothing_of_it() {
+        let ask = |kind| {
+            SystemUpdate::Question(PairingRequest {
+                id: 7,
+                address: "A".into(),
+                name: "Phone".into(),
+                kind,
+                code: "482913".into(),
+            })
+        };
+        let (mut tray, told) = tray();
+        show(&mut tray, Some("bluetooth"), &told);
+        for (kind, id) in [
+            (PairingKind::Compare, NO),
+            (PairingKind::Authorize, NO),
+            (PairingKind::Show, NO),
+            (PairingKind::EnterPin, CODE),
+            (PairingKind::EnterPasskey, CODE),
+        ] {
+            let focus = news(&mut tray, ask(kind), &told);
+            assert_eq!(focus, Some(Focus::To(id)), "{kind:?}");
+        }
+
+        let refused = || SystemUpdate::Done(device_row("A"), Err(Some(SystemError::Refused)));
+        let pair = || PopupMsg::Do(device_row("A"), Task::Pair("A".into()));
+        let end = || PopupMsg::Do("bluetooth".into(), Task::CancelPairing);
+        for (answer, is_said) in [
+            (PopupMsg::Answer(7, false), false),
+            (PopupMsg::Answer(7, true), true),
+            (end(), false),
+            (PopupMsg::Answer(7, true), true),
+        ] {
+            news(&mut tray, ask(PairingKind::Compare), &told);
+            let case = format!("{answer:?}");
+            update(&mut tray, answer, &told);
+            news(&mut tray, refused(), &told);
+            assert_eq!(tray.open.problem.is_some(), is_said, "{case}");
+            tray.open.problem = None;
+        }
+        // The device may not even ask the next time.
+        news(&mut tray, ask(PairingKind::Compare), &told);
+        update(&mut tray, PopupMsg::Answer(7, false), &told);
+        news(&mut tray, refused(), &told);
+        tray.open.settled = None;
+        update(&mut tray, pair(), &told);
+        news(&mut tray, refused(), &told);
+        assert!(tray.open.problem.is_some());
     }
 
     #[test]

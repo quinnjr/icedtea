@@ -24,6 +24,10 @@ const KEY_ESCAPE: u32 = 1;
 const KEY_1: u32 = 2;
 const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
+const KEY_UP: u32 = 103;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_DOWN: u32 = 108;
 const KEY_MENU: u32 = 127;
 
 fn tell(panel: &Panel, news: SystemUpdate) {
@@ -443,6 +447,52 @@ fn what_is_known_can_be_forgotten() {
     assert!(told(&panel).is_empty(), "there was no number yet");
     keyboard.key_press(KEY_ENTER);
     wait_told(&panel, &[r#"[] Answer(4, true, "1")"#]);
+
+    // Any other begins with what does no harm, and the arrows stay with it.
+    let all = [KEY_UP, KEY_RIGHT, KEY_DOWN];
+    let ways = [
+        (PairingKind::Compare, vec![], "[] Answer(5, false, \"\")"),
+        (
+            PairingKind::Compare,
+            all.to_vec(),
+            "[] Answer(5, false, \"\")",
+        ),
+        (
+            PairingKind::Authorize,
+            vec![KEY_LEFT, KEY_LEFT, KEY_UP, KEY_DOWN],
+            "[] Answer(5, true, \"\")",
+        ),
+        (
+            PairingKind::Show,
+            [&all[..], &[KEY_LEFT]].concat(),
+            "[bluetooth] CancelPairing",
+        ),
+    ];
+    for (kind, keys, expected) in ways {
+        let question = PairingRequest {
+            id: 5,
+            address: "11:22".into(),
+            name: "Keyboard".into(),
+            kind,
+            code: "482913".into(),
+        };
+        tell(&panel, SystemUpdate::Question(question));
+        wait_there(&panel, "tray_no");
+        std::thread::sleep(Duration::from_millis(300));
+        for key in keys {
+            keyboard.key_press(key);
+        }
+        keyboard.key_press(KEY_ENTER);
+        wait_told(&panel, &[expected]);
+        panel.wait_until(
+            |_| {
+                let report = panel.popup_report();
+                kind == PairingKind::Show
+                    || !report.iter().any(|it| it.starts_with("popup tray_no "))
+            },
+            "it is answered",
+        );
+    }
 }
 
 /// The icon of another program is behind the arrow at first, and is put where the user wants it. A
