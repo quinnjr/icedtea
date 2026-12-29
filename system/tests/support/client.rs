@@ -2,7 +2,7 @@
 
 use icedtea_bus::{Connection, block_on};
 use icedtea_contract::system::{
-    AudioState, BluetoothState, BrightnessState, NetworkState, PowerState, WifiSecurity,
+    AudioState, BluetoothState, BrightnessState, NetworkState, PowerState, Unplugged, WifiSecurity,
 };
 use icedtea_system::client::{audio, bluetooth, brightness, network, power};
 
@@ -38,6 +38,7 @@ waiting! {
     }
     Network(network::NetworkProxy<'static>) {
         get_state() -> NetworkState;
+        get_unplugged() -> Unplugged;
         scan() -> ();
         connect_wifi(ssid: &[u8], security: WifiSecurity, passphrase: &str) -> ();
         connect_hidden_wifi(ssid: &[u8], passphrase: &str) -> ();

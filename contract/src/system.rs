@@ -5,7 +5,10 @@
 //! One object ([`SYSTEM_PATH`]) serves one interface per domain. Each has
 //! `GetState() -> (State)` and the signal `Changed(State)`, always with the
 //! whole state: a client subscribes, reads once, and from then on takes each
-//! signal for what is. Nothing is sent while nothing has changed.
+//! signal for what is. Nothing is sent while nothing has changed. The network has
+//! [`Unplugged`] besides, by `GetUnplugged() -> as` and the signal
+//! `UnpluggedChanged(as)`: a client that is older than that goes on without, and one
+//! that is newer than the service gets an error for it, and takes it for none.
 //!
 //! | interface | methods besides `GetState` |
 //! |---|---|
@@ -245,6 +248,12 @@ pub struct Connection {
     pub kind: ConnectionKind,
     pub link: Link,
 }
+
+/// The wired ones of [`NetworkState::connections`] that no cable is there for, by uuid:
+/// they can't be activated. Not a field of theirs, as each client takes a state of one
+/// signature only, and would know nothing of the network with another.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct Unplugged(pub Vec<String>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum ConnectionKind {
@@ -490,6 +499,13 @@ impl Bound for NetworkState {
     }
 }
 
+impl Bound for Unplugged {
+    fn bound(&mut self) {
+        self.0.truncate(MAX_CONNECTIONS);
+        self.0.iter_mut().for_each(cut);
+    }
+}
+
 impl Bound for BluetoothState {
     fn bound(&mut self) {
         if self.devices.len() > MAX_BLUETOOTH_DEVICES {
@@ -534,6 +550,7 @@ mod tests {
         let sig = |s: &zbus::Signature| s.to_string();
         assert_eq!(sig(AudioState::SIGNATURE), "(ba(sssubb)a(sssubb)a(usssub))");
         assert_eq!(sig(NetworkState::SIGNATURE), "(bbusbbbba(aysuusu)a(ssuu))");
+        assert_eq!(sig(Unplugged::SIGNATURE), "as");
         assert_eq!(sig(BluetoothState::SIGNATURE), "(bbbba(sssbbbu))");
         assert_eq!(sig(PairingRequest::SIGNATURE), "(tssus)");
         assert_eq!(sig(BrightnessState::SIGNATURE), "(buu)");

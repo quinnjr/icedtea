@@ -28,12 +28,14 @@ const SERVICE: Service = Service {
     path: SYSTEM_PATH,
 };
 
-const IFACES: [&str; 5] = [
-    AUDIO_IFACE,
-    NETWORK_IFACE,
-    BLUETOOTH_IFACE,
-    POWER_IFACE,
-    BRIGHTNESS_IFACE,
+/// What is read, in this order: a connection without a cable is known as that before it is shown.
+const STATES: [(&str, &str); 6] = [
+    (AUDIO_IFACE, "GetState"),
+    (NETWORK_IFACE, "GetUnplugged"),
+    (NETWORK_IFACE, "GetState"),
+    (BLUETOOTH_IFACE, "GetState"),
+    (POWER_IFACE, "GetState"),
+    (BRIGHTNESS_IFACE, "GetState"),
 ];
 
 /// The daemon ends what takes longer than [`COMMAND_LASTS`], and says so.
@@ -361,10 +363,9 @@ fn read_and_follow(
 ) {
     while let Ok(event) = inbox.recv() {
         let is_heard = match event {
-            LinkEvent::Up | LinkEvent::Stale => IFACES.iter().all(|iface| {
-                let news = read(link, iface);
-                news.is_none_or(tell)
-            }),
+            LinkEvent::Up | LinkEvent::Stale => STATES
+                .iter()
+                .all(|(iface, member)| read(link, iface, member).is_none_or(tell)),
             LinkEvent::Down => tell(SystemUpdate::Gone),
             LinkEvent::Signal(signal) => changed(&signal).is_none_or(tell),
         };
@@ -374,27 +375,29 @@ fn read_and_follow(
     }
 }
 
-/// What the daemon says of `iface` now. It may not know that one.
-fn read(link: &BusLink, iface: &str) -> Option<SystemUpdate> {
+/// What the daemon answers `member` of `iface` now. It may not know that one.
+fn read(link: &BusLink, iface: &str, member: &str) -> Option<SystemUpdate> {
     fn state<T: Bound + Default + serde::de::DeserializeOwned + zbus::Type>(
         link: &BusLink,
-        iface: &str,
+        (iface, member): (&str, &str),
         update: fn(T) -> SystemUpdate,
     ) -> Option<SystemUpdate> {
-        let state = link.read_within::<_, T>(STATE_LASTS, iface, "GetState", &());
+        let state = link.read_within::<_, T>(STATE_LASTS, iface, member, &());
         // What was known may be of another daemon, or long past.
         let state = state.unwrap_or_else(|err| {
-            tracing::warn!(%err, iface, "a device's state is not known");
+            tracing::warn!(%err, iface, member, "a device's state is not known");
             T::default()
         });
         Some(bounded(state, update))
     }
-    match iface {
-        AUDIO_IFACE => state(link, iface, SystemUpdate::Audio),
-        NETWORK_IFACE => state(link, iface, SystemUpdate::Network),
-        BLUETOOTH_IFACE => state(link, iface, SystemUpdate::Bluetooth),
-        POWER_IFACE => state(link, iface, SystemUpdate::Power),
-        BRIGHTNESS_IFACE => state(link, iface, SystemUpdate::Brightness),
+    let of = (iface, member);
+    match of {
+        (NETWORK_IFACE, "GetUnplugged") => state(link, of, SystemUpdate::Unplugged),
+        (AUDIO_IFACE, _) => state(link, of, SystemUpdate::Audio),
+        (NETWORK_IFACE, _) => state(link, of, SystemUpdate::Network),
+        (BLUETOOTH_IFACE, _) => state(link, of, SystemUpdate::Bluetooth),
+        (POWER_IFACE, _) => state(link, of, SystemUpdate::Power),
+        (BRIGHTNESS_IFACE, _) => state(link, of, SystemUpdate::Brightness),
         _ => None,
     }
 }
@@ -414,6 +417,9 @@ fn changed(signal: &Message) -> Option<SystemUpdate> {
         let request = signal.body().deserialize::<PairingRequest>();
         let request = request.inspect_err(|err| tracing::warn!(%err, "a question is garbled"));
         return Some(SystemUpdate::Question(request.ok()?));
+    }
+    if header.member()?.as_str() == "UnpluggedChanged" && header.interface()? == NETWORK_IFACE {
+        return state(signal, SystemUpdate::Unplugged);
     }
     if header.member()?.as_str() != "Changed" {
         return None;
