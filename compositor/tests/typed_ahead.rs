@@ -932,8 +932,7 @@ fn when_an_input_method_has_the_keys(registry: &Registry) {
     assert!(field.wait_until(|it| it.entered() >= 1));
     let mut bar = LayerPanelClient::map_without_keyboard(&it.compositor.socket, BAR_NAMESPACE);
     let (width, height) = it.compositor.output_size();
-    let mut entered = 1;
-    for round in 0..2 {
+    for (round, entered) in (0..2).zip(2..) {
         field.enable();
         assert!(method.wait_until(|it| it.activates() > round), "{round}");
         if round == 0 {
@@ -978,7 +977,6 @@ fn when_an_input_method_has_the_keys(registry: &Registry) {
         assert_eq!(method.grab_held().0, [0; 0], "{round}");
         assert_eq!(field.client().key_events(), heard, "{round}");
         // The field has the focus again.
-        entered += 1;
         assert!(field.wait_until(|it| it.entered() >= entered), "{round}");
         // As a toolkit does when it loses the focus: what comes next is another session.
         field.disable();
