@@ -250,6 +250,116 @@ fn a_password_is_not_captured() {
         .expect("it was told to quit");
 }
 
+/// The daemon, with what it has captured.
+struct Daemon {
+    commands: crossbeam_channel::Sender<Command>,
+    wake: UnixStream,
+    snapshot: Arc<Mutex<Vec<icedtea_contract::ClipEntry>>>,
+    thread: std::thread::JoinHandle<Result<(), wayland_client::DispatchError>>,
+}
+
+impl Daemon {
+    fn start(comp: &Compositor) -> Self {
+        let (commands, cmd_rx) = crossbeam_channel::unbounded();
+        let (chg_tx, _) = crossbeam_channel::unbounded();
+        let (wake_read, wake) = UnixStream::pair().expect("wake pipe");
+        let snapshot = Arc::new(Mutex::new(Vec::new()));
+        let (conn, snap) = (daemon_connection(&comp.socket), snapshot.clone());
+        let thread = std::thread::spawn(move || {
+            manager::run(conn, History::new(50), cmd_rx, chg_tx, wake_read, snap)
+        });
+        Daemon {
+            commands,
+            wake,
+            snapshot,
+            thread,
+        }
+    }
+
+    fn tell(&self, command: Command) {
+        self.commands.send(command).expect("it is there");
+        std::io::Write::write_all(&mut &self.wake, &[1]).expect("wake");
+    }
+
+    /// Until its last capture begins with this. Gives the number of that.
+    fn wait_for(&self, owner: &mut DataControlClient, preview: &str) -> u64 {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            owner.pump();
+            if let Some(first) = self.snapshot.lock().unwrap().first()
+                && first.preview.starts_with(preview)
+            {
+                return first.id;
+            }
+            assert!(Instant::now() < end, "{preview} was not captured");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn end(self) {
+        self.tell(Command::Quit);
+        let ended = self.thread.join().expect("no panic");
+        ended.expect("it was told to quit");
+    }
+}
+
+/// A copy without an end is given up on once it is too long, and is not in the history.
+// Mutation checks: read all that comes; keep what came until then.
+#[test]
+fn a_copy_without_an_end_is_left() {
+    const TEXT: &str = "text/plain;charset=utf-8";
+    let comp = Compositor::spawn();
+    let daemon = Daemon::start(&comp);
+    let mut owner = DataControlClient::spawn(&comp.socket);
+    let begun = Instant::now();
+    let is_over = owner.set_endless_clipboard(TEXT);
+    while !is_over.load(std::sync::atomic::Ordering::SeqCst) {
+        owner.pump();
+        assert!(begun.elapsed() < Duration::from_secs(10), "it reads on");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It is the length that ended it. The time for a copy is two seconds.
+    assert!(begun.elapsed() < Duration::from_millis(1900));
+    owner.set_clipboard(TEXT, b"after");
+    daemon.wait_for(&mut owner, "after");
+    assert_eq!(daemon.snapshot.lock().unwrap().len(), 1);
+    daemon.end();
+}
+
+/// A program that asks for what was picked and does not read it holds up nobody else, and not what
+/// is copied next.
+// Mutation check: write it in the loop.
+#[test]
+fn who_does_not_read_is_not_waited_for() {
+    const TEXT: &str = "text/plain;charset=utf-8";
+    let comp = Compositor::spawn();
+    let daemon = Daemon::start(&comp);
+    // More than a pipe takes.
+    let long = "x".repeat(1024 * 1024);
+    let mut owner = DataControlClient::spawn(&comp.socket);
+    owner.set_clipboard(TEXT, long.as_bytes());
+    let id = daemon.wait_for(&mut owner, "xxx");
+    // Whatever is on offer after that is the daemon's.
+    drop(owner);
+    let mut asks = DataControlClient::spawn(&comp.socket);
+    assert!(asks.wait_until(|it| !it.has_offer()), "it is still there");
+    daemon.tell(Command::Activate(id));
+    assert!(asks.wait_until(DataControlClient::has_offer), "no offer");
+    let begun = Instant::now();
+    let unread = asks.ask_for_offer(TEXT);
+    asks.pump();
+    let mut reads = DataControlClient::spawn(&comp.socket);
+    assert!(reads.wait_until(DataControlClient::has_offer), "no offer");
+    assert!(reads.read_offer_blocking(TEXT) == long.as_bytes());
+    reads.set_clipboard(TEXT, b"after");
+    daemon.wait_for(&mut reads, "after");
+    // Before the first one is given up.
+    assert!(begun.elapsed() < Duration::from_secs(4));
+    drop(unread);
+    drop(reads);
+    daemon.end();
+}
+
 /// The socket of a compositor that is gone reports itself ready forever. The
 /// daemon gives up on it, so that its unit can start another, rather than ask
 /// again and again.

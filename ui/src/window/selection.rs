@@ -6,14 +6,14 @@
 //! Drag and drop is not wired here: a drag stays within its app (`crate::dnd`).
 
 use std::cell::RefCell;
-use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use icedtea_contract::transfer;
 use wayland_client::protocol::{
-    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
+    wl_callback, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, event_created_child};
 use wayland_protocols::wp::primary_selection::zv1::client::{
@@ -21,7 +21,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
 };
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize as _;
 
 use super::WindowState;
 
@@ -40,169 +40,19 @@ pub(crate) const MAX_OFFER_BYTES: usize = 16 * 1024 * 1024;
 /// How long whoever has the clipboard has got to hand it over. The user waits for it.
 pub const PASTE_WITHIN: Duration = Duration::from_millis(500);
 
-/// The most a [`wl_data_source::Event::Send`]/primary-selection `Send`
-/// handler will block trying to hand our payload to a requesting peer.
-///
-/// That fd is a pipe the *peer* created and controls the read end of; a
-/// malicious or stalled peer can shrink it and never drain it. This bounds
-/// how long we keep trying before giving up on that one transfer.
-const SEND_DEADLINE: Duration = Duration::from_secs(5);
-
-/// How many programs can be written to at once.
-const MOST_WRITERS: usize = 4;
-
-/// Write `payload` to a `Send` event's pipe fd, without waiting for whoever reads it.
-fn send(fd: OwnedFd, payload: &str) {
-    static WRITERS: AtomicUsize = AtomicUsize::new(0);
-    /// One of them, until it is through.
-    struct Writer;
-    impl Drop for Writer {
-        fn drop(&mut self) {
-            WRITERS.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    let others = WRITERS.fetch_add(1, Ordering::Relaxed);
-    let writer = Writer;
-    if others >= MOST_WRITERS {
-        tracing::warn!("too many programs ask for the clipboard and do not read it");
-        return;
-    }
-    let payload = payload.to_string();
-    let write = move || {
-        let _writer = writer;
-        write_offer_fd(fd, payload.as_bytes(), SEND_DEADLINE);
-    };
-    let thread = std::thread::Builder::new().name("clipboard".to_string());
-    if let Err(err) = thread.spawn(write) {
-        tracing::warn!(%err, "could not start a thread for the clipboard");
-    }
-}
-
-/// Write `payload` to a `Send` event's pipe fd, with a deadline.
-///
-/// Mirrors [`read_offer_fd`]'s shape but for the write side: the fd is
-/// switched to non-blocking and polled for `POLLOUT` so a peer that shrinks
-/// its pipe and never reads cannot hang the caller forever.
-fn write_offer_fd(fd: OwnedFd, payload: &[u8], deadline: Duration) {
-    use rustix::event::{PollFlags, Timespec};
-    use rustix::fs::OFlags;
-
-    if let Err(err) = rustix::fs::fcntl_setfl(&fd, OFlags::NONBLOCK) {
-        tracing::warn!(%err, "could not set O_NONBLOCK on a selection send pipe; not sending");
-        return;
-    }
-    let until = Instant::now() + deadline;
-    let mut file = std::fs::File::from(fd);
-    let mut written = 0usize;
-    while written < payload.len() {
-        let now = Instant::now();
-        if now >= until {
-            tracing::warn!("a selection send did not finish within its deadline; abandoning it");
-            return;
-        }
-        let remaining = until - now;
-        let borrowed = file.as_fd();
-        let mut fds = [rustix::event::PollFd::new(&borrowed, PollFlags::OUT)];
-        let timespec = Timespec {
-            tv_sec: remaining.as_secs().min(i64::MAX as u64) as i64,
-            tv_nsec: i64::from(remaining.subsec_nanos()),
-        };
-        match rustix::event::poll(&mut fds, Some(&timespec)) {
-            Ok(0) => {
-                tracing::warn!("a selection send timed out waiting for POLLOUT; abandoning it");
-                return;
-            }
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(err) => {
-                tracing::warn!(%err, "poll failed on a selection send pipe; abandoning it");
-                return;
-            }
-        }
-        match file.write(&payload[written..]) {
-            Ok(0) => {
-                tracing::warn!("a selection send pipe accepted 0 bytes; abandoning it");
-                return;
-            }
-            Ok(n) => written += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(err) => {
-                tracing::warn!(%err, "write failed on a selection send pipe; abandoning it");
-                return;
-            }
-        }
-    }
-}
-
-/// Read a data offer's pipe to EOF, with a deadline.
-///
-/// `None` if it does not come to its end by then, or has more than `most` bytes: a part of a
-/// password is worse than none. As it may be one, what was read is wiped.
-///
-/// Non-blocking reads plus `poll(2)`, not `read_to_end`: the other end is
-/// another process and may never write, never close, or never stop.
+/// The text of a data offer's pipe, as [`transfer::read`] has it.
 #[must_use]
 pub fn read_offer_fd(fd: OwnedFd, deadline: Duration, most: usize) -> Option<String> {
-    use rustix::event::{PollFlags, Timespec};
-
-    let until = Instant::now() + deadline;
-    let mut file = std::fs::File::from(fd);
-    let mut out = Zeroizing::new(Vec::new());
-    let mut chunk = Zeroizing::new([0u8; 8192]);
-    loop {
-        let now = Instant::now();
-        if now >= until {
-            tracing::warn!("a selection offer did not finish within its deadline");
-            return None;
-        }
-        let remaining = until - now;
-        let borrowed = file.as_fd();
-        let mut fds = [rustix::event::PollFd::new(&borrowed, PollFlags::IN)];
-        let timespec = Timespec {
-            tv_sec: remaining.as_secs().min(i64::MAX as u64) as i64,
-            tv_nsec: i64::from(remaining.subsec_nanos()),
-        };
-        match rustix::event::poll(&mut fds, Some(&timespec)) {
-            Ok(0) => continue,
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => return None,
-        }
-        match file.read(&mut chunk[..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() + n > most {
-                    tracing::warn!(most, "a selection is too long");
-                    return None;
-                }
-                append(&mut out, &chunk[..n]);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
+    let mut bytes = transfer::read(fd, deadline, most)?;
     // The mime type promises UTF-8; anything else is another client's bug and
     // is dropped rather than lossily mangled into the user's document.
-    match String::from_utf8(std::mem::take(&mut *out)) {
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
         Ok(text) => Some(text),
         Err(err) => {
             err.into_bytes().zeroize();
             None
         }
     }
-}
-
-/// Put `more` at the end of `out`, which leaves no copy behind where it was.
-fn append(out: &mut Zeroizing<Vec<u8>>, more: &[u8]) {
-    let needs = out.len() + more.len();
-    if out.capacity() < needs {
-        let mut larger = Zeroizing::new(Vec::with_capacity(needs * 2));
-        larger.extend_from_slice(out);
-        *out = larger;
-    }
-    out.extend_from_slice(more);
 }
 
 /// A type that nobody else offers, to know what is on offer for ours.
@@ -225,16 +75,30 @@ struct Side<O, S> {
     coming: Option<(O, Vec<String>)>,
     /// What is there, and its types.
     offer: Option<(O, Vec<String>)>,
-    /// What we offer, the [type](own_type) to know it by, and its text.
-    source: Option<(S, String, String)>,
+    own: Option<Own<S>>,
 }
+
+/// What we offer.
+struct Own<S> {
+    source: S,
+    /// The [type](own_type) to know it by.
+    mime: String,
+    text: String,
+    /// The compositor has not yet got to it. What it said last is of before, and nobody answers
+    /// for that any more.
+    is_new: bool,
+}
+
+/// The compositor got to what we offer with this [type](own_type). If it took it, it said so
+/// before that.
+struct Reached(String);
 
 impl<O, S> Default for Side<O, S> {
     fn default() -> Self {
         Side {
             coming: None,
             offer: None,
-            source: None,
+            own: None,
         }
     }
 }
@@ -257,10 +121,22 @@ impl<O: PartialEq + Clone, S: PartialEq> Side<O, S> {
     }
 
     /// Our own text, if that is what is there. It is us who would have to answer, while we wait
-    /// for that. That we offered it does not say that it was taken.
+    /// for that. That we offered it says so only until the compositor got to it: it may not have
+    /// taken it.
     fn own_text(&self) -> Option<&str> {
-        let ((_, types), (_, own, text)) = (self.offer.as_ref()?, self.source.as_ref()?);
-        types.contains(own).then_some(text)
+        let own = self.own.as_ref()?;
+        let is_there = || self.offer.as_ref()?.1.contains(&own.mime).then_some(());
+        (own.is_new || is_there().is_some()).then_some(&own.text)
+    }
+
+    fn reached(&mut self, mime: &str) {
+        if let Some(own) = self.own.as_mut().filter(|own| own.mime == mime) {
+            own.is_new = false;
+        }
+    }
+
+    fn is_there(&self) -> bool {
+        self.offer.is_some() || self.own_text().is_some()
     }
 
     /// What to ask for a text, and as what.
@@ -274,13 +150,13 @@ impl<O: PartialEq + Clone, S: PartialEq> Side<O, S> {
 
     /// The text of `source`, if it is what we offer.
     fn text_of(&self, source: &S) -> Option<&str> {
-        let (is, _, text) = self.source.as_ref()?;
-        (is == source).then_some(text)
+        let own = self.own.as_ref()?;
+        (own.source == *source).then_some(&own.text)
     }
 
     /// Something else is there instead of `source`.
     fn cancelled(&mut self, source: &S) {
-        self.source.take_if(|(is, ..)| is == source);
+        self.own.take_if(|own| own.source == *source);
     }
 }
 
@@ -333,6 +209,16 @@ struct Wayland {
         Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
     primary_device: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     shared: Rc<RefCell<ClipboardShared>>,
+}
+
+impl Drop for Wayland {
+    /// The program is about to end, as a rule.
+    fn drop(&mut self) {
+        // The surface is gone already, but nobody was told: without this the window would
+        // stand still on the screen meanwhile.
+        let _ = self.conn.flush();
+        transfer::finish();
+    }
 }
 
 /// The two slots a compositor-less clipboard round-trips through.
@@ -424,7 +310,13 @@ impl Clipboard {
         source.offer(TEXT_MIME.to_string());
         source.offer(own.clone());
         wl.device.set_selection(Some(&source), serial);
-        wl.shared.borrow_mut().clipboard.source = Some((source, own, text.to_string()));
+        wl.conn.display().sync(&wl.qh, Reached(own.clone()));
+        wl.shared.borrow_mut().clipboard.own = Some(Own {
+            source,
+            mime: own,
+            text: text.to_string(),
+            is_new: true,
+        });
         if let Err(err) = wl.conn.flush() {
             tracing::warn!(%err, "flush after copy failed; the connection may be dead");
         }
@@ -484,7 +376,13 @@ impl Clipboard {
         source.offer(TEXT_MIME.to_string());
         source.offer(own.clone());
         device.set_selection(Some(&source), serial);
-        wl.shared.borrow_mut().primary.source = Some((source, own, text.to_string()));
+        wl.conn.display().sync(&wl.qh, Reached(own.clone()));
+        wl.shared.borrow_mut().primary.own = Some(Own {
+            source,
+            mime: own,
+            text: text.to_string(),
+            is_new: true,
+        });
         if let Err(err) = wl.conn.flush() {
             tracing::warn!(%err, "flush after set_primary failed; the connection may be dead");
         }
@@ -526,7 +424,7 @@ impl Clipboard {
     #[must_use]
     pub fn has_selection(&self) -> bool {
         match &self.transport {
-            Transport::Wayland(wl) => wl.shared.borrow().clipboard.offer.is_some(),
+            Transport::Wayland(wl) => wl.shared.borrow().clipboard.is_there(),
             Transport::Offscreen(slots) => slots.selection.is_some(),
         }
     }
@@ -536,8 +434,27 @@ impl Clipboard {
     #[must_use]
     pub fn has_primary(&self) -> bool {
         match &self.transport {
-            Transport::Wayland(wl) => wl.shared.borrow().primary.offer.is_some(),
+            Transport::Wayland(wl) => wl.shared.borrow().primary.is_there(),
             Transport::Offscreen(slots) => slots.primary.is_some(),
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, Reached> for WindowState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        Reached(mime): &Reached,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event
+            && let Some(shared) = state.clipboard_shared.as_ref()
+        {
+            let mut shared = shared.borrow_mut();
+            shared.clipboard.reached(mime);
+            shared.primary.reached(mime);
         }
     }
 }
@@ -606,7 +523,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WindowState {
         match event {
             wl_data_source::Event::Send { mime_type, fd } if mime_type == TEXT_MIME => {
                 if let Some(text) = shared.borrow().clipboard.text_of(source) {
-                    send(fd, text);
+                    transfer::send(fd, text.as_bytes());
                 }
             }
             wl_data_source::Event::Cancelled => {
@@ -710,7 +627,7 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> 
                 if mime_type == TEXT_MIME =>
             {
                 if let Some(text) = shared.borrow().primary.text_of(source) {
-                    send(fd, text);
+                    transfer::send(fd, text.as_bytes());
                 }
             }
             zwp_primary_selection_source_v1::Event::Cancelled => {
@@ -724,7 +641,7 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> 
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_OFFER_BYTES, Side, TEXT_MIME, read_offer_fd, send, write_offer_fd};
+    use super::{MAX_OFFER_BYTES, Own, Side, TEXT_MIME, read_offer_fd};
     use std::io::Write;
     use std::time::Duration;
 
@@ -747,52 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn a_writer_that_never_finishes_times_out_instead_of_hanging() {
-        // The other end of a data offer is another client. It can be stopped
-        // in a debugger, or malicious; a blocking read would hang the UI
-        // thread forever.
-        let (read, mut write) = std::io::pipe().expect("pipe");
-        write.write_all(b"half a pass").expect("write");
-        let started = std::time::Instant::now();
-        let text = read_offer_fd(read.into(), Duration::from_millis(120), MAX_OFFER_BYTES);
-        assert_eq!(text, None);
-        assert!(started.elapsed() < Duration::from_secs(2), "it hung");
-        drop(write);
-    }
-
-    #[test]
-    fn a_send_to_a_peer_that_never_drains_times_out_instead_of_hanging() {
-        // The read end of a `Send` pipe belongs to the requesting peer. A
-        // malicious or stalled peer can shrink the pipe and never read it;
-        // a blocking write would hang the UI thread forever.
-        let (read, write) = std::io::pipe().expect("pipe");
-        // Bigger than any reasonable pipe buffer, so the write can't just
-        // complete into kernel buffering before the deadline is checked.
-        let payload = vec![b'x'; 8 * 1024 * 1024];
-        let started = std::time::Instant::now();
-        write_offer_fd(write.into(), &payload, Duration::from_millis(150));
-        assert!(started.elapsed() < Duration::from_secs(2), "it hung");
-        drop(read);
-    }
-
-    #[test]
-    fn a_send_that_fits_the_pipe_buffer_completes() {
-        let (mut read, write) = std::io::pipe().expect("pipe");
-        let handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut read, &mut buf).expect("read");
-            buf
-        });
-        write_offer_fd(
-            write.into(),
-            "hello wörld".as_bytes(),
-            Duration::from_secs(2),
-        );
-        let received = handle.join().expect("reader thread");
-        assert_eq!(received, "hello wörld".as_bytes());
-    }
-
-    #[test]
     fn a_non_utf8_offer_is_dropped_not_a_panic() {
         // The mime type says UTF-8; another client may still send anything.
         let (read, mut write) = std::io::pipe().expect("pipe");
@@ -805,55 +676,9 @@ mod tests {
         );
     }
 
-    /// Nothing is made of what is too long, however long it goes on; and all of what is not.
-    // Mutation checks: cut it off; count what is in it without the last that came.
-    #[test]
-    fn what_is_too_long_is_not_read() {
-        for most in [64 * 1024, MAX_OFFER_BYTES] {
-            let (read, mut write) = std::io::pipe().expect("pipe");
-            let writer =
-                std::thread::spawn(move || while write.write_all(&[b'x'; 65536]).is_ok() {});
-            let within = Duration::from_secs(20);
-            assert_eq!(read_offer_fd(read.into(), within, most), None);
-            writer.join().expect("it is told that nobody reads");
-        }
-        let text = "wörld ".repeat(200_000);
-        for (most, is_read) in [(text.len(), true), (text.len() - 1, false)] {
-            let (read, mut write) = std::io::pipe().expect("pipe");
-            let bytes = text.clone().into_bytes();
-            std::thread::spawn(move || write.write_all(&bytes));
-            let read = read_offer_fd(read.into(), Duration::from_secs(20), most);
-            assert_eq!(read.as_ref() == Some(&text), is_read);
-            assert_eq!(read.is_some(), is_read);
-        }
-    }
-
-    /// Whoever asks for the clipboard and does not read it holds up neither us nor, at some
-    /// point, a thread more.
-    // Mutation checks: write it here; have as many threads as there are who ask.
-    #[test]
-    fn a_program_that_does_not_read_is_not_waited_for() {
-        let payload = "x".repeat(1024 * 1024);
-        let started = std::time::Instant::now();
-        let mut pipes: Vec<_> = (0..super::MOST_WRITERS + 1)
-            .map(|_| {
-                let (read, write) = std::io::pipe().expect("pipe");
-                send(write.into(), &payload);
-                read
-            })
-            .collect();
-        assert!(started.elapsed() < Duration::from_secs(1), "it waited");
-        let read = |pipe: &mut std::io::PipeReader| {
-            let mut all = Vec::new();
-            std::io::Read::read_to_end(pipe, &mut all).expect("read");
-            all.len()
-        };
-        assert_eq!(read(&mut pipes[super::MOST_WRITERS]), 0);
-        assert_eq!(read(&mut pipes[0]), payload.len());
-    }
-
     /// Ours is what has our type; and what has no text is not asked for one.
-    // Mutation checks: go by that we offered something; by the types of a drag; take the first
+    // Mutation checks: go by that we offered something; not at all, or until something else was
+    // got to; by the types of a drag; take the first
     // type that there is.
     #[test]
     fn what_is_on_offer_is_known_by_its_types() {
@@ -864,8 +689,17 @@ mod tests {
                 side.add_type(&id, (*mime).to_string());
             }
         };
-        side.source = Some((7, "own".to_string(), "mine".to_string()));
-        assert_eq!(side.own_text(), None);
+        side.own = Some(Own {
+            source: 7,
+            mime: "own".to_string(),
+            text: "mine".to_string(),
+            is_new: true,
+        });
+        // Until the compositor got to it, and not to one before.
+        side.reached("another");
+        assert_eq!((side.own_text(), side.is_there()), (Some("mine"), true));
+        side.reached("own");
+        assert_eq!((side.own_text(), side.is_there()), (None, false));
         offer(&mut side, 1, &["text/plain", "UTF8_STRING"]);
         side.select(Some(1));
         assert_eq!(

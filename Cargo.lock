@@ -1538,7 +1538,9 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_json",
+ "tracing",
  "zbus 6.9.0",
+ "zeroize",
 ]
 
 [[package]]

@@ -8,13 +8,14 @@
 //! Wayland fd — the same self-pipe idiom the compositor uses for its command
 //! loop.
 
-use std::io::{ErrorKind, Read as _};
+use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
-use icedtea_contract::{ClipEntry, ClipKind};
+use icedtea_contract::{ClipEntry, ClipKind, transfer};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, DispatchError, QueueHandle, event_created_child};
@@ -23,7 +24,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1 as offer, zwlr_data_control_source_v1 as src,
 };
 
-use crate::history::{Change, History};
+use crate::history::{Change, History, MOST};
 
 /// A request from the zbus service, delivered over the wake pipe.
 #[derive(Debug)]
@@ -43,6 +44,9 @@ const MIMES: &[&str] = &["text/plain;charset=utf-8", "text/plain", "text/uri-lis
 /// With this a password manager says that what it offers is secret. Its value is `secret`, but
 /// asking for that would tell it no more than that it is there.
 const SECRET: &str = "x-kde-passwordManagerHint";
+
+/// How long whoever has the clipboard has got to hand it over. Nothing else is done meanwhile.
+const CAPTURE_WITHIN: Duration = Duration::from_secs(2);
 
 fn kind_of(mime: &str) -> ClipKind {
     if mime == "text/uri-list" {
@@ -80,6 +84,12 @@ struct App {
     changes: Sender<Change>,
     /// The current history, mirrored for the zbus `get_history` reader.
     snapshot: Arc<Mutex<Vec<ClipEntry>>>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        transfer::finish();
+    }
 }
 
 impl App {
@@ -126,19 +136,9 @@ impl App {
         let _ = conn.flush();
         drop(write_end); // the compositor dups the write end to the owner
 
-        // Read on a helper thread with a deadline, so a hung or malicious
-        // selection owner that never writes/closes cannot wedge the loop (and
-        // with it every queued command) forever.
-        let (btx, brx) = crossbeam_channel::bounded(1);
-        std::thread::spawn(move || {
-            let mut read_end = read_end;
-            let mut buf = Vec::new();
-            let _ = read_end.read_to_end(&mut buf);
-            let _ = btx.send(buf);
-        });
-        let bytes = match brx.recv_timeout(std::time::Duration::from_secs(2)) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => return, // timed out or empty; the read thread ends on its own
+        let bytes = transfer::read(read_end.into(), CAPTURE_WITHIN, MOST);
+        let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
+            return;
         };
         if self.history.push(kind_of(&mime), mime, &bytes, None) == Change::Changed {
             self.publish();
@@ -271,9 +271,7 @@ impl Dispatch<src::ZwlrDataControlSourceV1, (String, Vec<u8>)> for App {
         match event {
             src::Event::Send { mime_type, fd } => {
                 if &mime_type == mime {
-                    use std::io::Write as _;
-                    let mut f = std::fs::File::from(fd);
-                    let _ = f.write_all(bytes);
+                    transfer::send(fd, bytes);
                 }
             }
             src::Event::Cancelled => {

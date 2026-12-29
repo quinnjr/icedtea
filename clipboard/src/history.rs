@@ -4,6 +4,12 @@
 
 use icedtea_contract::{ClipEntry, ClipKind};
 
+/// The longest copy that is kept, in bytes.
+pub const MOST: usize = 16 * 1024 * 1024;
+
+/// The most that all of them have together.
+const MOST_IN_ALL: usize = 64 * 1024 * 1024;
+
 /// Whether a mutation actually moved the model, so the service only signals
 /// `history_changed` on a real change.
 #[derive(Debug, PartialEq, Eq)]
@@ -19,7 +25,7 @@ struct Item {
 }
 
 /// Pinned entries first, then unpinned in MRU order. `max` bounds only the
-/// unpinned block.
+/// unpinned block, [`MOST_IN_ALL`] both.
 pub struct History {
     items: Vec<Item>,
     max: usize,
@@ -37,7 +43,9 @@ impl History {
 
     /// Record a fresh capture. A byte-identical repeat of the newest unpinned
     /// entry is a no-op (the dedupe every clipboard manager does). Newest
-    /// unpinned entries past `max` are evicted.
+    /// unpinned entries past `max` are evicted, and the oldest while there is too
+    /// much of them all. What is too long, or for what the pinned ones leave no
+    /// room, is not kept.
     pub fn push(
         &mut self,
         kind: ClipKind,
@@ -49,6 +57,11 @@ impl History {
             && head.mime == mime
             && head.bytes == bytes
         {
+            return Change::Unchanged;
+        }
+        let pinned = self.items.iter().filter(|i| i.entry.pinned);
+        let pinned: usize = pinned.map(|i| i.bytes.len()).sum();
+        if bytes.len() > MOST || pinned + bytes.len() > MOST_IN_ALL {
             return Change::Unchanged;
         }
         let id = self.next_id;
@@ -84,6 +97,13 @@ impl History {
             unpinned += 1;
             unpinned <= self.max
         });
+        // The oldest is the last, and what is pinned fits.
+        let mut all: usize = self.items.iter().map(|i| i.bytes.len()).sum();
+        while all > MOST_IN_ALL
+            && let Some(oldest) = self.items.pop_if(|i| !i.entry.pinned)
+        {
+            all -= oldest.bytes.len();
+        }
     }
 
     pub fn pin(&mut self, id: u64, on: bool) -> Change {
@@ -148,6 +168,44 @@ fn make_preview(kind: ClipKind, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However few there are, they have only so much together. What is pinned stays, and what is
+    /// too long is not kept, nor does it cost another one its place.
+    // Mutation checks: no limit for one; for all; let the newest go; count the pinned ones not.
+    #[test]
+    fn the_oldest_go_when_there_is_too_much() {
+        let mut h = History::new(50);
+        let push = |h: &mut History, name: u8, length: usize| {
+            h.push(
+                ClipKind::Text,
+                "text/plain".into(),
+                &vec![name; length],
+                None,
+            )
+        };
+        let names = |h: &History| -> String {
+            let all = h.snapshot().into_iter();
+            all.filter_map(|it| it.preview.chars().next()).collect()
+        };
+        assert_eq!(push(&mut h, b'a', MOST), Change::Changed);
+        let id = h.snapshot()[0].id;
+        assert_eq!(h.pin(id, true), Change::Changed);
+        for name in *b"bcd" {
+            assert_eq!(push(&mut h, name, MOST), Change::Changed);
+        }
+        assert_eq!(names(&h), "adcb");
+        assert_eq!(push(&mut h, b'e', MOST + 1), Change::Unchanged);
+        assert_eq!(names(&h), "adcb");
+        assert_eq!(push(&mut h, b'f', 1), Change::Changed);
+        assert_eq!(names(&h), "afdc");
+        for entry in h.snapshot() {
+            h.pin(entry.id, true);
+        }
+        assert_eq!(push(&mut h, b'g', MOST), Change::Unchanged);
+        assert_eq!(names(&h), "afdc");
+        assert_eq!(push(&mut h, b'h', MOST - 1), Change::Changed);
+        assert_eq!(names(&h), "afdch");
+    }
 
     fn h() -> History {
         History::new(3)
