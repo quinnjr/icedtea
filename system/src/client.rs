@@ -37,7 +37,7 @@ pub mod audio {
 }
 
 pub mod network {
-    use icedtea_contract::system::{NetworkState, WifiSecurity};
+    use icedtea_contract::system::{NetworkState, Unplugged, WifiSecurity};
     use zbus::proxy;
 
     #[proxy(
@@ -47,6 +47,7 @@ pub mod network {
     )]
     pub trait Network {
         fn get_state(&self) -> zbus::Result<NetworkState>;
+        fn get_unplugged(&self) -> zbus::Result<Unplugged>;
         fn scan(&self) -> zbus::Result<()>;
         fn connect_wifi(
             &self,
@@ -62,6 +63,8 @@ pub mod network {
         fn set_networking_enabled(&self, on: bool) -> zbus::Result<()>;
         #[zbus(signal, name = "Changed")]
         fn network_changed(&self, state: NetworkState) -> zbus::Result<()>;
+        #[zbus(signal)]
+        fn unplugged_changed(&self, unplugged: Unplugged) -> zbus::Result<()>;
     }
 }
 

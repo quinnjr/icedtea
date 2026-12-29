@@ -155,7 +155,10 @@ pub fn show(tray: &mut Tray, name: Option<&str>, commands: &dyn SystemCommands) 
     }
     tray.open.name = name.map(str::to_string);
     match name {
-        Some("network") if tray.is_on(Setting::Wifi) => commands.run("", Task::Scan),
+        // Wi-Fi is on, says NetworkManager, where there is none, too.
+        Some("network") if tray.system.network.has_wifi && tray.is_on(Setting::Wifi) => {
+            commands.run("", Task::Scan);
+        }
         Some("bluetooth") if tray.is_on(Setting::Bluetooth) => commands.set(Setting::Search, 1),
         Some(name) if tray.items.contains_key(name) => commands.order(name, Order::OpenMenu),
         _ => {}
@@ -353,6 +356,12 @@ fn take(
     }
     let before = pairing_state(tray);
     tray.apply(update);
+    // Without a cable that is why it failed, and the row says so.
+    if let Some((row, _)) = &tray.open.problem
+        && is_unplugged(tray, row)
+    {
+        tray.open.problem = None;
+    }
     if pairing_state(tray) != before {
         tray.open.settled = Some((tray.clock)());
     }
@@ -603,6 +612,8 @@ fn begin(tray: &mut Tray, row: String, task: Task, commands: &dyn SystemCommands
 
 const NETWORK_ROW: &str = "wifi ";
 const DEVICE_ROW: &str = "device ";
+/// The row of a saved connection that is not one for Wi-Fi, by its uuid.
+const CONNECTION_ROW: &str = "connection ";
 /// The one for a network that does not tell its name.
 const HIDDEN: &str = "hidden network";
 const OUTPUTS: &str = "outputs";
@@ -620,6 +631,13 @@ fn device_row(address: &str) -> String {
 #[must_use]
 pub fn is_device(row: &str) -> bool {
     row.starts_with(DEVICE_ROW)
+}
+
+/// Whether this row is for a connection that has no cable.
+fn is_unplugged(tray: &Tray, row: &str) -> bool {
+    let unplugged = &tray.system.unplugged.0;
+    row.strip_prefix(CONNECTION_ROW)
+        .is_some_and(|uuid| unplugged.iter().any(|it| it == uuid))
 }
 
 fn network_of<'a>(tray: &'a Tray, row: &str) -> Option<&'a WifiNetwork> {
@@ -733,6 +751,11 @@ fn two_lines<Msg: Clone + 'static>(name: &str, state: &str) -> View<Msg> {
     box_(Orientation::Vertical, lines).hexpand(true)
 }
 
+/// Both [`two_lines`] for a screen reader, which takes the first alone for the name of a button.
+fn spoken(name: &str, state: &str) -> String {
+    format!("{}, {state}", clamp_label(name))
+}
+
 impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
     /// Those of the pop-up of this icon.
     fn of(tray: &'a Tray, name: &str, wrap: Wrap<Msg>) -> Self {
@@ -809,15 +832,16 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
             .on_toggle(move |on| wrap(TrayMsg::Popup(set(on))))
     }
 
-    /// A row that is pressed as a whole.
-    fn choice(&mut self, id: &str, content: View<Msg>, does: Option<PopupMsg>) {
-        self.choice_with(id, content, does, false);
+    /// A row that is pressed as a whole. A screen reader calls it `spoken`.
+    fn choice(&mut self, id: &str, spoken: &str, content: View<Msg>, does: Option<PopupMsg>) {
+        self.choice_with(id, spoken, content, does, false);
     }
 
     /// One that may have more to it, for the right button and the Menu key.
     fn choice_with(
         &mut self,
         id: &str,
+        spoken: &str,
         content: View<Msg>,
         does: Option<PopupMsg>,
         has_more: bool,
@@ -826,6 +850,7 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
         let button = button_from(content)
             .key(id)
             .id(&format!("tray_row_{}", self.rows.len()))
+            .accessible_name(spoken)
             .class("tray-row");
         self.rows.push(id.to_string());
         let button = match does {
@@ -1024,8 +1049,10 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
             self.line();
         }
         for other in others {
-            let id = format!("connection {}", other.uuid);
+            let id = format!("{CONNECTION_ROW}{}", other.uuid);
+            let is_unplugged = other.link == Link::Off && is_unplugged(self.tray, &id);
             let image = match other.kind {
+                _ if is_unplugged => "network-wired-disconnected-symbolic",
                 ConnectionKind::Vpn => "network-vpn-symbolic",
                 ConnectionKind::Mobile => "network-cellular-signal-good-symbolic",
                 _ => "network-wired-symbolic",
@@ -1037,11 +1064,12 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
                     Some(Task::Deactivate(other.uuid.clone())),
                 ),
                 Link::Connecting => ("Connecting…", Some(Task::Deactivate(other.uuid.clone()))),
+                Link::Off if is_unplugged => ("No network cable", None),
                 Link::Off => ("Not connected", Some(Task::Activate(other.uuid.clone()))),
             };
             let content = row([self.image(image), two_lines(&other.name, about)]);
             let does = task.map(|task| PopupMsg::Do(id.clone(), task));
-            self.choice(&id, content, does);
+            self.choice(&id, &spoken(&other.name, about), content, does);
         }
     }
 
@@ -1073,7 +1101,17 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
             label("Other network…").xalign(0.0).hexpand(true)
         };
         let content = row([self.image("network-wireless-signal-none-symbolic"), content]);
-        self.choice(HIDDEN, content, Some(PopupMsg::Unfold(HIDDEN.to_string())));
+        let words = if is_busy {
+            spoken("Other network…", "Connecting…")
+        } else {
+            "Other network…".to_string()
+        };
+        self.choice(
+            HIDDEN,
+            &words,
+            content,
+            Some(PopupMsg::Unfold(HIDDEN.to_string())),
+        );
         if is_busy || self.tray.open.unfolded.as_deref() != Some(HIDDEN) {
             return;
         }
@@ -1161,7 +1199,9 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
             self.image(signal_image(network.strength)),
             two_lines(&network.name, about),
         ];
-        self.choice_with(&id, row(start.into_iter().chain(lock)), does, is_saved);
+        let words = spoken(&network.name, about);
+        let content = row(start.into_iter().chain(lock));
+        self.choice_with(&id, &words, content, does, is_saved);
         let is_unfolded = self.tray.open.unfolded.as_ref() == Some(&id);
         if !is_unfolded || self.tray.busy.contains(&id) {
             return;
@@ -1258,7 +1298,8 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
             "pan-down-symbolic"
         });
         let unfold = PopupMsg::Unfold(id.to_string());
-        self.choice(id, row([content, arrow]), Some(unfold));
+        let words = spoken(&name(&in_use.description), words);
+        self.choice(id, &words, row([content, arrow]), Some(unfold));
         if !is_unfolded {
             return;
         }
@@ -1433,7 +1474,13 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
         };
         let content = row([self.image(image), two_lines(name, &about)]);
         let does = PopupMsg::Do(id.clone(), task);
-        self.choice_with(&id, content, Some(does), device.paired);
+        self.choice_with(
+            &id,
+            &spoken(name, &about),
+            content,
+            Some(does),
+            device.paired,
+        );
         if self.tray.open.unfolded.as_ref() == Some(&id) && !is_busy {
             let name = clamp_label(name);
             let question = format!("Remove {name}? It has to be paired again.");
@@ -1604,7 +1651,7 @@ fn time_left(state: &PowerState) -> String {
 pub(crate) mod tests {
     use std::sync::Mutex;
 
-    use icedtea_contract::system::{AudioDevice, AudioStream, BatteryWarning};
+    use icedtea_contract::system::{AudioDevice, AudioStream, BatteryWarning, Unplugged};
 
     use super::*;
     use crate::tray::tests::laptop;
@@ -1797,6 +1844,16 @@ pub(crate) mod tests {
         show(&mut tray, Some("network"), &told);
         assert_eq!(told.all(), ["[] Scan"]);
         (tray, told, row)
+    }
+
+    /// Mutation check: ask whenever Wi-Fi is on.
+    #[test]
+    fn nothing_is_searched_for_without_wifi() {
+        let (mut tray, told) = tray();
+        tray.system.network.has_wifi = false;
+        assert!(tray.is_on(Setting::Wifi));
+        show(&mut tray, Some("network"), &told);
+        assert!(told.all().is_empty());
     }
 
     /// Mutation checks: keep the passphrase after a try, after another row was unfolded, or after
@@ -2436,6 +2493,92 @@ pub(crate) mod tests {
                 assert_eq!(connected(&tray.system.network, "0"), said, "{case}");
             }
         }
+    }
+
+    /// A connection without a cable says so and can't be pressed, for a screen reader neither, until
+    /// the cable is there. What went wrong with it before is not said then.
+    // Mutation checks: have it do something; say it of one that is up; leave the problem; have a
+    // screen reader say the name alone.
+    #[test]
+    fn a_connection_without_a_cable_says_so() {
+        let (mut tray, told) = tray();
+        let wired = |uuid: &str, link| Connection {
+            uuid: uuid.into(),
+            name: format!("Wired {uuid}"),
+            kind: ConnectionKind::Wired,
+            link,
+        };
+        let network = |second| {
+            SystemUpdate::Network(NetworkState {
+                available: true,
+                enabled: true,
+                connections: vec![wired("1", Link::Off), wired("2", second)],
+                ..NetworkState::default()
+            })
+        };
+        tray.open.name = Some("network".into());
+        // What each row says, and whether it can be pressed.
+        let rows = |tray: &Tray| {
+            let body = std::cell::RefCell::new(Some(view(tray, "network", |msg| msg)));
+            let probe = icedtea_ui::view::App::new(
+                (),
+                |(), _: TrayMsg| Cmd::None,
+                move |()| body.borrow_mut().take().expect("built once"),
+            )
+            .probe(
+                (400, 400),
+                crate::style::sheet_for(icedtea_ui::gallery::Theme::Dark),
+                icedtea_ui::text::FontDatabase::probe_only(),
+                icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
+            )
+            .expect("it lays out");
+            let mut tree = icedtea_ui::a11y::A11yTree::new();
+            let nodes = tree.update(probe.instances(), None).nodes;
+            let named = nodes.iter().filter_map(|(_, node)| {
+                let name = node.label().filter(|name| name.starts_with("Wired"))?;
+                Some((name.to_string(), !node.is_disabled()))
+            });
+            named.collect::<Vec<_>>()
+        };
+        let row = |uuid: &str, says: &str, can| (format!("Wired {uuid}, {says}"), can);
+        let unplugged = |uuids: &[&str]| {
+            SystemUpdate::Unplugged(Unplugged(uuids.iter().map(ToString::to_string).collect()))
+        };
+
+        news(&mut tray, network(Link::Off), &told);
+        let both = [
+            row("1", "Not connected", true),
+            row("2", "Not connected", true),
+        ];
+        assert_eq!(rows(&tray), both);
+        let failed = || {
+            let err = Err(Some(SystemError::NotFound));
+            SystemUpdate::Done("connection 1".into(), err)
+        };
+        news(&mut tray, failed(), &told);
+        assert!(tray.open.problem.is_some());
+
+        news(&mut tray, unplugged(&["1"]), &told);
+        let one = [
+            row("1", "No network cable", false),
+            row("2", "Not connected", true),
+        ];
+        assert_eq!(rows(&tray), one);
+        assert_eq!(tray.open.problem, None);
+        news(&mut tray, failed(), &told);
+        assert_eq!(tray.open.problem, None);
+        let icon = tray.icon("network").expect("an icon");
+        assert_eq!(icon.image, "network-wired-disconnected-symbolic");
+        assert_eq!(icon.name, "Network: not connected");
+
+        // The state can come a moment after.
+        news(&mut tray, unplugged(&["1", "2"]), &told);
+        news(&mut tray, network(Link::On), &told);
+        assert!(rows(&tray)[1].1, "{:?}", rows(&tray));
+        news(&mut tray, unplugged(&[]), &told);
+        news(&mut tray, network(Link::Off), &told);
+        assert_eq!(rows(&tray), both);
     }
 
     /// An entry that can't be chosen now looks so, in each theme.

@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use async_io::Timer;
 use futures_util::future::join3;
 use icedtea_contract::system::{
     Connection as Saved, ConnectionKind, Link, MAX_SSID, NetworkState, Reach, SystemError,
-    WifiNetwork, WifiSecurity, readable,
+    Unplugged, WifiNetwork, WifiSecurity, readable,
 };
 use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
@@ -46,7 +47,15 @@ static SPEC: Spec = Spec {
                 "PrimaryConnection",
             ],
         ),
-        (DEVICE, &["ActiveConnection"]),
+        (
+            DEVICE,
+            &[
+                "ActiveConnection",
+                "AvailableConnections",
+                "DeviceType",
+                "Managed",
+            ],
+        ),
         (WIRELESS, &["AccessPoints", "ActiveAccessPoint", "LastScan"]),
         (
             POINT,
@@ -97,6 +106,9 @@ struct Profile {
     uuid: String,
     name: String,
     kind: ConnectionKind,
+    /// Whether it needs a card with a cable in it. PPPoE has a device of its own, that is
+    /// there only while it is up.
+    is_ethernet: bool,
     ssid: Vec<u8>,
     security: WifiSecurity,
 }
@@ -139,6 +151,7 @@ fn profile(settings: &Settings) -> Option<Profile> {
         uuid: text("connection", "uuid")?.to_owned(),
         name: readable(text("connection", "id").unwrap_or_default()),
         kind,
+        is_ethernet: text("connection", "type") == Some("802-3-ethernet"),
         ssid,
         security,
     })
@@ -214,10 +227,17 @@ fn link_of(mirror: &Mirror, uuid: &str) -> Link {
         .unwrap_or_default()
 }
 
-/// One that is not the user's: NetworkManager made it up for a device that another
-/// program set up, or it is gone when it ends, as with ours that try a passphrase.
+/// `NMSettingsConnectionFlags`: gone when it ends.
+const VOLATILE: u32 = 4;
+/// Of the same: made up for a device that another program set up.
+const EXTERNAL: u32 = 8;
+
+/// One that is not the user's: another program's, or gone when it ends, as with ours that
+/// try a passphrase. What is only made up by NetworkManager (2) may be the user's: that is
+/// how it connects a cable that nobody has saved a connection for, and a paired phone, as
+/// "<its name> Network". Those have 3, and are shown.
 fn passing(mirror: &Mirror, path: &str) -> bool {
-    mirror.get::<u32>(path, PROFILE, "Flags").unwrap_or(0) & (2 | 4) != 0
+    mirror.get::<u32>(path, PROFILE, "Flags").unwrap_or(0) & (VOLATILE | EXTERNAL) != 0
 }
 
 /// The saved connection for a network. Of several, the one in use.
@@ -324,6 +344,47 @@ fn state(
     }
 }
 
+/// `NMDeviceType`: a wired card.
+const ETHERNET: u32 = 1;
+
+/// What this device can have now, if that is all: NetworkManager lists nothing for a card
+/// that it leaves alone, and takes it over all the same once it is asked to.
+fn available(mirror: &Mirror, device: &str) -> Option<Vec<String>> {
+    let is_wired = mirror.get(device, DEVICE, "DeviceType") == Some(ETHERNET);
+    if is_wired && mirror.get(device, DEVICE, "Managed") != Some(true) {
+        return None;
+    }
+    mirror.objects(device, DEVICE, "AvailableConnections")
+}
+
+/// The wired connections that are off and that no device can have now: there is no cable, or
+/// not in the card that it is for. None where not all is known, as the user could then not
+/// connect what would work.
+fn unplugged(mirror: &Mirror, profiles: &Profiles) -> Unplugged {
+    let is_on = mirror.get::<bool>(ROOT, MANAGER, "NetworkingEnabled");
+    if is_on != Some(true) || !mirror.is_whole() {
+        return Unplugged::default();
+    }
+    let available = mirror
+        .paths(DEVICE)
+        .map(|device| available(mirror, device))
+        .collect::<Option<Vec<_>>>();
+    let Some(available) = available else {
+        return Unplugged::default();
+    };
+    let available: HashSet<String> = available.into_iter().flatten().collect();
+    let mut all: Vec<(&str, &str)> = profiles
+        .iter()
+        .filter(|(path, p)| p.is_ethernet && !p.uuid.is_empty() && !passing(mirror, path))
+        .filter(|(path, _)| !available.contains(*path))
+        .filter(|(_, p)| link_of(mirror, &p.uuid) == Link::Off)
+        .map(|(_, p)| (p.name.as_str(), p.uuid.as_str()))
+        .collect();
+    // As the state has them, so that where both are cut each that is left there is here, too.
+    all.sort_unstable();
+    Unplugged(all.iter().map(|(_, uuid)| (*uuid).to_owned()).collect())
+}
+
 /// The most connected first.
 fn rank(link: Link) -> u8 {
     match link {
@@ -369,6 +430,7 @@ fn keys(security: WifiSecurity, ways: u32, passphrase: &Secret) -> Result<Option
 struct Network<'a> {
     nm: Rc<Upstream>,
     door: &'a Door<NetworkState, Command>,
+    unplugged: &'a Door<Unplugged, Infallible>,
     profiles: RefCell<Profiles>,
     /// Those that were changed since they were read.
     outdated: Rc<RefCell<HashSet<String>>>,
@@ -379,7 +441,11 @@ struct Network<'a> {
     unread: Rc<Flag>,
 }
 
-pub async fn run(conn: &Connection, door: &Door<NetworkState, Command>) {
+pub async fn run(
+    conn: &Connection,
+    door: &Door<NetworkState, Command>,
+    unplugged: &Door<Unplugged, Infallible>,
+) {
     let dirty = Rc::new(Flag::default());
     let unread = Rc::new(Flag::default());
     let outdated = Rc::new(RefCell::new(HashSet::new()));
@@ -408,6 +474,7 @@ pub async fn run(conn: &Connection, door: &Door<NetworkState, Command>) {
     let network = Network {
         nm: Upstream::new(conn, &SPEC, flags, Box::new(heard)),
         door,
+        unplugged,
         profiles: RefCell::default(),
         outdated,
         reasons,
@@ -426,18 +493,19 @@ impl Network<'_> {
     async fn publish(&self) {
         loop {
             self.dirty.taken().await;
-            let now = if self.nm.ready() {
+            let (now, unplugged) = if self.nm.ready() {
                 let last = self.door.last();
                 let scanning = self.scans.get() > 0;
-                state(
-                    &self.nm.mirror.borrow(),
-                    &self.profiles.borrow(),
-                    scanning,
-                    &last,
+                let (mirror, profiles) = (self.nm.mirror.borrow(), self.profiles.borrow());
+                (
+                    state(&mirror, &profiles, scanning, &last),
+                    unplugged(&mirror, &profiles),
                 )
             } else {
-                NetworkState::default()
+                Default::default()
             };
+            // First, or a connection would look as if it could be had until then.
+            self.unplugged.publish(unplugged).await;
             self.door.publish(now).await;
             Timer::after(PACE).await;
         }

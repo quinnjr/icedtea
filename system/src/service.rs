@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use futures_util::stream::FuturesUnordered;
 use icedtea_contract::system::{
     AUDIO_IFACE, AudioState, BLUETOOTH_IFACE, BRIGHTNESS_IFACE, BluetoothState, Bound,
     BrightnessState, COMMAND_LASTS, NETWORK_IFACE, NetworkState, POWER_IFACE, PowerState,
-    SYSTEM_BUS_NAME, SYSTEM_PATH, SystemError, WifiSecurity,
+    SYSTEM_BUS_NAME, SYSTEM_PATH, SystemError, Unplugged, WifiSecurity,
 };
 use zbus::connection::Builder;
 use zbus::message::Header;
@@ -134,6 +135,8 @@ pub struct Door<T, C> {
     untold: Cell<bool>,
     commands: Receiver<Ask<C>>,
     iface: &'static str,
+    /// The signal that tells of a new state.
+    signal: &'static str,
     pub session: OnceCell<Connection>,
 }
 
@@ -142,6 +145,10 @@ where
     T: Bound + Clone + Default + PartialEq + zbus::Type + serde::Serialize,
 {
     fn new(iface: &'static str, owner: u32) -> (Self, Outside<T, C>) {
+        Self::telling(iface, "Changed", owner)
+    }
+
+    fn telling(iface: &'static str, signal: &'static str, owner: u32) -> (Self, Outside<T, C>) {
         let (sender, commands) = async_channel::bounded(MAX_COMMANDS);
         let state = Arc::new(Mutex::new(T::default()));
         let outside = Outside {
@@ -154,6 +161,7 @@ where
             untold: Cell::new(false),
             commands,
             iface,
+            signal,
             session: OnceCell::new(),
         };
         (door, outside)
@@ -174,7 +182,13 @@ where
                 return true;
             };
             let sent = session
-                .emit_signal(None::<&str>, SYSTEM_PATH, self.iface, "Changed", &(state,))
+                .emit_signal(
+                    None::<&str>,
+                    SYSTEM_PATH,
+                    self.iface,
+                    self.signal,
+                    &(state,),
+                )
                 .await;
             if let Err(err) = &sent {
                 tracing::warn!(iface = self.iface, %err, "could not tell of a change");
@@ -240,7 +254,10 @@ where
 }
 
 pub struct Audio(Outside<AudioState, audio::Command>);
-pub struct Network(Outside<NetworkState, network::Command>);
+pub struct Network(
+    Outside<NetworkState, network::Command>,
+    Outside<Unplugged, Infallible>,
+);
 pub struct Bluetooth(Outside<BluetoothState, bluetooth::Command>);
 pub struct Power(Outside<PowerState, power::Command>);
 pub struct Brightness(Outside<BrightnessState, brightness::Command>);
@@ -358,6 +375,10 @@ impl Audio {
 impl Network {
     fn get_state(&self) -> NetworkState {
         self.0.state()
+    }
+
+    fn get_unplugged(&self) -> Unplugged {
+        self.1.state()
     }
 
     async fn scan(
@@ -597,6 +618,8 @@ impl Brightness {
 pub struct Doors {
     pub audio: Door<AudioState, audio::Command>,
     pub network: Door<NetworkState, network::Command>,
+    /// Of the network as well, by a signal of its own.
+    pub unplugged: Door<Unplugged, Infallible>,
     pub bluetooth: Door<BluetoothState, bluetooth::Command>,
     pub power: Door<PowerState, power::Command>,
     pub brightness: Door<BrightnessState, brightness::Command>,
@@ -622,13 +645,14 @@ impl From<zbus::Error> for ServeError {
 pub async fn serve(owner: u32) -> Result<(Connection, Doors), ServeError> {
     let (audio, audio_side) = Door::new(AUDIO_IFACE, owner);
     let (network, network_side) = Door::new(NETWORK_IFACE, owner);
+    let (unplugged, unplugged_side) = Door::telling(NETWORK_IFACE, "UnpluggedChanged", owner);
     let (bluetooth, bluetooth_side) = Door::new(BLUETOOTH_IFACE, owner);
     let (power, power_side) = Door::new(POWER_IFACE, owner);
     let (brightness, brightness_side) = Door::new(BRIGHTNESS_IFACE, owner);
     // `serve_at`, so that no call is lost that comes right after the name.
     let session = Builder::session()
         .serve_at(SYSTEM_PATH, Audio(audio_side))
-        .serve_at(SYSTEM_PATH, Network(network_side))
+        .serve_at(SYSTEM_PATH, Network(network_side, unplugged_side))
         .serve_at(SYSTEM_PATH, Bluetooth(bluetooth_side))
         .serve_at(SYSTEM_PATH, Power(power_side))
         .serve_at(SYSTEM_PATH, Brightness(brightness_side));
@@ -636,12 +660,14 @@ pub async fn serve(owner: u32) -> Result<(Connection, Doors), ServeError> {
     let doors = Doors {
         audio,
         network,
+        unplugged,
         bluetooth,
         power,
         brightness,
     };
     let _ = doors.audio.session.set(session.clone());
     let _ = doors.network.session.set(session.clone());
+    let _ = doors.unplugged.session.set(session.clone());
     let _ = doors.bluetooth.session.set(session.clone());
     let _ = doors.power.session.set(session.clone());
     let _ = doors.brightness.session.set(session.clone());
