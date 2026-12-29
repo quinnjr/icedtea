@@ -24,7 +24,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1 as offer, zwlr_data_control_source_v1 as src,
 };
 
-use crate::history::{Change, History};
+use crate::history::{Change, History, MOST};
 
 /// A request from the zbus service, delivered over the wake pipe.
 #[derive(Debug)]
@@ -44,9 +44,6 @@ const MIMES: &[&str] = &["text/plain;charset=utf-8", "text/plain", "text/uri-lis
 /// With this a password manager says that what it offers is secret. Its value is `secret`, but
 /// asking for that would tell it no more than that it is there.
 const SECRET: &str = "x-kde-passwordManagerHint";
-
-/// The most that is kept of one copy, in bytes. What is longer is not in the history.
-pub const MOST: usize = 4 * 1024 * 1024;
 
 /// How long whoever has the clipboard has got to hand it over. Nothing else is done meanwhile.
 const CAPTURE_WITHIN: Duration = Duration::from_secs(2);
