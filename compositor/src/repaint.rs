@@ -24,6 +24,8 @@ struct Trouble {
     due: Option<Instant>,
     /// How often it failed since it was given one.
     failures: u32,
+    /// Whether the user was warned of these.
+    has_warned: bool,
     warned_at: Option<Instant>,
 }
 
@@ -37,8 +39,9 @@ impl Trouble {
         }
         self.failures = self.failures.saturating_add(1);
         let is_early = self.warned_at.is_some_and(|at| now < at + WARN_EVERY);
-        let warns = self.failures == 1 && !is_early;
+        let warns = !self.has_warned && !is_early;
         if warns {
+            self.has_warned = true;
             self.warned_at = Some(now);
         }
         warns
@@ -48,6 +51,7 @@ impl Trouble {
     fn painted(&mut self) -> u32 {
         self.wait = Duration::ZERO;
         self.due = None;
+        self.has_warned = false;
         std::mem::take(&mut self.failures)
     }
 
@@ -187,9 +191,25 @@ mod tests {
         assert_eq!(trouble.painted(), 0);
     }
 
-    // Mutation checks: warn of each failure; warn of the first one after each frame.
+    /// One that begins too soon after a warning is told of when that is over, if it lasts.
+    // Mutation check: forget that it was not told of.
     #[test]
-    fn the_user_is_warned_of_the_first_failure_only() {
+    fn a_streak_that_began_too_early_is_told_of_later() {
+        let now = Instant::now();
+        let after = |second| now + Duration::from_secs(second);
+        let mut trouble = Trouble::default();
+        assert!(trouble.failed(now));
+        trouble.painted();
+        assert!(!trouble.failed(after(3)));
+        assert!(trouble.failed(after(11)));
+        assert!(!trouble.failed(after(12)));
+        assert!(!trouble.failed(after(30)));
+    }
+
+    // Mutation checks: warn of each failure; warn of the first one after each frame; or only of a
+    // first one.
+    #[test]
+    fn the_user_is_warned_once_of_a_streak() {
         let now = Instant::now();
         let mut trouble = Trouble::default();
         assert!(trouble.failed(now));
@@ -201,6 +221,9 @@ mod tests {
             assert_eq!(trouble.painted(), 1);
             assert!(!trouble.failed(now + WARN_EVERY + Duration::from_secs(second)));
         }
+        // And then it goes on.
+        assert!(trouble.failed(now + 2 * WARN_EVERY));
+        assert!(!trouble.failed(now + 4 * WARN_EVERY));
     }
 
     /// Nor does one wait that is off: it is painted when it is switched on.
