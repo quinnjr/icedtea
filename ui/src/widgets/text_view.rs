@@ -600,7 +600,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 cursor_begin,
                 cursor_end,
             } => {
-                self.preedit = Some(Preedit {
+                self.preedit = (!text.is_empty()).then(|| Preedit {
                     text: text.clone(),
                     cursor_begin: *cursor_begin,
                     cursor_end: *cursor_end,

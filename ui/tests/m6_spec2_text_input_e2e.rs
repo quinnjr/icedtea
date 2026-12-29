@@ -125,6 +125,57 @@ fn window_ime_calls_drive_the_relay() {
     );
     assert!(comp.input_method_active(), "oracle: IME must be active");
 
+    // Of a long text the part around the caret, and the connection goes on: a message that is
+    // longer than 4096 bytes ends it.
+    // Mutation checks: send all of the text; of the title; of the app's name.
+    for (unit, length) in [("a", 4095), ("a", 4096), ("ö", 4096), ("a€🍵", 60_000)] {
+        let text = unit.repeat(length / unit.len());
+        let middle = text.len() / unit.len() / 2 * unit.len();
+        let (hint, purpose) = (ContentHint::NONE, ContentPurpose::Normal);
+        let place = (10, 20, 2, 16);
+        let from = Some(middle - 10 * unit.len());
+        let snapshot = Snapshot::new(&text, middle, from, hint, purpose, place);
+        window.ime_sync(snapshot);
+        assert!(window.pump(Some(Duration::from_millis(500))).is_ok());
+        let is_around = |(part, cursor, anchor): &(String, u32, u32)| {
+            let (cursor, anchor) = (*cursor as usize, *anchor as usize);
+            (3990..=4000).contains(&part.len())
+                && text[..middle].ends_with(&part[..cursor])
+                && text[middle..].starts_with(&part[cursor..])
+                && part[anchor..cursor] == unit.repeat(10)
+        };
+        assert!(
+            im.wait_until(|client| client.surroundings().last().is_some_and(is_around)),
+            "{unit} {length}: {:?}",
+            im.surroundings().last()
+        );
+    }
+    for length in [4095, 4096, 60_000] {
+        let title = format!("{length}{}", "€".repeat(length / 3));
+        window.set_title(&title);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        assert!(
+            poll_until(deadline, || {
+                assert!(window.pump(Some(Duration::from_millis(50))).is_ok());
+                let windows = comp.snapshot().windows;
+                windows.iter().any(|window| {
+                    window.title.len() > 3990 && title.starts_with(window.title.as_str())
+                })
+            }),
+            "{length}: the title never came"
+        );
+    }
+    let name = "long.".repeat(12_000);
+    let spec = SurfaceSpec {
+        role: Role::Toplevel,
+        size: (240, 60),
+        title: name.clone(),
+        app_id: name.clone(),
+    };
+    let sheet = CompiledSheet::compile("window { background-color: #ffffff; }");
+    let other = Window::open_at_path(comp.socket_path(), spec, sheet, FontDatabase::new());
+    drop(other.expect("a window with a long name opens"));
+
     window.ime_disable();
     let _ = window.pump(Some(Duration::from_millis(500)));
     assert!(
@@ -343,6 +394,47 @@ fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
             .is_some_and(|(text, _, _)| text == "にちa")),
         "the relay never re-forwarded the typed surrounding, saw {:?}",
         im.surroundings()
+    );
+
+    // The text gets longer than what is sent of it; what the IME takes away is at the caret.
+    let long = "にち".repeat(600);
+    for times in 1..=2 {
+        im.send_commit(None, Some(&long), None);
+        let whole = format!("にちa{}", long.repeat(times));
+        let is_there = || seen.lock().expect("seen").last() == Some(&whole);
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(20), is_there),
+            "{times}: a long text is not in the entry: {:?}",
+            seen.lock()
+                .expect("seen")
+                .iter()
+                .map(String::len)
+                .collect::<Vec<_>>()
+        );
+        // It says something about what it has only when it has it.
+        assert!(
+            im.wait_until(|client| client.surroundings().last().is_some_and(
+                |(text, cursor, _)| {
+                    text.len() > 3990.min(whole.len() - 1)
+                        && *cursor as usize == text.len()
+                        && whole.ends_with(text.as_str())
+                }
+            )),
+            "{times}: the IME does not have the end of it"
+        );
+    }
+    im.send_commit(None, Some("x"), Some((6, 0)));
+    let whole = format!("にちa{}x", "にち".repeat(1199));
+    assert!(
+        poll_until(Instant::now() + Duration::from_secs(20), || {
+            seen.lock().expect("seen").last() == Some(&whole)
+        }),
+        "what the IME took away was not at the caret: {:?}",
+        seen.lock()
+            .expect("seen")
+            .iter()
+            .map(String::len)
+            .collect::<Vec<_>>()
     );
 
     // Another window has the keyboard for a while. Composition goes on when it

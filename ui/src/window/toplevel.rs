@@ -5,6 +5,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel};
 
+use crate::text_input::sendable;
 use crate::window::SurfaceStates;
 
 /// A mapped (or mapping) `xdg_toplevel`.
@@ -31,11 +32,11 @@ pub struct Toplevel {
 
 impl Toplevel {
     pub fn set_title(&self, title: &str) {
-        self.xdg_toplevel.set_title(title.to_owned());
+        self.xdg_toplevel.set_title(sendable(title));
     }
 
     pub fn set_app_id(&self, app_id: &str) {
-        self.xdg_toplevel.set_app_id(app_id.to_owned());
+        self.xdg_toplevel.set_app_id(sendable(app_id));
     }
 
     /// Both sizes are in *window geometry*, not buffer pixels.

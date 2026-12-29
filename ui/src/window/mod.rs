@@ -869,10 +869,8 @@ pub(crate) struct WindowState {
     /// The double-buffered client state: staged snapshots are diffed so
     /// unchanged surrounding text is never re-sent.
     ime_pending: crate::text_input::PendingState,
-    /// Every `zwp_text_input_v3.done` serial, in arrival order. Recorded
-    /// for tests; the dispatch applies each batch on arrival (the protocol
-    /// guarantees a batch's events precede its `done`).
-    ime_done_serials: Vec<u32>,
+    /// What the IME has said since the last `zwp_text_input_v3.done`.
+    ime_said: crate::text_input::Said,
     /// The events `pump` will hand up, in arrival order.
     events: Vec<InputEvent>,
     /// Buffers the compositor released, by `wl_buffer` id: one window has
@@ -946,7 +944,7 @@ impl WindowState {
             ime_enabled: false,
             text_input_entered: false,
             ime_pending: crate::text_input::PendingState::new(),
-            ime_done_serials: Vec::new(),
+            ime_said: crate::text_input::Said::default(),
             events: Vec::new(),
             released: Vec::new(),
             seat_serial: None,
@@ -3957,25 +3955,19 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WindowState {
                 text,
                 cursor_begin,
                 cursor_end,
-            } => state.events.push(InputEvent::ImePreedit {
-                text: text.unwrap_or_default(),
-                cursor_begin,
-                cursor_end,
-            }),
+            } => {
+                let text = text.unwrap_or_default();
+                state.ime_said.preedit = Some((text, cursor_begin, cursor_end));
+            }
             zwp_text_input_v3::Event::CommitString { text } => {
-                state
-                    .events
-                    .push(InputEvent::ImeCommit(text.unwrap_or_default()));
+                state.ime_said.commit = text;
             }
             zwp_text_input_v3::Event::DeleteSurroundingText {
                 before_length,
                 after_length,
-            } => state.events.push(InputEvent::ImeDelete {
-                before: before_length,
-                after: after_length,
-            }),
-            zwp_text_input_v3::Event::Done { serial } => {
-                state.ime_done_serials.push(serial);
+            } => state.ime_said.delete = (before_length, after_length),
+            zwp_text_input_v3::Event::Done { .. } => {
+                state.events.extend(state.ime_said.done());
             }
             zwp_text_input_v3::Event::Enter { surface } => {
                 state.text_input_entered = true;
@@ -3984,6 +3976,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WindowState {
             }
             zwp_text_input_v3::Event::Leave { surface } => {
                 state.text_input_entered = false;
+                state.ime_said = crate::text_input::Said::default();
                 let target = state.target_of(&surface);
                 state.events.push(InputEvent::TextInputLeave { target });
                 // wlroots takes an `enable` after the next enter for no change,

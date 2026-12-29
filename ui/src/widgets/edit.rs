@@ -576,7 +576,7 @@ impl TextEditState {
     /// Stage an IME `preedit_string`: display-only, never touches the buffer.
     /// `None` clears a pending preedit (the protocol's null preedit string).
     pub fn apply_ime_preedit(&mut self, preedit: Option<Preedit>) {
-        self.preedit = preedit;
+        self.preedit = preedit.filter(|it| !it.text.is_empty());
     }
 
     /// The `ImeEnable` + `ImeSync` pair a controller pushes on `FocusIn`:
