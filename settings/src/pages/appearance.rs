@@ -113,10 +113,8 @@ const SWATCH_H: i32 = 22;
 pub fn swatch(rgba: Rgba) -> View<Msg> {
     w::drawing_area(move |canvas, rect, cx| {
         let edge = crate::pages::displays::canvas::colour(cx, "control_border");
-        canvas.draw_rect(&rect.to_skia(), &fill_paint(edge));
-        let (w, h) = (rect.width - 2.0, rect.height - 2.0);
-        let inner = Rect::new(rect.x + 1.0, rect.y + 1.0, w, h);
-        canvas.draw_rect(&inner.to_skia(), &fill_paint(rgba));
+        let (edge, fill) = (fill_paint(edge), fill_paint(rgba));
+        icedtea_ui::scale::draw_framed(canvas, &rect, 1.0, &edge, &fill);
     })
     .content_width(SWATCH_W)
     .content_height(SWATCH_H)
@@ -261,7 +259,7 @@ fn preview(scheme: ColorScheme, accent: Rgba) -> View<Msg> {
     w::drawing_area(move |canvas, rect, _cx| {
         for ((x, y, width, height), colour) in parts {
             let part = Rect::new(rect.x + x, rect.y + y, width, height);
-            canvas.draw_rect(&part.to_skia(), &fill_paint(colour));
+            icedtea_ui::scale::draw_rect(canvas, &part, &fill_paint(colour));
         }
     })
     .content_width(width)
@@ -607,7 +605,7 @@ fn wallpaper(m: &SettingsModel) -> View<Msg> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         ColorDialogC, ColorScheme, hex_to_packed, hex_to_rgba, packed_to_hex, rgba_to_hex, view,
     };
@@ -616,6 +614,61 @@ mod tests {
     use icedtea_ui::icons::IconTheme;
     use icedtea_ui::text::FontDatabase;
     use icedtea_ui::view::App;
+
+    /// The frame of what `view` draws is as wide on all four sides, wherever that is: it is looked
+    /// at `inside` px from its left and its top edge.
+    pub(crate) fn has_an_even_frame(view: &icedtea_ui::view::View<crate::app::Msg>, inside: f32) {
+        use icedtea_ui::scale::{Scale, scale_canvas, with_painting};
+        use icedtea_ui::view::{Prop, PropName};
+        let Some(Prop::Draw(draw)) = view.props.get(PropName::DrawFn) else {
+            panic!("it draws");
+        };
+        let size = |name| view.props.int(name, 0) as f32;
+        let (width, height) = (size(PropName::WidthRequest), size(PropName::HeightRequest));
+        let sheet = CompiledSheet::compile(icedtea_registry_schema::ColorScheme::Dark.css());
+        let env = icedtea_ui::css::computed::ResolveEnv::default();
+        let mut fonts = FontDatabase::probe_only();
+        let mut images = icedtea_ui::paint::ImageCache::new();
+        let mut icons = IconTheme::with_name_and_roots("hicolor", Vec::new());
+        let mut cx = icedtea_ui::paint::PaintCx {
+            env: &env,
+            colors: &sheet.colors,
+            fonts: &mut fonts,
+            images: &mut images,
+            icons: &mut icons,
+            text: None,
+        };
+        for scale in [150, 180, 192, 210, 240].map(Scale::from_120ths) {
+            for step in 0..24_u8 {
+                let at = 2.0 + f32::from(step) / 4.0;
+                let side = ((width.max(height) + 12.0) * scale.factor()) as i32;
+                let mut surface = skia_rs_safe::canvas::Surface::new_raster_n32_premul(side, side)
+                    .expect("a surface");
+                let rect = icedtea_ui::layout::Rect::new(at, at, width, height);
+                with_painting(scale, || {
+                    let mut canvas = surface.canvas();
+                    scale_canvas(&mut canvas);
+                    draw(&mut canvas, rect, &mut cx);
+                });
+                let middle = ((at + inside) * scale.factor()) as i32;
+                let pixel = |x, y| surface.pixel_buffer().get_pixel(x, y);
+                let across: Vec<_> = (0..side).map(|x| pixel(x, middle)).collect();
+                let down: Vec<_> = (0..side).map(|y| pixel(middle, y)).collect();
+                for line in [across, down] {
+                    let parts: Vec<_> = line.chunk_by(|a, b| a == b).map(<[_]>::len).collect();
+                    let thick = scale.thickness(1.0) as usize;
+                    assert_eq!(parts.len(), 5, "around it, the frame and what is in it");
+                    assert_eq!((parts[1], parts[3]), (thick, thick), "{scale:?} at {at}");
+                }
+            }
+        }
+    }
+
+    // Mutation check: draw what is in the frame as another rectangle.
+    #[test]
+    fn a_swatch_has_an_even_frame() {
+        has_an_even_frame(&super::swatch(hex_to_rgba("#ff0000")), 9.0);
+    }
 
     /// Lay the page out with no compositor and collect every node id.
     fn ids_of(m: crate::app::SettingsModel) -> Vec<String> {

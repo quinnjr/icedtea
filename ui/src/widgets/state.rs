@@ -564,6 +564,19 @@ fn paint_tail(
     alloc: &crate::layout::Allocation,
     style: &crate::css::computed::ComputedStyle,
 ) {
+    crate::scale::in_pixels(canvas, |canvas, scale| {
+        paint_tail_in_pixels(position, canvas, &scale.allocation(alloc), style, scale);
+    });
+}
+
+fn paint_tail_in_pixels(
+    position: Position,
+    canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+    alloc: &crate::layout::Allocation,
+    style: &crate::css::computed::ComputedStyle,
+    scale: crate::scale::Scale,
+) {
+    let (tail, half) = (TAIL.0 * scale.factor(), TAIL.1 * scale.factor());
     let at = alloc.border_box;
     let (middle_x, middle_y) = (at.x + at.width / 2.0, at.y + at.height / 2.0);
     // The middle of the edge it is on, the way out of the box, and that edge.
@@ -573,13 +586,14 @@ fn paint_tail(
         Position::Top => ((middle_x, at.bottom()), (0.0, 1.0), 2, at.width),
         Position::Right => ((at.x, middle_y), (-1.0, 0.0), 3, at.height),
     };
-    let radii = style.border_radii(at.width, at.height);
+    let (width, height) = (at.width / scale.factor(), at.height / scale.factor());
+    let radii = scale.radii(style.border_radii(width, height));
     let round = radii.iter().flatten().copied().fold(0.0, f32::max);
-    let half = TAIL.1.min(length / 2.0 - round);
+    let half = half.min(length / 2.0 - round);
     if !half.is_finite() || half < 1.0 {
         return;
     }
-    let border = alloc.border[side].clamp(0.0, TAIL.0);
+    let border = alloc.border[side].clamp(0.0, tail);
     // `along` the edge and `out` of the box.
     let point = |along: f32, out: f32| {
         (
@@ -605,7 +619,7 @@ fn paint_tail(
     let inside = [
         point(-half, -border),
         point(-half, 0.0),
-        point(0.0, TAIL.0),
+        point(0.0, tail),
         point(half, 0.0),
         point(half, -border),
     ];
@@ -616,7 +630,7 @@ fn paint_tail(
         line.set_stroke_width(border);
         let edge = [
             point(-half, -border / 2.0),
-            point(0.0, TAIL.0 - border / 2.0),
+            point(0.0, tail - border / 2.0),
             point(half, -border / 2.0),
         ];
         draw(canvas, &edge, false, line);
@@ -755,10 +769,7 @@ pub(crate) fn paint_row(
         drew = true;
     }
     if let Some(fill) = fill.filter(|_| !alloc.content_box.is_empty()) {
-        canvas.draw_rect(
-            &alloc.content_box.to_skia(),
-            &crate::paint::fill_paint(fill),
-        );
+        crate::scale::draw_rect(canvas, &alloc.content_box, &crate::paint::fill_paint(fill));
         drew = true;
     }
     // A bound icon (see [`set_icon`]) draws centred in the content box at

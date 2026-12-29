@@ -1709,7 +1709,9 @@ mod tests {
     }
 }
 
+use crate::scale::Scale;
 use crate::window::{LayerSpec, SurfaceError, SurfaceTarget, WindowState};
+use std::cell::Cell;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1;
 
 /// A `zwlr_layer_surface_v1` on the general [`Window`](crate::window::Window)
@@ -1723,6 +1725,48 @@ pub struct Layer {
     pub(crate) size: (u32, u32),
     pub(crate) scale: i32,
     pub(crate) cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    /// What was asked for, and what the compositor was told for the scale there was.
+    asked: Cell<Asked>,
+    told: Cell<Asked>,
+}
+
+/// What a layer surface is to have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    /// The edges of the screen that it lies along.
+    anchor: zwlr_layer_surface_v1::Anchor,
+    size: (u32, u32),
+    /// How much of the screen it keeps free for itself.
+    zone: i32,
+}
+
+impl Asked {
+    /// The same on an output of this `scale`, where it is to be [whole pixels](Scale::whole_size).
+    /// How long it is between two edges is not its own choice. One that keeps free what it takes
+    /// goes on to do so.
+    fn at(self, scale: Scale) -> Asked {
+        use zwlr_layer_surface_v1::Anchor;
+        let whole = scale.whole_size(self.size);
+        let is_wide = self.anchor.contains(Anchor::Left | Anchor::Right);
+        let is_tall = self.anchor.contains(Anchor::Top | Anchor::Bottom);
+        let size = (
+            if is_wide { self.size.0 } else { whole.0 },
+            if is_tall { self.size.1 } else { whole.1 },
+        );
+        let takes = |side: u32| u32::try_from(self.zone).is_ok_and(|zone| zone == side);
+        let more = if is_wide && takes(self.size.1) {
+            size.1 - self.size.1
+        } else if is_tall && takes(self.size.0) {
+            size.0 - self.size.0
+        } else {
+            0
+        };
+        Asked {
+            size,
+            zone: self.zone.saturating_add_unsigned(more),
+            ..self
+        }
+    }
 }
 
 impl Layer {
@@ -1752,21 +1796,29 @@ impl Layer {
             SurfaceTarget::Window,
         );
         layer_surface.set_anchor(spec.anchor);
-        layer_surface.set_size(size.0.max(1) as u32, size.1.max(1) as u32);
+        let asked = Asked {
+            anchor: spec.anchor,
+            size: (size.0.max(1) as u32, size.1.max(1) as u32),
+            zone: spec.exclusive_zone,
+        };
+        let whole = asked.at(state.scales.of(SurfaceTarget::Window));
+        layer_surface.set_size(whole.size.0, whole.size.1);
         layer_surface.set_margin(
             spec.margin[0],
             spec.margin[1],
             spec.margin[2],
             spec.margin[3],
         );
-        layer_surface.set_exclusive_zone(spec.exclusive_zone);
+        layer_surface.set_exclusive_zone(whole.zone);
         layer_surface.set_keyboard_interactivity(spec.keyboard);
         Ok(Self {
             wl_surface: wl_surface.clone(),
             layer_surface,
-            size: (size.0.max(1) as u32, size.1.max(1) as u32),
+            size: whole.size,
             scale: 1,
             cursor: None,
+            asked: Cell::new(asked),
+            told: Cell::new(whole),
         })
     }
 
@@ -1797,6 +1849,32 @@ impl Layer {
     pub fn set_size(&mut self, size: (u32, u32)) {
         self.size = (size.0.max(1), size.1.max(1));
         self.layer_surface.set_size(self.size.0, self.size.1);
+    }
+
+    /// Ask for another size and room of the screen's edge, on an output of this `scale`.
+    pub(crate) fn ask(&self, size: (u32, u32), zone: i32, scale: Scale) {
+        let asked = Asked {
+            size: (size.0.max(1), size.1.max(1)),
+            zone,
+            ..self.asked.get()
+        };
+        self.asked.set(asked);
+        self.say(asked.at(scale));
+    }
+
+    /// The output has another scale: ask for what goes with that, if it is something else.
+    pub(crate) fn rescale(&self, scale: Scale) {
+        let asked = self.asked.get().at(scale);
+        if asked != self.told.get() {
+            self.say(asked);
+        }
+    }
+
+    fn say(&self, asked: Asked) {
+        self.told.set(asked);
+        self.layer_surface.set_size(asked.size.0, asked.size.1);
+        self.layer_surface.set_exclusive_zone(asked.zone);
+        self.wl_surface.commit();
     }
 
     pub fn set_anchor(&self, anchor: zwlr_layer_surface_v1::Anchor) {
@@ -1884,5 +1962,33 @@ mod layer_role_tests {
         assert_eq!(configured_size((320, 32), 1920, 0), (1920, 32));
         assert_eq!(configured_size((320, 32), 0, 48), (320, 48));
         assert_eq!(configured_size((320, 32), 1920, 48), (1920, 48));
+    }
+}
+
+#[cfg(test)]
+mod whole_tests {
+    use super::*;
+    use zwlr_layer_surface_v1::Anchor;
+
+    /// A bar of 30 px is 37.5 pixels high at 1.25: it gets 32, and so the windows leave as many.
+    // Mutation checks: leave the room it keeps as it was; round its length too.
+    #[test]
+    fn a_layer_surface_is_whole_pixels() {
+        let at = |anchor, size, zone, scale| {
+            let asked = Asked { anchor, size, zone };
+            let is = asked.at(Scale::from_120ths(scale));
+            assert!(is.anchor == anchor);
+            (is.size, is.zone)
+        };
+        let bar = Anchor::Left | Anchor::Right | Anchor::Bottom;
+        assert_eq!(at(bar, (1097, 30), 30, 120), ((1097, 30), 30));
+        assert_eq!(at(bar, (1097, 30), 30, 150), ((1097, 32), 32));
+        assert_eq!(at(bar, (1097, 30), 0, 150), ((1097, 32), 0));
+        assert_eq!(at(bar, (1097, 30), -1, 150), ((1097, 32), -1));
+        assert_eq!(at(bar, (1097, 28), 28, 210), ((1097, 28), 28));
+        let side = Anchor::Top | Anchor::Bottom | Anchor::Left;
+        assert_eq!(at(side, (31, 701), 31, 180), ((32, 701), 32));
+        let corner = Anchor::Top | Anchor::Right;
+        assert_eq!(at(corner, (301, 41), 41, 150), ((304, 44), 41));
     }
 }

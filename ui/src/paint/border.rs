@@ -17,6 +17,7 @@ use crate::paint::background::{drawable_bounds, intersect};
 use crate::paint::geometry::{
     Side, clamp_radii, draw_clipped_to_path, inner_radii, polygon, rounded_ring_path, side_wedge,
 };
+use crate::paint::picture::draw_part;
 use crate::paint::{PaintCx, fill_paint, rounded_rect_path};
 
 /// Whether a `border-style` keyword paints anything at all.
@@ -203,19 +204,21 @@ pub fn paint_border_image(
 
     // Destination widths, TRBL: `auto` uses the slice, a number scales the
     // used border width, a length resolves directly.
-    let ctx = cx.base_length_ctx();
+    let ctx = cx.pixel_length_ctx();
+    let scale = crate::scale::painting();
     let dest = |side: &BorderImageWidthSide, used: f32, slice: f32| -> f32 {
         match side {
-            BorderImageWidthSide::Auto => slice,
+            BorderImageWidthSide::Auto => slice * scale.factor(),
             BorderImageWidthSide::Number(n) if n.is_finite() => n * used,
             BorderImageWidthSide::Length(len) => len.resolve(&ctx).unwrap_or(used),
             BorderImageWidthSide::Number(_) => used,
         }
     };
-    let dt = dest(&widths[0], alloc.border[0], st);
-    let dr = dest(&widths[1], alloc.border[1], sr);
-    let db = dest(&widths[2], alloc.border[2], sb);
-    let dl = dest(&widths[3], alloc.border[3], sl);
+    let dest = |index: usize, slice: f32| -> f32 {
+        let width = dest(&widths[index], alloc.border[index], slice);
+        if scale.is_one() { width } else { width.round() }
+    };
+    let (dt, dr, db, dl) = (dest(0, st), dest(1, sr), dest(2, sb), dest(3, sl));
 
     let outer = alloc.border_box;
     if outer.is_empty() {
@@ -327,12 +330,12 @@ pub fn paint_border_image(
         if (edge_x && tiles_x) || (edge_y && tiles_y) {
             // Tile the slot with source-sized copies rather than stretching.
             let step_x = if edge_x && tiles_x {
-                src_rect.width() as f32
+                src_rect.width() as f32 * scale.factor()
             } else {
                 dst_rect.width
             };
             let step_y = if edge_y && tiles_y {
-                src_rect.height() as f32
+                src_rect.height() as f32 * scale.factor()
             } else {
                 dst_rect.height
             };
@@ -359,7 +362,7 @@ pub fn paint_border_image(
                         step_y.min(dst_rect.bottom() - y),
                     );
                     if !piece.is_empty() {
-                        canvas.draw_image_rect(image, Some(&src_rect), &piece.to_skia(), None);
+                        draw_part(canvas, image, Some(&src_rect), piece, None);
                         budget -= 1;
                     }
                     x += step_x;
@@ -367,7 +370,7 @@ pub fn paint_border_image(
                 y += step_y;
             }
         } else {
-            canvas.draw_image_rect(image, Some(&src_rect), &dst_rect.to_skia(), None);
+            draw_part(canvas, image, Some(&src_rect), dst_rect, None);
         }
         painted = true;
     }

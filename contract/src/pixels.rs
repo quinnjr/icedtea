@@ -83,11 +83,8 @@ impl Pixels {
     }
 
     /// Scaled down, if need be, until neither side is longer than `side`
-    /// (aspect kept, no side less than a pixel). `None` if it is not whole.
-    ///
-    /// Each pixel is the average of the area it stands for, so nothing is
-    /// skipped, not even the one-pixel strokes icons are made of, and what is
-    /// transparent lends no colour to what is not.
+    /// (aspect kept, no side less than a pixel), as by [`Pixels::shrunk`].
+    /// `None` if it is not whole.
     #[must_use]
     pub fn fit(self, side: u32) -> Option<Self> {
         if !self.is_whole() {
@@ -101,10 +98,24 @@ impl Pixels {
             let s = (f64::from(s) * f64::from(side) / f64::from(longest)).round();
             (s as u32).clamp(1, side.max(1))
         };
-        let (width, height) = (scaled(self.width), scaled(self.height));
+        self.shrunk(scaled(self.width), scaled(self.height))
+    }
+
+    /// In `width` x `height`, neither of which may be more than it has. `None`
+    /// if one is, or is nothing, or it is not whole.
+    ///
+    /// Each pixel is the average of the area it stands for, so nothing is
+    /// skipped, not even the one-pixel strokes icons are made of, and what is
+    /// transparent lends no colour to what is not.
+    #[must_use]
+    pub fn shrunk(&self, width: u32, height: u32) -> Option<Self> {
+        let is_smaller = (1..=self.width).contains(&width) && (1..=self.height).contains(&height);
+        if !is_smaller || !self.is_whole() {
+            return None;
+        }
         let columns = shares(self.width, width);
         let row_bytes = self.width as usize * 4;
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
         for (top, rows) in shares(self.height, height) {
             // Colours weighted by their alpha, and the alpha.
             let mut sums = vec![[0.0f32; 4]; width as usize];
@@ -214,7 +225,16 @@ mod tests {
         let small = image.clone().fit(20).expect("whole");
         let light: u32 = small.rgba().chunks(4).map(|px| u32::from(px[0])).sum();
         assert!(light.abs_diff(20 * 20 * 64) < 20 * 20, "{light}");
-        assert_eq!(image.clone().fit(64), Some(image), "one that fits stays");
+        assert_eq!(
+            image.clone().fit(64),
+            Some(image.clone()),
+            "one that fits stays"
+        );
+
+        assert!(image.shrunk(64, 65).is_none() && image.shrunk(0, 9).is_none());
+        let small = image.shrunk(16, 64).expect("whole");
+        assert_eq!((small.width(), small.height()), (16, 64));
+        assert!(small.rgba().chunks(4).all(|px| px == [64, 64, 64, 255]));
 
         let edge = (0..16).flat_map(|at| match at % 4 {
             0 => [200, 0, 0, 255],

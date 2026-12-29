@@ -127,6 +127,40 @@ pub fn snapped_geometry(output: Rectangle, zone: SnapZone, gap: i32) -> Rectangl
     }
 }
 
+/// [`snapped_geometry`], where each window begins at a place that is `step` or a multiple of it
+/// from `start`, and so with a whole pixel. Two beside each other are as far apart as ever.
+#[must_use]
+pub fn snapped_on_pixels(
+    output: Rectangle,
+    zone: SnapZone,
+    gap: i32,
+    start: (i32, i32),
+    step: i32,
+) -> Rectangle {
+    use SnapZone::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
+    let mut at = snapped_geometry(output, zone, gap);
+    let past = |half: i32, start: i32| (half + gap - start).rem_euclid(step.max(1));
+    let across = past(output.x + output.width / 2, start.0);
+    let down = past(output.y + output.height / 2, start.1);
+    match zone {
+        Left | TopLeft | BottomLeft => at.width -= across,
+        Right | TopRight | BottomRight => {
+            at.x -= across;
+            at.width += across;
+        }
+        Top | Bottom => {}
+    }
+    match zone {
+        Top | TopLeft | TopRight => at.height -= down,
+        Bottom | BottomLeft | BottomRight => {
+            at.y -= down;
+            at.height += down;
+        }
+        Left | Right => {}
+    }
+    crate::pixels::begun_on_one(at, start, step)
+}
+
 /// The geometry a maximized window occupies: the output rect inset by
 /// `gap` on every side (review finding I5 -- maximize had no geometry
 /// concept at all before).
@@ -188,6 +222,58 @@ mod tests {
         assert_eq!(g.x, 8);
         assert_eq!(g.width, 1000 / 2 - 16);
         assert_eq!(g.height, 800 - 16);
+    }
+
+    /// Two windows meet as far from where the output begins as the step says, and leave as much
+    /// free between them and around as ever.
+    // Mutation checks: count from 0; move only one of the two; leave the outer edges as they are.
+    #[test]
+    fn snapped_windows_meet_on_a_whole_pixel() {
+        use SnapZone::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
+        let start = (3, 5);
+        let output = Rectangle {
+            x: 3,
+            y: 9,
+            width: 1099,
+            height: 583,
+        };
+        for gap in [0, 5, 8] {
+            let at = |zone| snapped_on_pixels(output, zone, gap, start, 4);
+            for (left, right) in [
+                (Left, Right),
+                (TopLeft, TopRight),
+                (BottomLeft, BottomRight),
+            ] {
+                let (left, right) = (at(left), at(right));
+                assert_eq!((right.x - start.0) % 4, 0, "{right:?}");
+                assert_eq!(left.x + left.width + 2 * gap, right.x);
+            }
+            for (top, bottom) in [
+                (Top, Bottom),
+                (TopLeft, BottomLeft),
+                (TopRight, BottomRight),
+            ] {
+                let (top, bottom) = (at(top), at(bottom));
+                assert_eq!((bottom.y - start.1) % 4, 0, "{bottom:?}");
+                assert_eq!(top.y + top.height + 2 * gap, bottom.y);
+            }
+            for zone in [Left, Right, Top, Bottom, TopLeft, BottomLeft, TopRight] {
+                let is = at(zone);
+                assert_eq!(((is.x - start.0) % 4, (is.y - start.1) % 4), (0, 0));
+                let plain = snapped_geometry(output, zone, gap);
+                assert!(is.x >= output.x + gap && is.y >= output.y + gap, "{zone:?}");
+                // Each edge goes by less than a step.
+                assert!(is.width > plain.width - 8 && is.height > plain.height - 8);
+            }
+            for zone in [Right, TopRight, BottomRight] {
+                let (is, plain) = (at(zone), snapped_geometry(output, zone, gap));
+                assert_eq!(is.x + is.width, plain.x + plain.width, "{zone:?}");
+            }
+            for zone in [Left, Top, BottomRight] {
+                let is = snapped_on_pixels(output, zone, gap, start, 1);
+                assert_eq!(is, snapped_geometry(output, zone, gap), "at scale 1");
+            }
+        }
     }
 
     #[test]

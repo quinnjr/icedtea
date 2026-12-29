@@ -34,6 +34,7 @@ use icedtea_contract::{
     NotificationAction, NotificationKey, Urgency,
 };
 use icedtea_ui::icons::Palette;
+use icedtea_ui::scale::Scale;
 use icedtea_ui::widgets::picture::DecodedPicture;
 
 use crate::bus_link::{Bus, BusLink, LinkEvent, Service};
@@ -567,7 +568,7 @@ pub(crate) struct Card {
     /// The output scale `n.icon` was last drawn for, whatever came of it. Until
     /// then `image` is what there was in its stead, or what the card had before
     /// its app updated it.
-    drawn_for: Option<u32>,
+    drawn_for: Option<Scale>,
     /// How often its icon was late, and whether it is not to be asked for again
     /// yet: that is what the pause after each time is for.
     late: usize,
@@ -692,13 +693,13 @@ impl Card {
     }
 
     /// Whether its icon has yet to be drawn for an output of this `scale`.
-    pub(crate) fn wants_icon(&self, scale: u32) -> bool {
+    pub(crate) fn wants_icon(&self, scale: Scale) -> bool {
         self.drawn_for != Some(scale) && !self.resting
     }
 
     /// Its icon, drawn for `scale`. If that failed where it had worked before,
     /// the picture there was stays: the file may be gone by now.
-    pub(crate) fn draw(&mut self, scale: u32, image: Option<DecodedPicture>) {
+    pub(crate) fn draw(&mut self, scale: Scale, image: Option<DecodedPicture>) {
         let first = self.drawn_for.replace(scale).is_none();
         if first || image.is_some() {
             self.image = image;
@@ -714,7 +715,7 @@ impl Card {
     /// again ([`Card::rested`]).
     pub(crate) fn draw_late(
         &mut self,
-        scale: u32,
+        scale: Scale,
         image: Option<DecodedPicture>,
     ) -> Option<Duration> {
         let pause = LATE_PAUSES.get(self.late).copied();

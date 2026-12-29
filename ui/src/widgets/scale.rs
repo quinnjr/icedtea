@@ -366,7 +366,7 @@ impl ScaleC {
                     (right + far, label_y),
                 ),
             };
-            canvas.draw_rect(&line.to_skia(), &crate::paint::fill_paint(color));
+            crate::scale::draw_rect(canvas, &line, &crate::paint::fill_paint(color));
             if width > 0.0 {
                 self.mark_texts[index]
                     .layout(fonts)
@@ -814,7 +814,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             }
         };
         let mut draw = |rect: Rect, colour| {
-            canvas.draw_rect(&rect.to_skia(), &crate::paint::fill_paint(colour));
+            crate::scale::draw_rect(canvas, &rect, &crate::paint::fill_paint(colour));
         };
         let track = TRACK.min(across);
         draw(part(start, start + length, track), faint);

@@ -17,6 +17,7 @@ pub mod input_method;
 pub mod layout;
 pub mod lock;
 pub mod own_size;
+pub mod pixels;
 pub mod render;
 mod repaint;
 mod sleep;

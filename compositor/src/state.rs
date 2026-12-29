@@ -36,6 +36,7 @@ use crate::input;
 use crate::layout::{self, SnapZone};
 use crate::lock::LockKey;
 use crate::own_size::{self, OwnSize, Room, no_larger};
+use crate::pixels::Cell;
 use crate::render::{self, WallpaperState};
 use crate::start_menu::Menu;
 use crate::window::WindowManager;
@@ -88,7 +89,7 @@ pub struct OutputSurface {
     pub told: Rectangle,
     /// `geometry`, `usable` and the gap at the edges as they were when the windows were last
     /// placed by them, see [`State::settle_windows`]. `None` for an output that has no windows yet.
-    pub settled: Option<(Rectangle, Rectangle, i32)>,
+    pub settled: Option<(Rectangle, Rectangle, i32, f64)>,
 }
 
 /// What a window that is maximized or snapped goes back to.
@@ -1505,8 +1506,8 @@ pub struct State {
     preedit_overlay: Option<crate::ime_overlay::PreeditOverlay>,
 }
 
-/// What a cached title raster depends on: the title text, the pixel width
-/// available for it, and the *resolved* foreground color. Anything else
+/// What a cached title raster depends on: the title text, the room there is
+/// for it and the pixels it has there, and the *resolved* foreground color. Anything else
 /// changing -- position, height, workspace -- cannot change the pixels.
 ///
 /// The color rather than a `focused` flag (review finding M3): focus is
@@ -1517,7 +1518,7 @@ pub struct State {
 /// invalidates it even if the reload someday stops destroying every window.
 ///
 /// The app icon is drawn into the same raster, so it is part of the key.
-type TitleRasterKey = (String, crate::icons::Shown, i32, [u8; 4]);
+type TitleRasterKey = (String, crate::icons::Shown, Cell, [u8; 4]);
 
 /// A rasterized title's pixels: `(width, height, premultiplied RGBA)`.
 type TitlePixels = (i32, i32, Vec<u8>);
@@ -1525,7 +1526,7 @@ type TitlePixels = (i32, i32, Vec<u8>);
 /// What a cached button raster depends on: the symbol's icon name, the cell
 /// it was drawn into, and the text color -- see `button_glyph_cache`'s own
 /// doc for why there is no per-window component.
-type ButtonGlyphKey = (&'static str, i32, i32, [u8; 4]);
+type ButtonGlyphKey = (&'static str, Cell, [u8; 4]);
 
 /// One button symbol's memoized raster; the fields are `TitleRasterEntry`'s.
 struct ButtonGlyphEntry {
@@ -1551,11 +1552,30 @@ struct TitleRasterEntry {
 /// Left inset of the title text inside the band, in pixels.
 const TITLE_PAD_X: i32 = 8;
 
-/// The cell of a title bar's buttons that each symbol is rasterized into. All
-/// three rects share one size (`BUTTON_WIDTH x TITLE_BAR_HEIGHT`).
-fn button_cell(bar: Rectangle) -> (i32, i32) {
+/// The cell of a title bar's buttons that each symbol is rasterized into, on an
+/// output of this `scale`. All three rects share one size (`BUTTON_WIDTH x
+/// TITLE_BAR_HEIGHT`).
+fn button_cell(bar: Rectangle, scale: f64) -> Cell {
     let cell = crate::decoration::button_rects(bar)[0];
-    (cell.width.max(1), cell.height.max(1))
+    Cell::new((cell.width, cell.height), TITLE_PAD_X, scale)
+}
+
+/// What of `cache` a button shows: the symbol `name` as it is drawn for `cell`, or for another
+/// scale if that is all there is of the theme's.
+fn button_raster<'a>(
+    cache: &'a HashMap<ButtonGlyphKey, ButtonGlyphEntry>,
+    name: &'static str,
+    cell: Cell,
+    fg: [u8; 4],
+) -> Option<(Cell, &'a ButtonGlyphEntry)> {
+    let exact = cache.get(&(name, cell, fg)).map(|entry| (cell, entry));
+    if exact.is_some_and(|(_, entry)| entry.icon.is_some()) {
+        return exact;
+    }
+    let mut others = cache.iter().filter(|((of, other, color), entry)| {
+        *of == name && *color == fg && other.size == cell.size && entry.icon.is_some()
+    });
+    others.next().map(|(key, entry)| (key.1, entry)).or(exact)
 }
 
 /// The button symbols' icon names, `decoration::button_rects`' own order;
@@ -3607,7 +3627,7 @@ impl State {
     pub fn output_is_gone(&mut self, output: &OutputSurface) {
         let settled = output
             .settled
-            .map(|(geometry, usable, _)| (geometry, usable));
+            .map(|(geometry, usable, ..)| (geometry, usable));
         let (output_box, free) = settled.unwrap_or((output.geometry, output.usable));
         self.gone_outputs.push(Room {
             output: output_box,
@@ -3634,7 +3654,8 @@ impl State {
     /// laid out anew, and what it goes back to follows like any other window.
     fn settle_windows(&mut self) {
         let gap = self.config.appearance.snap_gap;
-        let is_settled = |o: &OutputSurface| o.settled == Some((o.geometry, o.usable, gap));
+        let now = |o: &OutputSurface| Some((o.geometry, o.usable, gap, o.scale));
+        let is_settled = |o: &OutputSurface| o.settled == now(o);
         let all_settled = self.gone_outputs.is_empty() && self.outputs.values().all(is_settled);
         if self.outputs.is_empty() || all_settled {
             return;
@@ -3671,8 +3692,8 @@ impl State {
                 None if !is_maximized => (moved, given(self) != was_given),
                 // Its client may draw it smaller than its zone. That is no reason to ask again.
                 _ if is_settled(output) && moved == below => (below, false),
-                Some(Some(zone)) => is_new(layout::snapped_geometry(output.usable, zone, gap)),
-                _ => is_new(layout::maximized_geometry(output.usable, gap)),
+                Some(Some(zone)) => is_new(self.snapped_on_pixels(output.usable, zone)),
+                _ => is_new(self.maximized_on_pixels(output.usable)),
             };
             // It may be as large as that by its old picture alone.
             let is_told_anew = is_told_anew && self.undrawn.remove(&id).is_some();
@@ -3705,7 +3726,7 @@ impl State {
         self.move_x11_popups(&before);
         self.gone_outputs.clear();
         for output in self.outputs.values_mut() {
-            output.settled = Some((output.geometry, output.usable, gap));
+            output.settled = now(output);
         }
         for id in before.into_keys() {
             self.dismiss_menus_left_behind(id);
@@ -3819,7 +3840,7 @@ impl State {
         let there = self.outputs.iter().map(|(on, output)| {
             let settled = output
                 .settled
-                .map(|(output, free, _)| Room { output, free });
+                .map(|(output, free, ..)| Room { output, free });
             let kind = if settled.is_some() { 0 } else { 2 };
             let all = Room {
                 output: output.geometry,
@@ -3868,6 +3889,7 @@ impl State {
         let own = self.own_sizes.get(&id).copied();
         let mut own = own.unwrap_or_else(|| self.new_own_size(id, frame, was));
         let (on, place) = self.followed(frame, was_on, Some((id, &mut own)))?;
+        let place = self.on_pixels(place);
         own.put((place.x, place.y), self.outputs[&on].geometry);
         self.own_sizes.insert(id, own);
         Some((on, place))
@@ -4338,12 +4360,12 @@ impl State {
         } else {
             [None; 4]
         };
-        let (gw, gh) = button_cell(bar);
+        let cell = button_cell(bar, self.scale_at(bar));
         let button_fg = self.button_fg(id, focused);
         if decorated {
             let title = w.title.clone();
             self.ensure_title_raster(id, title, bar, focused);
-            self.ensure_button_glyphs(gw, gh, button_fg, maximized);
+            self.ensure_button_glyphs(cell, button_fg, maximized);
         }
         let active_button = self.active_button(id);
         // Field-wise borrow so the seam can read the memos' pixels in place:
@@ -4363,9 +4385,8 @@ impl State {
                 entry
                     .pixels
                     .as_ref()
-                    .map(|(width, height, pixels)| crate::wayland::TitleRaster {
-                        width: *width,
-                        height: *height,
+                    .map(|(.., pixels)| crate::wayland::TitleRaster {
+                        cell: entry.key.2,
                         generation: entry.generation,
                         pixels,
                     })
@@ -4375,11 +4396,10 @@ impl State {
                 if !decorated {
                     return None;
                 }
-                let key = (button_icons(maximized)[i], gw, gh, button_fg[i]);
-                let entry = button_glyph_cache.get(&key)?;
+                let name = button_icons(maximized)[i];
+                let (cell, entry) = button_raster(button_glyph_cache, name, cell, button_fg[i])?;
                 Some(crate::wayland::GlyphRaster {
-                    width: gw,
-                    height: gh,
+                    cell,
                     generation: entry.generation,
                     pixels: entry.pixels.as_ref()?,
                 })
@@ -4748,22 +4768,27 @@ impl State {
         } else {
             title
         };
-        let width = (bar.width - 3 * crate::decoration::BUTTON_WIDTH).max(1);
-        let height = bar.height.max(1);
+        let width = bar.width - 3 * crate::decoration::BUTTON_WIDTH;
+        let cell = Cell::new((width, bar.height), TITLE_PAD_X, self.scale_at(bar));
+        let (width, height) = cell.px;
 
         let fg = self.title_fg(focused);
 
         let icon = match self.window_manager.get(id) {
-            Some(w) => self.title_icons.app_icon(id, &w.app_id, fg),
+            Some(w) => self.title_icons.app_icon(id, &w.app_id, cell.icon, fg),
             None => crate::icons::Shown::Missing,
         };
-        let key: TitleRasterKey = (title, icon, width, fg);
-        if self
-            .title_rasters
-            .get(&id)
-            .is_some_and(|entry| entry.key == key)
-        {
-            return;
+        let key: TitleRasterKey = (title, icon, cell, fg);
+        if let Some(entry) = self.title_rasters.get(&id) {
+            // Until the icon is there for another scale it is shown as it was, and not without.
+            let (title, icon, was, color) = &entry.key;
+            let is_awaited = matches!(icon, crate::icons::Shown::Icon(..))
+                && key.1 == crate::icons::Shown::Pending
+                && was.px != cell.px
+                && (title, was.size, *color) == (&key.0, cell.size, fg);
+            if entry.key == key || is_awaited {
+                return;
+            }
         }
 
         self.fonts.get_or_init(|| {
@@ -4781,9 +4806,9 @@ impl State {
         // The text follows the icon at the inset the icon has from the edge,
         // one that is still to come included.
         let pad_x = if key.1 == crate::icons::Shown::Missing {
-            TITLE_PAD_X
+            cell.pad
         } else {
-            TITLE_PAD_X + crate::icons::ICON_PX + TITLE_PAD_X
+            cell.pad + cell.icon + cell.pad
         };
         let text = crate::text::rasterize_title(fonts, swash, &key.0, width, height, pad_x, fg);
         let pixels = match &key.1 {
@@ -4791,8 +4816,8 @@ impl State {
                 // An untitled window still has its icon.
                 let mut band =
                     text.unwrap_or_else(|| vec![0; (width as usize) * (height as usize) * 4]);
-                let y = (height - crate::icons::ICON_PX) / 2;
-                crate::icons::blit(&mut band, (width, height), icon, (TITLE_PAD_X, y));
+                let at = (cell.pad, (height - cell.icon) / 2);
+                crate::icons::blit(&mut band, cell.px, (icon, cell.icon), at);
                 Some(band)
             }
             _ => text,
@@ -4814,26 +4839,31 @@ impl State {
         );
     }
 
-    /// Make sure every symbol of a title bar's buttons has a `width x height`
-    /// raster in its color of `fg` in `button_glyph_cache`, drawing only what
+    /// Make sure every symbol of a title bar's buttons has a raster for `cell`
+    /// in its color of `fg` in `button_glyph_cache`, drawing only what
     /// is not there: the theme's icon centered in the cell, or the font glyph
     /// where the theme has none, or not yet.
-    fn ensure_button_glyphs(&mut self, width: i32, height: i32, fg: [[u8; 4]; 3], maximized: bool) {
+    fn ensure_button_glyphs(&mut self, cell: Cell, fg: [[u8; 4]; 3], maximized: bool) {
+        let (width, height) = cell.px;
         let symbols = button_icons(maximized).into_iter().zip(BUTTON_GLYPHS);
         for ((name, glyph), fg) in symbols.zip(fg) {
-            let key = (name, width, height, fg);
-            let icon = self.title_icons.icon(name, fg);
+            let key = (name, cell, fg);
+            let icon = self.title_icons.icon(name, cell.icon, fg);
             let serial = icon.serial();
             let known = self.button_glyph_cache.get(&key);
             if known.is_some_and(|entry| entry.icon == serial) {
                 continue;
             }
             let pixels = if let crate::icons::Shown::Icon(icon, _) = icon {
-                let mut cell = vec![0; (width as usize) * (height as usize) * 4];
-                let px = crate::icons::ICON_PX;
-                let corner = ((width - px) / 2, (height - px) / 2);
-                crate::icons::blit(&mut cell, (width, height), &icon, corner);
-                Some(cell)
+                let mut pixels = vec![0; (width as usize) * (height as usize) * 4];
+                let corner = ((width - cell.icon) / 2, (height - cell.icon) / 2);
+                crate::icons::blit(&mut pixels, cell.px, (&icon, cell.icon), corner);
+                // Those that were shown until now go once no output is for them.
+                let sizes = self.icon_sizes();
+                self.button_glyph_cache.retain(|(of, other, _), _| {
+                    *of != name || other.icon == cell.icon || sizes.contains(&other.icon)
+                });
+                Some(pixels)
             } else {
                 self.fonts.get_or_init(|| {
                     (
@@ -4857,6 +4887,52 @@ impl State {
             };
             self.button_glyph_cache.insert(key, entry);
         }
+    }
+
+    /// Where the output starts that `usable` is of, and how far apart pixels begin on it.
+    fn pixels_of(&self, usable: Rectangle) -> ((i32, i32), i32) {
+        let on = self.output_for_window(usable);
+        let output = on.and_then(|on| self.outputs.get(&on));
+        let (from, step) = output.map_or((usable, 1), |output| {
+            (output.geometry, crate::pixels::step(output.scale))
+        });
+        ((from.x, from.y), step)
+    }
+
+    /// The part `zone` of `usable`, which is what is free of an output.
+    fn snapped_on_pixels(&self, usable: Rectangle, zone: SnapZone) -> Rectangle {
+        let (start, step) = self.pixels_of(usable);
+        layout::snapped_on_pixels(usable, zone, self.config.appearance.snap_gap, start, step)
+    }
+
+    /// Where a window is that is maximized on an output of which `usable` is free.
+    fn maximized_on_pixels(&self, usable: Rectangle) -> Rectangle {
+        let (start, step) = self.pixels_of(usable);
+        let all = layout::maximized_geometry(usable, self.config.appearance.snap_gap);
+        crate::pixels::begun_on_one(all, start, step)
+    }
+
+    /// The scale of the output that a window at `frame` is drawn for.
+    pub(crate) fn scale_at(&self, frame: Rectangle) -> f64 {
+        let on = self.output_for_window(frame);
+        let output = on.and_then(|on| self.outputs.get(&on));
+        output.map_or(1.0, |output| f64::from(Self::guarded_scale(output.scale)))
+    }
+
+    /// The sizes that the icons of the title bars have on the outputs there are.
+    fn icon_sizes(&self) -> Vec<i32> {
+        let scales = self.outputs.values().map(|output| output.scale);
+        let sizes = scales.map(|scale| f64::from(Self::guarded_scale(scale)));
+        sizes.map(crate::pixels::icon_side).collect()
+    }
+
+    /// `frame`, a few pixels further to the top left if it is not on whole ones of its output there.
+    pub(crate) fn on_pixels(&self, frame: Rectangle) -> Rectangle {
+        let on = self.output_for_window(frame);
+        let Some(output) = on.and_then(|on| self.outputs.get(&on)) else {
+            return frame;
+        };
+        crate::pixels::aligned(frame, output.geometry, output.usable, output.scale)
     }
 
     /// Take in the icons the worker has found since, and draw the title bars
@@ -4891,13 +4967,14 @@ impl State {
         let Some(drawn) = self.title_rasters.get(&id) else {
             return false;
         };
-        let icon = self.title_icons.app_icon(id, &app_id, fg);
-        let (width, height) = button_cell(bar);
+        let was = drawn.key.1.clone();
+        let cell = button_cell(bar, self.scale_at(bar));
+        let icon = self.title_icons.app_icon(id, &app_id, cell.icon, fg);
         let symbols = button_icons(maximized).into_iter().zip(button_fg);
-        drawn.key.1 != icon
+        was != icon
             || symbols.into_iter().any(|(name, fg)| {
-                let icon = self.title_icons.icon(name, fg).serial();
-                let drawn = self.button_glyph_cache.get(&(name, width, height, fg));
+                let icon = self.title_icons.icon(name, cell.icon, fg).serial();
+                let drawn = self.button_glyph_cache.get(&(name, cell, fg));
                 drawn.is_none_or(|drawn| drawn.icon != icon)
             })
     }
@@ -5341,6 +5418,7 @@ impl State {
         };
         let frame_dims = crate::decoration::frame_rect(content, ssd);
         let geometry = self.place_managed_x11(surface, frame_dims.width, frame_dims.height);
+        let geometry = self.on_pixels(geometry);
         tracing::info!(?sid, %app_id, %title, pid, ?geometry, "managed X11 window mapped");
         let previous = self.focused_id();
         let window_id = self
@@ -5694,8 +5772,7 @@ impl State {
         if target {
             self.unfloat(id, None);
             self.window_manager.set_maximized(id, true)?;
-            let gap = self.config.appearance.snap_gap;
-            self.place(id, layout::maximized_geometry(output_geo, gap));
+            self.place(id, self.maximized_on_pixels(output_geo));
         } else {
             self.float(id);
         }
@@ -6521,6 +6598,7 @@ impl State {
         self.arrange_layers();
         self.sync_wallpaper_nodes();
         self.sync_scene();
+        self.title_icons.keep_sizes(&self.icon_sizes());
         let screens = self.screens();
         if self.told_screens != screens {
             self.told_screens = screens;
@@ -8251,13 +8329,12 @@ impl State {
             return None;
         }
         let output_geo = self.usable_geo_for_pointer()?;
-        let gap = self.config.appearance.snap_gap;
         self.let_go_of(id);
         self.unfloat(id, Some(zone));
         if self.window_manager.get(id)?.maximized {
             self.window_manager.set_maximized(id, false);
         }
-        self.place(id, layout::snapped_geometry(output_geo, zone, gap));
+        self.place(id, self.snapped_on_pixels(output_geo, zone));
         self.sync_window_to_scene(id);
         Some(())
     }
@@ -8644,6 +8721,8 @@ impl State {
         self.resize.end();
         let geometry = self.window_manager.get(id)?.geometry;
         if geometry != before {
+            let geometry = self.on_pixels_from(geometry, edges);
+            self.window_manager.set_geometry(id, geometry);
             // Its size is the user's choice now, snapped or not.
             self.floating.remove(&id);
             self.own_sizes.remove(&id);
@@ -8658,6 +8737,23 @@ impl State {
         self.sync_window_to_scene(id);
         self.emit_pending();
         Some(())
+    }
+
+    /// `frame`, as it is when its `edges` were let go of: on whole pixels at the top left, by which
+    /// it may get larger, but does not move by the others.
+    fn on_pixels_from(&self, frame: Rectangle, edges: input::ResizeEdges) -> Rectangle {
+        let at = self.on_pixels(frame);
+        let (left, up) = (frame.x - at.x, frame.y - at.y);
+        let (left, up) = (
+            if edges.left { left } else { 0 },
+            if edges.top { up } else { 0 },
+        );
+        Rectangle {
+            x: frame.x - left,
+            y: frame.y - up,
+            width: frame.width + left,
+            height: frame.height + up,
+        }
     }
 
     /// End a drag or a resize of window `id`, as something else is about to place it.
@@ -8855,6 +8951,10 @@ impl State {
                 let highest = output.map_or(was.y, |it| it.usable.y.min(was.y));
                 frame.y = (was.y + was.height - frame.height).max(highest);
             }
+            let is_over = self.resize.window_id() != Some(window_id);
+            if (edges.left || edges.top) && is_over {
+                frame = self.on_pixels(frame);
+            }
         }
         tracing::debug!(
             ?window_id,
@@ -8893,12 +8993,12 @@ impl State {
         let size = (frame.width, frame.height);
         let (width, height) = no_larger(size, (usable.width, usable.height), min);
         let (x, y) = Self::clamp_top_left(frame.x, frame.y, width, height, usable);
-        let fitting = Rectangle {
+        let fitting = self.on_pixels(Rectangle {
             x,
             y,
             width,
             height,
-        };
+        });
         if fitting != frame {
             self.note_opened_size(id, size, fitting);
             self.window_manager.set_geometry(id, fitting);
@@ -9017,9 +9117,8 @@ impl State {
             return Some(());
         }
         self.drag.motion(pointer, output_geo, threshold);
-        self.snap_preview = self.drag.preview_zone().map(|zone| {
-            layout::snapped_geometry(output_geo, zone, self.config.appearance.snap_gap)
-        });
+        let zone = self.drag.preview_zone();
+        self.snap_preview = zone.map(|zone| self.snapped_on_pixels(output_geo, zone));
         self.sync_snap_preview();
         Some(())
     }
@@ -9050,8 +9149,8 @@ impl State {
             }
             input::DragResult::Moved => {
                 let geo = self.window_manager.get(id)?.geometry;
-                self.window_manager
-                    .set_geometry(id, Rectangle { x, y, ..geo })?;
+                let geo = self.on_pixels(Rectangle { x, y, ..geo });
+                self.window_manager.set_geometry(id, geo)?;
                 self.regain_size(id);
                 self.sync_window_to_scene(id);
             }
@@ -9117,6 +9216,7 @@ impl State {
             width: PLACEHOLDER_SIZE.0,
             height: PLACEHOLDER_SIZE.1,
         };
+        let geometry = self.on_pixels(geometry);
         // `add_window` autofocuses, so this is a focus change like any other
         // (New-1): capture the outgoing focus before it happens.
         let previous = self.focused_id();
@@ -9234,9 +9334,7 @@ impl State {
                 };
                 let frame = match output {
                     Some(output) if requested.fullscreen => output.geometry,
-                    Some(output) if requested.maximized => {
-                        layout::maximized_geometry(output.usable, self.config.appearance.snap_gap)
-                    }
+                    Some(output) if requested.maximized => self.maximized_on_pixels(output.usable),
                     _ => placeholder,
                 };
                 // Without an output `mapped` grants neither.
@@ -11292,6 +11390,9 @@ impl wlr::ToplevelHandler for State {
         // drag handle and window buttons) off the top/edge of the output, the
         // same clamp map-time placement applies (review finding #9).
         let frame = self.clamp_frame_onto_output(crate::decoration::frame_rect(content, ssd));
+        // Always to the top left, so that one that slides by its own count never goes back: a step
+        // of 1 px to the right or down moves none at a scale between two whole ones.
+        let frame = self.on_pixels(frame);
         self.note_client_size(window_id, (frame.width, frame.height), false);
         if self.window_manager.set_geometry(window_id, frame).is_some() {
             self.sync_window_to_scene(window_id);
@@ -11704,13 +11805,30 @@ impl State {
         });
         // Same panic-free spelling as `ensure_title_raster`'s: `get_mut`
         // cannot miss right after `get_or_init`.
-        let Some((fonts, swash)) = self.fonts.get_mut() else {
+        let Some((fonts, _)) = self.fonts.get_mut() else {
             self.hide_preedit_overlay();
             return;
         };
         let measured = crate::ime_overlay::measure_preedit(fonts, text, cursor_end);
-        let at = crate::ime_overlay::layout_overlay(anchor, &measured, output);
-        let Some(px) = Self::rasterize_preedit(fonts, swash, text, &at) else {
+        let mut at = crate::ime_overlay::layout_overlay(anchor, &measured, output);
+        if output.is_some() {
+            let frame = Rectangle {
+                x: at.x,
+                y: at.y,
+                width: at.width,
+                height: at.height,
+            };
+            Rectangle {
+                x: at.x,
+                y: at.y,
+                ..
+            } = self.on_pixels(frame);
+        }
+        let scale = output.map_or(1.0, |output| self.scale_at(output));
+        let Some((fonts, swash)) = self.fonts.get_mut() else {
+            return;
+        };
+        let Some((size, px)) = Self::rasterize_preedit(fonts, swash, text, &at, scale) else {
             self.hide_preedit_overlay();
             return;
         };
@@ -11719,11 +11837,16 @@ impl State {
                 // In place, like the title path: keeps the node's place in
                 // the stacking order instead of re-adding it on top.
                 if rt
-                    .update_buffer(overlay.node, at.width, at.height, &px)
+                    .update_buffer(overlay.node, size.0, size.1, &px)
                     .is_none()
                 {
                     rt.remove_buffer(overlay.node);
-                    self.preedit_overlay = Self::add_overlay_node(rt, &at, &px);
+                    self.preedit_overlay = Self::add_overlay_node(rt, &at, size, &px);
+                } else if rt
+                    .set_buffer_dest_size(overlay.node, at.width, at.height)
+                    .is_none()
+                {
+                    rt.remove_buffer(overlay.node);
                 } else if rt.set_buffer_position(overlay.node, at.x, at.y).is_some() {
                     self.preedit_overlay = Some(crate::ime_overlay::PreeditOverlay {
                         node: overlay.node,
@@ -11734,12 +11857,13 @@ impl State {
                 }
             }
             None => {
-                self.preedit_overlay = Self::add_overlay_node(rt, &at, &px);
+                self.preedit_overlay = Self::add_overlay_node(rt, &at, size, &px);
             }
         }
     }
 
-    /// Rasterize the overlay's pixels for a placed `at`: dark translucent
+    /// Rasterize the overlay's pixels for a placed `at`, as many as an output of
+    /// this `scale` shows, and say how many that are: dark translucent
     /// box, white text, white caret bar at the cursor. `None` when the text
     /// shapes to nothing (whitespace-only preedit, or no font on this
     /// machine with the glyphs) — the caller hides instead of showing an
@@ -11749,14 +11873,17 @@ impl State {
         swash: &mut cosmic_text::SwashCache,
         text: &str,
         at: &crate::ime_overlay::OverlayLayout,
-    ) -> Option<Vec<u8>> {
+        scale: f64,
+    ) -> Option<((i32, i32), Vec<u8>)> {
+        let of = |length: i32| crate::pixels::at_scale(length, scale);
+        let (width, height) = (of(at.width).max(1), of(at.height).max(1));
         let mut px = crate::text::rasterize_title(
             fonts,
             swash,
             text,
-            at.width,
-            at.height,
-            crate::ime_overlay::OVERLAY_PAD_X,
+            width,
+            height,
+            of(crate::ime_overlay::OVERLAY_PAD_X),
             [255, 255, 255, 255],
         )?;
         // Dark translucent backdrop wherever no glyph pixel landed, so the
@@ -11772,20 +11899,20 @@ impl State {
         // Caret bar at the cursor: two pixels wide, inset from the band's
         // top and bottom, clamped into the buffer so a measure/raster
         // disagreement can never panic.
-        let caret_x = (crate::ime_overlay::OVERLAY_PAD_X + at.cursor_x)
+        let caret_x = of(crate::ime_overlay::OVERLAY_PAD_X + at.cursor_x)
             .max(0)
-            .min(at.width.saturating_sub(1));
-        debug_assert!(caret_x >= 0 && caret_x < at.width);
-        for y in 4..at.height.saturating_sub(4).max(5) {
-            for dx in 0..2 {
-                let x = caret_x.saturating_add(dx).min(at.width.saturating_sub(1));
-                debug_assert!(x >= 0 && x < at.width && y >= 0 && y < at.height);
-                let i = ((y * at.width + x) * 4) as usize;
+            .min(width.saturating_sub(1));
+        debug_assert!(caret_x >= 0 && caret_x < width);
+        for y in of(4)..height.saturating_sub(of(4)).max(of(5)) {
+            for dx in 0..of(2) {
+                let x = caret_x.saturating_add(dx).min(width.saturating_sub(1));
+                debug_assert!(x >= 0 && x < width && y >= 0 && y < height);
+                let i = ((y * width + x) * 4) as usize;
                 debug_assert!(i + 4 <= px.len());
                 px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
             }
         }
-        Some(px)
+        Some(((width, height), px))
     }
 
     /// Create the overlay's scene node in the top band and place it. `None`
@@ -11793,10 +11920,12 @@ impl State {
     fn add_overlay_node(
         rt: &wlr::Runtime,
         at: &crate::ime_overlay::OverlayLayout,
+        (width, height): (i32, i32),
         px: &[u8],
     ) -> Option<crate::ime_overlay::PreeditOverlay> {
-        let node = rt.add_buffer_in_band(wlr::Band::Top, at.width, at.height, px)?;
-        if rt.set_buffer_position(node, at.x, at.y).is_none() {
+        let node = rt.add_buffer_in_band(wlr::Band::Top, width, height, px)?;
+        let is_sized = rt.set_buffer_dest_size(node, at.width, at.height).is_some();
+        if !is_sized || rt.set_buffer_position(node, at.x, at.y).is_none() {
             rt.remove_buffer(node);
             return None;
         }
@@ -16471,6 +16600,14 @@ mod tests {
         );
     }
 
+    /// A button of a title bar on an output of scale 1.
+    const BUTTON_CELL: Cell = Cell {
+        size: (40, 28),
+        px: (40, 28),
+        icon: 16,
+        pad: 8,
+    };
+
     const SQUARE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>\
         <path fill='#222222' d='M0 0H16V16H0Z'/></svg>";
 
@@ -16559,6 +16696,77 @@ mod tests {
         );
     }
 
+    /// A window opens below a panel of another program that is no whole number of pixels high.
+    // Mutation check: leave out `on_pixels` in `new_toplevel`.
+    #[test]
+    fn a_window_opens_on_whole_pixels() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.create_output(0, DEFAULT_GEO);
+        let output = state.outputs.get_mut(&0).expect("the output");
+        output.scale = 1.25;
+        output.usable.y += 30;
+        output.usable.height -= 30;
+        let key = crate::wayland::ToplevelKey::for_test(9);
+        state.new_toplevel(key, "plain.app", "t", 1);
+        let id = state.wayland.window_for(key).expect("bound at map");
+        let at = state.window_manager.get(id).expect("a window").geometry;
+        assert!(at.y >= DEFAULT_GEO.y + 30, "below the panel: {at:?}");
+        assert_eq!((at.x - DEFAULT_GEO.x) % 4, 0, "{at:?}");
+        assert_eq!((at.y - DEFAULT_GEO.y) % 4, 0, "{at:?}");
+    }
+
+    /// On an output that gets another scale, a title bar stays as it is until its icons are there
+    /// for that, and does not show others in between. What was drawn for the old one goes.
+    // Mutation checks: leave out `is_awaited`; have `button_raster` go by the exact cell alone;
+    // have `rescaled` stay empty; keep the symbols of the old scale, there or in the icons, or have
+    // `fit_outputs` say nothing of the sizes.
+    #[test]
+    fn a_title_bar_keeps_its_icons_until_those_for_another_scale_are_there() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        state.create_output(0, DEFAULT_GEO);
+        let id = state
+            .window_manager
+            .add_window("plain.app", "MM", 1, DEFAULT_GEO);
+        let bar = crate::decoration::title_bar_rect(DEFAULT_GEO);
+        let fg = [[255; 4]; 3];
+        let draw = |state: &mut State| {
+            let cell = button_cell(bar, state.scale_at(bar));
+            state.ensure_title_raster(id, "MM".into(), bar, true);
+            state.ensure_button_glyphs(cell, fg, false);
+            let close = button_icons(false)[2];
+            let close = button_raster(&state.button_glyph_cache, close, cell, fg[2]);
+            let (close, entry) = close.expect("a symbol");
+            assert!(entry.icon.is_some(), "the theme's");
+            (state.title_rasters[&id].key.2.icon, close.icon)
+        };
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "MM".into(), bar, true);
+            state.ensure_button_glyphs(BUTTON_CELL, fg, false);
+        });
+        assert_eq!(draw(&mut state), (16, 16));
+        for (scale, was, is) in [(1.25, 16, 20), (2.0, 20, 32)] {
+            // The stand-in is there first.
+            state
+                .title_icons
+                .icon(icedtea_icons::desktop::GENERIC_APP_ICON, is, fg[0]);
+            state.title_icons.settle();
+            state.outputs.get_mut(&0).expect("the output").scale = scale;
+            assert_eq!(draw(&mut state), (was, was), "not there yet");
+            state.title_icons.settle();
+            assert!(state.title_bar_is_stale(id));
+            assert_eq!(draw(&mut state), (is, is), "at {scale}");
+            let mut sizes: Vec<_> = state.button_glyph_cache.keys().map(|k| k.1.icon).collect();
+            sizes.dedup();
+            assert_eq!(sizes, [is], "of the symbols that are kept");
+            state.fit_outputs();
+            assert_eq!(state.title_icons.sizes(), [is], "of the icons");
+        }
+    }
+
     /// The buttons show the theme's symbols in the title's text color, once
     /// each; a maximized window's middle button is restore.
     // Mutation check: ignore `maximized` in `button_icons`, or drop the early
@@ -16577,7 +16785,7 @@ mod tests {
             names
         };
         // Until the theme has been read, there are the font's.
-        state.ensure_button_glyphs(40, 28, [fg; 3], false);
+        state.ensure_button_glyphs(BUTTON_CELL, [fg; 3], false);
         assert!(
             state
                 .button_glyph_cache
@@ -16585,7 +16793,7 @@ mod tests {
                 .all(|e| e.pixels.is_some())
         );
         draw_with_icons(&mut state, |state| {
-            state.ensure_button_glyphs(40, 28, [fg; 3], false);
+            state.ensure_button_glyphs(BUTTON_CELL, [fg; 3], false);
         });
         assert_eq!(
             names(&state),
@@ -16595,7 +16803,7 @@ mod tests {
                 "window-minimize-symbolic"
             ]
         );
-        let close = ("window-close-symbolic", 40, 28, fg);
+        let close = ("window-close-symbolic", BUTTON_CELL, fg);
         let first = state.button_glyph_cache[&close].generation;
         let px = state.button_glyph_cache[&close]
             .pixels
@@ -16605,7 +16813,7 @@ mod tests {
         assert_eq!(raster_px(&px, 40, 11, 14)[3], 0);
         assert_eq!(raster_px(&px, 40, 12, 14), fg);
 
-        state.ensure_button_glyphs(40, 28, [fg; 3], true);
+        state.ensure_button_glyphs(BUTTON_CELL, [fg; 3], true);
         assert!(names(&state).contains(&"window-restore-symbolic"));
         assert_eq!(
             state.button_glyph_cache[&close].generation, first,
@@ -16614,9 +16822,9 @@ mod tests {
 
         let dim = [0x20, 0x40, 0x60, 0x80];
         draw_with_icons(&mut state, |state| {
-            state.ensure_button_glyphs(40, 28, [dim; 3], false);
+            state.ensure_button_glyphs(BUTTON_CELL, [dim; 3], false);
         });
-        let px = state.button_glyph_cache[&("window-close-symbolic", 40, 28, dim)]
+        let px = state.button_glyph_cache[&("window-close-symbolic", BUTTON_CELL, dim)]
             .pixels
             .clone()
             .expect("pixels");
@@ -16644,7 +16852,7 @@ mod tests {
             height: 300,
         };
         let bar = crate::decoration::title_bar_rect(geometry);
-        let (width, height) = button_cell(bar);
+        let cell = button_cell(bar, 1.0);
         let windows = &mut state.window_manager;
         let named = windows.add_window("plain.app", "a", 1, geometry);
         let unknown = windows.add_window("no.such.app", "b", 1, geometry);
@@ -16652,7 +16860,7 @@ mod tests {
             let focused = state.window_manager.get(id).expect("a window").focused;
             let fg = state.button_fg(id, focused);
             state.ensure_title_raster(id, "t".into(), bar, focused);
-            state.ensure_button_glyphs(width, height, fg, false);
+            state.ensure_button_glyphs(cell, fg, false);
         };
         let stale = |state: &mut State| [named, unknown].map(|id| state.title_bar_is_stale(id));
         assert_eq!(stale(&mut state), [false; 2], "never drawn");
@@ -16667,7 +16875,7 @@ mod tests {
         draw(&mut state, unknown);
         for focused in [true, false] {
             let fg = state.button_fg(named, focused);
-            state.ensure_button_glyphs(width, height, fg, false);
+            state.ensure_button_glyphs(cell, fg, false);
         }
         assert_eq!(stale(&mut state), [true, false], "and one app's icon");
         draw(&mut state, named);
@@ -16691,7 +16899,7 @@ mod tests {
             )
         }));
         draw_with_icons(&mut state, |state| {
-            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
+            state.ensure_button_glyphs(BUTTON_CELL, [[255; 4]; 3], false);
         });
         assert_eq!(state.button_glyph_cache.len(), 3);
         assert!(
@@ -16757,7 +16965,7 @@ mod tests {
         let bar = crate::decoration::title_bar_rect(geometry);
         draw_with_icons(&mut state, |state| {
             state.ensure_title_raster(id, "title".into(), bar, true);
-            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
+            state.ensure_button_glyphs(BUTTON_CELL, [[255; 4]; 3], false);
         });
         let before = state.title_rasters[&id].pixels.clone();
         let generation = state.title_rasters[&id].generation;
@@ -16795,7 +17003,7 @@ mod tests {
         let _ = state.apply_config(cfg);
         draw_with_icons(&mut state, |state| {
             state.ensure_title_raster(id, "title".into(), bar, true);
-            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
+            state.ensure_button_glyphs(BUTTON_CELL, [[255; 4]; 3], false);
         });
         // The close button is the same icon, in the text's color there too.
         let (w, h, px) = state.title_rasters[&id].pixels.clone().expect("pixels");

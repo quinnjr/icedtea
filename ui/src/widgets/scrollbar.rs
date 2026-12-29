@@ -329,7 +329,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
             a: colour.a * 0.15,
             ..colour
         };
-        canvas.draw_rect(&content.to_skia(), &crate::paint::fill_paint(trough_colour));
+        crate::scale::draw_rect(canvas, &content, &crate::paint::fill_paint(trough_colour));
         let local = Rect::new(0.0, 0.0, content.width, content.height);
         let slider = self.slider_rect(local, self.orientation);
         let slider = Rect::new(
@@ -341,7 +341,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
         if slider.is_empty() {
             return true;
         }
-        canvas.draw_rect(&slider.to_skia(), &crate::paint::fill_paint(colour));
+        crate::scale::draw_rect(canvas, &slider, &crate::paint::fill_paint(colour));
         true
     }
 

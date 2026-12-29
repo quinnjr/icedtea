@@ -10,7 +10,8 @@ use crate::css::registry::Prop;
 use crate::css::value::{ColorValue, Keyword, LengthCtx, Rgba, Shadow, TextDecorationLines, Value};
 use crate::layout::Rect;
 use crate::paint::fill_paint;
-use crate::paint::shadow::blit_blurred;
+use crate::paint::shadow::{blit_blurred, whole_px};
+use crate::scale::{draw_line, in_pixels};
 use crate::text::ShapedText;
 
 /// The rects a `text-decoration-line` set paints, top-first.
@@ -99,7 +100,14 @@ pub fn paint_text(
     );
     let oy = oy + half_leading(text, content.height);
     let color = style.color();
-    let baseline = oy + text.metrics.ascent.max(0.0);
+    let ascent = text.metrics.ascent.max(0.0);
+    let baseline = crate::scale::painting().baseline(oy + ascent);
+    // The rest goes by where the letters are.
+    let oy = if crate::scale::painting().is_one() {
+        oy
+    } else {
+        baseline - ascent
+    };
 
     // `TextDecorationLines` has no `FromValue` impl (only `Keyword`, `Rgba`,
     // `Rc<[Shadow]>` and the other scalar wrappers registered in
@@ -137,20 +145,23 @@ pub fn paint_text(
 }
 
 /// One decoration line, honouring `text-decoration-style`.
-fn paint_decoration(canvas: &mut Canvas<'_>, rect: Rect, color: Rgba, style: Keyword) {
+fn paint_decoration(canvas: &mut Canvas<'_>, mut rect: Rect, color: Rgba, style: Keyword) {
     if rect.is_empty() || color.a <= 0.0 {
         return;
     }
     let mut paint = fill_paint(color);
     paint.set_anti_alias(false);
+    let scale = crate::scale::painting();
+    if scale.as_whole().is_none() {
+        // So that dots and the gaps between them are whole pixels too.
+        rect.height = scale.thickness(rect.height) / scale.factor();
+    }
     match style {
         Keyword::Double => {
             let gap = rect.height * 2.0;
-            canvas.draw_rect(&rect.to_skia(), &paint);
-            canvas.draw_rect(
-                &Rect::new(rect.x, rect.y + gap, rect.width, rect.height).to_skia(),
-                &paint,
-            );
+            draw_line(canvas, &rect, &paint);
+            let second = Rect::new(rect.x, rect.y + gap, rect.width, rect.height);
+            draw_line(canvas, &second, &paint);
         }
         Keyword::Dotted | Keyword::Dashed => {
             let on = if matches!(style, Keyword::Dotted) {
@@ -162,12 +173,12 @@ fn paint_decoration(canvas: &mut Canvas<'_>, rect: Rect, color: Rgba, style: Key
             let mut x = rect.x;
             while x < rect.x + rect.width && step > 0.0 {
                 let w = on.min(rect.x + rect.width - x);
-                canvas.draw_rect(&Rect::new(x, rect.y, w, rect.height).to_skia(), &paint);
+                draw_line(canvas, &Rect::new(x, rect.y, w, rect.height), &paint);
                 x += step;
             }
         }
         // `wavy` is drawn solid in M2 (spec §Section 4).
-        _ => canvas.draw_rect(&rect.to_skia(), &paint),
+        _ => draw_line(canvas, &rect, &paint),
     }
 }
 
@@ -190,26 +201,40 @@ fn paint_text_shadow(
     if color.a <= 0.0 {
         return;
     }
-    let dx = shadow
-        .offset_x
-        .resolve(ctx)
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-    let dy = shadow
-        .offset_y
-        .resolve(ctx)
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
+    let factor = crate::scale::painting().factor();
+    let ctx = &LengthCtx {
+        scale: factor,
+        ..*ctx
+    };
+    let (dx, dy) = (
+        whole_px(&shadow.offset_x, ctx),
+        whole_px(&shadow.offset_y, ctx),
+    );
     let blur = shadow
         .blur
         .resolve(ctx)
         .filter(|v| v.is_finite())
         .unwrap_or(0.0)
         .max(0.0);
-    let (bx, by) = (baseline_origin.0 + dx, baseline_origin.1 + dy);
-
+    // All of it in the pixels of the buffer, but for the text itself, which is shaped for those
+    // of the surface.
+    let (bx, by) = (
+        baseline_origin.0 * factor + dx,
+        baseline_origin.1 * factor + dy,
+    );
+    let draw_at = |canvas: &mut Canvas<'_>, (x, y): (f32, f32)| {
+        if crate::scale::painting().is_one() {
+            canvas.draw_text_blob(blob, x, y, &fill_paint(color));
+            return;
+        }
+        canvas.save();
+        canvas.translate(x, y);
+        canvas.scale(factor, factor);
+        canvas.draw_text_blob(blob, 0.0, 0.0, &fill_paint(color));
+        canvas.restore();
+    };
     if blur <= 0.0 {
-        canvas.draw_text_blob(blob, bx, by, &fill_paint(color));
+        in_pixels(canvas, |canvas, _| draw_at(canvas, (bx, by)));
         return;
     }
     // The run's ink rect, in the caller's coordinates. `blit_blurred` owns
@@ -219,15 +244,17 @@ fn paint_text_shadow(
     // for a gigapixel buffer. Duplicating it here let the two copies drift.
     let ink = Rect::new(
         bx,
-        by - text.metrics.ascent,
-        text.metrics.width,
-        text.metrics.ascent + text.metrics.descent,
+        by - text.metrics.ascent * factor,
+        text.metrics.width * factor,
+        (text.metrics.ascent + text.metrics.descent) * factor,
     );
     // Not cached: the key would have to describe the shaped run, and a
     // `TextBlob` has no content identity to hash. `paint::shadow`'s box
     // shapes do.
-    blit_blurred(canvas, ink, blur, None, |offscreen, offset, _surface| {
-        offscreen.draw_text_blob(blob, bx - offset.0, by - offset.1, &fill_paint(color));
+    in_pixels(canvas, |canvas, _| {
+        blit_blurred(canvas, ink, blur, None, |offscreen, offset, _surface| {
+            draw_at(offscreen, (bx - offset.0, by - offset.1));
+        });
     });
 }
 
@@ -253,6 +280,7 @@ mod tests {
             ex_ratio: 0.5,
             dpi: 96.0,
             percent_basis: None,
+            scale: 1.0,
         }
     }
 

@@ -676,8 +676,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 rect.width,
                 rect.height,
             );
-            canvas.draw_rect(
-                &placed.to_skia(),
+            crate::scale::draw_rect(
+                canvas,
+                &placed,
                 &crate::widgets::edit::selection_paint(style, cx),
             );
         }
@@ -708,7 +709,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 1.0,
                 caret.height,
             );
-            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+            crate::scale::draw_rect(canvas, &placed, &crate::paint::fill_paint(style.color()));
         }
         true
     }

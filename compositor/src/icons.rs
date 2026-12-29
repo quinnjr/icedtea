@@ -24,8 +24,8 @@ use icedtea_contract::WindowId;
 use icedtea_icons::desktop::{AppIcons, Found, GENERIC_APP_ICON};
 use icedtea_icons::{Look, Palette, Picture, Rgba};
 
-/// The size every title-bar icon is drawn at, in px.
-pub const ICON_PX: i32 = 16;
+/// The size of every title-bar icon, in logical pixels.
+pub const ICON_SIZE: i32 = 16;
 
 /// How long the worker takes the application and icon dirs to be unchanged
 /// for: a window that opens sooner after another does not look again.
@@ -34,24 +34,24 @@ const RECHECK: Duration = Duration::from_millis(250);
 /// Where the desktop entries and the icon theme are read from.
 type Source = Arc<dyn Fn() -> AppIcons + Send + Sync>;
 
-/// An `ICON_PX` square of premultiplied RGBA.
+/// A square of premultiplied RGBA.
 type Pixels = Arc<[u8]>;
 
-/// What an icon is asked for by.
+/// What an icon is asked for by, and with how many pixels a side.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Name {
     /// The app a window reports.
-    App(String),
+    App(String, i32),
     /// An icon of the theme.
-    Icon(&'static str),
+    Icon(&'static str, i32),
 }
 
 /// Who asked: a window is told about its own app only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Asker {
     Window(WindowId),
-    /// Every title bar: the button symbols and the generic app icon.
-    All(&'static str),
+    /// Every title bar of an output: the button symbols and the generic app icon.
+    All(&'static str, i32),
 }
 
 enum Request {
@@ -59,6 +59,8 @@ enum Request {
     Watch(Asker, Name),
     /// The window is gone.
     Forget(WindowId),
+    /// The title bars have icons of these sizes only.
+    Keep(Vec<i32>),
     /// Read everything again.
     Reload,
     /// An icon that was asked for is another now.
@@ -125,8 +127,10 @@ pub struct TitleIcons {
     /// Nudged by the worker after its answers.
     wake: Option<UnixStream>,
     slots: HashMap<Name, Slot>,
-    /// The app each window last asked for.
-    windows: HashMap<WindowId, String>,
+    /// The app each window last asked for, and the size.
+    windows: HashMap<WindowId, (String, i32)>,
+    /// Those that have had their icon already, but not yet of that size.
+    rescaled: HashSet<WindowId>,
     waiting: HashSet<Asker>,
     serial: u64,
 }
@@ -140,6 +144,7 @@ impl TitleIcons {
             wake: None,
             slots: HashMap::new(),
             windows: HashMap::new(),
+            rescaled: HashSet::new(),
             waiting: HashSet::new(),
             serial: 0,
         }
@@ -166,6 +171,7 @@ impl TitleIcons {
     /// Forget a window that closed.
     pub fn forget_window(&mut self, window: WindowId) {
         self.waiting.remove(&Asker::Window(window));
+        self.rescaled.remove(&window);
         if let Some(app) = self.windows.remove(&window) {
             self.send(Request::Forget(window));
             self.forget_unused(app);
@@ -173,36 +179,62 @@ impl TitleIcons {
     }
 
     /// Keep only the icons of apps that have a window.
-    fn forget_unused(&mut self, app: String) {
+    fn forget_unused(&mut self, app: (String, i32)) {
         if !self.windows.values().any(|used| *used == app) {
-            self.slots.remove(&Name::App(app));
+            self.slots.remove(&Name::App(app.0, app.1));
         }
     }
 
-    /// The icon of `window`, whose app is `app_id`, with a symbolic one in
-    /// the color `fg`: the generic app icon until it is known. A window's
+    /// Keep what all title bars share only in these sizes: no output has a scale for another.
+    pub fn keep_sizes(&mut self, sizes: &[i32]) {
+        let is_kept = |px: &i32| sizes.contains(px);
+        let had = self.slots.len();
+        self.slots.retain(|name, _| match name {
+            Name::App(..) => true,
+            Name::Icon(_, px) => is_kept(px),
+        });
+        self.waiting.retain(|asker| match asker {
+            Asker::Window(_) => true,
+            Asker::All(_, px) => is_kept(px),
+        });
+        if self.slots.len() != had {
+            self.send(Request::Keep(sizes.to_vec()));
+        }
+    }
+
+    /// The icon of `window`, whose app is `app_id`, with `px` pixels a side and a
+    /// symbolic one in the color `fg`: the generic app icon until it is known, but
+    /// for a window that has it in another size, which is to keep that. A window's
     /// first question always reaches the worker, so an app that was updated
     /// has its new icon when it opens again.
-    pub fn app_icon(&mut self, window: WindowId, app_id: &str, fg: [u8; 4]) -> Shown {
-        let name = Name::App(app_id.to_owned());
+    pub fn app_icon(&mut self, window: WindowId, app_id: &str, px: i32, fg: [u8; 4]) -> Shown {
+        let name = Name::App(app_id.to_owned(), px);
         let asker = Asker::Window(window);
-        let same = self.windows.get(&window).is_some_and(|app| app == app_id);
+        let before = self.windows.get(&window);
+        let same = before.is_some_and(|(app, size)| app == app_id && *size == px);
         if !same && !self.waiting.contains(&asker) {
-            if let Some(before) = self.windows.insert(window, app_id.to_owned()) {
+            let before = self.windows.insert(window, (app_id.to_owned(), px));
+            if let Some(before) = before {
+                let had = self.slots.get(&Name::App(before.0.clone(), before.1));
+                let has_had = had.is_some_and(|slot| matches!(slot.known, Known::Icon(_)));
+                if before.0 == app_id && has_had {
+                    self.rescaled.insert(window);
+                }
                 self.forget_unused(before);
             }
             self.watch(asker, name.clone());
         }
         match self.shown(&name, fg) {
-            Shown::Pending => self.icon(GENERIC_APP_ICON, fg),
+            Shown::Pending if self.rescaled.contains(&window) => Shown::Pending,
+            Shown::Pending => self.icon(GENERIC_APP_ICON, px, fg),
             shown => shown,
         }
     }
 
-    /// The theme's icon `name`, a symbolic one in the color `fg`.
-    pub fn icon(&mut self, name: &'static str, fg: [u8; 4]) -> Shown {
-        let asker = Asker::All(name);
-        let name = Name::Icon(name);
+    /// The theme's icon `name` with `px` pixels a side, a symbolic one in the color `fg`.
+    pub fn icon(&mut self, name: &'static str, px: i32, fg: [u8; 4]) -> Shown {
+        let asker = Asker::All(name, px);
+        let name = Name::Icon(name, px);
         if !self.slots.contains_key(&name) && !self.waiting.contains(&asker) {
             self.watch(asker, name.clone());
         }
@@ -296,11 +328,17 @@ impl TitleIcons {
 
     fn take(&mut self, answer: Answer) {
         self.waiting.remove(&answer.asker);
+        if let Asker::Window(window) = answer.asker {
+            self.rescaled.remove(&window);
+        }
         // Its window may have closed since, or changed its app: it asks again
         // then.
         let used = match &answer.name {
-            Name::App(app) => self.windows.values().any(|used| used == app),
-            Name::Icon(_) => true,
+            Name::App(app, px) => {
+                let mut used = self.windows.values();
+                used.any(|(used, size)| used == app && size == px)
+            }
+            Name::Icon(..) => true,
         };
         let before = self.slots.get(&answer.name).map(|slot| &slot.known);
         // What there was is better than nothing, and the same again is not
@@ -316,6 +354,16 @@ impl TitleIcons {
             };
             self.slots.insert(answer.name, slot);
         }
+    }
+
+    /// The sizes of the icons that are kept.
+    #[cfg(test)]
+    pub fn sizes(&self) -> Vec<i32> {
+        let sizes = self.slots.keys().map(|name| match name {
+            Name::App(_, px) | Name::Icon(_, px) => *px,
+        });
+        let sizes: std::collections::BTreeSet<i32> = sizes.collect();
+        sizes.into_iter().collect()
     }
 
     /// Wait until the worker has nothing left to do, and take in what it says,
@@ -350,11 +398,17 @@ fn work(
         for request in std::iter::once(first).chain(requests.try_iter()) {
             match request {
                 Request::Watch(asker, name) => {
-                    recheck |= matches!(name, Name::App(_));
+                    recheck |= matches!(name, Name::App(..));
                     watched.insert(asker, (name, None));
                 }
                 Request::Forget(window) => {
                     watched.remove(&Asker::Window(window));
+                }
+                Request::Keep(sizes) => {
+                    watched.retain(|asker, _| match asker {
+                        Asker::Window(_) => true,
+                        Asker::All(_, px) => sizes.contains(px),
+                    });
                 }
                 Request::Reload => {
                     if let Some(mut icons) = loaded.take() {
@@ -398,33 +452,39 @@ fn work(
     }
 }
 
-/// `name` as an `ICON_PX` square.
+/// The square for `name`.
 fn find(icons: &mut AppIcons, name: &Name) -> Known {
-    let px = ICON_PX.unsigned_abs();
+    let (Name::App(_, side) | Name::Icon(_, side)) = name;
+    let px = side.unsigned_abs();
     let look = match name {
-        Name::App(app) => match icons.find(app, &[px]) {
+        Name::App(app, _) => match icons.find(app, &[px]) {
             Found::Icon(icon) => icons.theme().look(&icon, px, 1),
             Found::Soon | Found::Late => return Known::Pending,
         },
-        Name::Icon(name) => icons.named(name, px),
+        Name::Icon(name, _) => icons.named(name, px),
     };
     match look {
-        Look::Picture(picture) if picture.side() == ICON_PX => Known::Icon(picture),
+        Look::Picture(picture) if picture.side() == *side => Known::Icon(picture),
         Look::Picture(_) | Look::Soon | Look::Late => Known::Pending,
         Look::Nothing => Known::Missing,
     }
 }
 
-/// Copy the `ICON_PX` square `icon` into the `width x height` buffer `into`
-/// with its corner at `(x, y)`, clipped to the buffer.
-pub fn blit(into: &mut [u8], (width, height): (i32, i32), icon: &[u8], (x, y): (i32, i32)) {
-    for row in 0..ICON_PX {
-        for col in 0..ICON_PX {
+/// Copy the square `icon`, which is `side` pixels wide, into the `width x height`
+/// buffer `into` with its corner at `(x, y)`, clipped to the buffer.
+pub fn blit(
+    into: &mut [u8],
+    (width, height): (i32, i32),
+    (icon, side): (&[u8], i32),
+    (x, y): (i32, i32),
+) {
+    for row in 0..side {
+        for col in 0..side {
             let (tx, ty) = (x + col, y + row);
             if tx < 0 || ty < 0 || tx >= width || ty >= height {
                 continue;
             }
-            let from = ((row * ICON_PX + col) * 4) as usize;
+            let from = ((row * side + col) * 4) as usize;
             let to = ((ty * width + tx) * 4) as usize;
             if let (Some(to), Some(from)) = (into.get_mut(to..to + 4), icon.get(from..from + 4)) {
                 to.copy_from_slice(from);
@@ -443,6 +503,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const FG: [u8; 4] = [255, 255, 0, 255];
+    const PX: i32 = ICON_SIZE;
 
     /// The table's icons, and how many threads but the caller's read them.
     fn table(dir: &std::path::Path) -> (TitleIcons, Arc<AtomicUsize>) {
@@ -465,13 +526,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut icons, loads) = table(dir.path());
         for (window, case) in (1..).zip(cases::CASES) {
-            let shown = icons.app_icon(WindowId(window), case.id, FG);
+            let shown = icons.app_icon(WindowId(window), case.id, PX, FG);
             // The stand-in, once that is known.
-            assert_eq!(shown, icons.icon(GENERIC_APP_ICON, FG));
+            assert_eq!(shown, icons.icon(GENERIC_APP_ICON, PX, FG));
         }
         icons.settle();
         for (window, case) in (1..).zip(cases::CASES) {
-            let Shown::Icon(pixels, _) = icons.app_icon(WindowId(window), case.id, FG) else {
+            let Shown::Icon(pixels, _) = icons.app_icon(WindowId(window), case.id, PX, FG) else {
                 panic!("{}: no icon", case.id);
             };
             cases::check(case, [255, 255, 0], |x, y| {
@@ -499,18 +560,18 @@ mod tests {
             }
             cases::app_icons(&path)
         }));
-        icons.icon(GENERIC_APP_ICON, FG);
+        icons.icon(GENERIC_APP_ICON, PX, FG);
         for n in 0..100 {
-            icons.app_icon(WindowId(7), &format!("app-{n}"), FG);
+            icons.app_icon(WindowId(7), &format!("app-{n}"), PX, FG);
         }
         let out = |icons: &TitleIcons| icons.worker.as_ref().expect("a worker").0.len();
         assert!(out(&icons) <= 2, "{} questions", out(&icons));
         go.store(true, Ordering::SeqCst);
         icons.settle();
-        icons.app_icon(WindowId(7), "named", FG);
+        icons.app_icon(WindowId(7), "named", PX, FG);
         icons.settle();
         assert!(matches!(
-            icons.app_icon(WindowId(7), "named", FG),
+            icons.app_icon(WindowId(7), "named", PX, FG),
             Shown::Icon(..)
         ));
         assert!(icons.waiting.is_empty(), "known, so not asked again");
@@ -528,9 +589,9 @@ mod tests {
     fn a_new_window_brings_an_updated_icon_to_all() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut icons, _) = table(dir.path());
-        icons.app_icon(WindowId(1), "absent", FG);
+        icons.app_icon(WindowId(1), "absent", PX, FG);
         icons.settle();
-        let before = icons.app_icon(WindowId(1), "absent", FG);
+        let before = icons.app_icon(WindowId(1), "absent", PX, FG);
         std::fs::write(
             dir.path().join("absent.desktop"),
             "[Desktop Entry]\nName=Absent\nExec=absent\nIcon=themed\n",
@@ -538,12 +599,12 @@ mod tests {
         .expect("update the entry");
         std::thread::sleep(RECHECK);
         // Another app's window will do.
-        icons.app_icon(WindowId(2), "named", FG);
+        icons.app_icon(WindowId(2), "named", PX, FG);
         icons.settle();
-        let after = icons.app_icon(WindowId(1), "absent", FG);
+        let after = icons.app_icon(WindowId(1), "absent", PX, FG);
         assert_ne!(after, before);
         // And the same app's next window asks even though its icon is known.
-        icons.app_icon(WindowId(3), "absent", FG);
+        icons.app_icon(WindowId(3), "absent", PX, FG);
         assert_eq!(icons.waiting.len(), 1);
     }
 
@@ -554,19 +615,19 @@ mod tests {
     fn a_late_icon_does_not_take_away_the_old_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut icons, _) = table(dir.path());
-        icons.app_icon(WindowId(1), "named", FG);
+        icons.app_icon(WindowId(1), "named", PX, FG);
         icons.settle();
-        let named = icons.app_icon(WindowId(1), "named", FG);
-        let generic = icons.icon(GENERIC_APP_ICON, FG);
+        let named = icons.app_icon(WindowId(1), "named", PX, FG);
+        let generic = icons.icon(GENERIC_APP_ICON, PX, FG);
         assert_ne!(named, generic);
         let late = |icons: &mut TitleIcons, app: &str| {
-            icons.windows.insert(WindowId(1), app.into());
+            icons.windows.insert(WindowId(1), (app.into(), PX));
             icons.take(Answer {
                 asker: Asker::Window(WindowId(1)),
-                name: Name::App(app.into()),
+                name: Name::App(app.into(), PX),
                 known: Known::Pending,
             });
-            icons.app_icon(WindowId(1), app, FG)
+            icons.app_icon(WindowId(1), app, PX, FG)
         };
         assert_eq!(late(&mut icons, "named"), named);
         assert_eq!(late(&mut icons, "slow"), generic);
@@ -581,9 +642,9 @@ mod tests {
         const FAINT: [u8; 4] = [255, 255, 0, 100];
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut icons, _) = table(dir.path());
-        icons.app_icon(WindowId(1), "path-symbolic", FG);
+        icons.app_icon(WindowId(1), "path-symbolic", PX, FG);
         icons.settle();
-        let mut middle = |fg| match icons.app_icon(WindowId(1), "path-symbolic", fg) {
+        let mut middle = |fg| match icons.app_icon(WindowId(1), "path-symbolic", PX, fg) {
             Shown::Icon(pixels, serial) => {
                 let at = (8 * 16 + 8) * 4;
                 (
@@ -600,7 +661,7 @@ mod tests {
         for red in 0..20 {
             assert_eq!(middle([red, 0, 0, 255]).0, [red, 0, 0, 255]);
         }
-        let slot = &icons.slots[&Name::App("path-symbolic".into())];
+        let slot = &icons.slots[&Name::App("path-symbolic".into(), PX)];
         assert_eq!(slot.colored.len(), MAX_COLORS);
     }
 
@@ -613,7 +674,7 @@ mod tests {
         let (mut read, write) = UnixStream::pair().expect("a pipe");
         icons.set_wake(write);
         assert!(!icons.drain());
-        icons.app_icon(WindowId(1), "named", FG);
+        icons.app_icon(WindowId(1), "named", PX, FG);
         read.set_read_timeout(Some(Duration::from_secs(20)))
             .expect("a timeout");
         read.read_exact(&mut [0]).expect("woken");

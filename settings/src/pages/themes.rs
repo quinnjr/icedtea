@@ -230,13 +230,8 @@ fn gtk_picture(colours: Colours) -> View<Msg> {
         fill_paint(Rgba { r, g, b, a: 1.0 })
     };
     let (width, height) = PICTURE;
-    // In px from the top left corner, and the last three in the list.
+    // In px from the top left corner of the frame, and the last three in the list.
     let parts = [
-        ((0.0, 0.0, width as f32, height as f32), text),
-        (
-            (1.0, 1.0, width as f32 - 2.0, height as f32 - 2.0),
-            background,
-        ),
         ((54.0, 6.0, 42.0, 4.0), text),
         ((8.0, 16.0, 84.0, 33.0), view),
         ((8.0, 16.0, 84.0, 11.0), accent),
@@ -245,9 +240,17 @@ fn gtk_picture(colours: Colours) -> View<Msg> {
         ((102.0, 36.0, 40.0, 13.0), accent),
     ];
     w::drawing_area(move |canvas, rect, _cx| {
+        let whole = Rect::new(rect.x, rect.y, width as f32, height as f32);
+        let (edge, fill) = (paint(text), paint(background));
+        icedtea_ui::scale::draw_framed(canvas, &whole, 1.0, &edge, &fill);
         for ((x, y, width, height), colour) in parts {
             let part = Rect::new(rect.x + x, rect.y + y, width, height);
-            canvas.draw_rect(&part.to_skia(), &paint(colour));
+            // The lines of text are as thick as each other.
+            let draw = match height < 5.0 {
+                true => icedtea_ui::scale::draw_line,
+                false => icedtea_ui::scale::draw_rect,
+            };
+            draw(canvas, &part, &paint(colour));
         }
     })
     .content_width(width)
@@ -563,6 +566,13 @@ mod tests {
 
     fn text_of(m: &SettingsModel) -> String {
         find::texts(&view(m)).join("\n")
+    }
+
+    // Mutation check: have the frame among the other parts again.
+    #[test]
+    fn the_picture_of_a_theme_has_an_even_frame() {
+        let picture = super::gtk_picture(super::own_colours(super::ColorScheme::Dark));
+        crate::pages::appearance::tests::has_an_even_frame(&picture, 3.0);
     }
 
     // Mutation checks: be one off in either direction; have one list set what another is for;

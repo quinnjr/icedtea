@@ -33,8 +33,8 @@ pub(super) struct Tip<Msg> {
     /// When to show it; `None` once shown, or when input has put it away.
     due: Option<Duration>,
     open: Option<PopupSurface<Msg>>,
-    /// The size `open` was painted at: it never changes, so once is enough.
-    painted: Option<(u32, u32)>,
+    /// The size and the scale `open` was painted at: nothing else of it changes, so once is enough.
+    painted: Option<((u32, u32), Scale)>,
     /// Whether `open` is in a sheet that is no longer the window's.
     is_old: bool,
 }
@@ -319,17 +319,19 @@ pub(super) fn update<Msg: Clone + 'static>(
         rt.tip.hide();
         return Ok(());
     };
-    if rt.tip.painted == Some(size) {
+    let scale = window.scale_of(SurfaceTarget::Popup(open.key));
+    if rt.tip.painted == Some((size, scale)) {
         return Ok(());
     }
     open.size = size;
+    open.shown.set_scale(scale);
     open.tree().lay_out_all(look, size)?;
     let (key, mut tree) = (open.key, open.tree());
     let painted = window.paint_popup_with(key, |surface| {
         tree.paint(look, &mut rt.images, now, surface, &Damage::All);
     })?;
     if painted {
-        rt.tip.painted = Some(size);
+        rt.tip.painted = Some((size, scale));
     }
     Ok(())
 }
@@ -351,6 +353,7 @@ pub(super) fn update_offscreen<Msg: Clone + 'static>(
         let fits = below + height <= size.1 as f32;
         let y = if fits { below } else { on.y - GAP - height };
         surface.origin = (x.max(0.0), y.max(0.0));
+        surface.shown.set_scale(rt.shown.scale());
         rt.tip.open = Some(surface);
     }
     let (Some(open), Some(canvas)) = (&mut rt.tip.open, canvas) else {

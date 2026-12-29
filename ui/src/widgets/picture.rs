@@ -22,6 +22,7 @@ use crate::css::node::Node;
 use crate::icons::decode::{self, Bounds};
 use crate::icons::{self, Palette};
 use crate::layout::{Allocation, Rect};
+use crate::paint::picture::rgba_info;
 use crate::view::controller::{Controller, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
 use crate::widgets::{ContentFit, PictureSource, WidgetEnum};
@@ -169,20 +170,9 @@ impl DecodedPicture {
     pub(super) fn draw(&self, canvas: &mut Canvas<'_>, rect: Rect) {
         let dest = contain(rect, self.width() as f32, self.height() as f32);
         if !dest.is_empty() {
-            canvas.draw_image_rect(&self.image, None, &dest.to_skia(), Some(&Paint::new()));
+            crate::paint::picture::draw(canvas, &self.image, dest, &Paint::new());
         }
     }
-}
-
-/// Rows of [`Pixels`], as the renderer has it.
-fn rgba_info(width: u32, height: u32) -> Option<skia_rs_safe::codec::ImageInfo> {
-    use skia_rs_safe::core::{AlphaType, ColorType};
-    Some(skia_rs_safe::codec::ImageInfo::new(
-        i32::try_from(width).ok()?,
-        i32::try_from(height).ok()?,
-        ColorType::Rgba8888,
-        AlphaType::Unpremul,
-    ))
 }
 
 /// A `width` x `height` box showing `picture` scaled to fit, aspect kept and
@@ -400,10 +390,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
             return false;
         }
         // One that covers the box is larger than that is.
-        let op = skia_rs_safe::canvas::ClipOp::Intersect;
         canvas.save();
-        crate::paint::geometry::clip_rounded(canvas, alloc.content_box, &[[0.0; 2]; 4], op);
-        canvas.draw_image_rect(image, None, &dest.to_skia(), Some(&Paint::new()));
+        crate::scale::clip_rect(canvas, &alloc.content_box, true);
+        crate::paint::picture::draw(canvas, image, dest, &Paint::new());
         canvas.restore();
         true
     }

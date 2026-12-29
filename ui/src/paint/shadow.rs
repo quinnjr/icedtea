@@ -39,6 +39,18 @@ fn px(length: &crate::css::value::Length, ctx: &LengthCtx, default: f32) -> f32 
         .unwrap_or(default)
 }
 
+/// How far a shadow is from its box, as thick as a border would be: many a theme has one for a
+/// line. In the pixels of `ctx`.
+pub(crate) fn whole_px(length: &crate::css::value::Length, ctx: &LengthCtx) -> f32 {
+    let far = px(length, ctx, 0.0);
+    #[allow(clippy::float_cmp, reason = "1 is nothing to convert")]
+    if ctx.scale == 1.0 || far == 0.0 {
+        return far;
+    }
+    let near = 1.0 / 128.0;
+    (far.abs() + near).floor().max(1.0).copysign(far)
+}
+
 /// Paint every shadow in `shadows` whose `inset` flag equals `inset`.
 ///
 /// Outset shadows paint behind the box (the caller draws them first), inset
@@ -67,10 +79,10 @@ pub fn paint_box_shadows(
         if color.a <= 0.0 {
             continue;
         }
-        let dx = px(&shadow.offset_x, ctx, 0.0);
-        let dy = px(&shadow.offset_y, ctx, 0.0);
+        let dx = whole_px(&shadow.offset_x, ctx);
+        let dy = whole_px(&shadow.offset_y, ctx);
         let blur = px(&shadow.blur, ctx, 0.0).max(0.0);
-        let spread = px(&shadow.spread, ctx, 0.0);
+        let spread = whole_px(&shadow.spread, ctx);
         if inset {
             paint_inset(canvas, alloc, radii, color, dx, dy, blur, spread);
         } else {
@@ -92,10 +104,10 @@ pub fn outset_shadow_ink_rect(border_box: Rect, shadows: &[Shadow], ctx: &Length
         if shadow.inset {
             continue;
         }
-        let dx = px(&shadow.offset_x, ctx, 0.0);
-        let dy = px(&shadow.offset_y, ctx, 0.0);
+        let dx = whole_px(&shadow.offset_x, ctx);
+        let dy = whole_px(&shadow.offset_y, ctx);
         let blur = px(&shadow.blur, ctx, 0.0).max(0.0);
-        let spread = px(&shadow.spread, ctx, 0.0);
+        let spread = whole_px(&shadow.spread, ctx);
         // The blur's reach, capped exactly as `blit_blurred` caps it, so the
         // ink rect matches what actually gets painted.
         let reach = blur_reach(sigma_within_pad(sigma_for_blur_radius(blur), MAX_BLUR_PAD));
@@ -607,6 +619,7 @@ mod tests {
             ex_ratio: 0.5,
             dpi: 96.0,
             percent_basis: None,
+            scale: 1.0,
         }
     }
 

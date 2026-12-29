@@ -14,16 +14,19 @@ use icedtea_harness::{
 };
 use support::{pixel_at, probe_points_sized, spawn_gallery_painting, wait_for_gallery};
 
-/// Until two in a row are the same, and what moved by itself had the time to end.
+/// Once it has been the same for a while: on a busy machine the app may take longer to heed the
+/// pointer than there is between two pictures.
 fn settled(screencopy: &mut ScreencopyClient) -> CapturedFrame {
     let started = Instant::now();
-    let mut last = screencopy.capture();
+    let (mut last, mut since) = (screencopy.capture(), started);
     loop {
         std::thread::sleep(Duration::from_millis(120));
         let next = screencopy.capture();
-        let is_same = next.bytes == last.bytes;
-        let waited = started.elapsed();
-        if is_same && waited >= Duration::from_millis(400) || waited > Duration::from_secs(20) {
+        if next.bytes != last.bytes {
+            since = Instant::now();
+        }
+        let has_rested = since.elapsed() >= Duration::from_millis(700);
+        if has_rested || started.elapsed() > Duration::from_secs(20) {
             return next;
         }
         last = next;

@@ -4119,6 +4119,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// Each row holds what is in it, in any window: with too little room it would be in the middle
+    /// of that, and further to the left than the other rows.
+    // Mutation check: have a text field be 200 px at least, without its padding.
+    #[test]
+    fn a_row_begins_where_the_others_do() {
+        for page in PageId::ALL {
+            // Narrower than is asked for, too: on a small screen it gets no more.
+            for width in (480..960).step_by(30) {
+                let (mut m, _dir, _workers) = model();
+                m.page = page;
+                m.is_narrow = width < super::WIDE_PX;
+                let picture = "/a/folder/with a name/that is not short/picture.png";
+                m.model.working.appearance.wallpaper = Some(picture.to_string());
+                edit_display(&mut m);
+                let probe = probe_in(m, (width, super::MIN_SIZE.1));
+                let nodes = probe.root().descendants();
+                let mut rows = 0;
+                for row in
+                    nodes.filter(|node| node.classes().iter().any(|it| it.as_str() == "setting"))
+                {
+                    let Some(at) = probe
+                        .allocation(&row)
+                        .filter(|at| at.border_box.width > 0.5)
+                    else {
+                        continue;
+                    };
+                    rows += 1;
+                    for part in row.children() {
+                        let is = probe.allocation(&part).expect("laid out").border_box;
+                        let all = at.border_box;
+                        assert!(
+                            is.x >= all.x - 0.5 && is.right() <= all.right() + 0.5,
+                            "{page:?} in {width}: {is:?} in {all:?}, {:?}",
+                            part.id()
+                        );
+                    }
+                }
+                assert!(rows > 0 || page == PageId::Keybindings, "{page:?} has none");
+            }
+        }
+    }
+
     /// In the smallest window the bar is there with all of its buttons, and what of a page has no
     /// room above it scrolls.
     // Mutation checks: have the pages be as high as they would; keep the text of the bar from

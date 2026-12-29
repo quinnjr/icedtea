@@ -91,15 +91,18 @@ pub fn paint_focus_ring(
         a: 0.7,
         ..selection
     };
-    paint_outline(
-        canvas,
-        &alloc,
-        2.0,
-        -2.0,
-        color,
-        Keyword::Solid,
-        &[[0.0; 2]; 4],
-    );
+    crate::scale::in_pixels(canvas, |canvas, scale| {
+        let thick = scale.thickness(2.0);
+        paint_outline(
+            canvas,
+            &scale.allocation(&alloc),
+            thick,
+            -thick,
+            color,
+            Keyword::Solid,
+            &[[0.0; 2]; 4],
+        );
+    });
 }
 
 /// Paint one outline around `alloc`.

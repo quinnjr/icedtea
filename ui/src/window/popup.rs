@@ -223,6 +223,8 @@ pub(crate) struct PopupWindow {
     /// Duplicated out of `surface` so that the many `find(|p| p.key == key)`
     /// lookups do not have to pattern-match a role they already know.
     pub(crate) key: PopupKey,
+    /// Before the surface, as it goes before that.
+    pub(crate) scaling: super::scaling::Scaling,
     pub(crate) surface: crate::window::Surface,
     pub(crate) root: Node,
     pub(crate) layout: crate::layout::LayoutTree,

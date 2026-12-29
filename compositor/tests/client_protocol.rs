@@ -5001,10 +5001,13 @@ fn the_way_out_of_the_session_is_recorded_but_not_barred() {
     let mut settings =
         ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
     assert!(settings.wait_until(|c| c.has_input_serial()));
-    let press = |vk: &mut VirtualKeyboardClient| {
+    let hold = |vk: &mut VirtualKeyboardClient| {
         vk.key_down(KEY_LEFTMETA);
         vk.key_down(KEY_LEFTSHIFT);
         vk.key_press(KEY_Q);
+    };
+    let press = |vk: &mut VirtualKeyboardClient| {
+        hold(vk);
         vk.key_up(KEY_LEFTSHIFT);
         vk.key_up(KEY_LEFTMETA);
     };
@@ -5025,7 +5028,8 @@ fn the_way_out_of_the_session_is_recorded_but_not_barred() {
     let is_up = || std::os::unix::net::UnixStream::connect(comp.socket_path()).is_ok();
     settings.destroy();
     settings.inhibit();
-    press(&mut vk);
+    // The session ends with that, and there is nobody to tell of a release.
+    hold(&mut vk);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while is_up() {
         assert!(std::time::Instant::now() < deadline, "the session goes on");

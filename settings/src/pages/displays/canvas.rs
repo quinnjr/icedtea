@@ -21,8 +21,7 @@ use icedtea_ui::paint::{PaintCx, fill_paint};
 use icedtea_ui::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
 use icedtea_ui::view::View as UiView;
 use icedtea_ui::view::builders::{DrawingAreaExt, drawing_area, frame};
-use skia_rs_safe::canvas::{Canvas, ClipOp};
-use skia_rs_safe::paint::Style;
+use skia_rs_safe::canvas::Canvas;
 
 use crate::app::{Msg, SettingsModel};
 use crate::outputs::HeadEdit;
@@ -233,9 +232,9 @@ pub fn draw(
     move |canvas, rect, cx| {
         // One that is dragged may reach out of the canvas.
         let save = canvas.save();
-        canvas.clip_rect(&rect.to_skia(), ClipOp::Intersect, true);
+        icedtea_ui::scale::clip_rect(canvas, &rect, true);
         // Neutral background across the whole content box.
-        canvas.draw_rect(&rect.to_skia(), &fill_paint(colour(cx, CANVAS_BG)));
+        icedtea_ui::scale::draw_rect(canvas, &rect, &fill_paint(colour(cx, CANVAS_BG)));
 
         let sc = scene(&snap, f64::from(rect.width), f64::from(rect.height));
         for i in displays_canvas::stacked(&snap.enabled, snap.selected) {
@@ -248,7 +247,7 @@ pub fn draw(
             );
             // Body.
             let body = if tile.enabled { TILE_ON } else { TILE_OFF };
-            canvas.draw_rect(&r.to_skia(), &fill_paint(colour(cx, body)));
+            icedtea_ui::scale::draw_rect(canvas, &r, &fill_paint(colour(cx, body)));
             // Border.
             let (edge, width) = if tile.selected {
                 (BORDER_SELECTED, BORDER_SELECTED_PX)
@@ -257,10 +256,7 @@ pub fn draw(
             } else {
                 (BORDER_OFF, BORDER_PLAIN_PX)
             };
-            let mut stroke = fill_paint(colour(cx, edge));
-            stroke.set_style(Style::Stroke);
-            stroke.set_stroke_width(width);
-            canvas.draw_rect(&r.to_skia(), &stroke);
+            icedtea_ui::scale::stroke_rect(canvas, &r, width, fill_paint(colour(cx, edge)));
             // Labels.
             let ink = colour(cx, if tile.enabled { TEXT_ON } else { TEXT_OFF });
             let x = f64::from(rect.x) + tile.rect.x + LABEL_X;

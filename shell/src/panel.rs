@@ -2165,7 +2165,7 @@ pub fn frame_hook(
             last_height = height;
             w.request_layer_size((w.size().0, height.unsigned_abs()), height);
         }
-        if is_another(&mut last_bar, (w.size(), w.scale())) {
+        if is_another(&mut last_bar, (w.size(), w.exact_scale())) {
             let _ = width_tx.send(Msg::BarChanged);
         }
         if width != last_width {

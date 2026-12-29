@@ -113,6 +113,9 @@ pub struct LengthCtx {
     pub dpi: f32,
     /// `None` == percentages are invalid in this position.
     pub percent_basis: Option<f32>,
+    /// How many of the pixels that are wanted there are to a CSS pixel: 1, but for what is
+    /// painted in those of the buffer ([`crate::scale`]). A basis is in those already.
+    pub scale: f32,
 }
 
 impl Default for LengthCtx {
@@ -123,6 +126,7 @@ impl Default for LengthCtx {
             ex_ratio: 0.5,
             dpi: 96.0,
             percent_basis: None,
+            scale: 1.0,
         }
     }
 }
@@ -197,7 +201,7 @@ impl Length {
     #[must_use]
     pub fn resolve(&self, ctx: &LengthCtx) -> Option<f32> {
         let px = match self {
-            Length::Abs { value, unit } => unit.to_px(*value, ctx),
+            Length::Abs { value, unit } => unit.to_px(*value, ctx) * ctx.scale,
             Length::Percent(fraction) => fraction * ctx.percent_basis?,
             Length::Calc(node) => node.resolve_length(ctx)?,
             Length::Auto => return None,

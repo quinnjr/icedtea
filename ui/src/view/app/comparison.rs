@@ -3,6 +3,9 @@
 //! [`Painting::Check`] says so after each step of an app that has a bit of everything, and to
 //! which random things happen. Each seed is printed, and so are its steps; `ICEDTEA_SEED=n` has it
 //! do more of one seed, and `n-m` of all from the one to the other.
+//!
+//! Known: with 400 steps, the seeds 17 (at 1.75), 18 (at 1.25) and 42 differ by at most 2 of 255 in one or two
+//! pixels, and there is no tolerance for that on purpose.
 
 use super::*;
 use crate::layout::Align;
@@ -66,6 +69,8 @@ const EXTRA: &str = "\
 .row:nth-child(3n + 1) label { letter-spacing: 1px; }
 .row:last-child { border-bottom: 2px solid #f80; }
 .row:last-child label { color: #a40; }
+.edge { border: 1px solid #08c; min-height: 40px; }
+.edge .row { margin: 0; border: none; border-radius: 0; }
 box:empty { min-height: 9px; background-color: #fc0; }
 picture { min-width: 60px; min-height: 50px; }
 .toolbar.osd.bottom { border-radius: 9px; background-color: #446; color: #fff; }
@@ -88,6 +93,16 @@ const CLASSES: [&str; 12] = [
 ];
 
 const SIZE: (u32, u32) = (420, 360);
+
+/// Those that an output has, in 120ths, and one that is none of them.
+const SCALES: [Scale; 6] = [
+    Scale::ONE,
+    Scale::from_120ths(150),
+    Scale::from_120ths(180),
+    Scale::from_120ths(210),
+    Scale::from_120ths(240),
+    Scale::from_120ths(137),
+];
 
 /// A small random generator: the same numbers for the same seed, on any system.
 struct Random(u64);
@@ -180,10 +195,14 @@ fn view(model: &Model) -> View<Msg> {
     });
     let card = ["in a card", "and more"].map(|it| label(it).class("inner"));
     let card = button_from(box_(Orientation::Vertical, card));
+    // Nothing is between the rows and the borders around them.
+    let rows_at_edge = ["up to", "the edge"].map(|it| button(it).class("row"));
+    let at_edge = scrolled_window(box_(Orientation::Vertical, rows_at_edge)).class("edge");
     let side = box_(
         Orientation::Vertical,
         [
             card.class("card"),
+            box_(Orientation::Vertical, [at_edge]).class("edge"),
             label(&words(model.text)),
             with(0, button("a button").on_click(Msg::Progress(3))),
             with(
@@ -532,7 +551,7 @@ fn happen(random: &mut Random, steps: &mut Vec<ScriptStep<Msg>>, at: &mut (f64, 
             let side =
                 |side: u32, random: &mut Random| side / 2 + random.below(side as usize) as u32;
             let size = (side(SIZE.0, random), side(SIZE.1, random));
-            steps.push(ScriptStep::Output(size, 1 + random.below(2) as u32));
+            steps.push(ScriptStep::Output(size, random.one_of(&SCALES)));
         }
         21 | 22 => {
             // Something is dragged, or the text of an entry is.
@@ -585,6 +604,9 @@ fn run(seed: u64, count: usize, painting: Painting, captures: bool, rest: usize)
             target: SurfaceTarget::Window,
         }),
     ];
+    // Each seed has one that it is at for longer.
+    let scale = SCALES[usize::try_from(seed).unwrap_or(0) % SCALES.len()];
+    steps.push(ScriptStep::Output(SIZE, scale));
     let mut at = (5.0, 5.0);
     let mut was_calm = false;
     while steps.len() < count {
@@ -1013,6 +1035,16 @@ fn a_list((): &()) -> View<()> {
 /// What `view` shows after each of `steps` is the same as if it were made from nothing. Gives how
 /// much of the surface was painted for all but the first of them, in percent of what that takes.
 fn painted(css: &str, view: fn(&()) -> View<()>, steps: &[Step]) -> usize {
+    let mut painted = SCALES.map(|scale| painted_at(scale, css, view, steps));
+    let at_one = painted[0];
+    // The same parts, but for what there is to round.
+    painted.sort_unstable();
+    let (least, most) = (painted[0], painted[SCALES.len() - 1]);
+    assert!(most <= least * 103 / 100 + 3, "{painted:?} with {css}");
+    at_one
+}
+
+fn painted_at(scale: Scale, css: &str, view: fn(&()) -> View<()>, steps: &[Step]) -> usize {
     let css = format!(
         "window {{ background-color: #fff; }}
          .page {{ min-width: {}px; min-height: {}px; }}
@@ -1040,15 +1072,21 @@ fn painted(css: &str, view: fn(&()) -> View<()>, steps: &[Step]) -> usize {
             one
         });
         let before = frame::PIXELS.get();
+        let steps = std::iter::once(ScriptStep::Output(SCENE, scale)).chain(steps);
         let shown = app.run_offscreen(SCENE, Rc::new(ManualClock::new()), steps.collect());
         let shown = shown.expect("the offscreen loop runs").frames;
         (shown, frame::PIXELS.get() - before)
     };
     let ((is, some), (want, _)) = (run(Painting::Changes), run(Painting::All));
     for (index, (is, want)) in is.iter().zip(&want).enumerate() {
-        assert!(is == want, "after {:?} with {css}", &steps[..=index]);
+        assert!(
+            is == want,
+            "after {:?} at {scale:?} with {css}",
+            &steps[..=index]
+        );
     }
-    some * 100 / (SCENE.0 as usize * SCENE.1 as usize)
+    let all = scale.buffer_size(SCENE);
+    some * 100 / (all.0 as usize * all.1 as usize)
 }
 
 #[derive(Clone, Copy, Debug)]

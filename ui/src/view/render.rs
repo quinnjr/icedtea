@@ -726,7 +726,7 @@ pub fn paint_tree(
     )
 }
 
-/// [`paint_tree`] where `canvas` is clipped to `part`: a node that draws nothing there is passed
+/// [`paint_tree`] where `canvas` is clipped to `part`, in pixels of the buffer: a node that draws nothing there is passed
 /// over.
 #[allow(
     clippy::too_many_arguments,
@@ -804,7 +804,7 @@ fn paint_one(
     // outside it, and painting a row only to clip it all away costs the same
     // as showing it.
     visible: Option<crate::layout::Rect>,
-    // What of the surface is painted, if not all.
+    // What of the buffer is painted, if not all.
     part: Option<crate::layout::Rect>,
 ) {
     if depth > MAX_TREE_DEPTH {
@@ -859,6 +859,7 @@ fn paint_one(
             &alloc,
             content,
             &cx.base_length_ctx(),
+            crate::scale::painting(),
         )
         .intersects(&part)
     });
@@ -893,11 +894,7 @@ fn paint_one(
             };
             if let Some(clip) = clip {
                 canvas.save();
-                canvas.clip_rect(
-                    &clip.to_skia(),
-                    skia_rs_safe::canvas::ClipOp::Intersect,
-                    false,
-                );
+                crate::scale::clip_rect(canvas, &clip, false);
             }
             paint_one(
                 canvas,
@@ -920,7 +917,7 @@ fn paint_one(
         }
     };
     if is_apart {
-        contents(canvas, cx);
+        crate::scale::with_inside(&alloc, || contents(canvas, cx));
         return;
     }
     paint_node_with_children(canvas, node, style, &alloc, Some(&overrides), cx, contents);
@@ -937,26 +934,38 @@ pub(crate) fn has_effect(style: &ComputedStyle) -> bool {
 
 /// Where a node of this style draws, without what is in it: its box, its shadows and outline, and
 /// the `content` that is drawn by itself. Text and icons can be some more px out.
+///
+/// All of that is as it was laid out, and what comes back in the pixels of a buffer of `scale`:
+/// how far a shadow is seen is not the same for each.
 pub(crate) fn drawn(
     style: &ComputedStyle,
     alloc: &Allocation,
     content: crate::layout::Rect,
     lengths: &crate::css::value::LengthCtx,
+    scale: crate::scale::Scale,
 ) -> crate::layout::Rect {
     use crate::css::registry::Prop;
     use crate::css::value::Shadow;
     use crate::paint::shadow::outset_shadow_ink_rect;
+    let lengths = &crate::css::value::LengthCtx {
+        scale: scale.factor(),
+        ..*lengths
+    };
+    let (alloc, content) = (scale.allocation(alloc), scale.rect(content));
+    let margin = CULL_MARGIN * scale.factor();
     let shadows = style.box_shadows();
     let ink = outset_shadow_ink_rect(alloc.border_box, &shadows, lengths);
-    let outline: f32 = style.get::<f32>(Prop::OutlineWidth) + style.get::<f32>(Prop::OutlineOffset);
-    let boxes = alloc.border_box.outset([CULL_MARGIN.max(outline + 1.0); 4]);
+    let outline: f32 = style.get(Prop::OutlineWidth);
+    let outline =
+        scale.thickness(outline) + scale.outline_offset(style.get(Prop::OutlineOffset), outline);
+    let boxes = alloc.border_box.outset([margin.max(outline + 1.0); 4]);
     let ink = ink.outset([1.0; 4]).united(&boxes);
     let mut content = content;
     for of_text in [Prop::TextShadow, Prop::GtkIconShadow] {
         let shadows: Rc<[Shadow]> = style.get(of_text);
         content = content.united(&outset_shadow_ink_rect(content, &shadows, lengths));
     }
-    ink.united(&content.outset([CULL_MARGIN; 4]))
+    ink.united(&content.outset([margin; 4]))
 }
 
 #[cfg(test)]

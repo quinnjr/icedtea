@@ -128,6 +128,7 @@ use icedtea_contract::{
 use icedtea_ui::icons::Palette;
 use icedtea_ui::icons::helper::Helper;
 use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::scale::Scale;
 use icedtea_ui::text::{
     Ellipsize, MarkupRuns, MarkupSpan, WrapMode, decode_entity, markup_attributes, read_tag,
 };
@@ -228,6 +229,9 @@ pub fn timeout_for(urgency: Urgency) -> Option<Duration> {
     }
 }
 
+/// Icons are drawn for no larger one than that.
+const MOST: Scale = Scale::from_120ths(120 * MAX_SCALE);
+
 /// What the forwarder, the timers and the widgets tell the stack.
 ///
 /// Whatever is about a notification has its key: a click may come in after
@@ -290,7 +294,7 @@ pub enum NotifMsg {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Laid {
     /// The scale of the output the surface is on.
-    pub scale: i32,
+    pub scale: Scale,
     /// The surface's height, which is the compositor's to say.
     pub room: f32,
     /// The height of each card on screen, by its id.
@@ -327,7 +331,7 @@ pub struct NotifView {
     next_generation: u64,
     daemon: Daemon,
     /// The scale of the output the surface is on.
-    scale: u32,
+    scale: Scale,
     /// The surface's height.
     room: f32,
     /// How tall each card on the stack was when it was last on screen, by its
@@ -335,7 +339,7 @@ pub struct NotifView {
     heights: BTreeMap<u32, f32>,
     icons: Option<WantIcons>,
     /// The icons last asked for that have not come, by card and scale.
-    wanted: Vec<(NotificationKey, u32)>,
+    wanted: Vec<(NotificationKey, Scale)>,
     /// Where the model goes when this surface ends ([`Kept`]).
     kept: Option<Kept>,
     /// How long a card's popup stays up, by urgency ([`timeout_for`]).
@@ -353,7 +357,7 @@ impl NotifView {
             cmds,
             next_generation: 0,
             daemon: Daemon::Unread,
-            scale: 1,
+            scale: Scale::ONE,
             room: SURFACE_SIZE.1 as f32,
             heights: BTreeMap::new(),
             icons: None,
@@ -419,7 +423,7 @@ impl NotifView {
     /// Take in how the cards came out. What is known of one that waits is
     /// kept, or it would be tried again with every frame.
     fn laid(&mut self, laid: Laid) {
-        self.scale = u32::try_from(laid.scale).unwrap_or(1).clamp(1, MAX_SCALE);
+        self.scale = laid.scale.clamp(Scale::ONE, MOST);
         self.room = laid.room;
         self.heights
             .retain(|id, _| self.stack.card(*id).is_some_and(Card::is_up));
@@ -1123,7 +1127,7 @@ pub fn frame_hook(mut on_laid: impl FnMut(Laid) + 'static) -> impl FnMut(&Window
             return;
         };
         let laid = Laid {
-            scale: w.surface().scale(),
+            scale: w.exact_scale(),
             room: w.size().1 as f32,
             cards: ids
                 .into_iter()
@@ -1800,7 +1804,7 @@ mod tests {
         let key = n.key;
         let (mut m, mock) = view_with(vec![n]);
         let _ = feed(&mut m, &mock, NotifUpdate::Added(key));
-        m.stack.card_mut(1).expect("up").draw(1, image);
+        m.stack.card_mut(1).expect("up").draw(Scale::ONE, image);
         let (sheet, asked) = (sheet_of(), std::cell::Cell::new(0));
         let frames = App::new(m, update, |m| {
             card_icon(
@@ -1891,6 +1895,7 @@ mod tests {
     /// A frame in a surface `room` px high with `cards` on it.
     fn laid(scale: i32, room: f32, cards: &[(u32, f32)]) -> NotifMsg {
         let cards = cards.to_vec();
+        let scale = Scale::whole(scale);
         NotifMsg::Laid(Laid { scale, room, cards })
     }
 
@@ -2122,7 +2127,7 @@ mod tests {
         let asked = Asked::default();
         let log = Rc::clone(&asked);
         let m = m.with_icons(Rc::new(move |jobs| {
-            let jobs = jobs.iter().map(|job| (job.key.id, job.scale));
+            let jobs = jobs.iter().map(|job| (job.key.id, job.scale.ceil()));
             log.borrow_mut().push(jobs.collect());
         }));
         (m, asked)
@@ -2144,7 +2149,7 @@ mod tests {
         let image = image.and_then(|image| DecodedPicture::from_pixels(image, width));
         LoadedIcon {
             key,
-            scale,
+            scale: Scale::from_120ths(120 * scale),
             image,
             late,
         }
@@ -4686,10 +4691,15 @@ mod tests {
             let (job, _) = (which < self.drawing.len()).then(|| self.drawing.remove(which))?;
             if late {
                 self.late.push(job.key);
-                return Some(icon(job.key, job.scale, 0, true));
+                return Some(icon(job.key, job.scale.ceil(), 0, true));
             }
             self.drawn.push(job.key);
-            Some(icon(job.key, job.scale, self.drawn.len() as u32, false))
+            Some(icon(
+                job.key,
+                job.scale.ceil(),
+                self.drawn.len() as u32,
+                false,
+            ))
         }
     }
 
