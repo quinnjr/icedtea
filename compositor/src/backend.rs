@@ -8,6 +8,7 @@
 
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 /// Which backend the compositor was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,51 @@ pub fn shutdown_source(runtime: &wlr::Runtime) -> std::io::Result<wlr::SourceId>
 
     let fd = OwnedFd::from(read);
     Ok(runtime.add_fd(fd, wlr::Interest::READABLE))
+}
+
+/// A timer that wakes the loop, as an event source. It is not set at first.
+pub(crate) struct Timer {
+    fd: OwnedFd,
+    source: wlr::SourceId,
+}
+
+impl Timer {
+    /// Call this before the run: only then is the source registered.
+    pub(crate) fn new(runtime: &wlr::Runtime) -> std::io::Result<Self> {
+        use rustix::time::{TimerfdClockId, TimerfdFlags, timerfd_create};
+        let flags = TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK;
+        let fd = timerfd_create(TimerfdClockId::Monotonic, flags)?;
+        let source = runtime.add_fd(fd.try_clone()?, wlr::Interest::READABLE);
+        Ok(Self { fd, source })
+    }
+
+    pub(crate) fn is(&self, source: wlr::SourceId) -> bool {
+        self.source == source
+    }
+
+    /// Have it fire once at that time, and no more at what it was set to before.
+    pub(crate) fn set(&self, due: Option<Instant>) {
+        use rustix::time::{Itimerspec, TimerfdTimerFlags, Timespec, timerfd_settime};
+        // Zero would disarm it.
+        let delay = due.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let spec = Itimerspec {
+            it_interval: zero,
+            it_value: Timespec {
+                tv_sec: delay.as_secs() as _,
+                tv_nsec: delay.subsec_nanos() as _,
+            },
+        };
+        if let Err(err) = timerfd_settime(&self.fd, TimerfdTimerFlags::empty(), &spec) {
+            tracing::warn!(%err, "cannot set a timer");
+        }
+    }
 }
 
 /// Register a wake pipe: an `add_fd` source whose write half lets another

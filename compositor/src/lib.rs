@@ -19,6 +19,7 @@ pub mod lock;
 pub mod own_size;
 pub mod pixels;
 pub mod render;
+mod repaint;
 mod sleep;
 mod start_menu;
 pub mod state;

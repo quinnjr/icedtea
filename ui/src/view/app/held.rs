@@ -109,8 +109,13 @@ pub(super) fn is_dragging<Msg>(rt: &Runtime<Msg>) -> bool {
     drag.is_some_and(|drag| drag.session.is_dragging())
 }
 
-/// Bring the target of the drag that is under way up to date with the pointer, which is `at`.
-fn drag_over<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, at: Option<(SurfaceTarget, (f32, f32))>) {
+/// Bring the target of the drag that is under way up to date with the pointer, which is `at`. If
+/// that has not moved since, only a new target is told where it is.
+fn drag_over<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    at: Option<(SurfaceTarget, (f32, f32))>,
+    has_moved: bool,
+) {
     let Some(mut drag) = rt.dnd.take_if(|drag| drag.session.is_dragging()) else {
         return;
     };
@@ -141,6 +146,7 @@ fn drag_over<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, at: Option<(SurfaceTar
             .extend(new.map(|(on, node, _)| (on, node, Event::DragEnter)));
         drag.target = next.clone().map(|(on, node, _)| (on, node));
     }
+    let next = next.filter(|_| has_moved || !is_same);
     rt.owed
         .extend(next.map(|(on, node, local)| (on, node, Event::DragMotion { local })));
     rt.dnd = Some(drag);
@@ -257,7 +263,7 @@ pub(super) fn follow<Msg: Clone + 'static>(
     match event {
         InputEvent::PointerEnter { .. }
         | InputEvent::PointerMotion { .. }
-        | InputEvent::PointerLeave => drag_over(rt, pointer_at(rt)),
+        | InputEvent::PointerLeave => drag_over(rt, pointer_at(rt), true),
         InputEvent::PointerButton {
             button,
             pressed: false,
@@ -266,7 +272,7 @@ pub(super) fn follow<Msg: Clone + 'static>(
             if *button == crate::window::layer::BTN_LEFT {
                 // Some take a drop only once the app knows of the drag, which a quick one may
                 // begin with its last motion.
-                drag_over(rt, at);
+                drag_over(rt, at, false);
                 settle_drag(rt);
             }
             if was_held && !rt.grab.is_held() {

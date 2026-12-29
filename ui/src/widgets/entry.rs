@@ -376,7 +376,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         }
         if !self.editable {
             use xkbcommon::xkb::keysyms;
-            let sym = u32::from(key.keysym);
+            let sym = key.plain_keysym();
             // Neither changes the text.
             let moves = matches!(sym, keysyms::KEY_Left | keysyms::KEY_Right);
             let ends = matches!(

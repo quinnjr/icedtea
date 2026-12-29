@@ -395,7 +395,7 @@ fn on_key(key: &KeyEvent) -> Option<TrayMsg> {
         return None;
     }
     let is_move = key.mods.contains(Mods::CTRL);
-    let (columns, rows, step) = match key.keysym.raw() {
+    let (columns, rows, step) = match key.plain_keysym() {
         xkb::keysyms::KEY_Left => (-1, 0, Step::Back),
         xkb::keysyms::KEY_Right => (1, 0, Step::Forth),
         xkb::keysyms::KEY_Up => (0, -1, Step::Across),

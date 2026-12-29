@@ -19,6 +19,7 @@ use support::{Panel, settled, settled_past};
 
 const KEY_ESC: u32 = 1;
 const KEY_CTRL: u32 = 29;
+const KEY_KP2: u32 = 80;
 const KEY_LEFT: u32 = 105;
 const KEY_RIGHT: u32 = 106;
 
@@ -301,9 +302,9 @@ fn the_keyboard_moves_an_icon_behind_the_arrow() {
     keyboard.key_press(KEY_LEFT);
     keyboard.key_up(KEY_CTRL);
     wait_for_behind(&panel, &["sound", "bluetooth"]);
-    // Across to the bar.
+    // Across to the bar, by the keypad without Num Lock.
     keyboard.key_down(KEY_CTRL);
-    keyboard.key_press(108);
+    keyboard.key_press(KEY_KP2);
     keyboard.key_up(KEY_CTRL);
     wait_for_bar(&panel, &["network", "battery", "sound"]);
     wait_for_behind(&panel, &["bluetooth"]);
