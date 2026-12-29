@@ -413,6 +413,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         // means (contract §11 E — `FocusRing` only moves from a click,
         // `Cmd::Focus`, or a keyboard binding).
         focus_on_press(ev, cx);
+        self.edit.note_focus(ev);
         if matches!(ev, Event::FocusOut) {
             // What was turned until now is no part of the next notch.
             self.scrolled = 0.0;
@@ -605,6 +606,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         self.edit
             .layout
             .draw(canvas, (content.x, content.y), style.color());
+        self.edit.paint_caret(canvas, &content, style, cx);
         // The steppers' builtin glyphs, drawn into the same hit boxes
         // `stepper_rects` gives the pointer, through the `-gtk-icon-*` stack.
         let border = alloc.border_box;

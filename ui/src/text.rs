@@ -2064,28 +2064,55 @@ impl TextLayout {
 }
 
 impl TextLayout {
+    /// [`step::next_grapheme`] in the text of this layout.
+    #[must_use]
+    pub fn next_grapheme(&self, byte: usize) -> usize {
+        step::next_grapheme(&self.text, byte)
+    }
+
+    /// [`step::prev_grapheme`] in the text of this layout.
+    #[must_use]
+    pub fn prev_grapheme(&self, byte: usize) -> usize {
+        step::prev_grapheme(&self.text, byte)
+    }
+
+    /// [`step::next_word`] in the text of this layout.
+    #[must_use]
+    pub fn next_word(&self, byte: usize) -> usize {
+        step::next_word(&self.text, byte)
+    }
+
+    /// [`step::prev_word`] in the text of this layout.
+    #[must_use]
+    pub fn prev_word(&self, byte: usize) -> usize {
+        step::prev_word(&self.text, byte)
+    }
+}
+
+/// Where the caret goes in a text, by its bytes. Of a text that was not laid out yet as well.
+pub mod step {
     /// The cluster boundary after `byte`. Clamped to the end of the text; a
     /// `byte` inside a cluster moves to the end of that cluster.
     #[must_use]
-    pub fn next_grapheme(&self, byte: usize) -> usize {
+    pub fn next_grapheme(text: &str, byte: usize) -> usize {
         use unicode_segmentation::UnicodeSegmentation;
-        let byte = byte.min(self.text.len());
-        for (offset, cluster) in self.text.grapheme_indices(true) {
+        let byte = byte.min(text.len());
+        for (offset, cluster) in text.grapheme_indices(true) {
             if offset + cluster.len() > byte {
                 return offset + cluster.len();
             }
         }
-        self.text.len()
+        text.len()
     }
 
     /// The cluster boundary before `byte`. Clamped to 0; a `byte` inside a
     /// cluster moves to the start of that cluster.
     #[must_use]
-    pub fn prev_grapheme(&self, byte: usize) -> usize {
+    pub fn prev_grapheme(text: &str, byte: usize) -> usize {
         use unicode_segmentation::UnicodeSegmentation;
-        let byte = byte.min(self.text.len());
+        let byte = byte.min(text.len());
         let mut previous = 0usize;
-        for (offset, cluster) in self.text.grapheme_indices(true) {
+        for (offset, cluster) in text.grapheme_indices(true) {
             if offset >= byte {
                 break;
             }
@@ -2102,11 +2129,11 @@ impl TextLayout {
     /// GTK moves to the *start* of the following word, not the end of the
     /// current one, so trailing whitespace is consumed with the move.
     #[must_use]
-    pub fn next_word(&self, byte: usize) -> usize {
+    pub fn next_word(text: &str, byte: usize) -> usize {
         use unicode_segmentation::UnicodeSegmentation;
-        let byte = byte.min(self.text.len());
+        let byte = byte.min(text.len());
         let mut seen_current = false;
-        for (offset, word) in self.text.split_word_bound_indices() {
+        for (offset, word) in text.split_word_bound_indices() {
             if offset < byte {
                 continue;
             }
@@ -2119,16 +2146,16 @@ impl TextLayout {
             }
             seen_current = true;
         }
-        self.text.len()
+        text.len()
     }
 
     /// The start of the word at or before `byte` — where `Ctrl+Left` lands.
     #[must_use]
-    pub fn prev_word(&self, byte: usize) -> usize {
+    pub fn prev_word(text: &str, byte: usize) -> usize {
         use unicode_segmentation::UnicodeSegmentation;
-        let byte = byte.min(self.text.len());
+        let byte = byte.min(text.len());
         let mut best = 0usize;
-        for (offset, word) in self.text.split_word_bound_indices() {
+        for (offset, word) in text.split_word_bound_indices() {
             if offset >= byte {
                 break;
             }

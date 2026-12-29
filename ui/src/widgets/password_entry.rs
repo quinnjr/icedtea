@@ -387,10 +387,10 @@ mod tests {
         assert_eq!(msgs, vec!["hix".to_owned()]);
     }
 
-    /// A hidden password goes nowhere, and stays as it is. One that is shown can be copied.
-    // Mutation checks: copy or cut whatever is shown; copy nothing at all; keep an undo stack.
+    /// A password goes nowhere, whether it is shown or not, and stays as it is.
+    // Mutation checks: copy or cut what is shown; keep an undo stack.
     #[test]
-    fn a_hidden_password_is_not_copied() {
+    fn a_password_is_not_copied() {
         use crate::widgets::edit::TextEditState;
         use crate::widgets::password_entry::PasswordEntryC;
         use crate::window::keyboard::{KeyEvent, Mods};
@@ -422,8 +422,11 @@ mod tests {
         for (is_shown, key, copied, left) in [
             (false, keysyms::KEY_c, None, "secret"),
             (false, keysyms::KEY_x, None, "secret"),
-            (true, keysyms::KEY_c, Some("secret"), "secret"),
-            (true, keysyms::KEY_x, Some("secret"), ""),
+            // Nor when it is shown.
+            (true, keysyms::KEY_c, None, "secret"),
+            (true, keysyms::KEY_Insert, None, "secret"),
+            (true, keysyms::KEY_x, None, "secret"),
+            (true, keysyms::KEY_Delete, None, ""),
             (true, keysyms::KEY_z, None, ""),
         ] {
             edit(&mut *built.controller).visibility = is_shown;

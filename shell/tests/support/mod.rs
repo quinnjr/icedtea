@@ -121,9 +121,9 @@ impl CompositorCommands for MockWm {
     }
 }
 
-/// What the devices were told to do.
+/// What the devices were told to do, and the passphrases that they were given for it.
 #[derive(Clone, Default)]
-pub struct MockSystem(pub Arc<Mutex<Vec<String>>>);
+pub struct MockSystem(pub Arc<Mutex<Vec<String>>>, pub Arc<Mutex<Vec<String>>>);
 
 impl SystemCommands for MockSystem {
     fn set(&self, setting: Setting, value: u32) {
@@ -134,6 +134,10 @@ impl SystemCommands for MockSystem {
     }
 
     fn run(&self, row: &str, task: Task) {
+        if let Task::Join { passphrase, .. } = &task {
+            let given = passphrase.expose().to_string();
+            self.1.lock().expect("lock").push(given);
+        }
         self.0
             .lock()
             .expect("lock")

@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::{LayoutTree, Rect};
-use crate::text::{Ellipsize, TextLayout, WrapMode};
+use crate::text::{Ellipsize, TextLayout, WrapMode, step};
 use crate::text_input::{
     ContentHint, ContentPurpose, Preedit, Snapshot, apply_commit_string, apply_delete_surrounding,
     caret_surface_rect,
@@ -288,18 +288,18 @@ impl TextViewC {
             },
             keysyms::KEY_Left => {
                 let to = if ctrl {
-                    self.layout.prev_word(self.cursor)
+                    step::prev_word(&self.buffer, self.cursor)
                 } else {
-                    self.layout.prev_grapheme(self.cursor)
+                    step::prev_grapheme(&self.buffer, self.cursor)
                 };
                 extend(self, to);
                 false
             }
             keysyms::KEY_Right => {
                 let to = if ctrl {
-                    self.layout.next_word(self.cursor)
+                    step::next_word(&self.buffer, self.cursor)
                 } else {
-                    self.layout.next_grapheme(self.cursor)
+                    step::next_grapheme(&self.buffer, self.cursor)
                 };
                 extend(self, to);
                 false
@@ -322,7 +322,7 @@ impl TextViewC {
                 let before = self.buffer.clone();
                 let range = self.selection_range();
                 if range.is_empty() {
-                    let from = self.layout.prev_grapheme(self.cursor);
+                    let from = step::prev_grapheme(&self.buffer, self.cursor);
                     if from == self.cursor {
                         return false;
                     }
@@ -340,7 +340,7 @@ impl TextViewC {
                 let before = self.buffer.clone();
                 let range = self.selection_range();
                 if range.is_empty() {
-                    let to = self.layout.next_grapheme(self.cursor);
+                    let to = step::next_grapheme(&self.buffer, self.cursor);
                     if to == self.cursor {
                         return false;
                     }

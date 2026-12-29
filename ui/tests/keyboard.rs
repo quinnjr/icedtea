@@ -2161,14 +2161,23 @@ fn what_has_the_keyboard_goes_by_the_keypad() {
 }
 
 /// What is typed takes the place of what is there after Insert, and no more after another one.
-// Mutation checks: do not; do so with a selection.
+// Mutation checks: do not; do so with a selection; or whatever is held.
 #[test]
 fn insert_has_a_field_be_typed_over() {
     const INSERT: Do = Do::Key(keysyms::KEY_Insert);
     let x = Do::With(Mods::NUM, u32::from('x'));
     let select = Do::With(Mods::SHIFT, keysyms::KEY_Right);
-    let cases: [(&[Do], &str); 5] = [
+    let with = |mods| Do::With(mods, keysyms::KEY_Insert);
+    let [shift, ctrl, alt, logo] = [Mods::SHIFT, Mods::CTRL, Mods::ALT, Mods::LOGO].map(with);
+    let both = with(Mods::CTRL | Mods::SHIFT);
+    let cases: [(&[Do], &str); 10] = [
         (&[HOME, x], "xäbc"),
+        // With others held it is for something else.
+        (&[HOME, shift, x], "xäbc"),
+        (&[HOME, ctrl, x], "xäbc"),
+        (&[HOME, both, x], "xäbc"),
+        (&[HOME, alt, x], "xäbc"),
+        (&[HOME, INSERT, logo, x], "xbc"),
         (&[HOME, INSERT, x, x], "xxc"),
         (&[HOME, INSERT, INSERT, x], "xäbc"),
         (&[END, INSERT, x, x], "äbcxx"),
@@ -2180,6 +2189,122 @@ fn insert_has_a_field_be_typed_over() {
             let (told, _) = play("", view, &[&[TAB], keys].concat());
             assert_eq!(told.last().map(String::as_str), Some(expected));
         }
+    }
+}
+
+/// What is selected can be copied and put in elsewhere; but nobody is told a password.
+// Mutation checks: leave out any of the keys; go by them with another one held; copy what is
+// hidden.
+#[test]
+fn a_field_copies_and_pastes() {
+    let with = |mods: Mods, key: u32| Do::With(mods, key);
+    let select = with(Mods::SHIFT, keysyms::KEY_Right);
+    let copies = [keysyms::KEY_c, keysyms::KEY_Insert].map(|key| with(Mods::CTRL, key));
+    let pastes = [
+        with(Mods::CTRL, keysyms::KEY_v),
+        with(Mods::SHIFT, keysyms::KEY_Insert),
+    ];
+    let others = [
+        with(Mods::CTRL | Mods::SHIFT, keysyms::KEY_V),
+        with(Mods::CTRL | Mods::ALT, keysyms::KEY_v),
+        with(Mods::CTRL | Mods::SHIFT, keysyms::KEY_Insert),
+        with(Mods::SHIFT | Mods::LOGO, keysyms::KEY_Insert),
+    ];
+    for (kind, field) in FIELDS.into_iter().enumerate() {
+        let does = |keys: &[Do]| {
+            let all = [&[TAB, HOME, select, select], keys].concat();
+            play("", move || field("äbc"), &all).0
+        };
+        for copy in copies {
+            for paste in pastes {
+                let told = does(&[copy, END, paste]);
+                let expected: &[&str] = if kind == 2 { &[] } else { &["äbcäb"] };
+                assert_eq!(told, expected, "{kind}");
+            }
+        }
+        let told = does(&[&[copies[0], END], &others[..]].concat());
+        assert!(told.is_empty(), "{kind}: {told:?}");
+    }
+}
+
+/// Where the caret is seen to be a block, after `keys` in a `view` that has the focus then: from
+/// one x up to another. It has the height of a line, and what is below it can be read.
+fn block(view: impl Fn() -> View<String> + 'static, keys: &[Do]) -> (u32, u32) {
+    const INSERT: Do = Do::Key(keysyms::KEY_Insert);
+    let sheet = "* { font-size: 20px; } entry, spinbutton, editablelabel { min-height: 40px;
+        color: rgb(255, 0, 0); }";
+    let all = [keys, &[INSERT, INSERT]].concat();
+    let (_, frames) = play(sheet, view, &all);
+    let (without, with) = (keys.len(), keys.len() + 1);
+    assert_eq!(changed((&frames, without), (&frames, with + 1)), 0);
+    let at: Vec<(u32, u32)> = (0..SIZE.1)
+        .flat_map(|y| (0..SIZE.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| frames.pixel(without, x, y) != frames.pixel(with, x, y))
+        .collect();
+    assert!(!at.is_empty(), "it is not seen");
+    let ends = |of: fn(&(u32, u32)) -> u32| {
+        let all = at.iter().map(of);
+        (all.clone().min().unwrap_or(0), all.max().unwrap_or(0) + 1)
+    };
+    let ((left, right), (top, bottom)) = (ends(|at| at.0), ends(|at| at.1));
+    assert!(bottom - top > 18, "{top}..{bottom}");
+    if keys
+        .last()
+        .is_some_and(|key| matches!(key, Do::Key(keysyms::KEY_Home)))
+    {
+        let is_red = |x, y| frames.pixel(with, x, y).is_some_and(|p| p.1 < 100);
+        let all = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)));
+        let light = all.filter(|&(x, y)| !is_red(x, y)).count();
+        assert!(light > 5, "{light}");
+    }
+    (left, right)
+}
+
+/// While typing takes the place of what is there, the caret is on that: as wide as it is, and as
+/// usual at the end.
+// Mutation checks: have it be a line; as wide everywhere; as wide with a selection; let it hang
+// out of a full field.
+#[test]
+fn the_caret_is_a_block_while_typing_over() {
+    let select = Do::With(Mods::SHIFT, keysyms::KEY_Right);
+    for (kind, field) in FIELDS.into_iter().enumerate() {
+        let wide = |keys: &[Do]| {
+            let (from, to) = block(
+                move || field("Wi").width_request(200),
+                &[&[TAB], keys].concat(),
+            );
+            to - from
+        };
+        let [wide_one, narrow, end] = [&[HOME][..], &[HOME, RIGHT], &[END]].map(wide);
+        if kind == 2 {
+            // They are all dots, the one that is not there yet as well.
+            assert!(wide_one.abs_diff(narrow) <= 1 && end.abs_diff(narrow) <= 1);
+            assert!(narrow > 3, "{narrow}");
+        } else {
+            assert!(wide_one > 15, "{kind}: {wide_one}");
+            assert!((2..9).contains(&narrow), "{kind}: {narrow}");
+            assert!((7..15).contains(&end), "{kind}: {end}");
+        }
+        // The dots go on moving to the left of it, so that where it begins is not to be seen so.
+        let long = move || {
+            let field = field(&".".repeat(200)).hexpand(true).halign(Align::Fill);
+            let beside = w::box_(Orientation::Vertical, []).width_request(100);
+            w::box_(Orientation::Horizontal, [field, beside]).halign(Align::Fill)
+        };
+        let (_, to) = block(long, &[TAB, END]);
+        assert!((190..=201).contains(&to), "{kind}: {to}");
+        // What is selected is what goes: the caret does not say otherwise.
+        let keys = [TAB, HOME, select, Do::Key(keysyms::KEY_Insert)];
+        let (_, frames) = play("", move || field("Wi"), &keys);
+        assert_eq!(changed((&frames, 3), (&frames, 4)), 0, "{kind}");
+    }
+    let spin = || w::spin_button(5.0, 0.0, 9.0).on_value_changed(|v| v.to_string());
+    let label = || w::editable_label("5").on_change(str::to_owned);
+    for keys in [HOME, END] {
+        let (from, to) = block(spin, &[TAB, keys]);
+        assert!((7..15).contains(&(to - from)), "{from}..{to}");
+        let (from, to) = block(label, &[TAB, RETURN, keys]);
+        assert!((7..15).contains(&(to - from)), "{from}..{to}");
     }
 }
 

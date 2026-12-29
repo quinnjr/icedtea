@@ -155,6 +155,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
                 return Vec::new();
             }
         }
+        self.edit.note_focus(ev);
         // IME follows *editing*, not just focus: composition only applies
         // while editing (a commit outside it would write a buffer the model
         // never learns). Focus loss always ends the session, editing or not.
@@ -276,6 +277,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         // A preedit is only ever staged while editing (see `on_event`'s
         // gate), so this is a no-op in label mode.
         self.edit.paint_preedit(canvas, &content, style, cx);
+        if self.editing {
+            self.edit.paint_caret(canvas, &content, style, cx);
+        }
         true
     }
 }

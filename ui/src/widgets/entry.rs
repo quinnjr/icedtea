@@ -364,16 +364,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         let Event::Key(key) = ev else {
             return Vec::new();
         };
-        // Ctrl+V needs a message to carry the pasted text back, which only this
-        // controller can build, so it is handled here rather than in the shared
-        // engine.
-        if key.pressed
-            && key.effective_mods().contains(Mods::CTRL)
-            && key.shortcut_letter() == (xkbcommon::xkb::keysyms::KEY_v, false)
-        {
-            cx.handled = true;
-            return Vec::new();
-        }
         if !self.editable {
             use xkbcommon::xkb::keysyms;
             let sym = key.plain_keysym();
@@ -383,7 +373,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 sym,
                 keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter
             );
-            if !moves && !ends {
+            let mods = key.effective_mods();
+            let copies = mods.contains(Mods::CTRL)
+                && !mods.intersects(Mods::SHIFT | Mods::ALT | Mods::LOGO)
+                && matches!(
+                    key.shortcut_letter().0,
+                    keysyms::KEY_c | keysyms::KEY_Insert
+                );
+            if !moves && !ends && !copies {
                 return Vec::new();
             }
         }
@@ -537,6 +534,34 @@ mod tests {
             assert!(preedit(c.as_ref()).is_some());
             c.on_event(&end, &mut cx);
             assert_eq!(preedit(c.as_ref()), None, "after {end:?}");
+        }
+    }
+
+    /// What cannot be changed can be copied all the same.
+    // Mutation checks: paste as well; copy nothing.
+    #[test]
+    fn a_text_that_cannot_be_changed_can_be_copied() {
+        for (key, copied) in [("c", Some("hi")), ("Insert", Some("hi")), ("v", None)] {
+            let mut props = Props::default();
+            props.set(PropName::Text, Prop::Str("hi".into()));
+            props.set(PropName::Editable, Prop::Bool(false));
+            let mut built = build_widget::<String>(Kind::Entry, &props);
+            let any: &mut dyn std::any::Any = built.controller.as_mut();
+            let entry = any.downcast_mut::<super::EntryC>().expect("an entry");
+            (entry.edit.anchor, entry.edit.cursor) = (Some(0), 2);
+            let mut hx = Headless::new();
+            let mut cx = hx.event_cx::<String>(&built.node);
+            cx.clipboard.copy("other", 0);
+            let key = Headless::key_with_mods(key, &["Control"]);
+            built.controller.on_event(&Event::Key(key), &mut cx);
+            let has = cx.cmds.iter().find_map(|cmd| match cmd {
+                Cmd::Copy(text) => Some(text.as_str()),
+                _ => None,
+            });
+            assert_eq!(has, copied);
+            let any: &dyn std::any::Any = built.controller.as_ref();
+            let entry = any.downcast_ref::<super::EntryC>().expect("an entry");
+            assert_eq!(entry.edit.buffer, "hi");
         }
     }
 
