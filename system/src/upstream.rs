@@ -114,6 +114,18 @@ impl Mirror {
             .filter(|p| p != "/")
     }
 
+    /// The objects that a property names; `None` if it is not known.
+    pub fn objects(&self, path: &str, iface: &str, property: &str) -> Option<Vec<String>> {
+        let value = self.objects.get(path)?.get(iface)?.get(property)?;
+        let all: Vec<OwnedObjectPath> = value.try_clone().ok()?.try_into().ok()?;
+        Some(all.iter().map(ToString::to_string).collect())
+    }
+
+    /// Whether all that there is did fit.
+    pub fn is_whole(&self) -> bool {
+        !self.more
+    }
+
     pub fn bytes(&self, path: &str, iface: &str, property: &str) -> Vec<u8> {
         let Some(value) = self
             .objects

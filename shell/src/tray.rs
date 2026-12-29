@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use icedtea_contract::system::{
     AudioDevice, AudioState, BluetoothState, BrightnessState, Charge, Connection, ConnectionKind,
-    Link, NetworkState, PairingRequest, PowerState, Reach,
+    Link, NetworkState, PairingRequest, PowerState, Reach, Unplugged,
 };
 use icedtea_registry_schema::tray::Places;
 use icedtea_ui::widgets::picture::DecodedPicture;
@@ -23,6 +23,7 @@ use crate::tray_popup::Open;
 pub enum SystemUpdate {
     Audio(AudioState),
     Network(NetworkState),
+    Unplugged(Unplugged),
     Bluetooth(BluetoothState),
     Power(PowerState),
     Brightness(BrightnessState),
@@ -43,6 +44,7 @@ pub enum SystemUpdate {
 pub struct System {
     pub audio: AudioState,
     pub network: NetworkState,
+    pub unplugged: Unplugged,
     pub bluetooth: BluetoothState,
     pub power: PowerState,
     pub brightness: BrightnessState,
@@ -199,6 +201,10 @@ impl Tray {
             SystemUpdate::Network(state) => {
                 self.system.network = state;
                 |it| it == Setting::Wifi
+            }
+            SystemUpdate::Unplugged(unplugged) => {
+                self.system.unplugged = unplugged;
+                |_| false
             }
             SystemUpdate::Bluetooth(state) => {
                 self.system.bluetooth = state;
@@ -642,6 +648,7 @@ pub(crate) mod tests {
                 }],
                 ..NetworkState::default()
             },
+            unplugged: Unplugged::default(),
             bluetooth: BluetoothState {
                 available: true,
                 has_adapter: true,

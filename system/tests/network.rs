@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use icedtea_contract::system::{
-    ConnectionKind, Link, NETWORK_IFACE, NetworkState, Reach, SystemError, WifiSecurity,
+    ConnectionKind, Link, NETWORK_IFACE, NetworkState, Reach, SystemError, Unplugged, WifiSecurity,
 };
 use support::client::Network;
-use support::{Mock, Reply, Stage, changes, error, path, wait, world};
+use support::{Mock, Reply, Stage, changes, error, path, signals, wait, world};
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -513,6 +513,88 @@ fn the_connection_of_a_cable_is_there_by_itself() {
     let names: Vec<&str> = now.connections.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["Home", "Wired connection 1", "Work VPN"]);
     assert_eq!(now.connections[1].kind, ConnectionKind::Wired);
+}
+
+/// A wired connection that no card can have now has no cable: that of a card without one, and
+/// one that is bound to it. What has its cable, is up or needs none is not told of; nor is any
+/// while networking is off, or while a card has not said what it can have.
+// Mutation checks: tell of all that are off; of one that is up; of what is no wired connection;
+// go by one card alone; tell of them while networking is off, or without the word of each card.
+#[test]
+fn a_connection_without_a_cable_is_told_of() {
+    let Some(mut world) = world() else { return };
+    let air = Air::new();
+    let of_type = |uuid: &str, kind: &str| {
+        settings(&[
+            ("connection", "id", uuid.into()),
+            ("connection", "uuid", uuid.into()),
+            ("connection", "type", kind.into()),
+        ])
+    };
+    air.saved.lock().unwrap().extend([
+        (saved(5), of_type("wired-1", "802-3-ethernet")),
+        (saved(6), of_type("wired-2", "802-3-ethernet")),
+        (saved(7), of_type("bound-to-2", "802-3-ethernet")),
+        (saved(8), of_type("dsl", "pppoe")),
+        (saved(9), of_type("veth0", "802-3-ethernet")),
+    ]);
+    let nm = network_manager_in(world.system(), &air);
+    for (n, flags) in [(5, 3_u32), (6, 3), (7, 0), (8, 0), (9, 15)] {
+        nm.put(&saved(n), PROFILE, &[("Flags", flags.into())]);
+    }
+    let card = |n: u32| format!("{ROOT}/Devices/{n}");
+    let can_have = |of: &[u32]| {
+        let all: Vec<OwnedObjectPath> = of.iter().map(|n| path_of(&saved(*n))).collect();
+        ("AvailableConnections", Variant::from(all))
+    };
+    nm.put_value(WLAN, DEVICE, "AvailableConnections", can_have(&[1]).1);
+    let none = || ("ActiveConnection", path("/"));
+    nm.put(&card(4), DEVICE, &[none(), can_have(&[5])]);
+    // It says so later.
+    nm.put(&card(5), DEVICE, &[none()]);
+    nm.appear();
+    let client = world.start();
+    let network = Network::new(&client).unwrap();
+    state(&network, |s| s.available && s.connections.len() == 6);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(network.get_unplugged().unwrap(), Unplugged::default());
+
+    let news = signals::<Unplugged>(&client, NETWORK_IFACE, "UnpluggedChanged");
+    let is_told = |expected: &[&str]| {
+        let told = news
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a signal");
+        assert_eq!(told.0, expected);
+        assert_eq!(network.get_unplugged().unwrap(), told);
+    };
+    nm.set(&card(5), DEVICE, &[can_have(&[])]);
+    is_told(&["bound-to-2", "wired-2"]);
+    // The other cable goes, and comes.
+    nm.set(&card(4), DEVICE, &[can_have(&[])]);
+    is_told(&["bound-to-2", "wired-1", "wired-2"]);
+    nm.set(&card(4), DEVICE, &[can_have(&[5])]);
+    is_told(&["bound-to-2", "wired-2"]);
+    nm.set(&card(5), DEVICE, &[can_have(&[6, 7])]);
+    is_told(&[]);
+    // One that is up has its cable, whatever its card says at the moment.
+    let active = format!("{ROOT}/ActiveConnection/50");
+    let up = [
+        ("Uuid", "wired-1".into()),
+        ("State", 2_u32.into()),
+        ("Devices", vec![path_of(&card(4))].into()),
+    ];
+    nm.add(&active, ACTIVE, &up);
+    state(&network, |s| {
+        s.connections.iter().any(|c| c.link == Link::On)
+    });
+    nm.set(&card(4), DEVICE, &[can_have(&[])]);
+    nm.set(&card(5), DEVICE, &[can_have(&[6])]);
+    is_told(&["bound-to-2"]);
+    nm.remove(&active);
+    is_told(&["bound-to-2", "wired-1"]);
+    network.set_networking_enabled(false).unwrap();
+    is_told(&[]);
+    assert_eq!(news.try_iter().count(), 0);
 }
 
 #[test]

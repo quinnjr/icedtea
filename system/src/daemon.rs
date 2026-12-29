@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use futures_util::future::join4;
+use futures_util::future::{join, join4};
 use zbus::connection::Builder;
 
 use crate::bluetooth::Times;
@@ -62,7 +62,7 @@ async fn system(doors: &Doors, options: &Options) {
     // Whoever asks for something without a system bus is told so.
     let closed_doors = || async {
         join4(
-            doors.network.closed(),
+            join(doors.network.closed(), doors.unplugged.closed()),
             doors.bluetooth.closed(),
             doors.power.closed(),
             doors.brightness.closed(),
@@ -84,7 +84,7 @@ async fn system(doors: &Doors, options: &Options) {
                 or(conn.closed(), async {
                     // Boxed, as they are large.
                     join4(
-                        Box::pin(network::run(&conn, &doors.network)),
+                        Box::pin(network::run(&conn, &doors.network, &doors.unplugged)),
                         Box::pin(bluetooth::run(&conn, &doors.bluetooth, options.times)),
                         Box::pin(power::run(&conn, &doors.power)),
                         Box::pin(brightness::run(
