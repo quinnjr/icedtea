@@ -2192,6 +2192,36 @@ fn insert_has_a_field_be_typed_over() {
     }
 }
 
+/// After an undo the caret is where it was, and so is what is typed then.
+// Mutation checks: have it be where it was after the edit; or at the end of what was selected.
+#[test]
+fn an_undo_brings_the_caret_back() {
+    const INSERT: Do = Do::Key(keysyms::KEY_Insert);
+    const BACKSPACE: Do = Do::Key(keysyms::KEY_BackSpace);
+    const DELETE: Do = Do::Key(keysyms::KEY_Delete);
+    let [x, y] = ['x', 'y'].map(|letter| Do::With(Mods::NUM, u32::from(letter)));
+    let select = Do::With(Mods::SHIFT, keysyms::KEY_Right);
+    let undo = Do::With(Mods::CTRL, keysyms::KEY_z);
+    let cases: [(&[Do], &str); 6] = [
+        (&[HOME, RIGHT, x], "aybc"),
+        (&[HOME, RIGHT, select, select, x], "aybc"),
+        (&[HOME, RIGHT, select, DELETE], "aybc"),
+        (&[END, LEFT, BACKSPACE], "abyc"),
+        (&[HOME, DELETE], "yabc"),
+        (&[HOME, INSERT, x], "ybc"),
+    ];
+    // There is no undo of a password.
+    let area = |text: &str| w::text_view(text).on_change(str::to_owned);
+    for (kind, field) in [FIELDS[0], FIELDS[1], area].into_iter().enumerate() {
+        // Nothing is typed over in a text of more lines.
+        for (keys, expected) in &cases[..if kind == 2 { 5 } else { 6 }] {
+            let all = [&[TAB], *keys, &[undo, y]].concat();
+            let (told, _) = play("", move || field("abc"), &all);
+            assert_eq!(told.last().map(String::as_str), Some(*expected), "{kind}");
+        }
+    }
+}
+
 /// What is selected can be copied and put in elsewhere; but nobody is told a password.
 // Mutation checks: leave out any of the keys; go by them with another one held; copy what is
 // hidden.
@@ -2305,6 +2335,35 @@ fn the_caret_is_a_block_while_typing_over() {
         assert!((7..15).contains(&(to - from)), "{from}..{to}");
         let (from, to) = block(label, &[TAB, RETURN, keys]);
         assert!((7..15).contains(&(to - from)), "{from}..{to}");
+    }
+}
+
+/// It goes with the focus, as any caret does.
+// Mutation check: leave it.
+#[test]
+fn a_block_goes_with_the_focus() {
+    const INSERT: Do = Do::Key(keysyms::KEY_Insert);
+    let spin = |_: &str| w::spin_button(5.0, 0.0, 9.0).on_value_changed(|v| v.to_string());
+    let label = |text: &str| w::editable_label(text).on_change(str::to_owned);
+    let [entry, search, password] = FIELDS;
+    for (kind, field) in [entry, search, password, spin, label]
+        .into_iter()
+        .enumerate()
+    {
+        let view = move || {
+            let row = [field("5").width_request(150), w::button("b")];
+            w::box_(Orientation::Horizontal, row).halign(Align::Start)
+        };
+        let starts: &[Do] = if kind == 4 { &[TAB, RETURN] } else { &[TAB] };
+        let (_, frames) = play("", view, &[starts, &[INSERT, TAB]].concat());
+        let differ = |frame| {
+            let all = (0..SIZE.1).flat_map(|y| (0..150).map(move |x| (x, y)));
+            all.filter(|&(x, y)| frames.pixel(0, x, y) != frames.pixel(frame, x, y))
+                .count()
+        };
+        let with = starts.len() + 1;
+        assert!(differ(with) > 50, "{kind}: {}", differ(with));
+        assert_eq!(differ(with + 1), 0, "{kind}");
     }
 }
 

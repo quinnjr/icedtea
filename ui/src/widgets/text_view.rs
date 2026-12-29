@@ -218,7 +218,7 @@ impl TextViewC {
     /// undo step, and consume any pending preedit. Returns whether the
     /// buffer changed.
     fn apply_ime_commit(&mut self, text: &str, now: Duration) -> bool {
-        let before = self.buffer.clone();
+        let (before, caret) = (self.buffer.clone(), self.selection_range().start);
         let (buffer, cursor) = apply_commit_string(&self.buffer, self.cursor, self.anchor, text);
         self.preedit = None;
         if buffer == before {
@@ -227,7 +227,8 @@ impl TextViewC {
         self.buffer = buffer;
         self.cursor = cursor;
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.undo
+            .record((&before, caret), (&self.buffer, self.cursor), now);
         self.sync_selection();
         true
     }
@@ -236,7 +237,7 @@ impl TextViewC {
     /// cursor, clamped to whole characters). Returns whether the buffer
     /// changed.
     fn apply_ime_delete(&mut self, before_len: u32, after_len: u32, now: Duration) -> bool {
-        let before = self.buffer.clone();
+        let (before, caret) = (self.buffer.clone(), self.selection_range().start);
         let (buffer, cursor) =
             apply_delete_surrounding(&self.buffer, self.cursor, before_len, after_len);
         if buffer == before {
@@ -245,7 +246,8 @@ impl TextViewC {
         self.buffer = buffer;
         self.cursor = cursor;
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.undo
+            .record((&before, caret), (&self.buffer, self.cursor), now);
         self.sync_selection();
         true
     }
@@ -319,7 +321,7 @@ impl TextViewC {
                 false
             }
             keysyms::KEY_BackSpace if self.editable => {
-                let before = self.buffer.clone();
+                let (before, caret) = (self.buffer.clone(), self.selection_range().start);
                 let range = self.selection_range();
                 if range.is_empty() {
                     let from = step::prev_grapheme(&self.buffer, self.cursor);
@@ -333,11 +335,12 @@ impl TextViewC {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.undo
+                    .record((&before, caret), (&self.buffer, self.cursor), now);
                 true
             }
             keysyms::KEY_Delete if self.editable => {
-                let before = self.buffer.clone();
+                let (before, caret) = (self.buffer.clone(), self.selection_range().start);
                 let range = self.selection_range();
                 if range.is_empty() {
                     let to = step::next_grapheme(&self.buffer, self.cursor);
@@ -350,7 +353,8 @@ impl TextViewC {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.undo
+                    .record((&before, caret), (&self.buffer, self.cursor), now);
                 true
             }
             _ => {
@@ -370,12 +374,13 @@ impl TextViewC {
                 if text.chars().all(|c| c.is_control() && c != '\n') {
                     return false;
                 }
-                let before = self.buffer.clone();
+                let (before, caret) = (self.buffer.clone(), self.selection_range().start);
                 let range = self.selection_range();
                 self.buffer.replace_range(range.clone(), text);
                 self.cursor = range.start + text.len();
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.undo
+                    .record((&before, caret), (&self.buffer, self.cursor), now);
                 true
             }
         }
@@ -704,7 +709,8 @@ mod tests {
             let text = Prop::Str(text.into());
             Controller::<()>::set_prop(c, &node, PropName::Text, &text, &mut hx.cx());
         };
-        c.undo.record("hello", "hello world", 11, Duration::ZERO);
+        c.undo
+            .record(("hello", 5), ("hello world", 11), Duration::ZERO);
         set(&mut c, "hello world");
         assert!(c.undo.can_undo());
         set(&mut c, "another");

@@ -1129,7 +1129,9 @@ impl Step {
 // Mutation check: say of an editable label that it draws in its content only.
 #[test]
 fn a_block_for_a_caret_leaves_nothing_behind() {
-    use xkbcommon::xkb::keysyms::{KEY_BackSpace, KEY_End, KEY_Home, KEY_Insert, KEY_Right, KEY_i};
+    use xkbcommon::xkb::keysyms::{
+        KEY_BackSpace, KEY_End, KEY_Home, KEY_Insert, KEY_Right, KEY_Tab, KEY_i,
+    };
     fn page(field: View<()>) -> View<()> {
         let row = [field, button("b")].map(|it| it.valign(Align::Start));
         let row = box_(Orientation::Horizontal, row)
@@ -1160,6 +1162,9 @@ fn a_block_for_a_caret_leaves_nothing_behind() {
     let over: Vec<_> = over.chain([away]).collect();
     steps.extend(&over);
     steps.push(step(KEY_Insert));
+    steps.extend(&over);
+    // The focus goes elsewhere, and the block with it.
+    steps.extend([KEY_Insert, KEY_Tab].map(step));
     steps.extend(&over);
     for field in fields {
         let nothing = painted(css, field, &steps[..before]);

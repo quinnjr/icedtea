@@ -116,8 +116,9 @@ impl UndoStack {
         *self = UndoStack::new(self.enabled);
     }
 
-    /// Record the transition from `before` to `after`.
-    pub fn record(&mut self, before: &str, after: &str, cursor: usize, now: Duration) {
+    /// Record the transition from `before` to `after`, each a text and where the caret is in it.
+    pub fn record(&mut self, before: (&str, usize), after: (&str, usize), now: Duration) {
+        let ((before, cursor_before), (after, cursor)) = (before, after);
         if !self.enabled || before == after {
             return;
         }
@@ -138,7 +139,7 @@ impl UndoStack {
         self.steps.push(Edit {
             before: before.to_owned(),
             after: after.to_owned(),
-            cursor_before: before.len().min(cursor),
+            cursor_before,
             cursor_after: cursor,
             at: now,
         });
@@ -303,9 +304,15 @@ impl TextEditState {
         }
     }
 
+    /// What there is before a change, with where the caret is, or what is selected begins.
+    fn before(&self) -> (String, usize) {
+        (self.buffer.clone(), self.selection().start)
+    }
+
     /// The buffer has changed from `before`: a step for the undo stack.
-    fn record(&mut self, before: String, now: Duration) {
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+    fn record(&mut self, (before, caret): (String, usize), now: Duration) {
+        let after = (self.buffer.as_str(), self.cursor);
+        self.undo.record((&before, caret), after, now);
         self.wipe(before);
     }
 
@@ -486,7 +493,7 @@ impl TextEditState {
     /// Insert `text` at the cursor, replacing any selection and honouring
     /// `max_length` (counted in characters, as GTK does).
     fn insert(&mut self, text: &str, now: Duration) -> bool {
-        let before = self.buffer.clone();
+        let (before, caret) = self.before();
         let range = self.selection();
         let remaining = self.max_length.map(|max| {
             let kept = before.chars().count() - before[range.clone()].chars().count();
@@ -510,7 +517,7 @@ impl TextEditState {
         self.buffer.replace_range(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = None;
-        self.record(before, now);
+        self.record((before, caret), now);
         true
     }
 
@@ -892,7 +899,7 @@ impl TextEditState {
     /// protocol, clamped to whole characters). Records one undo step.
     /// Returns whether the buffer changed.
     pub fn apply_ime_delete(&mut self, before_len: u32, after_len: u32, now: Duration) -> bool {
-        let before = self.buffer.clone();
+        let (before, caret) = self.before();
         let (buffer, cursor) =
             apply_delete_surrounding(&self.buffer, self.cursor, before_len, after_len);
         if buffer == before {
@@ -903,7 +910,7 @@ impl TextEditState {
         self.replace_buffer(buffer);
         self.cursor = cursor;
         self.anchor = None;
-        self.record(before, now);
+        self.record((before, caret), now);
         self.sync_selection_node();
         true
     }
@@ -1038,25 +1045,25 @@ impl TextEditState {
                     EditOutcome::Ignored
                 } else {
                     cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
-                    let before = self.buffer.clone();
+                    let (before, caret) = self.before();
                     let range = self.selection();
                     self.buffer.replace_range(range.clone(), "");
                     self.cursor = range.start;
                     self.anchor = None;
-                    self.record(before, now);
+                    self.record((before, caret), now);
                     EditOutcome::Changed
                 }
             }
             keysyms::KEY_Clear => {
-                let before = self.buffer.clone();
+                let (before, caret) = self.before();
                 self.buffer.clear();
                 self.cursor = 0;
                 self.anchor = None;
-                self.record(before, now);
+                self.record((before, caret), now);
                 EditOutcome::Changed
             }
             keysyms::KEY_BackSpace => {
-                let before = self.buffer.clone();
+                let (before, caret) = self.before();
                 let range = self.selection();
                 if range.is_empty() {
                     let from = self.stepped(step::prev_grapheme);
@@ -1071,11 +1078,11 @@ impl TextEditState {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.record(before, now);
+                self.record((before, caret), now);
                 EditOutcome::Changed
             }
             keysyms::KEY_Delete => {
-                let before = self.buffer.clone();
+                let (before, caret) = self.before();
                 let range = self.selection();
                 if range.is_empty() {
                     let to = self.stepped(step::next_grapheme);
@@ -1089,7 +1096,7 @@ impl TextEditState {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.record(before, now);
+                self.record((before, caret), now);
                 EditOutcome::Changed
             }
             keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter => {
@@ -1393,9 +1400,9 @@ mod tests {
         // mutation: drop the COALESCE window check in `record` and undo walks
         // back one character at a time, so the first assertion sees "ab".
         let mut undo = UndoStack::new(true);
-        undo.record("", "a", 1, Duration::from_millis(0));
-        undo.record("a", "ab", 2, Duration::from_millis(100));
-        undo.record("ab", "abc", 3, Duration::from_millis(200));
+        undo.record(("", 0), ("a", 1), Duration::from_millis(0));
+        undo.record(("a", 1), ("ab", 2), Duration::from_millis(100));
+        undo.record(("ab", 2), ("abc", 3), Duration::from_millis(200));
         assert_eq!(
             undo.undo(),
             Some((String::new(), 0)),
@@ -1409,8 +1416,8 @@ mod tests {
     fn a_pause_breaks_the_coalescing_run() {
         // mutation: widen COALESCE to an hour and this collapses to one step.
         let mut undo = UndoStack::new(true);
-        undo.record("", "a", 1, Duration::from_millis(0));
-        undo.record("a", "ab", 2, Duration::from_millis(5_000));
+        undo.record(("", 0), ("a", 1), Duration::from_millis(0));
+        undo.record(("a", 1), ("ab", 2), Duration::from_millis(5_000));
         assert_eq!(
             undo.undo(),
             Some(("a".to_owned(), 1)),
@@ -1423,7 +1430,7 @@ mod tests {
     fn a_disabled_undo_stack_records_nothing_and_never_panics() {
         // mutation: ignore `enabled` in `record` and can_undo becomes true.
         let mut undo = UndoStack::new(false);
-        undo.record("", "a", 1, Duration::ZERO);
+        undo.record(("", 0), ("a", 1), Duration::ZERO);
         assert!(!undo.can_undo() && !undo.can_redo());
         assert_eq!(undo.undo(), None);
         assert_eq!(undo.redo(), None);
@@ -1437,7 +1444,11 @@ mod tests {
             let before = "x".repeat(step as usize);
             let after = "x".repeat(step as usize + 1);
             // Steps a full second apart never coalesce.
-            undo.record(&before, &after, after.len(), Duration::from_secs(step));
+            undo.record(
+                (&before, before.len()),
+                (&after, after.len()),
+                Duration::from_secs(step),
+            );
         }
         let mut depth = 0usize;
         while undo.undo().is_some() {
@@ -1461,7 +1472,7 @@ mod tests {
         assert_eq!(edit.anchor, None);
         assert_eq!(
             edit.undo.undo(),
-            Some(("hello world".to_owned(), 10)),
+            Some(("hello world".to_owned(), 5)),
             "one step back to the pre-commit buffer"
         );
     }
@@ -1482,7 +1493,7 @@ mod tests {
         assert_eq!(edit.undo.redo(), None);
         edit.undo.set_enabled(false);
         edit.set_text("three", &mut hx.cx());
-        edit.undo.record("three", "four", 0, Duration::ZERO);
+        edit.undo.record(("three", 5), ("four", 0), Duration::ZERO);
         assert!(!edit.undo.can_undo());
     }
 
