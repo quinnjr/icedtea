@@ -95,6 +95,20 @@ pub fn aligned(frame: Rectangle, output: Rectangle, free: Rectangle, scale: f64)
     }
 }
 
+/// `area` without the few pixels before the first place where one begins, on an output that starts
+/// at `start` and has them `step` apart: what fills it is not blurred, and not outside it.
+#[must_use]
+pub fn begun_on_one(area: Rectangle, start: (i32, i32), step: i32) -> Rectangle {
+    let past = |at: i32, start: i32| (start - at).rem_euclid(step.max(1));
+    let (across, down) = (past(area.x, start.0), past(area.y, start.1));
+    Rectangle {
+        x: area.x + across,
+        y: area.y + down,
+        width: (area.width - across).max(1),
+        height: (area.height - down).max(1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +151,24 @@ mod tests {
         ] {
             assert_eq!(step(scale), wanted, "{scale}");
         }
+    }
+
+    // Mutation checks: go back to the place before; leave the size as it is; count from 0.
+    #[test]
+    fn what_fills_an_area_begins_with_a_whole_pixel_in_it() {
+        let area = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        let is = |step| begun_on_one(area(1006, 38, 500, 300), (1001, 0), step);
+        assert_eq!(is(1), area(1006, 38, 500, 300));
+        assert_eq!(is(4), area(1009, 40, 497, 298));
+        assert_eq!(is(5), area(1006, 40, 500, 298));
+        assert_eq!(begun_on_one(is(4), (1001, 0), 4), is(4));
+        let small = begun_on_one(area(1, 1, 2, 1), (0, 0), 4);
+        assert_eq!((small.width, small.height), (1, 1));
     }
 
     // Mutation checks: go by the desktop instead of the output; leave out `least`.

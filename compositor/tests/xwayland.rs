@@ -671,6 +671,53 @@ fn an_x11_window_is_no_larger_than_the_screen() {
     assert_has((330, 100));
 }
 
+/// An X11 window begins with a whole pixel of the output, where it opens and wherever it goes by
+/// itself.
+// Mutation checks: leave out `on_pixels` in `add_managed_x11`, or as it configures itself.
+#[test]
+fn an_x11_window_is_on_whole_pixels() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let name = &OutputManagerClient::outputs(&comp.socket)[0].name;
+    let change = OutputChange::ResizeScaled(1600, 1200, 1.25);
+    OutputManagerClient::apply(&comp.socket, name, change);
+    let _panel = TestClient::map_layer_panel(&comp.socket, 30);
+    comp.settle();
+    assert_eq!(comp.output_size(), (1280, 960));
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = map_managed_x11(&conn, &screen, 401, 303);
+    poll_for_window(&comp, map_timeout()).expect("no window");
+    let place = || {
+        let frame = comp.snapshot().windows[0].geometry;
+        (frame.x, frame.y)
+    };
+    assert_eq!(
+        place(),
+        (0, 32),
+        "below the panel, and a pixel begins there"
+    );
+    let bar = i32::from(TITLE_BAR_HEIGHT);
+    for (asked, given) in [((51, 97), (48, 96)), ((203, 149), (200, 148))] {
+        let to = ConfigureWindowAux::new().x(asked.0).y(asked.1 + bar);
+        conn.configure_window(win, &to).expect("ask");
+        conn.flush().expect("flush");
+        let deadline = Instant::now() + map_timeout();
+        while place() != given {
+            assert!(Instant::now() < deadline, "{asked:?}: {:?}", place());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM
 /// takes it out of the active/focused set in the model AND reaches the X
 /// surface as `_NET_WM_STATE_HIDDEN` (the EWMH iconified marker an X11 app

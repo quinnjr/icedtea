@@ -89,7 +89,7 @@ pub struct OutputSurface {
     pub told: Rectangle,
     /// `geometry`, `usable` and the gap at the edges as they were when the windows were last
     /// placed by them, see [`State::settle_windows`]. `None` for an output that has no windows yet.
-    pub settled: Option<(Rectangle, Rectangle, i32)>,
+    pub settled: Option<(Rectangle, Rectangle, i32, f64)>,
 }
 
 /// What a window that is maximized or snapped goes back to.
@@ -3624,7 +3624,7 @@ impl State {
     pub fn output_is_gone(&mut self, output: &OutputSurface) {
         let settled = output
             .settled
-            .map(|(geometry, usable, _)| (geometry, usable));
+            .map(|(geometry, usable, ..)| (geometry, usable));
         let (output_box, free) = settled.unwrap_or((output.geometry, output.usable));
         self.gone_outputs.push(Room {
             output: output_box,
@@ -3651,7 +3651,8 @@ impl State {
     /// laid out anew, and what it goes back to follows like any other window.
     fn settle_windows(&mut self) {
         let gap = self.config.appearance.snap_gap;
-        let is_settled = |o: &OutputSurface| o.settled == Some((o.geometry, o.usable, gap));
+        let now = |o: &OutputSurface| Some((o.geometry, o.usable, gap, o.scale));
+        let is_settled = |o: &OutputSurface| o.settled == now(o);
         let all_settled = self.gone_outputs.is_empty() && self.outputs.values().all(is_settled);
         if self.outputs.is_empty() || all_settled {
             return;
@@ -3689,7 +3690,7 @@ impl State {
                 // Its client may draw it smaller than its zone. That is no reason to ask again.
                 _ if is_settled(output) && moved == below => (below, false),
                 Some(Some(zone)) => is_new(self.snapped_on_pixels(output.usable, zone)),
-                _ => is_new(layout::maximized_geometry(output.usable, gap)),
+                _ => is_new(self.maximized_on_pixels(output.usable)),
             };
             // It may be as large as that by its old picture alone.
             let is_told_anew = is_told_anew && self.undrawn.remove(&id).is_some();
@@ -3722,7 +3723,7 @@ impl State {
         self.move_x11_popups(&before);
         self.gone_outputs.clear();
         for output in self.outputs.values_mut() {
-            output.settled = Some((output.geometry, output.usable, gap));
+            output.settled = now(output);
         }
         for id in before.into_keys() {
             self.dismiss_menus_left_behind(id);
@@ -3836,7 +3837,7 @@ impl State {
         let there = self.outputs.iter().map(|(on, output)| {
             let settled = output
                 .settled
-                .map(|(output, free, _)| Room { output, free });
+                .map(|(output, free, ..)| Room { output, free });
             let kind = if settled.is_some() { 0 } else { 2 };
             let all = Room {
                 output: output.geometry,
@@ -4885,15 +4886,27 @@ impl State {
         }
     }
 
-    /// The part `zone` of `usable`, which is what is free of an output.
-    fn snapped_on_pixels(&self, usable: Rectangle, zone: SnapZone) -> Rectangle {
-        let gap = self.config.appearance.snap_gap;
+    /// Where the output starts that `usable` is of, and how far apart pixels begin on it.
+    fn pixels_of(&self, usable: Rectangle) -> ((i32, i32), i32) {
         let on = self.output_for_window(usable);
         let output = on.and_then(|on| self.outputs.get(&on));
         let (from, step) = output.map_or((usable, 1), |output| {
             (output.geometry, crate::pixels::step(output.scale))
         });
-        layout::snapped_on_pixels(usable, zone, gap, (from.x, from.y), step)
+        ((from.x, from.y), step)
+    }
+
+    /// The part `zone` of `usable`, which is what is free of an output.
+    fn snapped_on_pixels(&self, usable: Rectangle, zone: SnapZone) -> Rectangle {
+        let (start, step) = self.pixels_of(usable);
+        layout::snapped_on_pixels(usable, zone, self.config.appearance.snap_gap, start, step)
+    }
+
+    /// Where a window is that is maximized on an output of which `usable` is free.
+    fn maximized_on_pixels(&self, usable: Rectangle) -> Rectangle {
+        let (start, step) = self.pixels_of(usable);
+        let all = layout::maximized_geometry(usable, self.config.appearance.snap_gap);
+        crate::pixels::begun_on_one(all, start, step)
     }
 
     /// The scale of the output that a window at `frame` is drawn for.
@@ -5402,6 +5415,7 @@ impl State {
         };
         let frame_dims = crate::decoration::frame_rect(content, ssd);
         let geometry = self.place_managed_x11(surface, frame_dims.width, frame_dims.height);
+        let geometry = self.on_pixels(geometry);
         tracing::info!(?sid, %app_id, %title, pid, ?geometry, "managed X11 window mapped");
         let previous = self.focused_id();
         let window_id = self
@@ -5755,8 +5769,7 @@ impl State {
         if target {
             self.unfloat(id, None);
             self.window_manager.set_maximized(id, true)?;
-            let gap = self.config.appearance.snap_gap;
-            self.place(id, layout::maximized_geometry(output_geo, gap));
+            self.place(id, self.maximized_on_pixels(output_geo));
         } else {
             self.float(id);
         }
@@ -9313,9 +9326,7 @@ impl State {
                 };
                 let frame = match output {
                     Some(output) if requested.fullscreen => output.geometry,
-                    Some(output) if requested.maximized => {
-                        layout::maximized_geometry(output.usable, self.config.appearance.snap_gap)
-                    }
+                    Some(output) if requested.maximized => self.maximized_on_pixels(output.usable),
                     _ => placeholder,
                 };
                 // Without an output `mapped` grants neither.
@@ -11361,6 +11372,7 @@ impl wlr::ToplevelHandler for State {
         // drag handle and window buttons) off the top/edge of the output, the
         // same clamp map-time placement applies (review finding #9).
         let frame = self.clamp_frame_onto_output(crate::decoration::frame_rect(content, ssd));
+        let frame = self.on_pixels(frame);
         self.note_client_size(window_id, (frame.width, frame.height), false);
         if self.window_manager.set_geometry(window_id, frame).is_some() {
             self.sync_window_to_scene(window_id);

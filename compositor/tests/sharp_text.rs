@@ -263,6 +263,140 @@ fn a_window_that_is_snapped_is_on_whole_pixels() {
     }
 }
 
+/// So are windows that go to an edge of the screen, with any gap there and below any panel, and
+/// they stay so when the output gets as many more pixels as it is scaled by. One that is fullscreen
+/// has all of the screen.
+// Mutation checks: have a window that is maximized, or the outer edge of one that is snapped, right
+// after the gap; leave out the scale of what the windows were last placed by.
+#[test]
+fn a_window_at_the_edge_of_the_screen_is_on_whole_pixels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    install_icons(dir.path());
+    for (gap, panel) in [(5, 0), (8, 30)] {
+        let mut config = icedtea_registry_schema::default_config();
+        config.appearance.snap_gap = gap;
+        let compositor = Compositor::spawn_configured(config);
+        let output = OutputManagerClient::outputs(&compositor.socket)[0]
+            .name
+            .clone();
+        let _panel = (panel > 0).then(|| TestClient::map_layer_panel(&compositor.socket, panel));
+        let mut client = TestClient::map_decorated_toplevel(&compositor.socket, APP, TITLE);
+        let mut screen = ScreencopyClient::spawn(&compositor.socket);
+        // It is as large as ever for its windows.
+        let (width, height) = (1280, 960);
+        let mut on_each_scale = |what: &str, at_one: Option<Rectangle>| {
+            for scale in [1.25, 1.5, 1.0, 1.75, 1.0] {
+                let px = |side| at_scale(side, scale);
+                let change = OutputChange::ResizeScaled(px(width), px(height), scale);
+                OutputManagerClient::apply(&compositor.socket, &output, change);
+                compositor.settle();
+                let what = format!("{what}, with {gap} and {panel}, at {scale}");
+                wait_for(&what, || {
+                    let is = screen.capture().width == px(width) as u32;
+                    (!is).then(|| "it has another size".to_string())
+                });
+                wait_for(&what, || {
+                    flaw(&screen.capture(), frame_of(&compositor), scale)
+                });
+                let is = frame_of(&compositor);
+                let Some(one) = at_one else {
+                    continue;
+                };
+                let near = 0..step(scale);
+                // The inner edge of a half goes to the left.
+                let by = if one.x > width / 2 {
+                    one.x - is.x
+                } else {
+                    is.x - one.x
+                };
+                assert!(near.contains(&by), "{what}: {is:?}");
+                assert!(near.contains(&(is.y - one.y)), "{what}: {is:?}");
+                let ends = |at: Rectangle| (at.x + at.width, at.y + at.height);
+                if one.x < width / 2 && one.width < width / 2 {
+                    assert!(near.contains(&(ends(one).0 - ends(is).0)), "{what}");
+                } else {
+                    assert_eq!(ends(is).0, ends(one).0, "{what}");
+                }
+                assert_eq!(ends(is).1, ends(one).1, "{what}");
+            }
+        };
+        let change = OutputChange::ResizeScaled(width, height, 1.0);
+        OutputManagerClient::apply(&compositor.socket, &output, change);
+        compositor.settle();
+        let mut hand = Hand(
+            VirtualPointerClient::spawn(&compositor.socket),
+            (width, height),
+        );
+        let at = frame_of(&compositor);
+        let by = (143 - at.x, 157 - at.y);
+        hand.drag(&compositor, (at.x + 60, at.y + 10), by);
+        assert_eq!(frame_of(&compositor).x, 143);
+        on_each_scale("anywhere", None);
+        let free = height - panel;
+        for (to, one) in [
+            (
+                (0, height / 2),
+                Rectangle {
+                    x: gap,
+                    y: panel + gap,
+                    width: width / 2 - 2 * gap,
+                    height: free - 2 * gap,
+                },
+            ),
+            (
+                (width - 1, height / 2),
+                Rectangle {
+                    x: width / 2 + gap,
+                    y: panel + gap,
+                    width: width / 2 - 2 * gap,
+                    height: free - 2 * gap,
+                },
+            ),
+        ] {
+            let at = frame_of(&compositor);
+            let from = (at.x + 60, at.y + 10);
+            hand.drag(&compositor, from, (to.0 - from.0, to.1 - from.1));
+            assert_eq!(frame_of(&compositor), one, "it is snapped");
+            on_each_scale("snapped", Some(one));
+        }
+        client.request_maximize(true);
+        compositor.settle();
+        let all = Rectangle {
+            x: gap,
+            y: panel + gap,
+            width: width - 2 * gap,
+            height: free - 2 * gap,
+        };
+        wait_for("maximized", || {
+            let is = frame_of(&compositor);
+            (is != all).then(|| format!("{is:?}"))
+        });
+        on_each_scale("maximized", Some(all));
+
+        // It opens as it is going to be, too.
+        client.request_fullscreen(true);
+        compositor.settle();
+        for scale in [1.25, 1.5, 1.75] {
+            let (across, down) = (at_scale(width, scale), at_scale(height, scale));
+            let change = OutputChange::ResizeScaled(across, down, scale);
+            OutputManagerClient::apply(&compositor.socket, &output, change);
+            compositor.settle();
+            client.redraw();
+            compositor.settle();
+            let is = frame_of(&compositor);
+            assert_eq!((is.x, is.y, is.width, is.height), (0, 0, width, height));
+            wait_for(&format!("fullscreen at {scale}"), || {
+                let shot = screen.capture();
+                let (right, bottom) = (across as usize - 1, down as usize - 1);
+                let corners = [(0, 0), (right, 0), (0, bottom), (right, bottom)];
+                let of = corners.map(|(x, y)| shot.rgb(x, y));
+                let middle = shot.rgb(right / 2, bottom / 2);
+                (of != [middle; 4]).then(|| format!("{of:?} around {middle:?}"))
+            });
+        }
+    }
+}
+
 /// A window is drawn for the output that has the most of it, and anew as that is another.
 // Mutation checks: go by the first output, or by the largest scale.
 #[test]

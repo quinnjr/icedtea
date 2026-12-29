@@ -127,8 +127,8 @@ pub fn snapped_geometry(output: Rectangle, zone: SnapZone, gap: i32) -> Rectangl
     }
 }
 
-/// [`snapped_geometry`], where two windows beside each other meet at a place that is `step` or a
-/// multiple of it from `start`, so that both are on whole pixels.
+/// [`snapped_geometry`], where each window begins at a place that is `step` or a multiple of it
+/// from `start`, and so with a whole pixel. Two beside each other are as far apart as ever.
 #[must_use]
 pub fn snapped_on_pixels(
     output: Rectangle,
@@ -158,7 +158,7 @@ pub fn snapped_on_pixels(
         }
         Left | Right => {}
     }
-    at
+    crate::pixels::begun_on_one(at, start, step)
 }
 
 /// The geometry a maximized window occupies: the output rect inset by
@@ -226,7 +226,7 @@ mod tests {
 
     /// Two windows meet as far from where the output begins as the step says, and leave as much
     /// free between them and around as ever.
-    // Mutation checks: count from 0; move only one of the two.
+    // Mutation checks: count from 0; move only one of the two; leave the outer edges as they are.
     #[test]
     fn snapped_windows_meet_on_a_whole_pixel() {
         use SnapZone::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
@@ -256,6 +256,13 @@ mod tests {
                 let (top, bottom) = (at(top), at(bottom));
                 assert_eq!((bottom.y - start.1) % 4, 0, "{bottom:?}");
                 assert_eq!(top.y + top.height + 2 * gap, bottom.y);
+            }
+            for zone in [Left, Right, Top, Bottom, TopLeft, BottomLeft, TopRight] {
+                let is = at(zone);
+                assert_eq!(((is.x - start.0) % 4, (is.y - start.1) % 4), (0, 0));
+                let plain = snapped_geometry(output, zone, gap);
+                assert!(is.x >= output.x + gap && is.y >= output.y + gap, "{zone:?}");
+                assert!(is.width > plain.width - 4 && is.height > plain.height - 4);
             }
             for zone in [Right, TopRight, BottomRight] {
                 let (is, plain) = (at(zone), snapped_geometry(output, zone, gap));
