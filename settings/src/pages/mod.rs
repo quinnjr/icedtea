@@ -49,8 +49,9 @@ impl Column {
     }
 }
 
-/// How narrow a text field gets, in px.
-const FIELD_MIN_PX: i32 = 200;
+/// How narrow a text field gets, in px, without its padding: in a window of 480 px there is this
+/// much beside a narrow column of names.
+const FIELD_MIN_PX: i32 = 180;
 
 /// A text field as wide as its row, whatever is in it.
 pub(crate) fn wide_field(entry: View<Msg>) -> View<Msg> {
