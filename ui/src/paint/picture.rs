@@ -64,6 +64,9 @@ pub(crate) fn rgba_info(width: u32, height: u32) -> Option<ImageInfo> {
     ))
 }
 
+/// How many images are kept. One that a program sends anew all the time is never asked for again.
+const MOST_IMAGES: usize = 256;
+
 /// Whether `part` is to be averaged to be in `size` px. Not if that is so much that it takes long,
 /// or would be made anew for each frame.
 fn is_averaged(part: IRect, size: (i32, i32)) -> bool {
@@ -80,7 +83,7 @@ fn resized(image: &Image, part: IRect, size: (i32, i32)) -> Option<Image> {
         size,
     };
     KEPT.with_borrow_mut(|kept| {
-        if let Some(at) = kept.iter().position(|(is, _)| *is == key) {
+        if let Some(at) = kept.iter().rposition(|(is, _)| *is == key) {
             let found = kept.remove(at);
             let image = found.1.clone();
             kept.push(found);
@@ -109,7 +112,8 @@ fn resized(image: &Image, part: IRect, size: (i32, i32)) -> Option<Image> {
         kept.push((key, made.clone()));
         let mut room = MOST_KEPT;
         let mut first = kept.len();
-        while first > 0 && bytes(kept[first - 1].0.size) <= room {
+        while first > 0 && kept.len() - first < MOST_IMAGES && bytes(kept[first - 1].0.size) <= room
+        {
             first -= 1;
             room -= bytes(kept[first].0.size);
         }
@@ -173,5 +177,23 @@ mod tests {
                 assert_eq!(made[0].unique_id(), made[1].unique_id(), "{scale:?}");
             });
         }
+    }
+
+    /// An icon that a program sends anew all the time does not fill what is kept.
+    // Mutation check: limit the bytes only.
+    #[test]
+    fn only_the_last_images_are_kept() {
+        let info = rgba_info(64, 64).expect("a size");
+        let whole = IRect::new(0, 0, 64, 64);
+        let mut sent = (0..MOST_IMAGES + 9)
+            .map(|_| Image::from_raster_data(&info, &[90; 64 * 64 * 4], 64 * 4).expect("an image"));
+        let first = sent.next().expect("one");
+        let made = resized(&first, whole, (16, 16)).expect("made");
+        for image in sent {
+            resized(&image, whole, (16, 16)).expect("made");
+        }
+        assert_eq!(KEPT.with_borrow(Vec::len), MOST_IMAGES);
+        let again = resized(&first, whole, (16, 16)).expect("made");
+        assert_ne!(made.unique_id(), again.unique_id());
     }
 }
