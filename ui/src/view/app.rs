@@ -2085,6 +2085,7 @@ fn dismiss_popup_on_press<Msg: Clone + 'static>(
     else {
         return None;
     };
+    rt.focus.note_press();
     // A new press, so this button's last release is past.
     rt.spent_clicks.retain(|spent| spent != button);
     let is_on_window = rt.pointer_target == SurfaceTarget::Window;
