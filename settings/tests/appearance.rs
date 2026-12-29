@@ -119,7 +119,7 @@ fn page_paints_at_rest(theme: &str, page: &str, ids: &[&str]) {
         (frame, allocations, latest_probe_points(report.path()))
     };
     let top = look(frame);
-    let is_all = ids.iter().all(|id| top.1.get(*id).is_none_or(&is_shown));
+    let is_all = ids.iter().all(|id| top.1.get(*id).is_none_or(is_shown));
     // The page is longer than the window: the rest of it is seen from its end.
     let end = (!is_all).then(|| {
         let (w, h) = (top.0.width, top.0.height);

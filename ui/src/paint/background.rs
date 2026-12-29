@@ -496,7 +496,7 @@ pub fn layer_tile(
             // 10x40 image is (200, 800), not (200, 40).
             let given_w = x.resolve(&w_ctx);
             let given_h = y.resolve(&h_ctx);
-            let ratio = (iw > 0.0 && ih > 0.0).then(|| ih / iw);
+            let ratio = (iw > 0.0 && ih > 0.0).then_some(ih / iw);
             match (given_w, given_h, ratio) {
                 (Some(w), None, Some(r)) => (w, w * r),
                 (None, Some(h), Some(r)) => (h / r, h),
