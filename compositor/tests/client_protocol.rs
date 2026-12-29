@@ -5418,6 +5418,65 @@ fn preedit_overlay_hides_on_text_input_disable() {
     assert!(hidden, "text-input disable must hide the composing overlay");
 }
 
+/// What is composed for a password is not shown in clear beside the field, whatever client it is,
+/// and goes as the field turns into one, without a word of the IME.
+// Mutation checks: show it for any field; look at the field only as the IME says something. (To look
+// at it only with each turn of the loop shows nothing either: that is before the next frame.)
+#[test]
+fn what_is_composed_for_a_password_is_not_shown() {
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut im = InputMethodClient::spawn(&comp.socket);
+    let mut ti = TextInputClient::spawn(&comp.socket);
+    assert!(
+        ti.wait_until(|c| c.entered() >= 1),
+        "text-input never focused"
+    );
+    ti.enable();
+    ti.commit_with("q", 1, 1, (100, 200, 2, 16));
+    assert!(im.wait_until(|s| s.activates() >= 1), "IME never activated");
+
+    let mut round = 0;
+    let mut compose = |im: &mut InputMethodClient, ti: &mut TextInputClient| {
+        round += 1;
+        let text = format!("geheim{round}");
+        im.send_commit(Some(&text), None, None);
+        assert!(
+            ti.wait_until(|c| c.preedits().last() == Some(&text)),
+            "the app has not got {text}: {:?}",
+            ti.preedits()
+        );
+    };
+    for (hint, purpose) in [(0, 8), (0, 9), (0x40, 0), (0x80, 0), (0xc0, 8)] {
+        for content in [(0, 0), (hint, purpose)] {
+            ti.set_content(content.0, content.1);
+            // What the IME says is only taken once it has heard all.
+            assert!(
+                im.wait_until(|s| s.content_types().last() == Some(&content)),
+                "{content:?}: {:?}",
+                im.content_types()
+            );
+            im.pump();
+            let is_shown = content == (0, 0);
+            if !is_shown {
+                assert!(
+                    comp.wait_until_preedit_overlay(|v| v.is_none()),
+                    "{content:?}: it is still there"
+                );
+            }
+            compose(&mut im, &mut ti);
+            if is_shown {
+                assert!(comp.wait_until_preedit_overlay(|v| v.is_some()));
+            } else {
+                for _ in 0..5 {
+                    assert_eq!(comp.preedit_overlay(), None, "{content:?}");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+}
+
 /// M8-7: the `GetState` snapshot carries the IME's activation state.
 /// Preamble mirrors test 8 (enable + commit a caret, activate); deactivation
 /// mirrors test 8b (destroy the text-input, wait for the deactivate) — the

@@ -37,7 +37,7 @@ bitflags::bitflags! {
 }
 
 /// One `wl_keyboard.key`, translated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyEvent {
     /// The raw `wl_keyboard.key` evdev code. XKB's is this + 8.
     pub keycode: u32,
@@ -64,6 +64,36 @@ pub struct KeyEvent {
     pub repeat: bool,
     pub serial: u32,
     pub time_ms: u32,
+}
+
+impl std::fmt::Debug for KeyEvent {
+    /// It may be of a password: which key it is of those that write is not printed, nor what it
+    /// writes, also as it is let go or as an accent waits for its letter.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let writes = |sym: xkb::Keysym| {
+            use xkb::keysyms::{KEY_dead_grave, KEY_dead_longsolidusoverlay};
+            let is_dead = (KEY_dead_grave..=KEY_dead_longsolidusoverlay).contains(&sym.raw());
+            is_dead || sym.key_char().is_some_and(|c| !c.is_control())
+        };
+        let is_text = self.utf8.is_some() || writes(self.keysym) || writes(self.base);
+        let hidden = format_args!("<text>");
+        let which: [&dyn std::fmt::Debug; 4] = match is_text {
+            true => [&hidden; 4],
+            false => [&self.keycode, &self.keysym, &self.base, &self.utf8],
+        };
+        f.debug_struct("KeyEvent")
+            .field("keycode", which[0])
+            .field("keysym", which[1])
+            .field("base", which[2])
+            .field("utf8", which[3])
+            .field("mods", &self.mods)
+            .field("consumed", &self.consumed)
+            .field("pressed", &self.pressed)
+            .field("repeat", &self.repeat)
+            .field("serial", &self.serial)
+            .field("time_ms", &self.time_ms)
+            .finish()
+    }
 }
 
 impl KeyEvent {
@@ -649,6 +679,35 @@ mod tests {
     fn us() -> Keymap {
         Keymap::from_string(include_str!("../../tests/fixtures/keymaps/us.xkb"))
             .expect("the vendored us keymap compiles")
+    }
+
+    /// A key that writes does not say which it is, pressed or let go. All others do.
+    // Mutation checks: go by the text alone; print one of the four; leave out the accents; hide
+    // them all.
+    #[test]
+    fn a_key_that_writes_is_not_printed() {
+        const KEY_ESC: u32 = 1;
+        const KEY_LEFT: u32 = 105;
+        let mut keymap = us();
+        let mut printed = |key, pressed| format!("{:?}", keymap.translate(key, pressed, 7, 1234));
+        for (key, pressed) in [(KEY_A, true), (KEY_A, false), (KEY_1, true), (KEY_1, false)] {
+            let it = printed(key, pressed);
+            let hidden = "KeyEvent { keycode: <text>, keysym: <text>, base: <text>, utf8: <text>, \
+                          mods: ";
+            assert!(it.starts_with(hidden), "{it}");
+            assert!(it.contains(&format!("pressed: {pressed}")), "{it}");
+        }
+        for key in [KEY_ESC, KEY_LEFT, KEY_TAB, KEY_LEFTSHIFT, KEY_LEFTCTRL] {
+            let it = printed(key, true);
+            assert!(
+                it.starts_with(&format!("KeyEvent {{ keycode: {key}, ")),
+                "{it}"
+            );
+            assert!(!it.contains("<text>"), "{it}");
+        }
+        let mut accent = keymap.translate(KEY_ESC, true, 7, 1234);
+        accent.keysym = xkb::Keysym::dead_acute;
+        assert!(format!("{accent:?}").contains("keysym: <text>"));
     }
 
     #[test]

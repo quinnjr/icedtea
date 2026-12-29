@@ -7499,6 +7499,15 @@ impl TextInputClient {
         self.flush();
     }
 
+    /// Say what the text is, in the values of the protocol, and commit.
+    pub fn set_content(&mut self, hint: u32, purpose: u32) {
+        let hint = zwp_text_input_v3::ContentHint::from_bits_truncate(hint);
+        let purpose = zwp_text_input_v3::ContentPurpose::try_from(purpose).expect("a purpose");
+        self.text_input.set_content_type(hint, purpose);
+        self.text_input.commit();
+        self.flush();
+    }
+
     /// Disable text input on the current surface and commit.
     pub fn disable(&mut self) {
         self.text_input.disable();

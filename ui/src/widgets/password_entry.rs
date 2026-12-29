@@ -18,7 +18,7 @@ use crate::layout::Rect;
 use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::edit::{EditOutcome, TextEditState};
+use crate::widgets::edit::{EditOutcome, Privacy, TextEditState};
 use crate::widgets::{
     PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
 };
@@ -115,11 +115,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         // (mirrors `SearchEntryC::build`); without this no password entry
         // is ever a Tab stop.
         node.add_class(FOCUSABLE_CLASS);
-        let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        let mut edit = TextEditState::build(
+            node,
+            props.str(PropName::Text).unwrap_or(""),
+            Privacy::Password,
+            cx,
+        );
         edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
-        edit.visibility = false;
-        edit.keep_secret();
-        edit.reshape(cx);
         let caps_node = Node::with_classes("image", &["caps-lock-indicator"]);
         edit.text_node.append_child(&caps_node);
         let peek_node = props.bool(PropName::ShowArrow, false).then(|| {

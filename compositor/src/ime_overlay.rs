@@ -16,7 +16,7 @@
 //!   [`crate::input_method::place_below_clamped`] — never reimplementing
 //!   clamping — and [`should_show`] pins the single hide rule: the overlay
 //!   is visible if and only if the committed generation carries non-empty
-//!   preedit text.
+//!   preedit text, for a field that anybody may read.
 
 use icedtea_contract::Rectangle;
 
@@ -33,13 +33,33 @@ pub const OVERLAY_PAD_X: i32 = 8;
 /// a delete, a preedit-clear, and deactivation all converge here. Whitespace-
 /// only preedit shapes to nothing (see `rasterize_title`'s `None` case) and
 /// is treated as hidden, matching the show path which hides on `None`.
-pub fn should_show(committed: &wlr::CommittedImeState) -> bool {
+///
+/// `field` is what the client says of the field. Without one nothing is composed.
+pub fn should_show(
+    committed: &wlr::CommittedImeState,
+    field: Option<&wlr::CommittedTextInputState>,
+) -> bool {
+    if field.is_none_or(is_private) {
+        return false;
+    }
     committed.preedit.as_ref().is_some_and(|preedit| {
         // `rasterize_title` returns `None` for empty *or* whitespace-only
         // text with no glyphs, so a spaces-only composition must not claim
         // to be visible — it would vanish mid-compose.
         !preedit.text.trim().is_empty()
     })
+}
+
+/// Whether what is written in `field` is nobody's business: a password or a PIN, or a text that is
+/// hidden or sensitive in another way. The client shows as much of it as it wants to.
+pub fn is_private(field: &wlr::CommittedTextInputState) -> bool {
+    // Of `zwp_text_input_v3`: `content_purpose` and `content_hint`.
+    const PASSWORD: u32 = 8;
+    const PIN: u32 = 9;
+    const HIDDEN_TEXT: u32 = 0x40;
+    const SENSITIVE_DATA: u32 = 0x80;
+    matches!(field.content_purpose, PASSWORD | PIN)
+        || field.content_hint & (HIDDEN_TEXT | SENSITIVE_DATA) != 0
 }
 
 /// The shaped size of a preedit string: its pixel width and the cursor's x
@@ -197,6 +217,45 @@ mod tests {
         }
     }
 
+    fn field(content_hint: u32, content_purpose: u32) -> wlr::CommittedTextInputState {
+        wlr::CommittedTextInputState {
+            surrounding_text: None,
+            surrounding_cursor: 0,
+            surrounding_anchor: 0,
+            content_hint,
+            content_purpose,
+            text_change_cause: 0,
+            cursor_rectangle: wlr::Box2D::new(0, 0, 1, 16),
+        }
+    }
+
+    // Mutation checks: leave out any of the four, or that there has to be a field.
+    #[test]
+    fn what_is_composed_for_a_password_never_shows() {
+        let composed = committed(Some("nihon"), None, (0, 0));
+        for (hint, purpose, shows) in [
+            (0, 0, true),
+            // Completion, multiline; a name, a terminal.
+            (0x1, 0, true),
+            (0x200, 0, true),
+            (0, 7, true),
+            (0, 13, true),
+            (0, 8, false),
+            (0, 9, false),
+            (0x40, 0, false),
+            (0x80, 0, false),
+            (0x2c1, 13, false),
+        ] {
+            let field = field(hint, purpose);
+            assert_eq!(
+                should_show(&composed, Some(&field)),
+                shows,
+                "{hint:#x} {purpose}"
+            );
+        }
+        assert!(!should_show(&composed, None));
+    }
+
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle {
         Rectangle {
             x,
@@ -209,7 +268,7 @@ mod tests {
     #[test]
     fn no_preedit_never_shows() {
         assert!(
-            !should_show(&committed(None, None, (0, 0))),
+            !should_show(&committed(None, None, (0, 0)), Some(&field(0, 0))),
             "nothing committed, nothing to show"
         );
     }
@@ -217,7 +276,7 @@ mod tests {
     #[test]
     fn empty_preedit_never_shows() {
         assert!(
-            !should_show(&committed(Some(""), None, (0, 0))),
+            !should_show(&committed(Some(""), None, (0, 0)), Some(&field(0, 0))),
             "an empty preedit shapes to nothing"
         );
     }
@@ -225,7 +284,7 @@ mod tests {
     #[test]
     fn commit_string_without_preedit_hides() {
         assert!(
-            !should_show(&committed(None, Some("日本"), (0, 0))),
+            !should_show(&committed(None, Some("日本"), (0, 0)), Some(&field(0, 0))),
             "a commit-string carries no composing text"
         );
     }
@@ -233,7 +292,7 @@ mod tests {
     #[test]
     fn delete_without_preedit_hides() {
         assert!(
-            !should_show(&committed(None, None, (2, 0))),
+            !should_show(&committed(None, None, (2, 0)), Some(&field(0, 0))),
             "a delete carries no composing text"
         );
     }
@@ -241,7 +300,7 @@ mod tests {
     #[test]
     fn non_empty_preedit_shows() {
         assert!(
-            should_show(&committed(Some("nihon"), None, (0, 0))),
+            should_show(&committed(Some("nihon"), None, (0, 0)), Some(&field(0, 0))),
             "composing text must be visible"
         );
     }

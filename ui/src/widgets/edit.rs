@@ -244,6 +244,18 @@ impl UndoStack {
     }
 }
 
+/// Who is to read the text of a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Privacy {
+    /// Whoever sees the field.
+    Shown,
+    /// Nobody, until it is shown: see [`TextEditState::set_visibility`].
+    Hidden,
+    /// It is a password, and hidden. It can be shown, and stays as secret then. There is no undo,
+    /// which would keep each text there was, and what the buffer leaves behind in memory is wiped.
+    Password,
+}
+
 /// The editing state all five entry kinds embed.
 pub struct TextEditState {
     /// The plain-text buffer, as the model sees it.
@@ -287,7 +299,7 @@ pub struct TextEditState {
     pub selection_node: Option<Node>,
     /// Whether what is typed goes here.
     has_focus: bool,
-    /// See [`TextEditState::keep_secret`].
+    /// See [`Privacy::Password`].
     is_secret: bool,
     /// What [`TextEditState::visibility`] was as the input method was last told of the field, while
     /// it is one for it.
@@ -298,8 +310,9 @@ impl TextEditState {
     /// GTK's own invisible character.
     const INVISIBLE: char = '\u{2022}';
 
-    /// Build the shared `text` subtree under `parent`.
-    pub fn build(parent: &Node, text: &str, cx: &mut BuildCx<'_>) -> Self {
+    /// Build the shared `text` subtree under `parent`. Nothing of a `text` that nobody is to read is
+    /// laid out or kept, not even at first.
+    pub fn build(parent: &Node, text: &str, privacy: Privacy, cx: &mut BuildCx<'_>) -> Self {
         let text_node = Node::new("text");
         parent.append_child(&text_node);
         let placeholder_node = Node::new("placeholder");
@@ -324,9 +337,9 @@ impl TextEditState {
             shown_width: f32::INFINITY,
             block: None,
             inset: 0.0,
-            undo: UndoStack::new(true),
+            undo: UndoStack::new(privacy != Privacy::Password),
             overwrite: false,
-            visibility: true,
+            visibility: privacy == Privacy::Shown,
             max_length: None,
             text_node,
             placeholder_node,
@@ -334,19 +347,12 @@ impl TextEditState {
             preedit: None,
             selection_node: None,
             has_focus: false,
-            is_secret: false,
+            is_secret: privacy == Privacy::Password,
             told: None,
         };
+        this.make_room(SECRET_ROOM);
         this.reshape(cx);
         this
-    }
-
-    /// Have the text for a password from now on. There is no undo, which would keep each text there
-    /// was, and what the buffer leaves behind in memory is wiped.
-    pub fn keep_secret(&mut self) {
-        self.is_secret = true;
-        self.undo = UndoStack::new(false);
-        self.make_room(SECRET_ROOM);
     }
 
     /// Show the text or hide it. What is typed while it is hidden is as secret as a password, and
@@ -512,7 +518,10 @@ impl TextEditState {
     /// Where the caret comes to by a `step`. The layout can be that of what was there before the
     /// last key.
     fn stepped(&self, step: fn(&str, usize) -> usize) -> usize {
-        self.of_display(step(&self.display(), self.in_display(self.cursor)))
+        let display = self.display();
+        let to = step(&display, self.in_display(self.cursor));
+        self.wipe(display);
+        self.of_display(to)
     }
 
     /// Whether what is typed takes the place of what is after the caret.
@@ -675,13 +684,18 @@ impl TextEditState {
         })
     }
 
-    /// Push the `ImeSync` for a buffer or caret move while focused.
+    /// Push the `ImeSync` for a buffer or caret move while focused. For a text that was shown and is
+    /// hidden now that begins another session, and what was composed in the last one is gone. That
+    /// of a password goes on.
     pub fn ime_resync<Msg>(
         &mut self,
         cx: &mut EventCx<'_, Msg>,
         hint: ContentHint,
         purpose: ContentPurpose,
     ) {
+        if self.told == Some(true) && !self.visibility && !self.is_secret {
+            self.apply_ime_preedit(None);
+        }
         let tree = cx.tree;
         let node = cx.node;
         cx.cmds.push(self.ime_sync_cmd(hint, purpose, tree, node));
@@ -1323,7 +1337,7 @@ pub fn paint_preedit_run(
 
 #[cfg(test)]
 mod tests {
-    use super::{TextEditState, UndoStack, clamp_to_boundary};
+    use super::{Privacy, TextEditState, UndoStack, clamp_to_boundary};
     use crate::css::node::Node;
     use crate::text_input::Preedit;
     use crate::widgets::Headless;
@@ -1332,7 +1346,7 @@ mod tests {
     fn edit_with(text: &str) -> (Headless, TextEditState) {
         let mut hx = Headless::new();
         let parent = Node::new("entry");
-        let state = TextEditState::build(&parent, text, &mut hx.cx());
+        let state = TextEditState::build(&parent, text, Privacy::Shown, &mut hx.cx());
         (hx, state)
     }
 
@@ -1794,7 +1808,7 @@ mod tests {
         use crate::layout::Rect;
         let mut hx = crate::widgets::Headless::new();
         let node = Node::new("entry");
-        let edit = TextEditState::build(&node, "hi", &mut hx.cx());
+        let edit = TextEditState::build(&node, "hi", Privacy::Shown, &mut hx.cx());
         let high = edit.layout.size().1;
         let top = |height: f32| edit.line_rect(Rect::new(3.0, 5.0, 50.0, height)).y;
         assert_eq!(top(high), 5.0);

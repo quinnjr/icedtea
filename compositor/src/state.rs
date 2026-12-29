@@ -10541,6 +10541,7 @@ impl wlr::LoopHandler for State {
         self.tell_of_inhibitors();
         self.keep_grip_cursor();
         self.keep_button_hover();
+        self.hide_private_preedit();
         self.quitting
     }
 }
@@ -11759,6 +11760,19 @@ impl State {
         }
     }
 
+    /// A field can turn private while something is composed for it, of which nothing tells but its
+    /// state: that is looked at with each turn of the loop while the overlay is shown.
+    fn hide_private_preedit(&mut self) {
+        if self.preedit_overlay.is_none() {
+            return;
+        }
+        let field = self.wayland.runtime();
+        let field = field.and_then(wlr::Runtime::committed_text_input_state);
+        if field.as_ref().is_none_or(crate::ime_overlay::is_private) {
+            self.hide_preedit_overlay();
+        }
+    }
+
     /// Refresh the preedit overlay from the IME's committed generation:
     /// show or update while it carries composing text, hide otherwise.
     /// Called from `SeatHandler::input_method_committed`, which fires at the
@@ -11774,7 +11788,8 @@ impl State {
             self.hide_preedit_overlay();
             return;
         };
-        if !crate::ime_overlay::should_show(&committed) {
+        let field = rt.committed_text_input_state();
+        if !crate::ime_overlay::should_show(&committed, field.as_ref()) {
             self.hide_preedit_overlay();
             return;
         }
