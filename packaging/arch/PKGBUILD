@@ -235,6 +235,7 @@ package_icedtea-desktop-git() {
     engrampa
     firefox
     gnome-disk-utility
+    dosfstools # with which it formats FAT, as most USB sticks have
     mate-calc
     mate-system-monitor
     mousepad
@@ -277,6 +278,8 @@ package_icedtea-desktop-git() {
     'ffmpegthumbnailer: previews of videos in Thunar'
     'gst-libav: more formats for Totem and Rhythmbox'
     'gst-plugins-ugly: more formats for Totem and Rhythmbox'
+    'exfatprogs: format exFAT in Disks'
+    'ntfsprogs: format NTFS in Disks'
     'gvfs-afc: iPhones and iPads'
     'gvfs-nfs: NFS shares'
     '7zip: 7z archives in Engrampa'
