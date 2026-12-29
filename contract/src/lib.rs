@@ -4,6 +4,7 @@ pub mod expiry;
 pub mod notifications;
 pub mod pixels;
 pub mod system;
+pub mod transfer;
 pub mod types;
 
 /// What `icedtea-session <request>` exits with when it may still be done: logind has it and does
