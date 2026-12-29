@@ -296,9 +296,28 @@ impl SettingsDriver {
     }
 
     /// Look where the window is, and how large the outputs are: it goes along with its own.
+    ///
+    /// The compositor has its new size before the app has laid itself out for that, and until then
+    /// what the app says of its widgets is of the old one.
     pub fn find_window(&mut self) {
-        self.output = Self::outputs_size(&self.compositor);
-        (self.origin, self.window_size) = self.wait_for_window_origin();
+        let started = Instant::now();
+        loop {
+            self.output = Self::outputs_size(&self.compositor);
+            (self.origin, self.window_size) = self.wait_for_window_origin();
+            let (width, height) = self.window_size;
+            let root = self.is_shown("root").then(|| self.alloc("root"));
+            if root
+                .as_ref()
+                .is_some_and(|is| (is.w, is.h) == (width, height - TITLE_BAR_HEIGHT))
+            {
+                return;
+            }
+            assert!(
+                started.elapsed() < BOOT,
+                "it is not laid out for {width}x{height}: {root:?}"
+            );
+            std::thread::sleep(POLL);
+        }
     }
 
     /// Poll the compositor's own model for this settings window's placement.
