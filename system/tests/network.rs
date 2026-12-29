@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use icedtea_contract::system::{
-    ConnectionKind, Link, NETWORK_IFACE, NetworkState, Reach, SystemError, Unplugged, WifiSecurity,
+    ConnectionKind, Link, MAX_CONNECTIONS, NETWORK_IFACE, NetworkState, Reach, SystemError,
+    Unplugged, WifiSecurity,
 };
 use support::client::Network;
 use support::{Mock, Reply, Stage, changes, error, path, signals, wait, world};
@@ -517,9 +518,11 @@ fn the_connection_of_a_cable_is_there_by_itself() {
 
 /// A wired connection that no card can have now has no cable: that of a card without one, and
 /// one that is bound to it. What has its cable, is up or needs none is not told of; nor is any
-/// while networking is off, or while a card has not said what it can have.
+/// while networking is off, while a card has not said what it can have, or while one is not
+/// managed: it can be had for the asking.
 // Mutation checks: tell of all that are off; of one that is up; of what is no wired connection;
-// go by one card alone; tell of them while networking is off, or without the word of each card.
+// go by one card alone; tell of them while networking is off, or without the word of each card;
+// with a wired card that is not managed; tell of none with another device that is not.
 #[test]
 fn a_connection_without_a_cable_is_told_of() {
     let Some(mut world) = world() else { return };
@@ -548,10 +551,20 @@ fn a_connection_without_a_cable_is_told_of() {
         ("AvailableConnections", Variant::from(all))
     };
     nm.put_value(WLAN, DEVICE, "AvailableConnections", can_have(&[1]).1);
-    let none = || ("ActiveConnection", path("/"));
-    nm.put(&card(4), DEVICE, &[none(), can_have(&[5])]);
+    let device = |kind: u32, is_managed: bool| {
+        [
+            ("ActiveConnection", path("/")),
+            ("DeviceType", kind.into()),
+            ("Managed", is_managed.into()),
+        ]
+    };
+    nm.put(&card(4), DEVICE, &device(1, true));
+    nm.put_value(&card(4), DEVICE, "AvailableConnections", can_have(&[5]).1);
     // It says so later.
-    nm.put(&card(5), DEVICE, &[none()]);
+    nm.put(&card(5), DEVICE, &device(1, true));
+    // The end of a container's.
+    nm.put(&card(6), DEVICE, &device(20, false));
+    nm.put_value(&card(6), DEVICE, "AvailableConnections", can_have(&[]).1);
     nm.appear();
     let client = world.start();
     let network = Network::new(&client).unwrap();
@@ -576,6 +589,15 @@ fn a_connection_without_a_cable_is_told_of() {
     is_told(&["bound-to-2", "wired-2"]);
     nm.set(&card(5), DEVICE, &[can_have(&[6, 7])]);
     is_told(&[]);
+    // Another program has a card, with a cable or not, and lets go of it.
+    nm.set(&card(5), DEVICE, &[can_have(&[])]);
+    is_told(&["bound-to-2", "wired-2"]);
+    nm.set(&card(5), DEVICE, &[("Managed", false.into())]);
+    is_told(&[]);
+    nm.set(&card(5), DEVICE, &[("Managed", true.into())]);
+    is_told(&["bound-to-2", "wired-2"]);
+    nm.set(&card(5), DEVICE, &[can_have(&[6, 7])]);
+    is_told(&[]);
     // One that is up has its cable, whatever its card says at the moment.
     let active = format!("{ROOT}/ActiveConnection/50");
     let up = [
@@ -595,6 +617,41 @@ fn a_connection_without_a_cable_is_told_of() {
     network.set_networking_enabled(false).unwrap();
     is_told(&[]);
     assert_eq!(news.try_iter().count(), 0);
+}
+
+/// Of more connections than are told, those that are have no cable all the same.
+// Mutation check: have them in the order of their uuids.
+#[test]
+fn of_many_without_a_cable_the_same_are_told() {
+    let Some(mut world) = world() else { return };
+    let air = Air::new();
+    let nm = network_manager_in(world.system(), &air);
+    for n in 100..250_u32 {
+        let wired = settings(&[
+            ("connection", "id", format!("Wired {n}").into()),
+            ("connection", "uuid", format!("uuid-{}", 999 - n).into()),
+            ("connection", "type", "802-3-ethernet".into()),
+        ]);
+        air.saved.lock().unwrap().insert(saved(n), wired);
+        nm.put(&saved(n), PROFILE, &[("Flags", 0_u32.into())]);
+    }
+    let none = Variant::from(Vec::<OwnedObjectPath>::new());
+    nm.put_value(WLAN, DEVICE, "AvailableConnections", none);
+    nm.appear();
+    let network = Network::new(&world.start()).unwrap();
+    // The names of the last are not in it.
+    let is_full = |s: &NetworkState| {
+        let has = |name: &str| s.connections.iter().any(|c| c.name == name);
+        s.connections.len() == MAX_CONNECTIONS && has("Wired 100") && has("Wired 226")
+    };
+    let now = state(&network, is_full);
+    let unplugged = network.get_unplugged().unwrap().0;
+    assert_eq!(unplugged.len(), MAX_CONNECTIONS);
+    let mut wired = now
+        .connections
+        .iter()
+        .filter(|c| c.kind == ConnectionKind::Wired);
+    assert!(wired.all(|c| unplugged.contains(&c.uuid)));
 }
 
 #[test]

@@ -47,7 +47,15 @@ static SPEC: Spec = Spec {
                 "PrimaryConnection",
             ],
         ),
-        (DEVICE, &["ActiveConnection", "AvailableConnections"]),
+        (
+            DEVICE,
+            &[
+                "ActiveConnection",
+                "AvailableConnections",
+                "DeviceType",
+                "Managed",
+            ],
+        ),
         (WIRELESS, &["AccessPoints", "ActiveAccessPoint", "LastScan"]),
         (
             POINT,
@@ -336,6 +344,19 @@ fn state(
     }
 }
 
+/// `NMDeviceType`: a wired card.
+const ETHERNET: u32 = 1;
+
+/// What this device can have now, if that is all: NetworkManager lists nothing for a card
+/// that it leaves alone, and takes it over all the same once it is asked to.
+fn available(mirror: &Mirror, device: &str) -> Option<Vec<String>> {
+    let is_wired = mirror.get(device, DEVICE, "DeviceType") == Some(ETHERNET);
+    if is_wired && mirror.get(device, DEVICE, "Managed") != Some(true) {
+        return None;
+    }
+    mirror.objects(device, DEVICE, "AvailableConnections")
+}
+
 /// The wired connections that are off and that no device can have now: there is no cable, or
 /// not in the card that it is for. None where not all is known, as the user could then not
 /// connect what would work.
@@ -346,21 +367,22 @@ fn unplugged(mirror: &Mirror, profiles: &Profiles) -> Unplugged {
     }
     let available = mirror
         .paths(DEVICE)
-        .map(|device| mirror.objects(device, DEVICE, "AvailableConnections"))
+        .map(|device| available(mirror, device))
         .collect::<Option<Vec<_>>>();
     let Some(available) = available else {
         return Unplugged::default();
     };
     let available: HashSet<String> = available.into_iter().flatten().collect();
-    let mut all: Vec<String> = profiles
+    let mut all: Vec<(&str, &str)> = profiles
         .iter()
         .filter(|(path, p)| p.is_ethernet && !p.uuid.is_empty() && !passing(mirror, path))
         .filter(|(path, _)| !available.contains(*path))
         .filter(|(_, p)| link_of(mirror, &p.uuid) == Link::Off)
-        .map(|(_, p)| p.uuid.clone())
+        .map(|(_, p)| (p.name.as_str(), p.uuid.as_str()))
         .collect();
-    all.sort();
-    Unplugged(all)
+    // As the state has them, so that where both are cut each that is left there is here, too.
+    all.sort_unstable();
+    Unplugged(all.iter().map(|(_, uuid)| (*uuid).to_owned()).collect())
 }
 
 /// The most connected first.
