@@ -3,6 +3,9 @@
 //! [`Painting::Check`] says so after each step of an app that has a bit of everything, and to
 //! which random things happen. Each seed is printed, and so are its steps; `ICEDTEA_SEED=n` has it
 //! do more of one seed, and `n-m` of all from the one to the other.
+//!
+//! Known: with 400 steps, the seeds 17, 18 (at 1.25) and 42 differ by at most 2 of 255 in one or two
+//! pixels, and there is no tolerance for that on purpose.
 
 use super::*;
 use crate::layout::Align;

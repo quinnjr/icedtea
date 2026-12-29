@@ -301,6 +301,46 @@ fn a_row_changes_up_to_the_border_around_its_scroller() {
     }
 }
 
+/// What is in a box is painted by the edges of its border also if only that is painted anew, and
+/// the box is somewhere else. [`Painting::Check`] compares it.
+// Mutation check: in `paint_one`, leave out `with_inside` for a node that is apart.
+#[test]
+fn what_is_far_from_its_box_is_where_it_was() {
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    let view = |(): &()| -> View<()> {
+        let far = box_(Orientation::Vertical, []).class("far");
+        let of_far = box_(Orientation::Vertical, [far]).class("o");
+        let both = [of_far, button("").class("b")];
+        let both = both.map(|it| it.halign(Align::Start).valign(Align::Start));
+        box_(Orientation::Horizontal, both).halign(Align::Start)
+    };
+    let settle = || (0..4).map(|_| ScriptStep::Advance(Duration::from_millis(300)));
+    for scale in BETWEEN {
+        for margin in 0..=3 {
+            let css = format!(
+                ".o {{ margin: {margin}px; border: 1px solid #000; }}
+                 .far {{ min-width: 8px; min-height: 8px; box-shadow: 78px 0 0 #00f; }}
+                 .b {{ margin: 0 0 0 100px; padding: 0; border: none; min-width: 20px;
+                       min-height: 20px; box-shadow: none; background-image: none;
+                       background-color: #f00; }}
+                 .b:hover {{ background-color: #0f0; }}"
+            );
+            let mut steps: Vec<_> = settle().collect();
+            steps.push(ScriptStep::Event(InputEvent::PointerMotion {
+                x: 118.0,
+                y: 10.0,
+                time_ms: 0,
+            }));
+            steps.extend(settle());
+            let picture = shown(scale, &css, view, steps);
+            for colour in [BLUE, GREEN] {
+                let is_there = picture.rows().flatten().any(|is| *is == colour);
+                assert!(is_there, "{scale:?}, {margin}: {colour:?}");
+            }
+        }
+    }
+}
+
 /// What marks a check box is in the middle of it, though its border is thinner than its share.
 // Mutation checks: leave out `with_inside` around `paint_icon_source`; have `icon_box_in_pixels`
 // go by `Scale::edge` at every scale; leave out the pixel more of `shape_box_in_pixels`.
