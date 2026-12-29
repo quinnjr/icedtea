@@ -22,6 +22,7 @@ use crate::css::node::Node;
 use crate::icons::decode::{self, Bounds};
 use crate::icons::{self, Palette};
 use crate::layout::{Allocation, Rect};
+use crate::paint::picture::rgba_info;
 use crate::view::controller::{Controller, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
 use crate::widgets::{ContentFit, PictureSource, WidgetEnum};
@@ -172,17 +173,6 @@ impl DecodedPicture {
             crate::paint::picture::draw(canvas, &self.image, dest, &Paint::new());
         }
     }
-}
-
-/// Rows of [`Pixels`], as the renderer has it.
-fn rgba_info(width: u32, height: u32) -> Option<skia_rs_safe::codec::ImageInfo> {
-    use skia_rs_safe::core::{AlphaType, ColorType};
-    Some(skia_rs_safe::codec::ImageInfo::new(
-        i32::try_from(width).ok()?,
-        i32::try_from(height).ok()?,
-        ColorType::Rgba8888,
-        AlphaType::Unpremul,
-    ))
 }
 
 /// A `width` x `height` box showing `picture` scaled to fit, aspect kept and

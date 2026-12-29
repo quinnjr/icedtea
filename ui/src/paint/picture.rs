@@ -1,14 +1,16 @@
 //! Images, at the size that they have on the screen.
 //!
-//! `Canvas::draw_image_rect` takes the nearest pixel. At scale 1 that is what an image of the
-//! wrong size gets, and many are of the right one. At any other it would leave out rows, or have
-//! some twice, of all of them.
+//! `Canvas::draw_image_rect` takes the nearest pixel. An image that is larger than it is shown
+//! would lose the lines that this leaves out: it is averaged. At scale 1 one that is smaller gets
+//! just that, and many are of the right size. At any other it would have some rows twice, of all of
+//! them.
 
 use std::cell::RefCell;
 
+use icedtea_contract::Pixels;
 use skia_rs_safe::canvas::Canvas;
-use skia_rs_safe::codec::{Image, SamplingOptions};
-use skia_rs_safe::core::{IRect, Rect as SkRect};
+use skia_rs_safe::codec::{Image, ImageInfo, SamplingOptions};
+use skia_rs_safe::core::{AlphaType, ColorType, IRect, Rect as SkRect};
 use skia_rs_safe::paint::Paint;
 
 use crate::layout::Rect;
@@ -36,7 +38,41 @@ fn bytes((width, height): (i32, i32)) -> usize {
     side(width).saturating_mul(side(height)).saturating_mul(4)
 }
 
-/// `part` of `image` in `size` px.
+/// `part` of `image` in `size` px, or in what it has where that is less: each of these is the
+/// average of the area that it stands for.
+fn averaged(image: &Image, part: IRect, size: (i32, i32)) -> Option<Image> {
+    let whole = |side: i32| u32::try_from(side).ok();
+    let (width, height) = (whole(part.width())?, whole(part.height())?);
+    let row = width as usize * 4;
+    let mut rgba = vec![0; row * height as usize];
+    let info = rgba_info(width, height)?;
+    if !image.read_pixels(&info, &mut rgba, row, part.left, part.top) {
+        return None;
+    }
+    let (across, down) = (whole(size.0)?.min(width), whole(size.1)?.min(height));
+    let small = Pixels::new(width, height, rgba)?.shrunk(across, down)?;
+    Image::from_raster_data(&rgba_info(across, down)?, small.rgba(), across as usize * 4)
+}
+
+/// Rows of [`Pixels`], as the renderer has it.
+pub(crate) fn rgba_info(width: u32, height: u32) -> Option<ImageInfo> {
+    Some(ImageInfo::new(
+        i32::try_from(width).ok()?,
+        i32::try_from(height).ok()?,
+        ColorType::Rgba8888,
+        AlphaType::Unpremul,
+    ))
+}
+
+/// Whether `part` is to be averaged to be in `size` px. Not if that is so much that it takes long,
+/// or would be made anew for each frame.
+fn is_averaged(part: IRect, size: (i32, i32)) -> bool {
+    (size.0 < part.width() || size.1 < part.height())
+        && bytes(size) <= MOST_KEPT
+        && bytes((part.width(), part.height())) <= MOST_KEPT * 4
+}
+
+/// `part` of `image` in `size` px. At scale 1 one that is to get larger is left to the canvas.
 fn resized(image: &Image, part: IRect, size: (i32, i32)) -> Option<Image> {
     let key = Key {
         image: image.unique_id(),
@@ -51,7 +87,10 @@ fn resized(image: &Image, part: IRect, size: (i32, i32)) -> Option<Image> {
             return Some(image);
         }
         let whole = IRect::new(0, 0, image.width(), image.height());
-        let part = if part == whole {
+        let small = is_averaged(part, size).then(|| averaged(image, part, size));
+        let part = if let Some(small) = small.flatten() {
+            small
+        } else if part == whole {
             image.clone()
         } else {
             image.make_subset(&SkRect::from_xywh(
@@ -61,7 +100,12 @@ fn resized(image: &Image, part: IRect, size: (i32, i32)) -> Option<Image> {
                 part.height() as f32,
             ))?
         };
-        let made = part.make_scaled_with(size.0, size.1, SamplingOptions::Linear)?;
+        let is_done = crate::scale::painting().is_one() || (part.width(), part.height()) == size;
+        let made = if is_done {
+            part
+        } else {
+            part.make_scaled_with(size.0, size.1, SamplingOptions::Linear)?
+        };
         kept.push((key, made.clone()));
         let mut room = MOST_KEPT;
         let mut first = kept.len();
@@ -82,8 +126,7 @@ pub(crate) fn draw_part(
     to: Rect,
     paint: Option<&Paint>,
 ) {
-    if crate::scale::painting().is_one() || to.is_empty() {
-        canvas.draw_image_rect(image, part, &to.to_skia(), paint);
+    if to.is_empty() {
         return;
     }
     let part = part
@@ -94,7 +137,11 @@ pub(crate) fn draw_part(
         (to.width.round() as i32).max(1),
         (to.height.round() as i32).max(1),
     );
-    let is_made = (part.width(), part.height()) != size && bytes(size) <= MOST_KEPT * 4;
+    let is_made = if crate::scale::painting().is_one() {
+        is_averaged(part, size)
+    } else {
+        (part.width(), part.height()) != size && bytes(size) <= MOST_KEPT * 4
+    };
     match is_made.then(|| resized(image, part, size)).flatten() {
         Some(made) => canvas.draw_image_rect(&made, None, &to.to_skia(), paint),
         None => canvas.draw_image_rect(image, Some(&part), &to.to_skia(), paint),
@@ -106,4 +153,25 @@ pub(crate) fn draw(canvas: &mut Canvas<'_>, image: &Image, to: Rect, paint: &Pai
     in_pixels(canvas, |canvas, scale| {
         draw_part(canvas, image, None, scale.inside(to), Some(paint));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was made smaller is not made again for the next frame.
+    // Mutation check: do not keep what was made.
+    #[test]
+    fn a_smaller_image_is_made_once() {
+        let info = rgba_info(64, 64).expect("a size");
+        let image = Image::from_raster_data(&info, &[90; 64 * 64 * 4], 64 * 4).expect("an image");
+        let whole = IRect::new(0, 0, 64, 64);
+        for scale in [120, 180, 240].map(crate::scale::Scale::from_120ths) {
+            crate::scale::with_painting(scale, || {
+                let made = [(); 2].map(|()| resized(&image, whole, (16, 16)).expect("made"));
+                assert_eq!((made[0].width(), made[0].height()), (16, 16));
+                assert_eq!(made[0].unique_id(), made[1].unique_id(), "{scale:?}");
+            });
+        }
+    }
 }

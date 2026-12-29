@@ -620,6 +620,75 @@ fn an_icon_is_drawn_for_its_pixels() {
     }
 }
 
+/// What a program sends as pixels is mostly larger than it is shown, and has thin lines: these are
+/// there, and as dark, wherever they are in it.
+// Mutation checks: have `is_averaged` say no; or only of what gets less than half as large.
+#[test]
+fn a_smaller_picture_has_all_its_lines() {
+    use crate::widgets::picture::{DecodedPicture, picture_sized};
+    /// A line of 2 px in a picture of `SIDE`, which stands or lies, after `AT` others.
+    fn line<const SIDE: usize, const AT: usize, const LIES: bool>((): &()) -> View<()> {
+        let pixels = (0..SIDE * SIDE).flat_map(|index| {
+            let at = if LIES { index / SIDE } else { index % SIDE };
+            [0, 0, 0, if (AT..AT + 2).contains(&at) { 255 } else { 0 }]
+        });
+        let side = SIDE as u32;
+        let pixels = icedtea_contract::Pixels::new(side, side, pixels.collect());
+        let picture = DecodedPicture::from_pixels(pixels.expect("all of them"), side);
+        picture_sized(&picture.expect("a picture"), 16, 16).halign(Align::Start)
+    }
+    type Lines = [fn(&()) -> View<()>; 8];
+    let large: Lines = [
+        line::<64, 20, false>,
+        line::<64, 21, false>,
+        line::<64, 22, false>,
+        line::<64, 23, false>,
+        line::<64, 20, true>,
+        line::<64, 21, true>,
+        line::<64, 22, true>,
+        line::<64, 23, true>,
+    ];
+    let small: Lines = [
+        line::<22, 8, false>,
+        line::<22, 9, false>,
+        line::<22, 10, false>,
+        line::<22, 11, false>,
+        line::<22, 8, true>,
+        line::<22, 9, true>,
+        line::<22, 10, true>,
+        line::<22, 11, true>,
+    ];
+    let scales = [120, 150, 180, 240].map(Scale::from_120ths);
+    for (scale, lines, had) in scales
+        .into_iter()
+        .map(|scale| (scale, large, 64.0))
+        .chain(scales[..2].iter().map(|scale| (*scale, small, 22.0)))
+    {
+        let side = f64::from(16.0 * scale.factor());
+        for (index, view) in lines.into_iter().enumerate() {
+            let picture = shown(scale, "", view, Vec::new());
+            let ink = |line: &[[u8; 4]]| -> f64 {
+                line.iter().map(|px| f64::from(255 - px[0]) / 255.0).sum()
+            };
+            // Across the line, wherever that is done.
+            let across: Vec<f64> = if index < 4 {
+                picture.rows().map(ink).collect()
+            } else {
+                (0..picture.width)
+                    .map(|x| ink(&picture.column(x)))
+                    .collect()
+            };
+            let want = 2.0 / had * side;
+            for (at, is) in across[..side as usize].iter().enumerate() {
+                assert!(
+                    (is - want).abs() < want * 0.05,
+                    "{scale:?}, {had} px, {index}, {at}: {is}"
+                );
+            }
+        }
+    }
+}
+
 /// A surface that comes to another output is as if it had been there from the start, and what is
 /// painted after that, too.
 // Mutation check: take the damage in pixels of the surface.
