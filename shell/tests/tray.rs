@@ -152,6 +152,14 @@ fn drag(panel: &mut Panel, from: (i32, i32), to: (i32, i32)) {
     }
 }
 
+fn drag_quickly(panel: &mut Panel, from: (i32, i32), to: (i32, i32)) {
+    panel.hover(from.0, from.1);
+    panel.button(BTN_LEFT, true);
+    panel.hover((from.0 + to.0) / 2, (from.1 + to.1) / 2);
+    panel.hover(to.0, to.1);
+    panel.release_at_once(BTN_LEFT);
+}
+
 fn shot(panel: &mut Panel, name: &str) {
     let Some(dir) = std::env::var_os("ICEDTEA_SHOTS") else {
         return;
@@ -165,7 +173,6 @@ fn shot(panel: &mut Panel, name: &str) {
 // Mutation checks: close the popup with the press; have the release be for the surface that was
 // pressed.
 #[test]
-#[ignore = "needs wlr after 0.20.44: a popup loses the release until then"]
 fn an_icon_is_dragged_between_the_bar_and_the_arrow() {
     for scale in [1.0, 1.25, 1.5] {
         let mut panel = Panel::spawn_at("bottom", Theme::Dark, scale);
@@ -217,6 +224,33 @@ fn an_icon_is_dragged_between_the_bar_and_the_arrow() {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(in_bar(&panel), ["network", "bluetooth"]);
         assert!(is_open(&panel), "{scale}");
+    }
+}
+
+/// A drag that is over before the panel knows of it is one like any other.
+// Mutation check: route the release along with the motion that began the drag.
+#[test]
+fn an_icon_is_dragged_quickly() {
+    let mut panel = Panel::spawn(Theme::Dark);
+    seed(&panel);
+    let (x, y) = panel.point("tray_icon_sound");
+    panel.click_button(x, y, BTN_RIGHT);
+    let (x, y) = in_popup(&panel, "tray_put_behind");
+    panel.click(x, y);
+    wait_for_bar(&panel, &["network", "battery"]);
+    let (x, y) = panel.point("tray_more");
+    panel.click(x, y);
+    for _ in 0..6 {
+        wait_for_behind(&panel, &["bluetooth", "sound"]);
+        let from = in_popup(&panel, "tray_icon_bluetooth");
+        let to = panel.point("tray_icon_battery");
+        drag_quickly(&mut panel, from, (to.0 - 8, to.1));
+        wait_for_bar(&panel, &["network", "bluetooth", "battery"]);
+        wait_for_behind(&panel, &["sound"]);
+        let to = in_popup(&panel, "tray_icon_sound");
+        let from = panel.point("tray_icon_bluetooth");
+        drag_quickly(&mut panel, from, (to.0 - 10, to.1));
+        wait_for_bar(&panel, &["network", "battery"]);
     }
 }
 

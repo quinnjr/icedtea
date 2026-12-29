@@ -916,6 +916,13 @@ impl Panel {
         self.pointer.pump();
     }
 
+    /// Let `button` go right after what was before it.
+    pub fn release_at_once(&mut self, button: u32) {
+        self.pointer.button(button, false);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
     /// Press or release a button where the pointer is, after the time that takes to get there.
     pub fn button(&mut self, button: u32, is_pressed: bool) {
         for _ in 0..24 {

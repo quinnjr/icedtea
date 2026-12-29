@@ -103,12 +103,17 @@ pub(super) fn to_the_pressed<Msg>(
     Some((pressed, InputEvent::PointerMotion { x, y, time_ms }))
 }
 
-/// Bring the target of the drag that is under way up to date with the pointer.
-pub(super) fn drag_over<Msg: Clone + 'static>(rt: &mut Runtime<Msg>) {
+/// Whether there is a drag, and not only a press that may become one.
+pub(super) fn is_dragging<Msg>(rt: &Runtime<Msg>) -> bool {
+    let drag = rt.dnd.as_ref();
+    drag.is_some_and(|drag| drag.session.is_dragging())
+}
+
+/// Bring the target of the drag that is under way up to date with the pointer, which is `at`.
+fn drag_over<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, at: Option<(SurfaceTarget, (f32, f32))>) {
     let Some(mut drag) = rt.dnd.take_if(|drag| drag.session.is_dragging()) else {
         return;
     };
-    let at = pointer_at(rt);
     // The grab is passed over on purpose: it would have every motion be for the
     // node that was pressed, and no target would ever light up.
     let next = at.and_then(|(surface, point)| {
@@ -252,13 +257,16 @@ pub(super) fn follow<Msg: Clone + 'static>(
     match event {
         InputEvent::PointerEnter { .. }
         | InputEvent::PointerMotion { .. }
-        | InputEvent::PointerLeave => drag_over(rt),
+        | InputEvent::PointerLeave => drag_over(rt, pointer_at(rt)),
         InputEvent::PointerButton {
             button,
             pressed: false,
             ..
         } => {
             if *button == crate::window::layer::BTN_LEFT {
+                // Some take a drop only once the app knows of the drag, which a quick one may
+                // begin with its last motion.
+                drag_over(rt, at);
                 settle_drag(rt);
             }
             if was_held && !rt.grab.is_held() {
