@@ -89,10 +89,13 @@ package_icedtea-git() {
     wayland
     'wlroots0.20>=0.20.3'
     # Called: the units and their scripts, and what opens files.
-    gawk
+    bash
     coreutils
     dbus
+    gawk
     glib2 # gsettings, which tells GTK programs of the theme and the mode
+    grep
+    sed
     systemd
     xdg-utils
     # Looked for: icons, and any font at all.
@@ -169,6 +172,8 @@ package_icedtea-theming-git() {
   arch=(any)
   depends=(
     icedtea
+    bash
+    grep
     # GTK 3 and 4. The dark GTK 3 theme is in gnome-themes-extra. The legacy
     # icons are the ones in colour, which GTK 3 programs still ask for.
     adwaita-cursors
