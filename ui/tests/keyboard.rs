@@ -2030,7 +2030,7 @@ fn the_caret_of_a_long_text_is_in_its_field() {
 }
 
 /// The keypad moves it as well, without Num Lock.
-// Mutation check: go by the keysym as it is.
+// Mutation checks: go by the keysym as it is; do so where the text is only read.
 #[test]
 fn the_caret_goes_by_the_keypad() {
     let long = |_| format!("W{}", ".".repeat(9));
@@ -2040,14 +2040,22 @@ fn the_caret_goes_by_the_keypad() {
         (RIGHT, keysyms::KEY_KP_Right),
         (END, keysyms::KEY_KP_End),
     ];
-    for field in FIELDS {
-        let plain = [&[TAB][..], &all.map(|(plain, _)| plain)].concat();
-        let keypad = [&[TAB][..], &all.map(|(_, keypad)| Do::Key(keypad))].concat();
-        let (_, expected, _) = carets(field, long, |_| 100, &plain);
-        let (_, got, _) = carets(field, long, |_| 100, &keypad);
+    let same = |field, all: &[(Do, u32)]| {
+        let plain: Vec<_> = all.iter().map(|(plain, _)| *plain).collect();
+        let keypad: Vec<_> = all.iter().map(|(_, keypad)| Do::Key(*keypad)).collect();
+        let of = |keys: &[Do]| carets(field, long, |_| 100, &[&[TAB], keys].concat()).1;
+        let expected = of(&plain);
         assert!(expected[1..].windows(2).all(|it| it[0] != it[1]), "control");
-        assert_eq!(got, expected);
+        assert_eq!(of(&keypad), expected);
+    };
+    for field in FIELDS {
+        same(field, &all);
     }
+    // It has only these two.
+    same(
+        |text| w::EntryExt::editable(w::entry(text), false),
+        &[all[0], all[0], all[2]],
+    );
 }
 
 /// So it is when the field gets narrower, or its text another by the application.
