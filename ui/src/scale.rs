@@ -272,32 +272,51 @@ thread_local! {
     static INSIDE: Cell<[Option<Line>; 4]> = const { Cell::new([None; 4]) };
 }
 
+struct Back([Option<Line>; 4]);
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        INSIDE.set(self.0);
+    }
+}
+
+/// Where `rect` is painted that is in the last of `boxes`, of which each is in the one before.
+pub(crate) fn inside_all(
+    scale: Scale,
+    boxes: impl IntoIterator<Item = Allocation>,
+    rect: Rect,
+) -> Rect {
+    let _back = Back(INSIDE.replace([None; 4]));
+    for alloc in boxes {
+        INSIDE.set(lines_in(scale, &alloc));
+    }
+    scale.inside(rect)
+}
+
 /// Do `paint` for what is in a node of this place, which is itself in the one before.
 pub(crate) fn with_inside<T>(alloc: &Allocation, paint: impl FnOnce() -> T) -> T {
-    struct Back([Option<Line>; 4]);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            INSIDE.set(self.0);
-        }
-    }
     let scale = painting();
     if scale.is_one() {
         return paint();
     }
+    let _back = Back(INSIDE.replace(lines_in(scale, alloc)));
+    paint()
+}
+
+/// The edges of what is in a node of this place, which is itself in the one that is painted.
+fn lines_in(scale: Scale, alloc: &Allocation) -> [Option<Line>; 4] {
     let edges = |rect: Rect| [rect.y, rect.right(), rect.bottom(), rect.x];
     let (at, px) = (
         edges(alloc.content_box),
         edges(scale.allocation(alloc).content_box),
     );
     let is_flush = is_flush(alloc);
-    let lines = std::array::from_fn(|side| {
+    std::array::from_fn(|side| {
         is_flush[side].then_some(Line {
             at: at[side],
             px: px[side],
         })
-    });
-    let _back = Back(INSIDE.replace(lines));
-    paint()
+    })
 }
 
 /// The scale of the surface that is being painted on this thread. The canvas has it too, but

@@ -61,6 +61,8 @@ const EXTRA: &str = "\
 .row:nth-child(3n + 1) label { letter-spacing: 1px; }
 .row:last-child { border-bottom: 2px solid #f80; }
 .row:last-child label { color: #a40; }
+.edge { border: 1px solid #08c; min-height: 40px; }
+.edge .row { margin: 0; border: none; border-radius: 0; }
 box:empty { min-height: 9px; background-color: #fc0; }
 picture { min-width: 60px; min-height: 50px; }
 .toolbar.osd.bottom { border-radius: 9px; background-color: #446; color: #fff; }
@@ -185,10 +187,14 @@ fn view(model: &Model) -> View<Msg> {
     });
     let card = ["in a card", "and more"].map(|it| label(it).class("inner"));
     let card = button_from(box_(Orientation::Vertical, card));
+    // Nothing is between the rows and the borders around them.
+    let rows_at_edge = ["up to", "the edge"].map(|it| button(it).class("row"));
+    let at_edge = scrolled_window(box_(Orientation::Vertical, rows_at_edge)).class("edge");
     let side = box_(
         Orientation::Vertical,
         [
             card.class("card"),
+            box_(Orientation::Vertical, [at_edge]).class("edge"),
             label(&words(model.text)),
             with(0, button("a button").on_click(Msg::Progress(3))),
             with(

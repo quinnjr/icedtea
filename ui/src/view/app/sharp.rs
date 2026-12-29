@@ -262,6 +262,45 @@ fn nothing_shows_between_a_border_and_what_fills_the_box() {
     }
 }
 
+/// A row at the edge of what scrolls it changes up to there, though the border around that is
+/// thinner than its share. [`Painting::Check`] compares it.
+// Mutation checks: have `Tree::drawn` clip by `Scale::rect`, or by the scroller alone and not what
+// that is in.
+#[test]
+fn a_row_changes_up_to_the_border_around_its_scroller() {
+    use crate::view::builders::scrolled_window;
+    let view = |(): &()| -> View<()> {
+        let rows = ["one", "two", "three", "four"].map(|it| button(it).class("row"));
+        let rows = scrolled_window(box_(Orientation::Vertical, rows)).class("list");
+        let within = box_(Orientation::Vertical, [rows]).class("frame");
+        box_(Orientation::Vertical, [within]).class("frame")
+    };
+    let motion = |x, y| ScriptStep::Event(InputEvent::PointerMotion { x, y, time_ms: 0 });
+    let settle = || (0..4).map(|_| ScriptStep::Advance(Duration::from_millis(300)));
+    for scale in BETWEEN {
+        for margin in 0..5 {
+            for is_nested in [false, true] {
+                let frame = u8::from(is_nested);
+                let css = format!(
+                    ".frame {{ border: {frame}px solid #000; }}
+                     .page > .frame {{ margin: {margin}px; }}
+                     .list {{ border: 1px solid #000; min-width: 90px; min-height: 41px; }}
+                     .row {{ min-height: 20px; padding: 0; margin: 0; border: none;
+                             border-radius: 0; background-color: #f00; }}
+                     .row:hover {{ background-color: #00f; }}"
+                );
+                let mut steps: Vec<_> = settle().collect();
+                let (x, y) = (f64::from(margin) + 20.0, f64::from(margin) + 10.0);
+                steps.push(motion(x, y));
+                steps.extend(settle());
+                let picture = shown(scale, &css, view, steps);
+                let blue = picture.rows().flatten().filter(|is| **is == BLUE);
+                assert!(blue.count() > 500, "{scale:?}: the pointer is on a row");
+            }
+        }
+    }
+}
+
 /// What marks a check box is in the middle of it, though its border is thinner than its share.
 // Mutation checks: leave out `with_inside` around `paint_icon_source`; have `icon_box_in_pixels`
 // go by `Scale::edge` at every scale; leave out the pixel more of `shape_box_in_pixels`.

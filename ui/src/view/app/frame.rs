@@ -374,7 +374,8 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
     /// as it is where it is, or something that it is in is not.
     fn drawn(&mut self, node: &Node, old: Option<&ComputedStyle>, look: &mut Look<'_>) -> Damage {
         let scale = self.shown.scale;
-        let mut clip: Option<Rect> = None;
+        // What it is in, from the inside out, and which of these clip it to what.
+        let (mut around, mut clips) = (Vec::new(), Vec::new());
         let mut at = Some(node.clone());
         let mut inner: Option<Node> = None;
         while let Some(it) = at {
@@ -386,9 +387,9 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
             // The bars of a scroller are over what it clips.
             let is_clipped = inner.is_some_and(|inner| !is_viewport_chrome(&inner));
             if let Some(view) = self.layout.viewport_clip(&it).filter(|_| is_clipped) {
-                let view = scale.rect(view);
-                clip = Some(clip.map_or(view, |clip| clip.intersection(&view)));
+                clips.push((around.len(), view));
             }
+            around.push(self.layout.allocation(&it));
             // It is painted over all, whatever it is in.
             if self.layout.is_layer(&it) {
                 break;
@@ -399,6 +400,12 @@ impl<Msg: Clone + 'static> Tree<'_, Msg> {
         if old.is_some_and(has_effect) {
             return Damage::All;
         }
+        // As painting clips it: the edge of a border is not where its share of the pixels ends.
+        let clips = clips.into_iter().map(|(index, view)| {
+            let boxes = around[index..].iter().rev().copied().flatten();
+            crate::scale::inside_all(scale, boxes, view)
+        });
+        let clip = clips.reduce(|clip, view| clip.intersection(&view));
         let mut damage = Damage::default();
         let Some(alloc) = self.layout.allocation(node) else {
             return damage;

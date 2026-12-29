@@ -917,7 +917,7 @@ fn paint_one(
         }
     };
     if is_apart {
-        contents(canvas, cx);
+        crate::scale::with_inside(&alloc, || contents(canvas, cx));
         return;
     }
     paint_node_with_children(canvas, node, style, &alloc, Some(&overrides), cx, contents);
