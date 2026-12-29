@@ -1563,7 +1563,7 @@ struct ClientState {
     /// `import_and_present` (resetting this flag first), so this flag means
     /// that present's first frame completed — never some other client's,
     /// nor a stale one.
-    dmabuf_frame_done: bool,
+    frame_done: bool,
 }
 
 impl ClientState {
@@ -4025,6 +4025,23 @@ impl TestClient {
         self.surface.damage_buffer(0, 0, w, h);
         self.surface.commit();
         self.queue.roundtrip(&mut self.state).expect("redraw");
+    }
+
+    /// As [`TestClient::draw`], and ask to be told once that is on the screen.
+    pub fn draw_and_ask(&mut self, size: (i32, i32)) {
+        self.state.frame_done = false;
+        self.surface.frame(&self.qh, ());
+        self.draw(size);
+    }
+
+    /// Whether what [`TestClient::draw_and_ask`] drew gets on the screen within this time.
+    pub fn is_shown_within(&mut self, time: Duration) -> bool {
+        let until = Instant::now() + time;
+        while !self.state.frame_done && Instant::now() < until {
+            self.queue.roundtrip(&mut self.state).expect("roundtrip");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.state.frame_done
     }
 
     /// Map again after [`TestClient::unmap`], with the same buffer: the
@@ -8423,7 +8440,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for ClientState {
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            state.dmabuf_frame_done = true;
+            state.frame_done = true;
         }
     }
 }
@@ -8891,7 +8908,7 @@ impl DmabufClient {
             .expect("create_params delivered neither a buffer nor a failure");
         self.surface.attach(Some(&buffer), 0, 0);
         self.surface.damage_buffer(0, 0, w as i32, h as i32);
-        self.state.dmabuf_frame_done = false;
+        self.state.frame_done = false;
         self.surface.frame(&self.qh, ());
         self.surface.commit();
         if let Err(e) = self.conn.flush() {
@@ -8904,6 +8921,6 @@ impl DmabufClient {
     /// Pump until the present commit's frame callback completes, or
     /// `TIMEOUT` elapses. Returns whether it did.
     pub fn wait_first_frame(&mut self) -> bool {
-        self.pump_until(|c| c.state.dmabuf_frame_done)
+        self.pump_until(|c| c.state.frame_done)
     }
 }

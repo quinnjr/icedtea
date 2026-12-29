@@ -1098,6 +1098,8 @@ pub struct State {
     /// Kept because `OutputHandler::destroyed` is given only an id, and the
     /// model's geometry map is keyed by index.
     pub(crate) output_ids: HashMap<wlr::OutputId, u32>,
+    /// Which of them could not be given a frame.
+    pub(crate) repaint: crate::repaint::Repaint,
     /// The last commit observed per live output: the staged-field mask plus
     /// wlroots' commit timestamp, written by both
     /// `OutputHandler::output_committed` (applied) and
@@ -1215,7 +1217,7 @@ pub struct State {
     pub cannot_light_for_test: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether [`Self::disable_output`] is to fail.
     cannot_disable_for_test: bool,
-    /// The name of an output that gets no frame, as one whose commits all fail.
+    /// The name of an output whose frames all fail.
     #[doc(hidden)]
     pub stuck_output_for_test: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// What a test does from inside the loop: there are no outputs outside of it.
@@ -1911,6 +1913,7 @@ impl State {
             config_reload_tx: None,
             config_reload_rx: None,
             output_ids: HashMap::new(),
+            repaint: Default::default(),
             last_commit: HashMap::new(),
             last_damage: HashMap::new(),
             damage_log: Vec::new(),
@@ -6605,9 +6608,10 @@ impl State {
         }
     }
 
-    /// The commit-observation record covers exactly the live set: drop the entries
-    /// of an output that left it rather than leaking them.
+    /// What is kept of commits covers exactly the live set: drop the entries of an output that
+    /// left it rather than leaking them, and do not try one again that failed.
     fn forget_commits(&mut self, id: wlr::OutputId) {
+        self.repaint.forget(id);
         self.last_commit.remove(&id);
         self.last_damage.remove(&id);
         self.last_request.remove(&id);
@@ -9466,6 +9470,7 @@ impl State {
         // Or a film keeps the screen on in a window that nobody can see. Which windows those
         // are is told where they are shown and hidden.
         runtime.set_idle_inhibit_by_visibility(true);
+        self.repaint.attach(&runtime);
         self.wayland.attach(runtime);
         self.show_chosen_pointer();
     }
@@ -9902,15 +9907,19 @@ impl wlr::OutputHandler for State {
             return;
         };
         let stuck = self.stuck_output_for_test.lock();
-        if stuck.is_ok_and(|stuck| stuck.is_some() && stuck.as_deref() == output.name().as_deref())
-        {
-            return;
-        }
-        // A rejected commit is routine — wlroots rejects one when nothing
-        // changed — so it is logged at debug and never escalated.
-        match runtime.commit_output(output) {
-            Ok(_) => self.output_painted(output.id()),
-            Err(err) => tracing::debug!(?err, "scene commit rejected"),
+        let is_stuck = stuck
+            .is_ok_and(|stuck| stuck.is_some() && stuck.as_deref() == output.name().as_deref());
+        let painted = match is_stuck {
+            true => Err(wlr::Error::Operation("not painted, for a test")),
+            false => runtime.commit_output(output),
+        };
+        // It is no error if there is nothing new to show.
+        match painted {
+            Ok(()) => {
+                self.repaint.painted(output.id());
+                self.output_painted(output.id());
+            }
+            Err(err) => self.paint_failed(output.id(), &err),
         }
     }
 
@@ -10382,6 +10391,11 @@ impl wlr::FdHandler for State {
         if self.lock_screen.is_timer(source) {
             let _ = rustix::io::read(fd, &mut buf);
             self.lock_timer_fired();
+            return;
+        }
+        if self.repaint.is_timer(source) {
+            let _ = rustix::io::read(fd, &mut buf);
+            self.repaint_timer_fired();
         }
     }
 }

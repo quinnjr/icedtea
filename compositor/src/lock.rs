@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _};
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ use wayland_protocols::wp::security_context::v1::client::{
 
 use icedtea_contract::{LockScreenState, Rectangle};
 
+use crate::backend::Timer;
 use crate::state::State;
 
 /// The record's file, in the unit's runtime directory.
@@ -528,7 +529,7 @@ pub(crate) struct LockScreen {
     locker_damaged: bool,
     /// Whether the user said that the lock screen is of no use.
     broken: bool,
-    timer: Option<(OwnedFd, wlr::SourceId)>,
+    timer: Option<Timer>,
     /// When it is too long without a working lock screen.
     missing_at: Option<Instant>,
     /// When it is told that there is none any more.
@@ -553,7 +554,7 @@ impl LockScreen {
     }
 
     pub(crate) fn is_timer(&self, source: wlr::SourceId) -> bool {
-        self.timer.as_ref().is_some_and(|(_, id)| *id == source)
+        self.timer.as_ref().is_some_and(|timer| timer.is(source))
     }
 
     pub(crate) fn count(&self) -> u32 {
@@ -567,8 +568,7 @@ impl LockScreen {
 
     /// Have the timer fire at whatever is due next, if anything is.
     fn set_timer(&self) {
-        use rustix::time::{Itimerspec, TimerfdTimerFlags, Timespec, timerfd_settime};
-        let Some((timer, _)) = &self.timer else {
+        let Some(timer) = &self.timer else {
             return;
         };
         let due = [
@@ -577,26 +577,7 @@ impl LockScreen {
             self.unreported_at,
             self.asked_until,
         ];
-        let due = due.into_iter().flatten();
-        // Zero would disarm it.
-        let delay = due.min().map_or(Duration::ZERO, |at| {
-            at.saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1))
-        });
-        let zero = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let spec = Itimerspec {
-            it_interval: zero,
-            it_value: Timespec {
-                tv_sec: delay.as_secs() as _,
-                tv_nsec: delay.subsec_nanos() as _,
-            },
-        };
-        if let Err(err) = timerfd_settime(timer, TimerfdTimerFlags::empty(), &spec) {
-            tracing::warn!(%err, "cannot set the lock screen's timer");
-        }
+        timer.set(due.into_iter().flatten().min());
     }
 }
 
@@ -604,19 +585,9 @@ impl State {
     /// Keep `record` up to date from here on. Call this before the run: it
     /// registers an event source.
     pub fn attach_lock_record(&mut self, runtime: &wlr::Runtime, record: LockRecord) {
-        use rustix::time::{TimerfdClockId, TimerfdFlags, timerfd_create};
         self.lock_screen.record = record;
-        let timer = timerfd_create(
-            TimerfdClockId::Monotonic,
-            TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
-        )
-        .map_err(io::Error::from)
-        .and_then(|timer| Ok((timer.try_clone()?, timer)));
-        match timer {
-            Ok((timer, source)) => {
-                let id = runtime.add_fd(source, wlr::Interest::READABLE);
-                self.lock_screen.timer = Some((timer, id));
-            }
+        match Timer::new(runtime) {
+            Ok(timer) => self.lock_screen.timer = Some(timer),
             Err(err) => tracing::error!(%err, "a lock screen that is missing will not be noticed"),
         }
     }
