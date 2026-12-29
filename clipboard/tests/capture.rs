@@ -188,6 +188,68 @@ fn daemon_captures_a_copy_and_repastes_it() {
         .expect("it was told to quit, which is no failure");
 }
 
+/// What a password manager copies is not asked for, and so in no history. What comes after it is.
+/// Of that, the history has the type of the text, and not the others there are.
+// Mutation checks: leave out the look at the hint; ask before it.
+#[test]
+fn a_password_is_not_captured() {
+    const TEXT: &str = "text/plain;charset=utf-8";
+    let comp = Compositor::spawn();
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Command>();
+    let (chg_tx, chg_rx) = crossbeam_channel::unbounded();
+    let (wake_read, wake_write) = UnixStream::pair().expect("wake pipe");
+    let snapshot = Arc::new(Mutex::new(Vec::new()));
+    let dconn = daemon_connection(&comp.socket);
+    let snap = snapshot.clone();
+    let daemon = std::thread::spawn(move || {
+        manager::run(dconn, History::new(50), cmd_rx, chg_tx, wake_read, snap)
+    });
+    let mut owner = DataControlClient::spawn(&comp.socket);
+    let wait_for = |owner: &mut DataControlClient, preview: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !snapshot
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.preview == preview)
+        {
+            owner.pump();
+            assert!(Instant::now() < end, "{preview} was not captured");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    owner.set_clipboard(TEXT, b"before");
+    wait_for(&mut owner, "before");
+    let asked = owner.source_sends();
+    owner.set_clipboard_beside(TEXT, b"hunter2", &["x-kde-passwordManagerHint"]);
+    // As long as it takes to be asked, if it were.
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        owner.pump();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(owner.source_sends(), asked, "the password was asked for");
+    owner.set_clipboard_beside(TEXT, b"after", &["application/x-icedtea-own-1"]);
+    wait_for(&mut owner, "after");
+    let all: Vec<_> = snapshot
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| (e.preview.clone(), e.mime.clone()))
+        .collect();
+    let expected = ["after", "before"].map(|text| (text.to_string(), TEXT.to_string()));
+    assert_eq!(all, expected);
+    assert_eq!(chg_rx.try_iter().count(), 2);
+
+    drop(owner);
+    cmd_tx.send(Command::Quit).unwrap();
+    std::io::Write::write_all(&mut &wake_write, &[1]).unwrap();
+    daemon
+        .join()
+        .expect("no panic")
+        .expect("it was told to quit");
+}
+
 /// The socket of a compositor that is gone reports itself ready forever. The
 /// daemon gives up on it, so that its unit can start another, rather than ask
 /// again and again.

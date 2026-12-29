@@ -5830,6 +5830,11 @@ impl DataControlClient {
     /// Own the clipboard with `payload` under `mime`. No serial: data-control
     /// is designed for focus-less clipboard managers.
     pub fn set_clipboard(&mut self, mime: &str, payload: &[u8]) {
+        self.set_clipboard_beside(mime, payload, &[]);
+    }
+
+    /// The same, with `others` on offer as well. Whoever asks for one of those gets nothing.
+    pub fn set_clipboard_beside(&mut self, mime: &str, payload: &[u8], others: &[&str]) {
         let manager = self
             .state
             .data_control_manager
@@ -5844,6 +5849,9 @@ impl DataControlClient {
         self.state.offered_payload = payload.to_vec();
         let source = manager.create_data_source(&self.qh, ());
         source.offer(mime.to_string());
+        for other in others {
+            source.offer((*other).to_string());
+        }
         device.set_selection(Some(&source));
         self.state.data_control_source = Some(source);
         self.conn.flush().expect("flush data-control set");

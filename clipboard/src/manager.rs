@@ -40,6 +40,10 @@ pub enum Command {
 /// Mimes we capture, most-preferred first.
 const MIMES: &[&str] = &["text/plain;charset=utf-8", "text/plain", "text/uri-list"];
 
+/// With this a password manager says that what it offers is secret. Its value is `secret`, but
+/// asking for that would tell it no more than that it is there.
+const SECRET: &str = "x-kde-passwordManagerHint";
+
 fn kind_of(mime: &str) -> ClipKind {
     if mime == "text/uri-list" {
         ClipKind::Uris
@@ -93,7 +97,8 @@ impl App {
         }
     }
 
-    /// Receive the current offer in the best supported mime and push it.
+    /// Receive the current offer in the best supported mime and push it. A password is not even
+    /// asked for: what is in the history is shown, on the bus and there until it is removed.
     ///
     /// Skips while we own the selection (a re-paste we set): the data is already
     /// the history head, and `receive()`-ing our own offer would ask this very
@@ -106,6 +111,9 @@ impl App {
         let Some(off) = self.offer.clone() else {
             return;
         };
+        if self.offer_mimes.iter().any(|mime| mime == SECRET) {
+            return;
+        }
         let Some(mime) = pick_mime(&self.offer_mimes) else {
             return;
         };
