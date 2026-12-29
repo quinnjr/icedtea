@@ -7654,6 +7654,10 @@ impl State {
                             );
                         }
                         self.pending_test_action = Some(TestAction::Scale(oid, guarded, reply));
+                        // Nothing else may ask for one.
+                        if let Some(runtime) = self.wayland.runtime() {
+                            let _ = runtime.schedule_frame(oid);
+                        }
                     }
                     // No live output backs this index -- a `State` built
                     // straight through `State::new` with no `wlr::Runtime`
