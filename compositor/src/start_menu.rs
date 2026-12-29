@@ -501,6 +501,14 @@ impl State {
         let is_there = took.flatten().is_some();
         if is_there {
             self.bar_escape = Some(keycode);
+            // An input method may have grabbed the keys, and would get this one, though what it is
+            // for has just lost the focus. What was held goes past that.
+            if let Some(runtime) = self.wayland.runtime()
+                && !runtime.is_holding_keys()
+                && runtime.hold_keys(Duration::from_secs(1)).is_some()
+            {
+                runtime.send_held_keys(bar);
+            }
         }
         is_there
     }
