@@ -445,10 +445,10 @@ fn take(m: &mut KeysModel, msg: KeysMsg) -> Cmd<KeysMsg> {
         KeysMsg::Popup(PopupEvent::Opened(key)) => {
             m.popup = Some(key);
             // It may be another size by now.
-            Cmd::Batch(vec![
-                m.changed(None),
-                Focus::cmd(Some(Focus::To(tray_popup::FIRST))),
-            ])
+            let resize = m.changed(None);
+            let name = m.popup_of.as_deref();
+            let focus = name.and_then(|name| tray_popup::first(&m.tray.borrow(), name));
+            Cmd::Batch(vec![resize, Focus::cmd(focus)])
         }
         KeysMsg::Popup(_) => {
             (m.popup, m.popup_of) = (None, None);

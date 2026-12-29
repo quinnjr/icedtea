@@ -3346,9 +3346,12 @@ fn drain<M: 'static, Msg: Clone + 'static>(
             Cmd::Focus(node) => rt
                 .focus
                 .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
-            Cmd::FocusId(id) => focus = Some((id, None)),
+            Cmd::FocusId(id) => focus = Some((id, None, FocusCause::Programmatic)),
+            Cmd::FocusShown(id) => focus = Some((id, None, FocusCause::Keyboard)),
             // What the user does goes before what comes by itself.
-            Cmd::FocusBack { id, from } if focus.is_none() => focus = Some((id, Some(from))),
+            Cmd::FocusBack { id, from } if focus.is_none() => {
+                focus = Some((id, Some(from), FocusCause::Programmatic));
+            }
             Cmd::FocusBack { .. } => {}
             Cmd::Quit | Cmd::CloseWindow => rt.quit = true,
             // Outside `update`, after every queued message has been folded
@@ -3385,7 +3388,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         close_disabled_layers(rt, fonts, icons, clipboard, clock);
     }
     // It may name what only the new view has.
-    if let Some((id, back)) = focus {
+    if let Some((id, back, cause)) = focus {
         // The popup on top first: it is what the user is looking at.
         let popups = rt.popups.iter().rev().map(|popup| &popup.root);
         let roots: Vec<&Node> = popups.chain([&rt.root]).collect();
@@ -3405,9 +3408,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         match find(&id) {
             _ if is_elsewhere => {}
             None if back.is_some() => {}
-            Some(node) => rt
-                .focus
-                .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
+            Some(node) => rt.focus.set_focus(Some(&node), cause),
             None => tracing::warn!(%id, "no widget to focus"),
         }
     }
@@ -4956,6 +4957,49 @@ mod tests {
                 both
             });
             assert_eq!(run(None, asked), has("other"), "{is_first}");
+        }
+    }
+
+    /// What asks something shows that it has the focus, also after a click. Another leaves it as
+    /// the user has it.
+    // Mutation checks: show it for none; for both.
+    #[test]
+    fn a_question_shows_what_has_the_focus() {
+        #[derive(Clone)]
+        struct To(bool);
+        fn view(_model: &()) -> crate::view::View<To> {
+            widget::<To>(Kind::Button).key("no").id("no")
+        }
+        for (is_question, had) in [(true, false), (true, true), (false, false), (false, true)] {
+            let update = |_: &mut (), To(is_question): To| match is_question {
+                true => Cmd::FocusShown("no".into()),
+                false => Cmd::FocusId("no".into()),
+            };
+            let mut app = App::new((), update, view);
+            let mut sheet = Rc::new(CompiledSheet::compile("box { color: #000; }"));
+            let mut fonts = crate::text::FontDatabase::probe_only();
+            let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
+            let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
+            let mut clipboard = crate::window::selection::Clipboard::offscreen();
+            let mut rt = runtime(Node::new("window"), Vec::new());
+            let cause = match had {
+                true => FocusCause::Keyboard,
+                false => FocusCause::Pointer,
+            };
+            rt.focus.set_focus(None, cause);
+            rt.queue.push_back(To(is_question));
+            drain(
+                &mut app,
+                &mut rt,
+                &mut sheet,
+                &mut fonts,
+                &mut icons,
+                &mut clipboard,
+                &clock,
+                Duration::ZERO,
+            );
+            let node = rt.focus.focus().expect("it has the focus");
+            assert_eq!(node.tree_focus_visible(), is_question || had);
         }
     }
 
