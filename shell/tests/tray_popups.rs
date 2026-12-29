@@ -459,6 +459,11 @@ fn what_is_known_can_be_forgotten() {
         ),
         (
             PairingKind::Authorize,
+            vec![KEY_LEFT, KEY_RIGHT],
+            "[] Answer(5, false, \"\")",
+        ),
+        (
+            PairingKind::Authorize,
             vec![KEY_LEFT, KEY_LEFT, KEY_UP, KEY_DOWN],
             "[] Answer(5, true, \"\")",
         ),

@@ -1436,7 +1436,7 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
     }
 
     fn question(&mut self, question: &PairingRequest) {
-        use keysyms::{KEY_Down, KEY_Left, KEY_Right, KEY_Up};
+        use keysyms::{KEY_Down, KEY_Up};
         let mut devices = self.tray.system.bluetooth.devices.iter();
         let in_list = devices.find(|it| it.address == question.address);
         // Below its row it is clear who asks, unless two have that name.
@@ -1526,8 +1526,8 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
         let to = |id| self.msg(PopupMsg::To(id));
         let (to_yes, to_no) = (is_answer.then(|| to(YES)), to(NO));
         let answers = row([yes, no, rest]).on_key(move |key| match key.keysym.raw() {
-            KEY_Left if key.pressed => to_yes.clone(),
-            KEY_Right if key.pressed => Some(to_no.clone()),
+            keysyms::KEY_Left if key.pressed => to_yes.clone(),
+            keysyms::KEY_Right if key.pressed => Some(to_no.clone()),
             _ => stays(key),
         });
         self.add_for(&question.address, "answer", answers, ROW);
@@ -2291,6 +2291,12 @@ pub(crate) mod tests {
             assert_eq!(tray.open.problem.is_some(), is_said, "{case}");
             tray.open.problem = None;
         }
+        // It asks once more, and gives up before the answer.
+        news(&mut tray, ask(PairingKind::Compare), &told);
+        update(&mut tray, PopupMsg::Answer(7, false), &told);
+        news(&mut tray, ask(PairingKind::Compare), &told);
+        news(&mut tray, refused(), &told);
+        assert!(tray.open.problem.take().is_some());
         // The device may not even ask the next time.
         news(&mut tray, ask(PairingKind::Compare), &told);
         update(&mut tray, PopupMsg::Answer(7, false), &told);
