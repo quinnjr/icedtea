@@ -10,6 +10,7 @@ use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::builders::entry;
 use icedtea_ui::view::{App, Cmd};
 use icedtea_ui::window::{InputEvent, Role, SurfaceSpec, Window};
+use rustix::event::{PollFd, PollFlags, Timespec};
 
 const MIME: &str = "text/plain;charset=utf-8";
 const KEY_TAB: u32 = 15;
@@ -193,8 +194,18 @@ fn a_window_that_goes_waits_for_who_reads() {
     assert!(other.wait_until(DataControlClient::has_offer), "no offer");
     let read = other.ask_for_offer(MIME);
     other.pump();
-    for _ in 0..5 {
+    // Until somebody writes, there is nobody to wait for.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
         let _ = window.pump(Some(Duration::from_millis(20)));
+        let mut poll = [PollFd::new(&read, PollFlags::IN)];
+        if matches!(
+            rustix::event::poll(&mut poll, Some(&Timespec::default())),
+            Ok(1..)
+        ) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "nobody writes");
     }
     let begun = Instant::now();
     drop(window);

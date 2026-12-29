@@ -214,6 +214,9 @@ struct Wayland {
 impl Drop for Wayland {
     /// The program is about to end, as a rule.
     fn drop(&mut self) {
+        // The surface is gone already, but nobody was told: without this the window would
+        // stand still on the screen meanwhile.
+        let _ = self.conn.flush();
         transfer::finish();
     }
 }
