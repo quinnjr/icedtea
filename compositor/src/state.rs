@@ -9916,7 +9916,7 @@ impl wlr::OutputHandler for State {
         // It is no error if there is nothing new to show.
         match painted {
             Ok(()) => {
-                self.repaint.painted(output.id());
+                self.paint_worked(output.id());
                 self.output_painted(output.id());
             }
             Err(err) => self.paint_failed(output.id(), &err),
