@@ -2135,6 +2135,7 @@ fn sync_focus<Msg: Clone + 'static>(
     if same {
         return Vec::new();
     }
+    note_window_focus(rt);
     let in_window = |node: &Node| rt.window_root.is_ancestor_of(node);
     let mut pending: Vec<(Node, Event)> = Vec::new();
     if let Some(old) = rt.focused.take() {
@@ -2245,6 +2246,19 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
         .or_else(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
 }
 
+/// Keep what of the window has the focus, if that is where it is, for when it is gone: with each
+/// move, as a button that is pressed and let go of can be gone before the next frame.
+fn note_window_focus<Msg>(rt: &mut Runtime<Msg>) -> bool {
+    // While a popup is routed to, `root` is that of the popup.
+    let of_window = |node: &Node| rt.root.ptr_eq(&rt.window_root) && rt.root.is_ancestor_of(node);
+    let Some(node) = rt.focus.focus().filter(of_window) else {
+        return false;
+    };
+    rt.window_focus_at = FocusPlace::of(&node, &rt.layout);
+    rt.window_focus = Some(node);
+    true
+}
+
 /// Move the focus off a node that is gone: the row an action removed, or the
 /// menu item that closed its own popup. Left there it would swallow every key,
 /// and count as a focus for `KeyboardEnter` to leave alone.
@@ -2254,12 +2268,10 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
 /// the nearest widget that typing does not change: without a focus the window has
 /// no keys, and nobody chose to write there.
 fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
+    if note_window_focus(rt) {
+        return;
+    }
     if let Some(node) = rt.focus.focus() {
-        if rt.root.is_ancestor_of(&node) {
-            rt.window_focus_at = FocusPlace::of(&node, &rt.layout);
-            rt.window_focus = Some(node);
-            return;
-        }
         if rt.popups.iter().any(|p| p.root.is_ancestor_of(&node)) {
             return;
         }
@@ -4705,6 +4717,9 @@ mod tests {
         );
         // Out of the old node first, then into the new one.
         assert_eq!(moved, vec![F::Out, F::In]);
+        // If that goes now, the focus does not go back to the one before.
+        // Mutation check: see to it only at the end of a frame.
+        assert!(rt.window_focus.as_ref().is_some_and(|node| node.ptr_eq(&b)));
 
         // Announced once, not once per call.
         assert!(
