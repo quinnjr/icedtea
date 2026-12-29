@@ -95,35 +95,6 @@ pub fn aligned(frame: Rectangle, output: Rectangle, free: Rectangle, scale: f64)
     }
 }
 
-/// [`aligned`], for a window that was at `from` and asks to go to `frame`: it gets to the next
-/// place in the direction in which it goes, or a small step would never get it anywhere. But not
-/// past the end of `free`.
-#[must_use]
-pub fn moved(
-    from: (i32, i32),
-    frame: Rectangle,
-    output: Rectangle,
-    free: Rectangle,
-    scale: f64,
-) -> Rectangle {
-    let step = step(scale);
-    let is = aligned(frame, output, free, scale);
-    let next = |from: i32, asked: i32, before: i32, last: i32| {
-        let after = before + step;
-        if asked > from && before < asked && after <= last {
-            after
-        } else {
-            before
-        }
-    };
-    let (right, below) = (free.x + free.width, free.y + free.height);
-    Rectangle {
-        x: next(from.0, frame.x, is.x, right - frame.width),
-        y: next(from.1, frame.y, is.y, below - frame.height),
-        ..frame
-    }
-}
-
 /// `area` without the few pixels before the first place where one begins, on an output that starts
 /// at `start` and has them `step` apart: what fills it is not blurred, and not outside it.
 #[must_use]
@@ -231,42 +202,5 @@ mod tests {
         assert_eq!(at(1111, 7, 1.5), (1111, 6));
         assert_eq!(at(1004, 0, 1.25), (1005, 0), "not below a panel");
         assert_eq!(at(1000, -1, 1.25), (997, -4), "but beyond the edge");
-    }
-
-    // Mutation checks: round down whatever the direction; round up also if it goes back; leave out
-    // the end of `free`.
-    #[test]
-    fn a_window_that_moves_gets_to_the_next_whole_pixel() {
-        let output = Rectangle {
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 960,
-        };
-        let to = |from, x, y, scale| {
-            let frame = Rectangle {
-                x,
-                y,
-                width: 402,
-                height: 302,
-            };
-            let is = moved(from, frame, output, output, scale);
-            assert_eq!((is.width, is.height), (402, 302));
-            (is.x, is.y)
-        };
-        assert_eq!(to((48, 96), 49, 97, 1.25), (52, 100));
-        assert_eq!(to((48, 96), 47, 95, 1.25), (44, 92));
-        assert_eq!(to((48, 96), 52, 92, 1.25), (52, 92), "it asks for one");
-        assert_eq!(to((48, 96), 48, 97, 1.25), (48, 100), "each by itself");
-        assert_eq!(
-            to((48, 96), 49, 95, 1.0),
-            (49, 95),
-            "at scale 1 it is anywhere"
-        );
-        assert_eq!(
-            to((876, 656), 878, 658, 1.25),
-            (876, 656),
-            "not beyond the end"
-        );
     }
 }

@@ -673,8 +673,8 @@ fn an_x11_window_is_no_larger_than_the_screen() {
 
 /// An X11 window begins with a whole pixel of the output, where it opens and wherever it goes by
 /// itself.
-// Mutation checks: leave out `on_pixels` in `add_managed_x11`; in `asked_on_pixels`, always give
-// back `near`, or leave out the place asked for before, or the held button.
+// Mutation checks: leave out `on_pixels` in `add_managed_x11`, or as it configures itself; there,
+// go to the next pixel in the direction from where the window is.
 #[test]
 fn an_x11_window_is_on_whole_pixels() {
     let _x11_guard = x11_test_guard();
@@ -707,7 +707,7 @@ fn an_x11_window_is_on_whole_pixels() {
         "below the panel, and a pixel begins there"
     );
     let bar = i32::from(TITLE_BAR_HEIGHT);
-    let ask = |asked: (i32, i32), given: (i32, i32)| {
+    for (asked, given) in [((51, 97), (48, 96)), ((203, 149), (200, 148))] {
         let to = ConfigureWindowAux::new().x(asked.0).y(asked.1 + bar);
         conn.configure_window(win, &to).expect("ask");
         conn.flush().expect("flush");
@@ -716,36 +716,18 @@ fn an_x11_window_is_on_whole_pixels() {
             assert!(Instant::now() < deadline, "{asked:?}: {:?}", place());
             std::thread::sleep(Duration::from_millis(5));
         }
-    };
-    ask((48, 96), (48, 96));
-    // By one at a time, from where it is.
-    ask((49, 97), (52, 100));
-    ask((53, 101), (56, 104));
-    ask((55, 103), (52, 100));
-    // It insists on that, and then goes on: had it moved before, it would not get there.
-    let insist = ConfigureWindowAux::new().x(55).y(103 + bar);
-    for _ in 0..3 {
-        conn.configure_window(win, &insist).expect("ask");
+    }
+    // One that slides by its own count never goes back.
+    let slide = |x: i32| {
+        let to = ConfigureWindowAux::new().x(x).y(148 + bar);
+        conn.configure_window(win, &to).expect("ask");
         conn.get_input_focus().expect("ask").reply().expect("reply");
         comp.settle();
-        assert_eq!(place(), (52, 100), "it goes to and fro");
-    }
-    ask((203, 149), (204, 152));
-    // While a button is held it counts by itself.
-    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
-    pointer.motion_absolute(1000.0, 800.0, 1280, 960);
-    pointer.frame();
-    pointer.button(0x110, true);
-    pointer.frame();
-    pointer.pump();
-    for (asked, given) in [(207, 204), (209, 208), (210, 208), (211, 208), (213, 212)] {
-        ask((asked, 152), (given, 152));
-        comp.settle();
-        assert_eq!(place(), (given, 152), "{asked}");
-    }
-    pointer.button(0x110, false);
-    pointer.frame();
-    pointer.pump();
+        place()
+    };
+    let slid: Vec<_> = (48..=56).map(slide).collect();
+    let across = [48, 48, 48, 48, 52, 52, 52, 52, 56];
+    assert_eq!(slid, across.map(|x| (x, 148)));
 }
 
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM
