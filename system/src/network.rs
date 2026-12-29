@@ -214,10 +214,16 @@ fn link_of(mirror: &Mirror, uuid: &str) -> Link {
         .unwrap_or_default()
 }
 
-/// One that is not the user's: NetworkManager made it up for a device that another
-/// program set up, or it is gone when it ends, as with ours that try a passphrase.
+/// `NMSettingsConnectionFlags`: gone when it ends.
+const VOLATILE: u32 = 4;
+/// Of the same: made up for a device that another program set up.
+const EXTERNAL: u32 = 8;
+
+/// One that is not the user's: another program's, or gone when it ends, as with ours that
+/// try a passphrase. What is only made up by NetworkManager (2) may be the user's: that is
+/// how it connects a cable that nobody has saved a connection for.
 fn passing(mirror: &Mirror, path: &str) -> bool {
-    mirror.get::<u32>(path, PROFILE, "Flags").unwrap_or(0) & (2 | 4) != 0
+    mirror.get::<u32>(path, PROFILE, "Flags").unwrap_or(0) & (VOLATILE | EXTERNAL) != 0
 }
 
 /// The saved connection for a network. Of several, the one in use.

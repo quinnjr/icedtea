@@ -485,6 +485,36 @@ fn what_there_is() {
     state(&network, |s| !s.enabled);
 }
 
+/// A cable that nobody has saved a connection for is the user's all the same, unlike the
+/// bridge of a program that runs containers.
+// Mutation check: leave out what NetworkManager made up.
+#[test]
+fn the_connection_of_a_cable_is_there_by_itself() {
+    let Some(mut world) = world() else { return };
+    let air = Air::new();
+    let wired = |id: &str, uuid: &str| {
+        settings(&[
+            ("connection", "id", id.into()),
+            ("connection", "uuid", uuid.into()),
+            ("connection", "type", "802-3-ethernet".into()),
+        ])
+    };
+    air.saved.lock().unwrap().extend([
+        (saved(5), wired("Wired connection 1", "uuid-wired")),
+        (saved(6), wired("veth0", "uuid-veth")),
+    ]);
+    let nm = network_manager_in(world.system(), &air);
+    // As NetworkManager has them: not saved and made up; and also volatile and external.
+    nm.put(&saved(5), PROFILE, &[("Flags", 3_u32.into())]);
+    nm.put(&saved(6), PROFILE, &[("Flags", 15_u32.into())]);
+    nm.appear();
+    let network = Network::new(&world.start()).unwrap();
+    let now = state(&network, |s| s.available && s.connections.len() > 2);
+    let names: Vec<&str> = now.connections.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Home", "Wired connection 1", "Work VPN"]);
+    assert_eq!(now.connections[1].kind, ConnectionKind::Wired);
+}
+
 #[test]
 fn a_saved_connection_goes_up_and_down() {
     let Some(mut world) = world() else { return };
