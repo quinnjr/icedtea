@@ -334,7 +334,9 @@ mod tests {
                 };
             }
         });
+        let begun = std::time::Instant::now();
         assert!(WRITERS.finish(Duration::from_secs(20)));
+        assert!(begun.elapsed() < Duration::from_secs(15), "nobody said so");
         // What is left is in the pipe, which outlives us.
         let has_by_then = has.load(Ordering::SeqCst);
         assert!(has_by_then >= payload.len() - 128 * 1024, "{has_by_then}");
