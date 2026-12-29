@@ -44,7 +44,6 @@ fn session(set: &[(&str, &str)], from: From) -> [Vec<String>; 2] {
         let out = Command::new(env)
             .arg(when)
             .env_remove("QT_QPA_PLATFORMTHEME")
-            .env_remove("XCURSOR_THEME")
             .env_remove("XDG_CONFIG_DIRS")
             .envs(set.iter().copied())
             .env("PATH", format!("{}:{path}", dir.path().display()))
@@ -68,7 +67,6 @@ fn what_nobody_has_set_is_set_for_the_session_alone() {
         start,
         [
             "set-environment QT_QPA_PLATFORMTHEME=gtk3",
-            "set-environment XCURSOR_THEME=Adwaita",
             "unset-environment XDG_CONFIG_DIRS",
             "set-environment XDG_CONFIG_DIRS=/usr/share/icedtea/xdg:/etc/xdg",
         ]
@@ -77,7 +75,6 @@ fn what_nobody_has_set_is_set_for_the_session_alone() {
         stop,
         [
             "unset-environment QT_QPA_PLATFORMTHEME",
-            "unset-environment XCURSOR_THEME",
             "unset-environment XDG_CONFIG_DIRS",
         ]
     );
@@ -89,7 +86,6 @@ fn what_nobody_has_set_is_set_for_the_session_alone() {
 fn what_the_user_has_set_stays() {
     let set = [
         ("QT_QPA_PLATFORMTHEME", ""),
-        ("XCURSOR_THEME", "Breeze"),
         ("XDG_CONFIG_DIRS", "/opt/a b:/etc/xdg"),
     ];
     let unset = "unset-environment XDG_CONFIG_DIRS";

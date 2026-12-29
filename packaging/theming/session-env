@@ -31,7 +31,6 @@ case "${1:-}" in
     # Qt 5 and 6 take colours, fonts, icons and file dialogs from GTK 3. Qt 6
     # also follows light and dark while a program runs.
     offer QT_QPA_PLATFORMTHEME gtk3
-    offer XCURSOR_THEME Adwaita
     # Defaults of ours before those of the system. The user's ~/.config comes
     # before both.
     case ":${XDG_CONFIG_DIRS:-}:" in
