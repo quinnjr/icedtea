@@ -9,7 +9,7 @@ use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::builders::entry;
 use icedtea_ui::view::{App, Cmd};
-use icedtea_ui::window::{Role, SurfaceSpec, Window};
+use icedtea_ui::window::{InputEvent, Role, SurfaceSpec, Window};
 
 const MIME: &str = "text/plain;charset=utf-8";
 const KEY_TAB: u32 = 15;
@@ -89,7 +89,8 @@ fn a_field_shares_the_clipboard_with_other_programs() {
 }
 
 /// What is pasted is what is there, not what we would have there; and if that is no text, nothing.
-// Mutation checks: take ours for being offered; ask for a text that is not there.
+// Mutation checks: take ours for being offered for good, or never; ask for a text that is not
+// there.
 #[test]
 fn what_is_pasted_is_what_is_on_offer() {
     let compositor = Compositor::spawn();
@@ -126,10 +127,16 @@ fn what_is_pasted_is_what_is_on_offer() {
         loop {
             let _ = window.pump(Some(Duration::from_millis(20)));
             let started = Instant::now();
-            // The compositor takes nothing with that serial.
+            // It is ours at once. But the compositor takes nothing with that serial, and says
+            // so by the time that it has got to it.
             window.clipboard().copy("mine", 0);
-            let is = window.clipboard().paste(within, 100);
-            assert_ne!(is.as_deref(), Some("mine"));
+            let mut is = window.clipboard().paste(within, 100);
+            assert_eq!(is.as_deref(), Some("mine"));
+            while is.as_deref() == Some("mine") {
+                assert!(Instant::now() < deadline, "it is ours for good");
+                let _ = window.pump(Some(Duration::from_millis(20)));
+                is = window.clipboard().paste(within, 100);
+            }
             if is.as_deref() == expected && window.clipboard().has_selection() {
                 assert!(started.elapsed() < Duration::from_secs(1), "it waited");
                 return;
@@ -146,4 +153,52 @@ fn what_is_pasted_is_what_is_on_offer() {
     wait_for(Some("a text"));
     drop(ask);
     owner.join().expect("the other one");
+}
+
+/// Whoever still reads what the window had is waited for when that goes, for a moment.
+// Mutation check: do not wait.
+#[test]
+fn a_window_that_goes_waits_for_who_reads() {
+    let compositor = Compositor::spawn();
+    let spec = SurfaceSpec {
+        role: Role::Toplevel,
+        size: (240, 60),
+        title: "clipboard".to_string(),
+        app_id: "org.icedtea.Clipboard".to_string(),
+    };
+    let sheet = CompiledSheet::compile("window { background-color: #fff; }");
+    let path = compositor.socket_path();
+    let mut window =
+        Window::open_at_path(path, spec, sheet, FontDatabase::new()).expect("a window");
+    window.render().expect("the first frame");
+    let mut keyboard = VirtualKeyboardClient::spawn(&compositor.socket);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let serial = loop {
+        keyboard.key_press(KEY_A);
+        let events = window.pump(Some(Duration::from_millis(20)));
+        let mut serials = events
+            .into_iter()
+            .flatten()
+            .filter_map(|event| match event {
+                InputEvent::Key(key) => Some(key.serial),
+                _ => None,
+            });
+        if let Some(serial) = serials.next() {
+            break serial;
+        }
+        assert!(Instant::now() < deadline, "no key comes");
+    };
+    window.clipboard().copy(&"x".repeat(1024 * 1024), serial);
+    let mut other = DataControlClient::spawn(&compositor.socket);
+    assert!(other.wait_until(DataControlClient::has_offer), "no offer");
+    let read = other.ask_for_offer(MIME);
+    other.pump();
+    for _ in 0..5 {
+        let _ = window.pump(Some(Duration::from_millis(20)));
+    }
+    let begun = Instant::now();
+    drop(window);
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(4));
+    drop(read);
 }
