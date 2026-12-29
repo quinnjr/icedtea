@@ -139,9 +139,7 @@ pub fn paint_text(
     }
 
     // 3. the glyph run.
-    if let Some(blob) = text.blob.as_ref() {
-        canvas.draw_text_blob(blob, ox, baseline, &fill_paint(color));
-    }
+    text.draw(canvas, ox, baseline, &fill_paint(color));
 }
 
 /// One decoration line, honouring `text-decoration-style`.
@@ -191,9 +189,9 @@ fn paint_text_shadow(
     current: Rgba,
     ctx: &LengthCtx,
 ) {
-    let Some(blob) = text.blob.as_ref() else {
+    if text.blobs.is_empty() {
         return;
-    };
+    }
     let color = match shadow.color.as_ref() {
         Some(ColorValue::Absolute(rgba)) => *rgba,
         Some(_) | None => current,
@@ -224,13 +222,13 @@ fn paint_text_shadow(
     );
     let draw_at = |canvas: &mut Canvas<'_>, (x, y): (f32, f32)| {
         if crate::scale::painting().is_one() {
-            canvas.draw_text_blob(blob, x, y, &fill_paint(color));
+            text.draw(canvas, x, y, &fill_paint(color));
             return;
         }
         canvas.save();
         canvas.translate(x, y);
         canvas.scale(factor, factor);
-        canvas.draw_text_blob(blob, 0.0, 0.0, &fill_paint(color));
+        text.draw(canvas, 0.0, 0.0, &fill_paint(color));
         canvas.restore();
     };
     if blur <= 0.0 {

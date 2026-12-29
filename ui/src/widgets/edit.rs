@@ -135,6 +135,8 @@ impl UndoStack {
     const COALESCE: Duration = Duration::from_millis(1_000);
     /// The deepest the stack ever grows; older steps are dropped.
     pub const MAX_STEPS: usize = 512;
+    /// The most bytes in it, but for the last step: each has all of the text, twice.
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
 
     /// A stack honouring `GtkEditable:enable-undo`.
     #[must_use]
@@ -190,6 +192,13 @@ impl UndoStack {
             let excess = self.steps.len() - Self::MAX_STEPS;
             self.steps.drain(..excess);
         }
+        let mut bytes = 0;
+        let fits = self.steps.iter().rev().take_while(|step| {
+            bytes += step.before.len() + step.after.len();
+            bytes <= Self::MAX_BYTES
+        });
+        let kept = fits.count().max(1);
+        self.steps.drain(..self.steps.len() - kept);
         self.cursor = self.steps.len();
     }
 
@@ -1518,6 +1527,46 @@ mod tests {
             Some(("hello world".to_owned(), 5)),
             "one step back to the pre-commit buffer"
         );
+    }
+
+    /// Of a long text there are not as many steps, but always the last.
+    // Mutation checks: keep all; not even the last.
+    #[test]
+    fn the_undo_stack_of_a_long_text_is_not_as_deep() {
+        let depth = |length: usize| {
+            let mut stack = UndoStack::new(true);
+            let texts = ["a", "b"].map(|it| it.repeat(length));
+            for step in 0..1000 {
+                let (before, after) = (&texts[step % 2], &texts[(step + 1) % 2]);
+                stack.record((before, 0), (after, 0), Duration::ZERO);
+            }
+            std::iter::from_fn(|| stack.undo()).count()
+        };
+        assert_eq!(depth(20), UndoStack::MAX_STEPS);
+        assert_eq!(depth(64 * 1024), 128);
+        assert_eq!(depth(9 * 1024 * 1024), 1);
+    }
+
+    /// The most that is pasted is there at once, and so is what is typed then.
+    // Mutation check: shape each prefix for its caret.
+    #[test]
+    fn a_long_paste_and_the_keys_after_it_take_no_time() {
+        for text in ["x".repeat(super::LONGEST_PASTE), "wörd €uro ".repeat(5041)] {
+            let (mut hx, mut edit) = edit_with("");
+            for typed in [text.as_str(), "a", "b"] {
+                let begun = std::time::Instant::now();
+                assert!(edit.apply_ime_commit(typed, Duration::ZERO));
+                edit.reshape(&mut hx.cx());
+                let took = begun.elapsed();
+                println!("{} bytes more: {took:?}", typed.len());
+                // Some 20 ms; it was minutes.
+                assert!(took < Duration::from_secs(5), "{took:?}");
+            }
+            assert_eq!(
+                edit.layout.byte_at((edit.layout.size().0, 0.0)),
+                edit.buffer.len()
+            );
+        }
     }
 
     /// The text that the model had before is not brought back by an undo, in what

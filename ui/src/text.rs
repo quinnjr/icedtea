@@ -23,6 +23,7 @@ use std::sync::{LazyLock, Mutex};
 
 use skia_rs_safe::canvas::Canvas;
 use skia_rs_safe::core::Point;
+use skia_rs_safe::paint::Paint;
 use skia_rs_safe::text::{Font, Shaper, TextBlob, TextBlobBuilder, Typeface};
 
 use crate::css::computed::ComputedStyle;
@@ -148,19 +149,73 @@ impl OwnedShapeKey {
     }
 }
 
-/// A shaped run: its blob (empty text shapes to `None`) and its extents.
+/// A shaped run: its glyphs and its extents.
 pub struct ShapedText {
-    /// The positioned glyph run, relative to the baseline origin `(0, 0)`.
-    pub blob: Option<TextBlob>,
+    /// The positioned glyphs, relative to the baseline origin `(0, 0)`, so many together that
+    /// little is drawn of a long line that does not show. None for an empty text.
+    pub blobs: Vec<TextBlob>,
     /// The measured extents that layout sizes the run against.
     pub metrics: TextMetrics,
     /// The face the run was shaped with.
     pub face: FontFace,
     /// The size the run was shaped at.
     pub size_px: f32,
+    /// How far each part of the text goes that is drawn as one, by the byte (of the text as it is
+    /// transformed) at which it begins, in the order of the text.
+    advances: Vec<(usize, f32)>,
+}
+
+/// How many glyphs are in one of [`ShapedText::blobs`] at most.
+const BLOB_GLYPHS: usize = 256;
+
+impl ShapedText {
+    /// Draw what may show of it, the baseline beginning at `(x, y)`.
+    pub fn draw(&self, canvas: &mut Canvas<'_>, x: f32, y: f32, paint: &Paint) {
+        // A glyph may go further than its own place, but not by this much.
+        let around = self.size_px * 2.0;
+        let (above, below) = (self.metrics.ascent + around, self.metrics.descent + around);
+        for blob in &self.blobs {
+            let across = blob.bounds();
+            let ink = Rect::new(
+                x + across.left - around,
+                y - above,
+                across.width() + 2.0 * around,
+                above + below,
+            );
+            if !canvas.quick_reject(&ink.to_skia()) {
+                canvas.draw_text_blob(blob, x, y, paint);
+            }
+        }
+    }
+
+    /// How far the text goes up to each of `ends`, which are where its clusters end. What is one
+    /// glyph for several of them, a ligature, is as wide for each.
+    fn reach(&self, ends: &[(usize, usize)]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(ends.len());
+        let mut x = 0.0f32;
+        for (index, (_, advance)) in self.advances.iter().enumerate() {
+            let next = self.advances.get(index + 1).map_or(usize::MAX, |it| it.0);
+            let within = ends[out.len()..].iter().take_while(|end| end.1 <= next);
+            let count = within.count();
+            for part in 1..=count {
+                out.push(x + advance * part as f32 / count as f32);
+            }
+            x += advance;
+        }
+        out.resize(ends.len(), x);
+        if let Some(last) = out.last_mut() {
+            // Summed up in the order that it is drawn in.
+            *last = self.metrics.width.max(0.0);
+        }
+        out
+    }
 }
 
 static FEATURES_WARNED: Once = Once::new();
+
+/// From how many bytes on only the last text is kept as it is shaped: it is some 20 times as
+/// large as the text, and there is a new one with every key.
+const LONG_TEXT: usize = 4096;
 
 /// A cache that never grows past `capacity`, evicting in insertion order.
 ///
@@ -210,6 +265,11 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
                 None => break,
             }
         }
+    }
+
+    fn forget(&mut self, mut which: impl FnMut(&K) -> bool) {
+        self.entries.retain(|key, _| !which(key));
+        self.order.retain(|key| self.entries.contains_key(key));
     }
 
     fn clear(&mut self) {
@@ -443,6 +503,9 @@ impl FontDatabase {
 
         let text = apply_text_transform(key.text, key.transform);
         let shaped = Rc::new(self.shape_uncached(&text, key));
+        if owned.text.len() > LONG_TEXT {
+            self.shapes.forget(|key| key.text.len() > LONG_TEXT);
+        }
         self.shapes.insert(owned, Rc::clone(&shaped));
         shaped
     }
@@ -458,7 +521,7 @@ impl FontDatabase {
         };
         let Some(font) = self.font(key.face, size_px) else {
             return ShapedText {
-                blob: None,
+                blobs: Vec::new(),
                 metrics: TextMetrics {
                     width: 0.0,
                     ascent: 0.0,
@@ -467,6 +530,7 @@ impl FontDatabase {
                 },
                 face: key.face.clone(),
                 size_px,
+                advances: Vec::new(),
             };
         };
         let font_metrics = font.metrics();
@@ -482,9 +546,10 @@ impl FontDatabase {
             self.shaper.shape_auto(text, &font)
         };
 
-        let mut builder = TextBlobBuilder::new();
+        let mut blobs = Vec::new();
         let mut pen_x = 0.0f32;
         let mut any = false;
+        let mut advances: Vec<(usize, f32)> = Vec::new();
         if let Some(runs) = runs.as_ref() {
             for run in runs {
                 let mut glyphs = Vec::with_capacity(run.glyphs.len());
@@ -493,10 +558,17 @@ impl FontDatabase {
                     glyphs.push(glyph.glyph_id.0);
                     positions.push(Point::new(pen_x + glyph.x_offset, glyph.y_offset));
                     pen_x += glyph.x_advance + spacing;
+                    advances.push((
+                        run.start + glyph.cluster as usize,
+                        glyph.x_advance + spacing,
+                    ));
                 }
-                if !glyphs.is_empty() {
-                    builder.add_positioned_run(&run.font, &glyphs, &positions);
-                    any = true;
+                any |= !glyphs.is_empty();
+                let glyphs = glyphs.chunks(BLOB_GLYPHS);
+                for (glyphs, positions) in glyphs.zip(positions.chunks(BLOB_GLYPHS)) {
+                    let mut builder = TextBlobBuilder::new();
+                    builder.add_positioned_run(&run.font, glyphs, positions);
+                    blobs.extend(builder.build());
                 }
             }
         }
@@ -509,11 +581,25 @@ impl FontDatabase {
         } else if text.is_empty() {
             0.0
         } else {
-            font.measure_text(text) + spacing * text.chars().count() as f32
+            let mut of = |(at, ch): (usize, char)| {
+                let advance = font.measure_text(ch.encode_utf8(&mut [0; 4])) + spacing;
+                advances.push((at, advance));
+                advance
+            };
+            text.char_indices().map(&mut of).sum()
         };
+        // From right to left, the last is the first.
+        advances.sort_by_key(|(at, _)| *at);
+        advances.dedup_by(|next, one| {
+            let is_same = next.0 == one.0;
+            if is_same {
+                one.1 += next.1;
+            }
+            is_same
+        });
 
         ShapedText {
-            blob: if any { builder.build() } else { None },
+            blobs,
             metrics: TextMetrics {
                 width,
                 // `FontMetrics::ascent` is negative (above the baseline).
@@ -523,6 +609,7 @@ impl FontDatabase {
             },
             face: key.face.clone(),
             size_px,
+            advances,
         }
     }
 
@@ -777,19 +864,51 @@ pub fn apply_text_transform(text: &str, transform: Keyword) -> Cow<'_, str> {
 /// capitalises to `'Tis`, not to `'tis`.
 fn capitalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut at_word_start = true;
+    let mut is_first = first_letters();
     for ch in text.chars() {
-        if !continues_word(ch) {
-            at_word_start = true;
-            out.push(ch);
-        } else if at_word_start && ch.is_alphanumeric() {
-            at_word_start = false;
+        if is_first(ch) {
             out.extend(ch.to_uppercase());
         } else {
             out.push(ch);
         }
     }
     out
+}
+
+/// Whether each character, one after the other, is the first letter of a word.
+fn first_letters() -> impl FnMut(char) -> bool {
+    let mut at_word_start = true;
+    move |ch| {
+        if !continues_word(ch) {
+            at_word_start = true;
+            return false;
+        }
+        let is_first = at_word_start && ch.is_alphanumeric();
+        at_word_start &= !is_first;
+        is_first
+    }
+}
+
+/// Where the grapheme clusters of `text` end in it, and in [`apply_text_transform`] of it.
+fn cluster_ends(text: &str, transform: Keyword) -> Vec<(usize, usize)> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut is_first = first_letters();
+    let upper = |ch: char| ch.to_uppercase().map(char::len_utf8).sum();
+    let mut length = |ch: char| match transform {
+        Keyword::Uppercase => upper(ch),
+        Keyword::Capitalize if is_first(ch) => upper(ch),
+        Keyword::Lowercase => ch.to_lowercase().map(char::len_utf8).sum(),
+        Keyword::FullWidth => to_full_width(ch).len_utf8(),
+        Keyword::FullSizeKana => to_full_size_kana(ch).len_utf8(),
+        _ => ch.len_utf8(),
+    };
+    let mut end = (0, 0);
+    let clusters = text.graphemes(true).map(|cluster| {
+        end.0 += cluster.len();
+        end.1 += cluster.chars().map(&mut length).sum::<usize>();
+        end
+    });
+    clusters.collect()
 }
 
 /// Whether `ch` continues the word it is in rather than ending it.
@@ -1318,7 +1437,7 @@ impl Look {
         match self.face.as_ref() {
             Some(face) => fonts.shape(&self.style.shape_key(text, face)),
             None => Rc::new(ShapedText {
-                blob: None,
+                blobs: Vec::new(),
                 metrics: TextMetrics {
                     width: 0.0,
                     ascent: self.style.size_px * 0.8,
@@ -1331,6 +1450,7 @@ impl Look {
                     family: String::new(),
                 },
                 size_px: self.style.size_px,
+                advances: Vec::new(),
             }),
         }
     }
@@ -1402,7 +1522,7 @@ pub struct TextLayout {
     height: f32,
     /// The string each line actually shaped — the source text for a line that
     /// was not ellipsized, and the shortened form for one that was. Diagnostics
-    /// and tests only; painting goes through the shaped blob.
+    /// and tests only; painting goes through the shaped runs.
     line_display: Vec<String>,
 }
 
@@ -1647,7 +1767,7 @@ impl TextLayout {
 
     /// The string line `index` actually shapes — the source text for a line
     /// that was not ellipsized, and the shortened form for one that was.
-    /// Diagnostics and tests only; painting goes through the shaped blob.
+    /// Diagnostics and tests only; painting goes through the shaped runs.
     #[must_use]
     pub fn display_line(&self, index: usize) -> String {
         self.line_display.get(index).cloned().unwrap_or_default()
@@ -1665,21 +1785,20 @@ impl TextLayout {
             for run in &line.runs {
                 let paint = crate::paint::fill_paint(run.color.unwrap_or(color));
                 let (x, size) = (ox + run.x, run.shaped.size_px);
-                if let Some(blob) = run.shaped.blob.as_ref() {
-                    if run.slant {
-                        canvas.save();
-                        // Lean around the baseline, which stays where it is.
-                        canvas.translate(0.0, baseline);
-                        canvas.skew(-SLANT, 0.0);
-                        canvas.translate(0.0, -baseline);
-                    }
-                    canvas.draw_text_blob(blob, x, baseline, &paint);
-                    if run.embolden {
-                        canvas.draw_text_blob(blob, x + size * EMBOLDEN, baseline, &paint);
-                    }
-                    if run.slant {
-                        canvas.restore();
-                    }
+                if run.slant {
+                    canvas.save();
+                    // Lean around the baseline, which stays where it is.
+                    canvas.translate(0.0, baseline);
+                    canvas.skew(-SLANT, 0.0);
+                    canvas.translate(0.0, -baseline);
+                }
+                run.shaped.draw(canvas, x, baseline, &paint);
+                if run.embolden {
+                    run.shaped
+                        .draw(canvas, x + size * EMBOLDEN, baseline, &paint);
+                }
+                if run.slant {
+                    canvas.restore();
                 }
                 if run.underline && run.width > 0.0 {
                     let thick = (size / 14.0).round().max(1.0);
@@ -2037,15 +2156,14 @@ impl TextLayout {
     /// byte offset, never inside the ellipsis. Clusters swallowed by the
     /// ellipsis collapse onto where it was put.
     ///
-    /// Prefix widths come from re-shaping each prefix; `FontDatabase::shape`
-    /// memoizes, so a caret table costs one cache miss per cluster once.
+    /// They are of the pieces as they are shaped: to shape each prefix would take minutes for a
+    /// long line.
     fn caret_table(
         shown: &Shown,
         pieces: &[(String, &Look)],
         base: usize,
         fonts: &mut FontDatabase,
     ) -> Vec<(usize, f32)> {
-        use unicode_segmentation::UnicodeSegmentation;
         let head = shown.head.len();
         let source = |byte: usize| match &shown.tail {
             Some(tail) if byte >= head + Self::ELLIPSIS.len() => {
@@ -2057,13 +2175,13 @@ impl TextLayout {
         // Where the piece starts, in the text shown and on the line.
         let (mut start, mut x) = (0usize, 0.0f32);
         for (piece, look) in pieces {
-            let mut end = 0;
-            for cluster in piece.graphemes(true) {
-                end += cluster.len();
-                out.push((source(start + end), x + look.width(&piece[..end], fonts)));
+            let ends = cluster_ends(piece, look.style.transform);
+            let shaped = look.shape(piece, fonts);
+            for (end, reach) in ends.iter().zip(shaped.reach(&ends)) {
+                out.push((source(start + end.0), x + reach));
             }
             start += piece.len();
-            x += look.width(piece, fonts);
+            x += shaped.metrics.width.max(0.0);
         }
         out
     }
@@ -2689,7 +2807,7 @@ mod tests {
         let face = db.match_face(&text.query()).expect("system font");
         let run = db.shape(&text.shape_key("ABC", &face));
         assert_eq!(run.size_px, 18.0);
-        assert!(run.blob.is_some());
+        assert!(!run.blobs.is_empty());
 
         let untransformed = db.shape(&text.shape_key("abc", &face));
         assert!(
@@ -2910,7 +3028,7 @@ mod tests {
     fn shaping_produces_one_positioned_glyph_per_character() {
         let mut db = db();
         let run = shaped(&mut db, "Click me", 14.0);
-        let blob = run.blob.as_ref().expect("shaping produced no runs");
+        let blob = run.blobs.first().expect("shaping produced no runs");
         let glyphs: usize = blob.runs().iter().map(|r| r.glyphs.len()).sum();
         assert_eq!(
             glyphs,
@@ -2932,12 +3050,12 @@ mod tests {
         let families = sans();
         let face = db.match_face(&query(&families)).expect("system font");
         let run = db.shape(&key("Click me", &face, 14.0));
-        assert!(run.blob.is_some());
+        assert!(!run.blobs.is_empty());
         assert_eq!(run.face, face);
         assert_eq!(run.size_px, 14.0);
 
         let empty = db.shape(&key("", &face, 14.0));
-        assert!(empty.blob.is_none(), "empty text must not build a blob");
+        assert!(empty.blobs.is_empty(), "empty text must not build a blob");
         assert_eq!(empty.metrics.width, 0.0);
         assert!(
             empty.metrics.line_height > 0.0,
@@ -2949,7 +3067,7 @@ mod tests {
     fn the_last_glyph_origin_sits_inside_the_measured_width() {
         let mut db = db();
         let run = shaped(&mut db, "Click me", 14.0);
-        let blob = run.blob.as_ref().expect("blob");
+        let blob = run.blobs.first().expect("blob");
         let last = blob.runs()[0].positions.last().copied().expect("positions");
         assert!(
             last.x < run.metrics.width && last.x > run.metrics.width * 0.5,
@@ -2977,8 +3095,8 @@ mod tests {
             spaced.metrics.width
         );
 
-        let tight_positions = &tight.blob.as_ref().expect("blob").runs()[0].positions;
-        let spaced_positions = &spaced.blob.as_ref().expect("blob").runs()[0].positions;
+        let tight_positions = &tight.blobs.first().expect("blob").runs()[0].positions;
+        let spaced_positions = &spaced.blobs.first().expect("blob").runs()[0].positions;
         // The nth glyph has n spacing steps in front of it; the first has none.
         assert!((spaced_positions[0].x - tight_positions[0].x).abs() < 0.01);
         assert!((spaced_positions[3].x - (tight_positions[3].x + 9.0)).abs() < 0.01);
@@ -4962,5 +5080,137 @@ mod tests {
             .map(|name| (name.to_lowercase(), name))
             .collect();
         assert!(keys.is_sorted_by(|a, b| a < b), "{families:?}");
+    }
+
+    /// A long line is shaped once, and not again for every letter of it. Drawn, it is as if all of
+    /// it was, wherever it is moved to; what is asked of it is right.
+    // Mutation checks: shape each prefix for its caret; draw the first glyphs alone; have what is
+    // left out begin a letter too soon.
+    #[test]
+    fn a_long_line_takes_no_time() {
+        use crate::css::value::Rgba;
+        use crate::text::{Ellipsize, TextLayout, WrapMode};
+        use skia_rs_safe::canvas::Surface;
+        let style = ui_style("label { font-size: 14px; }");
+        let mut fonts = FontDatabase::new();
+        for text in ["x".repeat(60_000), "wörd €uro ".repeat(4_615)] {
+            let begun = std::time::Instant::now();
+            let line = TextLayout::build(
+                &text,
+                &style,
+                &mut fonts,
+                None,
+                WrapMode::None,
+                Ellipsize::None,
+            );
+            // It was minutes.
+            assert!(begun.elapsed() < std::time::Duration::from_secs(5));
+            // The one before it is not kept.
+            assert_eq!(fonts.shape_cache_len(), 1);
+            for at in [0, 1, 299, 30_000, text.len() - 1, text.len()] {
+                let at = crate::widgets::edit::clamp_to_boundary(&text, at);
+                let x = line.caret_rect(at).x;
+                assert_eq!(line.byte_at((x, 3.0)), at);
+                if at > 0 {
+                    assert_eq!(line.selection_rects(0..at)[0].width, x);
+                }
+            }
+            // The same part of it, on a surface that has room for no more and in one with more.
+            let drawn = |width: i32, from: usize| {
+                let mut surface = Surface::new_raster_n32_premul(width, 30).expect("a surface");
+                let mut canvas = surface.canvas();
+                let x = -line.caret_rect(from).x.floor();
+                line.draw(
+                    &mut canvas,
+                    (x + (width - 100) as f32 / 2.0, 4.0),
+                    Rgba {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                );
+                drop(canvas);
+                let row = (width * 4) as usize;
+                let left = ((width - 100) / 2 * 4) as usize;
+                let pixels = surface.pixels();
+                let rows = pixels.chunks(row).map(|row| row[left..left + 400].to_vec());
+                rows.collect::<Vec<_>>()
+            };
+            for from in [0, 2550, 30_000] {
+                let narrow = drawn(100, from);
+                let wide = drawn(6000, from);
+                let pairs = narrow.iter().flatten().zip(wide.iter().flatten());
+                // Far to the right, places are not as fine.
+                let most = pairs.map(|(one, other)| one.abs_diff(*other)).max();
+                assert!(most.is_some_and(|it| it < 16), "{from}: {most:?}");
+                assert!(narrow.iter().flatten().any(|it| *it != 0), "{from}");
+            }
+        }
+    }
+
+    /// Where the caret can be is where the letters are, also if those are not the ones of the
+    /// text, or one is drawn for two.
+    // Mutation checks: count in the bytes of the text; leave out what is between two that are
+    // drawn as one.
+    #[test]
+    fn a_caret_is_between_the_letters_as_they_are_drawn() {
+        use crate::text::{Ellipsize, TextLayout, WrapMode};
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut fonts = FontDatabase::new();
+        for (css, text, same) in [
+            ("text-transform: uppercase;", "straße aßb", "STRASSE ASSB"),
+            ("text-transform: capitalize;", "ßa ßa o'er", "SSa SSa O'er"),
+            ("text-transform: full-width;", "ab c", "ａｂ\u{3000}ｃ"),
+            ("text-transform: lowercase;", "İX ΑΣ", "i\u{307}x ας"),
+            ("letter-spacing: 3px;", "a\u{301}bc", "a\u{301}bc"),
+        ] {
+            let mut lay_out = |css: &str, text: &str| {
+                let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+                let style = ui_style(&format!("label {{ {css} }}"));
+                TextLayout::build(text, &style, &mut fonts, None, wrap, ellipsize)
+            };
+            let line = lay_out(css, text);
+            let plain = if css.starts_with("text-transform") {
+                ""
+            } else {
+                css
+            };
+            let same = lay_out(plain, same);
+            assert_eq!(line.size(), same.size(), "{css}");
+            let places = |line: &TextLayout| {
+                let carets = &line.lines[0].carets;
+                carets.iter().map(|it| it.1).collect::<Vec<_>>()
+            };
+            let (own, all) = (places(&line), places(&same));
+            assert_eq!(own.len(), text.graphemes(true).count() + 1);
+            assert!(
+                own.is_sorted() && own.iter().all(|x| all.contains(x)),
+                "{css}: {own:?} {all:?}"
+            );
+            assert_eq!(own.last(), Some(&line.size().0));
+        }
+        // One glyph for three letters, and then one for one.
+        let mut shaped = super::ShapedText {
+            blobs: Vec::new(),
+            metrics: super::TextMetrics {
+                width: 40.0,
+                ascent: 0.0,
+                descent: 0.0,
+                line_height: 0.0,
+            },
+            face: FontFace {
+                path: std::path::PathBuf::new(),
+                index: 0,
+                family: String::new(),
+            },
+            size_px: 10.0,
+            advances: vec![(0, 30.0), (3, 10.0)],
+        };
+        let ends = [(1, 1), (2, 2), (3, 3), (4, 4)];
+        assert_eq!(shaped.reach(&ends), [10.0, 20.0, 30.0, 40.0]);
+        // Two for one letter with its accent.
+        shaped.advances = vec![(0, 25.0), (1, 5.0), (3, 10.0)];
+        assert_eq!(shaped.reach(&ends[2..]), [30.0, 40.0]);
     }
 }
