@@ -237,7 +237,7 @@ mod tests {
             width: 1099,
             height: 583,
         };
-        for gap in [0, 8] {
+        for gap in [0, 5, 8] {
             let at = |zone| snapped_on_pixels(output, zone, gap, start, 4);
             for (left, right) in [
                 (Left, Right),
@@ -262,7 +262,8 @@ mod tests {
                 assert_eq!(((is.x - start.0) % 4, (is.y - start.1) % 4), (0, 0));
                 let plain = snapped_geometry(output, zone, gap);
                 assert!(is.x >= output.x + gap && is.y >= output.y + gap, "{zone:?}");
-                assert!(is.width > plain.width - 4 && is.height > plain.height - 4);
+                // Each edge goes by less than a step.
+                assert!(is.width > plain.width - 8 && is.height > plain.height - 8);
             }
             for zone in [Right, TopRight, BottomRight] {
                 let (is, plain) = (at(zone), snapped_geometry(output, zone, gap));
