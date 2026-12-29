@@ -501,23 +501,12 @@ impl Panel {
         // `settings/tests/support/displays.rs::background` already learned,
         // applied here to a bar instead of a page.
         //
-        // Reconciliation (P5 Task 16): a point just inside `#windows`'s own
-        // right edge (this constructor's first attempt) is not safe — live
-        // capture showed `#bar`'s three children (`#workspaces`, `#windows`,
-        // `#clip`) packed as one horizontally-*centred* cluster rather than
-        // spread taskbar-style across the bar (`#windows`'s own
-        // `.hexpand(true)` does not reach taffy here, the same per-child
-        // `ChildLayout` gap `style.css`'s `#bar` rule already documents one
-        // level up), so a point derived from `#windows`'s edge lands right
-        // next to -- sometimes inside -- `#clip`, sampling *its* background
-        // instead of the bar's plain chrome. `#bar` itself does span the
-        // whole output (`the_bar_spans_the_output_and_fits_its_surface`), and
-        // that centred cluster is far narrower than a real output, so a
-        // point pinned to the bar's own far-left edge stays outside it
-        // regardless of how many buttons the cluster ever grows to hold.
-        let (bx, by, _, bh) = panel.allocation("bar");
+        // In its middle, where nothing is while there are no windows. The report is of a frame
+        // that may not be on the screen yet, and in the one before it the bar is narrower, in
+        // the middle, with another colour beside it.
+        let (bx, by, bw, bh) = panel.allocation("bar");
         let frame = panel.capture();
-        let sample_x = (bx + 10).max(0) as u32;
+        let sample_x = (bx + bw / 2).max(0) as u32;
         let sample_y = (by + bh / 2) as u32;
         panel.background =
             pixel(&frame, sample_x, sample_y).expect("the background probe is inside the frame");
