@@ -29,6 +29,8 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub use icedtea_compositor::dbus::{DbCommand, spawn_service};
@@ -1216,6 +1218,8 @@ struct ClientState {
     /// from its own payload (review finding #13).
     offered_mime: String,
     offered_payload: Vec<u8>,
+    /// The data-control clipboard has no end, and whether somebody stopped reading it.
+    endless: Option<Arc<AtomicBool>>,
     /// The primary (middle-click) data-control source's `send` payload, kept
     /// separate from the clipboard pair above so a client owning both selections
     /// does not cross-feed one into the other's reader.
@@ -1563,7 +1567,7 @@ struct ClientState {
     /// `import_and_present` (resetting this flag first), so this flag means
     /// that present's first frame completed — never some other client's,
     /// nor a stale one.
-    dmabuf_frame_done: bool,
+    frame_done: bool,
 }
 
 impl ClientState {
@@ -2094,7 +2098,14 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for Clie
             };
             if &mime_type == want_mime {
                 let mut f = std::fs::File::from(fd);
-                let _ = f.write_all(payload);
+                if let Some(is_over) = state.endless.clone().filter(|_| !is_primary) {
+                    std::thread::spawn(move || {
+                        while f.write_all(&[b'x'; 65536]).is_ok() {}
+                        is_over.store(true, Ordering::SeqCst);
+                    });
+                } else {
+                    let _ = f.write_all(payload);
+                }
                 state.source_sends = state.source_sends.saturating_add(1);
             }
         }
@@ -4027,6 +4038,23 @@ impl TestClient {
         self.queue.roundtrip(&mut self.state).expect("redraw");
     }
 
+    /// As [`TestClient::draw`], and ask to be told once that is on the screen.
+    pub fn draw_and_ask(&mut self, size: (i32, i32)) {
+        self.state.frame_done = false;
+        self.surface.frame(&self.qh, ());
+        self.draw(size);
+    }
+
+    /// Whether what [`TestClient::draw_and_ask`] drew gets on the screen within this time.
+    pub fn is_shown_within(&mut self, time: Duration) -> bool {
+        let until = Instant::now() + time;
+        while !self.state.frame_done && Instant::now() < until {
+            self.queue.roundtrip(&mut self.state).expect("roundtrip");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.state.frame_done
+    }
+
     /// Map again after [`TestClient::unmap`], with the same buffer: the
     /// initial commit, its configure, and the buffer.
     pub fn remap(&mut self) {
@@ -5813,6 +5841,21 @@ impl DataControlClient {
     /// Own the clipboard with `payload` under `mime`. No serial: data-control
     /// is designed for focus-less clipboard managers.
     pub fn set_clipboard(&mut self, mime: &str, payload: &[u8]) {
+        self.set_clipboard_beside(mime, payload, &[]);
+    }
+
+    /// The same, with `others` on offer as well. Whoever asks for one of those gets nothing.
+    pub fn set_clipboard_beside(&mut self, mime: &str, payload: &[u8], others: &[&str]) {
+        self.own_clipboard(mime, payload, others, None);
+    }
+
+    fn own_clipboard(
+        &mut self,
+        mime: &str,
+        payload: &[u8],
+        others: &[&str],
+        endless: Option<Arc<AtomicBool>>,
+    ) {
         let manager = self
             .state
             .data_control_manager
@@ -5825,12 +5868,24 @@ impl DataControlClient {
             .expect("no data-control device");
         self.state.offered_mime = mime.to_string();
         self.state.offered_payload = payload.to_vec();
+        self.state.endless = endless;
         let source = manager.create_data_source(&self.qh, ());
         source.offer(mime.to_string());
+        for other in others {
+            source.offer((*other).to_string());
+        }
         device.set_selection(Some(&source));
         self.state.data_control_source = Some(source);
         self.conn.flush().expect("flush data-control set");
         let _ = self.queue.roundtrip(&mut self.state);
+    }
+
+    /// Own the clipboard with a text that never ends. Says when whoever asked for it has stopped
+    /// reading.
+    pub fn set_endless_clipboard(&mut self, mime: &str) -> Arc<AtomicBool> {
+        let is_over = Arc::<AtomicBool>::default();
+        self.own_clipboard(mime, &[], &[], Some(Arc::clone(&is_over)));
+        is_over
     }
 
     /// Whether a data-control selection offer has been delivered.
@@ -5935,16 +5990,7 @@ impl DataControlClient {
     /// blocking read so a broken owner fails on the deadline instead of
     /// hanging the test.
     pub fn read_offer_blocking(&mut self, mime: &str) -> Vec<u8> {
-        let offer = self
-            .state
-            .data_control_offer
-            .clone()
-            .expect("no data-control offer delivered");
-        let (read_end, write_end) = std::io::pipe().expect("pipe");
-        offer.receive(mime.to_string(), write_end.as_fd());
-        self.conn.flush().expect("flush receive");
-        drop(write_end);
-
+        let read_end = self.ask_for_offer(mime);
         let handle = std::thread::spawn(move || {
             use std::io::Read as _;
             let mut buf = Vec::new();
@@ -5963,6 +6009,19 @@ impl DataControlClient {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Ask for the current data-control selection, and leave the reading to the caller.
+    pub fn ask_for_offer(&mut self, mime: &str) -> std::io::PipeReader {
+        let offer = self
+            .state
+            .data_control_offer
+            .clone()
+            .expect("no data-control offer delivered");
+        let (read_end, write_end) = std::io::pipe().expect("pipe");
+        offer.receive(mime.to_string(), write_end.as_fd());
+        self.conn.flush().expect("flush receive");
+        read_end
     }
 
     /// Read the current data-control selection when the owner is a *regular*
@@ -8423,7 +8482,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for ClientState {
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            state.dmabuf_frame_done = true;
+            state.frame_done = true;
         }
     }
 }
@@ -8891,7 +8950,7 @@ impl DmabufClient {
             .expect("create_params delivered neither a buffer nor a failure");
         self.surface.attach(Some(&buffer), 0, 0);
         self.surface.damage_buffer(0, 0, w as i32, h as i32);
-        self.state.dmabuf_frame_done = false;
+        self.state.frame_done = false;
         self.surface.frame(&self.qh, ());
         self.surface.commit();
         if let Err(e) = self.conn.flush() {
@@ -8904,6 +8963,6 @@ impl DmabufClient {
     /// Pump until the present commit's frame callback completes, or
     /// `TIMEOUT` elapses. Returns whether it did.
     pub fn wait_first_frame(&mut self) -> bool {
-        self.pump_until(|c| c.state.dmabuf_frame_done)
+        self.pump_until(|c| c.state.frame_done)
     }
 }

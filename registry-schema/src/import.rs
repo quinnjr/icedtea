@@ -140,12 +140,11 @@ fn read_config(bytes: &[u8]) -> Result<OldConfig, RegistryError> {
         keybindings::entries(bindings.iter().map(|(action, combo)| (action, combo)))
             .into_iter()
             .collect();
-    if !bindings
-        .iter()
-        .any(|(action, _)| action == keybindings::START_MENU)
-    {
-        // Not removed: there was none then.
-        rows.remove(&keybindings::path_for(keybindings::START_MENU));
+    for later in keybindings::LATER {
+        if !bindings.iter().any(|(action, _)| action == later) {
+            // Not removed: there was none then.
+            rows.remove(&keybindings::path_for(later));
+        }
     }
     for action in &unreadable {
         rows.insert(keybindings::path_for(action), damaged());

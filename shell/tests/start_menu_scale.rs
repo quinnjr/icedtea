@@ -20,6 +20,7 @@ use support::TempDir;
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const ESCAPE: u32 = 1;
+const SUPER: u32 = 125;
 
 /// It ends with the test.
 struct Killed(Child);
@@ -141,6 +142,14 @@ impl Desktop {
         });
     }
 
+    /// Wait until the context menu of an app is there, or has gone.
+    fn wait_context_menu(&self, is_there: bool) {
+        let report = self.menu.with_extension("menus");
+        wait(if is_there { "it opens" } else { "it goes" }, || {
+            icedtea_ui::report::read(&report).is_ok_and(|lines| lines.is_empty() != is_there)
+        });
+    }
+
     fn assert_open(&mut self, when: &str) {
         std::thread::sleep(Duration::from_millis(700));
         self.window.pump();
@@ -152,7 +161,8 @@ impl Desktop {
 /// buttons that is aimed there arrives. The context menu of an app closes, as the app is
 /// somewhere else then: Escape closes the menu itself.
 // Mutation checks: have the compositor give a layer surface all the height that it asks for; have
-// the menu take no notice of its size; have each frame of it be a change.
+// the menu take no notice of its size; have each frame of it be a change; leave the report of the
+// last context menu.
 #[test]
 fn the_open_menu_is_on_the_screen_at_another_scale() {
     let Some(bus) = private_bus::spawn() else {
@@ -231,16 +241,31 @@ fn the_open_menu_is_on_the_screen_at_another_scale() {
     assert!(lowest[1] > screen.surface() / 2.0, "{lowest:?}");
     let app = screen.in_menu(middle(lowest));
     it.click(RIGHT, app, screen);
+    it.wait_context_menu(true);
     it.assert_open("a context menu");
-    // That there is one shows in that it takes this.
     keyboard.key_press(ESCAPE);
+    it.wait_context_menu(false);
     it.assert_open("the end of the context menu");
     it.click(RIGHT, app, screen);
+    it.wait_context_menu(true);
     it.assert_open("another context menu");
     let screen = it.scale(1.5);
     it.wait_laid_out(screen);
+    it.wait_context_menu(false);
     it.assert_open("another scale");
     keyboard.key_press(ESCAPE);
     it.wait_closed("Escape closes the menu, as nothing is open in it");
+
+    // The menu goes with its context menu, of which the next one has nothing.
+    let screen = it.scale(1.0);
+    it.open(screen);
+    it.click(RIGHT, app, screen);
+    it.wait_context_menu(true);
+    keyboard.key_press(SUPER);
+    it.wait_closed("the shortcut closes both");
+    it.open(screen);
+    it.wait_context_menu(false);
+    keyboard.key_press(ESCAPE);
+    it.wait_closed("Escape closes the next one");
     it.window.detach();
 }

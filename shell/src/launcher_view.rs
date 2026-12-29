@@ -3571,6 +3571,17 @@ fn run_surface(
         path.set_extension("launchers");
         path
     });
+    // And those of its context menu, as the panel has them of its popups.
+    let menu_report = probe_report.as_ref().map(|it| it.with_extension("menus"));
+    // The last start menu may have closed with one.
+    if let Some(path) = &menu_report
+        && let Err(err) = icedtea_ui::report::replace(path, "")
+    {
+        tracing::warn!(?path, %err, "the report of the last context menu stays");
+    }
+    let last_menu = Rc::new(Cell::new(None));
+    let opened_menu = Rc::clone(&last_menu);
+    let mut last_lines = Vec::new();
     // The frame hook needs the boxes, gate and inbox sender after the model
     // and inbox move into the App.
     let menu_boxes = Rc::clone(&model.menu_boxes);
@@ -3593,7 +3604,12 @@ fn run_surface(
         // menu action close, `Dismissed` folds the outside-click that already
         // tore the surface down. Without this hook the launcher never hears
         // either, and the popup would outlive its model.
-        .on_popup(menu_popup_message)
+        .on_popup(move |event| {
+            if let PopupEvent::Opened(key) = event {
+                opened_menu.set(Some(key));
+            }
+            menu_popup_message(event)
+        })
         // Publish the clicked row/tile's window-frame border box on demand,
         // gated so no work runs while no menu is pending or open. A
         // right-click cannot resolve its own window-frame anchor (the
@@ -3606,6 +3622,12 @@ fn run_surface(
                 let _ = panel_tx.send(crate::panel::Msg::LauncherShown(number));
             }
             on_frame(window);
+            if let Some(path) = &menu_report {
+                let lines = last_menu
+                    .get()
+                    .map(|key| crate::panel::popup_report_lines(window, key));
+                crate::panel::write_popup_report(path, &lines.unwrap_or_default(), &mut last_lines);
+            }
         });
     if let Some(path) = probe_report {
         app = app.with_probe_report(path);

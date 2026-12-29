@@ -400,7 +400,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
                 {
                     return self.activate(item, cx);
                 }
-                match u32::from(key.keysym) {
+                match key.plain_keysym() {
                     keysyms::KEY_Down
                     | keysyms::KEY_Return
                     | keysyms::KEY_KP_Enter

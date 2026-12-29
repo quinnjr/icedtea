@@ -765,7 +765,7 @@ mod tests {
                         &mut widget.as_a::<TextViewC>().undo
                     };
                     let before = undo.can_undo();
-                    undo.record("", "a", 1, now);
+                    undo.record(("", 0), ("a", 1), now);
                     (before, undo.can_undo())
                 };
                 assert_eq!(typed(&mut widget), (false, true));

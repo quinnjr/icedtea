@@ -13,10 +13,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use icedtea_contract::WorkspaceInfo;
+use icedtea_contract::system::PowerState;
 use icedtea_harness::{TestClient, VirtualKeyboardClient};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::panel::{self, Msg};
 use icedtea_shell::taskbar::CompositorUpdate;
+use icedtea_shell::tray::SystemUpdate;
 use icedtea_ui::gallery::Theme;
 use support::{Panel, clip_entry, settled, settled_past, snapshot, win};
 
@@ -704,6 +706,13 @@ fn panel_paints_every_probe_point_at_rest(theme: Theme) {
             ],
         ),
     ))));
+    let battery = PowerState {
+        available: true,
+        has_battery: true,
+        percentage: 82,
+        ..PowerState::default()
+    };
+    panel.send(Msg::System(Arc::new(SystemUpdate::Power(battery))));
     for id in [
         "bar",
         "start",
@@ -712,6 +721,7 @@ fn panel_paints_every_probe_point_at_rest(theme: Theme) {
         "clip",
         "window_1",
         "window_2",
+        "tray_icon_battery",
     ] {
         panel.wait_for(&format!("alloc {id} "));
     }

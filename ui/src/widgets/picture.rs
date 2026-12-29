@@ -11,7 +11,7 @@
 
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use icedtea_contract::Pixels;
 use skia_rs_safe::canvas::Canvas;
@@ -63,9 +63,13 @@ pub fn picture_from_bytes<Msg: Clone + 'static>(bytes: &'static [u8]) -> View<Ms
 /// pixels it will take on the screen: drawing it is a copy, and nothing larger
 /// is kept. `Send + Sync`: make it on a worker thread and hand it to the UI
 /// thread.
+///
+/// It equals its clones. Keep it for as long as it is shown: another one, even
+/// of the same pixels, has the surface laid out and painted again. Only a
+/// symbolic icon equals any other of the same drawing in the same colours.
 #[derive(Clone)]
 pub struct DecodedPicture {
-    image: skia_rs_safe::codec::Image,
+    image: Arc<skia_rs_safe::codec::Image>,
     /// What a symbolic icon is drawn from, and in which colours.
     symbolic: Option<Box<(icons::Picture, Palette)>>,
 }
@@ -74,6 +78,15 @@ const _: fn() = || {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<DecodedPicture>();
 };
+
+impl PartialEq for DecodedPicture {
+    fn eq(&self, other: &Self) -> bool {
+        let is_symbolic = self.symbolic.is_some();
+        Arc::ptr_eq(&self.image, &other.image) || is_symbolic && self.symbolic == other.symbolic
+    }
+}
+
+impl Eq for DecodedPicture {}
 
 impl std::fmt::Debug for DecodedPicture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -91,7 +104,7 @@ impl DecodedPicture {
         let row = pixels.width() as usize * 4;
         skia_rs_safe::codec::Image::from_raster_data(&info, pixels.rgba(), row).map(|image| {
             DecodedPicture {
-                image,
+                image: Arc::new(image),
                 symbolic: None,
             }
         })
@@ -102,7 +115,7 @@ impl DecodedPicture {
     #[must_use]
     pub fn from_icon(picture: &icons::Picture, palette: &Palette) -> Option<Self> {
         Some(DecodedPicture {
-            image: picture.image(palette)?,
+            image: Arc::new(picture.image(palette)?),
             symbolic: picture
                 .is_symbolic()
                 .then(|| Box::new((picture.clone(), *palette))),
@@ -151,6 +164,14 @@ impl DecodedPicture {
     pub fn height(&self) -> i32 {
         self.image.height()
     }
+
+    /// As large as it fits in `rect`, and in the middle.
+    pub(super) fn draw(&self, canvas: &mut Canvas<'_>, rect: Rect) {
+        let dest = contain(rect, self.width() as f32, self.height() as f32);
+        if !dest.is_empty() {
+            canvas.draw_image_rect(&self.image, None, &dest.to_skia(), Some(&Paint::new()));
+        }
+    }
 }
 
 /// Rows of [`Pixels`], as the renderer has it.
@@ -172,18 +193,11 @@ pub fn picture_sized<Msg: Clone + 'static>(
     width: i32,
     height: i32,
 ) -> View<Msg> {
-    use crate::widgets::drawing_area::{DrawingAreaExt as _, drawing_area};
-    let picture = picture.clone();
-    drawing_area(
-        move |canvas: &mut Canvas<'_>, rect: Rect, _cx: &mut PaintCx<'_>| {
-            let dest = contain(rect, picture.width() as f32, picture.height() as f32);
-            if !dest.is_empty() {
-                canvas.draw_image_rect(&picture.image, None, &dest.to_skia(), Some(&Paint::new()));
-            }
-        },
-    )
-    .content_width(width)
-    .content_height(height)
+    use crate::widgets::drawing_area::DrawingAreaExt as _;
+    View::new(Kind::DrawingArea)
+        .prop(PropName::DrawFn, Prop::Picture(picture.clone()))
+        .content_width(width)
+        .content_height(height)
 }
 
 /// `image_w` x `image_h` scaled to fit inside `content`, aspect kept, centred.
@@ -397,6 +411,28 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
 
 #[cfg(test)]
 mod tests {
+    /// A picture that is kept is the same one in each view, and another of the same pixels is not:
+    /// to compare those would cost as much as to draw them.
+    // Mutation checks: no picture equals another; all do; compare only the colours of symbolic
+    // ones.
+    #[test]
+    fn a_picture_equals_what_it_was_cloned_from() {
+        use super::{DecodedPicture, picture_sized};
+        use crate::view::{PropName, View};
+        let pixels = icedtea_contract::Pixels::new(2, 2, vec![255; 16]).expect("all there");
+        let of = |pixels: &icedtea_contract::Pixels| DecodedPicture::from_pixels(pixels.clone(), 2);
+        let (one, other) = (of(&pixels).expect("one"), of(&pixels).expect("another"));
+        assert_eq!(one, one.clone());
+        assert_ne!(one, other);
+        let drawn = |picture: &DecodedPicture| {
+            let view: View<()> = picture_sized(picture, 2, 2);
+            view.props.get(PropName::DrawFn).cloned()
+        };
+        assert!(drawn(&one).is_some());
+        assert_eq!(drawn(&one), drawn(&one));
+        assert_ne!(drawn(&one), drawn(&other));
+    }
+
     use super::*;
 
     /// A 1x1 GIF and a 1x1 lossless WebP.

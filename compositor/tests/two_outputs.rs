@@ -724,3 +724,31 @@ fn a_window_keeps_its_size_between_two_scales() {
     window.client.detach();
     terminal.client.detach();
 }
+
+/// The graphics card refuses a frame, which it does while it is busy, and nothing else changes on
+/// the screen: what is new there is on it once it can be.
+// Mutation checks: do not try again; try only once.
+#[test]
+fn a_frame_that_fails_is_tried_again() {
+    use std::time::Duration;
+    icedtea_harness::OUTPUTS.store(2, std::sync::atomic::Ordering::Relaxed);
+    let stuck = std::sync::Arc::<std::sync::Mutex<Option<String>>>::default();
+    let hook = stuck.clone();
+    let comp = Compositor::spawn_with(move |state| state.stuck_output_for_test = hook);
+    let mut client = TestClient::map_toplevel(&comp.socket, "a.app", "A");
+    let size = (200, 100);
+    client.draw_and_ask(size);
+    assert!(client.is_shown_within(Duration::from_secs(5)), "control");
+    // Whatever else was to be painted is.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let on = outputs.iter().find(|output| output.position == (0, 0));
+    *stuck.lock().expect("stuck") = Some(on.expect("the first").name.clone());
+    client.draw_and_ask(size);
+    let is_shown = client.is_shown_within(Duration::from_millis(400));
+    assert!(!is_shown, "control");
+    *stuck.lock().expect("stuck") = None;
+    let is_shown = client.is_shown_within(Duration::from_secs(3));
+    assert!(is_shown, "the old picture stays");
+}

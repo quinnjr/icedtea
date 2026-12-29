@@ -15,18 +15,23 @@ use crate::widgets::button::button_from;
 use crate::widgets::check_button::check_button;
 use crate::widgets::drawing_area::drawing_area;
 use crate::widgets::drop_down::drop_down;
+use crate::widgets::editable_label::editable_label;
 use crate::widgets::entry::entry;
 use crate::widgets::headless::Headless;
 use crate::widgets::image::image_named;
 use crate::widgets::label::LabelExt as _;
 use crate::widgets::level_bar::level_bar;
 use crate::widgets::link_button::link_button;
-use crate::widgets::picture::picture;
+use crate::widgets::password_entry::password_entry;
+use crate::widgets::picture::{DecodedPicture, picture, picture_sized};
 use crate::widgets::progress_bar::progress_bar;
+use crate::widgets::search_entry::search_entry;
 use crate::widgets::separator::separator;
+use crate::widgets::spin_button::spin_button;
 use crate::widgets::spinner::{SpinnerExt as _, spinner};
 use crate::widgets::text_view::text_view;
 use crate::widgets::toggle_button::toggle_button;
+use crate::window::keyboard::{KeyEvent, Mods};
 use crate::window::pointer::{Scroll, ScrollSource};
 
 /// What the bundled sheets do not have, or not in a small window.
@@ -221,6 +226,35 @@ fn view(model: &Model) -> View<Msg> {
     box_(Orientation::Horizontal, [side, main.hexpand(true)]).spacing(4)
 }
 
+/// A red picture or a blue one, larger than the button it is in.
+fn pixels(is_red: bool) -> DecodedPicture {
+    let colour = if is_red {
+        [200, 0, 0, 255]
+    } else {
+        [0, 0, 200, 128]
+    };
+    let pixels = icedtea_contract::Pixels::new(4, 3, colour.repeat(12));
+    DecodedPicture::from_pixels(pixels.expect("they are all there"), 64).expect("a picture")
+}
+
+/// One of two pictures, or what is drawn by a callback: all three by the same widget.
+fn drawing<M: Clone + 'static>(number: usize) -> View<M> {
+    match number % 3 {
+        2 => drawing_area(|canvas, at, _| {
+            let colour = crate::css::value::Rgba {
+                r: 0.0,
+                g: 0.5,
+                b: 0.0,
+                a: 1.0,
+            };
+            canvas.draw_rect(&at.to_skia(), &crate::paint::fill_paint(colour));
+        })
+        .width_request(21)
+        .height_request(17),
+        n => picture_sized(&pixels(n == 0), 21, 17),
+    }
+}
+
 /// The widgets that are not on the first page.
 fn others(
     model: &Model,
@@ -245,6 +279,7 @@ fn others(
             with(5, box_(Orientation::Vertical, rows)),
             center_box(start, middle, end),
             check_button("to check"),
+            button_from(drawing(model.text)).class("row"),
             separator(Orientation::Horizontal),
             with(6, toggle_button("to toggle")),
             frame(link.markup(true).on_activate_link(|_| Msg::Busy)),
@@ -870,6 +905,31 @@ fn a_layout_that_is_owed_is_so_after_the_pointer_is_on_something_else() {
     assert!(is == want, "the slider is where it was");
 }
 
+/// A widget that had something else to draw shows what it has now.
+// Mutation checks: have `DrawingAreaC` keep its picture when it is given a callback, or another
+// picture.
+#[test]
+fn a_drawing_that_is_replaced_is_not_shown() {
+    let shown = |first: usize, then: Option<usize>| {
+        let app = App::new(first, to, |number: &usize| drawing(*number))
+            .with_sheet(CompiledSheet::compile(""))
+            .with_fonts(FontDatabase::probe_only())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()));
+        let mut steps = vec![ScriptStep::Advance(Duration::ZERO)];
+        steps.extend(then.map(ScriptStep::Message));
+        steps.extend([ScriptStep::Advance(Duration::ZERO), ScriptStep::Capture]);
+        let frames = app.run_offscreen((40, 30), Rc::new(ManualClock::new()), steps);
+        frames.expect("it runs").frames
+    };
+    for (first, then) in [(0, 1), (0, 2), (1, 0), (2, 0)] {
+        assert!(shown(first, None) != shown(then, None), "{first} {then}");
+        assert!(
+            shown(first, Some(then)) == shown(then, None),
+            "{then} after {first}"
+        );
+    }
+}
+
 /// An overlay tells its child on which side it is as it is laid out, after that was styled.
 // Mutation check: have `Tree::lay_out` owe nothing for a layout that moved nothing.
 #[test]
@@ -996,6 +1056,8 @@ enum Step {
     /// The pointer goes there, and nothing is owed any more.
     To(f64, f64),
     Click,
+    /// A key is hit, with others held or not.
+    Key(Mods, u32),
     Scroll(f32),
     /// Some ms go by.
     Wait(u64),
@@ -1019,7 +1081,31 @@ impl Step {
                 },
                 InputEvent::PointerMotion { x, y, time_ms: 0 },
             ],
-            Step::Click => vec![press(true), press(false)],
+            Step::Click => {
+                let enter = InputEvent::KeyboardEnter {
+                    serial: 0,
+                    target: SurfaceTarget::Window,
+                };
+                vec![enter, press(true), press(false)]
+            }
+            Step::Key(mods, sym) => {
+                let keysym = xkbcommon::xkb::Keysym::from(sym);
+                let key = |pressed| {
+                    InputEvent::Key(KeyEvent {
+                        keycode: 0,
+                        keysym,
+                        base: keysym,
+                        utf8: Some(xkbcommon::xkb::keysym_to_utf8(keysym)),
+                        mods,
+                        consumed: Mods::empty(),
+                        pressed,
+                        repeat: false,
+                        serial: 0,
+                        time_ms: 0,
+                    })
+                };
+                vec![key(true), key(false)]
+            }
             Step::Scroll(dy) => vec![InputEvent::Scroll(Scroll {
                 dx: 0.0,
                 dy,
@@ -1035,6 +1121,54 @@ impl Step {
             .map(ScriptStep::Event)
             .chain(settle)
             .collect()
+    }
+}
+
+/// A caret that is a block is painted, and goes, with nothing left of it: in every kind of field,
+/// and past the end of what is in there, where something else is painted anew that it is on.
+// Mutation check: say of an editable label that it draws in its content only.
+#[test]
+fn a_block_for_a_caret_leaves_nothing_behind() {
+    use xkbcommon::xkb::keysyms::{
+        KEY_BackSpace, KEY_End, KEY_Home, KEY_Insert, KEY_Right, KEY_Tab, KEY_i,
+    };
+    fn page(field: View<()>) -> View<()> {
+        let row = [field, button("b")].map(|it| it.valign(Align::Start));
+        let row = box_(Orientation::Horizontal, row)
+            .halign(Align::Start)
+            .valign(Align::Start);
+        box_(Orientation::Vertical, [row]).class("page")
+    }
+    let fields: [fn(&()) -> View<()>; 5] = [
+        |()| page(entry("i")),
+        |()| page(search_entry("i")),
+        |()| page(password_entry("i")),
+        |()| page(spin_button(5.0, 0.0, 9.0)),
+        |()| page(editable_label("i")),
+    ];
+    // A button that is under the block, and further from the field than what is painted with either.
+    let css = "entry, search, password, spinbutton, editablelabel { font-size: 220px; }
+        button { background: none; margin: 0 0 0 106px; }
+        button:hover { background: rgba(0, 0, 255, .3); }";
+    let step = |key| Step::Key(Mods::empty(), key);
+    let select = Step::Key(Mods::SHIFT, KEY_Right);
+    let away = Step::To(290.0, 190.0);
+    let mut steps = vec![Step::To(10.0, 100.0), Step::Click, away];
+    let before = steps.len();
+    steps.extend([KEY_Insert, KEY_Home, KEY_i, KEY_BackSpace, KEY_i, KEY_Home].map(step));
+    steps.extend([select, step(KEY_End)]);
+    // That is where the button is, for each of them.
+    let over = (0..30).map(|x| Step::To(f64::from(x) * 10.0, 10.0));
+    let over: Vec<_> = over.chain([away]).collect();
+    steps.extend(&over);
+    steps.push(step(KEY_Insert));
+    steps.extend(&over);
+    // The focus goes elsewhere, and the block with it.
+    steps.extend([KEY_Insert, KEY_Tab].map(step));
+    steps.extend(&over);
+    for field in fields {
+        let nothing = painted(css, field, &steps[..before]);
+        assert!(painted(css, field, &steps) > nothing, "it has no keys");
     }
 }
 

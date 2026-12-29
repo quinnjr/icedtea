@@ -32,7 +32,20 @@ pub const CLIP_ICON: &str = "edit-paste-symbolic";
 pub const WORKSPACES_ICON: &str = "icedtea-workspaces-symbolic";
 
 /// The icons of the bar's own buttons, which have a word without.
-const SYMBOLS: [&str; 3] = [START_ICON, WORKSPACES_ICON, CLIP_ICON];
+/// And those that the notification area cannot do without.
+const SYMBOLS: [&str; 8] = {
+    let [arrow, network, sound, battery, bluetooth] = crate::tray_view::ICONS;
+    [
+        START_ICON,
+        WORKSPACES_ICON,
+        CLIP_ICON,
+        arrow,
+        network,
+        sound,
+        battery,
+        bluetooth,
+    ]
+};
 
 /// `icon` at `px`: the generic app icon until it is resolved.
 #[must_use]
@@ -568,10 +581,10 @@ mod tests {
         });
         let mut bar = BarIcons::new(client);
         let has = |bar: &BarIcons| SYMBOLS.map(|symbol| bar.has(symbol));
-        assert_eq!(has(&bar), [true; 3], "taken to be there until then");
+        assert_eq!(has(&bar), [true; 8], "taken to be there until then");
         bar.sync(std::iter::empty(), std::iter::empty());
         bar.take(&answer());
-        assert_eq!(has(&bar), [false; 3]);
+        assert_eq!(has(&bar), [false; 8]);
         bar.sync(std::iter::empty(), std::iter::empty());
         let client = bar.client.as_ref().expect("a client");
         assert!(lock(&client.client.question).is_none(), "once");

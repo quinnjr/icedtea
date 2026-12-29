@@ -334,7 +334,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                 if let Some((handle, _)) = self.span(cx.tree, cx.node) {
                     self.position = handle;
                 }
-                let moved = match u32::from(key.keysym) {
+                let moved = match key.plain_keysym() {
                     keysyms::KEY_Left | keysyms::KEY_Up => Some(self.position - step),
                     keysyms::KEY_Right | keysyms::KEY_Down => Some(self.position + step),
                     keysyms::KEY_Home => Some(0.0),

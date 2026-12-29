@@ -20,6 +20,7 @@ use crate::css::value::image::IconRef;
 use crate::view::controller::{Controller, DndState, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{PointerState, Universal, focus_on_press, keep_node};
+use crate::window::pointer::{Scroll, WHEEL_STEP};
 
 /// How long `.keyboard-activating` stays on after Space or Enter.
 const ACTIVATE_FLASH: Duration = Duration::from_millis(120);
@@ -50,6 +51,9 @@ pub trait ButtonExt<Msg>: Sized {
     fn on_click(self, msg: Msg) -> Self;
     /// `GtkButton::activate`.
     fn on_activate(self, msg: Msg) -> Self;
+    /// A wheel was turned over the button: by so many notches, up is more than 0. A touchpad's
+    /// way counts as notches too. What is around the button does not scroll then.
+    fn on_wheel(self, f: impl Fn(f64) -> Msg + 'static) -> Self;
 }
 
 impl<Msg: Clone + 'static> ButtonExt<Msg> for View<Msg> {
@@ -70,6 +74,9 @@ impl<Msg: Clone + 'static> ButtonExt<Msg> for View<Msg> {
     }
     fn on_activate(self, msg: Msg) -> Self {
         self.on(EventKind::Activate, Handler::Unit(msg))
+    }
+    fn on_wheel(self, f: impl Fn(f64) -> Msg + 'static) -> Self {
+        self.on(EventKind::Wheel, Handler::Float(Rc::new(f)))
     }
 }
 
@@ -142,6 +149,7 @@ pub struct ButtonC {
     pointer: PointerState,
     /// Where the button was on its surface when it was pressed.
     pressed_at: Option<crate::layout::Rect>,
+    wheel: Notches,
     universal: Universal,
     /// M6 drag-and-drop: `Button` is a source/target when the view opts it in
     /// (a dedicated controller is no longer kept out by the trait defaults).
@@ -168,6 +176,59 @@ fn apply_content_classes(node: &Node, face: &Face) {
             node.remove_class("image-button");
             node.remove_class("text-button");
         }
+    }
+}
+
+/// What was scrolled over a widget and is not a notch yet, in px.
+#[derive(Debug, Default)]
+pub(crate) struct Notches(f32);
+
+impl Notches {
+    /// Tell the widget's `on_wheel`, if it has one. What it has to say, or `None` if the event is
+    /// not for that.
+    pub(crate) fn on_event<Msg: Clone + 'static>(
+        &mut self,
+        ev: &Event,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> Option<Vec<Msg>> {
+        match ev {
+            Event::Scroll(scroll) if cx.handlers.has(EventKind::Wheel) => {
+                Some(self.turn(scroll, cx))
+            }
+            Event::PointerLeave => {
+                self.0 = 0.0;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn turn<Msg: Clone + 'static>(
+        &mut self,
+        scroll: &Scroll,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> Vec<Msg> {
+        // Sideways it is for whatever is around the widget.
+        cx.handled |= scroll.dy != 0.0;
+        // Back again counts from where that begins.
+        if self.0 * scroll.dy < 0.0 || !scroll.dy.is_finite() {
+            self.0 = 0.0;
+        }
+        if scroll.dy.is_finite() {
+            self.0 += scroll.dy;
+        }
+        let notches = (self.0 / WHEEL_STEP).trunc();
+        self.0 -= notches * WHEEL_STEP;
+        if scroll.stop {
+            self.0 = 0.0;
+        }
+        if notches == 0.0 {
+            return Vec::new();
+        }
+        let told = cx
+            .handlers
+            .fire_float(EventKind::Wheel, -f64::from(notches));
+        told.into_iter().collect()
     }
 }
 
@@ -211,6 +272,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
             activating_until: None,
             pointer: PointerState::default(),
             pressed_at: None,
+            wheel: Notches::default(),
             universal: Universal::new(node, Kind::Button),
             dnd: DndState::default(),
         }
@@ -262,6 +324,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
         // routed to, since `deliver`'s D19 rule stops all bubbling once
         // this controller marks a target-phase event handled below.
         focus_on_press(ev, cx);
+        if let Some(told) = self.wheel.on_event(ev, cx) {
+            return told;
+        }
+        // Of a key that this has no use for whatever it is in hears, and the window: Enter presses.
+        if let Event::Key(key) = ev {
+            let told = cx.handlers.fire_key(EventKind::of_key(key), key);
+            cx.handled |= told.is_some();
+            return told.into_iter().collect();
+        }
         let place = cx.tree.allocation(cx.node).map(|a| a.border_box);
         let was_pressed = self.pointer.pressed;
         let clicked = self.pointer.observe(cx.node, ev, bounds);
@@ -313,5 +384,80 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
 
     fn next_deadline(&self, now: Duration) -> Option<Duration> {
         self.activating_until.map(|until| until.saturating_sub(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::build_widget;
+    use crate::widgets::headless::Headless;
+    use crate::window::pointer::ScrollSource;
+
+    /// A button hears of the keys while it has the focus, and keeps those that it has a use for.
+    // Mutation checks: hear of none; keep them all.
+    #[test]
+    fn a_button_is_told_of_keys() {
+        use crate::window::keyboard::{KeyEvent, Mods};
+        use xkbcommon::xkb::Keysym;
+        let built = build_widget::<i32>(crate::view::Kind::Button, &Props::default());
+        let mut button = built.controller;
+        let mut hx = Headless::new();
+        for (keysym, told) in [(Keysym::Menu, vec![7]), (Keysym::Return, vec![])] {
+            let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                let on_key = |key: &KeyEvent| (key.keysym == Keysym::Menu).then_some(7);
+                h.set(EventKind::KeyPressed, Handler::Key(Rc::new(on_key)));
+            });
+            let key = KeyEvent {
+                keysym,
+                base: keysym,
+                keycode: 0,
+                utf8: None,
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            };
+            let is_told = !told.is_empty();
+            assert_eq!(button.on_event(&Event::Key(key), &mut cx), told);
+            assert_eq!(cx.handled, is_told, "{keysym:?}");
+        }
+    }
+
+    /// The ways of a touchpad add up to notches, and what is left of one is not for the next
+    /// time, nor for the other direction.
+    // Mutation checks: tell each way on its own; keep the rest at the end, or on the way back; turn
+    // it round; take a sideways one too.
+    #[test]
+    fn a_wheel_is_told_in_notches() {
+        let built = build_widget::<i32>(crate::view::Kind::Button, &Props::default());
+        let mut button = built.controller;
+        let mut hx = Headless::new();
+        let mut turn = |dx: f32, dy: f32, stop: bool| {
+            let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                h.set(EventKind::Wheel, Handler::Float(Rc::new(|by| by as i32)));
+            });
+            let scroll = Scroll {
+                dx,
+                dy,
+                source: ScrollSource::Finger,
+                stop,
+                time_ms: 0,
+            };
+            let told = button.on_event(&Event::Scroll(scroll), &mut cx);
+            (told, cx.handled)
+        };
+        assert_eq!(turn(0.0, WHEEL_STEP, false), (vec![-1], true), "down");
+        assert_eq!(turn(0.0, -2.0 * WHEEL_STEP, false), (vec![2], true), "up");
+        assert_eq!(turn(0.0, 0.6 * WHEEL_STEP, false), (vec![], true));
+        assert_eq!(turn(0.0, 0.6 * WHEEL_STEP, false), (vec![-1], true));
+        assert_eq!(turn(0.0, 0.7 * WHEEL_STEP, false), (vec![], true));
+        assert_eq!(turn(0.0, -0.9 * WHEEL_STEP, false), (vec![], true), "back");
+        assert_eq!(turn(0.0, 0.0, true).0, [0; 0]);
+        assert_eq!(turn(0.0, -0.2 * WHEEL_STEP, false), (vec![], true), "again");
+        assert_eq!(turn(0.0, f32::NAN, false).0, [0; 0]);
+        assert_eq!(turn(WHEEL_STEP, 0.0, false), (vec![], false), "sideways");
     }
 }

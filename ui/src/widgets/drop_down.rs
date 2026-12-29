@@ -277,7 +277,7 @@ impl DropDownC {
                 return self.pick(self.cursor, cx);
             }
             _ if !key.pressed => return Vec::new(),
-            _ => match u32::from(key.keysym) {
+            _ => match key.plain_keysym() {
                 keysyms::KEY_Home => self.go_to(0),
                 keysyms::KEY_End => self.go_to(self.rows.len()),
                 // Not for the page, while the list is over it.

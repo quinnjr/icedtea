@@ -2578,11 +2578,13 @@ fn event_kind_all_lists_twenty_one_kinds() {
     //
     // M6 appends six drag-and-drop kinds after `PointerUp` (same ratchet):
     // 21 → 27, earlier indices unmoved. B3 appends `Hover` (27 → 28), and
-    // the shortcut recorder `KeyReleased` (28 → 29).
+    // the shortcut recorder `KeyReleased` (28 → 29), the notification area
+    // `Wheel` (29 → 30).
     use icedtea_ui::view::EventKind;
-    assert_eq!(EventKind::ALL.len(), 29);
+    assert_eq!(EventKind::ALL.len(), 30);
     assert_eq!(EventKind::ALL[27], EventKind::Hover);
     assert_eq!(EventKind::ALL[28], EventKind::KeyReleased);
+    assert_eq!(EventKind::ALL[29], EventKind::Wheel);
     for kind in [
         EventKind::PointerDown,
         EventKind::PointerMotion,
@@ -3260,7 +3262,9 @@ fn a_press_on_a_scale_is_measured_along_the_trough_and_not_along_its_value() {
             ],
         )
     };
-    // The highlight ends in the middle of the trough.
+    // From the start of the trough to the middle of the slider, which has its colour. The digits
+    // before it are narrower.
+    let half_a_slider = 8;
     let highlight = |frames: &Frames, frame: usize| {
         let row: Vec<_> = (0..size.0).map(|x| frames.pixel(frame, x, 20)).collect();
         let runs = row.chunk_by(|a, b| a == b).scan(0, |start, run| {
@@ -3268,8 +3272,8 @@ fn a_press_on_a_scale_is_measured_along_the_trough_and_not_along_its_value() {
             Some((*start - run.len() as u32, *start, run[0]))
         });
         runs.filter(|&(_, _, pixel)| pixel != row[0])
-            .max_by_key(|(start, end, _)| end - start)
-            .map(|(start, end, _)| (start, end))
+            .find(|(start, end, _)| end - start > 20)
+            .map(|(start, end, _)| (start, end - half_a_slider))
             .expect("a highlight")
     };
     let (start, middle) = highlight(&pressed_at(0), 0);

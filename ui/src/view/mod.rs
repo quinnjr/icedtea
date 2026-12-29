@@ -40,7 +40,7 @@ pub mod inbox;
 pub mod reconcile;
 pub mod render;
 
-pub use app::{App, AppError, Frames, Painting, PopupEvent, ScriptStep};
+pub use app::{App, AppError, Frames, Painting, PopupEvent, ScriptStep, Work};
 pub use builders::widget;
 pub use cmd::Cmd;
 pub use controller::{Controller, Event, EventCx, Phase};
@@ -561,6 +561,9 @@ pub enum Prop {
         reason = "the contract's own Prop::Draw signature; a type alias would only hide it"
     )]
     Draw(Rc<dyn Fn(&mut Canvas<'_>, Rect, &mut crate::paint::PaintCx<'_>)>),
+    /// A picture in the place of [`Prop::Draw`]: it draws nothing outside its box, and is the same
+    /// for as long as the picture is.
+    Picture(crate::widgets::picture::DecodedPicture),
     /// A row factory for the list family. `Msg`-free by construction so it
     /// can live in the non-generic [`Props`], and compared by pointer exactly
     /// as `Draw` is.
@@ -592,6 +595,7 @@ impl std::fmt::Debug for Prop {
             // A closure has no useful representation; its identity is its
             // address, which is what `PartialEq` compares.
             Prop::Draw(rc) => write!(f, "Draw({:p})", Rc::as_ptr(rc)),
+            Prop::Picture(picture) => f.debug_tuple("Picture").field(picture).finish(),
             Prop::Factory(factory) => f.debug_tuple("Factory").field(factory).finish(),
             Prop::Sorter(sorter) => f.debug_tuple("Sorter").field(sorter).finish(),
             Prop::Spans(spans) => f.debug_tuple("Spans").field(spans).finish(),
@@ -617,6 +621,7 @@ impl PartialEq for Prop {
             (Prop::Enum(a), Prop::Enum(b)) => a == b,
             (Prop::Items(a), Prop::Items(b)) => a == b,
             (Prop::Draw(a), Prop::Draw(b)) => Rc::ptr_eq(a, b),
+            (Prop::Picture(a), Prop::Picture(b)) => a == b,
             (Prop::Factory(a), Prop::Factory(b)) => a.ptr_eq(b),
             (Prop::Sorter(a), Prop::Sorter(b)) => a.ptr_eq(b),
             (Prop::None, Prop::None) => true,
@@ -1250,6 +1255,8 @@ pub enum EventKind {
     Hover,
     /// A key was let go here: the other half of [`Self::KeyPressed`].
     KeyReleased,
+    /// A wheel was turned over this node, by so many notches.
+    Wheel,
 }
 
 impl EventKind {
@@ -1292,6 +1299,7 @@ impl EventKind {
         EventKind::DragEnd,
         EventKind::Hover,
         EventKind::KeyReleased,
+        EventKind::Wheel,
     ];
 }
 
@@ -1818,7 +1826,7 @@ mod tests {
 
     #[test]
     fn the_event_kind_table_is_the_contract_s_eighteen_plus_m5_d5s_three() {
-        assert_eq!(EventKind::ALL.len(), 29);
+        assert_eq!(EventKind::ALL.len(), 30);
         assert_eq!(EventKind::ALL[0], EventKind::Click);
         assert_eq!(EventKind::ALL[17], EventKind::DateSelected);
         assert_eq!(EventKind::ALL[20], EventKind::PointerUp);
@@ -1830,10 +1838,11 @@ mod tests {
         assert_eq!(EventKind::ALL[27], EventKind::Hover);
         // And the release of a key.
         assert_eq!(EventKind::ALL[28], EventKind::KeyReleased);
+        assert_eq!(EventKind::ALL[29], EventKind::Wheel);
         let mut sorted = EventKind::ALL.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 29);
+        assert_eq!(sorted.len(), 30);
     }
 
     #[test]

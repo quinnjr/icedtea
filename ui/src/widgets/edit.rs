@@ -21,13 +21,14 @@
 
 use std::time::Duration;
 
+use zeroize::Zeroize as _;
+
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::LayoutTree;
-use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
+use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode, step};
 use crate::text_input::{
-    ContentHint, ContentPurpose, Preedit, Snapshot, apply_commit_string, apply_delete_surrounding,
-    caret_surface_rect,
+    ContentHint, ContentPurpose, Preedit, Snapshot, apply_delete_surrounding, caret_surface_rect,
 };
 use crate::view::BuildCx;
 use crate::view::cmd::Cmd;
@@ -75,6 +76,52 @@ struct Edit {
     at: Duration,
 }
 
+/// How long a password can be before its buffer has to grow.
+const SECRET_ROOM: usize = 128;
+
+/// The most that is pasted into one line, in bytes.
+const LONGEST_PASTE: usize = 64 * 1024;
+
+/// What a key does with the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipKey {
+    Copy,
+    Cut,
+    Paste,
+    /// It is a paste that is held. The first one was that.
+    Held,
+}
+
+impl ClipKey {
+    pub fn of(key: &KeyEvent) -> Option<ClipKey> {
+        use xkbcommon::xkb::keysyms;
+        let mods = key.effective_mods();
+        if !key.pressed || mods.intersects(Mods::ALT | Mods::LOGO) {
+            return None;
+        }
+        let (ctrl, shift) = (mods.contains(Mods::CTRL), mods.contains(Mods::SHIFT));
+        let (sym, shifted) = key.shortcut_letter();
+        let is = match sym {
+            keysyms::KEY_Insert if ctrl != shift => {
+                if ctrl {
+                    ClipKey::Copy
+                } else {
+                    ClipKey::Paste
+                }
+            }
+            keysyms::KEY_c if ctrl && !shifted => ClipKey::Copy,
+            keysyms::KEY_x if ctrl && !shifted => ClipKey::Cut,
+            keysyms::KEY_v if ctrl && !shifted => ClipKey::Paste,
+            _ => return None,
+        };
+        Some(if is == ClipKey::Paste && key.repeat {
+            ClipKey::Held
+        } else {
+            is
+        })
+    }
+}
+
 /// `GtkText`'s undo stack.
 pub struct UndoStack {
     steps: Vec<Edit>,
@@ -112,8 +159,9 @@ impl UndoStack {
         *self = UndoStack::new(self.enabled);
     }
 
-    /// Record the transition from `before` to `after`.
-    pub fn record(&mut self, before: &str, after: &str, cursor: usize, now: Duration) {
+    /// Record the transition from `before` to `after`, each a text and where the caret is in it.
+    pub fn record(&mut self, before: (&str, usize), after: (&str, usize), now: Duration) {
+        let ((before, cursor_before), (after, cursor)) = (before, after);
         if !self.enabled || before == after {
             return;
         }
@@ -134,7 +182,7 @@ impl UndoStack {
         self.steps.push(Edit {
             before: before.to_owned(),
             after: after.to_owned(),
-            cursor_before: before.len().min(cursor),
+            cursor_before,
             cursor_after: cursor,
             at: now,
         });
@@ -194,6 +242,8 @@ pub struct TextEditState {
     pub scroll_offset: f32,
     /// How wide the part of the line is that was painted last.
     shown_width: f32,
+    /// How wide the caret was then, if it was a block.
+    block: Option<f32>,
     /// How far into the content box the text begins: an entry's icon is there.
     pub inset: f32,
     /// The undo stack.
@@ -218,6 +268,8 @@ pub struct TextEditState {
     pub selection_node: Option<Node>,
     /// Whether what is typed goes here.
     has_focus: bool,
+    /// See [`TextEditState::keep_secret`].
+    is_secret: bool,
 }
 
 impl TextEditState {
@@ -248,6 +300,7 @@ impl TextEditState {
             anchor: None,
             scroll_offset: 0.0,
             shown_width: f32::INFINITY,
+            block: None,
             inset: 0.0,
             undo: UndoStack::new(true),
             overwrite: false,
@@ -259,9 +312,51 @@ impl TextEditState {
             preedit: None,
             selection_node: None,
             has_focus: false,
+            is_secret: false,
         };
         this.reshape(cx);
         this
+    }
+
+    /// Have the text for a password from now on. There is no undo, which would keep each text there
+    /// was, and what the buffer leaves behind in memory is wiped.
+    pub fn keep_secret(&mut self) {
+        self.is_secret = true;
+        self.undo = UndoStack::new(false);
+        self.make_room(SECRET_ROOM);
+    }
+
+    fn wipe(&self, mut text: String) {
+        if self.is_secret {
+            text.zeroize();
+        }
+    }
+
+    fn replace_buffer(&mut self, text: String) {
+        let last = std::mem::replace(&mut self.buffer, text);
+        self.wipe(last);
+    }
+
+    /// Before the buffer grows: it would leave a copy behind where it was.
+    fn make_room(&mut self, more: usize) {
+        let needs = self.buffer.len() + more;
+        if self.is_secret && self.buffer.capacity() < needs {
+            let mut larger = String::with_capacity(needs.max(SECRET_ROOM) * 2);
+            larger.push_str(&self.buffer);
+            self.replace_buffer(larger);
+        }
+    }
+
+    /// What there is before a change, with where the caret is, or what is selected begins.
+    fn before(&self) -> (String, usize) {
+        (self.buffer.clone(), self.selection().start)
+    }
+
+    /// The buffer has changed from `before`: a step for the undo stack.
+    fn record(&mut self, (before, caret): (String, usize), now: Duration) {
+        let after = (self.buffer.as_str(), self.cursor);
+        self.undo.record((&before, caret), after, now);
+        self.wipe(before);
     }
 
     /// Replace the buffer from a prop, without recording an undo step — the
@@ -275,7 +370,7 @@ impl TextEditState {
             return;
         }
         let at_end = self.cursor >= self.buffer.len();
-        self.buffer = text.to_owned();
+        self.replace_buffer(text.to_owned());
         self.cursor = if at_end {
             self.buffer.len()
         } else {
@@ -373,9 +468,47 @@ impl TextEditState {
         self.layout.caret_rect(self.in_display(self.cursor))
     }
 
-    /// Where the caret comes to by a `step` of the layout.
-    fn stepped(&self, step: fn(&TextLayout, usize) -> usize) -> usize {
-        self.of_display(step(&self.layout, self.in_display(self.cursor)))
+    /// Where the caret comes to by a `step`. The layout can be that of what was there before the
+    /// last key.
+    fn stepped(&self, step: fn(&str, usize) -> usize) -> usize {
+        self.of_display(step(&self.display(), self.in_display(self.cursor)))
+    }
+
+    /// Whether what is typed takes the place of what is after the caret.
+    fn overwrites(&self) -> bool {
+        self.overwrite && self.selection().is_empty()
+    }
+
+    /// Before what is typed is put in: select what that takes the place of, of which there may be
+    /// nothing.
+    fn select_overwritten(&mut self) {
+        if self.overwrites() {
+            self.anchor = Some(self.stepped(step::next_grapheme));
+        }
+    }
+
+    /// How wide the caret is where that is a block: as what it is on, or as usual after the last
+    /// of the text.
+    fn block_width(
+        &self,
+        style: &ComputedStyle,
+        cx: &mut crate::paint::PaintCx<'_>,
+    ) -> Option<f32> {
+        if !self.has_focus || self.preedit.is_some() || !self.overwrites() {
+            return None;
+        }
+        let next = self.stepped(step::next_grapheme);
+        let next = self.layout.caret_rect(self.in_display(next));
+        let width = next.x - self.caret().x;
+        if width >= 1.0 {
+            return Some(width);
+        }
+        let usual = if self.visibility {
+            "0".to_string()
+        } else {
+            Self::INVISIBLE.to_string()
+        };
+        Some(preedit_layout(&usual, style, cx).size().0.max(1.0))
     }
 
     /// The ordered, clamped selection range.
@@ -403,7 +536,7 @@ impl TextEditState {
     /// Insert `text` at the cursor, replacing any selection and honouring
     /// `max_length` (counted in characters, as GTK does).
     fn insert(&mut self, text: &str, now: Duration) -> bool {
-        let before = self.buffer.clone();
+        let (before, caret) = self.before();
         let range = self.selection();
         let remaining = self.max_length.map(|max| {
             let kept = before.chars().count() - before[range.clone()].chars().count();
@@ -420,12 +553,14 @@ impl TextEditState {
             None => text,
         };
         if text.is_empty() && range.is_empty() {
+            self.wipe(before);
             return false;
         }
+        self.make_room(text.len());
         self.buffer.replace_range(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.record((before, caret), now);
         true
     }
 
@@ -477,7 +612,10 @@ impl TextEditState {
                 tree,
                 node,
                 &caret,
-                (self.scroll_for(self.shown_width, 0.0) - self.inset, -above),
+                (
+                    self.scroll_for(self.shown_width, self.block.unwrap_or(0.0)) - self.inset,
+                    -above,
+                ),
             ),
         ))
     }
@@ -492,6 +630,15 @@ impl TextEditState {
         let tree = cx.tree;
         let node = cx.node;
         cx.cmds.push(self.ime_sync_cmd(hint, purpose, tree, node));
+    }
+
+    /// The caret is only there with the focus. [`Self::ime_event`] does this too.
+    pub fn note_focus(&mut self, ev: &Event) {
+        match ev {
+            Event::FocusIn { .. } => self.has_focus = true,
+            Event::FocusOut => self.has_focus = false,
+            _ => {}
+        }
     }
 
     /// Handle `FocusIn`/`FocusOut` and the IME event family for the embedding
@@ -513,11 +660,7 @@ impl TextEditState {
         hint: ContentHint,
         purpose: ContentPurpose,
     ) -> Option<Vec<Msg>> {
-        match ev {
-            Event::FocusIn { .. } => self.has_focus = true,
-            Event::FocusOut => self.has_focus = false,
-            _ => {}
-        }
+        self.note_focus(ev);
         match ev {
             Event::FocusIn { .. } | Event::TextInputEnter => {
                 let tree = cx.tree;
@@ -552,10 +695,9 @@ impl TextEditState {
                 if self.apply_ime_commit(text, now) {
                     cx.handled = true;
                     self.ime_resync(cx, hint, purpose);
-                    let buffer = self.buffer.clone();
                     Some(
                         cx.handlers
-                            .fire_text(crate::view::EventKind::Change, &buffer)
+                            .fire_text(crate::view::EventKind::Change, &self.buffer)
                             .map_or_else(Vec::new, |m| vec![m]),
                     )
                 } else {
@@ -567,10 +709,9 @@ impl TextEditState {
                 if self.apply_ime_delete(*before, *after, now) {
                     cx.handled = true;
                     self.ime_resync(cx, hint, purpose);
-                    let buffer = self.buffer.clone();
                     Some(
                         cx.handlers
-                            .fire_text(crate::view::EventKind::Change, &buffer)
+                            .fire_text(crate::view::EventKind::Change, &self.buffer)
                             .map_or_else(Vec::new, |m| vec![m]),
                     )
                 } else {
@@ -623,8 +764,8 @@ impl TextEditState {
     }
 
     /// How far the line is moved to the left for the caret, and the `composed` width of what is
-    /// being composed there, to be in the `width` that is shown. Without the focus the line shows
-    /// its start.
+    /// being composed there or of a caret that is a block, to be in the `width` that is shown.
+    /// Without the focus the line shows its start.
     fn scroll_for(&self, width: f32, composed: f32) -> f32 {
         if !self.has_focus {
             return 0.0;
@@ -650,9 +791,12 @@ impl TextEditState {
     ) {
         let composed = self.preedit_layout(style, cx);
         let composed_width = composed.as_ref().map_or(0.0, |layout| layout.size().0);
-        self.scroll_offset = self.scroll_for(content.width, composed_width);
+        self.block = self.block_width(style, cx);
+        let caret_width = self.block.unwrap_or(0.0);
+        self.scroll_offset = self.scroll_for(content.width, composed_width.max(caret_width));
         self.shown_width = content.width;
-        let is_whole = self.layout.size().0 <= content.width && composed.is_none();
+        let end = self.layout.size().0.max(self.caret().x + caret_width);
+        let is_whole = end <= content.width && composed.is_none();
         if !is_whole {
             // With the caret at its end.
             let shown = crate::layout::Rect {
@@ -678,7 +822,7 @@ impl TextEditState {
             let at = (origin.0 + caret.x, origin.1 + caret.y);
             composed.draw(canvas, at, style.color());
         }
-        self.paint_caret(canvas, &content, style);
+        self.paint_caret_now(canvas, &content, style);
         if !is_whole {
             canvas.restore();
         }
@@ -694,8 +838,21 @@ impl TextEditState {
             .map(|text| preedit_layout(&text, style, cx))
     }
 
-    /// Paint the caret, if this has the focus.
-    fn paint_caret(
+    /// Paint the caret of a line that something else painted into `content`, if this has the
+    /// focus.
+    pub fn paint_caret(
+        &mut self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        content: &crate::layout::Rect,
+        style: &ComputedStyle,
+        cx: &mut crate::paint::PaintCx<'_>,
+    ) {
+        self.block = self.block_width(style, cx);
+        self.paint_caret_now(canvas, content, style);
+    }
+
+    /// A line, or a block with what is under it in a colour that can be read on that.
+    fn paint_caret_now(
         &self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
         content: &crate::layout::Rect,
@@ -705,9 +862,31 @@ impl TextEditState {
             return;
         }
         let caret = self.caret();
-        let x = content.x - self.scroll_offset + caret.x;
-        let placed = crate::layout::Rect::new(x, content.y + caret.y, 1.0, caret.height);
-        canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+        let origin = (content.x - self.scroll_offset, content.y);
+        let placed = crate::layout::Rect::new(
+            origin.0 + caret.x,
+            origin.1 + caret.y,
+            self.block.unwrap_or(1.0),
+            caret.height,
+        );
+        let color = style.color();
+        canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(color));
+        if self.block.is_none() {
+            return;
+        }
+        let is_light = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b > 0.5;
+        let level = if is_light { 0.0 } else { 1.0 };
+        let against = crate::css::value::Rgba {
+            r: level,
+            g: level,
+            b: level,
+            a: color.a,
+        };
+        canvas.save();
+        let op = skia_rs_safe::canvas::ClipOp::Intersect;
+        crate::paint::geometry::clip_rounded(canvas, placed, &[[0.0; 2]; 4], op);
+        self.layout.draw(canvas, origin, against);
+        canvas.restore();
     }
 
     /// Paint the placeholder at the content origin while the buffer and any
@@ -742,24 +921,20 @@ impl TextEditState {
         .draw(canvas, (content.x, content.y), color);
     }
 
-    /// Apply an IME `commit_string`: splice `text` over the selection, record
+    /// Apply an IME `commit_string`: splice `text` over the selection, or over what is after the
+    /// caret as with a key, record
     /// one undo step, and consume any pending preedit. Returns whether the
     /// buffer changed (an empty commit over no selection is a no-op, so the
     /// controller fires `Change` — and re-syncs surrounding text — only on
     /// `true`).
     pub fn apply_ime_commit(&mut self, text: &str, now: Duration) -> bool {
-        let before = self.buffer.clone();
-        let (buffer, cursor) = apply_commit_string(&self.buffer, self.cursor, self.anchor, text);
-        self.preedit = None;
-        if buffer == before {
-            return false;
+        if !text.is_empty() {
+            self.select_overwritten();
         }
-        self.buffer = buffer;
-        self.cursor = cursor;
-        self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.preedit = None;
+        let is_new = self.insert(text, now);
         self.sync_selection_node();
-        true
+        is_new
     }
 
     /// Apply an IME `delete_surrounding_text`: delete `before_len` bytes
@@ -767,18 +942,70 @@ impl TextEditState {
     /// protocol, clamped to whole characters). Records one undo step.
     /// Returns whether the buffer changed.
     pub fn apply_ime_delete(&mut self, before_len: u32, after_len: u32, now: Duration) -> bool {
-        let before = self.buffer.clone();
+        let (before, caret) = self.before();
         let (buffer, cursor) =
             apply_delete_surrounding(&self.buffer, self.cursor, before_len, after_len);
         if buffer == before {
+            self.wipe(before);
+            self.wipe(buffer);
             return false;
         }
-        self.buffer = buffer;
+        self.replace_buffer(buffer);
         self.cursor = cursor;
         self.anchor = None;
-        self.undo.record(&before, &self.buffer, self.cursor, now);
+        self.record((before, caret), now);
         self.sync_selection_node();
         true
+    }
+
+    /// Whoever reads the clipboard is not told what is hidden, nor a secret that is shown.
+    fn may_be_copied(&self) -> bool {
+        self.visibility && !self.is_secret
+    }
+
+    /// Put in what is on the clipboard, as one line and without the end of it: a password is
+    /// often copied with that.
+    fn paste(
+        &mut self,
+        clipboard: &mut crate::window::selection::Clipboard,
+        now: Duration,
+    ) -> EditOutcome {
+        let Some(text) = clipboard.paste(crate::window::selection::PASTE_WITHIN, LONGEST_PASTE)
+        else {
+            return EditOutcome::Moved;
+        };
+        let mut line = String::with_capacity(text.len());
+        let chars = text.trim_end_matches(['\n', '\r']).chars();
+        line.extend(chars.map(|c| if c.is_control() { ' ' } else { c }));
+        let is_new = !line.is_empty() && self.insert(&line, now);
+        self.wipe(text);
+        self.wipe(line);
+        if is_new {
+            EditOutcome::Changed
+        } else {
+            EditOutcome::Moved
+        }
+    }
+
+    fn clip<Msg: Clone + 'static>(
+        &mut self,
+        clip: ClipKey,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> EditOutcome {
+        let range = self.selection();
+        match clip {
+            ClipKey::Paste => return self.paste(cx.clipboard, cx.clock.now()),
+            ClipKey::Held => return EditOutcome::Moved,
+            _ if range.is_empty() || !self.may_be_copied() => return EditOutcome::Ignored,
+            ClipKey::Copy | ClipKey::Cut => {
+                cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
+            }
+        }
+        if clip == ClipKey::Copy {
+            return EditOutcome::Ignored;
+        }
+        self.insert("", cx.clock.now());
+        EditOutcome::Changed
     }
 
     /// Apply one key from `GtkText`'s table.
@@ -792,6 +1019,11 @@ impl TextEditState {
             return EditOutcome::Ignored;
         }
         let now = cx.clock.now();
+        if let Some(clip) = ClipKey::of(key) {
+            let outcome = self.clip(clip, cx);
+            self.sync_selection_node();
+            return outcome;
+        }
         let mods = key.effective_mods();
         let ctrl = mods.contains(Mods::CTRL);
         let shift = mods.contains(Mods::SHIFT);
@@ -811,18 +1043,18 @@ impl TextEditState {
         let outcome = match sym {
             keysyms::KEY_Left => {
                 let to = if ctrl {
-                    self.stepped(TextLayout::prev_word)
+                    self.stepped(step::prev_word)
                 } else {
-                    self.stepped(TextLayout::prev_grapheme)
+                    self.stepped(step::prev_grapheme)
                 };
                 move_to(self, to);
                 EditOutcome::Moved
             }
             keysyms::KEY_Right => {
                 let to = if ctrl {
-                    self.stepped(TextLayout::next_word)
+                    self.stepped(step::next_word)
                 } else {
-                    self.stepped(TextLayout::next_grapheme)
+                    self.stepped(step::next_grapheme)
                 };
                 move_to(self, to);
                 EditOutcome::Moved
@@ -867,42 +1099,21 @@ impl TextEditState {
                 }
                 None => EditOutcome::Ignored,
             },
-            keysyms::KEY_c if ctrl && !shifted => {
-                let range = self.selection();
-                if !range.is_empty() {
-                    cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
-                }
-                EditOutcome::Ignored
-            }
-            keysyms::KEY_x if ctrl && !shifted => {
-                let range = self.selection();
-                if range.is_empty() {
-                    EditOutcome::Ignored
-                } else {
-                    cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
-                    let before = self.buffer.clone();
-                    let range = self.selection();
-                    self.buffer.replace_range(range.clone(), "");
-                    self.cursor = range.start;
-                    self.anchor = None;
-                    self.undo.record(&before, &self.buffer, self.cursor, now);
-                    EditOutcome::Changed
-                }
-            }
             keysyms::KEY_Clear => {
-                let before = self.buffer.clone();
+                let (before, caret) = self.before();
                 self.buffer.clear();
                 self.cursor = 0;
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, 0, now);
+                self.record((before, caret), now);
                 EditOutcome::Changed
             }
             keysyms::KEY_BackSpace => {
-                let before = self.buffer.clone();
+                let (before, caret) = self.before();
                 let range = self.selection();
                 if range.is_empty() {
-                    let from = self.stepped(TextLayout::prev_grapheme);
+                    let from = self.stepped(step::prev_grapheme);
                     if from == self.cursor {
+                        self.wipe(before);
                         return EditOutcome::Ignored;
                     }
                     self.buffer.replace_range(from..self.cursor, "");
@@ -912,15 +1123,16 @@ impl TextEditState {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.record((before, caret), now);
                 EditOutcome::Changed
             }
             keysyms::KEY_Delete => {
-                let before = self.buffer.clone();
+                let (before, caret) = self.before();
                 let range = self.selection();
                 if range.is_empty() {
-                    let to = self.stepped(TextLayout::next_grapheme);
+                    let to = self.stepped(step::next_grapheme);
                     if to == self.cursor {
+                        self.wipe(before);
                         return EditOutcome::Ignored;
                     }
                     self.buffer.replace_range(self.cursor..to, "");
@@ -929,13 +1141,13 @@ impl TextEditState {
                     self.cursor = range.start;
                 }
                 self.anchor = None;
-                self.undo.record(&before, &self.buffer, self.cursor, now);
+                self.record((before, caret), now);
                 EditOutcome::Changed
             }
             keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter => {
                 EditOutcome::Activated
             }
-            keysyms::KEY_Insert => {
+            keysyms::KEY_Insert if !shift && !shortcut => {
                 self.overwrite = !self.overwrite;
                 EditOutcome::Moved
             }
@@ -946,6 +1158,7 @@ impl TextEditState {
                 if text.chars().all(char::is_control) {
                     return EditOutcome::Ignored;
                 }
+                self.select_overwritten();
                 if self.insert(text, now) {
                     EditOutcome::Changed
                 } else {
@@ -954,9 +1167,15 @@ impl TextEditState {
             }
         };
         self.sync_selection_node();
-        // `Cmd::Paste` needs a message to deliver the text, which only the
-        // embedding controller can build, so Ctrl+V is handled there.
         outcome
+    }
+}
+
+impl Drop for TextEditState {
+    fn drop(&mut self) {
+        if self.is_secret {
+            self.buffer.zeroize();
+        }
     }
 }
 
@@ -1226,9 +1445,9 @@ mod tests {
         // mutation: drop the COALESCE window check in `record` and undo walks
         // back one character at a time, so the first assertion sees "ab".
         let mut undo = UndoStack::new(true);
-        undo.record("", "a", 1, Duration::from_millis(0));
-        undo.record("a", "ab", 2, Duration::from_millis(100));
-        undo.record("ab", "abc", 3, Duration::from_millis(200));
+        undo.record(("", 0), ("a", 1), Duration::from_millis(0));
+        undo.record(("a", 1), ("ab", 2), Duration::from_millis(100));
+        undo.record(("ab", 2), ("abc", 3), Duration::from_millis(200));
         assert_eq!(
             undo.undo(),
             Some((String::new(), 0)),
@@ -1242,8 +1461,8 @@ mod tests {
     fn a_pause_breaks_the_coalescing_run() {
         // mutation: widen COALESCE to an hour and this collapses to one step.
         let mut undo = UndoStack::new(true);
-        undo.record("", "a", 1, Duration::from_millis(0));
-        undo.record("a", "ab", 2, Duration::from_millis(5_000));
+        undo.record(("", 0), ("a", 1), Duration::from_millis(0));
+        undo.record(("a", 1), ("ab", 2), Duration::from_millis(5_000));
         assert_eq!(
             undo.undo(),
             Some(("a".to_owned(), 1)),
@@ -1256,7 +1475,7 @@ mod tests {
     fn a_disabled_undo_stack_records_nothing_and_never_panics() {
         // mutation: ignore `enabled` in `record` and can_undo becomes true.
         let mut undo = UndoStack::new(false);
-        undo.record("", "a", 1, Duration::ZERO);
+        undo.record(("", 0), ("a", 1), Duration::ZERO);
         assert!(!undo.can_undo() && !undo.can_redo());
         assert_eq!(undo.undo(), None);
         assert_eq!(undo.redo(), None);
@@ -1270,7 +1489,11 @@ mod tests {
             let before = "x".repeat(step as usize);
             let after = "x".repeat(step as usize + 1);
             // Steps a full second apart never coalesce.
-            undo.record(&before, &after, after.len(), Duration::from_secs(step));
+            undo.record(
+                (&before, before.len()),
+                (&after, after.len()),
+                Duration::from_secs(step),
+            );
         }
         let mut depth = 0usize;
         while undo.undo().is_some() {
@@ -1294,7 +1517,7 @@ mod tests {
         assert_eq!(edit.anchor, None);
         assert_eq!(
             edit.undo.undo(),
-            Some(("hello world".to_owned(), 10)),
+            Some(("hello world".to_owned(), 5)),
             "one step back to the pre-commit buffer"
         );
     }
@@ -1315,7 +1538,7 @@ mod tests {
         assert_eq!(edit.undo.redo(), None);
         edit.undo.set_enabled(false);
         edit.set_text("three", &mut hx.cx());
-        edit.undo.record("three", "four", 0, Duration::ZERO);
+        edit.undo.record(("three", 5), ("four", 0), Duration::ZERO);
         assert!(!edit.undo.can_undo());
     }
 
@@ -1326,6 +1549,68 @@ mod tests {
         let (_hx, mut edit) = edit_with("hi");
         assert!(!edit.apply_ime_commit("", Duration::ZERO));
         assert_eq!(edit.buffer, "hi");
+    }
+
+    /// What is composed goes in as what is typed does.
+    // Mutation checks: put it before what is there; take that away for a commit of nothing.
+    #[test]
+    fn an_ime_commit_overwrites_as_a_key_does() {
+        let (_hx, mut edit) = edit_with("abc");
+        edit.overwrite = true;
+        edit.cursor = 0;
+        assert!(!edit.apply_ime_commit("", Duration::ZERO));
+        assert_eq!(edit.buffer, "abc");
+        assert!(edit.apply_ime_commit("に", Duration::ZERO));
+        assert_eq!((edit.buffer.as_str(), edit.cursor), ("にbc", 3));
+        // With a selection it is that.
+        edit.anchor = Some(0);
+        assert!(edit.apply_ime_commit("x", Duration::ZERO));
+        assert_eq!(edit.buffer, "xbc");
+        edit.cursor = 3;
+        assert!(edit.apply_ime_commit("d", Duration::ZERO));
+        assert_eq!(edit.buffer, "xbcd");
+        edit.max_length = Some(4);
+        assert!(!edit.apply_ime_commit("e", Duration::ZERO));
+        assert_eq!(edit.buffer, "xbcd");
+    }
+
+    /// What is pasted is one line, without the end that it was copied with.
+    // Mutation checks: keep the end; keep what is no character; put it in without a limit.
+    #[test]
+    fn what_is_pasted_is_one_line() {
+        let cases = [
+            ("pass word\r\n", None, "abpass wordc"),
+            ("a\tb\n\nc\n", None, "aba b  cc"),
+            ("\n", None, "abc"),
+            ("", None, "abc"),
+            ("wxyz", Some(5), "abwxc"),
+        ];
+        for (there, limit, expected) in cases {
+            let (mut hx, mut edit) = edit_with("abc");
+            (edit.cursor, edit.max_length) = (2, limit);
+            let node = Node::new("entry");
+            let mut cx = hx.event_cx::<()>(&node);
+            cx.clipboard.copy(there, 0);
+            edit.key(&Headless::key_with_mods("v", &["Control"]), &mut cx);
+            assert_eq!(edit.buffer, expected, "{there:?}");
+        }
+    }
+
+    /// A paste that is held is one, and what is too long for a line is none.
+    // Mutation checks: paste with each repeat; leave out the limit.
+    #[test]
+    fn a_paste_is_once_and_not_endless() {
+        for (length, repeats, expected) in [(3, false, 6), (3, true, 3), (65_537, false, 3)] {
+            let (mut hx, mut edit) = edit_with("abc");
+            let node = Node::new("entry");
+            let mut cx = hx.event_cx::<()>(&node);
+            cx.clipboard.copy(&"x".repeat(length), 0);
+            let mut key = Headless::key_with_mods("v", &["Control"]);
+            key.repeat = repeats;
+            let outcome = edit.key(&key, &mut cx);
+            assert_ne!(outcome, super::EditOutcome::Ignored);
+            assert_eq!(edit.buffer.len(), expected);
+        }
     }
 
     #[test]

@@ -29,6 +29,8 @@ use icedtea_shell::clip_client::ClipCommands;
 use icedtea_shell::compositor_client::CompositorCommands;
 use icedtea_shell::panel::{self, Msg, PanelModel};
 use icedtea_shell::style;
+use icedtea_shell::system_client::{Setting, SystemCommands, Task};
+use icedtea_shell::tray_items::Order;
 use icedtea_ui::gallery::Theme;
 use icedtea_ui::icons::desktop::AppIcons;
 use icedtea_ui::icons::helper::{Helper, install};
@@ -116,6 +118,37 @@ impl CompositorCommands for MockWm {
     }
     fn open_settings(&self, page: &str) -> bool {
         self.spawn_app(&format!("settings:{page}"))
+    }
+}
+
+/// What the devices were told to do, and the passphrases that they were given for it.
+#[derive(Clone, Default)]
+pub struct MockSystem(pub Arc<Mutex<Vec<String>>>, pub Arc<Mutex<Vec<String>>>);
+
+impl SystemCommands for MockSystem {
+    fn set(&self, setting: Setting, value: u32) {
+        self.0
+            .lock()
+            .expect("lock")
+            .push(format!("{setting:?} {value}"));
+    }
+
+    fn run(&self, row: &str, task: Task) {
+        if let Task::Join { passphrase, .. } = &task {
+            let given = passphrase.expose().to_string();
+            self.1.lock().expect("lock").push(given);
+        }
+        self.0
+            .lock()
+            .expect("lock")
+            .push(format!("[{row}] {task:?}"));
+    }
+
+    fn order(&self, name: &str, order: Order) {
+        self.0
+            .lock()
+            .expect("lock")
+            .push(format!("{name} {order:?}"));
     }
 }
 
@@ -253,6 +286,7 @@ impl MockLayout {
 pub struct Panel {
     pub wm: MockWm,
     pub clip: MockClip,
+    pub system: MockSystem,
     pub layout: MockLayout,
     /// How many clicks on the clipboard button the panel has heard of.
     clip_clicks: Arc<AtomicU64>,
@@ -330,6 +364,8 @@ impl Panel {
 
         let wm = MockWm::default();
         let clip = MockClip::default();
+        let system = MockSystem::default();
+        let thread_system = system.clone();
         let (handshake_tx, handshake_rx) = mpsc::channel::<(InboxSender<Msg>, Arc<AtomicU64>)>();
 
         let layout = MockLayout::default();
@@ -366,6 +402,7 @@ impl Panel {
                 Rc::new(thread_wm) as Rc<dyn CompositorCommands>,
                 Rc::new(thread_clip) as Rc<dyn ClipCommands>,
             );
+            model.commands = Arc::new(thread_system);
             model.switcher.ask = Some(Rc::new(move || thread_layout.ask(&layout_tx)));
             // For pictures to look at: with the icons that the environment has.
             if std::env::var_os("ICEDTEA_SHOTS").is_some() {
@@ -375,6 +412,9 @@ impl Panel {
                     let _ = icons_tx.send(Msg::IconsResolved(found));
                 }));
                 panel::sync_icons(&mut model);
+            } else {
+                // Words, as nothing would draw them.
+                model.tray.borrow_mut().has_images = false;
             }
             // The exact `App::on_frame` hook the binary installs, from the one
             // shared factory (`panel::frame_hook`, M5 finding #3) so this path
@@ -383,8 +423,7 @@ impl Panel {
             // panel-owned hook), so the harness still names its path with
             // `with_probe_report`; the hook only publishes the anchor rect, the
             // popover's own probe lines, and the surface-width message.
-            let clip_rect = model.clip_rect.clone();
-            let workspaces_rect = model.switcher.button.clone();
+            let boxes = model.boxes();
             let open_popover = model.open_popover_cell.clone();
             let dismissed = model.dismissed_popover.clone();
             let bar_width = model.bar_width;
@@ -402,8 +441,7 @@ impl Panel {
                 .with_inbox(inbox)
                 .on_popup(panel::popup_hook(dismissed))
                 .on_frame(panel::frame_hook(
-                    clip_rect,
-                    workspaces_rect,
+                    boxes,
                     open_popover,
                     Some(popup_report),
                     width_tx,
@@ -423,6 +461,7 @@ impl Panel {
         let mut panel = Panel {
             wm,
             clip,
+            system,
             layout,
             clip_clicks,
             tx,
@@ -462,23 +501,12 @@ impl Panel {
         // `settings/tests/support/displays.rs::background` already learned,
         // applied here to a bar instead of a page.
         //
-        // Reconciliation (P5 Task 16): a point just inside `#windows`'s own
-        // right edge (this constructor's first attempt) is not safe — live
-        // capture showed `#bar`'s three children (`#workspaces`, `#windows`,
-        // `#clip`) packed as one horizontally-*centred* cluster rather than
-        // spread taskbar-style across the bar (`#windows`'s own
-        // `.hexpand(true)` does not reach taffy here, the same per-child
-        // `ChildLayout` gap `style.css`'s `#bar` rule already documents one
-        // level up), so a point derived from `#windows`'s edge lands right
-        // next to -- sometimes inside -- `#clip`, sampling *its* background
-        // instead of the bar's plain chrome. `#bar` itself does span the
-        // whole output (`the_bar_spans_the_output_and_fits_its_surface`), and
-        // that centred cluster is far narrower than a real output, so a
-        // point pinned to the bar's own far-left edge stays outside it
-        // regardless of how many buttons the cluster ever grows to hold.
-        let (bx, by, _, bh) = panel.allocation("bar");
+        // In its middle, where nothing is while there are no windows. The report is of a frame
+        // that may not be on the screen yet, and in the one before it the bar is narrower, in
+        // the middle, with another colour beside it.
+        let (bx, by, bw, bh) = panel.allocation("bar");
         let frame = panel.capture();
-        let sample_x = (bx + 10).max(0) as u32;
+        let sample_x = (bx + bw / 2).max(0) as u32;
         let sample_y = (by + bh / 2) as u32;
         panel.background =
             pixel(&frame, sample_x, sample_y).expect("the background probe is inside the frame");
@@ -877,6 +905,24 @@ impl Panel {
         let (w, h) = self.output;
         self.pointer
             .motion_absolute(f64::from(x), f64::from(y), w, h);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
+    /// Let `button` go right after what was before it.
+    pub fn release_at_once(&mut self, button: u32) {
+        self.pointer.button(button, false);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
+    /// Press or release a button where the pointer is, after the time that takes to get there.
+    pub fn button(&mut self, button: u32, is_pressed: bool) {
+        for _ in 0..24 {
+            std::thread::sleep(Duration::from_millis(25));
+            self.pointer.pump();
+        }
+        self.pointer.button(button, is_pressed);
         self.pointer.frame();
         self.pointer.pump();
     }

@@ -112,6 +112,8 @@ pub struct BusLink {
 pub struct Line {
     bus: Bus,
     service: Service,
+    /// How long one call may take.
+    patience: Duration,
     sink: Sink,
     peer: Mutex<Option<Peer>>,
 }
@@ -137,9 +139,24 @@ impl BusLink {
         service: Service,
         sink: impl Fn(LinkEvent) -> bool + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        Self::patient(bus, service, CALL_TIMEOUT, sink)
+    }
+
+    /// [`BusLink::new`], whose calls wait for up to `patience` for their reply: for a service of
+    /// which one thing takes that long.
+    ///
+    /// # Errors
+    /// As [`BusLink::new`].
+    pub fn patient(
+        bus: Bus,
+        service: Service,
+        patience: Duration,
+        sink: impl Fn(LinkEvent) -> bool + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let line = Arc::new(Line {
             bus,
             service,
+            patience,
             sink: Box::new(sink),
             peer: Mutex::new(None),
         });
@@ -172,8 +189,27 @@ impl BusLink {
         A: serde::Serialize + zbus::DynamicType,
         T: for<'d> serde::Deserialize<'d> + zbus::Type,
     {
+        self.read_within(self.line.patience, iface, member, args)
+    }
+
+    /// [`BusLink::read`], for which the service has at most `limit`.
+    ///
+    /// # Errors
+    /// As [`BusLink::read`].
+    pub fn read_within<A, T>(
+        &self,
+        limit: Duration,
+        iface: &str,
+        member: &str,
+        args: &A,
+    ) -> zbus::Result<T>
+    where
+        A: serde::Serialize + zbus::DynamicType,
+        T: for<'d> serde::Deserialize<'d> + zbus::Type,
+    {
         self.commands.drain();
-        self.line.call(iface, member, args)?.body().deserialize()
+        let answer = self.line.call_within(limit, iface, member, args)?;
+        answer.body().deserialize()
     }
 
     /// Queue `command` and return at once. Commands run one at a time, in
@@ -198,6 +234,17 @@ impl BusLink {
         }
         queued
     }
+
+    /// Do something on a thread of its own, now: what takes long, and must not keep the commands
+    /// waiting.
+    ///
+    /// # Errors
+    /// When that thread cannot be started.
+    pub fn aside(&self, work: impl FnOnce(&Line) + Send + 'static) -> std::io::Result<()> {
+        let line = Arc::clone(&self.line);
+        let thread = std::thread::Builder::new().name("bus-aside".into());
+        thread.spawn(move || work(&line)).map(drop)
+    }
 }
 
 impl Line {
@@ -209,12 +256,29 @@ impl Line {
     where
         A: serde::Serialize + zbus::DynamicType,
     {
+        self.call_within(self.patience, iface, member, args)
+    }
+
+    fn call_within<A>(
+        &self,
+        limit: Duration,
+        iface: &str,
+        member: &str,
+        args: &A,
+    ) -> zbus::Result<Message>
+    where
+        A: serde::Serialize + zbus::DynamicType,
+    {
         let peer = self.peer().clone();
         let Some(Peer { conn, owner }) = peer else {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         };
         let path = self.service.path;
-        conn.call_method(Some(owner.as_str()), path, Some(iface), member, args)
+        let call = conn
+            .inner()
+            .call_method(Some(owner.as_str()), path, Some(iface), member, args);
+        icedtea_bus::within(limit, call)
+            .unwrap_or_else(|| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
     }
 
     /// The peer's slot. Nothing panics with it locked.
@@ -276,7 +340,7 @@ impl Line {
             Bus::Session => zbus::connection::Builder::session(),
             Bus::At(address) => zbus::connection::Builder::address(address.as_str()),
         };
-        let conn = icedtea_bus::build_shared(builder.method_timeout(CALL_TIMEOUT)).await?;
+        let conn = icedtea_bus::build_shared(builder.method_timeout(self.patience)).await?;
         // Both before the owner is asked for: whatever changes from here on
         // is heard of.
         let mut heard = futures_util::stream::select(

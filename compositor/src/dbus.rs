@@ -102,11 +102,18 @@ pub enum DbCommand {
         reply: Sender<ScreenLayout>,
     },
     /// `process` says that the start menu is open now, or closed, after the
-    /// [`Event::StartMenuRequested`] or [`Event::StartMenuDismissed`] of this number.
+    /// [`Event::StartMenuRequested`] or [`Event::StartMenuDismissed`] of this number, or that the
+    /// notification area is after the [`Event::TrayRequested`] or the same dismissal.
     StartMenuIs {
         process: Option<u32>,
         event: u64,
         is_open: bool,
+    },
+    /// `process` says that the user has clicked the icon of the program that is `of`. The same goes
+    /// for whom it is heard from.
+    TrayActivated {
+        process: Option<u32>,
+        of: u32,
     },
     /// Launch one allowlisted app by `.desktop` id (the B1 launcher path).
     /// The compositor resolves `app_id` against its own index copy and
@@ -470,6 +477,7 @@ pub fn event_signal_name(event: &Event) -> &'static str {
         Event::ShortcutsInhibited(_) => "ShortcutsInhibited",
         Event::PressedOutside => "PressedOutside",
         Event::StartMenuRequested => "StartMenuRequested",
+        Event::TrayRequested => "TrayRequested",
         Event::StartMenuDismissed => "StartMenuDismissed",
         Event::ScreensChanged => "ScreensChanged",
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this arm).
@@ -832,9 +840,9 @@ impl CompositorInterface {
         self.send(DbCommand::OpenSettings { page, reply });
         answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
     }
-    /// The shell has done what the `StartMenuRequested` or `StartMenuDismissed` of this number
-    /// asked for: its menu is on screen now, or it is closed. Whatever was typed since goes there,
-    /// or to the window. It counts from the process with the shell's name only.
+    /// The shell has done what the `StartMenuRequested`, `TrayRequested` or `StartMenuDismissed` of
+    /// this number asked for: that is on screen now, or it is closed. Whatever was typed since goes
+    /// there, or to the window. It counts from the process with the shell's name only.
     fn start_menu_is(
         &self,
         event: u64,
@@ -846,6 +854,16 @@ impl CompositorInterface {
             process: sender.and_then(|it| caller_credential(it.as_str(), "ProcessID")),
             event,
             is_open,
+        });
+    }
+
+    /// The user has clicked the icon of the program with this process number: see
+    /// `State::tray_activated`. It counts from the process with the shell's name only.
+    fn tray_activated(&self, of: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let sender = header.sender();
+        self.send(DbCommand::TrayActivated {
+            process: sender.and_then(|it| caller_credential(it.as_str(), "ProcessID")),
+            of,
         });
     }
 }
@@ -883,6 +901,7 @@ impl CompositorInterface {
 ///   ShortcutsInhibited (tb)
 ///   PressedOutside t
 ///   StartMenuRequested t
+///   TrayRequested  t
 ///   StartMenuDismissed t
 ///   ScreensChanged t
 /// (M7: the gesture signals carry no payload beyond `seq` -- the phase is the
@@ -948,6 +967,7 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
         Event::GestureEnded
         | Event::PressedOutside
         | Event::StartMenuRequested
+        | Event::TrayRequested
         | Event::StartMenuDismissed
         | Event::ScreensChanged => {
             conn.emit_signal(dest, COMPOSITOR_PATH, COMPOSITOR_BUS_NAME, name, &seq)
@@ -1249,6 +1269,7 @@ pub(crate) mod tests {
         Event::ShortcutsInhibited(false),
         Event::PressedOutside,
         Event::StartMenuRequested,
+        Event::TrayRequested,
         Event::StartMenuDismissed,
         Event::ScreensChanged,
     ];

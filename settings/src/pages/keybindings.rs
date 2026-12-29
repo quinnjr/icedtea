@@ -8,7 +8,7 @@
 //! tracks the Workspaces page's row count.
 
 use icedtea_registry_schema::KeyCombo;
-use icedtea_registry_schema::keybindings::START_MENU;
+use icedtea_registry_schema::keybindings::{START_MENU, TRAY};
 use icedtea_ui::layout::Align;
 use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::View;
@@ -68,6 +68,7 @@ fn describe(action: &str) -> (Group, String) {
         "snap:down" => (Group::Windows, "Snap down"),
         SNAP_RESTORE => (Group::Windows, "Restore a snapped window"),
         START_MENU => (Group::System, "Open the start menu"),
+        TRAY => (Group::System, "Open the notification area"),
         "spawn:terminal" => (Group::System, "Open a terminal"),
         "reload" => (Group::System, "Reload the settings"),
         "quit" => (Group::System, "Log out"),
@@ -219,9 +220,10 @@ fn key_caps(keys: Vec<String>, room: i32) -> Vec<View<Msg>> {
 /// workspace count. Kept in the same order the compositor's own defaults
 /// insert them (`icedtea_registry_schema::defaults::default_config`) purely so the
 /// row order is stable/predictable, not because order carries meaning here.
-pub const FIXED_ACTIONS: [&str; 11] = [
+pub const FIXED_ACTIONS: [&str; 12] = [
     "close",
     START_MENU,
+    TRAY,
     "fullscreen",
     "reload",
     "quit",
@@ -728,7 +730,7 @@ mod tests {
     fn the_pure_surface_is_public() {
         fn takes_fn(_: fn(&icedtea_registry_schema::Config) -> Vec<String>) {}
         takes_fn(crate::pages::keybindings::action_list);
-        assert_eq!(crate::pages::keybindings::FIXED_ACTIONS.len(), 11);
+        assert_eq!(crate::pages::keybindings::FIXED_ACTIONS.len(), 12);
     }
 
     use icedtea_ui::window::keyboard::{KeyEvent, Mods};

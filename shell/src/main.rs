@@ -20,7 +20,12 @@ use icedtea_shell::notif_icons;
 use icedtea_shell::notif_view;
 use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
+use icedtea_shell::system_client::{self, Commands};
 use icedtea_shell::taskbar::CompositorUpdate;
+use icedtea_shell::tray::SystemUpdate;
+use icedtea_shell::tray_items;
+use icedtea_shell::tray_keys;
+use icedtea_shell::tray_store::TrayStore;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::AppError;
 use icedtea_ui::view::{App, Inbox, InboxSender};
@@ -331,8 +336,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = icons_tx.send(Msg::IconsResolved(found));
     }));
     panel::sync_icons(&mut model);
-    let clip_rect = model.clip_rect.clone();
-    let workspaces_rect = model.switcher.button.clone();
+    let places_tx = tx.clone();
+    let system_tx = tx.clone();
+    let client = system_client::follow(Bus::Session, move |news| {
+        system_tx.send(Msg::System(Arc::new(news))).is_ok()
+    });
+    let items_tx = tx.clone();
+    let items = tray_items::follow(Bus::Session, move |news| {
+        let news = Arc::new(SystemUpdate::Item(news));
+        items_tx.send(Msg::System(news)).is_ok()
+    });
+    let items = items.inspect_err(|err| tracing::error!(%err, "no icons of other programs"));
+    model.commands = Arc::new(Commands {
+        devices: client,
+        items: items.ok(),
+    });
+    model.tray_keys.start = Some(tray_keys::starter(
+        tx.clone(),
+        position == panel::BarPosition::Top,
+        Arc::clone(&model.commands),
+    ));
+    model.tray_store = Some(TrayStore::new(
+        icedtea_registry_schema::connect,
+        move |places| places_tx.send(Msg::TrayPlaces(places)).is_ok(),
+    ));
+    let boxes = model.boxes();
     let open_popover = model.open_popover_cell.clone();
     let dismissed = model.dismissed_popover.clone();
     let bar_width = model.bar_width;
@@ -351,8 +379,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_sheet_from(style::following(style::For::Panel))
         .on_popup(panel::popup_hook(dismissed))
         .on_frame(panel::frame_hook(
-            clip_rect,
-            workspaces_rect,
+            boxes,
             open_popover,
             popup_report,
             width_tx,

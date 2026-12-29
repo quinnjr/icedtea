@@ -1,6 +1,7 @@
 //! `icedtea-shell` internals as a library, so integration tests can build the
 //! panel, drive the pure models and swap the command surface for a mock.
 
+pub mod activation;
 pub mod app_icon;
 pub mod apps;
 pub mod bus_link;
@@ -15,7 +16,14 @@ pub mod notif_view;
 pub mod panel;
 pub mod style;
 pub mod switcher;
+pub mod system_client;
 pub mod taskbar;
+pub mod tray;
+pub mod tray_items;
+pub mod tray_keys;
+pub mod tray_popup;
+pub mod tray_store;
+pub mod tray_view;
 mod watch;
 
 /// Say why `what`, a surface with a loop of its own, is no more. After a logout the

@@ -24,12 +24,13 @@ use crate::window::focus::{
 };
 use crate::window::pointer::{ImplicitGrab, hit_chain};
 use crate::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
-use crate::window::selection::Clipboard;
+use crate::window::selection::{Clipboard, MAX_OFFER_BYTES, PASTE_WITHIN};
 use crate::window::{InputEvent, SurfaceError, SurfaceTarget};
 
 #[cfg(test)]
 mod comparison;
 mod frame;
+mod held;
 mod tooltip;
 
 pub use frame::Painting;
@@ -490,9 +491,48 @@ impl<Msg: std::fmt::Debug> std::fmt::Debug for ScriptStep<Msg> {
 pub struct Frames {
     size: (u32, u32),
     frames: Vec<Vec<u8>>,
+    work: Work,
+}
+
+/// What a script had an app do, over all its surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// How often one was laid out.
+    pub layouts: usize,
+    /// How often one, or a part of one, was painted.
+    pub paints: usize,
+    /// How many pixels those had.
+    pub pixels: usize,
+}
+
+impl Work {
+    /// All of this thread so far.
+    fn so_far() -> Work {
+        Work {
+            layouts: crate::layout::LAYOUTS.get(),
+            paints: frame::PAINTS.get(),
+            pixels: frame::PIXELS.get(),
+        }
+    }
+
+    /// What it was more than `before`.
+    #[must_use]
+    pub fn since(self, before: Work) -> Work {
+        Work {
+            layouts: self.layouts - before.layouts,
+            paints: self.paints - before.paints,
+            pixels: self.pixels - before.pixels,
+        }
+    }
 }
 
 impl Frames {
+    /// What it took. A captured frame is painted once more than it would be.
+    #[must_use]
+    pub fn work(&self) -> Work {
+        self.work
+    }
+
     /// How many frames were captured.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -736,6 +776,10 @@ struct Runtime<Msg> {
     /// The path to the node the pointer's grab began on, for when that node goes
     /// while the button is down.
     grab_path: Vec<Node>,
+    /// The surface that it is on. The pointer may be on another by then, see [`held`](mod@held).
+    grab_on: SurfaceTarget,
+    /// What came of an event for nodes on any surface, and is still to be told.
+    owed: Vec<held::Owed>,
     /// Whether the pointer is on the surface, over a node or not.
     pointer_inside: bool,
     /// The node the last `Event::FocusIn` was delivered to.
@@ -760,8 +804,8 @@ struct Runtime<Msg> {
     /// The key that ended a drag, until released: held on, it repeats, and does nothing else;
     /// see [`ends_drag`].
     spent_key: Option<u32>,
-    /// The last pointer position in window-frame space, so a button event
-    /// (which carries none) can be aimed and localised.
+    /// The last pointer position on the surface that is pressed, or else on the one it is on, so
+    /// that a button event (which carries none) can be aimed and localised.
     last_pointer: (f32, f32),
     /// Which surface the pointer is on, from the last `PointerEnter`.
     ///
@@ -820,9 +864,9 @@ struct Runtime<Msg> {
 /// `DragEnter`/`DragMotion`/`DragLeave`/`Drop` (target) are delivered.
 struct ActiveDrag {
     session: DragSession,
-    source: Node,
+    source: (SurfaceTarget, Node),
     payload: DragPayload,
-    target: Option<Node>,
+    target: Option<(SurfaceTarget, Node)>,
 }
 
 /// One open popup surface's own retained tree.
@@ -839,8 +883,8 @@ struct PopupSurface<Msg> {
     anims: Animations,
     containers: HashMap<NodeAddr, Container>,
     layout: LayoutTree,
-    /// Top-left in the parent window's frame space, from the positioner's
-    /// anchor rectangle.
+    /// Top-left in the window's frame space: from the positioner's anchor
+    /// rectangle, until the compositor has placed it.
     origin: (f32, f32),
     size: (u32, u32),
     /// The payload `Cmd::OpenPopup` carried.
@@ -1131,6 +1175,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_tab_from(mut self, from: fn(&M) -> Option<String>) -> Self {
         self.tab_hook = Some(from);
+        self
+    }
+
+    /// Paint like this, whatever `ICEDTEA_PAINT` says.
+    #[must_use]
+    pub fn with_painting(mut self, painting: Painting) -> Self {
+        self.painting = painting;
         self
     }
 
@@ -1450,6 +1501,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             hovered: None,
             hovered_path: Vec::new(),
             grab_path: Vec::new(),
+            grab_on: SurfaceTarget::Window,
+            owed: Vec::new(),
             pointer_inside: false,
             focused: None,
             window_focus: None,
@@ -1486,9 +1539,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             expect(unused_mut, reason = "only a test has one that holds")
         )]
         let mut holds = false;
+        let before = Work::so_far();
         let mut frames = Frames {
             size,
             frames: Vec::new(),
+            work: Work::default(),
         };
         // M5-D9, P0-D4: same report, same dedup, as `run` -- offscreen just
         // has no window to publish from.
@@ -1715,6 +1770,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 break;
             }
         }
+        frames.work = Work::so_far().since(before);
         Ok(frames)
     }
 }
@@ -1908,8 +1964,28 @@ const CATCH_UP: Duration = Duration::from_millis(100);
 /// xdg-shell destroys popups topmost-first, and a menu chain dismissed at
 /// its root takes its submenus with it; the retained trees follow the same
 /// rule so a `ClosePopup` on the root never leaves an orphan.
-fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
+fn close_popup<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, key: PopupKey) {
     if let Some(index) = rt.popups.iter().position(|p| p.key == key) {
+        let goes = |rt: &Runtime<Msg>, on| match on {
+            SurfaceTarget::Popup(key) => rt.popups[index..].iter().any(|p| p.key == key),
+            SurfaceTarget::Window => false,
+        };
+        // A press that is held is over if it was on it: nothing it would be told goes to a dead
+        // node. It is too if the pointer was, as the grab of the popup is what had us hear of it.
+        if rt.grab.is_held() {
+            let is_beside = !rt.pointer_inside || goes(rt, rt.pointer_target);
+            rt.pointer_inside = !is_beside;
+            if is_beside || goes(rt, rt.grab_on) {
+                held::press_is_over(rt);
+            }
+        }
+        // What is dragged is over nothing until the pointer moves.
+        let target = rt.dnd.as_ref().and_then(|drag| drag.target.as_ref());
+        if target.is_some_and(|(on, _)| goes(rt, *on))
+            && let Some(drag) = &mut rt.dnd
+        {
+            drag.target = None;
+        }
         // The hover goes with it: `last_pointer` is in the popup's space, and
         // the leave that would clear the hover is for a surface that is gone.
         // The window's own enter sets both again.
@@ -1919,22 +1995,9 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
                 .any(|popup| popup.root.is_ancestor_of(node))
         };
         // The pointer may be in it and over nothing, so the surface counts too.
-        let inside = match rt.pointer_target {
-            SurfaceTarget::Popup(key) => rt.popups[index..].iter().any(|p| p.key == key),
-            SurfaceTarget::Window => false,
-        };
-        if inside || rt.hovered.as_ref().is_some_and(closing) {
+        if goes(rt, rt.pointer_target) || rt.hovered.as_ref().is_some_and(closing) {
             rt.hovered = None;
             rt.pointer_inside = false;
-        }
-        // So does a button held on it, whose release will never arrive: the
-        // grab would send everything after it to the dead node.
-        // By the whole path: the node itself may be gone already.
-        if rt.grab.target().is_some() && rt.grab_path.iter().any(closing) {
-            rt.grab = ImplicitGrab::default();
-        }
-        if rt.dnd.as_ref().is_some_and(|drag| closing(&drag.source)) {
-            rt.dnd = None;
         }
         // And the keyboard: who has it next is told so.
         if let SurfaceTarget::Popup(key) = rt.keyboard_target
@@ -1943,6 +2006,7 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
             rt.keyboard_target = SurfaceTarget::Window;
             rt.focus.set_away(true);
         }
+        rt.focus.note_closed(false);
         rt.popups.truncate(index);
         crate::icons::heap::closed();
     }
@@ -1953,10 +2017,7 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
 fn ends_drag<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
     key.pressed
         && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape
-        && rt
-            .dnd
-            .as_ref()
-            .is_some_and(|drag| drag.session.is_dragging())
+        && held::is_dragging(rt)
 }
 
 /// Whether `key` is still the press that ended a drag: its repeats and its release.
@@ -1976,7 +2037,10 @@ fn is_spent<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> 
 /// returned [`PopupEvent::Dismissed`] into the app's popup hook the same way
 /// a compositor `PopupDone` is folded. Returns the closed key, or `None` when
 /// the event is not an Escape addressed to a live popup.
-fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Option<PopupKey> {
+fn dismiss_popup_on_escape<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    event: &InputEvent,
+) -> Option<PopupKey> {
     let InputEvent::Key(key) = event else {
         return None;
     };
@@ -1986,6 +2050,10 @@ fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Op
     {
         return None;
     }
+    // It is for the drag.
+    if rt.dnd.as_ref().is_some_and(|it| it.session.is_dragging()) {
+        return None;
+    }
     let SurfaceTarget::Popup(popup) = rt.keyboard_target else {
         return None;
     };
@@ -1993,6 +2061,8 @@ fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Op
         return None;
     }
     close_popup(rt, popup);
+    // It has not heard of the key.
+    rt.focus.note_closed(true);
     Some(popup)
 }
 
@@ -2003,7 +2073,10 @@ fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Op
 /// popup's own parent is delivered normally, and no `PopupDone` follows.
 /// Returns the bottom popup's key; the ones above it close with it. Unless it
 /// is the right button, [`route`] then drops the click.
-fn dismiss_popup_on_press<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Option<PopupKey> {
+fn dismiss_popup_on_press<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    event: &InputEvent,
+) -> Option<PopupKey> {
     let InputEvent::PointerButton {
         button,
         pressed: true,
@@ -2012,9 +2085,13 @@ fn dismiss_popup_on_press<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Opt
     else {
         return None;
     };
+    rt.focus.note_press();
     // A new press, so this button's last release is past.
     rt.spent_clicks.retain(|spent| spent != button);
-    if !rt.press_dismisses_popups || rt.pointer_target != SurfaceTarget::Window {
+    let is_on_window = rt.pointer_target == SurfaceTarget::Window;
+    // Another button, while one is held on the popup, is no press on the window.
+    let is_second = rt.grab.is_held() && !rt.grab.holds(*button);
+    if !rt.press_dismisses_popups || !is_on_window || is_second {
         return None;
     }
     let key = rt.popups.first()?.key;
@@ -2058,6 +2135,7 @@ fn sync_focus<Msg: Clone + 'static>(
     if same {
         return Vec::new();
     }
+    note_window_focus(rt);
     let in_window = |node: &Node| rt.window_root.is_ancestor_of(node);
     let mut pending: Vec<(Node, Event)> = Vec::new();
     if let Some(old) = rt.focused.take() {
@@ -2168,6 +2246,19 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
         .or_else(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
 }
 
+/// Keep what of the window has the focus, if that is where it is, for when it is gone: with each
+/// move, as a button that is pressed and let go of can be gone before the next frame.
+fn note_window_focus<Msg>(rt: &mut Runtime<Msg>) -> bool {
+    // While a popup is routed to, `root` is that of the popup.
+    let of_window = |node: &Node| rt.root.ptr_eq(&rt.window_root) && rt.root.is_ancestor_of(node);
+    let Some(node) = rt.focus.focus().filter(of_window) else {
+        return false;
+    };
+    rt.window_focus_at = FocusPlace::of(&node, &rt.layout);
+    rt.window_focus = Some(node);
+    true
+}
+
 /// Move the focus off a node that is gone: the row an action removed, or the
 /// menu item that closed its own popup. Left there it would swallow every key,
 /// and count as a focus for `KeyboardEnter` to leave alone.
@@ -2177,12 +2268,10 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
 /// the nearest widget that typing does not change: without a focus the window has
 /// no keys, and nobody chose to write there.
 fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
+    if note_window_focus(rt) {
+        return;
+    }
     if let Some(node) = rt.focus.focus() {
-        if rt.root.is_ancestor_of(&node) {
-            rt.window_focus_at = FocusPlace::of(&node, &rt.layout);
-            rt.window_focus = Some(node);
-            return;
-        }
         if rt.popups.iter().any(|p| p.root.is_ancestor_of(&node)) {
             return;
         }
@@ -2338,6 +2427,7 @@ fn tick_surfaces<Msg: Clone + 'static>(
     clipboard: &mut Clipboard,
     clock: &Rc<dyn Clock>,
 ) -> Vec<Msg> {
+    let mut out = held::tell_owed(rt, fonts, icons, clipboard, clock);
     let mut tick = |rt: &mut Runtime<Msg>| {
         rt.touched |= next_controller_deadline(&rt.instances, now) == Some(Duration::ZERO);
         let mut cx = Dispatch {
@@ -2353,7 +2443,7 @@ fn tick_surfaces<Msg: Clone + 'static>(
         };
         tick_all(&mut rt.instances, now, &mut cx)
     };
-    let mut out = tick(rt);
+    out.extend(tick(rt));
     for index in 0..rt.popups.len() {
         swap_popup_tree(rt, index);
         out.extend(tick(rt));
@@ -2377,6 +2467,33 @@ fn swap_popup_layouts<Msg>(rt: &mut Runtime<Msg>, window: &mut crate::window::Wi
     }
 }
 
+/// Route one input event, and tell of all that comes of it on any surface.
+///
+/// One goes to the surface it arrived on ([`route_arrived`]), but for those of the pointer while
+/// a button is held: see [`held`](mod@held).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one routing pass threading the whole per-frame context"
+)]
+fn route<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    event: &InputEvent,
+    sheet: &CompiledSheet,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) -> Vec<Msg> {
+    if rt.grab.is_held() && held::ends_unheard(rt, event) {
+        held::press_is_over(rt);
+    }
+    let (was_held, at) = (rt.grab.is_held(), held::pointer_at(rt));
+    let mut out = route_arrived(rt, event, sheet, fonts, icons, clipboard, clock);
+    held::follow(rt, event, was_held, at);
+    out.extend(held::tell_owed(rt, fonts, icons, clipboard, clock));
+    out
+}
+
 /// Route one input event to the surface it arrived on.
 ///
 /// Contract §6 P5-D1. `InputEvent`'s two `Enter` variants carry a
@@ -2389,7 +2506,7 @@ fn swap_popup_layouts<Msg>(rt: &mut Runtime<Msg>, window: &mut crate::window::Wi
     clippy::too_many_arguments,
     reason = "one routing pass threading the whole per-frame context"
 )]
-fn route<Msg: Clone + 'static>(
+fn route_arrived<Msg: Clone + 'static>(
     rt: &mut Runtime<Msg>,
     event: &InputEvent,
     sheet: &CompiledSheet,
@@ -2420,14 +2537,26 @@ fn route<Msg: Clone + 'static>(
             rt.spent_key = None;
         }
     }
+    if let InputEvent::PointerEnter { target, .. } = event {
+        rt.pointer_target = *target;
+        rt.pointer_inside = true;
+    }
+    let pressed = held::to_the_pressed(rt, event);
+    let (pressed, event) = match &pressed {
+        Some((surface, event)) => (Some(*surface), event),
+        None => (None, event),
+    };
     let target = match event {
-        InputEvent::PointerEnter { target, .. } => {
-            rt.pointer_target = *target;
-            *target
-        }
+        _ if let Some(surface) = pressed => surface,
+        InputEvent::PointerEnter { target, .. } => *target,
         InputEvent::PointerLeave => {
             let was = rt.pointer_target;
             rt.pointer_target = SurfaceTarget::Window;
+            if rt.grab.is_held() && was != rt.grab_on {
+                // What is hovered is on the surface that is pressed.
+                rt.pointer_inside = false;
+                return Vec::new();
+            }
             was
         }
         InputEvent::KeyboardEnter { target, .. } => {
@@ -2573,7 +2702,7 @@ fn cancel_disabled_press<Msg: Clone + 'static>(
     clipboard: &mut Clipboard,
     clock: &Rc<dyn Clock>,
 ) {
-    let popup = match rt.pointer_target {
+    let popup = match rt.grab_on {
         SurfaceTarget::Window => None,
         SurfaceTarget::Popup(key) => match rt.popups.iter().position(|p| p.key == key) {
             Some(index) => Some(index),
@@ -2787,14 +2916,14 @@ fn route_surface<Msg: Clone + 'static>(
             if let Some((node, local)) = target {
                 pending.push((node, Event::PointerMotion { local }));
             }
-            // M6 drag-and-drop: advance the session, then route target
-            // events. The hover/click processing above is untouched
+            // M6 drag-and-drop: advance the session; the targets are for
+            // [`held::drag_over`]. The hover/click processing above is untouched
             // (deviation D1): during a drag the source keeps its normal
             // grabbed motion events and DnD delivery is additional.
             if rt
                 .dnd
                 .as_ref()
-                .is_some_and(|drag| !drag.session.is_dragging() && drags_itself(rt, &drag.source))
+                .is_some_and(|drag| !drag.session.is_dragging() && drags_itself(rt, &drag.source.1))
             {
                 rt.dnd = None;
             }
@@ -2804,9 +2933,9 @@ fn route_surface<Msg: Clone + 'static>(
                     DragTransition::BeganDragging => {
                         // The press is over for everything it reached, not
                         // just the source: no release will follow it.
-                        let pressed = held(rt).unwrap_or_else(|| drag.source.clone());
+                        let pressed = held(rt).unwrap_or_else(|| drag.source.1.clone());
                         pending.push((pressed, Event::PointerCancel));
-                        pending.push((drag.source.clone(), Event::DragStart));
+                        pending.push((drag.source.1.clone(), Event::DragStart));
                         // §7: offer the drag to the compositor seat. The
                         // compositor's destination half (enter/motion/drop
                         // back into this client) is not wired yet, so an
@@ -2824,34 +2953,6 @@ fn route_surface<Msg: Clone + 'static>(
                         }
                     }
                     DragTransition::None | DragTransition::StillArmed | DragTransition::Moved => {}
-                }
-                if drag.session.is_dragging() {
-                    // Bypass `aim`'s grab override on purpose: while buttons
-                    // are held the grab pins every motion to the press node
-                    // and a target under the cursor would never highlight.
-                    let offered = drag.payload.offered_mimes();
-                    let chain = hit_chain(&rt.root, &rt.layout, &rt.styles, (point.0, point.1));
-                    let next = accepting_target(&rt.instances, &chain, &offered);
-                    let same = match (&drag.target, &next) {
-                        (Some(old), Some(new)) => old.ptr_eq(new),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if !same {
-                        if let Some(old) = drag.target.take() {
-                            pending.push((old, Event::DragLeave));
-                        }
-                        if let Some(new) = next.clone() {
-                            pending.push((new, Event::DragEnter));
-                        }
-                        drag.target = next;
-                    }
-                    if let Some(current) = drag.target.clone() {
-                        let local = rt.layout.allocation(&current).map_or(point, |a| {
-                            (point.0 - a.border_box.x, point.1 - a.border_box.y)
-                        });
-                        pending.push((current, Event::DragMotion { local }));
-                    }
                 }
                 rt.dnd = Some(drag);
             }
@@ -2887,6 +2988,7 @@ fn route_surface<Msg: Clone + 'static>(
             } else if let Some((node, local)) = aim(rt, x, y) {
                 if *pressed {
                     if rt.grab.press(*button, &node) {
+                        rt.grab_on = rt.pointer_target;
                         rt.grab_path = path_to(&rt.instances, &node);
                     }
                     // M6: arm a drag before `node` moves into `pending`. One
@@ -2918,7 +3020,7 @@ fn route_surface<Msg: Clone + 'static>(
                         session.begin_press((x, y), *button, *serial);
                         rt.dnd = Some(ActiveDrag {
                             session,
-                            source,
+                            source: (rt.pointer_target, source),
                             payload,
                             target: None,
                         });
@@ -2946,28 +3048,7 @@ fn route_surface<Msg: Clone + 'static>(
                         };
                         pending.push((node, release));
                     }
-                    // M6: settling the drag slot. Armed-only is a click, so
-                    // the slot just clears; a finished drag drops onto the
-                    // hovered target (if any) and always ends at the source.
-                    // Any other button leaves a drag alone.
-                    if *button == crate::window::layer::BTN_LEFT
-                        && let Some(drag) = rt.dnd.take()
-                    {
-                        let ActiveDrag {
-                            mut session,
-                            source,
-                            payload,
-                            mut target,
-                            ..
-                        } = drag;
-                        if session.release() == DragOutcome::FinishedDrag {
-                            let dropped = target.is_some();
-                            if let Some(node) = target.take() {
-                                pending.push((node, Event::Drop { payload }));
-                            }
-                            pending.push((source, Event::DragEnd { dropped }));
-                        }
-                    }
+                    // What becomes of it: [`held::settle_drag`].
                 }
             }
         }
@@ -2986,10 +3067,8 @@ fn route_surface<Msg: Clone + 'static>(
         InputEvent::Key(key) if ends_drag(rt, key) => {
             rt.spent_key = Some(key.keycode);
             rt.spent_clicks.push(crate::window::layer::BTN_LEFT);
-            if let Some(ActiveDrag { source, target, .. }) = rt.dnd.take() {
-                pending.extend(target.map(|node| (node, Event::DragLeave)));
-                pending.push((source, Event::DragEnd { dropped: false }));
-            }
+            // Its source and its target may be on other surfaces: [`route`] tells them.
+            held::cancel_drag(rt);
         }
         InputEvent::Key(key) => {
             // No drag begins from a press that was held through an Escape.
@@ -3254,20 +3333,26 @@ fn drain<M: 'static, Msg: Clone + 'static>(
     {
         match cmd {
             Cmd::After(delay, f) => rt.timers.push((now + delay, f)),
-            Cmd::Copy(text) => clipboard.copy(&text, 0),
+            Cmd::Copy(text) => clipboard.copy(&text, clipboard.serial()),
             Cmd::Paste(f) => {
-                let value = clipboard.paste(Duration::from_millis(50));
+                let value = clipboard.paste(PASTE_WITHIN, MAX_OFFER_BYTES);
                 rt.queue.push_back(f(value));
             }
-            Cmd::SetPrimary(text) => clipboard.set_primary(&text, 0),
+            Cmd::SetPrimary(text) => clipboard.set_primary(&text, clipboard.serial()),
             Cmd::Primary(f) => {
-                let value = clipboard.primary(Duration::from_millis(50));
+                let value = clipboard.primary(PASTE_WITHIN, MAX_OFFER_BYTES);
                 rt.queue.push_back(f(value));
             }
             Cmd::Focus(node) => rt
                 .focus
                 .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
-            Cmd::FocusId(id) => focus = Some(id),
+            Cmd::FocusId(id) => focus = Some((id, None, FocusCause::Programmatic)),
+            Cmd::FocusShown(id) => focus = Some((id, None, FocusCause::Keyboard)),
+            // What the user does goes before what comes by itself.
+            Cmd::FocusBack { id, from } if focus.is_none() => {
+                focus = Some((id, Some(from), FocusCause::Programmatic));
+            }
+            Cmd::FocusBack { .. } => {}
             Cmd::Quit | Cmd::CloseWindow => rt.quit = true,
             // Outside `update`, after every queued message has been folded
             // (M5-D3). Not window-bound, so it is never returned to `run`.
@@ -3303,17 +3388,27 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         close_disabled_layers(rt, fonts, icons, clipboard, clock);
     }
     // It may name what only the new view has.
-    if let Some(id) = focus {
+    if let Some((id, back, cause)) = focus {
         // The popup on top first: it is what the user is looking at.
         let popups = rt.popups.iter().rev().map(|popup| &popup.root);
-        let node = popups
-            .chain([&rt.root])
-            .flat_map(Node::descendants)
-            .find(|node| node.id().is_some_and(|have| have.as_str() == id));
-        match node {
-            Some(node) => rt
-                .focus
-                .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
+        let roots: Vec<&Node> = popups.chain([&rt.root]).collect();
+        let find = |id: &str| {
+            let mut nodes = roots.iter().flat_map(|root| root.descendants());
+            nodes.find(|node| node.id().is_some_and(|have| have.as_str() == id))
+        };
+        let is_elsewhere = back.as_ref().is_some_and(|from| {
+            let from = from.as_deref().and_then(find);
+            let is_from = |node: &Node| {
+                let mut from = from.iter();
+                from.any(|from| from.ptr_eq(node) || from.is_ancestor_of(node))
+            };
+            let focus = rt.focus.focus();
+            focus.is_some_and(|node| roots[0].is_ancestor_of(&node) && !is_from(&node))
+        });
+        match find(&id) {
+            _ if is_elsewhere => {}
+            None if back.is_some() => {}
+            Some(node) => rt.focus.set_focus(Some(&node), cause),
             None => tracing::warn!(%id, "no widget to focus"),
         }
     }
@@ -3598,6 +3693,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             hovered: None,
             hovered_path: Vec::new(),
             grab_path: Vec::new(),
+            grab_on: SurfaceTarget::Window,
+            owed: Vec::new(),
             pointer_inside: false,
             focused: None,
             window_focus: None,
@@ -3696,7 +3793,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             );
             // What the last pass left for this one is not to be slept on.
             if std::mem::take(&mut first_iteration)
-                || !(backlog.is_empty() && rt.queue.is_empty() && rt.cmds.is_empty())
+                || !(backlog.is_empty()
+                    && rt.queue.is_empty()
+                    && rt.cmds.is_empty()
+                    && rt.owed.is_empty())
             {
                 wait = Some(Duration::ZERO);
             }
@@ -3725,6 +3825,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 }
             }
 
+            held::place_popups(&mut rt, &window);
             backlog.extend(events);
             while let Some(event) = backlog.pop_front() {
                 let event = &event;
@@ -3779,6 +3880,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         rt.queue.push_back(msg);
                     }
                 }
+                let was_dragging = held::is_dragging(&rt);
                 let produced = {
                     let clipboard = window.clipboard();
                     route(
@@ -3788,8 +3890,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 rt.queue.extend(produced);
                 // A key or a click the app has something to do for decides what
                 // the next one means: which widget has the focus, what Enter
-                // does. Those that arrived with it are routed once it is done.
-                if matches!(event, InputEvent::Key(_) | InputEvent::PointerButton { .. })
+                // does. So does the beginning of a drag: what takes a drop.
+                // Those that arrived with it are routed once it is done.
+                let is_click =
+                    matches!(event, InputEvent::Key(_) | InputEvent::PointerButton { .. });
+                if (is_click || held::is_dragging(&rt) != was_dragging)
                     && !(rt.queue.is_empty() && rt.cmds.is_empty())
                 {
                     break;
@@ -3806,7 +3911,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             };
             rt.queue.extend(due);
 
-            if !(backlog.is_empty() && rt.queue.is_empty() && rt.cmds.is_empty()) {
+            let is_told = rt.queue.is_empty() && rt.owed.is_empty();
+            if !(backlog.is_empty() && is_told && rt.cmds.is_empty()) {
                 pump.changed();
             }
             // Woken for nothing, as by the callback of the last frame there
@@ -4486,6 +4592,8 @@ mod tests {
             hovered: None,
             hovered_path: Vec::new(),
             grab_path: Vec::new(),
+            grab_on: SurfaceTarget::Window,
+            owed: Vec::new(),
             pointer_inside: false,
             focused: None,
             window_focus: None,
@@ -4610,6 +4718,9 @@ mod tests {
         );
         // Out of the old node first, then into the new one.
         assert_eq!(moved, vec![F::Out, F::In]);
+        // If that goes now, the focus does not go back to the one before.
+        // Mutation check: see to it only at the end of a frame.
+        assert!(rt.window_focus.as_ref().is_some_and(|node| node.ptr_eq(&b)));
 
         // Announced once, not once per call.
         assert!(
@@ -4768,6 +4879,128 @@ mod tests {
         );
         // And the ones `drain` can run are still consumed there.
         assert!(rt.cmds.is_empty());
+    }
+
+    /// What comes by itself takes the focus only from where it may, or if nothing has it.
+    // Mutation checks: take it from everywhere, or from nowhere; let it go before what the user
+    // does; go by the widget alone and not by what is in it.
+    #[test]
+    fn the_focus_goes_back_unless_the_user_has_it_elsewhere() {
+        type Back = Vec<Cmd<Asked>>;
+        #[derive(Clone)]
+        struct Asked(Rc<dyn Fn() -> Back>);
+        fn update(_model: &mut (), msg: Asked) -> Cmd<Asked> {
+            Cmd::Batch((msg.0)())
+        }
+        fn view(_model: &()) -> crate::view::View<Asked> {
+            let named = |id: &str| widget::<Asked>(Kind::Button).key(id.to_string()).id(id);
+            let row = widget::<Asked>(Kind::Box).key("row").id("row");
+            let all = [named("field"), named("other"), row.child(named("in_row"))];
+            widget::<Asked>(Kind::Box).key("root").children(all)
+        }
+        fn back(id: &str, from: Option<&str>) -> Cmd<Asked> {
+            Cmd::FocusBack {
+                id: id.into(),
+                from: from.map(Into::into),
+            }
+        }
+
+        let mut app = App::new((), update, view);
+        let mut sheet = Rc::new(CompiledSheet::compile("box { color: #000; }"));
+        let mut fonts = crate::text::FontDatabase::probe_only();
+        let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
+        let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
+        let mut clipboard = crate::window::selection::Clipboard::offscreen();
+        let mut rt = runtime(Node::new("window"), Vec::new());
+        let mut run = |has: Option<&str>, asked: Rc<dyn Fn() -> Back>| {
+            let find = |root: &Node, id: &str| {
+                let mut nodes = root.descendants();
+                nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id))
+            };
+            for asked in [Rc::new(Vec::new) as Rc<dyn Fn() -> Back>, asked] {
+                let node = has.and_then(|id| find(&rt.root, id));
+                rt.focus.set_focus(node.as_ref(), FocusCause::Keyboard);
+                rt.queue.push_back(Asked(asked));
+                drain(
+                    &mut app,
+                    &mut rt,
+                    &mut sheet,
+                    &mut fonts,
+                    &mut icons,
+                    &mut clipboard,
+                    &clock,
+                    Duration::ZERO,
+                );
+            }
+            let focus = rt.focus.focus();
+            focus.and_then(|node| node.id().map(|id| id.as_str().to_string()))
+        };
+        let field = Some("field".to_string());
+        assert_eq!(run(None, Rc::new(|| vec![back("field", None)])), field);
+        let has = |id: &str| Some(id.to_string());
+        let asked: Rc<dyn Fn() -> Back> = Rc::new(|| vec![back("field", None)]);
+        assert_eq!(run(Some("other"), asked), has("other"));
+        for from in ["in_row", "row"] {
+            let asked = Rc::new(move || vec![back("field", Some(from))]);
+            assert_eq!(run(Some("in_row"), asked), field, "{from}");
+        }
+        let asked = Rc::new(|| vec![back("field", Some("row"))]);
+        assert_eq!(run(Some("other"), asked), has("other"));
+        let asked = Rc::new(|| vec![back("nothing", None)]);
+        assert_eq!(run(None, asked), None);
+        for is_first in [true, false] {
+            let asked = Rc::new(move || {
+                let mut both = vec![back("field", None), Cmd::FocusId("other".into())];
+                if !is_first {
+                    both.reverse();
+                }
+                both
+            });
+            assert_eq!(run(None, asked), has("other"), "{is_first}");
+        }
+    }
+
+    /// What asks something shows that it has the focus, also after a click. Another leaves it as
+    /// the user has it.
+    // Mutation checks: show it for none; for both.
+    #[test]
+    fn a_question_shows_what_has_the_focus() {
+        #[derive(Clone)]
+        struct To(bool);
+        fn view(_model: &()) -> crate::view::View<To> {
+            widget::<To>(Kind::Button).key("no").id("no")
+        }
+        for (is_question, had) in [(true, false), (true, true), (false, false), (false, true)] {
+            let update = |_: &mut (), To(is_question): To| match is_question {
+                true => Cmd::FocusShown("no".into()),
+                false => Cmd::FocusId("no".into()),
+            };
+            let mut app = App::new((), update, view);
+            let mut sheet = Rc::new(CompiledSheet::compile("box { color: #000; }"));
+            let mut fonts = crate::text::FontDatabase::probe_only();
+            let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
+            let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
+            let mut clipboard = crate::window::selection::Clipboard::offscreen();
+            let mut rt = runtime(Node::new("window"), Vec::new());
+            let cause = match had {
+                true => FocusCause::Keyboard,
+                false => FocusCause::Pointer,
+            };
+            rt.focus.set_focus(None, cause);
+            rt.queue.push_back(To(is_question));
+            drain(
+                &mut app,
+                &mut rt,
+                &mut sheet,
+                &mut fonts,
+                &mut icons,
+                &mut clipboard,
+                &clock,
+                Duration::ZERO,
+            );
+            let node = rt.focus.focus().expect("it has the focus");
+            assert_eq!(node.tree_focus_visible(), is_question || had);
+        }
     }
 
     #[derive(Debug, Clone, PartialEq)]
@@ -5825,7 +6058,7 @@ mod tests {
         let mut rt = runtime(root, instances);
         let mut clipboard = crate::window::selection::Clipboard::offscreen();
         // Held already, so that nothing needs a place on the surface.
-        rt.grab.press(crate::window::layer::BTN_LEFT, &node);
+        rt.grab.press(crate::window::pointer::BTN_RIGHT, &node);
         rt.grab_path = path_to(&rt.instances, &node);
         let mut button = |rt: &mut Runtime<Msg>, pressed| {
             let event = InputEvent::PointerButton {
@@ -6008,6 +6241,70 @@ mod tests {
         assert!(run(&[inside, Down, title, Up]).is_empty());
         assert!(run(&[title, Down, inside, Up]).is_empty());
         assert_eq!(run(&[title, Down, inside, title, Up]), ["title"]);
+    }
+
+    /// Escape on a popup gives the ring to whatever has the focus after it, though the key that
+    /// opened it had hidden that.
+    // Mutation checks: leave the ring as it was; have a press leave the key that is down.
+    #[test]
+    fn escape_on_a_popup_leaves_a_ring() {
+        let mut rt = runtime::<()>(Node::new("window"), Vec::new());
+        rt.popups = vec![PopupSurface::<()> {
+            key: PopupKey(1),
+            root: Node::new("popover"),
+            instances: Vec::new(),
+            styles: StyleMap::new(),
+            anims: Animations::new(),
+            containers: HashMap::new(),
+            layout: LayoutTree::new(),
+            origin: (0.0, 0.0),
+            size: (1, 1),
+            view: Rc::new(|| crate::view::builders::label("")),
+            touched: false,
+            shown: Shown::default(),
+        }];
+        rt.keyboard_target = SurfaceTarget::Popup(PopupKey(1));
+        rt.focus.set_focus(None, FocusCause::Pointer);
+        assert!(!rt.focus.focus_visible());
+        let keysym = xkbcommon::xkb::Keysym::Escape;
+        let none = crate::window::keyboard::Mods::empty();
+        let key = crate::window::keyboard::KeyEvent {
+            keysym,
+            base: keysym,
+            keycode: 1,
+            utf8: None,
+            mods: none,
+            consumed: none,
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        };
+        let escape = InputEvent::Key(key.clone());
+        assert_eq!(dismiss_popup_on_escape(&mut rt, &escape), Some(PopupKey(1)));
+        assert!(!rt.focus.focus_visible(), "no surface has the keyboard");
+        rt.focus.set_away(false);
+        assert!(rt.focus.focus_visible());
+        // The window hears of the key too, and of its release.
+        for pressed in [true, false] {
+            rt.focus.note_key(&crate::window::keyboard::KeyEvent {
+                pressed,
+                ..key.clone()
+            });
+            assert!(rt.focus.focus_visible(), "{pressed}");
+        }
+        // It may be another surface that hears of the release. A click later is no key.
+        rt.focus.note_key(&key);
+        let press = InputEvent::PointerButton {
+            button: crate::window::layer::BTN_LEFT,
+            pressed: true,
+            serial: 0,
+            time_ms: 0,
+        };
+        assert_eq!(dismiss_popup_on_press(&mut rt, &press), None);
+        rt.focus.set_focus(None, FocusCause::Pointer);
+        rt.focus.note_closed(false);
+        assert!(!rt.focus.focus_visible(), "a click closed it");
     }
 
     /// A popup that closes under the pointer takes the pointer with it, also

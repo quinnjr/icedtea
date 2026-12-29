@@ -1390,6 +1390,9 @@ mod tests {
             widget::<Msg>(Kind::Box).on_drop(|s| Msg::Text(s.to_owned())),
             widget::<Msg>(Kind::Box).on_drag_end(Msg::Flag),
             widget::<Msg>(Kind::Box).on_hover(|_| Msg::Clicked),
+            crate::widgets::button::ButtonExt::on_wheel(widget::<Msg>(Kind::Button), |_| {
+                Msg::Clicked
+            }),
         ]
         .into_iter()
         .map(|v| {
@@ -1406,7 +1409,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(
             sorted.len(),
-            26,
+            27,
             "two setters bound the same EventKind: {bound:?}"
         );
 

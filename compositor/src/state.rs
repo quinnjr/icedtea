@@ -37,6 +37,7 @@ use crate::layout::{self, SnapZone};
 use crate::lock::LockKey;
 use crate::own_size::{self, OwnSize, Room, no_larger};
 use crate::render::{self, WallpaperState};
+use crate::start_menu::Menu;
 use crate::window::WindowManager;
 
 /// The model's placeholder toplevel size: staged as both the new window's
@@ -704,6 +705,9 @@ pub fn alt_tab_should_end(
     modifier_released_this_event || !mods.contains(watched)
 }
 
+/// For how long the program of an icon that was clicked may have the keyboard for that.
+const TRAY_ACTIVATION_LASTS: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// This compositor's `xdg-activation-v1` focus-steal policy, as a decision
 /// over plain values so it can be table-tested: the decision needs a live
 /// `State` and its toplevel map to reach otherwise, and neither is something
@@ -736,6 +740,9 @@ pub fn alt_tab_should_end(
 /// Everything else is refused -- not dropped: the caller marks the target
 /// with an attention hint instead, so the shell can surface it without the
 /// keyboard moving out from under the user.
+///
+/// Beside this rule there is one for the program whose icon in the notification area the user has
+/// just clicked: see [`State::tray_activated`].
 fn activation_may_steal_focus(
     has_seat: bool,
     target_activatable: bool,
@@ -1014,6 +1021,11 @@ pub struct State {
     pressed_on: Option<(WindowId, (i32, i32))>,
     /// Every button that is held.
     pub(crate) held_buttons: HashSet<u32>,
+    /// The shell's bar, if the first button of those was pressed on it.
+    pub(crate) pressed_bar: Option<wlr::LayerSurfaceId>,
+    /// The Escape that is down, by its keycode, if that has the bar have the keyboard. See
+    /// [`State::escaped_on_bar`].
+    pub(crate) bar_escape: Option<u32>,
     /// The edges that the pointer is on, or that it has hold of. Its cursor says so.
     grip: Option<input::ResizeEdges>,
     /// It is over all that there is while the button is held that took an edge. No client gets to
@@ -1086,6 +1098,8 @@ pub struct State {
     /// Kept because `OutputHandler::destroyed` is given only an id, and the
     /// model's geometry map is keyed by index.
     pub(crate) output_ids: HashMap<wlr::OutputId, u32>,
+    /// Which of them could not be given a frame.
+    pub(crate) repaint: crate::repaint::Repaint,
     /// The last commit observed per live output: the staged-field mask plus
     /// wlroots' commit timestamp, written by both
     /// `OutputHandler::output_committed` (applied) and
@@ -1203,7 +1217,7 @@ pub struct State {
     pub cannot_light_for_test: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether [`Self::disable_output`] is to fail.
     cannot_disable_for_test: bool,
-    /// The name of an output that gets no frame, as one whose commits all fail.
+    /// The name of an output whose frames all fail.
     #[doc(hidden)]
     pub stuck_output_for_test: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// What a test does from inside the loop: there are no outputs outside of it.
@@ -1322,7 +1336,13 @@ pub struct State {
     /// The name of the output that a surface was on before it went to another one because that
     /// was gone. It goes back there.
     layer_homes: HashMap<wlr::LayerSurfaceId, String>,
+    /// The layer surfaces on screen that the user has not left for a window since they came, or had
+    /// the keyboard. The last one is next if the one with the keyboard goes.
+    next_layers: Vec<wlr::LayerSurfaceId>,
     pub(crate) start_menu: crate::start_menu::StartMenu,
+    /// The process whose icon was clicked in the notification area, and until when it may have the
+    /// keyboard for that.
+    pub(crate) tray_activated: Option<(u32, Instant)>,
     /// The bars that are out of sight under a fullscreen window
     /// ([`State::sync_hidden_bars`]).
     hidden_bars: HashSet<wlr::LayerSurfaceId>,
@@ -1870,6 +1890,8 @@ impl State {
             pointer_pressed: false,
             pressed_on: None,
             held_buttons: HashSet::new(),
+            pressed_bar: None,
+            bar_escape: None,
             grip: None,
             grip_shield: None,
             size_limits: HashMap::new(),
@@ -1891,6 +1913,7 @@ impl State {
             config_reload_tx: None,
             config_reload_rx: None,
             output_ids: HashMap::new(),
+            repaint: Default::default(),
             last_commit: HashMap::new(),
             last_damage: HashMap::new(),
             damage_log: Vec::new(),
@@ -1935,7 +1958,9 @@ impl State {
             opening: HashMap::new(),
             layers: HashMap::new(),
             layer_homes: HashMap::new(),
+            next_layers: Vec::new(),
             start_menu: Default::default(),
+            tray_activated: None,
             hidden_bars: HashSet::new(),
             inhibitors: HashMap::new(),
             told_inhibited: false,
@@ -2984,9 +3009,29 @@ impl State {
         took
     }
 
+    /// The layer surface that had the keyboard goes, or wants it no more. The last to come of
+    /// those that want it for themselves is next, and the window only if there is none, or if the
+    /// user went to that since. Behind a lock, or while a popup has it, that is only noted.
+    fn keyboard_leaves_layer(&mut self) {
+        self.layer_focus = self.wayland.runtime().and_then(|rt| {
+            let mut next = self.next_layers.iter().rev().copied();
+            next.find(|id| rt.layer_surface_wants_keyboard_now(*id))
+        });
+        self.sync_seat_focus();
+        if let Some(id) = self.layer_focus
+            && !self.seat_sync_owed
+            && !self.session_locked
+        {
+            self.hand_keys_to_start_menu(id, true);
+        }
+    }
+
     /// Note that layer surface `id` was given the keyboard.
     fn set_layer_focus(&mut self, id: wlr::LayerSurfaceId) {
         self.layer_focus = Some(id);
+        if !self.next_layers.contains(&id) {
+            self.next_layers.push(id);
+        }
         self.layer_over_menus = true;
         self.window_over_menus = None;
     }
@@ -3512,7 +3557,14 @@ impl State {
     ) {
         if now_interactive && !was_interactive {
             let mapped = self.layers.get(&id).is_some_and(|e| e.mapped);
-            if !mapped || layer_holds_keyboard_focus(self.layer_focus, &self.layers) {
+            if mapped {
+                self.next_layers.retain(|it| *it != id);
+                self.next_layers.push(id);
+            }
+            if !mapped
+                || layer_holds_keyboard_focus(self.layer_focus, &self.layers)
+                || self.is_menu_too_late(id)
+            {
                 return;
             }
             // Review finding HIGH (task 8 re-review): `layer_focus` used to
@@ -3546,8 +3598,7 @@ impl State {
                 );
             }
         } else if !now_interactive && was_interactive && self.layer_focus == Some(id) {
-            self.layer_focus = None;
-            self.sync_seat_focus();
+            self.keyboard_leaves_layer();
         }
     }
 
@@ -4875,10 +4926,12 @@ impl State {
     /// unconditionally. The library compares against the seat's current focus
     /// and does nothing when it already matches, so an ordinary geometry sync
     /// does not churn leave/enter pairs at the client.
-    fn sync_seat_focus(&mut self) {
+    pub(crate) fn sync_seat_focus(&mut self) {
         // See `session_locked`'s doc: don't reassert toplevel/layer keyboard
         // focus the crate is already refusing while locked.
-        if self.session_locked {
+        // Nor what is focused while the bar has the keyboard for a key: it would take that for one
+        // that is down.
+        if self.session_locked || self.bar_escape.is_some() {
             return;
         }
         // Focus rule 1 (contract §2.2): while an explicit seat grab is up --
@@ -4970,6 +5023,7 @@ impl State {
     /// guard reads.
     fn release_layer_focus(&mut self) {
         self.layer_focus = None;
+        self.next_layers.clear();
     }
 
     /// Reconcile a focus transition all the way out to the clients.
@@ -6554,9 +6608,10 @@ impl State {
         }
     }
 
-    /// The commit-observation record covers exactly the live set: drop the entries
-    /// of an output that left it rather than leaking them.
+    /// What is kept of commits covers exactly the live set: drop the entries of an output that
+    /// left it rather than leaking them, and do not try one again that failed.
     fn forget_commits(&mut self, id: wlr::OutputId) {
+        self.repaint.forget(id);
         self.last_commit.remove(&id);
         self.last_damage.remove(&id);
         self.last_request.remove(&id);
@@ -7222,6 +7277,7 @@ impl State {
                 event,
                 is_open,
             } => self.start_menu_is(process, event, is_open),
+            DbCommand::TrayActivated { process, of } => self.tray_activated(process, of),
             DbCommand::Close(id) => self.request_close(id),
             DbCommand::Minimize(id, value) => {
                 self.set_minimized_and_reconcile(id, value)?;
@@ -7602,6 +7658,10 @@ impl State {
                             );
                         }
                         self.pending_test_action = Some(TestAction::Scale(oid, guarded, reply));
+                        // Nothing else may ask for one.
+                        if let Some(runtime) = self.wayland.runtime() {
+                            let _ = runtime.schedule_frame(oid);
+                        }
                     }
                     // No live output backs this index -- a `State` built
                     // straight through `State::new` with no `wlr::Runtime`
@@ -7841,7 +7901,11 @@ impl State {
             }
             "start_menu" => {
                 self.emit(Event::StartMenuRequested);
-                self.start_menu_requested(self.window_manager.seq());
+                self.menu_requested(Menu::Start, self.window_manager.seq());
+            }
+            "tray" => {
+                self.emit(Event::TrayRequested);
+                self.menu_requested(Menu::Tray, self.window_manager.seq());
             }
             "quit" => self.quitting = true,
             // Task 13 threading requirement (binding, carried over from the
@@ -8997,6 +9061,24 @@ impl State {
         Some(())
     }
 
+    /// `process` says that the user has clicked the icon of the program that is `of`. A window of
+    /// that one gets the keyboard if it asks for it with a token that names no window, as the shell
+    /// gave it one: once, soon, and before anything else is pressed. It is heard from the shell
+    /// alone.
+    fn tray_activated(&mut self, process: Option<u32>, of: u32) {
+        if self.start_menu.is_shell(process) {
+            let until = Instant::now() + TRAY_ACTIVATION_LASTS;
+            self.tray_activated = (of != 0 && !self.session_locked).then_some((of, until));
+        }
+    }
+
+    /// Whether this window is of the program whose icon was clicked, which counts once.
+    fn takes_tray_activation(&mut self, window: WindowId) -> bool {
+        let of = self.window_manager.get(window).map(|window| window.pid);
+        let taken = self.tray_activated.take_if(|(it, _)| Some(*it) == of);
+        taken.is_some_and(|(_, until)| Instant::now() < until)
+    }
+
     /// A client mapped a new toplevel. Creates the model window at a cascade
     /// position, binds it to `toplevel`, and reconciles focus.
     pub fn new_toplevel(
@@ -9388,6 +9470,7 @@ impl State {
         // Or a film keeps the screen on in a window that nobody can see. Which windows those
         // are is told where they are shown and hidden.
         runtime.set_idle_inhibit_by_visibility(true);
+        self.repaint.attach(&runtime);
         self.wayland.attach(runtime);
         self.show_chosen_pointer();
     }
@@ -9824,15 +9907,19 @@ impl wlr::OutputHandler for State {
             return;
         };
         let stuck = self.stuck_output_for_test.lock();
-        if stuck.is_ok_and(|stuck| stuck.is_some() && stuck.as_deref() == output.name().as_deref())
-        {
-            return;
-        }
-        // A rejected commit is routine — wlroots rejects one when nothing
-        // changed — so it is logged at debug and never escalated.
-        match runtime.commit_output(output) {
-            Ok(_) => self.output_painted(output.id()),
-            Err(err) => tracing::debug!(?err, "scene commit rejected"),
+        let is_stuck = stuck
+            .is_ok_and(|stuck| stuck.is_some() && stuck.as_deref() == output.name().as_deref());
+        let painted = match is_stuck {
+            true => Err(wlr::Error::Operation("not painted, for a test")),
+            false => runtime.commit_output(output),
+        };
+        // It is no error if there is nothing new to show.
+        match painted {
+            Ok(()) => {
+                self.paint_worked(output.id());
+                self.output_painted(output.id());
+            }
+            Err(err) => self.paint_failed(output.id(), &err),
         }
     }
 
@@ -10304,6 +10391,11 @@ impl wlr::FdHandler for State {
         if self.lock_screen.is_timer(source) {
             let _ = rustix::io::read(fd, &mut buf);
             self.lock_timer_fired();
+            return;
+        }
+        if self.repaint.is_timer(source) {
+            let _ = rustix::io::read(fd, &mut buf);
+            self.repaint_timer_fired();
         }
     }
 }
@@ -10799,12 +10891,17 @@ impl wlr::ToplevelHandler for State {
     fn layer_surface_mapped(&mut self, id: wlr::LayerSurfaceId) {
         if let Some(entry) = self.layers.get_mut(&id) {
             entry.mapped = true;
+            self.next_layers.push(id);
         }
         self.arrange_layers();
         let Some(entry) = self.layers.get(&id) else {
             return;
         };
         if !entry.interactive {
+            return;
+        }
+        if self.is_menu_too_late(id) {
+            self.hand_keys_to_start_menu(id, false);
             return;
         }
         // Through the focus helper: an interactive panel taking the keyboard
@@ -10840,6 +10937,7 @@ impl wlr::ToplevelHandler for State {
     /// keyboard target from `window_manager` rather than leaving it
     /// pointed at a surface that just stopped being shown.
     fn layer_surface_unmapped(&mut self, id: wlr::LayerSurfaceId) {
+        self.next_layers.retain(|it| *it != id);
         if let Some(entry) = self.layers.get_mut(&id) {
             entry.mapped = false;
             // Review finding I1: wlroots resets the surface's `initialized`
@@ -10858,8 +10956,7 @@ impl wlr::ToplevelHandler for State {
         }
         if self.layer_focus == Some(id) {
             self.start_menu_loses_keyboard();
-            self.layer_focus = None;
-            self.sync_seat_focus();
+            self.keyboard_leaves_layer();
         }
         self.arrange_layers();
     }
@@ -10872,11 +10969,11 @@ impl wlr::ToplevelHandler for State {
     /// told about (the trait's own doc: this can happen) -- both the
     /// focus check and `HashMap::remove` are no-ops on a miss.
     fn layer_surface_destroyed(&mut self, id: wlr::LayerSurfaceId) {
+        self.next_layers.retain(|it| *it != id);
         self.forget_popups_of_root(PopupRoot::Layer(id));
         if self.layer_focus == Some(id) {
             self.start_menu_loses_keyboard();
-            self.layer_focus = None;
-            self.sync_seat_focus();
+            self.keyboard_leaves_layer();
         }
         self.start_menu_went(id);
         self.layers.remove(&id);
@@ -11534,7 +11631,10 @@ impl State {
     /// focus push in this file routes through here so a mid-compose focus
     /// change can never leave a stale overlay behind. Returns `f`'s value
     /// (`None` with no runtime attached, in which case `f` never runs).
-    fn change_keyboard_focus<R>(&mut self, f: impl FnOnce(&wlr::Runtime) -> R) -> Option<R> {
+    pub(crate) fn change_keyboard_focus<R>(
+        &mut self,
+        f: impl FnOnce(&wlr::Runtime) -> R,
+    ) -> Option<R> {
         let before = self.wayland.runtime().map(|rt| rt.input_method_active());
         let rt = self.wayland.runtime()?;
         let out = f(rt);
@@ -11737,7 +11837,11 @@ impl wlr::SeatHandler for State {
 
         // Releases are never consumed: a client that is sent a press but not
         // its release believes the key is still held forever.
+        // But for one that it was not sent the press of.
         if !event.pressed() {
+            if self.bar_escape_ends(event.keycode()) {
+                return true;
+            }
             if tapping == Some(event.keysym()) && self.may_tap() {
                 let action = input::match_tap(&self.config.keybindings, event.keysym());
                 if let Some(action) = action {
@@ -11747,6 +11851,9 @@ impl wlr::SeatHandler for State {
             }
             return false;
         }
+
+        // Whoever types is at something else by now, also if the key is for no window.
+        self.tray_activated = None;
 
         // The keys are the lock screen's, but for the way out of it and for what
         // is bound to something that is safe.
@@ -11762,8 +11869,16 @@ impl wlr::SeatHandler for State {
         }
 
         // Not a binding, and so not for an inhibitor to have: the pointer is ours meanwhile.
-        if event.keysym() == xkbcommon::xkb::keysyms::KEY_Escape && self.cancel_grab() {
+        let is_escape = event.keysym() == xkbcommon::xkb::keysyms::KEY_Escape;
+        if is_escape && self.cancel_grab() {
             return true;
+        }
+        // The bar has the keyboard for that one key.
+        if self.bar_escape.is_some() {
+            return true;
+        }
+        if is_escape && self.escaped_on_bar(event.keycode()) {
+            return false;
         }
 
         // M8: while a shortcuts inhibitor is active the compositor's own
@@ -12127,6 +12242,7 @@ impl wlr::SeatHandler for State {
             self.leave_lock();
         }
         self.session_locked = locked;
+        self.tray_activated = None;
         self.tapping = None;
         self.grip = None;
         self.drop_grip_shield();
@@ -12272,6 +12388,8 @@ impl wlr::SeatHandler for State {
             );
             return;
         };
+        let is_clicked =
+            token.requesting_toplevel.is_none() && self.takes_tray_activation(target_window);
         let focused = self.focused_id();
         if focused == Some(target_window) {
             return;
@@ -12290,10 +12408,13 @@ impl wlr::SeatHandler for State {
             .window_manager
             .get(target_window)
             .is_some_and(|w| w.mapped && !w.minimized && w.workspace == active_workspace);
-        if activation_may_steal_focus(token.has_seat, target_activatable, requester, focused) {
+        if activation_may_steal_focus(token.has_seat, target_activatable, requester, focused)
+            || (is_clicked && target_activatable)
+        {
             tracing::debug!(
                 ?target_window,
                 ?requester,
+                is_clicked,
                 "honoring xdg-activation focus request"
             );
             if self.window_manager.focus(target_window).is_some() {
@@ -20052,6 +20173,130 @@ mod tests {
             !State::honors_cursor_shape_device(wlr::CursorShapeDevice::TabletTool),
             "a tablet tool must not name the shared seat cursor"
         );
+    }
+
+    /// The program whose icon was clicked may have the keyboard once, and soon, and only that one.
+    // Mutation checks: drop the process, the time, the lock, the press or the key from the rule; take it from
+    // anyone; count it more than once; go by it for a token of another window.
+    #[test]
+    fn a_click_on_an_icon_lets_its_program_come_to_the_front_once() {
+        use wlr::SeatHandler as _;
+        const SHELL: Option<u32> = Some(7);
+        type Then = fn(&mut State);
+        type Case = (
+            &'static str,
+            Option<u32>,
+            u32,
+            Option<wlr::ToplevelId>,
+            Then,
+            bool,
+        );
+        let ask = |state: &mut State, requester| {
+            let token = wlr::ActivationToken {
+                has_seat: false,
+                serial: 0,
+                requesting_toplevel: requester,
+            };
+            state.request_activate(Some(wlr::ToplevelId::dangling_nth_for_test(2)), token);
+        };
+        let own = Some(wlr::ToplevelId::dangling_nth_for_test(2));
+        let cases: [Case; 11] = [
+            ("clicked", SHELL, 2, None, |_| {}, true),
+            ("another program", SHELL, 3, None, |_| {}, false),
+            ("nobody knows whose", SHELL, 0, None, |_| {}, false),
+            ("not from the shell", Some(8), 2, None, |_| {}, false),
+            ("from nobody", None, 2, None, |_| {}, false),
+            ("a token of a window", SHELL, 2, own, |_| {}, false),
+            (
+                "too late",
+                SHELL,
+                2,
+                None,
+                |state| {
+                    let (_, until) = state.tray_activated.as_mut().expect("it was told");
+                    *until -= TRAY_ACTIVATION_LASTS;
+                },
+                false,
+            ),
+            (
+                "after a press",
+                SHELL,
+                2,
+                None,
+                |state| state.pressed_with_start_menu(1.0, 1.0, true),
+                false,
+            ),
+            (
+                "after a key",
+                SHELL,
+                2,
+                None,
+                |state| {
+                    use wlr::SeatHandler as _;
+                    let modifiers = wlr::Modifiers::default();
+                    let key = |pressed| wlr::KeyEvent::for_test(0x61, modifiers, pressed, 1);
+                    state.key(&key(false));
+                    assert!(state.tray_activated.is_some(), "a release");
+                    state.key(&key(true));
+                },
+                false,
+            ),
+            (
+                "after a touch",
+                SHELL,
+                2,
+                None,
+                |state| state.touched_with_start_menu(),
+                false,
+            ),
+            (
+                "another click",
+                SHELL,
+                2,
+                None,
+                |state| state.tray_activated(SHELL, 3),
+                false,
+            ),
+        ];
+        for (case, from, of, requester, then, is_honored) in cases {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+            let screen = Rectangle {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            };
+            state.create_output(0, screen);
+            let windows = [1, 2].map(|at| {
+                let id = state.window_manager.add_window("a", "A", at, DEFAULT_GEO);
+                let key = crate::wayland::ToplevelKey::for_test(at.into());
+                state.wayland.bind(id, key);
+                id
+            });
+            let [first, second] = windows;
+            state.window_manager.focus(first).expect("there");
+            state.shell_is(SHELL);
+            state.tray_activated(from, of);
+            then(&mut state);
+            ask(&mut state, requester);
+            let expected = if is_honored { second } else { first };
+            assert_eq!(state.focused_id(), Some(expected), "{case}");
+            let window = state.window_manager.get(second).expect("there");
+            assert_eq!(window.attention, !is_honored, "{case}");
+            if is_honored {
+                state.window_manager.focus(first).expect("there");
+                ask(&mut state, None);
+                assert_eq!(state.focused_id(), Some(first), "{case}: once");
+
+                state.tray_activated(from, of);
+                state.session_lock_changed(true);
+                ask(&mut state, None);
+                state.session_lock_changed(false);
+                ask(&mut state, None);
+                assert_eq!(state.focused_id(), Some(first), "{case}: the lock");
+            }
+        }
     }
 
     /// Finding F1 (security): `request_activate` must do nothing at all

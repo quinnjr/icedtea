@@ -13,7 +13,8 @@
 //! inline `style=` attribute *after* every rule:
 //!
 //! 1. the document's own `fill` declarations are removed from its stylesheet,
-//! 2. `fill`/`fill-opacity` are removed from every inline `style=`, and
+//! 2. `fill`/`fill-opacity` are removed from every inline `style=`, but for a
+//!    shape that is to be seen through, and
 //! 3. the palette's rules are both applied *and* left in the document's
 //!    stylesheet, so the re-application inside the renderer lands on them.
 //!
@@ -88,27 +89,44 @@ fn strip_fill_from_stylesheet(sheet: &mut Stylesheet) {
     }
 }
 
-/// Remove `fill`/`fill-opacity` from every inline `style=` attribute.
-///
-fn strip_inline_fill(root: &mut SvgNode) {
-    let mut stack: Vec<&mut SvgNode> = vec![root];
-    while let Some(node) = stack.pop() {
+/// Remove `fill`/`fill-opacity` from every inline `style=` attribute, and say there instead how
+/// opaque a shape is that is not wholly so. That is part of the picture and not of its colours: an
+/// icon for a weak signal has its other arcs at a third.
+fn strip_inline_fill(root: &mut SvgNode, palette: &Palette) {
+    let mut stack: Vec<(&mut SvgNode, f32)> = vec![(root, 1.0)];
+    while let Some((node, around)) = stack.pop() {
+        let mut opacity = node.fill_opacity.unwrap_or(around);
+        let mut kept = Vec::new();
         if let Some(style) = node.attributes.get("style") {
-            let declarations = parse_inline_style(style);
-            let kept: Vec<String> = declarations
-                .iter()
-                .filter(|(property, _)| *property != "fill" && *property != "fill-opacity")
-                .map(|(property, value)| format!("{property}:{value}"))
-                .collect();
-            if kept.is_empty() {
-                node.attributes.remove("style");
-            } else {
-                node.attributes.insert("style".to_owned(), kept.join(";"));
+            for (property, value) in parse_inline_style(style).iter() {
+                match property.as_str() {
+                    "fill" => {}
+                    "fill-opacity" => opacity = value.trim().parse().unwrap_or(opacity),
+                    _ => kept.push(format!("{property}:{value}")),
+                }
             }
         }
-        for child in &mut node.children {
-            stack.push(child);
+        if opacity < 1.0 {
+            let is = |class: &str| node.classes.iter().any(|it| it == class);
+            // As the rules have it: the last that applies.
+            let colour = if is("error") {
+                palette.error
+            } else if is("warning") {
+                palette.warning
+            } else if is("success") {
+                palette.success
+            } else {
+                palette.foreground
+            };
+            let opacity = opacity.max(0.0) * colour.a.clamp(0.0, 1.0);
+            kept.push(format!("fill-opacity:{opacity}"));
         }
+        if kept.is_empty() {
+            node.attributes.remove("style");
+        } else {
+            node.attributes.insert("style".to_owned(), kept.join(";"));
+        }
+        stack.extend(node.children.iter_mut().map(|child| (child, opacity)));
     }
 }
 
@@ -120,7 +138,7 @@ fn strip_inline_fill(root: &mut SvgNode) {
 pub fn recolour(dom: &SvgDom, palette: &Palette) -> SvgDom {
     let mut working = dom.clone();
     strip_fill_from_stylesheet(&mut working.stylesheet);
-    strip_inline_fill(&mut working.root);
+    strip_inline_fill(&mut working.root, palette);
     let rules = palette_rules(palette);
     let sheet = Stylesheet {
         rules: rules.clone(),
@@ -269,6 +287,34 @@ mod tests {
                 stack.push(child);
             }
         }
+    }
+
+    /// A shape that is half there stays so, in the palette's colour and with its opacity, however
+    /// it says so.
+    // Mutation checks: leave the opacity out; do not pass it on to what is in a group; leave out
+    // that of the palette.
+    #[test]
+    fn what_can_be_seen_through_stays_so() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+            <rect width="1" height="1" fill="#2e3436"/>
+            <rect width="1" height="1" fill="#2e3434" fill-opacity="0.5"/>
+            <rect width="1" height="1" style="fill:#2e3434;fill-opacity:0.5"/>
+            <g fill-opacity="0.5"><rect width="1" height="1" class="error"/></g>
+        </svg>"##;
+        let mut palette = test_palette();
+        palette.foreground.a = 0.5;
+        let recoloured = recolour(&parse_svg(svg).expect("it parses"), &palette);
+        let mut found = Vec::new();
+        let mut stack: Vec<&SvgNode> = vec![&recoloured.root];
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind, SvgNodeKind::Rect(_)) {
+                found.push((color_of(&node.fill), node.fill_opacity));
+            }
+            stack.extend(node.children.iter().rev());
+        }
+        let blue = |opacity| (0xFF35_84E4, Some(opacity));
+        let expected = [blue(0.5), blue(0.25), blue(0.25), (0xFFE0_1B24, Some(0.5))];
+        assert_eq!(found, expected);
     }
 
     // `is_symbolic` reads the file, not the request.

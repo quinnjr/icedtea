@@ -40,6 +40,10 @@ use crate::widgets::{
 use crate::window::focus::{Binding, FocusDirection, window_binding};
 use crate::window::keyboard::Mods;
 
+/// How thick the line is, and how large what is dragged along it.
+const TRACK: f32 = 4.0;
+const KNOB: f32 = 16.0;
+
 /// A `GtkScale` over `lower..=upper`.
 #[must_use]
 pub fn scale<Msg: Clone + 'static>(lower: f64, upper: f64) -> View<Msg> {
@@ -70,6 +74,9 @@ pub trait ScaleExt<Msg>: Sized {
     fn inverted(self, on: bool) -> Self;
     /// `GtkRange::value-changed`.
     fn on_value_changed(self, f: impl Fn(f64) -> Msg + 'static) -> Self;
+    /// As [`ButtonExt::on_wheel`](crate::widgets::button::ButtonExt::on_wheel), instead of what
+    /// is around the scale being scrolled. What comes of it is up to the app.
+    fn on_scale_wheel(self, f: impl Fn(f64) -> Msg + 'static) -> Self;
 }
 
 impl<Msg: Clone + 'static> ScaleExt<Msg> for View<Msg> {
@@ -113,6 +120,9 @@ impl<Msg: Clone + 'static> ScaleExt<Msg> for View<Msg> {
     }
     fn on_value_changed(self, f: impl Fn(f64) -> Msg + 'static) -> Self {
         self.on(EventKind::ValueChanged, Handler::Float(Rc::new(f)))
+    }
+    fn on_scale_wheel(self, f: impl Fn(f64) -> Msg + 'static) -> Self {
+        self.on(EventKind::Wheel, Handler::Float(Rc::new(f)))
     }
 }
 
@@ -209,6 +219,7 @@ pub struct ScaleC {
     /// Around the trough, as of the last measure.
     margins: Margins,
     pointer: PointerState,
+    wheel: super::button::Notches,
 }
 
 /// `GtkScale:digits`, of which GTK draws one unless told otherwise.
@@ -584,6 +595,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             mark_texts: Vec::new(),
             margins: Margins::default(),
             pointer: PointerState::default(),
+            wheel: super::button::Notches::default(),
         };
         this.rebuild(node, props.bool(PropName::FillLevel, false), cx.env);
         this.apply(node);
@@ -651,6 +663,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         if is_for_child(ev, cx) {
             return Vec::new();
+        }
+        if let Some(told) = self.wheel.on_event(ev, cx) {
+            return told;
         }
         // `trough`/`slider`/`highlight` are subnodes this controller owns
         // directly rather than `View` children (see `ProgressBarC::measure`'s
@@ -780,36 +795,42 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             ..style.color()
         };
         self.draw_texts(canvas, alloc.content_box, content, faint, cx.fonts);
-        // The trough's highlight runs from its origin to the slider centre, and
-        // the fill to its level.
-        let up_to = |centre: f32| match self.orientation {
-            Orientation::Horizontal => Rect::new(
-                content.x,
-                content.y,
-                (centre - content.x).max(0.0),
-                content.height,
-            ),
-            Orientation::Vertical => Rect::new(
-                content.x,
-                content.y,
-                content.width,
-                (centre - content.y).max(0.0),
-            ),
+        let is_wide = self.orientation == Orientation::Horizontal;
+        let (start, length, across) = if is_wide {
+            (content.x, content.width, content.height)
+        } else {
+            (content.y, content.height, content.width)
         };
-        let fill = self
-            .fill
-            .as_ref()
-            .map(|_| up_to(self.position_of(self.fill_level, content)));
-        if let Some(fill) = fill.filter(|fill| !fill.is_empty()) {
-            canvas.draw_rect(&fill.to_skia(), &crate::paint::fill_paint(faint));
+        if length <= 0.0 || across <= 0.0 {
+            return self.draw_value || !self.marks.is_empty();
         }
-        let highlight = up_to(self.slider_centre(content));
-        if highlight.is_empty() {
-            return self.draw_value || !self.marks.is_empty() || fill.is_some();
+        // In the middle, from the one place to the other, and so thick.
+        let part = |from: f32, to: f32, thick: f32| {
+            let (length, aside) = ((to - from).max(0.0), (across - thick) / 2.0);
+            if is_wide {
+                Rect::new(from, content.y + aside, length, thick)
+            } else {
+                Rect::new(content.x + aside, from, thick, length)
+            }
+        };
+        let mut draw = |rect: Rect, colour| {
+            canvas.draw_rect(&rect.to_skia(), &crate::paint::fill_paint(colour));
+        };
+        let track = TRACK.min(across);
+        draw(part(start, start + length, track), faint);
+        if self.fill.is_some() {
+            let level = self.position_of(self.fill_level, content);
+            draw(part(start, level, track), faint);
         }
-        canvas.draw_rect(
-            &highlight.to_skia(),
-            &crate::paint::fill_paint(style.color()),
+        // All of it stays in the content, which is what is painted again.
+        let half = (KNOB.min(across) / 2.0).min(length / 2.0);
+        let centre = self
+            .slider_centre(content)
+            .clamp(start + half, start + length - half);
+        draw(part(start, centre, track), style.color());
+        draw(
+            part(centre - half, centre + half, 2.0 * half),
+            style.color(),
         );
         true
     }
@@ -836,6 +857,36 @@ mod tests {
 
     fn set(c: &mut ScaleC, node: &Node, hx: &mut Headless, name: PropName, value: &Prop) {
         Controller::<()>::set_prop(c, node, name, value, &mut hx.cx());
+    }
+
+    /// The wheel over a scale is for the app if that asked for it, and for what is around it
+    /// otherwise.
+    // Mutation checks: take it from everyone; tell nobody.
+    #[test]
+    fn a_wheel_over_a_scale_is_told() {
+        use crate::view::{Event, EventKind, Handler};
+        use crate::window::pointer::{Scroll, ScrollSource};
+        let built =
+            crate::widgets::build_widget::<i32>(crate::view::Kind::Scale, &Props::default());
+        let mut scale = built.controller;
+        for is_asked in [true, false] {
+            let mut hx = Headless::new();
+            let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                if is_asked {
+                    h.set(EventKind::Wheel, Handler::Float(Rc::new(|by| by as i32)));
+                }
+            });
+            let scroll = Scroll {
+                dx: 0.0,
+                dy: -crate::window::pointer::WHEEL_STEP,
+                source: ScrollSource::Wheel,
+                stop: false,
+                time_ms: 0,
+            };
+            let told = scale.on_event(&Event::Scroll(scroll), &mut cx);
+            assert_eq!(told, if is_asked { vec![1] } else { vec![] });
+            assert_eq!(cx.handled, is_asked);
+        }
     }
 
     /// What a live scale is told must come out as what a new one is built with.
