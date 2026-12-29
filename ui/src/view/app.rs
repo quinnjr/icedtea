@@ -6186,7 +6186,7 @@ mod tests {
 
     /// Escape on a popup gives the ring to whatever has the focus after it, though the key that
     /// opened it had hidden that.
-    // Mutation check: leave the ring as it was.
+    // Mutation checks: leave the ring as it was; have a press leave the key that is down.
     #[test]
     fn escape_on_a_popup_leaves_a_ring() {
         let mut rt = runtime::<()>(Node::new("window"), Vec::new());
@@ -6234,6 +6234,18 @@ mod tests {
             });
             assert!(rt.focus.focus_visible(), "{pressed}");
         }
+        // It may be another surface that hears of the release. A click later is no key.
+        rt.focus.note_key(&key);
+        let press = InputEvent::PointerButton {
+            button: crate::window::layer::BTN_LEFT,
+            pressed: true,
+            serial: 0,
+            time_ms: 0,
+        };
+        assert_eq!(dismiss_popup_on_press(&mut rt, &press), None);
+        rt.focus.set_focus(None, FocusCause::Pointer);
+        rt.focus.note_closed(false);
+        assert!(!rt.focus.focus_visible(), "a click closed it");
     }
 
     /// A popup that closes under the pointer takes the pointer with it, also
