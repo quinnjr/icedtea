@@ -293,7 +293,7 @@ package_icedtea-desktop-git() {
   install -Dm644 desktop/icedtea-mimeapps.list -t "$pkgdir/usr/share/applications"
   install -Dm644 desktop/icedtea-xdg-terminals.list -t "$pkgdir/usr/share/xdg-terminal-exec"
   install -Dm644 desktop/xdg/Thunar/uca.xml -t "$pkgdir/usr/share/icedtea/xdg/Thunar"
-  install -Dm644 desktop/xdg/xfce4/xfconf/xfce-perchannel-xml/thunar-volman.xml \
+  install -Dm644 desktop/xdg/xfce4/xfconf/xfce-perchannel-xml/*.xml \
     -t "$pkgdir/usr/share/icedtea/xdg/xfce4/xfconf/xfce-perchannel-xml"
   install -Dm644 desktop/units/icedtea-polkit-agent.service -t "$units"
   install -d "$units/icedtea-session.target.wants"
