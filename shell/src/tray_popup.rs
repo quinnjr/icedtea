@@ -155,7 +155,10 @@ pub fn show(tray: &mut Tray, name: Option<&str>, commands: &dyn SystemCommands) 
     }
     tray.open.name = name.map(str::to_string);
     match name {
-        Some("network") if tray.is_on(Setting::Wifi) => commands.run("", Task::Scan),
+        // Wi-Fi is on, says NetworkManager, where there is none, too.
+        Some("network") if tray.system.network.has_wifi && tray.is_on(Setting::Wifi) => {
+            commands.run("", Task::Scan);
+        }
         Some("bluetooth") if tray.is_on(Setting::Bluetooth) => commands.set(Setting::Search, 1),
         Some(name) if tray.items.contains_key(name) => commands.order(name, Order::OpenMenu),
         _ => {}
@@ -1841,6 +1844,16 @@ pub(crate) mod tests {
         show(&mut tray, Some("network"), &told);
         assert_eq!(told.all(), ["[] Scan"]);
         (tray, told, row)
+    }
+
+    /// Mutation check: ask whenever Wi-Fi is on.
+    #[test]
+    fn nothing_is_searched_for_without_wifi() {
+        let (mut tray, told) = tray();
+        tray.system.network.has_wifi = false;
+        assert!(tray.is_on(Setting::Wifi));
+        show(&mut tray, Some("network"), &told);
+        assert!(told.all().is_empty());
     }
 
     /// Mutation checks: keep the passphrase after a try, after another row was unfolded, or after
