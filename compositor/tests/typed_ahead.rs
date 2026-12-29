@@ -15,8 +15,9 @@ use icedtea_contract::{
     LAUNCHER_NAMESPACE, SHELL_BUS_NAME, TRAY_NAMESPACE,
 };
 use icedtea_harness::{
-    Compositor, LayerPanelClient, PopupSpec, SessionLockClient, ShortcutsInhibitClient, TestClient,
-    VirtualKeyboardClient, VirtualPointerClient,
+    Compositor, InputMethodClient, LayerPanelClient, PopupSpec, SessionLockClient,
+    ShortcutsInhibitClient, TestClient, TextInputClient, VirtualKeyboardClient,
+    VirtualPointerClient,
 };
 use icedtea_registry::{Registry, Store};
 use icedtea_registry_schema::keybindings::{self, KeyCombo, START_MENU};
@@ -213,6 +214,7 @@ fn what_is_typed_ahead_is_for_the_shells_menu_alone() {
     when_it_is_the_notification_area(&registry);
     when_another_program_wants_the_keyboard(&registry);
     when_something_is_dragged_on_the_bar(&registry);
+    when_an_input_method_has_the_keys(&registry);
     // For a machine that is slow by itself.
     let mut it = Desktop::new(&registry, Duration::from_secs(10));
 
@@ -913,6 +915,74 @@ fn when_something_is_dragged_on_the_bar(registry: &Registry) {
     key(&mut it, ESCAPE, false);
     assert!(it.window.toplevel_has_keyboard(), "the bar has gone");
     hold(&mut it, on_bar, false);
+    shell.release_name(SHELL_BUS_NAME).expect("the name");
+}
+
+/// The same while an input method has grabbed the keyboard for a text field: the bar hears of
+/// Escape, and the input method of nothing, not of a key that it would take for one that is down.
+/// It has the keys again after that.
+// Mutation checks: leave the key to the grab; send it on to both.
+fn when_an_input_method_has_the_keys(registry: &Registry) {
+    let shell = icedtea_bus::Connection::session().expect("the bus");
+    shell.request_name(SHELL_BUS_NAME).expect("the name");
+    let mut it = Desktop::new(registry, Duration::from_secs(10));
+    it.wait_for_shell(&shell);
+    let mut method = InputMethodClient::spawn(&it.compositor.socket);
+    let mut field = TextInputClient::spawn(&it.compositor.socket);
+    assert!(field.wait_until(|it| it.entered() >= 1));
+    let mut bar = LayerPanelClient::map_without_keyboard(&it.compositor.socket, BAR_NAMESPACE);
+    let (width, height) = it.compositor.output_size();
+    let mut entered = 1;
+    for round in 0..2 {
+        field.enable();
+        assert!(method.wait_until(|it| it.activates() > round), "{round}");
+        if round == 0 {
+            method.grab_keyboard();
+        }
+        // It has the keys, once the compositor knows of the grab.
+        let before = method.grab_key_events();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while method.grab_key_events() == before {
+            assert!(Instant::now() < deadline, "{round}: the grab has no keys");
+            it.type_keys(&[A]);
+            method.pump();
+        }
+        it.compositor.settle();
+        method.pump();
+        field.pump();
+        let (before, heard) = (method.grab_key_events(), field.client().key_events());
+
+        let button = |it: &mut Desktop, is_pressed: bool| {
+            let y = f64::from(height - 100);
+            it.pointer
+                .motion_absolute(100.0, y, width as u32, height as u32);
+            it.pointer.button(LEFT, is_pressed);
+            it.pointer.frame();
+            it.pointer.pump();
+            it.compositor.settle();
+        };
+        button(&mut it, true);
+        it.keyboard.key_down(ESCAPE);
+        it.keyboard.pump();
+        it.compositor.settle();
+        bar.pump();
+        assert_eq!(bar.keys_pressed().len(), round as usize + 1, "{round}");
+        assert_eq!(bar.keys_pressed().last(), Some(&ESCAPE), "{round}");
+        it.keyboard.key_up(ESCAPE);
+        it.keyboard.pump();
+        it.compositor.settle();
+        button(&mut it, false);
+        method.pump();
+        field.pump();
+        assert_eq!(method.grab_key_events(), before, "{round}");
+        assert_eq!(method.grab_held().0, [0; 0], "{round}");
+        assert_eq!(field.client().key_events(), heard, "{round}");
+        // The field has the focus again.
+        entered += 1;
+        assert!(field.wait_until(|it| it.entered() >= entered), "{round}");
+        // As a toolkit does when it loses the focus: what comes next is another session.
+        field.disable();
+    }
     shell.release_name(SHELL_BUS_NAME).expect("the name");
 }
 

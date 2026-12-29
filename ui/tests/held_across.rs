@@ -49,16 +49,20 @@ struct Model {
     log: Arc<Mutex<Vec<String>>>,
     popup: Option<PopupKey>,
     is_real: bool,
+    /// The parts of the window take a drop only once a drag of one of them is known.
+    is_late: bool,
 }
 
 /// A button that can be dragged and dropped on, and tells all of it.
-fn part(name: &'static str) -> View<Msg> {
+fn part(name: &'static str, takes_drops: bool) -> View<Msg> {
     let did = move |what: &str| Msg::Did(format!("{name} {what}"));
-    button(name)
-        .id(name)
-        .drag_source(name)
-        .drop_accept("text/plain")
-        .on_drag_start(did("dragged"))
+    let part = button(name).id(name).drag_source(name);
+    let part = if takes_drops {
+        part.drop_accept("text/plain")
+    } else {
+        part
+    };
+    part.on_drag_start(did("dragged"))
         .on_drag_enter(did("entered"))
         .on_drag_leave(did("left"))
         .on_drag_end(move |is_dropped| did(&format!("ended {is_dropped}")))
@@ -67,9 +71,12 @@ fn part(name: &'static str) -> View<Msg> {
         .on_click(did("clicked"))
 }
 
-fn parts(names: &[&'static str]) -> View<Msg> {
+fn parts(names: &[&'static str], takes_drops: bool) -> View<Msg> {
     let rest = box_(Orientation::Vertical, Vec::new()).vexpand(true);
-    let parts = names.iter().map(|name| part(name)).chain([rest]);
+    let parts = names
+        .iter()
+        .map(|name| part(name, takes_drops))
+        .chain([rest]);
     box_(Orientation::Vertical, parts)
 }
 
@@ -89,7 +96,7 @@ fn app(model: Model) -> App<Model, Msg> {
                 return Cmd::OpenPopup {
                     anchor: PopupAnchorPoint::Rect(anchor),
                     positioner,
-                    view: Rc::new(|| parts(&["p1", "p2"])),
+                    view: Rc::new(|| parts(&["p1", "p2"], true)),
                 };
             }
             Msg::Close => return model.popup.take().map_or(Cmd::None, Cmd::ClosePopup),
@@ -105,8 +112,10 @@ fn app(model: Model) -> App<Model, Msg> {
         }
         Cmd::None
     };
-    App::new(model, update, |_: &Model| {
-        parts(&["w1", "w2", "w3"]).on_key(|key| key.pressed.then_some(Msg::Open))
+    App::new(model, update, |model: &Model| {
+        let is_known = |log: &Vec<String>| log.iter().any(|it| it == "w1 dragged");
+        let takes_drops = !model.is_late || is_known(&model.log.lock().expect("log"));
+        parts(&["w1", "w2", "w3"], takes_drops).on_key(|key| key.pressed.then_some(Msg::Open))
     })
     .with_autofocus_first(true)
     .on_popup(|event| Some(Msg::Popup(event)))
@@ -123,7 +132,14 @@ fn told(steps: impl IntoIterator<Item = ScriptStep<Msg>>) -> Vec<String> {
 
 /// The same, where a press on the window closes the popup if `is_menu`.
 fn told_of(is_menu: bool, steps: impl IntoIterator<Item = ScriptStep<Msg>>) -> Vec<String> {
-    let model = Model::default();
+    told_by(Model::default(), is_menu, steps)
+}
+
+fn told_by(
+    model: Model,
+    is_menu: bool,
+    steps: impl IntoIterator<Item = ScriptStep<Msg>>,
+) -> Vec<String> {
     let log = model.log.clone();
     let open = [
         ScriptStep::Message(Msg::Open),
@@ -360,6 +376,33 @@ fn a_drag_ends_on_the_other_surface_with_places_beyond_the_edge() {
     );
 }
 
+/// A quick drag may be one motion long, before the app knows of it. What takes drops only from then
+/// on has it all the same.
+// Mutation check: go by the last motion alone.
+#[test]
+fn a_quick_drag_ends_where_the_pointer_is() {
+    let model = Model {
+        is_late: true,
+        ..Model::default()
+    };
+    let steps = [
+        enter(SurfaceTarget::Window, FIRST),
+        press(BTN_LEFT, true),
+        to(SECOND.0, SECOND.1),
+        press(BTN_LEFT, false),
+    ];
+    let expected = [
+        "w1 hovered",
+        "w1 dragged",
+        "w2 entered",
+        "w2 got w1",
+        "w1 ended true",
+        "w1 unhovered",
+        "w2 hovered",
+    ];
+    assert_eq!(told_by(model, false, steps), expected);
+}
+
 /// The compositor closes the popup when a button is released on nothing of the app.
 #[test]
 fn a_drag_ends_in_the_gap_or_outside() {
@@ -542,7 +585,6 @@ fn wait_for(what: &str, log: &Mutex<Vec<String>>, mut is_so: impl FnMut() -> boo
 /// The same with the grab that a compositor has for the popup, at each scale.
 // Mutation check: take the coordinates as they come.
 #[test]
-#[ignore = "needs wlr after 0.20.44: a popup loses the release until then"]
 fn a_real_compositor_takes_the_drag_across() {
     for scale in [1.0, 1.25, 1.5] {
         let compositor = Compositor::spawn();
@@ -572,13 +614,27 @@ fn a_real_compositor_takes_the_drag_across() {
         compositor.set_output_scale_for_test(scale);
         std::thread::sleep(Duration::from_millis(500));
         let corner = place().expect("the window");
+        // Its parts are in the middle of what it was given. At their right end the popup is not over
+        // them.
+        let given = (corner.width, corner.height - TITLE_BAR_HEIGHT);
+        let on_parts = |(x, y): (f64, f64)| {
+            let free = (
+                f64::from(given.0) - f64::from(WINDOW.0),
+                f64::from(given.1) - f64::from(WINDOW.1),
+            );
+            (x + 180.0 + free.0 / 2.0, y + free.1 / 2.0)
+        };
+        let (first, second) = (on_parts(FIRST), on_parts(SECOND));
         let corner = (f64::from(corner.x), f64::from(corner.y + TITLE_BAR_HEIGHT));
+        // In the pixels that windows are placed by.
         let (width, height) = compositor.output_size();
+        let extent = |side: i32| (f64::from(side) / scale).round() as u32;
+        let (width, height) = (extent(width), extent(height));
         let mut pointer = VirtualPointerClient::spawn(&compositor.socket);
         let mut keyboard = VirtualKeyboardClient::spawn(&compositor.socket);
         let mut go = |at: (f64, f64), press: Option<(u32, bool)>| {
             let (x, y) = (corner.0 + at.0, corner.1 + at.1);
-            pointer.motion_absolute(x, y, width as u32, height as u32);
+            pointer.motion_absolute(x, y, width, height);
             pointer.frame();
             if let Some((button, is_pressed)) = press {
                 pointer.button(button, is_pressed);
@@ -602,8 +658,8 @@ fn a_real_compositor_takes_the_drag_across() {
         };
 
         open("the popup");
-        go(FIRST, down);
-        for at in [SECOND, IN_THE_GAP, LOWER_IN_POPUP, IN_POPUP] {
+        go(first, down);
+        for at in [second, IN_THE_GAP, LOWER_IN_POPUP, IN_POPUP] {
             go(at, None);
         }
         go(IN_POPUP, up);
@@ -612,10 +668,10 @@ fn a_real_compositor_takes_the_drag_across() {
         assert!(!has("gone"), "{scale}: {log:?}");
         clear();
         go(IN_POPUP, down);
-        for at in [LOWER_IN_POPUP, IN_POPUP, IN_THE_GAP, SECOND] {
+        for at in [LOWER_IN_POPUP, IN_POPUP, IN_THE_GAP, second] {
             go(at, None);
         }
-        go(SECOND, up);
+        go(second, up);
         wait_for("a drop on the window", &log, || has("w2 got p1"));
         std::thread::sleep(Duration::from_millis(300));
         assert!(!has("gone"), "{scale}: {log:?}");
@@ -643,22 +699,26 @@ fn a_real_compositor_takes_the_drag_across() {
             has("gone") || has("p2 ended false")
         });
         assert!(!has("w2 got p2") && !has("p1 got p2"), "{scale}: {log:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        let is_open = !has("gone");
         // The window is as before.
         clear();
-        go(FIRST, None);
-        go(FIRST, down);
-        go(FIRST, up);
+        go(first, None);
+        go(first, down);
+        go(first, up);
         wait_for("a click", &log, || has("w1 clicked"));
 
-        open("the popup for Escape");
+        if !is_open {
+            open("the popup for Escape");
+        }
         go(LOWER_IN_POPUP, down);
         go(IN_POPUP, None);
-        go(SECOND, None);
+        go(second, None);
         wait_for("the drag", &log, || has("w2 entered"));
         let mut keyboard = VirtualKeyboardClient::spawn(&compositor.socket);
         keyboard.key_press(KEY_ESC);
         wait_for("the drag ends", &log, || has("p2 ended false"));
-        go(SECOND, up);
+        go(second, up);
         std::thread::sleep(Duration::from_millis(200));
         assert!(!has("gone") && !has("w2 got p2"), "{scale}: {log:?}");
         drop(foreign);

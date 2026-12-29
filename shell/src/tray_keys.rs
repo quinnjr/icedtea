@@ -36,7 +36,7 @@ pub enum KeysMsg {
     Tray(TrayMsg),
     LookChanged,
     Popup(PopupEvent),
-    /// Escape while there is a popup: only that closes.
+    /// Escape while there is a popup, or the button of an icon that was chosen: only that goes.
     ClosePopup,
     Close,
 }
@@ -459,7 +459,10 @@ fn take(m: &mut KeysModel, msg: KeysMsg) -> Cmd<KeysMsg> {
                 m.popup_of = None;
                 Cmd::Batch(vec![Cmd::ClosePopup(key), m.focus()])
             }
-            None => Cmd::None,
+            None => {
+                let chosen = m.tray.borrow_mut().chosen.take();
+                chosen.map_or(Cmd::None, |_| m.focus())
+            }
         },
         KeysMsg::Close => Cmd::Quit,
     }
@@ -566,11 +569,8 @@ fn update_tray(m: &mut KeysModel, msg: TrayMsg) -> Cmd<KeysMsg> {
 }
 
 fn view(m: &KeysModel) -> View<KeysMsg> {
-    let other_key = if m.popup_of.is_some() {
-        closes_popup
-    } else {
-        closes
-    };
+    let has_more = m.popup_of.is_some() || m.tray.borrow().chosen.is_some();
+    let other_key = if has_more { closes_popup } else { closes };
     tray_view::keys(&m.tray.borrow(), KeysMsg::Tray, other_key)
 }
 
@@ -646,6 +646,22 @@ mod tests {
             Cmd::Batch(all) => all.iter().filter_map(focused).next_back(),
             _ => None,
         }
+    }
+
+    /// Escape takes the button below the icons away, and the icon has the keyboard again.
+    // Mutation checks: do nothing; leave the button; close all.
+    #[test]
+    fn escape_goes_from_the_button_to_its_icon() {
+        let (mut m, _) = model();
+        for name in ["network", "bluetooth"] {
+            update(&mut m, KeysMsg::Tray(TrayMsg::Focused(name.into())));
+            update(&mut m, KeysMsg::Tray(TrayMsg::MenuHere));
+            let cmd = update(&mut m, KeysMsg::ClosePopup);
+            let icon = format!("tray_icon_{name}");
+            assert_eq!(focused(&cmd), Some(icon));
+            assert_eq!(m.tray.borrow().chosen, None);
+        }
+        assert!(matches!(update(&mut m, KeysMsg::ClosePopup), Cmd::None));
     }
 
     /// The button below the icons keeps the keyboard, whatever is new of the devices, until its

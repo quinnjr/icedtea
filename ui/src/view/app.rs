@@ -2021,10 +2021,7 @@ fn close_popup<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, key: PopupKey) {
 fn ends_drag<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
     key.pressed
         && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_Escape
-        && rt
-            .dnd
-            .as_ref()
-            .is_some_and(|drag| drag.session.is_dragging())
+        && held::is_dragging(rt)
 }
 
 /// Whether `key` is still the press that ended a drag: its repeats and its release.
@@ -2092,6 +2089,7 @@ fn dismiss_popup_on_press<Msg: Clone + 'static>(
     else {
         return None;
     };
+    rt.focus.note_press();
     // A new press, so this button's last release is past.
     rt.spent_clicks.retain(|spent| spent != button);
     let is_on_window = rt.pointer_target == SurfaceTarget::Window;
@@ -3869,6 +3867,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         rt.queue.push_back(msg);
                     }
                 }
+                let was_dragging = held::is_dragging(&rt);
                 let produced = {
                     let clipboard = window.clipboard();
                     route(
@@ -3878,8 +3877,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 rt.queue.extend(produced);
                 // A key or a click the app has something to do for decides what
                 // the next one means: which widget has the focus, what Enter
-                // does. Those that arrived with it are routed once it is done.
-                if matches!(event, InputEvent::Key(_) | InputEvent::PointerButton { .. })
+                // does. So does the beginning of a drag: what takes a drop.
+                // Those that arrived with it are routed once it is done.
+                let is_click =
+                    matches!(event, InputEvent::Key(_) | InputEvent::PointerButton { .. });
+                if (is_click || held::is_dragging(&rt) != was_dragging)
                     && !(rt.queue.is_empty() && rt.cmds.is_empty())
                 {
                     break;

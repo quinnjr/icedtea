@@ -29,6 +29,7 @@ const B: u32 = 48;
 const RIGHT: u32 = 106;
 const DOWN: u32 = 108;
 const SUPER: u32 = 125;
+const MENU: u32 = 127;
 const LEFT: u32 = 0x110;
 
 macro_rules! device {
@@ -379,16 +380,19 @@ fn the_keyboard_has_the_notification_area_to_itself() {
     // It is still there. The icon has the keyboard, and goes back.
     it.with(CTRL, DOWN);
     it.wait_for_bar("back", &["sound", "battery"]);
-    // Its popup takes the first Escape, and the icon has its ring again.
+    // Its popup takes the first Escape, as does the button that moves it, and the icon has its ring
+    // again.
     let before_it = it.above_bar();
-    it.type_keys(&[ENTER]);
-    std::thread::sleep(Duration::from_millis(500));
-    assert_ne!(it.above_bar(), before_it, "its popup is there");
-    it.type_keys(&[ESCAPE]);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while it.above_bar() != before_it {
-        assert!(Instant::now() < deadline, "it is not as it was: no ring");
-        std::thread::sleep(Duration::from_millis(100));
+    for (key, what) in [(ENTER, "its popup"), (MENU, "its button")] {
+        it.type_keys(&[key]);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_ne!(it.above_bar(), before_it, "{what} is there");
+        it.type_keys(&[ESCAPE]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while it.above_bar() != before_it {
+            assert!(Instant::now() < deadline, "{what}: it is not as it was");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     std::thread::sleep(Duration::from_millis(500));
     it.window.pump();

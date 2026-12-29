@@ -219,7 +219,8 @@ impl FocusRing {
     /// forces it on, which is how a menu mnemonic reveals itself. An arrow, or
     /// `Home` and its like, that does not move the focus leaves it as it is,
     /// where GTK's would hide it: the user is still looking for where they are,
-    /// or moves what has the focus, as the separator of a paned.
+    /// or moves what has the focus, as the separator of a paned. So does a key
+    /// for a menu, where there is none.
     pub fn note_key(&mut self, ev: &KeyEvent) {
         if matches!(ev.keysym, xkb::Keysym::Alt_L | xkb::Keysym::Alt_R) {
             self.focus_visible = true;
@@ -258,6 +259,9 @@ impl FocusRing {
                     | xkb::Keysym::KP_End
                     | xkb::Keysym::KP_Page_Up
                     | xkb::Keysym::KP_Page_Down
+                    // There is no menu, or it has the focus by now.
+                    | xkb::Keysym::Menu
+                    | xkb::Keysym::F10
             );
         self.focus_visible = moved || (stays && self.focus_visible);
         self.apply_visible();
@@ -280,6 +284,13 @@ impl FocusRing {
             self.focus_visible = true;
             self.apply_visible();
         }
+    }
+
+    /// A button of the pointer was pressed. The release of an earlier key may never have come here:
+    /// a popup took it with it.
+    pub fn note_press(&mut self) {
+        self.key_focus = None;
+        self.has_closed = false;
     }
 
     pub fn set_default(&mut self, node: Option<&Node>) {
@@ -952,6 +963,47 @@ mod tests {
                 ));
                 assert!(ring.focus_visible());
             }
+        }
+    }
+
+    /// A key that asks for a menu types nothing. Where there is none the ring stays.
+    // Mutation check: go by the focus alone, for either.
+    #[test]
+    fn a_key_for_a_menu_leaves_the_ring_as_it_is() {
+        let none = Mods::empty();
+        for (keysym, mods) in [(xkb::Keysym::Menu, none), (xkb::Keysym::F10, Mods::SHIFT)] {
+            for (cause, is_shown) in [(FocusCause::Keyboard, true), (FocusCause::Pointer, false)] {
+                let mut ring = <FocusRing as Default>::default();
+                ring.set_focus(Some(&Node::new("button")), cause);
+                for pressed in [true, false] {
+                    ring.note_key(&key(keysym, mods, none, pressed));
+                }
+                assert_eq!(ring.focus_visible(), is_shown, "{keysym:?}");
+            }
+        }
+    }
+
+    /// Who goes on with the mouse gets no ring for a key whose release went elsewhere.
+    // Mutation checks: go on taking the key for one that is down, or for one that closed a popup.
+    #[test]
+    fn a_press_ends_what_a_key_began() {
+        for has_closed in [false, true] {
+            let mut ring = <FocusRing as Default>::default();
+            let none = Mods::empty();
+            ring.note_key(&key(xkb::Keysym::Escape, none, none, true));
+            if has_closed {
+                ring.note_closed(true);
+            }
+            ring.note_press();
+            ring.set_focus(Some(&Node::new("button")), FocusCause::Pointer);
+            ring.note_closed(false);
+            assert!(!ring.focus_visible(), "{has_closed}: by the mouse");
+            // The next key counts as always.
+            ring.set_focus(Some(&Node::new("button")), FocusCause::Keyboard);
+            for pressed in [true, false] {
+                ring.note_key(&key(xkb::Keysym::Escape, none, none, pressed));
+            }
+            assert!(!ring.focus_visible(), "{has_closed}: a key");
         }
     }
 
