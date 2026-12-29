@@ -854,6 +854,13 @@ struct Undrawn {
     since: Instant,
 }
 
+/// Where an X11 window last asked to be, and where it was put for that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AskedPlace {
+    asked: (i32, i32),
+    given: (i32, i32),
+}
+
 /// What the user has made of a window by its edges, and its client has yet to answer.
 #[derive(Clone, Copy)]
 struct Resized {
@@ -1038,8 +1045,8 @@ pub struct State {
     /// yet what size it takes, and the other edges stay where they are for that. It holds only
     /// while the window has that frame.
     resized: HashMap<WindowId, Resized>,
-    /// Where an X11 window last asked to be, and where it was put for that.
-    asked_places: HashMap<WindowId, ((i32, i32), (i32, i32))>,
+    /// The last place that each X11 window asked for.
+    asked_places: HashMap<WindowId, AskedPlace>,
     /// The modifier key that was pressed last, if it has an action of its own and nothing else
     /// happened since. See [`input::match_tap`].
     tapping: Option<u32>,
@@ -4948,7 +4955,7 @@ impl State {
         };
         let (asked, from) = ((frame.x, frame.y), (window.geometry.x, window.geometry.y));
         // One that asks again for what it did not quite get stays there, or it would go to and fro.
-        if self.asked_places.get(&id) == Some(&(asked, from)) {
+        if self.asked_places.get(&id) == Some(&AskedPlace { asked, given: from }) {
             return Rectangle {
                 x: from.0,
                 y: from.1,
@@ -4962,7 +4969,8 @@ impl State {
         } else {
             near
         };
-        self.asked_places.insert(id, (asked, (is.x, is.y)));
+        let given = (is.x, is.y);
+        self.asked_places.insert(id, AskedPlace { asked, given });
         is
     }
 
