@@ -18,6 +18,7 @@ pub mod style;
 pub mod switcher;
 pub mod system_client;
 pub mod taskbar;
+mod terminals;
 pub mod tray;
 pub mod tray_items;
 pub mod tray_keys;

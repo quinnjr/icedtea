@@ -10,8 +10,8 @@
 import = [
   "/usr/share/icedtea/alacritty/font.toml",
   "/usr/share/icedtea/alacritty/dark.toml",
-  # Where the desktop can say light or dark. Alacritty reloads it while it runs,
-  # if it was there when it started.
+  # Where the shell says light or dark (shell/src/terminals.rs). Alacritty reads
+  # it again while it runs.
   "~/.local/state/icedtea/alacritty.toml",
   "~/.alacritty.toml",
 ]
