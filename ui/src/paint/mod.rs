@@ -351,7 +351,7 @@ pub fn paint_node_with_children<'cx>(
         );
     }
 
-    children(canvas, cx);
+    crate::scale::with_inside(alloc, || children(canvas, cx));
 
     effects::end_effects(canvas, save);
 }
@@ -432,7 +432,7 @@ fn paint_boxes(
         canvas,
         alloc,
         scale.thickness(outline_width),
-        scale.thickness(outline_offset),
+        scale.outline_offset(outline_offset, outline_width),
         outline::outline_on(node, style, outline_offset, outline_color),
         outline_style,
         &radii,

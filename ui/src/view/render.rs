@@ -955,8 +955,9 @@ pub(crate) fn drawn(
     let margin = CULL_MARGIN * scale.factor();
     let shadows = style.box_shadows();
     let ink = outset_shadow_ink_rect(alloc.border_box, &shadows, lengths);
-    let outline = scale.thickness(style.get::<f32>(Prop::OutlineWidth))
-        + scale.thickness(style.get::<f32>(Prop::OutlineOffset));
+    let outline: f32 = style.get(Prop::OutlineWidth);
+    let outline =
+        scale.thickness(outline) + scale.outline_offset(style.get(Prop::OutlineOffset), outline);
     let boxes = alloc.border_box.outset([margin.max(outline + 1.0); 4]);
     let ink = ink.outset([1.0; 4]).united(&boxes);
     let mut content = content;

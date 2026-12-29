@@ -1683,9 +1683,13 @@ impl TextLayout {
                 }
                 if run.underline && run.width > 0.0 {
                     let thick = (size / 14.0).round().max(1.0);
-                    let y = (baseline + size * 0.1).round();
+                    let mut y = baseline + size * 0.1;
+                    // Between, it is as far below the letters wherever they are.
+                    if scale.as_whole().is_some() {
+                        y = y.round();
+                    }
                     let line = Rect::new(x, y, run.width, thick);
-                    crate::scale::draw_rect(canvas, &line, &paint);
+                    crate::scale::draw_line(canvas, &line, &paint);
                 }
             }
         }

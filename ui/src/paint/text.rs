@@ -11,7 +11,7 @@ use crate::css::value::{ColorValue, Keyword, LengthCtx, Rgba, Shadow, TextDecora
 use crate::layout::Rect;
 use crate::paint::fill_paint;
 use crate::paint::shadow::{blit_blurred, whole_px};
-use crate::scale::{draw_rect, in_pixels};
+use crate::scale::{draw_line, in_pixels};
 use crate::text::ShapedText;
 
 /// The rects a `text-decoration-line` set paints, top-first.
@@ -145,18 +145,23 @@ pub fn paint_text(
 }
 
 /// One decoration line, honouring `text-decoration-style`.
-fn paint_decoration(canvas: &mut Canvas<'_>, rect: Rect, color: Rgba, style: Keyword) {
+fn paint_decoration(canvas: &mut Canvas<'_>, mut rect: Rect, color: Rgba, style: Keyword) {
     if rect.is_empty() || color.a <= 0.0 {
         return;
     }
     let mut paint = fill_paint(color);
     paint.set_anti_alias(false);
+    let scale = crate::scale::painting();
+    if scale.as_whole().is_none() {
+        // So that dots and the gaps between them are whole pixels too.
+        rect.height = scale.thickness(rect.height) / scale.factor();
+    }
     match style {
         Keyword::Double => {
             let gap = rect.height * 2.0;
-            draw_rect(canvas, &rect, &paint);
+            draw_line(canvas, &rect, &paint);
             let second = Rect::new(rect.x, rect.y + gap, rect.width, rect.height);
-            draw_rect(canvas, &second, &paint);
+            draw_line(canvas, &second, &paint);
         }
         Keyword::Dotted | Keyword::Dashed => {
             let on = if matches!(style, Keyword::Dotted) {
@@ -168,12 +173,12 @@ fn paint_decoration(canvas: &mut Canvas<'_>, rect: Rect, color: Rgba, style: Key
             let mut x = rect.x;
             while x < rect.x + rect.width && step > 0.0 {
                 let w = on.min(rect.x + rect.width - x);
-                draw_rect(canvas, &Rect::new(x, rect.y, w, rect.height), &paint);
+                draw_line(canvas, &Rect::new(x, rect.y, w, rect.height), &paint);
                 x += step;
             }
         }
         // `wavy` is drawn solid in M2 (spec §Section 4).
-        _ => draw_rect(canvas, &rect, &paint),
+        _ => draw_line(canvas, &rect, &paint),
     }
 }
 

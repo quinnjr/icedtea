@@ -150,14 +150,66 @@ impl Scale {
         Rect::new(x, y, width, height)
     }
 
-    /// `alloc` in pixels.
+    /// How far out of a box its outline is. One that is inside keeps to what is around it: if it
+    /// touches the border, or leaves some room, it does so in pixels.
+    #[must_use]
+    pub fn outline_offset(self, offset: f32, width: f32) -> f32 {
+        let inside = -(offset + width);
+        if self.is_one() || !inside.is_finite() || inside <= 0.0 {
+            return self.thickness(offset);
+        }
+        -(self.thickness(inside) + self.thickness(width))
+    }
+
+    /// [`Scale::rect`] of something in the node that is being painted. An edge that is on one of
+    /// its content is where its border ends, which is thinner than its share.
+    #[must_use]
+    pub fn inside(self, rect: Rect) -> Rect {
+        let is = self.rect(rect);
+        if self.is_one() {
+            return is;
+        }
+        let [top, right, bottom, left] = INSIDE.get();
+        let side = |(at, length): (f32, f32), (start, px): (f32, f32), first, last| {
+            let on = |line: Option<Line>, at: f32| {
+                let line = line.filter(|line| (line.at - at).abs() < SAME);
+                line.map(|line| line.px)
+            };
+            let (first, last) = (on(first, at), on(last, at + length));
+            if length > 0.0 && length <= 1.0 {
+                // A line stays as thick.
+                let start = first.or(last.map(|end| end - px)).unwrap_or(start);
+                return (start, px);
+            }
+            let end = last.unwrap_or(start + px);
+            let start = first.unwrap_or(start);
+            (start, (end - start).max(0.0))
+        };
+        let (x, width) = side((rect.x, rect.width), (is.x, is.width), left, right);
+        let (y, height) = side((rect.y, rect.height), (is.y, is.height), top, bottom);
+        Rect::new(x, y, width, height)
+    }
+
+    /// `alloc` in pixels. Without padding the content begins where the border ends.
     #[must_use]
     pub fn allocation(self, alloc: &Allocation) -> Allocation {
         if self.is_one() {
             return *alloc;
         }
-        let (outer, content) = (self.rect(alloc.border_box), self.rect(alloc.content_box));
+        let (outer, content) = (self.inside(alloc.border_box), self.rect(alloc.content_box));
         let border = alloc.border.map(|width| self.thickness(width));
+        let within = outer.inset(border);
+        let [top, right, bottom, left] = is_flush(alloc);
+        let pick = |is_flush, within, content| if is_flush { within } else { content };
+        let (x, y) = (
+            pick(left, within.x, content.x),
+            pick(top, within.y, content.y),
+        );
+        let (end, below) = (
+            pick(right, within.right(), content.right()),
+            pick(bottom, within.bottom(), content.bottom()),
+        );
+        let content = Rect::new(x, y, (end - x).max(0.0), (below - y).max(0.0));
         let gaps = [
             content.y - outer.y,
             outer.right() - content.right(),
@@ -192,8 +244,60 @@ impl Scale {
     }
 }
 
+/// Two edges as near as this are the same one, in px of the surface.
+const SAME: f32 = 1.0 / 64.0;
+
+/// On which sides there is nothing between the border and the content.
+fn is_flush(alloc: &Allocation) -> [bool; 4] {
+    let (within, content) = (alloc.border_box.inset(alloc.border), alloc.content_box);
+    [
+        content.y - within.y,
+        within.right() - content.right(),
+        within.bottom() - content.bottom(),
+        content.x - within.x,
+    ]
+    .map(|gap| gap.abs() < SAME)
+}
+
+/// An edge of a surface that is on another pixel than its place says.
+#[derive(Clone, Copy)]
+struct Line {
+    at: f32,
+    px: f32,
+}
+
 thread_local! {
     static PAINTING: Cell<Scale> = const { Cell::new(Scale::ONE) };
+    /// Those of the content of the node that is being painted: top, right, bottom, left.
+    static INSIDE: Cell<[Option<Line>; 4]> = const { Cell::new([None; 4]) };
+}
+
+/// Do `paint` for what is in a node of this place, which is itself in the one before.
+pub(crate) fn with_inside<T>(alloc: &Allocation, paint: impl FnOnce() -> T) -> T {
+    struct Back([Option<Line>; 4]);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            INSIDE.set(self.0);
+        }
+    }
+    let scale = painting();
+    if scale.is_one() {
+        return paint();
+    }
+    let edges = |rect: Rect| [rect.y, rect.right(), rect.bottom(), rect.x];
+    let (at, px) = (
+        edges(alloc.content_box),
+        edges(scale.allocation(alloc).content_box),
+    );
+    let is_flush = is_flush(alloc);
+    let lines = std::array::from_fn(|side| {
+        is_flush[side].then_some(Line {
+            at: at[side],
+            px: px[side],
+        })
+    });
+    let _back = Back(INSIDE.replace(lines));
+    paint()
 }
 
 /// The scale of the surface that is being painted on this thread. The canvas has it too, but
@@ -247,7 +351,28 @@ pub fn in_pixels<T>(canvas: &mut Canvas<'_>, draw: impl FnOnce(&mut Canvas<'_>, 
 /// Draw `rect` with its edges on those of pixels.
 pub fn draw_rect(canvas: &mut Canvas<'_>, rect: &Rect, paint: &Paint) {
     in_pixels(canvas, |canvas, scale| {
-        canvas.draw_rect(&scale.rect(*rect).to_skia(), paint);
+        canvas.draw_rect(&scale.inside(*rect).to_skia(), paint);
+    });
+}
+
+/// Draw `rect`, a line from its left to its right, as thick wherever it is.
+pub fn draw_line(canvas: &mut Canvas<'_>, rect: &Rect, paint: &Paint) {
+    in_pixels(canvas, |canvas, scale| {
+        let mut line = scale.rect(*rect);
+        if scale.as_whole().is_none() {
+            line.height = scale.thickness(rect.height);
+        }
+        canvas.draw_rect(&line.to_skia(), paint);
+    });
+}
+
+/// Fill `rect` with `fill`, in a frame of `edge` that is as wide on each side.
+pub fn draw_framed(canvas: &mut Canvas<'_>, rect: &Rect, width: f32, edge: &Paint, fill: &Paint) {
+    in_pixels(canvas, |canvas, scale| {
+        let outer = scale.inside(*rect);
+        canvas.draw_rect(&outer.to_skia(), edge);
+        let inner = outer.inset([scale.thickness(width); 4]);
+        canvas.draw_rect(&inner.to_skia(), fill);
     });
 }
 
@@ -257,7 +382,7 @@ pub fn draw_rect(canvas: &mut Canvas<'_>, rect: &Rect, paint: &Paint) {
 pub fn stroke_rect(canvas: &mut Canvas<'_>, rect: &Rect, width: f32, mut paint: Paint) {
     paint.set_style(skia_rs_safe::paint::Style::Stroke);
     in_pixels(canvas, |canvas, scale| {
-        let (width, mut rect) = (scale.thickness(width), scale.rect(*rect));
+        let (width, mut rect) = (scale.thickness(width), scale.inside(*rect));
         // Half a pixel on either side of an edge would be a blur of two.
         if !scale.is_one() && width % 2.0 == 1.0 {
             rect = rect.inset([0.5; 4]);
@@ -270,7 +395,7 @@ pub fn stroke_rect(canvas: &mut Canvas<'_>, rect: &Rect, width: f32, mut paint: 
 /// Clip to `rect`, with its edges on those of pixels.
 pub fn clip_rect(canvas: &mut Canvas<'_>, rect: &Rect, is_smooth: bool) {
     in_pixels(canvas, |canvas, scale| {
-        canvas.clip_rect(&scale.rect(*rect).to_skia(), ClipOp::Intersect, is_smooth);
+        canvas.clip_rect(&scale.inside(*rect).to_skia(), ClipOp::Intersect, is_smooth);
     });
 }
 
@@ -354,6 +479,162 @@ mod tests {
             assert_eq!(scale.thickness(0.2), 1.0, "never none");
             assert_eq!(scale.thickness(-1.0), -thick);
             assert_eq!(scale.thickness(0.0), 0.0);
+        }
+    }
+
+    /// 1.25, 1.5, 1.6, 1.75 and 2.
+    const MORE: [u32; 5] = [150, 180, 192, 210, 240];
+
+    /// What `draw` leaves on white with each scale of `MORE`, at many places: the rows of a
+    /// picture.
+    fn everywhere(
+        draw: impl Fn(&mut Canvas<'_>, f32),
+        check: impl Fn(Scale, f32, &[Vec<[u8; 3]>]),
+    ) {
+        for scale in MORE.map(Scale::from_120ths) {
+            for step in 0..60_u8 {
+                let at = 2.0 + f32::from(step) / 4.0;
+                let mut surface = skia_rs_safe::canvas::Surface::new_raster_n32_premul(80, 80)
+                    .expect("a surface");
+                let mut canvas = surface.canvas();
+                canvas.clear(skia_rs_safe::core::Color::WHITE);
+                with_painting(scale, || {
+                    scale_canvas(&mut canvas);
+                    draw(&mut canvas, at);
+                });
+                let pixels = surface.pixels().as_chunks::<4>().0;
+                let rows = pixels.as_chunks::<80>().0.iter().map(|row| {
+                    let row = row.iter().map(|&[r, g, b, _]| [r, g, b]);
+                    row.collect::<Vec<_>>()
+                });
+                check(scale, at, &rows.collect::<Vec<_>>());
+            }
+        }
+    }
+
+    fn ink(colour: [f32; 3]) -> Paint {
+        let [r, g, b] = colour;
+        crate::paint::fill_paint(crate::css::value::Rgba { r, g, b, a: 1.0 })
+    }
+
+    /// The lengths of the parts of one colour, and the colours.
+    fn parts(row: &[[u8; 3]]) -> Vec<(usize, [u8; 3])> {
+        let parts = row.chunk_by(|a, b| a == b);
+        parts.map(|part| (part.len(), part[0])).collect()
+    }
+
+    const BLACK: [u8; 3] = [0; 3];
+    const RED: [u8; 3] = [255, 0, 0];
+    const WHITE: [u8; 3] = [255; 3];
+
+    /// A frame is as wide on all four sides, wherever it is.
+    // Mutation check: round what is in it by itself, as another rectangle.
+    #[test]
+    fn a_frame_is_as_wide_on_each_side() {
+        for width in [1.0, 2.0, 3.0] {
+            let draw = |canvas: &mut Canvas<'_>, at: f32| {
+                let rect = Rect::new(at, at + 0.5, 15.0, 13.0);
+                draw_framed(canvas, &rect, width, &ink([0.0; 3]), &ink([1.0, 0.0, 0.0]));
+            };
+            everywhere(draw, |scale, at, rows| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let thick = scale.thickness(width) as usize;
+                let middle = scale.edge(at + 7.0) as usize;
+                let down: Vec<_> = rows.iter().map(|row| row[middle]).collect();
+                for line in [&rows[middle], &down] {
+                    let is = parts(line);
+                    let colours: Vec<_> = is.iter().map(|part| part.1).collect();
+                    assert_eq!(colours, [WHITE, BLACK, RED, BLACK, WHITE]);
+                    assert_eq!((is[1].0, is[3].0), (thick, thick), "{scale:?} at {at}");
+                }
+            });
+        }
+    }
+
+    /// One of more than 1 px too.
+    // Mutation check: draw it as any other rectangle.
+    #[test]
+    fn a_thick_line_is_as_thick_everywhere() {
+        for thick in [1.0, 2.0, 3.0] {
+            let draw = |canvas: &mut Canvas<'_>, at: f32| {
+                let line = Rect::new(3.0, at, 20.0, thick);
+                draw_line(canvas, &line, &ink([0.0; 3]));
+            };
+            everywhere(draw, |scale, at, rows| {
+                let down: Vec<_> = rows.iter().map(|row| row[10]).collect();
+                let is = parts(&down);
+                assert_eq!(is.len(), 3);
+                #[allow(clippy::cast_precision_loss, reason = "a small number")]
+                let is = is[1].0 as f32;
+                assert_eq!(is, scale.thickness(thick), "{scale:?} at {at}");
+            });
+        }
+    }
+
+    /// Two whole numbers of px stay where they were at a whole scale, and what is in a box is
+    /// where it was with all the pixels of its border.
+    // Mutation check: let `outline_offset` round the room for the outline up.
+    #[test]
+    fn an_outline_keeps_to_the_border_and_whole_scales_stay_as_they_are() {
+        for width in [1.0, 2.0, 3.0] {
+            for offset in [-6.0, -3.0, -2.0, -1.0, 0.0, 1.0, 4.0] {
+                for scale in [Scale::ONE, Scale::whole(2), Scale::whole(3)] {
+                    let was = scale.thickness(offset);
+                    assert_eq!(scale.outline_offset(offset, width), was);
+                }
+                for scale in MORE.map(Scale::from_120ths) {
+                    let is = -(scale.outline_offset(offset, width) + scale.thickness(width));
+                    let inside = -(offset + width);
+                    if inside >= 0.0 && offset < 0.0 {
+                        assert_eq!(is, scale.thickness(inside), "{scale:?} {offset} {width}");
+                    }
+                }
+            }
+        }
+        let border_box = Rect::new(3.0, 5.0, 40.0, 20.0);
+        let alloc = Allocation {
+            border_box,
+            content_box: border_box.inset([1.0; 4]),
+            border: [1.0; 4],
+            padding: [0.0; 4],
+        };
+        with_painting(Scale::whole(2), || {
+            with_inside(&alloc, || {
+                for rect in [alloc.content_box, Rect::new(4.0, 6.0, 38.0, 1.0)] {
+                    let two = Scale::whole(2);
+                    assert_eq!(two.inside(rect), two.rect(rect));
+                }
+            });
+        });
+    }
+
+    /// A line on the edge of a content that begins earlier goes there, and is as thick as ever.
+    // Mutation checks: leave out what `inside` has for lines, or the end that a line may be at.
+    #[test]
+    fn a_line_at_the_edge_of_a_box_stays_a_line() {
+        for scale in MORE.map(Scale::from_120ths) {
+            for step in 0..60_u8 {
+                let border_box = Rect::new(f32::from(step) / 4.0, 5.0, 40.0, 20.0);
+                let content_box = border_box.inset([1.0; 4]);
+                let alloc = Allocation {
+                    border_box,
+                    content_box,
+                    border: [1.0; 4],
+                    padding: [0.0; 4],
+                };
+                let is = scale.allocation(&alloc).content_box;
+                let line = |x| Rect::new(x, content_box.y, 1.0, content_box.height);
+                let (first, last) = with_painting(scale, || {
+                    with_inside(&alloc, || {
+                        let first = scale.inside(line(content_box.x));
+                        (first, scale.inside(line(content_box.right() - 1.0)))
+                    })
+                });
+                let thick = scale.thickness(1.0);
+                assert_eq!((first.x, first.width), (is.x, thick), "{scale:?}, {step}");
+                assert_eq!((last.right(), last.width), (is.right(), thick));
+                assert_eq!((first.y, first.bottom()), (is.y, is.bottom()));
+            }
         }
     }
 

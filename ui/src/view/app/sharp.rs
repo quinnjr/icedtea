@@ -17,6 +17,14 @@ const SCALES: [Scale; 4] = [
     Scale::from_120ths(240),
 ];
 
+/// 1.25, 1.5, 1.6 and 1.75.
+const BETWEEN: [Scale; 4] = [
+    Scale::from_120ths(150),
+    Scale::from_120ths(180),
+    Scale::from_120ths(192),
+    Scale::from_120ths(210),
+];
+
 const SIZE: (u32, u32) = (160, 80);
 
 const WHITE: [u8; 4] = [255; 4];
@@ -169,6 +177,136 @@ fn boxes_that_touch_have_no_seam() {
     }
 }
 
+/// Frames in many places: each has its number of px before it.
+fn frames<Msg: Clone + 'static>(inside: fn() -> View<Msg>) -> View<Msg> {
+    let rows = (0..4).map(|_| {
+        let boxes = (0..7).map(|_| box_(Orientation::Horizontal, [inside()]).class("frame"));
+        box_(Orientation::Horizontal, boxes).halign(Align::Start)
+    });
+    box_(Orientation::Vertical, rows)
+}
+
+/// The colours that are next to each other, across each row and down each column.
+fn neighbours(picture: &Picture) -> impl Iterator<Item = [[u8; 4]; 2]> {
+    let columns = (0..picture.width).map(|x| picture.column(x));
+    let lines = picture.rows().map(<[_]>::to_vec).chain(columns);
+    lines.flat_map(|line| {
+        let pairs = line.array_windows().copied();
+        pairs.filter(|[a, b]| a != b).collect::<Vec<_>>()
+    })
+}
+
+/// The mark of the focus is one with the border, as the theme has it: 1 px each.
+// Mutation check: round the offset of an outline by itself.
+#[test]
+fn an_outline_touches_the_border_that_it_is_in() {
+    let view = |(): &()| -> View<()> { frames(|| label("").class("a")) };
+    let css = ".frame { min-width: 13px; min-height: 9px; margin: 1px 2px 2px 1px;
+               border: 1px solid #000; outline: 1px solid #00f; outline-offset: -2px; }";
+    for scale in BETWEEN {
+        let picture = shown(scale, css, view, Vec::new());
+        let mut both = 0;
+        for pair in neighbours(&picture) {
+            both += usize::from(pair == [BLACK, BLUE]);
+        }
+        assert!(both > 28, "{scale:?}: there are some");
+        for (row, line) in picture.rows().enumerate() {
+            for run in line.chunk_by(|a, b| a == b).collect::<Vec<_>>().windows(3) {
+                // From white over black to blue, or it is along the border.
+                let is_out = run[0][0] == WHITE && run[1][0] == BLACK && run[1].len() < 4;
+                assert!(!is_out || run[2][0] == BLUE, "{scale:?}, row {row}");
+            }
+        }
+    }
+}
+
+/// What fills a box begins where its border ends, and so does what fills that.
+// Mutation checks: leave out `with_inside`; have `Scale::allocation` round the content by itself.
+#[test]
+fn nothing_shows_between_a_border_and_what_fills_the_box() {
+    let of_boxes = |(): &()| -> View<()> {
+        frames(|| {
+            let within = label("").class("within");
+            box_(Orientation::Horizontal, [within]).class("fill")
+        })
+    };
+    use crate::view::builders::{DrawingAreaExt as _, drawing_area};
+    let of_drawings = |(): &()| -> View<()> {
+        frames(|| {
+            let blue = crate::css::value::Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a: 1.0,
+            };
+            drawing_area(move |canvas, rect, _| {
+                let paint = crate::paint::fill_paint(blue);
+                crate::scale::draw_rect(canvas, &rect, &paint);
+            })
+            .content_width(13)
+            .content_height(9)
+        })
+    };
+    let css = ".frame { min-width: 13px; min-height: 9px; margin: 1px 2px 2px 1px;
+               border: 1px solid #000; background-color: #f00; }
+               .fill { background-color: #f00; }
+               .within { min-width: 13px; min-height: 9px; background-color: #00f; }";
+    for scale in BETWEEN {
+        for view in [of_boxes, of_drawings] {
+            let picture = shown(scale, css, view, Vec::new());
+            let all = || picture.rows().flatten();
+            assert!(all().any(|pixel| *pixel == BLUE), "it is filled");
+            let left = all().filter(|pixel| **pixel == RED).count();
+            assert_eq!(left, 0, "{scale:?}: the box shows");
+        }
+    }
+}
+
+/// The mark of a day is as thick in each row of days, and so is the line under large text.
+// Mutation checks: draw either as any other rectangle.
+#[test]
+fn lines_of_more_than_one_pixel_are_as_thick_everywhere() {
+    use crate::widgets::calendar::{CalendarExt as _, calendar};
+    /// How many rows are dark for this long, for each line.
+    fn thick(picture: &Picture, long: usize) -> Vec<usize> {
+        let is_line = picture.rows().map(|row| {
+            let dark = |run: &[[u8; 4]]| run[0] == BLACK && run.len() >= long;
+            row.chunk_by(|a, b| a == b).any(dark)
+        });
+        let is_line: Vec<bool> = is_line.collect();
+        let last = is_line.last() == Some(&true);
+        let runs = is_line.chunk_by(|a, b| a == b).filter(|run| run[0]);
+        let mut runs: Vec<_> = runs.map(<[_]>::len).collect();
+        // That one goes on below the window.
+        runs.truncate(runs.len() - usize::from(last));
+        runs
+    }
+    let days = |(): &()| -> View<()> {
+        let days = [1, 8, 15, 22, 29].into_iter();
+        days.fold(calendar(2026, 1, 1), |it, day| it.mark_day(day))
+    };
+    let text = |(): &()| -> View<()> {
+        let lines = (0..3).map(|_| label("<u>mmmm</u>").markup(true).halign(Align::Start));
+        box_(Orientation::Vertical, lines)
+    };
+    for scale in BETWEEN {
+        let want = scale.thickness(2.0) as usize;
+        for top in 0..5 {
+            let css = format!("calendar {{ margin-top: {top}px; font-size: 7px; }}");
+            let picture = shown(scale, &css, days, Vec::new());
+            let is = thick(&picture, scale.edge(12.0) as usize);
+            assert!(!is.is_empty(), "{scale:?}: a day is marked");
+            assert!(is.iter().all(|is| *is == want), "{scale:?}, {top}: {is:?}");
+            let css =
+                format!("label {{ margin-top: {top}px; font-size: 24px; line-height: 0.9; }}");
+            let picture = shown(scale, &css, text, Vec::new());
+            let is = thick(&picture, scale.edge(50.0) as usize);
+            assert!(is.len() >= 2, "{scale:?}: {is:?}");
+            assert!(is.iter().all(|is| *is == want), "{scale:?}, {top}: {is:?}");
+        }
+    }
+}
+
 /// Text on a screen with twice the pixels is that of a font of twice the size, and so for each
 /// scale between: it has all the pixels, and stands on the edge of one.
 // Mutation checks: in `Tree::paint_part`, paint into a picture of the old size and enlarge that;
@@ -255,23 +393,6 @@ fn an_icon_is_drawn_for_its_pixels() {
         want.canvas().clear(skia_rs_safe::core::Color::WHITE);
         want.canvas().draw_image(&icon, 0.0, 0.0, None);
         let at = scale.edge(3.0) as usize;
-        let mut out = format!("P6 {} {} 255\n", side * 2, side).into_bytes();
-        for y in 0..side {
-            for p in &picture.row(at + y)[at..at + side] {
-                out.extend(&p[..3]);
-            }
-            for p in want.pixels()[y * side * 4..(y + 1) * side * 4]
-                .as_chunks::<4>()
-                .0
-            {
-                out.extend(&p[..3]);
-            }
-        }
-        std::fs::write(
-            "/tmp/claude-1000/s/157714292371/scratchpad/st-dbg/icon.ppm",
-            out,
-        )
-        .unwrap();
         for y in 0..side {
             let is: Vec<u8> = picture.row(at + y)[at..at + side].as_flattened().to_vec();
             let row = &want.pixels()[y * side * 4..(y + 1) * side * 4];

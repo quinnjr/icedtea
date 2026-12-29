@@ -327,11 +327,14 @@ impl Face {
             let at = (center(&named), down(&named, NAME_TOP, NAME_HEIGHT));
             named.draw(canvas, at, WHITE.with(1.0));
 
-            let mut fill = |x: f32, y: f32, width: f32, height: f32, color: Color| {
-                let edge = |at: f32| (at * scale).round();
-                let (left, top) = (edge(x), edge(y));
-                let (right, bottom) = (edge(x + width), edge(y + height));
-                let rect = Rect::new(left, top, right - left, bottom - top);
+            let at = |at: f32| (at * scale).round();
+            // As wide on each side, wherever the field is.
+            let thick = (EDGE * scale + 0.01).floor().max(1.0);
+            let (top, bottom, end) = (at(FIELD_TOP), at(FIELD_TOP + FIELD_HEIGHT), at(width));
+            // From the one to the other in pixels, and so far from the edges of the field.
+            let mut fill = |left: f32, right: f32, inset: f32, color: Color| {
+                let (top, height) = (top + inset, bottom - top - 2.0 * inset);
+                let rect = Rect::new(left, top, right - left, height);
                 canvas.draw_rect(&rect.to_skia(), &color.paint());
             };
             let edge = if panel.is_wrong {
@@ -339,11 +342,10 @@ impl Face {
             } else {
                 colors.edge
             };
-            fill(0.0, FIELD_TOP, width, FIELD_HEIGHT, edge);
-            let (high, top) = (FIELD_HEIGHT - 2.0 * EDGE, FIELD_TOP + EDGE);
-            fill(EDGE, top, width - 2.0 * EDGE, high, colors.field);
+            fill(0.0, end, 0.0, edge);
+            fill(thick, end - thick, thick, colors.field);
             let button = width - BUTTON;
-            fill(button, top, BUTTON - EDGE, high, colors.button);
+            fill(at(button), end - thick, thick, colors.button);
 
             let at = (MARGIN * scale, down(&text, FIELD_TOP, FIELD_HEIGHT));
             text.draw(canvas, at, color.with(1.0));
@@ -567,6 +569,36 @@ mod tests {
                 assert_eq!(pixel(&image, x, middle, scale), colors.text.0, "{x}");
             }
             assert!(last < PANEL - BUTTON as i32);
+        }
+    }
+
+    /// The frame of the field is as wide on each side, and as wide by the button.
+    // Mutation check: round the edges of what is in it by themselves.
+    #[test]
+    fn the_frame_of_the_field_is_even() {
+        let mut face = Face::new();
+        let colors = face.colors;
+        let panel = Panel {
+            hint: String::new(),
+            ..a_panel()
+        };
+        for (scale, thick) in [(1.0, 2), (1.25, 2), (1.5, 3), (1.6, 3), (1.75, 3), (2.0, 4)] {
+            let image = face.panel(&panel, scale).expect("a picture");
+            let at = |x: i32, y: i32| pixel(&image, x, y, 1);
+            let px = |at: f32| (at * scale) as i32;
+            let edges = |line: Vec<[u8; 3]>| {
+                let runs = line.chunk_by(|a, b| a == b);
+                let edges = runs.filter(|run| run[0] == colors.edge.0);
+                edges.map(<[_]>::len).collect::<Vec<_>>()
+            };
+            let middle = px(FIELD_TOP + 6.0);
+            let across = (0..image.across).map(|x| at(x, middle)).collect();
+            assert_eq!(edges(across), [thick; 2], "{scale}");
+            for x in [100.0, 330.0] {
+                let rows = px(FIELD_TOP - 5.0)..px(FIELD_TOP + FIELD_HEIGHT + 5.0);
+                let down = rows.map(|y| at(px(x), y)).collect();
+                assert_eq!(edges(down), [thick; 2], "{scale} at {x}");
+            }
         }
     }
 

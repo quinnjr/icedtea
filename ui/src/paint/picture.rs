@@ -104,6 +104,6 @@ pub(crate) fn draw_part(
 /// Draw `image` into `to`, which is in the pixels of the surface.
 pub(crate) fn draw(canvas: &mut Canvas<'_>, image: &Image, to: Rect, paint: &Paint) {
     in_pixels(canvas, |canvas, scale| {
-        draw_part(canvas, image, None, scale.rect(to), Some(paint));
+        draw_part(canvas, image, None, scale.inside(to), Some(paint));
     });
 }
