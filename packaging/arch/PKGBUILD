@@ -177,7 +177,7 @@ package_icedtea-theming-git() {
     # GTK 3 and 4. The dark GTK 3 theme is in gnome-themes-extra. The legacy
     # icons are the ones in colour, which GTK 3 programs still ask for.
     adwaita-cursors
-    adwaita-fonts
+    adwaita-fonts # Adwaita Mono, for terminals
     adwaita-icon-theme
     adwaita-icon-theme-legacy
     dconf
@@ -185,7 +185,7 @@ package_icedtea-theming-git() {
     gsettings-desktop-schemas
     # Qt takes its look from GTK 3.
     gtk3
-    # Fonts for what Adwaita Sans has no letters for.
+    # What fontconfig has for "Sans", and so the font of the shell and of programs.
     noto-fonts
     noto-fonts-emoji
   )

@@ -3,11 +3,14 @@
 #
 # The buttons of title bars are not here: the shell sets them, unless there are
 # others than GNOME's already.
+#
+# "Sans" is whatever font fontconfig has for it, which is what the shell and
+# Settings are drawn in as well: so all programs have the same one.
 
 [org.gnome.desktop.interface:icedtea]
 gtk-theme='Adwaita'
 icon-theme='Adwaita'
 cursor-theme='Adwaita'
-font-name='Adwaita Sans 11'
-document-font-name='Adwaita Sans 11'
+font-name='Sans 11'
+document-font-name='Sans 11'
 monospace-font-name='Adwaita Mono 11'
