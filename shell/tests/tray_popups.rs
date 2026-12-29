@@ -24,6 +24,10 @@ const KEY_ESCAPE: u32 = 1;
 const KEY_1: u32 = 2;
 const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
+const KEY_KP8: u32 = 72;
+const KEY_KP4: u32 = 75;
+const KEY_KP6: u32 = 77;
+const KEY_KP2: u32 = 80;
 const KEY_UP: u32 = 103;
 const KEY_LEFT: u32 = 105;
 const KEY_RIGHT: u32 = 106;
@@ -456,6 +460,17 @@ fn what_is_known_can_be_forgotten() {
             PairingKind::Compare,
             all.to_vec(),
             "[] Answer(5, false, \"\")",
+        ),
+        // Those of the keypad are no other, without Num Lock.
+        (
+            PairingKind::Compare,
+            vec![KEY_KP8, KEY_KP6, KEY_KP2],
+            "[] Answer(5, false, \"\")",
+        ),
+        (
+            PairingKind::Compare,
+            vec![KEY_KP4, KEY_KP8, KEY_KP2],
+            "[] Answer(5, true, \"\")",
         ),
         (
             PairingKind::Authorize,

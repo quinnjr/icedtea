@@ -1525,7 +1525,7 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
         let stays = self.stays(ends);
         let to = |id| self.msg(PopupMsg::To(id));
         let (to_yes, to_no) = (is_answer.then(|| to(YES)), to(NO));
-        let answers = row([yes, no, rest]).on_key(move |key| match key.keysym.raw() {
+        let answers = row([yes, no, rest]).on_key(move |key| match key.plain_keysym() {
             keysyms::KEY_Left if key.pressed => to_yes.clone(),
             keysyms::KEY_Right if key.pressed => Some(to_no.clone()),
             _ => stays(key),
@@ -1537,7 +1537,7 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
     fn stays(&self, keys: &[u32]) -> impl Fn(&KeyEvent) -> Option<Msg> + 'static {
         let (wrap, keys) = (self.wrap, keys.to_vec());
         move |key| {
-            let is_one = key.pressed && keys.contains(&key.keysym.raw());
+            let is_one = key.pressed && keys.contains(&key.plain_keysym());
             is_one.then(|| wrap(TrayMsg::Left))
         }
     }

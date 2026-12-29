@@ -2029,6 +2029,27 @@ fn the_caret_of_a_long_text_is_in_its_field() {
     }
 }
 
+/// The keypad moves it as well, without Num Lock.
+// Mutation check: go by the keysym as it is.
+#[test]
+fn the_caret_goes_by_the_keypad() {
+    let long = |_| format!("W{}", ".".repeat(9));
+    let all = [
+        (LEFT, keysyms::KEY_KP_Left),
+        (HOME, keysyms::KEY_KP_Home),
+        (RIGHT, keysyms::KEY_KP_Right),
+        (END, keysyms::KEY_KP_End),
+    ];
+    for field in FIELDS {
+        let plain = [&[TAB][..], &all.map(|(plain, _)| plain)].concat();
+        let keypad = [&[TAB][..], &all.map(|(_, keypad)| Do::Key(keypad))].concat();
+        let (_, expected, _) = carets(field, long, |_| 100, &plain);
+        let (_, got, _) = carets(field, long, |_| 100, &keypad);
+        assert!(expected[1..].windows(2).all(|it| it[0] != it[1]), "control");
+        assert_eq!(got, expected);
+    }
+}
+
 /// So it is when the field gets narrower, or its text another by the application.
 // Mutation check: see to it only with a key.
 #[test]

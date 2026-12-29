@@ -78,13 +78,33 @@ impl KeyEvent {
         self.mods.difference(self.consumed)
     }
 
+    /// The keysym, where what a key of the keypad does without Num Lock is the same as what the
+    /// other key with that name does.
+    #[must_use]
+    pub fn plain_keysym(&self) -> u32 {
+        use xkb::keysyms;
+        match self.keysym.raw() {
+            keysyms::KEY_KP_Left => keysyms::KEY_Left,
+            keysyms::KEY_KP_Right => keysyms::KEY_Right,
+            keysyms::KEY_KP_Up => keysyms::KEY_Up,
+            keysyms::KEY_KP_Down => keysyms::KEY_Down,
+            keysyms::KEY_KP_Home => keysyms::KEY_Home,
+            keysyms::KEY_KP_End => keysyms::KEY_End,
+            keysyms::KEY_KP_Prior => keysyms::KEY_Prior,
+            keysyms::KEY_KP_Next => keysyms::KEY_Next,
+            keysyms::KEY_KP_Delete => keysyms::KEY_Delete,
+            other => other,
+        }
+    }
+
     /// The keysym a shortcut with a letter in it goes by, and whether `Shift` is
     /// held with it. A letter is the small one, also with Caps Lock on, which
     /// makes an `a` an `A`. Where the layout in use has another script, it is the
-    /// letter the key has in the first one, if that is Latin.
+    /// letter the key has in the first one, if that is Latin. Any other is as with
+    /// [`Self::plain_keysym`].
     #[must_use]
     pub fn shortcut_letter(&self) -> (u32, bool) {
-        let mut sym = u32::from(self.keysym);
+        let mut sym = self.plain_keysym();
         let base = u8::try_from(u32::from(self.base)).ok();
         // Past the Latin blocks: an `é` that `AltGr` made of the E key is none.
         let foreign = |c: char| c >= '\u{370}' && c.is_alphabetic();
@@ -959,6 +979,32 @@ mod tests {
         let mut key = us().translate(KEY_A, true, 1, 0);
         key.keysym = xkb::Keysym::Left;
         assert_eq!(key.shortcut_letter().0, u32::from(xkb::Keysym::Left));
+    }
+
+    /// Mutation check: leave one out.
+    #[test]
+    fn a_key_of_the_keypad_is_the_other_one_without_num_lock() {
+        let keypad = [
+            (71, xkb::Keysym::Home),
+            (72, xkb::Keysym::Up),
+            (73, xkb::Keysym::Prior),
+            (75, xkb::Keysym::Left),
+            (77, xkb::Keysym::Right),
+            (79, xkb::Keysym::End),
+            (80, xkb::Keysym::Down),
+            (81, xkb::Keysym::Next),
+            (83, xkb::Keysym::Delete),
+        ];
+        let mut keymap = us();
+        for (code, plain) in keypad {
+            let key = keymap.translate(code, true, 1, 0);
+            assert_ne!(key.keysym, plain, "control");
+            assert_eq!(key.plain_keysym(), plain.raw(), "{plain:?}");
+            assert_eq!(key.shortcut_letter().0, plain.raw());
+        }
+        let mut digit = keymap.translate(72, true, 1, 0);
+        digit.keysym = xkb::Keysym::KP_8;
+        assert_eq!(digit.plain_keysym(), xkb::keysyms::KEY_KP_8);
     }
 
     use std::time::Duration;
