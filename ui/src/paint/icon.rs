@@ -179,13 +179,38 @@ fn icon_side(size: f32, scale: Scale) -> f32 {
     }
 }
 
-/// `dst` in pixels: a square of as many as its icon is drawn with.
-fn icon_box_in_pixels(dst: SkRect, scale: Scale) -> SkRect {
+/// `dst`, which is in the middle of `rect`, in pixels: a square of as many as its icon is drawn
+/// with, in the middle of those that `rect` has.
+fn icon_box_in_pixels(dst: SkRect, rect: Rect, scale: Scale) -> SkRect {
     if scale.is_one() {
         return dst;
     }
     let side = icon_side(dst.width(), scale);
-    SkRect::from_xywh(scale.edge(dst.left), scale.edge(dst.top), side, side)
+    if scale.as_whole().is_some() {
+        return SkRect::from_xywh(scale.edge(dst.left), scale.edge(dst.top), side, side);
+    }
+    let around = scale.inside(rect);
+    let start = |at: f32, length: f32| at + ((length - side) / 2.0).floor().max(0.0);
+    SkRect::from_xywh(
+        start(around.x, around.width),
+        start(around.y, around.height),
+        side,
+        side,
+    )
+}
+
+/// [`icon_box_in_pixels`] of a shape, which can have any size: one more pixel if there is no
+/// middle otherwise.
+fn shape_box_in_pixels(dst: SkRect, rect: Rect, scale: Scale) -> SkRect {
+    let is = icon_box_in_pixels(dst, rect, scale);
+    if scale.as_whole().is_some() {
+        return is;
+    }
+    let around = scale.inside(rect);
+    let is_between = |length: f32| length > is.width() && (length - is.width()) % 2.0 == 1.0;
+    let more = is_between(around.width) && is_between(around.height);
+    let side = is.width() + f32::from(u8::from(more));
+    SkRect::from_xywh(is.left, is.top, side, side)
 }
 
 /// The `-gtk-scaled()` arms are whole `<image>`s, not `IconRef`s.
@@ -255,7 +280,7 @@ pub fn paint_icon_image(
     cx: &mut PaintCx<'_>,
 ) {
     in_pixels(canvas, |canvas, scale| {
-        paint_icon_in_pixels(canvas, icon, scale.rect(rect), palette, cx);
+        paint_icon_in_pixels(canvas, icon, scale.inside(rect), palette, cx);
     });
 }
 
@@ -339,7 +364,7 @@ pub fn paint_icon(
         return;
     };
     in_pixels(canvas, |canvas, scale| {
-        let dst = icon_box_in_pixels(dst, scale);
+        let dst = icon_box_in_pixels(dst, rect, scale);
         with_icon_effects(canvas, style, dst, cx, |canvas| {
             draw_image(canvas, &image, dst);
         });
@@ -523,7 +548,7 @@ pub fn paint_builtin(
     };
     let color = style.color();
     in_pixels(canvas, |canvas, scale| {
-        let dst = icon_box_in_pixels(dst, scale);
+        let dst = shape_box_in_pixels(dst, rect, scale);
         let box_rect = Rect::new(dst.left, dst.top, dst.width(), dst.height());
         with_icon_effects(canvas, style, dst, &*cx, move |canvas| {
             builtin.draw(canvas, box_rect, color);

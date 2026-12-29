@@ -339,7 +339,9 @@ pub fn paint_node_with_children<'cx>(
     // under its children -- the one place `node` is read at paint time, and
     // what makes `check`, `radio`, `arrow` and `expander` subnodes draw
     // anything at all.
-    icon::paint_icon_source(canvas, node, alloc.content_box, style, cx);
+    crate::scale::with_inside(alloc, || {
+        icon::paint_icon_source(canvas, node, alloc.content_box, style, cx)
+    });
 
     if let Some(shaped) = cx.text {
         text::paint_text(

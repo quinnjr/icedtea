@@ -262,6 +262,47 @@ fn nothing_shows_between_a_border_and_what_fills_the_box() {
     }
 }
 
+/// What marks a check box is in the middle of it, though its border is thinner than its share.
+// Mutation checks: leave out `with_inside` around `paint_icon_source`; have `icon_box_in_pixels`
+// go by `Scale::edge` at every scale; leave out the pixel more of `shape_box_in_pixels`.
+#[test]
+fn a_mark_is_in_the_middle_of_its_box() {
+    use crate::widgets::check_button::{CheckButtonExt as _, check_button};
+    let view = |(): &()| -> View<()> {
+        let check = check_button("").inconsistent(true).halign(Align::Start);
+        box_(Orientation::Vertical, [check])
+    };
+    for scale in BETWEEN {
+        for margin in 0..4 {
+            // The button itself draws one too.
+            let css = format!(
+                "checkbutton {{ color: transparent; margin: {margin}px; }}
+                 check {{ min-width: 14px; min-height: 14px; border: 1px solid #000;
+                          color: #00f; -gtk-icon-source: builtin; }}"
+            );
+            let picture = shown(scale, &css, view, Vec::new());
+            let pixels = || {
+                let rows = picture.rows().enumerate();
+                rows.flat_map(|(y, row)| row.iter().enumerate().map(move |(x, is)| ([x, y], is)))
+            };
+            for side in [0, 1] {
+                let edge = || pixels().filter(|(_, is)| **is == BLACK);
+                let edge = || edge().map(|(at, _)| at[side]);
+                let (first, last) = (edge().min().expect("a border"), edge().max().expect("one"));
+                let (mut sum, mut all) = (0.0, 0.0);
+                for (at, is) in pixels().filter(|(_, is)| **is != BLACK) {
+                    let ink = f64::from(255 - is[1]);
+                    sum += ink * at[side] as f64;
+                    all += ink;
+                }
+                assert!(all > 0.0, "{scale:?}: there is a mark");
+                let off = sum / all - (first + last) as f64 / 2.0;
+                assert!(off.abs() < 0.1, "{scale:?}, {margin}, side {side}: {off}");
+            }
+        }
+    }
+}
+
 /// The mark of a day is as thick in each row of days, and so is the line under large text.
 // Mutation checks: draw either as any other rectangle.
 #[test]
