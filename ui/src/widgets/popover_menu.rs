@@ -389,7 +389,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
                     return Vec::new();
                 }
                 let count = self.items.len();
-                match u32::from(key.keysym) {
+                match key.plain_keysym() {
                     keysyms::KEY_Down | keysyms::KEY_Up if count == 0 => {}
                     keysyms::KEY_Down => {
                         self.go_to(Some(self.cursor.map_or(0, |c| (c + 1).min(count - 1))));

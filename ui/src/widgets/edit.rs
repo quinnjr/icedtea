@@ -996,6 +996,10 @@ impl TextEditState {
                 if text.chars().all(char::is_control) {
                     return EditOutcome::Ignored;
                 }
+                // It takes the place of what is after the caret, of which there may be nothing.
+                if self.overwrite && self.selection().is_empty() {
+                    self.anchor = Some(self.stepped(TextLayout::next_grapheme));
+                }
                 if self.insert(text, now) {
                     EditOutcome::Changed
                 } else {

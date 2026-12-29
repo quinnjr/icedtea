@@ -2058,6 +2058,131 @@ fn the_caret_goes_by_the_keypad() {
     );
 }
 
+/// Each key of `keys` does something, and the one of the keypad without Num Lock does the same.
+/// `first` comes before, and `then` after if it takes that to see it.
+fn goes_by_the_keypad<Msg: Clone + Debug + 'static>(
+    what: &str,
+    view: impl Fn() -> View<Msg> + Copy + 'static,
+    first: &[Do],
+    keys: &[Do],
+    then: &[Do],
+) {
+    let on_keypad = |sym| match sym {
+        keysyms::KEY_Left => keysyms::KEY_KP_Left,
+        keysyms::KEY_Right => keysyms::KEY_KP_Right,
+        keysyms::KEY_Up => keysyms::KEY_KP_Up,
+        keysyms::KEY_Down => keysyms::KEY_KP_Down,
+        keysyms::KEY_Home => keysyms::KEY_KP_Home,
+        keysyms::KEY_End => keysyms::KEY_KP_End,
+        keysyms::KEY_Prior => keysyms::KEY_KP_Prior,
+        keysyms::KEY_Next => keysyms::KEY_KP_Next,
+        keysyms::KEY_Insert => keysyms::KEY_KP_Insert,
+        other => panic!("{other:#x} is not on the keypad"),
+    };
+    let keypad = keys.iter().map(|key| match *key {
+        Do::Key(sym) => Do::Key(on_keypad(sym)),
+        Do::With(mods, sym) => Do::With(mods, on_keypad(sym)),
+        _ => panic!("no key"),
+    });
+    let keypad: Vec<_> = keypad.collect();
+    let sheet = "label { color: rgb(255, 0, 0); }
+        separator { min-width: 5px; min-height: 5px; background-color: rgb(255, 0, 0); }";
+    let run = |keys: &[Do]| {
+        let all = [&[TAB], first, keys, then].concat();
+        let (told, frames) = play(sheet, view, &all);
+        (told, frames, all.len())
+    };
+    let is_same = |a: &(Vec<String>, Frames, usize), b: &(Vec<String>, Frames, usize)| {
+        a.0 == b.0 && changed((&a.1, a.2), (&b.1, b.2)) == 0
+    };
+    let mut before = run(&[]);
+    for n in 1..=keys.len() {
+        let plain = run(&keys[..n]);
+        assert!(!is_same(&plain, &before), "{what}: key {n} does nothing");
+        let got = run(&keypad[..n]);
+        assert!(
+            is_same(&got, &plain),
+            "{what}: {:?}, not {:?}",
+            got.0,
+            plain.0
+        );
+        before = plain;
+    }
+}
+
+/// In a pop-up a key that nobody has a use for moves the focus.
+// Mutation check: have one of them go by the keysym as it is.
+#[test]
+fn what_has_the_keyboard_goes_by_the_keypad() {
+    const PAGE_UP: Do = Do::Key(keysyms::KEY_Prior);
+    const PAGE_DOWN: Do = Do::Key(keysyms::KEY_Next);
+    let ctrl = |sym| Do::With(Mods::CTRL, sym);
+
+    let spin = || w::spin_button(50.0, 0.0, 100.0).on_value_changed(|value| value);
+    goes_by_the_keypad("spin", spin, &[], &[UP, PAGE_UP, DOWN, PAGE_DOWN], &[]);
+
+    let list = || {
+        let names: Vec<String> = (0..40).map(|i| format!("Mode {i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        w::drop_down(&names).on_selected(|i| i)
+    };
+    let keys = [DOWN, UP, END, HOME, PAGE_DOWN, PAGE_UP];
+    goes_by_the_keypad("list", list, &[SPACE], &keys, &[RETURN]);
+
+    let paned = || -> View<()> {
+        let paned = w::paned(Orientation::Horizontal, w::label("a"), w::label("b"));
+        let paned = w::PanedExt::position(paned, 90);
+        paned.width_request(300).height_request(260)
+    };
+    let keys = [ctrl(keysyms::KEY_Right), LEFT, DOWN, UP, END, HOME];
+    goes_by_the_keypad("paned", paned, &[], &keys, &[]);
+
+    let notebook = || {
+        let pages = ["a", "b", "c"].map(|it| w::notebook_tab(it, w::label(it)));
+        w::notebook(pages).on_page_changed(|page| page)
+    };
+    let (next, prior) = (ctrl(keysyms::KEY_Next), ctrl(keysyms::KEY_Prior));
+    goes_by_the_keypad("notebook", notebook, &[], &[RIGHT, LEFT, next, prior], &[]);
+
+    let items = || w::popover_menu(["a", "b", "c"].map(w::popover_menu_item));
+    let menu = move || items().on_item_activated(|i| i);
+    goes_by_the_keypad("menu", menu, &[], &[DOWN, DOWN, UP], &[RETURN]);
+    let bar = move || {
+        let bar = w::PopoverMenuBarExt::menu(w::popover_menu_bar([]), "One", items());
+        w::PopoverMenuBarExt::menu(bar, "Two", items()).on_item_activated(|i| i)
+    };
+    goes_by_the_keypad("bar", bar, &[], &[DOWN, DOWN, UP, RIGHT, LEFT], &[RETURN]);
+
+    // What is typed takes the place of what is there.
+    let field = || w::entry("abc").on_change(str::to_owned);
+    let x = Do::With(Mods::NUM, u32::from('x'));
+    let insert = Do::Key(keysyms::KEY_Insert);
+    goes_by_the_keypad("field", field, &[], &[HOME, insert], &[x]);
+}
+
+/// What is typed takes the place of what is there after Insert, and no more after another one.
+// Mutation checks: do not; do so with a selection.
+#[test]
+fn insert_has_a_field_be_typed_over() {
+    const INSERT: Do = Do::Key(keysyms::KEY_Insert);
+    let x = Do::With(Mods::NUM, u32::from('x'));
+    let select = Do::With(Mods::SHIFT, keysyms::KEY_Right);
+    let cases: [(&[Do], &str); 5] = [
+        (&[HOME, x], "xäbc"),
+        (&[HOME, INSERT, x, x], "xxc"),
+        (&[HOME, INSERT, INSERT, x], "xäbc"),
+        (&[END, INSERT, x, x], "äbcxx"),
+        (&[HOME, INSERT, select, select, x], "xc"),
+    ];
+    for field in FIELDS {
+        for (keys, expected) in cases {
+            let view = move || field("äbc");
+            let (told, _) = play("", view, &[&[TAB], keys].concat());
+            assert_eq!(told.last().map(String::as_str), Some(expected));
+        }
+    }
+}
+
 /// So it is when the field gets narrower, or its text another by the application.
 // Mutation check: see to it only with a key.
 #[test]

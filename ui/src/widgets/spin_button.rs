@@ -489,7 +489,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             return Vec::new();
         };
         use xkbcommon::xkb::keysyms;
-        let steps = match u32::from(key.keysym) {
+        let steps = match key.plain_keysym() {
             keysyms::KEY_Up if key.pressed => Some((1, false)),
             keysyms::KEY_Down if key.pressed => Some((-1, false)),
             keysyms::KEY_Page_Up if key.pressed => Some((1, true)),

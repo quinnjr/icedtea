@@ -500,7 +500,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
             Event::Key(key) if key.pressed => {
                 use crate::window::keyboard::Mods;
                 use xkbcommon::xkb::keysyms;
-                let sym = u32::from(key.keysym);
+                let sym = key.plain_keysym();
                 let ctrl = key.mods.contains(Mods::CTRL);
                 let alt = key.mods.contains(Mods::ALT);
                 // Without Ctrl only while the tabs have the focus.
