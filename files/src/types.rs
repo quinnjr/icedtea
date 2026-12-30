@@ -288,7 +288,7 @@ pub fn look_at(path: &Path, types: &Types) -> Found {
     Found::File {
         types,
         can_run,
-        leads_to: is_other.then(|| crate::names::shown(name)),
+        leads_to: is_other.then(|| crate::names::short(name)),
     }
 }
 

@@ -132,13 +132,17 @@ pub fn view(state: &State) -> View<Msg> {
 
 /// Above the items, which stay in view: what it asks of is among them.
 fn question(question: &Question, can_agree: bool) -> View<Msg> {
-    let button = |name: &str, id, msg| w::button(name).id(id).valign(Align::Center).on_click(msg);
+    let button = |name, id, msg| {
+        let button = w::button_from(name).class("text-button").id(id);
+        button.valign(Align::Center).on_click(msg)
+    };
     column([
         lines(&question.text, 60),
         row([
             space(),
-            button("Cancel", REFUSE, Msg::Refuse),
-            button(&question.action, "agree", Msg::Agree).sensitive(can_agree),
+            // All that its name takes, so that only the other one gives way.
+            button(w::label("Cancel"), REFUSE, Msg::Refuse).width_request(48),
+            button(text(&question.action), "agree", Msg::Agree).sensitive(can_agree),
         ])
         .spacing(8),
     ])
@@ -757,6 +761,7 @@ mod tests {
     use crate::core::{Effect, update};
     use crate::listing::What;
     use crate::listing::tests::entry;
+    use crate::open::Plan;
     use crate::style::{Look, sheet_in};
     use icedtea_registry_schema::ColorScheme;
     use icedtea_registry_schema::theme::channels;
@@ -808,12 +813,80 @@ mod tests {
             .expect("it lays out")
     }
 
+    /// Open the second item: the number of that.
+    fn look_at_second(m: &mut State) -> u64 {
+        let id = Arc::clone(&m.shown()[1].id);
+        match update(m, Msg::Activated(id)).first() {
+            Some(Effect::LookAt { number, .. }) => *number,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Have the user asked about a file of this name.
+    fn ask(m: &mut State, name: &str, action: &str) {
+        let number = look_at_second(m);
+        let name = crate::names::short(name.as_ref());
+        let question = Question {
+            text: format!(
+                "“{name}” is a program or a script, and Wine may run it. Open it only if you know \
+                 where it is from."
+            ),
+            action: action.to_owned(),
+        };
+        let plan = Plan::Start(Vec::new(), Some(question));
+        update(m, Msg::Planned { number, plan });
+        assert!(m.question().is_some());
+    }
+
+    /// The wait is over.
+    fn agree_soon(m: &mut State) {
+        let effects = update(m, Msg::QuestionPressed);
+        let [Effect::WaitToAgree(number)] = effects[..] else {
+            panic!("{effects:?}");
+        };
+        update(m, Msg::CanAgree(number));
+    }
+
+    /// A long name leaves room for the items, and a program with one leaves "Cancel" its own.
+    // Mutation checks: say all of the name; have both buttons give way.
+    #[test]
+    fn a_question_leaves_room() {
+        let of = |name: &str, action: &str, id: &str| {
+            let mut m = filled(Layout::Icons);
+            update(&mut m, Msg::Size(820, 360));
+            ask(&mut m, name, action);
+            let probe = probe(m, (820, 360), ColorScheme::Light);
+            let mut nodes = probe.root().descendants();
+            let node = nodes.find(|node| node.id().is_some_and(|got| got.as_str() == id));
+            probe
+                .allocation(&node.expect(id))
+                .expect("a place")
+                .border_box
+        };
+        let long = format!("{}.exe", "a".repeat(247));
+        let middle = of(&long, "Open with Wine", MIDDLE);
+        assert!(middle.height >= 90.0, "{middle:?}");
+        let action = format!("Open with {}", "W".repeat(47));
+        let usual = of("a.exe", "Open", REFUSE);
+        let narrow = of("a.exe", &action, REFUSE);
+        assert_eq!((usual.width, usual.height), (narrow.width, narrow.height));
+        let (band, agree) = (
+            of("a.exe", &action, "question"),
+            of("a.exe", &action, "agree"),
+        );
+        assert!(
+            agree.x + agree.width <= band.x + band.width,
+            "{agree:?} in {band:?}"
+        );
+        assert!(narrow.x >= band.x, "{narrow:?} in {band:?}");
+    }
+
     /// Whatever there is to see can be read in both modes.
     // Mutation check: have `.dim` be `text_disabled`.
     #[test]
     fn all_of_it_can_be_read_in_both_modes() {
         type Change = fn(&mut State);
-        let changes: [Change; 6] = [
+        let changes: [Change; 9] = [
             |_| (),
             |m| m.selected = Some(Arc::clone(&m.shown()[0].id)),
             |m| m.selected = Some(Arc::clone(&m.shown()[1].id)),
@@ -824,6 +897,18 @@ mod tests {
             },
             |m| m.reading = Reading::Refused("You are not allowed to.".to_owned()),
             |m| m.reading = Reading::Counting(12_400),
+            |m| ask(m, "setup.exe", "Open with Wine"),
+            |m| {
+                ask(m, "setup.exe", "Open with Wine");
+                agree_soon(m);
+                assert!(m.can_agree());
+            },
+            |m| {
+                let number = look_at_second(m);
+                let plan = Plan::Not("There is no program that opens it.".to_owned());
+                update(m, Msg::Planned { number, plan });
+                assert!(m.notice().is_some());
+            },
         ];
         for scheme in ColorScheme::ALL {
             let look = Look {

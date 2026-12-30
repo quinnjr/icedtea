@@ -15,7 +15,7 @@ use icedtea_registry::Registry;
 use icedtea_ui::view::InboxSender;
 
 use crate::core::Msg;
-use crate::names::shown;
+use crate::names::short;
 use crate::programs::{MimeApps, Program, default_for};
 use crate::single::address_of;
 use crate::types::{Found, Types, look_at};
@@ -66,7 +66,7 @@ pub fn plan(
     let mut groups = Vec::<Group>::new();
     let mut runs = Vec::<Risk>::new();
     for path in paths {
-        let name = shown(path.file_name().unwrap_or(path.as_os_str()));
+        let name = short(path.file_name().unwrap_or(path.as_os_str()));
         let (types, can_run, leads_to) = match look(path) {
             Found::Folder if paths.len() == 1 => return Plan::Folder(path.clone()),
             Found::Folder => continue,
@@ -375,7 +375,7 @@ fn plan_for_user(paths: &[PathBuf], looks: &Looks) -> Plan {
 /// The name of what is at `path`, as the user sees it.
 #[must_use]
 pub fn name_of(path: &Path) -> String {
-    path.file_name().map(shown).unwrap_or_default()
+    path.file_name().map(short).unwrap_or_default()
 }
 
 /// What is said of one that does not answer.
@@ -402,7 +402,8 @@ mod tests {
     /// It asks if what opens a file could run it, by the file and by the program. What the disk
     /// says of who may run it is nothing.
     // Mutation checks: ask for everything with the bit; ask for an editor too; never ask; go by
-    // the kind of file alone; ask of many only if none runs.
+    // the kind of file alone; ask of many only if none runs;
+    // say all of a long name.
     #[test]
     fn it_asks_before_something_could_run() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -458,6 +459,11 @@ mod tests {
         let (_, question) = asks(&["cat.png"]);
         let question = question.expect("one").text;
         assert!(question.starts_with("“cat.png” is") && question.contains("leads to “setup.exe”"));
+        let long = format!("{}.exe", "a".repeat(247));
+        std::fs::write(at(&long), "MZ").expect("written");
+        let (_, question) = asks(&[&long]);
+        let text = question.expect("one").text;
+        assert!(text.contains("a.exe”") && text.len() < 250, "{text}");
         assert_eq!(asks(&["photo.png"; 10]), (1, None));
         let (_, question) = asks(&["photo.png"; 11]);
         assert_eq!(question.expect("one").action, "Open 11 files");

@@ -19,6 +19,23 @@ pub fn shown(name: &OsStr) -> String {
     out
 }
 
+/// [`shown`], for a sentence: a long one is without its middle, as its ending says what it is.
+#[must_use]
+pub fn short(name: &OsStr) -> String {
+    const START: usize = 28;
+    const END: usize = 18;
+    let name = shown(name);
+    let count = name.chars().count();
+    if count <= START + END + 1 {
+        return name;
+    }
+    let start: String = name.chars().take(START).collect();
+    let end: String = name.chars().skip(count - END).collect();
+    // These were part of what is not there any more.
+    let end = end.trim_start_matches(['\u{200c}', '\u{200d}', '\u{fe0e}', '\u{fe0f}']);
+    format!("{start}…{end}")
+}
+
 /// What is shown for `c` between these two.
 fn sign(before: Option<char>, c: char, after: Option<char>) -> char {
     const NO_SIGN: char = '\u{fffd}';
@@ -170,6 +187,21 @@ impl Ord for Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Mutation checks: cut the end; count bytes.
+    #[test]
+    fn a_long_name_keeps_its_ending() {
+        let of = |name: &str| short(OsStr::new(name));
+        assert_eq!(of("a.txt"), "a.txt");
+        let full = "ü".repeat(47);
+        assert_eq!(of(&full), full);
+        let long = of(&format!("{}.tar.gz.exe", "ü".repeat(240)));
+        assert!(
+            long.starts_with("üü") && long.ends_with("ü.tar.gz.exe"),
+            "{long}"
+        );
+        assert_eq!(long.chars().count(), 47);
+    }
 
     // Mutation check: leave out any of the ranges.
     #[test]

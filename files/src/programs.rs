@@ -251,7 +251,7 @@ fn program(entry: &DesktopEntry) -> Option<Program> {
     };
     Some(Program {
         id: entry.id.clone(),
-        name: crate::names::shown(entry.name.as_ref()),
+        name: crate::names::short(entry.name.as_ref()),
         is_editor: has(&["TextEditor", "IDE"]),
         is_runner: has(&["PackageManager"]) || runs(&Exec::parse(&entry.exec)?),
         takes: entry.takes()?,
