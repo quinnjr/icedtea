@@ -51,8 +51,8 @@ fn shown(compositor: &Compositor, scale: f64, widget: &str, painting: &str) -> V
     let probe = (empty.width - 3, empty.height / 2);
     let empty = pixel_at(&empty, probe.0, probe.1).expect("it is on the output");
     let points = probe_points_sized("light", widget, size);
-    let mut gallery = spawn_gallery_painting(&socket, "light", widget, size, painting);
-    let _ = wait_for_gallery(&mut screencopy, probe, empty);
+    let gallery = spawn_gallery_painting(&socket, "light", widget, size, painting);
+    let _ = wait_for_gallery(&gallery, &mut screencopy, probe, empty);
 
     let mut frames = vec![settled(&mut screencopy)];
     for point in points.iter().take(4) {

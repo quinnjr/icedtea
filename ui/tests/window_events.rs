@@ -25,13 +25,13 @@ fn a_toplevel_maps_under_server_side_decorations() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe(
+    let probe = spawn_window_probe(
         &compositor.socket_path().to_string_lossy(),
         "entry",
         theme.path(),
         report.path(),
     );
-    let line = wait_for_report_line(report.path(), "configure ", Duration::from_secs(10))
+    let line = wait_for_report_line(&probe, report.path(), "configure ", Duration::from_secs(10))
         .expect("the probe never reported a configure");
     let fields: Vec<i32> = line
         .split_whitespace()
@@ -40,7 +40,7 @@ fn a_toplevel_maps_under_server_side_decorations() {
         .collect();
     let (configured_w, configured_h) = (fields[0], fields[1]);
 
-    let window = wait_for_probe_window(&compositor, Duration::from_secs(10));
+    let window = wait_for_probe_window(&probe, &compositor, Duration::from_secs(10));
     let window = &window;
     assert_eq!(
         configured_w, window.geometry.width,
@@ -85,13 +85,13 @@ fn a_committed_frame_asks_for_a_callback_and_the_callback_is_dated() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe(
+    let probe = spawn_window_probe(
         &compositor.socket_path().to_string_lossy(),
         "entry",
         theme.path(),
         report.path(),
     );
-    let line = wait_for_report_line(report.path(), "frame ", Duration::from_secs(10))
+    let line = wait_for_report_line(&probe, report.path(), "frame ", Duration::from_secs(10))
         .expect("no frame callback ever reached the client");
     let micros: u128 = line
         .split_whitespace()
@@ -109,15 +109,15 @@ fn a_configure_resize_relayouts_and_repaints() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe(
+    let probe = spawn_window_probe(
         &compositor.socket_path().to_string_lossy(),
         "entry",
         theme.path(),
         report.path(),
     );
-    let first = wait_for_report_line(report.path(), "configure ", Duration::from_secs(10))
+    let first = wait_for_report_line(&probe, report.path(), "configure ", Duration::from_secs(10))
         .expect("a first configure");
-    let id = wait_for_probe_window(&compositor, Duration::from_secs(10)).id;
+    let id = wait_for_probe_window(&probe, &compositor, Duration::from_secs(10)).id;
 
     compositor.send(DbCommand::Maximize(id, true));
     // `wait_for_report_line` matches on prefix alone, and the report is
@@ -131,20 +131,13 @@ fn a_configure_resize_relayouts_and_repaints() {
     // `Maximize` command's real one -- so "any line that differs from
     // `first`" is not enough; wait specifically for the one that carries
     // `MAXIMIZED`, which is the actual event under test.
-    let started = std::time::Instant::now();
-    let maximized = loop {
-        if let Some(line) = support::probe_report(report.path())
-            .into_iter()
-            .find(|line| line.starts_with("configure ") && line.contains("MAXIMIZED"))
-        {
-            break Some(line);
-        }
-        if started.elapsed() > Duration::from_secs(10) {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    .expect("maximizing produced no second configure");
+    let look = || {
+        let mut lines = probe_report(report.path()).into_iter();
+        lines.find(|line| line.starts_with("configure ") && line.contains("MAXIMIZED"))
+    };
+    let maximized = probe
+        .wait_for("a maximized configure", Duration::from_secs(10), look)
+        .expect("maximizing produced no second configure");
     assert_ne!(maximized, first, "the size did not change");
     assert!(
         maximized.contains("MAXIMIZED"),
@@ -156,7 +149,7 @@ fn a_configure_resize_relayouts_and_repaints() {
     );
 
     let mut screencopy = ScreencopyClient::spawn(&compositor.socket_path().to_string_lossy());
-    let window = wait_for_probe_window(&compositor, Duration::from_secs(10));
+    let window = wait_for_probe_window(&probe, &compositor, Duration::from_secs(10));
     // The far corner of the *new* geometry is painted, which it would not be
     // if the buffer had stayed at its original size. The probe's own render
     // loop repaints asynchronously after the configure it just reported, so
@@ -207,18 +200,23 @@ fn a_held_modifier_reaches_the_client_with_the_key_it_modifies() {
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
     let socket = compositor.socket_path().to_string_lossy().to_string();
-    let _probe = spawn_window_probe(&socket, "entry", theme.path(), report.path());
-    wait_for_report_line(report.path(), "configure ", Duration::from_secs(10))
+    let probe = spawn_window_probe(&socket, "entry", theme.path(), report.path());
+    wait_for_report_line(&probe, report.path(), "configure ", Duration::from_secs(10))
         .expect("a first configure");
-    let window = wait_for_probe_window(&compositor, Duration::from_secs(10));
+    let window = wait_for_probe_window(&probe, &compositor, Duration::from_secs(10));
     // Same ordering as `a_virtual_keyboard_types_into_the_entry_and_the_
     // glyphs_appear`: the headless seat advertises its keyboard capability
     // only once a device exists on it, so the probe cannot bind
     // `wl_keyboard` until the virtual keyboard has been created.
     let mut keyboard = VirtualKeyboardClient::spawn(&socket);
     compositor.send(DbCommand::Focus(window.id));
-    wait_for_report_line(report.path(), "keyboard-enter", Duration::from_secs(10))
-        .expect("the probe never got keyboard focus");
+    wait_for_report_line(
+        &probe,
+        report.path(),
+        "keyboard-enter",
+        Duration::from_secs(10),
+    )
+    .expect("the probe never got keyboard focus");
 
     keyboard.key_down(KEY_LEFTSHIFT);
     keyboard.key_press(KEY_H);
@@ -227,7 +225,7 @@ fn a_held_modifier_reaches_the_client_with_the_key_it_modifies() {
 
     // `0x48` is `XK_H`, `0x68` is `XK_h`: the level-1 sym for the press and
     // the level-0 sym a capture would store, in one line.
-    let line = wait_for_report_line(report.path(), "key 0x48 ", Duration::from_secs(10));
+    let line = wait_for_report_line(&probe, report.path(), "key 0x48 ", Duration::from_secs(10));
     assert_eq!(
         line.as_deref(),
         Some("key 0x48 base 0x68 shift true ctrl false alt false logo false"),
@@ -236,7 +234,7 @@ fn a_held_modifier_reaches_the_client_with_the_key_it_modifies() {
         probe_report(report.path())
     );
     assert!(
-        wait_for_report_line(report.path(), "typed H", Duration::from_secs(10)).is_some(),
+        wait_for_report_line(&probe, report.path(), "typed H", Duration::from_secs(10)).is_some(),
         "and it must insert the capital: {:?}",
         probe_report(report.path())
     );
@@ -248,10 +246,10 @@ fn a_virtual_keyboard_types_into_the_entry_and_the_glyphs_appear() {
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
     let socket = compositor.socket_path().to_string_lossy().to_string();
-    let _probe = spawn_window_probe(&socket, "entry", theme.path(), report.path());
-    wait_for_report_line(report.path(), "configure ", Duration::from_secs(10))
+    let probe = spawn_window_probe(&socket, "entry", theme.path(), report.path());
+    wait_for_report_line(&probe, report.path(), "configure ", Duration::from_secs(10))
         .expect("a first configure");
-    let window = wait_for_probe_window(&compositor, Duration::from_secs(10));
+    let window = wait_for_probe_window(&probe, &compositor, Duration::from_secs(10));
     // The headless backend advertises `wl_seat`'s Keyboard capability only
     // once a device exists on the seat -- a virtual keyboard, here -- so the
     // probe cannot bind `wl_keyboard` (and therefore cannot receive `enter`)
@@ -260,13 +258,18 @@ fn a_virtual_keyboard_types_into_the_entry_and_the_glyphs_appear() {
     // which assumed a keyboard was already on the seat.
     let mut keyboard = VirtualKeyboardClient::spawn(&socket);
     compositor.send(DbCommand::Focus(window.id));
-    wait_for_report_line(report.path(), "keyboard-enter", Duration::from_secs(10))
-        .expect("the probe never got keyboard focus");
+    wait_for_report_line(
+        &probe,
+        report.path(),
+        "keyboard-enter",
+        Duration::from_secs(10),
+    )
+    .expect("the probe never got keyboard focus");
 
     keyboard.key_press(KEY_H);
     keyboard.key_press(KEY_I);
     keyboard.pump();
-    let typed = wait_for_report_line(report.path(), "typed hi", Duration::from_secs(10));
+    let typed = wait_for_report_line(&probe, report.path(), "typed hi", Duration::from_secs(10));
     assert!(
         typed.is_some(),
         "the probe did not receive `hi`: {:?}",
@@ -325,16 +328,14 @@ fn a_virtual_keyboard_types_into_the_entry_and_the_glyphs_appear() {
         }
         dark
     };
-    let started = std::time::Instant::now();
-    let mut frame = screencopy.capture();
-    let mut bounds = locate_entry(&frame);
-    let mut dark = bounds.map_or(0, |b| count_dark(&frame, b));
-    while dark <= 8 && started.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(support::CAPTURE_POLL);
-        frame = screencopy.capture();
+    let mut bounds = None;
+    let mut dark = 0;
+    let _ = probe.wait_for("glyphs on screen", Duration::from_secs(10), || {
+        let frame = screencopy.capture();
         bounds = locate_entry(&frame);
         dark = bounds.map_or(0, |b| count_dark(&frame, b));
-    }
+        (dark > 8).then_some(())
+    });
     assert!(
         bounds.is_some(),
         "the entry's own background never appeared on screen: {:?}",
@@ -349,20 +350,25 @@ fn tab_moves_the_focus_ring_and_it_is_only_visible_after_a_key() {
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
     let socket = compositor.socket_path().to_string_lossy().to_string();
-    let _probe = spawn_window_probe(&socket, "entry", theme.path(), report.path());
-    wait_for_report_line(report.path(), "configure ", Duration::from_secs(10))
+    let probe = spawn_window_probe(&socket, "entry", theme.path(), report.path());
+    wait_for_report_line(&probe, report.path(), "configure ", Duration::from_secs(10))
         .expect("a first configure");
-    let window = wait_for_probe_window(&compositor, Duration::from_secs(10));
+    let window = wait_for_probe_window(&probe, &compositor, Duration::from_secs(10));
     // See the ordering note in the sibling test: the seat only advertises
     // Keyboard once a device exists on it.
     let mut keyboard = VirtualKeyboardClient::spawn(&socket);
     compositor.send(DbCommand::Focus(window.id));
-    wait_for_report_line(report.path(), "keyboard-enter", Duration::from_secs(10))
-        .expect("keyboard focus");
+    wait_for_report_line(
+        &probe,
+        report.path(),
+        "keyboard-enter",
+        Duration::from_secs(10),
+    )
+    .expect("keyboard focus");
 
     keyboard.key_press(KEY_TAB);
     keyboard.pump();
-    let moved = wait_for_report_line(report.path(), "focus ", Duration::from_secs(10))
+    let moved = wait_for_report_line(&probe, report.path(), "focus ", Duration::from_secs(10))
         .expect("Tab moved nothing");
     assert!(
         moved.contains("visible=true"),
@@ -387,7 +393,12 @@ fn tab_moves_the_focus_ring_and_it_is_only_visible_after_a_key() {
     // (append-only) report, so a bare `"focus "` prefix would just re-find
     // the first Tab's "focus menubutton" line again -- match the specific
     // line this second Tab must produce instead.
-    let wrapped = wait_for_report_line(report.path(), "focus entry", Duration::from_secs(10));
+    let wrapped = wait_for_report_line(
+        &probe,
+        report.path(),
+        "focus entry",
+        Duration::from_secs(10),
+    );
     assert!(
         wrapped.is_some(),
         "a second Tab should wrap the two-stop ring back onto entry: {:?}",
@@ -397,7 +408,8 @@ fn tab_moves_the_focus_ring_and_it_is_only_visible_after_a_key() {
     // Typing a letter that moves nothing hides the ring again.
     keyboard.key_press(KEY_H);
     keyboard.pump();
-    let after_typing = wait_for_report_line(report.path(), "typed h", Duration::from_secs(10));
+    let after_typing =
+        wait_for_report_line(&probe, report.path(), "typed h", Duration::from_secs(10));
     assert!(after_typing.is_some(), "the letter never arrived");
     let lines = probe_report(report.path());
     let last_focus = lines.iter().rev().find(|l| l.starts_with("focus "));
@@ -419,17 +431,22 @@ fn a_held_key_repeats_through_pump_and_types_more_than_one_glyph() {
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
     let socket = compositor.socket_path().to_string_lossy().to_string();
-    let _probe = spawn_window_probe(&socket, "entry", theme.path(), report.path());
-    wait_for_report_line(report.path(), "configure ", Duration::from_secs(10))
+    let probe = spawn_window_probe(&socket, "entry", theme.path(), report.path());
+    wait_for_report_line(&probe, report.path(), "configure ", Duration::from_secs(10))
         .expect("a first configure");
-    let window = wait_for_probe_window(&compositor, Duration::from_secs(10));
+    let window = wait_for_probe_window(&probe, &compositor, Duration::from_secs(10));
 
     // Keyboard capability must exist on the seat before Focus can deliver
     // `keyboard-enter` (see reconciliation 1 above) -- spawn first.
     let mut keyboard = VirtualKeyboardClient::spawn(&socket);
     compositor.send(DbCommand::Focus(window.id));
-    wait_for_report_line(report.path(), "keyboard-enter", Duration::from_secs(10))
-        .expect("the probe never got keyboard focus");
+    wait_for_report_line(
+        &probe,
+        report.path(),
+        "keyboard-enter",
+        Duration::from_secs(10),
+    )
+    .expect("the probe never got keyboard focus");
 
     // The compositor's virtual keyboard gets `wl_keyboard.repeat_info` of
     // rate 25/delay 600ms (wlr's default, set on every new keyboard device).
@@ -438,25 +455,21 @@ fn a_held_key_repeats_through_pump_and_types_more_than_one_glyph() {
     // the repeat timer.
     //
     // The deadline is the shared `REACT_TIMEOUT` rather than a snug multiple
-    // of 600ms + 1/25s: the loop breaks the moment a second glyph shows up,
+    // of 600ms + 1/25s: the wait ends the moment a second glyph shows up,
     // so a generous ceiling costs a passing run nothing and only stops a
     // loaded machine — where the delay, the pumps and the report write can
     // all slip — from failing a working repeat.
     keyboard.key_down(KEY_H);
-    let deadline = std::time::Instant::now() + support::REACT_TIMEOUT;
     let mut last = String::new();
-    while std::time::Instant::now() < deadline {
+    let _ = probe.wait_for("a repeated glyph", support::REACT_TIMEOUT, || {
         keyboard.pump();
-        std::thread::sleep(Duration::from_millis(50));
         last = probe_report(report.path())
             .into_iter()
             .rev()
             .find_map(|l| l.strip_prefix("typed ").map(str::to_owned))
             .unwrap_or_default();
-        if last.len() > 1 {
-            break;
-        }
-    }
+        (last.len() > 1).then_some(())
+    });
     keyboard.key_up(KEY_H);
     keyboard.pump();
 
@@ -499,10 +512,10 @@ fn a_popup_opened_from_a_menubutton_takes_the_grab_and_is_dismissed_outside_it()
     // `pointers_in_client=0` for exactly this ordering.
     let (output_w, output_h) = compositor.output_size();
     let mut pointer = VirtualPointerClient::spawn(&socket);
-    let _probe = spawn_window_probe(&socket, "menu", theme.path(), report.path());
-    wait_for_report_line(report.path(), "configure ", Duration::from_secs(10))
+    let probe = spawn_window_probe(&socket, "menu", theme.path(), report.path());
+    wait_for_report_line(&probe, report.path(), "configure ", Duration::from_secs(10))
         .expect("a first configure");
-    let window = wait_for_probe_window(&compositor, Duration::from_secs(10));
+    let window = wait_for_probe_window(&probe, &compositor, Duration::from_secs(10));
     compositor.send(DbCommand::Focus(window.id));
 
     // Click on the menubutton: the probe opens its popup with the serial that
@@ -529,7 +542,7 @@ fn a_popup_opened_from_a_menubutton_takes_the_grab_and_is_dismissed_outside_it()
     pointer.frame();
     pointer.pump();
 
-    let opened = wait_for_report_line(report.path(), "popup-", Duration::from_secs(10))
+    let opened = wait_for_report_line(&probe, report.path(), "popup-", Duration::from_secs(10))
         .expect("the probe never reported a popup");
     assert_eq!(
         opened,
@@ -554,7 +567,8 @@ fn a_popup_opened_from_a_menubutton_takes_the_grab_and_is_dismissed_outside_it()
     pointer.frame();
     pointer.pump();
     assert!(
-        wait_for_report_line(report.path(), "popup-done", Duration::from_secs(10)).is_some(),
+        wait_for_report_line(&probe, report.path(), "popup-done", Duration::from_secs(10))
+            .is_some(),
         "the grab did not dismiss the popup: {:?}",
         probe_report(report.path())
     );
@@ -570,7 +584,7 @@ fn probe_points_locate_a_live_windows_widgets() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = support::spawn_window_probe_with(
+    let probe = support::spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "entry",
         theme.path(),
@@ -578,7 +592,7 @@ fn probe_points_locate_a_live_windows_widgets() {
         &["--emit-probe"],
     );
     assert!(
-        wait_for_report_line(report.path(), "probe ", Duration::from_secs(20)).is_some(),
+        wait_for_report_line(&probe, report.path(), "probe ", Duration::from_secs(20)).is_some(),
         "the probe emitted no probe points: {:?}",
         probe_report(report.path())
     );
@@ -613,7 +627,7 @@ fn allocation_by_id_matches_the_probe_point_centre() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = support::spawn_window_probe_with(
+    let probe = support::spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "entry",
         theme.path(),
@@ -621,7 +635,13 @@ fn allocation_by_id_matches_the_probe_point_centre() {
         &["--emit-probe"],
     );
     assert!(
-        wait_for_report_line(report.path(), "alloc entry ", Duration::from_secs(20)).is_some(),
+        wait_for_report_line(
+            &probe,
+            report.path(),
+            "alloc entry ",
+            Duration::from_secs(20)
+        )
+        .is_some(),
         "no allocation line for the entry: {:?}",
         probe_report(report.path())
     );

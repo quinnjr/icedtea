@@ -26,11 +26,12 @@
 
 mod support;
 
+use std::fmt::Debug;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use icedtea_contract::LockScreenState;
+use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, LockScreenState};
 use icedtea_harness::{Compositor, SessionLockClient};
 use icedtea_session::wm_client::{LockScreen, LockState, WmClient, ZbusWmClient};
 
@@ -106,9 +107,44 @@ fn saw(seen: &Arc<Mutex<Vec<bool>>>, expected: bool, timeout: Duration) -> bool 
     }
 }
 
+/// How long the first answer may take, on a host that is too busy to give it sooner.
+const STALL: Duration = Duration::from_secs(10);
+
+/// Do a step, and tell what came of it and how long that took: it is shown if the test fails.
+fn timed<T: Debug>(step: &str, does: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = does();
+    eprintln!("{step}: {result:?} after {:?}", started.elapsed());
+    result
+}
+
+/// Ask the compositor once, with more patience than the production client has: asked again, it
+/// is woken again, which could hide that the first wake-up was lost. The output's first frames
+/// may wake it as well, so what the test asks later is not retried.
+fn first_answer() -> zbus::Result<(bool, u8)> {
+    let bus = zbus::connection::Builder::session();
+    let reply = icedtea_registry::bus::connect(bus, STALL)?.call_method(
+        Some(COMPOSITOR_BUS_NAME),
+        COMPOSITOR_PATH,
+        Some(COMPOSITOR_IFACE),
+        "LockScreen",
+        &(),
+    )?;
+    reply.body().deserialize()
+}
+
+// Mutation checks: give the service another wake handle than that of the loop; pass on its
+// commands two seconds late at first, which must not fail.
 #[test]
 fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
     const TEST: &str = "zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal";
+
+    // `Unreachable` and `None` hide the error, which the client logs.
+    tracing_subscriber::fmt()
+        .with_env_filter("warn,icedtea_session=debug")
+        .with_ansi(false)
+        .with_test_writer()
+        .init();
 
     let Some(bus) = support::spawn() else {
         eprintln!("{} {TEST} — no dbus-daemon", support::SKIP_MARKER);
@@ -144,14 +180,20 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
 
     let wm = ZbusWmClient::new().expect("production client opens the private session bus");
 
+    let first = timed("first answer", first_answer);
+    assert!(!first.expect("the real compositor answers").0);
+
     // Unlocked polarity, through the production client.
     assert_eq!(
-        wm.lock_state(),
+        timed("lock_state", || wm.lock_state()),
         LockState::Unlocked,
         "the real compositor starts unlocked"
     );
-    assert!(!wm.is_locked());
-    assert_eq!(wm.lock_screen(), LockScreen::Unlocked);
+    assert!(!timed("is_locked", || wm.is_locked()));
+    assert_eq!(
+        timed("lock_screen", || wm.lock_screen()),
+        LockScreen::Unlocked
+    );
 
     // Subscribe before the transition. The subscription's async `AddMatch`
     // lands on the same ordered connection; a blocking call on it (plus a
@@ -170,55 +212,63 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
             }),
         )
         .expect("the production client supports subscriptions");
-    let _ = wm.lock_state();
+    let _ = timed("lock_state", || wm.lock_state());
     std::thread::sleep(Duration::from_millis(300));
 
     let mut observed = false;
     for cycle in 0..5 {
-        let count = wm.lock_count().expect("a count");
+        let count = timed("lock_count", || wm.lock_count()).expect("a count");
         assert_eq!(count.locks, cycle);
         assert!(count.compositor.starts_with(':'), "{count:?}");
         // A real client takes the real compositor's session lock.
         let mut locker = SessionLockClient::spawn(&comp.socket);
         locker.lock();
         assert!(
-            locker.wait_locked(),
+            timed("wait_locked", || locker.wait_locked()),
             "the real compositor never reported the lock"
         );
         assert!(
             comp.session_locked(),
             "harness oracle disagrees with the client"
         );
-        if !saw(&seen, true, Duration::from_millis(800)) {
+        let within = Duration::from_millis(800);
+        if !timed("locked signal", || saw(&seen, true, within)) {
             locker.unlock();
             continue;
         }
 
         // Locked polarity, through the production client.
         assert_eq!(
-            wm.lock_state(),
+            timed("lock_state", || wm.lock_state()),
             LockState::Locked,
             "IsLocked must follow the real lock"
         );
-        assert!(wm.is_locked());
-        assert_eq!(wm.lock_screen(), LockScreen::Locked(LockScreenState::Shown));
+        assert!(timed("is_locked", || wm.is_locked()));
+        assert_eq!(
+            timed("lock_screen", || wm.lock_screen()),
+            LockScreen::Locked(LockScreenState::Shown)
+        );
 
         // Clear first so the release assertion can only see this cycle's
         // `SessionLockChanged(false)`.
         seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
         locker.unlock();
+        let within = Duration::from_secs(2);
         assert!(
-            saw(&seen, false, Duration::from_secs(2)),
+            timed("unlocked signal", || saw(&seen, false, within)),
             "no real SessionLockChanged(false) reached the client callback; saw {:?}",
             seen.lock().unwrap_or_else(|e| e.into_inner())
         );
         assert_eq!(
-            wm.lock_state(),
+            timed("lock_state", || wm.lock_state()),
             LockState::Unlocked,
             "IsLocked must follow the real unlock"
         );
-        assert!(!wm.is_locked());
-        assert_eq!(wm.lock_count().map(|count| count.locks), Some(cycle + 1));
+        assert!(!timed("is_locked", || wm.is_locked()));
+        assert_eq!(
+            timed("lock_count", || wm.lock_count()).map(|count| count.locks),
+            Some(cycle + 1)
+        );
 
         observed = true;
         break;
