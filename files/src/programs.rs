@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use icedtea_desktop_entry::exec::{Exec, Takes};
+use icedtea_desktop_entry::exec::{Exec, INTERPRETERS, Takes};
 use icedtea_desktop_entry::{self as entry, DesktopEntry, SHOW_IN_ENV};
 use icedtea_registry::{Registry, Value, mime_handlers_path, mime_removed_path};
 
-/// Programs that run what they open, or install it.
+/// Programs that run what they open, or install it, besides [`INTERPRETERS`].
 const RUNNERS: &[&str] = &[
     "wine",
     "proton",
@@ -20,34 +20,6 @@ const RUNNERS: &[&str] = &[
     "javaw",
     "javaws",
     "jexec",
-    "sh",
-    "bash",
-    "dash",
-    "zsh",
-    "fish",
-    "ksh",
-    "mksh",
-    "csh",
-    "tcsh",
-    "busybox",
-    "python",
-    "pythonw",
-    "pypy",
-    "perl",
-    "ruby",
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "php",
-    "lua",
-    "luajit",
-    "tclsh",
-    "wish",
-    "gjs",
-    "guile",
-    "powershell",
-    "pwsh",
     "pacman",
     "pamac",
     "octopi",
@@ -248,35 +220,16 @@ fn program(entry: &DesktopEntry) -> Option<Program> {
     })
 }
 
-/// Whether one of the words of `exec` is a program that runs what it is given. It need not be the
-/// first: `env WINEPREFIX=… wine start /unix %f`.
+/// Whether one of the programs in `exec` runs what it is given. It need not be the first: `env
+/// WINEPREFIX=… wine start /unix %f`.
 fn runs(exec: &Exec) -> bool {
-    let words: Vec<_> = exec.words().map(|word| word.to_lowercase()).collect();
-    let is_flatpak = words.iter().any(|word| base(word) == "flatpak");
-    if is_flatpak && !words.iter().any(|word| word == "run") {
+    let names = exec.names();
+    let is_there = |name: &str| names.iter().any(|known| known == name);
+    if is_there("flatpak") && !is_there("run") {
         return true;
     }
-    words.iter().any(|word| {
-        // `--command=sh` too, and of an app of Flatpak what is after the last dot.
-        let word = word.rsplit_once('=').map_or(&**word, |(_, value)| value);
-        let base = base(word);
-        let last = base.rsplit('.').next().unwrap_or_default();
-        [base, last].into_iter().any(is_runner)
-    })
-}
-
-fn base(word: &str) -> &str {
-    word.rsplit(['/', '\\']).next().unwrap_or_default()
-}
-
-/// Is that one of them, as `python3.14` and `wine-stable`?
-fn is_runner(name: &str) -> bool {
-    let first = name.split('-').next().unwrap_or_default();
-    [name, first].into_iter().any(|name| {
-        let name = name.strip_suffix(".exe").unwrap_or(name);
-        let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        RUNNERS.contains(&name)
-    })
+    let mut known = RUNNERS.iter().chain(INTERPRETERS);
+    known.any(|name| is_there(name))
 }
 
 #[cfg(test)]
@@ -415,6 +368,8 @@ mod tests {
             "/usr/lib/jvm/java-21/bin/java -jar %f",
             "python3.14 %f",
             "sh -c 'exec \"$1\"' _ %f",
+            "env -S \"sh -c\" %f",
+            "tool --with 'wine start' %f",
             "flatpak run --command=bash org.x.App %f",
             "flatpak run org.winehq.Wine %f",
             "flatpak run com.usebottles.bottles %u",
@@ -429,6 +384,7 @@ mod tests {
             "flatpak run --branch=stable org.gimp.GIMP @@u %U @@",
             "/usr/bin/code --new-window %F",
             "eog %U",
+            "/opt/idea/bin/idea.sh %f",
             "shotwell %U",
         ] {
             assert!(!of(other), "{other}");

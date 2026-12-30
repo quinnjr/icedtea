@@ -72,15 +72,125 @@ impl Word {
     }
 }
 
-/// Whether an interpreter runs what comes after this: `-c`, `-e`, one of those with others before
-/// it as in `bash -lc`, or a long one. Longer words with one dash are options by name, as `-file`.
-fn is_script(option: &str) -> bool {
+/// Programs that run a text that they are given, as one of their words or as a file.
+pub const INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "ksh",
+    "mksh",
+    "csh",
+    "tcsh",
+    "busybox",
+    "python",
+    "pythonw",
+    "pypy",
+    "perl",
+    "ruby",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "php",
+    "lua",
+    "luajit",
+    "tclsh",
+    "wish",
+    "gjs",
+    "guile",
+    "powershell",
+    "pwsh",
+    "rscript",
+    "julia",
+    "groovy",
+    "scala",
+];
+
+/// Programs that make one command of all their words, for a shell here or on another computer.
+const JOINERS: &[&str] = &[
+    "watch", "ssh", "autossh", "mosh", "rsh", "tmux", "su", "runuser", "parallel",
+];
+
+/// Programs that run the one that comes after them.
+const WRAPPERS: &[&str] = &[
+    "env",
+    "nice",
+    "ionice",
+    "chrt",
+    "nohup",
+    "setsid",
+    "stdbuf",
+    "timeout",
+    "time",
+    "sudo",
+    "doas",
+    "pkexec",
+    "exec",
+    "command",
+    "systemd-run",
+    "systemd-inhibit",
+    "dbus-launch",
+    "dbus-run-session",
+    "firejail",
+    "gamemoderun",
+    "mangohud",
+    "prime-run",
+    "flatpak-spawn",
+    "app2unit",
+    "uwsm-app",
+];
+
+/// Whether an interpreter may run what comes after this option: `-c`, `-e`, one of those with
+/// others before it as in `bash -euxc`, or a long one. Some letters are that for interpreters only.
+fn is_script(option: &str, interprets: bool) -> bool {
     let option = option.strip_suffix('=').unwrap_or(option);
+    if matches!(option, "--command" | "--eval" | "--execute" | "--cmd") {
+        return true;
+    }
+    if interprets && matches!(option, "--run" | "--print") {
+        return true;
+    }
     let letters = option.strip_prefix('-').unwrap_or_default();
-    matches!(option, "--command" | "--eval")
-        || (letters.len() <= 3
-            && letters.bytes().all(|byte| byte.is_ascii_alphabetic())
-            && letters.ends_with(['c', 'e', 'E']))
+    if !letters.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
+    // Longer words with one dash are options by name, as `-file`.
+    let is_short = letters.len() <= 3;
+    letters.ends_with('c')
+        || (is_short && letters.ends_with(['e', 'E']))
+        || (is_short && interprets && letters.ends_with(['r', 'p', 'R', 'B']))
+}
+
+/// The names by which a program in `word` can be known, in small letters: that of its file, without
+/// a version, what is before a dash in it, and of an app of Flatpak what is after the last dot. A
+/// word can be a whole command line, and an option can have a program after a `=`.
+fn names_in(word: &str) -> Vec<String> {
+    let word = word.to_lowercase();
+    let mut names = Vec::new();
+    let is_between = |c: char| c.is_whitespace() || ";|&()<>`$\"'{}".contains(c);
+    for part in word.split(is_between).filter(|part| !part.is_empty()) {
+        let part = part.rsplit_once('=').map_or(part, |(_, value)| value);
+        let base = part.rsplit(['/', '\\']).next().unwrap_or_default();
+        let app = base
+            .rsplit_once('.')
+            .filter(|(before, _)| before.contains('.'));
+        let app = app.map_or(base, |(_, last)| last);
+        let first = base.split('-').next().unwrap_or_default();
+        for name in [base, app, first] {
+            let name = name.strip_suffix(".exe").unwrap_or(name);
+            let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            if !name.is_empty() && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn has(names: &[String], list: &[&str]) -> bool {
+    names.iter().any(|name| list.contains(&&**name))
 }
 
 impl Exec {
@@ -131,31 +241,71 @@ impl Exec {
 
     /// How it takes files. `None` if it takes none, or in a place where a name could be read as
     /// something else: in quotes, which the specification leaves open, as the program, or as what
-    /// an interpreter runs, after `-c`, `-e` and the like. `sh -c '… "$1"' sh %f` has the name in its own
-    /// word, which is safe.
+    /// an interpreter runs, after `-c`, `-e` and the like. Where that is not clear, it is `None` too.
+    ///
+    /// `sh -c '… "$1"' sh %f` has the name in its own word, after the script, which is safe.
     #[must_use]
     pub fn takes(&self) -> Option<Takes> {
+        let words: Vec<_> = self.0.iter().map(Word::text).collect();
+        let names: Vec<_> = words.iter().map(|word| names_in(word)).collect();
+        if names.iter().any(|names| has(names, JOINERS)) || self.splits_a_word(&words, &names) {
+            return None;
+        }
+        let interprets = names.iter().any(|names| has(names, INTERPRETERS));
         let mut found = None;
-        let mut before = String::new();
-        for (at, word) in self.0.iter().enumerate() {
-            let text = word.text();
+        // Whether there was a program that is not there to run another.
+        let mut has_program = false;
+        // Whether the script is still to come. More options may be before it.
+        let mut wants_script = false;
+        for ((word, text), names) in self.0.iter().zip(&words).zip(&names) {
+            let is_option = text.starts_with(['-', '+']);
             for (code, is_quoted) in word.files() {
                 let is_alone = word.0.len() == 1;
                 let is_all = matches!(code, 'F' | 'U');
-                if at == 0
+                if !has_program
                     || is_quoted
                     || found.is_some()
-                    || is_script(&before)
-                    || is_script(&text)
+                    || wants_script
+                    || is_script(text, interprets)
+                    // `vim +%f`
+                    || text == "+"
                     || (is_all && !is_alone)
                 {
                     return None;
                 }
                 found = Some(if is_all { Takes::Many } else { Takes::One });
             }
-            before = text;
+            if is_script(text, interprets) {
+                wants_script = true;
+            } else if !is_option && !text.is_empty() {
+                // `bash -c -o pipefail %f`: what an option of a shell has is one word, and no
+                // script worth its own shell is.
+                wants_script &= interprets && !text.contains(char::is_whitespace);
+                let is_number = text.bytes().all(|byte| byte.is_ascii_digit());
+                has_program |= !has(names, WRAPPERS) && !text.contains('=') && !is_number;
+            }
         }
         found
+    }
+
+    /// `env -S` makes more words of one, by rules of its own.
+    fn splits_a_word(&self, words: &[String], names: &[Vec<String>]) -> bool {
+        let mut words = words.iter().zip(names);
+        words.any(|(_, names)| has(names, &["env"]))
+            && words.any(|(word, _)| {
+                let letters = word.strip_prefix('-').unwrap_or_default();
+                // A long option may be cut short.
+                word.starts_with("--s") || (!letters.starts_with('-') && letters.contains('S'))
+            })
+    }
+
+    /// Every [name](names_in) of a program that is anywhere in it.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .flat_map(|word| names_in(&word.text()))
+            .collect()
     }
 
     /// The command lines that open `files`: one, or one for each. `None` if it does not
@@ -293,6 +443,33 @@ mod tests {
             "perl -E %f",
             "node --eval %f",
             "node --eval=%f",
+            // Tried: each of these ran what the name of a file had in it.
+            "env -S \"sh -c\" %f",
+            "env -S %f",
+            "env -iS %f",
+            "env --split-string=%f",
+            "env --split %f",
+            "bash -c -- %f",
+            "bash -c -x %f",
+            "bash -c +x %f",
+            "bash -c -o pipefail %f",
+            "bash -euxc %f",
+            "php -r %f",
+            "node -p %f",
+            "node --print %f",
+            "vim --cmd %f",
+            "vim +%f",
+            "tmux new %f",
+            "watch %f",
+            "watch -n 2 cat %f",
+            "ssh host view %f",
+            "sh -c 'ssh host \"$1\"' _ %f",
+            "su -c view me %f",
+            // It is the program.
+            "env %f",
+            "env A=1 %f",
+            "nice -n 10 %f",
+            "sudo -- %f",
             "flatpak run --command=sh org.x.App -c %f",
             "",
             "\"\" %f",
@@ -302,6 +479,14 @@ mod tests {
         for taken in [
             "view -file %f",
             "view -c 3 %f",
+            "view -r %f",
+            "view -p %f",
+            "env A=1 view %f",
+            "nice -n 10 view %f",
+            "foot -e vim %f",
+            "sh -c 'exec view \"$1\"' _ %f",
+            "bash -euc 'exec view \"$1\"' _ %f",
+            "/usr/bin/python3 /usr/bin/view.py %f",
             "flatpak run --command=view org.x.App %f",
         ] {
             assert!(lines(taken, 1).is_some(), "{taken}");
