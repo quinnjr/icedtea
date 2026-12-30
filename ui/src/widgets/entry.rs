@@ -196,6 +196,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         self.dnd.accepts(offered)
     }
 
+    fn caret_place(
+        &self,
+        tree: &crate::layout::LayoutTree,
+        node: &Node,
+    ) -> Option<crate::text_input::CaretPlace> {
+        self.edit.shown_place(tree, node)
+    }
+
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         // The focus ring only walks nodes carrying `FOCUSABLE_CLASS`
         // (mirrors `SearchEntryC::build`); without this no entry is ever a

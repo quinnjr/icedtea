@@ -28,7 +28,8 @@ use crate::css::node::Node;
 use crate::layout::LayoutTree;
 use crate::text::{Ellipsize, FontDatabase, TextLayout, TextStyle, WrapMode, step};
 use crate::text_input::{
-    ContentHint, ContentPurpose, Preedit, Snapshot, apply_delete_surrounding, caret_surface_rect,
+    CaretPlace, ContentHint, ContentPurpose, Preedit, Snapshot, apply_delete_surrounding,
+    caret_surface_rect,
 };
 use crate::view::BuildCx;
 use crate::view::cmd::Cmd;
@@ -675,22 +676,35 @@ impl TextEditState {
         node: &Node,
     ) -> Cmd<Msg> {
         let (hint, purpose) = self.content(hint, purpose);
-        let is_told = self.may_be_told();
-        let (caret, scroll) = if is_told {
-            let block = self.block.unwrap_or(0.0);
-            (self.caret(), self.scroll_for(self.shown_width, block, 0.0))
+        let block = self.block.unwrap_or(0.0);
+        let at = self.place(tree, node, self.scroll_for(self.shown_width, block, 0.0));
+        Cmd::ImeSync(if self.may_be_told() {
+            Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
+        } else {
+            Snapshot::without_text(hint, purpose, at)
+        })
+    }
+
+    /// Where the caret is on the surface with the line moved to the left by `scroll`; of a text
+    /// that nobody is to know the length of, where it begins.
+    fn place(&self, tree: &LayoutTree, node: &Node, scroll: f32) -> CaretPlace {
+        let (caret, scroll) = if self.may_be_told() {
+            (self.caret(), scroll)
         } else {
             (self.layout.caret_rect(0), 0.0)
         };
         let above = tree.allocation(node).map_or(0.0, |at| {
             self.line_rect(at.content_box).y - at.content_box.y
         });
-        let at = caret_surface_rect(tree, node, &caret, (scroll - self.inset, -above));
-        Cmd::ImeSync(if is_told {
-            Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
-        } else {
-            Snapshot::without_text(hint, purpose, at)
-        })
+        caret_surface_rect(tree, node, &caret, (scroll - self.inset, -above))
+    }
+
+    /// The same as it is shown now, once it is: see
+    /// [`Controller::caret_place`](crate::view::Controller::caret_place).
+    #[must_use]
+    pub fn shown_place(&self, tree: &LayoutTree, node: &Node) -> Option<CaretPlace> {
+        tree.allocation(node)?;
+        Some(self.place(tree, node, self.scroll_offset))
     }
 
     /// Push the `ImeSync` for a buffer or caret move while focused. For a text that was shown and is

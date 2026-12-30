@@ -448,6 +448,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         Kind::TextView
     }
 
+    fn caret_place(
+        &self,
+        tree: &crate::layout::LayoutTree,
+        node: &Node,
+    ) -> Option<crate::text_input::CaretPlace> {
+        tree.allocation(node)?;
+        let caret = self.layout.caret_rect(self.cursor);
+        Some(caret_surface_rect(tree, node, &caret, self.scroll))
+    }
+
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         node.add_class("view");
         // The focus ring only walks nodes carrying `FOCUSABLE_CLASS`

@@ -251,6 +251,9 @@ impl Said {
     }
 }
 
+/// Where a caret is on its surface: x, y, width and height.
+pub type CaretPlace = (i32, i32, i32, i32);
+
 /// One snapshot of the double-buffered client state, as one `commit` sends.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -336,8 +339,8 @@ impl Snapshot {
 /// `tree.allocation(node)` is absolute (surface space); the `caret` rect the
 /// layout reports is relative to the shaped line's origin, which paints at
 /// the content-box origin minus the scroll offset. Falls back to an empty
-/// rect at the origin when nothing is laid out yet — the next sync after
-/// layout repairs it.
+/// rect at the origin when nothing is laid out yet — `Window::ime_moved`
+/// after the layout repairs it.
 #[must_use]
 pub fn caret_surface_rect(
     tree: &LayoutTree,
@@ -390,6 +393,16 @@ impl PendingState {
         }
         self.last = Some(next.clone());
         Some(next)
+    }
+
+    /// The last commit with the caret at `place`, if that is elsewhere.
+    #[must_use]
+    pub fn moved(&self, place: CaretPlace) -> Option<Snapshot> {
+        let last = self.last.as_ref()?;
+        (last.cursor_rect != place).then(|| Snapshot {
+            cursor_rect: place,
+            ..last.clone()
+        })
     }
 
     /// Forget the last commit, so the next staged snapshot is always sent.

@@ -313,6 +313,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         Kind::SpinButton
     }
 
+    fn caret_place(
+        &self,
+        tree: &crate::layout::LayoutTree,
+        node: &Node,
+    ) -> Option<crate::text_input::CaretPlace> {
+        self.edit.shown_place(tree, node)
+    }
+
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let orientation =
             Orientation::from_prop(props.get(PropName::Orientation), Orientation::Horizontal);

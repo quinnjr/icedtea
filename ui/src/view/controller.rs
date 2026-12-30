@@ -336,6 +336,16 @@ pub trait Controller<Msg>: std::any::Any {
         false
     }
 
+    /// Where the caret is on the surface, as it is shown now: an input method is told of it when it
+    /// has moved without a key, as with the layout. `None` if there is no text to write in.
+    fn caret_place(
+        &self,
+        _tree: &crate::layout::LayoutTree,
+        _node: &Node,
+    ) -> Option<crate::text_input::CaretPlace> {
+        None
+    }
+
     /// Whether the pointer, as it comes, moves and goes with no button held, can have this widget
     /// show what its nodes do not say: in what it paints, or in how large it is. If not, a
     /// movement that leaves the nodes as they are costs no frame.

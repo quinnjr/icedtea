@@ -2163,6 +2163,14 @@ impl Window {
         text_input.commit();
     }
 
+    /// Tell a live IME session that the caret is at `place` now, as when the field was laid out
+    /// for the first time or has moved. A no-op if it was told so before, or of nothing yet.
+    pub fn ime_moved(&mut self, place: crate::text_input::CaretPlace) {
+        if let Some(snapshot) = self.state.ime_pending.moved(place) {
+            self.ime_sync(snapshot);
+        }
+    }
+
     /// End the IME session for the formerly focused field: `disable`,
     /// committed as one unit. A no-op outside a session.
     pub fn ime_disable(&mut self) {
