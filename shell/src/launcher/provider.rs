@@ -396,14 +396,7 @@ fn confined_to_home(dir: &Path, home: &Path) -> Option<PathBuf> {
     (canonical.is_dir() && canonical.starts_with(home)).then_some(canonical)
 }
 
-/// The start of the file at `path`, as anybody may have written it.
-pub(super) fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_file(path)?.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// The end of it.
+/// The end of the file at `path`, as anybody may have written it.
 fn read_end(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut file = open_file(path)?;
     let start = file.metadata()?.len().saturating_sub(limit);

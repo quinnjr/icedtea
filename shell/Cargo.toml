@@ -10,6 +10,7 @@ icedtea-bus = { path = "../bus" }
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 icedtea-contract = { path = "../contract" }
+icedtea-desktop-entry = { path = "../desktop-entry" }
 icedtea-ui = { path = "../ui" }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

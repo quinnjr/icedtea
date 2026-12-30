@@ -19,6 +19,8 @@
 //! Only the `[Desktop Entry]` group is read, and of a key that is there twice
 //! the first. An entry without a `Type` is taken for an application.
 
+pub mod user_dirs;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{File, Metadata};

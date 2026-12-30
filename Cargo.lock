@@ -1742,6 +1742,7 @@ dependencies = [
  "icedtea-clipboard",
  "icedtea-compositor",
  "icedtea-contract",
+ "icedtea-desktop-entry",
  "icedtea-harness",
  "icedtea-icons",
  "icedtea-notifications",
