@@ -1,14 +1,14 @@
 #!/bin/sh
-# session-env start|stop: what programs without GTK need for the common look, in
-# the environment of the user manager for as long as the session runs. Every
-# program of the session gets it from there, and nothing of it is left to
-# another desktop.
+# session-env start|stop: what programs without GTK need for the common look, and
+# where our defaults are, in the environment of the user manager for as long as
+# the session runs. Every program of the session gets it from there, and nothing
+# of it is left to another desktop.
 #
 # This is a service of the manager, so it starts out with the environment that
 # is there already, with the user's environment.d.
 set -eu
 
-ours=/usr/share/icedtea/xdg
+ours=/usr/share/icedtea
 # What to do at the end: a name that was not set, or a name, "=" and what it was.
 undo=${RUNTIME_DIRECTORY:?}/undo
 
@@ -21,8 +21,27 @@ offer() {
 }
 
 # What the manager has for it now, if anything.
-config_dirs() {
-  systemctl --user show-environment | grep '^XDG_CONFIG_DIRS=' || :
+has() {
+  systemctl --user show-environment | grep "^$1=" || :
+}
+
+# Put the directory $2 before those of the list $1, which are $3 if it is not set.
+put_first() {
+  dirs=$(printenv "$1") || :
+  case ":$dirs:" in
+    *":$2:"*) return ;;
+  esac
+  # A value from environment.d shows again once ours is gone, with what the
+  # user has changed there since. Only one that was set in the manager itself,
+  # which taking it away shows, has to be put back.
+  before=$(has "$1")
+  systemctl --user unset-environment "$1"
+  if [ "$(has "$1")" = "$before" ]; then
+    echo "$1" >>"$undo"
+  else
+    echo "$1=$dirs" >>"$undo"
+  fi
+  systemctl --user set-environment "$1=$2:${dirs:-$3}"
 }
 
 case "${1:-}" in
@@ -31,24 +50,11 @@ case "${1:-}" in
     # Qt 5 and 6 take colours, fonts, icons and file dialogs from GTK 3. Qt 6
     # also follows light and dark while a program runs.
     offer QT_QPA_PLATFORMTHEME gtk3
-    # Defaults of ours before those of the system. The user's ~/.config comes
-    # before both.
-    case ":${XDG_CONFIG_DIRS:-}:" in
-      *":$ours:"*) ;;
-      *)
-        # A value from environment.d shows again once ours is gone, with what the
-        # user has changed there since. Only one that was set in the manager
-        # itself, which taking it away shows, has to be put back.
-        before=$(config_dirs)
-        systemctl --user unset-environment XDG_CONFIG_DIRS
-        if [ "$(config_dirs)" = "$before" ]; then
-          echo XDG_CONFIG_DIRS >>"$undo"
-        else
-          echo "XDG_CONFIG_DIRS=${XDG_CONFIG_DIRS:-}" >>"$undo"
-        fi
-        systemctl --user set-environment "XDG_CONFIG_DIRS=$ours:${XDG_CONFIG_DIRS:-/etc/xdg}"
-        ;;
-    esac
+    # Defaults of ours before those of the system. The user's ~/.config and
+    # ~/.local/share come before both.
+    put_first XDG_CONFIG_DIRS "$ours/xdg" /etc/xdg
+    # What the start menu does not show of the programs that are installed.
+    put_first XDG_DATA_DIRS "$ours/data" /usr/local/share:/usr/share
     ;;
   stop)
     # Nothing was set if the start did not get this far.

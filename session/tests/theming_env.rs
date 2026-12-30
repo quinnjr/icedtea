@@ -1,21 +1,26 @@
 //! What `packaging/theming/session-env` does to the user manager's environment, with a manager
-//! that writes down what it is told, and has no more than the directories of configuration.
+//! that writes down what it is told, and has no more than the lists of directories.
 
 use std::path::Path;
 use std::process::Command;
 
-/// A manager with `$FILE` for the user's environment.d and `$HAND` for what it was told.
+/// A manager with a file for each list of directories: in `$FILE` as the user's environment.d has
+/// it, and in `$HAND` as it was told.
 const SYSTEMCTL: &str = r#"#!/bin/sh
 shift
 case "$*" in
-  show-environment) cat "$HAND" 2>/dev/null || cat "$FILE" 2>/dev/null || : ; exit ;;
-  "set-environment XDG_CONFIG_DIRS="*) echo "${2}" >"$HAND" ;;
-  "unset-environment XDG_CONFIG_DIRS") rm -f "$HAND" ;;
+  show-environment)
+    for name in XDG_CONFIG_DIRS XDG_DATA_DIRS; do
+      cat "$HAND/$name" 2>/dev/null || cat "$FILE/$name" 2>/dev/null || :
+    done
+    exit ;;
+  "set-environment XDG_"*) echo "$2" >"$HAND/${2%%=*}" ;;
+  "unset-environment XDG_"*) rm -f "$HAND/$2" ;;
 esac
 echo "$*" >>"$TOLD"
 "#;
 
-/// Where a user's `XDG_CONFIG_DIRS` comes from.
+/// Where a user's lists of directories come from.
 #[derive(Clone, Copy, PartialEq)]
 enum From {
     EnvironmentD,
@@ -34,9 +39,12 @@ fn session(set: &[(&str, &str)], from: From) -> [Vec<String>; 2] {
     std::fs::set_permissions(&tool, executable).expect("chmod");
     let path = std::env::var("PATH").unwrap_or_default();
     let (file, hand) = (dir.path().join("file"), dir.path().join("hand"));
-    if let Some((name, dirs)) = set.iter().find(|(name, _)| *name == "XDG_CONFIG_DIRS") {
+    for dir in [&file, &hand] {
+        std::fs::create_dir(dir).expect("mkdir");
+    }
+    for (name, dirs) in set.iter().filter(|(name, _)| name.starts_with("XDG_")) {
         let to = if from == From::Hand { &hand } else { &file };
-        std::fs::write(to, format!("{name}={dirs}\n")).expect("write");
+        std::fs::write(to.join(name), format!("{name}={dirs}\n")).expect("write");
     }
     ["start", "stop"].map(|when| {
         let _ = std::fs::remove_file(&told);
@@ -45,6 +53,7 @@ fn session(set: &[(&str, &str)], from: From) -> [Vec<String>; 2] {
             .arg(when)
             .env_remove("QT_QPA_PLATFORMTHEME")
             .env_remove("XDG_CONFIG_DIRS")
+            .env_remove("XDG_DATA_DIRS")
             .envs(set.iter().copied())
             .env("PATH", format!("{}:{path}", dir.path().display()))
             .env("RUNTIME_DIRECTORY", dir.path())
@@ -69,6 +78,8 @@ fn what_nobody_has_set_is_set_for_the_session_alone() {
             "set-environment QT_QPA_PLATFORMTHEME=gtk3",
             "unset-environment XDG_CONFIG_DIRS",
             "set-environment XDG_CONFIG_DIRS=/usr/share/icedtea/xdg:/etc/xdg",
+            "unset-environment XDG_DATA_DIRS",
+            "set-environment XDG_DATA_DIRS=/usr/share/icedtea/data:/usr/local/share:/usr/share",
         ]
     );
     assert_eq!(
@@ -76,6 +87,7 @@ fn what_nobody_has_set_is_set_for_the_session_alone() {
         [
             "unset-environment QT_QPA_PLATFORMTHEME",
             "unset-environment XDG_CONFIG_DIRS",
+            "unset-environment XDG_DATA_DIRS",
         ]
     );
 }
@@ -87,14 +99,24 @@ fn what_the_user_has_set_stays() {
     let set = [
         ("QT_QPA_PLATFORMTHEME", ""),
         ("XDG_CONFIG_DIRS", "/opt/a b:/etc/xdg"),
+        ("XDG_DATA_DIRS", "/flatpak:/usr/share"),
     ];
-    let unset = "unset-environment XDG_CONFIG_DIRS";
-    let dirs = "set-environment XDG_CONFIG_DIRS=/usr/share/icedtea/xdg:/opt/a b:/etc/xdg";
-    let was = "set-environment XDG_CONFIG_DIRS=/opt/a b:/etc/xdg";
+    let unset = [
+        "unset-environment XDG_CONFIG_DIRS",
+        "unset-environment XDG_DATA_DIRS",
+    ];
+    let dirs = [
+        "set-environment XDG_CONFIG_DIRS=/usr/share/icedtea/xdg:/opt/a b:/etc/xdg",
+        "set-environment XDG_DATA_DIRS=/usr/share/icedtea/data:/flatpak:/usr/share",
+    ];
+    let was = [
+        "set-environment XDG_CONFIG_DIRS=/opt/a b:/etc/xdg",
+        "set-environment XDG_DATA_DIRS=/flatpak:/usr/share",
+    ];
     for (from, undone) in [(From::EnvironmentD, unset), (From::Hand, was)] {
         let [start, stop] = session(&set, from);
-        assert_eq!(start, [unset, dirs]);
-        assert_eq!(stop, [undone]);
+        assert_eq!(start, [unset[0], dirs[0], unset[1], dirs[1]]);
+        assert_eq!(stop, undone);
     }
 }
 

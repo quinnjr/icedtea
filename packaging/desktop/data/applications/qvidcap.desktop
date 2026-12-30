@@ -1,0 +1,8 @@
+# Started by other programs, or for testing: not for the start menu of icedtea.
+# A copy in ~/.local/share/applications comes before this one.
+[Desktop Entry]
+Type=Application
+Name=Qt V4L2 video capture utility
+Exec=qvidcap
+Icon=qvidcap
+NoDisplay=true

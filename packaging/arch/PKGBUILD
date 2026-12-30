@@ -295,6 +295,7 @@ package_icedtea-desktop-git() {
   local units="$pkgdir/usr/lib/systemd/user"
   install -Dm644 desktop/icedtea-mimeapps.list -t "$pkgdir/usr/share/applications"
   install -Dm644 desktop/icedtea-xdg-terminals.list -t "$pkgdir/usr/share/xdg-terminal-exec"
+  install -Dm644 desktop/data/applications/*.desktop -t "$pkgdir/usr/share/icedtea/data/applications"
   install -Dm644 desktop/xdg/Thunar/uca.xml -t "$pkgdir/usr/share/icedtea/xdg/Thunar"
   install -Dm644 desktop/xdg/xfce4/xfconf/xfce-perchannel-xml/*.xml \
     -t "$pkgdir/usr/share/icedtea/xdg/xfce4/xfconf/xfce-perchannel-xml"

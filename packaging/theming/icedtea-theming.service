@@ -1,8 +1,8 @@
 [Unit]
 Description=icedtea session: the common look for programs without GTK
 Documentation=https://github.com/quinnjr/icedtea
-# Everything else of the session comes after the compositor.
-Before=icedtea-compositor.service
+# Everything else of the session comes after these.
+Before=icedtea-registryd.service icedtea-compositor.service
 PartOf=icedtea-session.target
 
 [Service]
