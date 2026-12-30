@@ -968,6 +968,52 @@ pub(crate) fn left_press(ev: &Event) -> Option<(f32, f32)> {
     }
 }
 
+/// How soon after a click another one makes it a double click: GTK's `gtk-double-click-time`.
+pub(crate) const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The clicks on the children of a widget.
+#[derive(Debug, Default)]
+pub(crate) struct Clicks {
+    last: Option<(usize, std::time::Duration)>,
+}
+
+impl Clicks {
+    /// Whether a click on the child `at` makes a double click of the one before. The next one is
+    /// a first one again.
+    pub(crate) fn is_double(&mut self, at: usize, now: std::time::Duration) -> bool {
+        let is_soon = |(before, then): (usize, std::time::Duration)| {
+            before == at && now.saturating_sub(then) <= DOUBLE_CLICK
+        };
+        let is_double = self.last.take().is_some_and(is_soon);
+        if !is_double {
+            self.last = Some((at, now));
+        }
+        is_double
+    }
+}
+
+/// The child that a [`PropName::Selected`] of `value` names: none if it is below zero.
+pub(crate) fn place_of(value: &Prop) -> Option<usize> {
+    usize::try_from(prop_i64(value, 0)).ok()
+}
+
+/// Have the child that is asked for look selected, before the widget with its next event has it so.
+pub(crate) fn show_wanted(wanted: Option<Option<usize>>, children: &[Node]) {
+    if let Some(wanted) = wanted {
+        for (at, child) in children.iter().enumerate() {
+            child.set_state(PseudoStates::SELECTED, Some(at) == wanted);
+        }
+    }
+}
+
+/// Select `wanted` alone, or nothing.
+pub(crate) fn choose(selection: &mut types::Selection, wanted: Option<usize>) {
+    selection.clear();
+    if let Some(at) = wanted {
+        selection.select(at);
+    }
+}
+
 /// Whether `ev` went to something in this widget that has a use for it itself.
 /// For the widgets whose keys and presses are all about themselves, unlike a
 /// list's or a dialog's.

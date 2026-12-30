@@ -1306,6 +1306,105 @@ fn up_and_down_go_by_line_in_a_flow_box() {
     assert_eq!(past.as_deref(), Some("7"));
 }
 
+/// A click selects, and a second one soon after it activates. Two that are far apart, or on two of
+/// them, are two clicks, and a third one is no double click again.
+// Mutation checks: count from the first of three; mind only the time, or only the place.
+#[test]
+fn a_double_click_activates_in_a_flow_and_in_a_list() {
+    #[derive(Clone, Debug, PartialEq)]
+    enum Told {
+        Selected(usize),
+        Activated(usize),
+    }
+    use Told::{Activated, Selected};
+    type Of = fn() -> View<Told>;
+    let flow: Of = || {
+        let all = (0..3).map(|_| w::label("").width_request(300).height_request(20));
+        w::flow_box(all)
+    };
+    let list: Of = || {
+        let all =
+            (0..3).map(|_| w::list_box_row(w::label("").width_request(300).height_request(20)));
+        w::list_box(all).prop(PropName::ActivateOnSingleClick, false)
+    };
+    for of in [flow, list] {
+        let told = |clicks: &[(f64, u64)]| {
+            let log: Rc<RefCell<Vec<Told>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            let mut steps = vec![ScriptStep::Advance(Duration::from_millis(10))];
+            for (y, wait) in clicks {
+                steps.push(ScriptStep::Event(InputEvent::PointerEnter {
+                    x: 20.0,
+                    y: *y,
+                    serial: 3,
+                    target: SurfaceTarget::Window,
+                }));
+                steps.extend([true, false].map(|pressed| {
+                    ScriptStep::Event(InputEvent::PointerButton {
+                        button: BTN_LEFT,
+                        pressed,
+                        serial: 4,
+                        time_ms: 0,
+                    })
+                }));
+                steps.push(ScriptStep::Advance(Duration::from_millis(*wait)));
+            }
+            App::new(
+                (),
+                move |(), msg| {
+                    sink.borrow_mut().push(msg);
+                    Cmd::None
+                },
+                move |()| {
+                    let all = of().valign(Align::Start).halign(Align::Fill);
+                    let all = all.on_selected(Selected).on_item_activated(Activated);
+                    w::box_(Orientation::Vertical, [all, w::label("").vexpand(true)])
+                        .vexpand(true)
+                        .halign(Align::Fill)
+                },
+            )
+            .with_sheet(compiled(""))
+            .with_fonts(FontDatabase::probe_only())
+            .run_offscreen(SIZE, Rc::new(ManualClock::new()), steps)
+            .expect("it runs");
+            log.take()
+        };
+        assert_eq!(
+            told(&[(10.0, 100), (10.0, 100)]),
+            [Selected(0), Activated(0)]
+        );
+        assert_eq!(told(&[(10.0, 600), (10.0, 100)]), [Selected(0)]);
+        assert_eq!(
+            told(&[(10.0, 100), (30.0, 100)]),
+            [Selected(0), Selected(1)]
+        );
+        let three = [(30.0, 100), (30.0, 100), (30.0, 100)];
+        assert_eq!(told(&three), [Selected(1), Activated(1)]);
+    }
+}
+
+/// What is selected goes to where the application has it, and away.
+// Mutation checks: do nothing with a flow's `selected`; take none for the first.
+#[test]
+fn an_application_can_move_the_selection_and_take_it_away() {
+    type Of = fn() -> View<usize>;
+    let flow: Of =
+        || w::FlowBoxExt::max_children_per_line(w::flow_box((0..4).map(|_| w::label("a"))), 1);
+    let list: Of = || w::list_box((0..4).map(|_| w::list_box_row(w::label("a"))));
+    for of in [flow, list] {
+        TOLD.set(0);
+        let view = move || {
+            let wanted = [Some(1), Some(2), None][TOLD.get().min(2)];
+            w::StackPagesExt::selected_if_any(of(), wanted).on_selected(|i| i)
+        };
+        // Down is from where the application has put it, and from there on without a selection.
+        assert_eq!(
+            told(view, &[TAB, DOWN, DOWN]).first().map(String::as_str),
+            Some("2")
+        );
+    }
+}
+
 /// Mutation check: do nothing with a subtitle, or leave its box when it goes.
 #[test]
 fn a_header_bar_has_a_subtitle_under_the_title() {

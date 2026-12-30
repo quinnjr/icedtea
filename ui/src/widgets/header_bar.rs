@@ -40,12 +40,9 @@ use crate::layout::{Align, BoxDirection, ChildLayout, Container};
 use crate::view::{BuildCx, Cmd, Controller, Event, EventCx, Kind, Prop, PropName, Props};
 use crate::widgets::window_controls::WindowControlsC;
 use crate::widgets::{
-    Side, Universal, WidgetEnum as _, local_rect, pressed_inside, prop_bool, prop_str, props_of,
-    set_child_layout, set_container,
+    DOUBLE_CLICK, Side, Universal, WidgetEnum as _, local_rect, pressed_inside, prop_bool,
+    prop_str, props_of, set_child_layout, set_container,
 };
-
-/// `gtk-titlebar-double-click`'s default action window.
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// The layout without a [`PropName::Decoration`].
 pub(crate) const DEFAULT_LAYOUT: &str = "icon:minimize,maximize,close";

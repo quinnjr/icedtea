@@ -35,8 +35,8 @@ use crate::view::controller::DndState;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
-    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_i64,
-    prop_u16, set_container,
+    Clicks, Universal, beside, can_focus, choose, focused_child, local_rect, place_of,
+    pressed_inside, prop_bool, prop_u16, set_container, show_wanted,
 };
 use crate::window::focus::FocusCause;
 
@@ -47,11 +47,6 @@ fn mark_activatable(row: &Node) {
     } else {
         row.remove_class("activatable");
     }
-}
-
-/// The row that a [`PropName::Selected`] of `value` names.
-fn index_of(value: &Prop) -> usize {
-    usize::try_from(prop_i64(value, 0)).unwrap_or(0)
 }
 
 /// `GtkListBox`.
@@ -76,9 +71,11 @@ pub struct ListBoxC {
     /// does not also activate; `PointerCancel` clears it when a
     /// drag actually begins.
     pressed_row: Option<usize>,
-    /// The row [`PropName::Selected`] asks for, until that is there: the rows come after the
-    /// properties.
-    wanted: Option<usize>,
+    /// The row [`PropName::Selected`] asks for, or that there be none, until that is there: the
+    /// rows come after the properties.
+    wanted: Option<Option<usize>>,
+    /// To know a double click.
+    clicks: Clicks,
 }
 
 impl ListBoxC {
@@ -102,19 +99,11 @@ impl ListBoxC {
 
     /// Select the row that is asked for, if there is such a one.
     fn select_wanted(&mut self) {
-        if let Some(index) = self.wanted.take_if(|index| *index < self.rows.len()) {
-            self.selection.select(index);
-            self.cursor = Some(index);
+        let count = self.rows.len();
+        if let Some(wanted) = self.wanted.take_if(|at| at.is_none_or(|at| at < count)) {
+            choose(&mut self.selection, wanted);
+            self.cursor = wanted.or(self.cursor);
             self.apply_selection();
-        }
-    }
-
-    /// Have the row that is asked for look selected. It is so with the next event.
-    fn show_wanted(&self, rows: &[Node]) {
-        if let Some(wanted) = self.wanted {
-            for (index, row) in rows.iter().enumerate() {
-                row.set_state(PseudoStates::SELECTED, index == wanted);
-            }
         }
     }
 
@@ -166,7 +155,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             universal: Universal::new(node, Kind::ListBox),
             dnd: DndState::default(),
             pressed_row: None,
-            wanted: props.get(PropName::Selected).map(index_of),
+            clicks: Clicks::default(),
+            wanted: props.get(PropName::Selected).map(place_of),
         }
     }
 
@@ -197,8 +187,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             }
             PropName::ActivateOnSingleClick => self.activate_single = prop_bool(value, true),
             PropName::Selected => {
-                self.wanted = Some(index_of(value));
-                self.show_wanted(&node.children());
+                self.wanted = Some(place_of(value));
+                show_wanted(self.wanted, &node.children());
             }
             other => {
                 self.universal.apply(node, Kind::ListBox, other, value);
@@ -218,7 +208,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             mark_activatable(row);
         }
         let rows = self.node.children();
-        self.show_wanted(&rows[..view_count.min(rows.len())]);
+        show_wanted(self.wanted, &rows[..view_count.min(rows.len())]);
         view_count
     }
 
@@ -266,7 +256,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                     && self.row_at(cx.tree, *local) == Some(index)
                 {
                     cx.handled = true;
-                    if self.activate_single
+                    let is_double = self.clicks.is_double(index, cx.clock.now());
+                    if (self.activate_single || is_double)
                         && activatable(self.rows.get(index))
                         && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, index)
                     {

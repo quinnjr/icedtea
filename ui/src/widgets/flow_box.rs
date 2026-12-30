@@ -24,15 +24,8 @@
 //!   controller resolves each child's rect through the real `&LayoutTree`
 //!   `EventCx::tree` hands `on_event`, via a `Rect::intersects` method this
 //!   task adds, mirroring `ListBoxC::row_at`'s use of `local_rect`.
-//! * `columns_for` has no real width to work from at `set_prop` time (props
-//!   are not layout-aware in this crate), so the `Container::Grid` this
-//!   controller keeps on the node uses `max_per_line` as its fixed column
-//!   count -- taffy auto-flows any additional children into implicit rows,
-//!   so nothing is dropped, but the grid does not *itself* shrink to
-//!   `min_per_line` at narrow widths the way a live GTK flowbox would;
-//!   `columns_for` stays exactly the pure, directly-testable arithmetic the
-//!   part plan specifies (and is what a resize-aware measure pass would
-//!   call once one exists), just not yet plumbed into the live layout.
+//! * How many children are on a line is known only to the layout
+//!   ([`Container::Flow`]), which breaks the lines anew for each width.
 //! * A GTK flowbox press does not have to land on empty space to seed a
 //!   rubberband: a real drag can start *on* a child (dragging it into a
 //!   band that also covers its neighbours), and whether the gesture ends up
@@ -47,12 +40,6 @@
 //!   child selects it" (release with no drag) -- while also handling GTK's
 //!   own drag-that-started-on-a-child case, which the plan's simpler
 //!   press-time branch could not.
-//! * Double-click-to-activate (the plan's "or a double press") needs a
-//!   clock this controller does not keep (`HeaderBarC`'s `last_press:
-//!   Option<Duration>` pattern would need `EventCx` to carry `now`, which it
-//!   does not for this controller); only the `activate_on_single_click`
-//!   half is wired. No task test exercises double-click, so this is called
-//!   out here rather than guessed at.
 //! * `build`'s bare-controller accommodation (see `ListBoxC`'s own doc
 //!   comment for why one exists at all: `build_widget` never attaches real
 //!   application children) adds exactly one placeholder `flowboxchild` --
@@ -67,8 +54,8 @@ use crate::layout::{Container, LayoutTree, Rect};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
-    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_f64,
-    prop_i64, prop_u16, set_container,
+    Clicks, Universal, beside, can_focus, choose, focused_child, local_rect, place_of,
+    pressed_inside, prop_bool, prop_f64, prop_i64, prop_u16, set_container, show_wanted,
 };
 use crate::window::focus::FocusCause;
 
@@ -96,8 +83,6 @@ pub struct FlowBoxC {
     row_spacing: f32,
     /// `GtkFlowBox:column-spacing`.
     column_spacing: f32,
-    /// `GtkFlowBox:homogeneous`.
-    homogeneous: bool,
     /// `GtkFlowBox:activate-on-single-click`.
     activate_single: bool,
     /// `GtkFlowBox:enable-rubberband`; a `false` here still tracks the press
@@ -109,32 +94,15 @@ pub struct FlowBoxC {
     /// The child, if any, the press landed on -- the click-select fallback
     /// `PointerUp` uses when no rubberband was ever created.
     press_hit: Option<usize>,
+    /// To know a double click.
+    clicks: Clicks,
+    /// The child [`PropName::Selected`] asks for, or that there be none, until the children are
+    /// there: they come after the properties.
+    wanted: Option<Option<usize>>,
     universal: Universal,
 }
 
 impl FlowBoxC {
-    /// Children per line, clamped to `[min, max]` and never zero.
-    #[must_use]
-    pub fn columns_for(&self, width: f32, child: f32) -> u32 {
-        let fit = if child > 0.0 && width.is_finite() && child.is_finite() {
-            (width / child).floor().max(1.0) as u32
-        } else {
-            self.min_per_line
-        };
-        fit.clamp(
-            self.min_per_line.max(1),
-            self.max_per_line.max(self.min_per_line.max(1)),
-        )
-    }
-
-    /// Test hook: `columns_for` through a type-erased controller.
-    #[must_use]
-    pub fn columns_of<Msg: 'static>(c: &dyn Controller<Msg>, width: f32, child: f32) -> u32 {
-        let any: &dyn std::any::Any = c;
-        any.downcast_ref::<Self>()
-            .map_or(0, |me| me.columns_for(width, child))
-    }
-
     /// Test hook: whether a rubberband drag is in progress.
     #[must_use]
     pub fn rubberband_visible<Msg: 'static>(c: &dyn Controller<Msg>) -> bool {
@@ -180,10 +148,14 @@ impl FlowBoxC {
         }
     }
 
-    /// How many children a line has.
-    fn columns(&self) -> u16 {
-        let most = self.max_per_line.max(self.min_per_line.max(1));
-        most.clamp(1, 1024) as u16
+    /// Select the child that is asked for, if there is such a one, or none.
+    fn select_wanted(&mut self) {
+        let count = self.children.len();
+        if let Some(wanted) = self.wanted.take_if(|at| at.is_none_or(|at| at < count)) {
+            choose(&mut self.selection, wanted);
+            self.cursor = wanted.or(self.cursor);
+            self.apply_selection();
+        }
     }
 
     /// The sensitive child above or below the cursor's, in the nearest line
@@ -197,27 +169,27 @@ impl FlowBoxC {
         let Some(from) = shown.iter().position(|at| Some(*at) == self.cursor) else {
             return beside(&self.children, None, true);
         };
-        let columns = usize::from(self.columns());
+        // The first line has as many as any.
+        let top = |at: usize| local_rect(tree, &self.node, &nodes[at]).map(|r| r.y);
+        let columns = (1..nodes.len())
+            .find(|&at| top(at) > top(0))
+            .unwrap_or(nodes.len());
         let line: Vec<usize> = (from % columns..nodes.len()).step_by(columns).collect();
         let column: Vec<Node> = line.iter().map(|&at| nodes[at].clone()).collect();
         let at = beside(&column, Some(from / columns), down)?;
         Some(shown[line[at]])
     }
 
-    /// Re-derive the node's `Container::Grid` from `min_per_line`/
-    /// `max_per_line`/spacing/`homogeneous`. See the module doc for why the
-    /// column count here is fixed rather than resize-aware.
-    fn rewrite_grid(&self, node: &Node) {
-        let columns = self.columns();
+    /// Tell the layout how the lines are to be broken.
+    fn rewrite_lines(&self, node: &Node) {
+        let per_line = |count: u32| count.clamp(1, 1024) as u16;
         set_container(
             node,
-            Container::Grid {
-                columns,
-                rows: 1,
+            Container::Flow {
+                least: per_line(self.min_per_line),
+                most: per_line(self.max_per_line),
                 column_spacing: self.column_spacing,
                 row_spacing: self.row_spacing,
-                column_homogeneous: self.homogeneous,
-                row_homogeneous: self.homogeneous,
             },
         );
     }
@@ -267,14 +239,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
             max_per_line,
             row_spacing: prop_f64_default(props, PropName::RowSpacing, 0.0),
             column_spacing: prop_f64_default(props, PropName::ColumnSpacing, 0.0),
-            homogeneous: props.bool(PropName::Homogeneous, false),
             activate_single: props.bool(PropName::ActivateOnSingleClick, false),
             rubberband_enabled: props.bool(PropName::EnableRubberband, false),
             press_origin: None,
             press_hit: None,
+            clicks: Clicks::default(),
+            wanted: props.get(PropName::Selected).map(place_of),
             universal: Universal::new(node, Kind::FlowBox),
         };
-        me.rewrite_grid(node);
+        me.rewrite_lines(node);
         me
     }
 
@@ -291,7 +264,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
             }
             PropName::RowSpacing => self.row_spacing = prop_f64(value, 0.0).max(0.0) as f32,
             PropName::ColumnSpacing => self.column_spacing = prop_f64(value, 0.0).max(0.0) as f32,
-            PropName::Homogeneous => self.homogeneous = prop_bool(value, false),
+            // They are all as wide as the widest.
+            PropName::Homogeneous => {}
+            PropName::Selected => {
+                self.wanted = Some(place_of(value));
+                show_wanted(self.wanted, &node.children());
+            }
             PropName::ActivateOnSingleClick => self.activate_single = prop_bool(value, false),
             PropName::EnableRubberband => self.rubberband_enabled = prop_bool(value, false),
             PropName::SelectionMode => {
@@ -304,12 +282,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 return;
             }
         }
-        self.rewrite_grid(node);
+        self.rewrite_lines(node);
         // The child list is the node's children; a reconcile may have
         // changed it, and re-reading is cheaper than tracking every
         // insertion (`ListBoxC::set_prop`'s own reasoning).
         self.children = node.children();
         self.selection.retain_below(self.children.len());
+    }
+
+    /// Reserves nothing. The reconciler has just attached the children.
+    fn reserved_total(&self, view_count: usize) -> usize {
+        let children = self.node.children();
+        show_wanted(self.wanted, &children[..view_count.min(children.len())]);
+        view_count
     }
 
     fn is_dragging(&self) -> bool {
@@ -324,6 +309,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
             // The children come and go without a word to this controller.
             self.children = self.node.children();
             self.selection.retain_below(self.children.len());
+            self.select_wanted();
         }
         let mut out = Vec::new();
         let mut changed = false;
@@ -370,7 +356,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 {
                     self.cursor = Some(index);
                     changed = self.selection.select(index);
-                    if self.activate_single
+                    let is_double = self.clicks.is_double(index, cx.clock.now());
+                    if (self.activate_single || is_double)
                         && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, index)
                     {
                         out.push(msg);
@@ -522,21 +509,6 @@ mod tests {
             "flowbox\n├── flowboxchild\n│   ╰── <child>\n┊\n╰── [rubberband]\n",
         )
         .expect("flow_box fixture");
-    }
-
-    #[test]
-    fn the_column_count_stays_between_min_and_max_children_per_line() {
-        // Mutation check: ignoring max lets a wide window put every child on
-        // one line, which is the bug that makes an icon grid a single row.
-        let built = build_widget::<()>(Kind::FlowBox, &props());
-        let c = built.controller;
-        assert_eq!(FlowBoxC::columns_of(c.as_ref(), 1000.0, 100.0), 4);
-        assert_eq!(FlowBoxC::columns_of(c.as_ref(), 100.0, 100.0), 2);
-        assert_eq!(
-            FlowBoxC::columns_of(c.as_ref(), 0.0, 0.0),
-            2,
-            "a zero width still gives the minimum"
-        );
     }
 
     /// Build a `Kind::FlowBox` over `count` real `flowboxchild` children, the
