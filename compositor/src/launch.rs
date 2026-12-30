@@ -319,7 +319,7 @@ impl Setting {
         }
         // Not where the files are: some programs run what lies in the folder they are started in.
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let home = home.filter(|home| home.is_absolute());
+        let home = home.filter(|home| home.is_absolute() && home.is_dir());
         let home = home.unwrap_or_else(|| PathBuf::from("/"));
         for line in lines {
             let mut words = line.into_iter();

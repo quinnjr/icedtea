@@ -324,6 +324,30 @@ fn open_with_hands_over_files_as_they_are() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Without the user's folder a program starts all the same.
+// Mutation check: start it there whether it is there or not.
+#[test]
+fn open_with_does_without_a_home() {
+    let dir = tmpdir("open-homeless");
+    // SAFETY: a test has a process of its own, and this one no other thread yet.
+    unsafe {
+        std::env::set_var("HOME", dir.join("gone"));
+    }
+    let out = dir.join("folder");
+    let entry = format!(
+        "[Desktop Entry]\nName=View\nExec=sh -c 'pwd >{0}.new; mv {0}.new {0}' sh %f\n",
+        out.display()
+    );
+    write_entry(&dir, "view", &entry);
+    let mut state = state_with_app_dir(&dir);
+    let until = Expiry::after(OPEN_WITH_LASTS);
+    let opened = open_with(&mut state, "view", &["file:///a"], until);
+    assert_eq!(opened, (OpenOutcome::Started, 1));
+    wait_for(&out);
+    assert_eq!(std::fs::read_to_string(&out).expect("where it is"), "/\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One that takes a file at a time is started once for each, in the terminal if it is for one, and
 /// it is said how far that came. For too many it is not started at all.
 // Mutation checks: start it for the first only; leave the terminal out; have no limit; go on after
