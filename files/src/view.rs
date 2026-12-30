@@ -970,4 +970,31 @@ mod tests {
             }
         }
     }
+
+    /// What has the name of an item that was there before, in a folder that came at once, is another
+    /// one. Else the list would have the keyboard there.
+    // Mutation check: leave the folder out of the key.
+    #[test]
+    fn an_item_of_another_folder_is_another_item() {
+        for layout in [Layout::Icons, Layout::Details] {
+            let keys = |folder: &str| {
+                let mut m = state(folder);
+                let read = m.read();
+                let entries = vec![entry("same", What::Folder, 0, 0)];
+                answer(&mut m, vec![read], entries);
+                m.layout = layout;
+                let mut views = vec![items_of(&m)];
+                let mut keys = Vec::new();
+                while let Some(view) = views.pop() {
+                    let key = view.key.map(|key| format!("{key:?}"));
+                    keys.extend(key.filter(|key| key.contains("item same")));
+                    views.extend(view.children);
+                }
+                keys
+            };
+            let here = keys("/home/me");
+            assert_eq!(here.len(), 1, "{here:?}");
+            assert_ne!(here, keys("/home/me/same"));
+        }
+    }
 }

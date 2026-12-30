@@ -78,7 +78,7 @@ fn it_can_be_looked_around_in() {
 
 /// Return opens what the user has gone to. In a folder that was just opened that is nothing, not
 /// even what has the place and the name of what was opened before; an arrow goes to the first.
-// Mutation checks: have the lists keep the number of the item; leave the folder out of its key.
+// Mutation check: have the lists keep the number of the item.
 #[test]
 fn return_opens_nothing_in_a_folder_one_has_just_come_to() {
     let compositor = Compositor::spawn();
@@ -97,6 +97,10 @@ fn return_opens_nothing_in_a_folder_one_has_just_come_to() {
             });
         };
         files.click(layout, LEFT, 1);
+        if layout == "as_details" {
+            // The items are elsewhere from then on.
+            files.wait_for("heads");
+        }
         files.click("item two", LEFT, 1);
         files.wait_for("open");
         std::thread::sleep(PAUSE);

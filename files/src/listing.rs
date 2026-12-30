@@ -2,7 +2,9 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::ffi::OsStr;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -278,16 +280,7 @@ pub fn read_names(
         if name.starts_with(b".") {
             continue;
         }
-        let file_type = entry.file_type();
-        let file_type = match file_type {
-            // Not every file system says it with the name.
-            FileType::Unknown => {
-                let flags = AtFlags::SYMLINK_NOFOLLOW;
-                let stat = rustix::fs::statat(&folder, entry.file_name(), flags);
-                stat.map_or(file_type, |stat| FileType::from_raw_mode(stat.st_mode))
-            }
-            known => known,
-        };
+        let file_type = type_of(&folder, entry.file_name(), entry.file_type());
         entries.push(Entry {
             id: Arc::from(OsStr::from_bytes(name)),
             what: what(file_type),
@@ -296,6 +289,16 @@ pub fn read_names(
         });
     }
     Ok(Some(Names { entries, is_cut }))
+}
+
+/// What `name` is in `folder`, which `said` so with the name. Not every file system does. No link
+/// is followed for it.
+fn type_of(folder: impl AsFd, name: &CStr, said: FileType) -> FileType {
+    if said != FileType::Unknown {
+        return said;
+    }
+    let stat = rustix::fs::statat(folder, name, AtFlags::SYMLINK_NOFOLLOW);
+    stat.map_or(said, |stat| FileType::from_raw_mode(stat.st_mode))
 }
 
 /// Of which items there is something to be read.
@@ -460,6 +463,12 @@ pub(crate) mod tests {
             .expect("read")
             .expect("wanted")
             .entries;
+        // Also where the disk does not say it with the name.
+        let folder = std::fs::File::open(dir.path()).expect("opened");
+        let of = |name| type_of(&folder, name, FileType::Unknown);
+        assert_eq!(of(c"to-sub"), FileType::Symlink);
+        assert_eq!(of(c"sub"), FileType::Directory);
+        assert_eq!(of(c"gone"), FileType::Unknown);
         // No link is followed for the names, nor for what is near.
         let links = |all: &[Entry]| {
             let links = all.iter().filter(|entry| entry.is_link);
