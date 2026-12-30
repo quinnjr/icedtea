@@ -1,0 +1,28 @@
+[package]
+name = "icedtea-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "icedtea-files"
+path = "src/main.rs"
+
+[dependencies]
+icedtea-bus = { path = "../bus" }
+icedtea-contract = { path = "../contract" }
+icedtea-desktop-entry = { path = "../desktop-entry" }
+icedtea-registry = { path = "../registry" }
+icedtea-registry-schema = { path = "../registry-schema" }
+icedtea-ui = { path = "../ui" }
+jiff.workspace = true
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+xkbcommon.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+icedtea-harness = { path = "../harness" }
+tempfile = "3"

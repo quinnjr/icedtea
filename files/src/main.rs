@@ -1,0 +1,174 @@
+//! `icedtea-files [folder]…`: a window on each folder, or on the user's home.
+//!
+//! Each window has a thread and a loop of its own. This one waits for what others ask, and ends
+//! with the last window.
+
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use icedtea_desktop_entry::user_dirs::UserDirs;
+use icedtea_files::app;
+use icedtea_files::core::{Msg, State};
+use icedtea_files::places::{home_and_config, of_user};
+use icedtea_files::single::{self, Door, Event, Start, folders_from_args};
+use icedtea_files::style::Look;
+use icedtea_registry_schema::loading::{in_background, until_it_works};
+use icedtea_ui::view::{Inbox, InboxSender};
+
+/// How long the first window waits to know what it is to look like.
+const LOOK_WAITS: Duration = Duration::from_secs(3);
+
+/// What all windows have in common.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Inside>>);
+
+#[derive(Default)]
+struct Inside {
+    look: Look,
+    windows: Vec<InboxSender<Msg>>,
+}
+
+impl Shared {
+    fn inside(&self) -> std::sync::MutexGuard<'_, Inside> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_look(&self, look: Look) {
+        icedtea_ui::icons::choose_theme(look.icons.as_deref());
+        let mut inside = self.inside();
+        // Those that are closed are left out from now on.
+        inside
+            .windows
+            .retain(|window| window.send(Msg::Look(look.clone())).is_ok());
+        inside.look = look;
+    }
+
+    /// Have `state` as all windows are, and `window` hear of what changes.
+    fn join(&self, state: &mut State, window: InboxSender<Msg>) {
+        let mut inside = self.inside();
+        state.look = inside.look.clone();
+        inside.windows.push(window);
+    }
+}
+
+fn main() {
+    icedtea_ui::icons::helper::enter();
+    // Pictures are decoded elsewhere, but come as large as they are drawn.
+    let gives_back = icedtea_ui::icons::heap::give_large_back();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    if !gives_back {
+        tracing::warn!("the C library keeps the large pieces of memory that are freed");
+    }
+
+    let (home, config) = home_and_config();
+    let here = std::env::current_dir().unwrap_or_else(|_| home.clone());
+    let folders = folders_from_args(std::env::args_os().skip(1), &here, &home);
+    let (tx, events) = channel();
+    let door = Door::new(tx);
+    let found_by = match single::start(None, &folders, door.clone()) {
+        Start::Windows(found_by) => found_by,
+        Start::HandedOver => return,
+    };
+    let shared = Shared::default();
+    follow_look(&shared);
+    if !door.open(folders) {
+        tracing::error!("too many windows");
+        return;
+    }
+    let places = of_user(&home, &UserDirs::read(&config, &home));
+    for event in events {
+        match event {
+            Event::Open(folder) => {
+                let state = State::new(home.clone(), places.clone(), folder, jiff::Zoned::now());
+                open(state, &shared, &door);
+            }
+            Event::Closed if door.shut() => break,
+            Event::Closed => {}
+        }
+    }
+    // A thread that reads from a disk that is gone does not hold this up.
+    drop(found_by);
+}
+
+/// Have a window on a thread of its own.
+fn open(state: State, shared: &Shared, door: &Door) {
+    let (inbox, tx) = match Inbox::new() {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!(%err, "no window without an inbox");
+            return door.closed();
+        }
+    };
+    /// Also if the thread panics.
+    struct Closes(Door);
+    impl Drop for Closes {
+        fn drop(&mut self) {
+            self.0.closed();
+        }
+    }
+    let closes = Closes(door.clone());
+    let shared = shared.clone();
+    let window = move || {
+        let _closes = closes;
+        let mut state = state;
+        shared.join(&mut state, tx.clone());
+        app::run(state, inbox, tx);
+    };
+    let thread = std::thread::Builder::new().name("files-window".into());
+    if let Err(err) = thread.spawn(window) {
+        tracing::error!(%err, "no thread for a window");
+    }
+}
+
+/// Have the windows look as the user has set it, now and whenever that changes.
+fn follow_look(shared: &Shared) {
+    let registry = match icedtea_registry_schema::connect() {
+        Ok(registry) => registry,
+        Err(err) => {
+            tracing::warn!(%err, "cannot reach the registry; the windows have their usual look");
+            return;
+        }
+    };
+    let from = registry.clone();
+    let loading = in_background(move || until_it_works(|| Look::load(&from)));
+    match loading.recv_timeout(LOOK_WAITS) {
+        Ok(look) => shared.set_look(look),
+        Err(_) => tracing::warn!("what the windows look like has yet to be read"),
+    }
+    let shared = shared.clone();
+    let read_again = {
+        let registry = registry.clone();
+        move || match Look::load(&registry) {
+            Ok(look) => shared.set_look(look),
+            Err(err) => tracing::warn!(%err, "cannot read what the windows look like"),
+        }
+    };
+    let read_again = Arc::new(read_again);
+    let watch = move || {
+        until_it_works(|| {
+            let (tx, changed) = channel();
+            let watching = registry.watch("/org/icedtea".to_string(), move |_, _| {
+                let _ = tx.send(());
+            });
+            // Read on this thread, as the one that tells of it is not to wait for the registry.
+            if watching.is_ok() {
+                read_again();
+                while changed.recv().is_ok() {
+                    while changed.recv_timeout(Duration::from_millis(20)).is_ok() {}
+                    read_again();
+                }
+            }
+            watching
+        })
+    };
+    let thread = std::thread::Builder::new().name("files-look".into());
+    if let Err(err) = thread.spawn(watch) {
+        tracing::warn!(%err, "not told of a look that is changed");
+    }
+}

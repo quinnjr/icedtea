@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=icedtea Files
+GenericName=File Manager
+Comment=Look around in your folders
+Exec=icedtea-files %U
+Icon=org.icedtea.Files
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Keywords=folder;directory;explorer;documents;downloads;pictures;
+StartupNotify=true
+StartupWMClass=org.icedtea.Files

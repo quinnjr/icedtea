@@ -42,6 +42,11 @@ pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
 /// for the page it is on.
 pub const SETTINGS_PATH: &str = "/org/icedtea/Settings";
 
+/// The same for the file manager.
+pub const FILES_APP_ID: &str = "org.icedtea.Files";
+/// Where the file manager has that, with `Open(as)->(b)`: absolute paths, or `file:///` addresses.
+pub const FILES_PATH: &str = "/org/icedtea/Files";
+
 /// A page of the settings app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingsPage {

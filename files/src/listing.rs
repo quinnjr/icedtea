@@ -1,0 +1,429 @@
+//! What is in a folder, and in which order.
+
+use std::cmp::Ordering;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::io::Errno;
+
+use crate::kinds::{self, Kind};
+use crate::names::Key;
+
+/// By which an item is known within its folder, whatever its place there: its name.
+pub type Id = Arc<OsStr>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    /// Or a link to one.
+    Folder,
+    File,
+    /// A pipe, a socket or a device, or a link to one.
+    Special,
+    /// A link to nothing.
+    Broken,
+}
+
+/// What the disk says of an item, in the second pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub bytes: u64,
+    /// When its content was changed, in seconds since 1970.
+    pub changed: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: Id,
+    pub what: What,
+    pub is_link: bool,
+    pub facts: Option<Facts>,
+}
+
+impl Entry {
+    #[must_use]
+    pub fn kind(&self) -> Kind {
+        match self.what {
+            What::Folder => kinds::FOLDER,
+            What::File => kinds::of(&self.id),
+            What::Special => kinds::SPECIAL,
+            What::Broken => kinds::BROKEN,
+        }
+    }
+
+    /// How large it is, which nobody knows of a folder.
+    #[must_use]
+    pub fn bytes(&self) -> Option<u64> {
+        let facts = self.facts.filter(|_| self.what == What::File);
+        facts.map(|facts| facts.bytes)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Name,
+    Changed,
+    Type,
+    Size,
+}
+
+impl By {
+    pub const ALL: [By; 4] = [By::Name, By::Changed, By::Type, By::Size];
+
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            By::Name => "Name",
+            By::Changed => "Changed",
+            By::Type => "Type",
+            By::Size => "Size",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sorting {
+    pub by: By,
+    /// From the last to the first, folders first all the same.
+    pub is_reversed: bool,
+}
+
+impl Default for Sorting {
+    fn default() -> Self {
+        Self::by(By::Name)
+    }
+}
+
+impl Sorting {
+    /// The way one wants it first: the newest and the largest at the top.
+    #[must_use]
+    pub fn by(by: By) -> Self {
+        Self {
+            by,
+            is_reversed: matches!(by, By::Changed | By::Size),
+        }
+    }
+
+    /// What a click on the head of `by` makes of it.
+    #[must_use]
+    pub fn clicked(self, by: By) -> Self {
+        match self.by == by {
+            true => Self {
+                is_reversed: !self.is_reversed,
+                ..self
+            },
+            false => Self::by(by),
+        }
+    }
+}
+
+/// A folder that was read, all of it, in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Folder {
+    entries: Vec<Entry>,
+    /// How many bytes are free where it is.
+    pub free: Option<u64>,
+}
+
+impl Folder {
+    #[must_use]
+    pub fn new(mut entries: Vec<Entry>, sorting: Sorting) -> Self {
+        sort(&mut entries, sorting);
+        Self {
+            entries,
+            free: None,
+        }
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The same in another order.
+    #[must_use]
+    pub fn sorted(&self, sorting: Sorting) -> Self {
+        Self {
+            free: self.free,
+            ..Self::new(self.entries.clone(), sorting)
+        }
+    }
+
+    #[must_use]
+    pub fn place_of(&self, id: &OsStr) -> Option<usize> {
+        self.entries.iter().position(|entry| &*entry.id == id)
+    }
+
+    #[must_use]
+    pub fn get(&self, id: &OsStr) -> Option<&Entry> {
+        self.place_of(id).map(|at| &self.entries[at])
+    }
+}
+
+fn sort(entries: &mut Vec<Entry>, sorting: Sorting) {
+    let taken = std::mem::take(entries);
+    let mut keyed: Vec<(Key, Entry)> = taken
+        .into_iter()
+        .map(|entry| (Key::of(&entry.id), entry))
+        .collect();
+    keyed.sort_unstable_by(|(a_key, a), (b_key, b)| {
+        let is_file = |entry: &Entry| entry.what != What::Folder;
+        let by = match sorting.by {
+            By::Name => Ordering::Equal,
+            By::Changed => {
+                let changed = |entry: &Entry| entry.facts.map(|facts| facts.changed);
+                changed(a).cmp(&changed(b))
+            }
+            By::Type => a.kind().name.cmp(b.kind().name),
+            By::Size => a.bytes().cmp(&b.bytes()),
+        };
+        let name = a_key.cmp(b_key).then_with(|| a.id.cmp(&b.id));
+        // Only what is asked for is turned around, and names among equals are not.
+        let order = match (sorting.by, sorting.is_reversed) {
+            (By::Name, true) => name.reverse(),
+            (_, true) => by.reverse().then(name),
+            (_, false) => by.then(name),
+        };
+        is_file(a).cmp(&is_file(b)).then(order)
+    });
+    entries.extend(keyed.into_iter().map(|(_, entry)| entry));
+}
+
+/// Why there is nothing to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// It is not there, or it is no folder. This is the nearest one above it that is.
+    Gone(PathBuf),
+    /// In words for the user.
+    Refused(String),
+}
+
+/// How often one that reads says how far it is, in items.
+const STEP: usize = 1024;
+
+/// Read the names in the folder at `path`, and what they are. What is hidden is left out.
+/// `go_on` is told how many there are so far, and says whether anybody still wants them: `None`
+/// if not.
+pub fn read_names(
+    path: &Path,
+    mut go_on: impl FnMut(usize) -> bool,
+) -> Result<Option<Vec<Entry>>, Failure> {
+    let failure = |err: Errno| match err {
+        Errno::NOENT | Errno::NOTDIR => Failure::Gone(nearest_above(path)),
+        Errno::ACCESS | Errno::PERM => {
+            Failure::Refused("You are not allowed to look into this folder.".to_owned())
+        }
+        err => Failure::Refused(format!("This folder cannot be read: {}.", in_words(err))),
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let folder = rustix::fs::open(path, flags, Mode::empty()).map_err(failure)?;
+    let mut entries = Vec::new();
+    for entry in Dir::read_from(&folder).map_err(failure)? {
+        let entry = entry.map_err(failure)?;
+        let name = entry.file_name().to_bytes();
+        // Those of the folder itself and the one above it as well.
+        if name.starts_with(b".") {
+            continue;
+        }
+        let what = match entry.file_type() {
+            FileType::Symlink | FileType::Unknown => {
+                rustix::fs::statat(&folder, entry.file_name(), AtFlags::empty())
+                    .map_or(What::Broken, |stat| {
+                        what(FileType::from_raw_mode(stat.st_mode))
+                    })
+            }
+            known => what(known),
+        };
+        entries.push(Entry {
+            id: Arc::from(OsStr::from_bytes(name)),
+            what,
+            is_link: entry.file_type() == FileType::Symlink,
+            facts: None,
+        });
+        if entries.len() % STEP == 0 && !go_on(entries.len()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(entries))
+}
+
+/// Read sizes and dates of `entries`, which are in the folder at `path`. `None` once `go_on` says
+/// no.
+pub fn read_facts(
+    path: &Path,
+    entries: &mut [Entry],
+    mut go_on: impl FnMut() -> bool,
+) -> Option<()> {
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    // Whatever became of it: there are the names.
+    let Ok(folder) = rustix::fs::open(path, flags, Mode::empty()) else {
+        return Some(());
+    };
+    for (at, entry) in entries.iter_mut().enumerate() {
+        if at % STEP == 0 && !go_on() {
+            return None;
+        }
+        let flags = match entry.what {
+            What::Broken => AtFlags::SYMLINK_NOFOLLOW,
+            _ => AtFlags::empty(),
+        };
+        entry.facts = rustix::fs::statat(&folder, &*entry.id, flags)
+            .ok()
+            .map(|stat| Facts {
+                bytes: u64::try_from(stat.st_size).unwrap_or(0),
+                changed: stat.st_mtime,
+            });
+    }
+    Some(())
+}
+
+/// How many bytes the user can still write where `path` is.
+#[must_use]
+pub fn free(path: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    stat.f_bavail.checked_mul(stat.f_frsize)
+}
+
+fn what(file: FileType) -> What {
+    match file {
+        FileType::Directory => What::Folder,
+        FileType::RegularFile => What::File,
+        _ => What::Special,
+    }
+}
+
+/// The nearest folder above `path` that is there.
+fn nearest_above(path: &Path) -> PathBuf {
+    let mut above = path.ancestors().skip(1);
+    above
+        .find(|above| above.is_dir())
+        .unwrap_or(Path::new("/"))
+        .to_path_buf()
+}
+
+/// What the system calls `err`, without its number.
+fn in_words(err: Errno) -> String {
+    let text = std::io::Error::from(err).to_string();
+    let text = text.split(" (os error").next().unwrap_or_default();
+    text.to_lowercase()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn entry(name: &str, what: What, bytes: u64, changed: i64) -> Entry {
+        Entry {
+            id: Arc::from(OsStr::new(name)),
+            what,
+            is_link: false,
+            facts: Some(Facts { bytes, changed }),
+        }
+    }
+
+    fn names(folder: &Folder) -> Vec<&str> {
+        let all = folder.entries().iter();
+        all.map(|entry| entry.id.to_str().expect("text")).collect()
+    }
+
+    // Mutation checks: turn the folders around too, or the names among equals; leave folders
+    // among the files.
+    #[test]
+    fn folders_come_first_in_every_order() {
+        use What::{File, Folder as Dir};
+        let all = vec![
+            entry("b10.txt", File, 5, 30),
+            entry("b9.txt", File, 5, 10),
+            entry("a.png", File, 9, 20),
+            entry("z", Dir, 4096, 40),
+            entry("y", Dir, 1, 50),
+        ];
+        let of = |by, is_reversed| {
+            let folder = Folder::new(all.clone(), Sorting { by, is_reversed });
+            names(&folder).join(" ")
+        };
+        assert_eq!(of(By::Name, false), "y z a.png b9.txt b10.txt");
+        assert_eq!(of(By::Name, true), "z y b10.txt b9.txt a.png");
+        assert_eq!(of(By::Changed, true), "y z b10.txt a.png b9.txt");
+        assert_eq!(of(By::Type, false), "y z a.png b9.txt b10.txt");
+        assert_eq!(of(By::Size, true), "y z a.png b9.txt b10.txt");
+        assert_eq!(of(By::Size, false), "y z b9.txt b10.txt a.png");
+        let first = Sorting::default().clicked(By::Size);
+        assert!(first.is_reversed && !first.clicked(By::Size).is_reversed);
+    }
+
+    /// Links are what they lead to, a name need be no text, and a pipe is not waited for.
+    // Mutation checks: do not follow links; leave out `Broken`; take the names for text.
+    #[test]
+    fn a_folder_is_read_as_it_is() {
+        use rustix::fs::{CWD, mknodat};
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("a directory");
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("sub")).expect("made");
+        std::fs::write(at("file.txt"), "12345").expect("written");
+        std::fs::write(at(".hidden"), "").expect("written");
+        std::fs::write(dir.path().join(OsStr::from_bytes(b"caf\xe9")), "").expect("written");
+        symlink("sub", at("to-sub")).expect("linked");
+        symlink("nowhere", at("to-nothing")).expect("linked");
+        mknodat(CWD, at("pipe"), FileType::Fifo, Mode::RWXU, 0).expect("made");
+        let mut all = read_names(dir.path(), |_| true)
+            .expect("read")
+            .expect("wanted");
+        read_facts(dir.path(), &mut all, || true).expect("wanted");
+        let folder = Folder::new(all, Sorting::default());
+        let all = folder.entries().iter();
+        let all: Vec<_> = all.map(|e| (e.id.as_bytes(), e.what, e.is_link)).collect();
+        assert_eq!(
+            all,
+            [
+                (&b"sub"[..], What::Folder, false),
+                (b"to-sub", What::Folder, true),
+                (b"caf\xe9", What::File, false),
+                (b"file.txt", What::File, false),
+                (b"pipe", What::Special, false),
+                (b"to-nothing", What::Broken, true),
+            ]
+        );
+        assert_eq!(
+            folder.get(OsStr::new("file.txt")).and_then(Entry::bytes),
+            Some(5)
+        );
+        assert_eq!(folder.get(OsStr::new("sub")).and_then(Entry::bytes), None);
+        assert!(free(dir.path()).is_some());
+    }
+
+    // Mutation check: go only one up.
+    #[test]
+    fn one_that_is_gone_leads_to_what_is_left() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let gone = read_names(&dir.path().join("a/b/c"), |_| true);
+        assert_eq!(gone, Err(Failure::Gone(dir.path().to_path_buf())));
+        std::fs::write(dir.path().join("file"), "").expect("written");
+        let file = read_names(&dir.path().join("file"), |_| true);
+        assert_eq!(file, Err(Failure::Gone(dir.path().to_path_buf())));
+    }
+
+    /// One that nobody waits for any more is given up.
+    // Mutation check: ask only at the end.
+    #[test]
+    fn reading_ends_when_it_is_no_longer_wanted() {
+        let dir = tempfile::tempdir().expect("a directory");
+        for at in 0..STEP + 5 {
+            std::fs::write(dir.path().join(at.to_string()), "").expect("written");
+        }
+        let mut told = Vec::new();
+        let read = read_names(dir.path(), |count| {
+            told.push(count);
+            false
+        });
+        assert_eq!((read, told), (Ok(None), vec![STEP]));
+        let mut all = read_names(dir.path(), |_| true)
+            .expect("read")
+            .expect("wanted");
+        assert_eq!(all.len(), STEP + 5);
+        assert_eq!(read_facts(dir.path(), &mut all, || false), None);
+    }
+}

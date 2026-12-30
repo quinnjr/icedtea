@@ -1,0 +1,905 @@
+//! The window of mockup B: a command bar, the way to the folder, the places, the items, and the
+//! details of the one that is selected.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use icedtea_ui::layout::{Align, children_per_line};
+use icedtea_ui::text::{Ellipsize, WrapMode};
+use icedtea_ui::view::builders::{
+    self as w, BoxExt, FlowBoxExt, GridExt, ListBoxExt, ScrolledWindowExt, StackPagesExt,
+};
+use icedtea_ui::view::{Kind, View};
+use icedtea_ui::widgets::image::{ImageExt, image_named};
+use icedtea_ui::widgets::label::LabelExt;
+use icedtea_ui::widgets::picture::picture_sized;
+use icedtea_ui::widgets::popover::PopoverExt;
+use icedtea_ui::widgets::popover_menu::{popover_menu, popover_menu_item};
+use icedtea_ui::widgets::toggle_button::ToggleButtonExt;
+use icedtea_ui::widgets::types::{Orientation, Policy};
+use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+use icedtea_ui::window::pointer::BTN_RIGHT;
+use xkbcommon::xkb::keysyms;
+
+use crate::core::{Choice, Layout, Msg, Reading, State};
+use crate::listing::{By, Entry, Id, What};
+use crate::names::shown;
+use crate::places::{COMPUTER, way_to};
+use crate::words;
+
+/// Sizes of mockup B, in px.
+const SIDEBAR_PX: i32 = 180;
+const PANEL_PX: i32 = 230;
+pub const ROW_PX: i32 = 36;
+pub const TILE: (i32, i32) = (118, 126);
+pub const TILE_GAP: i32 = 6;
+const TILES_PADDING: i32 = 14;
+/// The box of the picture in the details panel.
+pub const PICTURE: (i32, i32) = (194, 150);
+/// How wide the columns after the name are.
+const COLUMNS: [(By, i32); 3] = [(By::Changed, 150), (By::Type, 120), (By::Size, 90)];
+const COLUMNS_GAP: i32 = 12;
+/// How much the names have at least, with what is around a row.
+const NAME_PX: i32 = 136;
+/// A row of the menu, and what is above and below them all.
+const MENU_ROW_PX: u32 = 32;
+const MENU_PADDING_PX: u32 = 10;
+const MENU_PX: u32 = 220;
+
+/// Of the way to a folder that is long, the first and so many of the last are shown.
+const LAST_CRUMBS: usize = 3;
+
+/// The middle of the window, by which the menu is placed.
+pub const MIDDLE: &str = "middle";
+/// The bar with what can be done.
+pub const COMMANDS: &str = "commands";
+/// The items, in either layout.
+pub const ITEMS: &str = "items";
+
+fn row(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
+    w::box_(Orientation::Horizontal, parts).halign(Align::Fill)
+}
+
+/// A row whose parts are at its start: those of a box are in its middle if none expands.
+fn from_start(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
+    row(parts.into_iter().chain([space()]))
+}
+
+/// The same from the top.
+fn from_top(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
+    let rest = w::box_(Orientation::Vertical, []).key("rest").vexpand(true);
+    column(parts.into_iter().chain([rest]))
+}
+
+fn column(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
+    w::box_(Orientation::Vertical, parts).halign(Align::Fill)
+}
+
+/// Takes the room there is.
+fn space() -> View<Msg> {
+    row([]).key("space").hexpand(true)
+}
+
+/// On one line, with an ellipsis where it does not fit.
+fn text(text: &str) -> View<Msg> {
+    w::label(text)
+        .ellipsize(Ellipsize::End)
+        .xalign(0.0)
+        .valign(Align::Center)
+}
+
+/// On as many lines as it takes.
+fn lines(text: &str, most: i32) -> View<Msg> {
+    w::label(text)
+        .wrap_mode(WrapMode::WordChar)
+        .max_width_chars(most)
+        .xalign(0.0)
+        .halign(Align::Fill)
+}
+
+#[must_use]
+pub fn view(state: &State) -> View<Msg> {
+    let mut middle = Vec::new();
+    middle.extend(
+        state
+            .notice
+            .as_deref()
+            .map(|notice| text(notice).id("notice")),
+    );
+    middle.push(items_of(state));
+    middle.push(status(state));
+    let mut parts = vec![
+        sidebar(state),
+        column(middle)
+            .hexpand(true)
+            .vexpand(true)
+            .valign(Align::Fill),
+    ];
+    if state.has_panel() {
+        parts.push(panel(state));
+    }
+    column([
+        commands(state),
+        way(state),
+        row(parts).vexpand(true).valign(Align::Fill),
+    ])
+    .id("window")
+    .vexpand(true)
+    .valign(Align::Fill)
+    .on_key(key)
+}
+
+/// What a key does wherever the focus is. The rest is with what has it.
+fn key(key: &KeyEvent) -> Option<Msg> {
+    let mods = key.mods & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::LOGO);
+    let sym = key.keysym.raw();
+    if mods == Mods::ALT {
+        return match sym {
+            keysyms::KEY_Left => Some(Msg::Back),
+            keysyms::KEY_Right => Some(Msg::Forward),
+            keysyms::KEY_Up => Some(Msg::Up),
+            _ => None,
+        };
+    }
+    if mods == Mods::CTRL {
+        return match key.base.raw() {
+            keysyms::KEY_1 => Some(Msg::Show(Layout::Icons)),
+            keysyms::KEY_2 => Some(Msg::Show(Layout::Details)),
+            keysyms::KEY_3 => Some(Msg::TogglePanel),
+            _ => None,
+        };
+    }
+    match sym {
+        keysyms::KEY_BackSpace if mods.is_empty() => Some(Msg::Back),
+        keysyms::KEY_F5 if mods.is_empty() => Some(Msg::Reload),
+        keysyms::KEY_Escape => Some(Msg::Deselect),
+        _ => None,
+    }
+}
+
+fn icon_button(button: View<Msg>, icon: &str, name: &str) -> View<Msg> {
+    let icon = image_named(icon).pixel_size(17).halign(Align::Center);
+    button
+        .child(icon.valign(Align::Center).hexpand(true))
+        .class("flat")
+        .valign(Align::Center)
+        .tooltip(name)
+        .accessible_name(name)
+}
+
+/// What can be done. Commands join it with the step that has them do something.
+fn commands(state: &State) -> View<Msg> {
+    let toggle = |id, icon, name, is_on, msg: Msg| {
+        icon_button(View::new(Kind::ToggleButton), icon, name)
+            .id(id)
+            .active(is_on)
+            .on_toggle(move |_| msg.clone())
+    };
+    let layout =
+        |id, icon, name, layout| toggle(id, icon, name, state.layout == layout, Msg::Show(layout));
+    row([
+        space(),
+        layout("as_icons", "view-grid-symbolic", "Icons", Layout::Icons),
+        layout(
+            "as_details",
+            "view-list-symbolic",
+            "Details",
+            Layout::Details,
+        ),
+        toggle(
+            "with_panel",
+            "sidebar-show-right-symbolic",
+            "Details panel",
+            state.has_panel(),
+            Msg::TogglePanel,
+        )
+        .sensitive(state.panel_fits()),
+    ])
+    .spacing(2)
+    .id(COMMANDS)
+}
+
+/// Back, Forward, Up, and the folders that lead here.
+fn way(state: &State) -> View<Msg> {
+    let step = |id, icon, name, can, msg| {
+        icon_button(View::new(Kind::Button), icon, name)
+            .id(id)
+            .sensitive(can)
+            .on_click(msg)
+    };
+    let steps = [
+        step(
+            "back",
+            "go-previous-symbolic",
+            "Back",
+            state.can_go_back(),
+            Msg::Back,
+        ),
+        step(
+            "forward",
+            "go-next-symbolic",
+            "Forward",
+            state.can_go_forward(),
+            Msg::Forward,
+        ),
+        step(
+            "up",
+            "go-up-symbolic",
+            "Up",
+            state.folder.parent().is_some(),
+            Msg::Up,
+        ),
+    ];
+    let way = way_to(&state.folder, &state.home);
+    let hidden = 1..way.len().saturating_sub(LAST_CRUMBS).max(1);
+    let mut crumbs = Vec::new();
+    for (at, (name, path)) in way.iter().enumerate() {
+        if hidden.contains(&at) {
+            if at == hidden.start {
+                crumbs.push(text("› …").class("dim").key("hidden"));
+            }
+            continue;
+        }
+        if at > 0 {
+            crumbs.push(text("›").class("dim").key(format!("before {at}")));
+        }
+        let name = text(name).max_width_chars(20);
+        crumbs.push(
+            w::button_from(name)
+                .class("flat")
+                .valign(Align::Center)
+                .key(format!("{at}"))
+                .on_click(Msg::Go(path.clone())),
+        );
+    }
+    let crumbs = w::scrolled_window(from_start(crumbs).valign(Align::Center))
+        .hscrollbar_policy(Policy::External)
+        .vscrollbar_policy(Policy::Never);
+    row([
+        row(steps).halign(Align::Start),
+        crumbs
+            .id("crumbs")
+            .hexpand(true)
+            .halign(Align::Fill)
+            .valign(Align::Center),
+    ])
+    .spacing(8)
+    .id("way")
+}
+
+fn sidebar(state: &State) -> View<Msg> {
+    let heading = |name| text(name).class("heading").halign(Align::Fill);
+    let computer = std::path::Path::new("/");
+    // The nearest of those above the folder is where one is.
+    let all = state.places.iter().map(|place| &*place.path);
+    let above = all
+        .enumerate()
+        .filter(|(_, path)| state.folder.starts_with(path));
+    let here = above
+        .max_by_key(|(_, path)| path.components().count())
+        // At home only in the home itself: it is not where all of its folders are.
+        .filter(|(at, path)| *at > 0 || state.folder == *path)
+        .map(|(at, _)| at);
+    let places = state.places.iter();
+    let places = places.map(|place| place_row(&place.name, place.icon));
+    let paths: Vec<_> = state
+        .places
+        .iter()
+        .map(|place| place.path.clone())
+        .collect();
+    let go = move |at: usize| {
+        paths
+            .get(at)
+            .map_or(Msg::Nothing, |path| Msg::Go(path.clone()))
+    };
+    let is_top = state.folder == computer;
+    let top = computer.to_path_buf();
+    from_top([
+        heading("Places").class("first"),
+        w::list_box(places)
+            .id("places")
+            .halign(Align::Fill)
+            .accessible_name("Places")
+            .selected_if_any(here)
+            .on_item_activated(go),
+        heading("Devices"),
+        w::list_box([place_row(COMPUTER, "drive-harddisk-symbolic")])
+            .id("devices")
+            .halign(Align::Fill)
+            .accessible_name("Devices")
+            .selected_if_any(is_top.then_some(0))
+            .on_item_activated(move |_| Msg::Go(top.clone())),
+    ])
+    .id("sidebar")
+    .width_request(SIDEBAR_PX)
+    .hexpand(false)
+    .halign(Align::Start)
+    .valign(Align::Fill)
+}
+
+fn place_row(name: &str, icon: &str) -> View<Msg> {
+    let icon = image_named(icon).pixel_size(17).valign(Align::Center);
+    let content = row([icon, text(name).max_width_chars(16)]).spacing(11);
+    w::list_box_row(content.halign(Align::Start).valign(Align::Center))
+        .halign(Align::Fill)
+        .accessible_name(name)
+        .key(name)
+}
+
+/// What there is to show, for either layout: so many, by which each is known, and what is said of
+/// it. (The list for any number of items takes just this.)
+struct Items<'a> {
+    length: usize,
+    id: &'a dyn Fn(usize) -> &'a Id,
+    cells: &'a dyn Fn(usize) -> Cells,
+    /// Which are in view. Of any other there is only the place: it takes a hundredth of the time.
+    in_view: [Range<usize>; 2],
+    /// Of the table, and how wide each is.
+    columns: &'a [(By, i32)],
+}
+
+/// What a table has of an item.
+struct Cells {
+    icon: &'static str,
+    name: String,
+    changed: String,
+    kind: &'static str,
+    size: String,
+}
+
+impl Cells {
+    fn of(entry: &Entry, state: &State) -> Self {
+        let kind = entry.kind();
+        let changed = entry
+            .facts
+            .map(|facts| words::date(facts.changed, &state.now));
+        Self {
+            icon: kind.icon,
+            name: shown(&entry.id),
+            changed: changed.unwrap_or_default(),
+            kind: kind.name,
+            size: entry.bytes().map(words::size).unwrap_or_default(),
+        }
+    }
+
+    /// All of it, for who does not see it.
+    fn spoken(&self) -> String {
+        let all = [&*self.name, self.kind, &*self.size, &*self.changed];
+        let all: Vec<_> = all.into_iter().filter(|cell| !cell.is_empty()).collect();
+        all.join(", ")
+    }
+}
+
+/// The id of an item's node.
+fn node_of(id: &Id) -> String {
+    format!("item {}", id.to_string_lossy())
+}
+
+fn items_of(state: &State) -> View<Msg> {
+    let entries = state.shown();
+    let items = Items {
+        length: entries.len(),
+        id: &|at| &entries[at].id,
+        cells: &|at| Cells::of(&entries[at], state),
+        in_view: state.in_view(),
+        columns: &columns_of(state),
+    };
+    let mut parts = Vec::new();
+    if state.layout == Layout::Details {
+        parts.push(heads(state));
+    }
+    let message = match &state.reading {
+        Reading::Counting(0) => None,
+        Reading::Counting(count) => Some(format!("{}…", words::items(*count))),
+        Reading::Waiting => Some("This place does not answer.".to_owned()),
+        Reading::Refused(why) => Some(why.clone()),
+        Reading::Done(folder) if folder.entries().is_empty() => {
+            Some("This folder is empty.".to_owned())
+        }
+        Reading::Done(_) => None,
+    };
+    // The list stays also while there is nothing in it, and keeps the keyboard.
+    let list = list(state.layout, &items, state.selected_place());
+    let message = message.map(|message| {
+        lines(&message, 50)
+            .xalign(0.5)
+            .class("message")
+            .id("message")
+    });
+    let content = column(std::iter::once(list).chain(message)).valign(Align::Start);
+    let (reveal, times) = &state.reveal;
+    let reveal = reveal.as_ref().map(node_of).unwrap_or_default();
+    parts.push(
+        w::scrolled_window(content)
+            .id("scroller")
+            .hscrollbar_policy(Policy::Never)
+            .hexpand(true)
+            .vexpand(true)
+            .halign(Align::Fill)
+            .valign(Align::Fill)
+            .scroll_reset(&format!("{:?} {}", state.layout, state.folder.display()))
+            .scroll_to(&reveal)
+            .scroll_request(*times)
+            .on_scrolled(Msg::Scrolled),
+    );
+    column(parts)
+        .id(MIDDLE)
+        .hexpand(true)
+        .vexpand(true)
+        .valign(Align::Fill)
+        .on_pointer_down_with_button(|x, y, button| match button {
+            BTN_RIGHT => Msg::MenuAsked(x, y),
+            _ => Msg::Nothing,
+        })
+}
+
+/// The items, as `layout` has them.
+fn list(layout: Layout, items: &Items<'_>, selected: Option<usize>) -> View<Msg> {
+    let all = (0..items.length).map(|at| {
+        let id = (items.id)(at);
+        let node = node_of(id);
+        if !items.in_view.iter().any(|range| range.contains(&at)) {
+            let item = match layout {
+                Layout::Icons => place_of_tile(row([])),
+                Layout::Details => {
+                    w::list_box_row(row([]).height_request(ROW_PX - 2).class("cells"))
+                }
+            };
+            return item
+                .id(&node)
+                .key(node.as_str())
+                .accessible_name(&shown(id));
+        }
+        let cells = (items.cells)(at);
+        let spoken = cells.spoken();
+        let item = match layout {
+            Layout::Icons => tile(id, &cells),
+            Layout::Details => {
+                w::list_box_row(table_row(id, &cells, items.columns)).halign(Align::Fill)
+            }
+        };
+        item.id(&node).key(node.as_str()).accessible_name(&spoken)
+    });
+    let list = match layout {
+        Layout::Icons => w::flow_box(all)
+            .max_children_per_line(1000)
+            .column_spacing(TILE_GAP)
+            .row_spacing(TILE_GAP)
+            .class("icons"),
+        Layout::Details => w::list_box(all)
+            .activate_on_single_click(false)
+            .class("details"),
+    };
+    list.id(ITEMS)
+        .key(match layout {
+            Layout::Icons => "icons",
+            Layout::Details => "details",
+        })
+        .accessible_name("Items")
+        .halign(Align::Fill)
+        .hexpand(true)
+        .selected_if_any(selected)
+        .on_selected(Msg::Selected)
+        .on_item_activated(Msg::Activated)
+}
+
+/// How much room there is for the items in a window of this width, in px.
+fn room(width: u32, has_panel: bool) -> i32 {
+    let panel = if has_panel { PANEL_PX } else { 0 };
+    i32::try_from(width)
+        .unwrap_or(i32::MAX)
+        .saturating_sub(SIDEBAR_PX + panel)
+}
+
+/// How many tiles are beside each other in a window of this width.
+#[must_use]
+pub fn tiles_per_line(width: u32, has_panel: bool) -> usize {
+    let room = room(width, has_panel).saturating_sub(2 * TILES_PADDING) as f32;
+    let most = (1, 1000);
+    usize::from(children_per_line(
+        room,
+        TILE.0 as f32,
+        TILE_GAP as f32,
+        most,
+    ))
+}
+
+/// `part` as what a right click on it is for.
+fn grip(part: View<Msg>, id: &Id) -> View<Msg> {
+    let id = Arc::clone(id);
+    part.on_pointer_down_with_button(move |_, _, button| match button {
+        BTN_RIGHT => Msg::PressedOn(Arc::clone(&id)),
+        _ => Msg::Nothing,
+    })
+}
+
+fn tile(id: &Id, cells: &Cells) -> View<Msg> {
+    let icon = image_named(cells.icon).pixel_size(56);
+    let icon = icon.halign(Align::Center).height_request(58);
+    let name = w::label(&cells.name)
+        .wrap_mode(WrapMode::WordChar)
+        .max_width_chars(12)
+        .lines(2)
+        .ellipsize(Ellipsize::End)
+        .xalign(0.5)
+        .halign(Align::Center);
+    let tile = w::box_(Orientation::Vertical, [icon, name]).spacing(8);
+    grip(place_of_tile(tile), id)
+}
+
+/// `content` as large as every tile.
+fn place_of_tile(content: View<Msg>) -> View<Msg> {
+    content
+        .class("tile")
+        .halign(Align::Fill)
+        .width_request(TILE.0 - 12)
+        .height_request(TILE.1 - 20)
+}
+
+/// The columns of the table that there is room for beside the names, the least of use left out
+/// first.
+fn columns_of(state: &State) -> Vec<(By, i32)> {
+    let mut columns = COLUMNS.to_vec();
+    let room = room(state.width, state.has_panel());
+    for least in [By::Type, By::Changed] {
+        let taken: i32 = columns.iter().map(|(_, width)| width + COLUMNS_GAP).sum();
+        if room - taken < NAME_PX {
+            columns.retain(|(by, _)| *by != least);
+        }
+    }
+    columns
+}
+
+/// The cells of a row: its name, and one for each of `columns`.
+fn in_columns(name: View<Msg>, columns: &[(By, i32)], cell: impl Fn(By) -> View<Msg>) -> View<Msg> {
+    let name = name.hexpand(true).valign(Align::Center);
+    let others = columns.iter().map(|&(by, width)| {
+        cell(by)
+            .key(by.title())
+            .width_request(width)
+            .hexpand(false)
+            .valign(Align::Center)
+    });
+    row(std::iter::once(name.key("name")).chain(others)).spacing(COLUMNS_GAP)
+}
+
+fn table_row(id: &Id, cells: &Cells, columns: &[(By, i32)]) -> View<Msg> {
+    let icon = image_named(cells.icon)
+        .pixel_size(22)
+        .width_request(22)
+        .valign(Align::Center);
+    let name = row([icon, text(&cells.name)]).spacing(11);
+    // What is beside the name is as empty as what is below the last row.
+    let name = grip(name.halign(Align::Start), id);
+    let cell = |cell: &str| text(cell).max_width_chars(17);
+    in_columns(from_start([name]), columns, |by| match by {
+        By::Changed => cell(&cells.changed),
+        By::Size => cell(&cells.size).xalign(1.0),
+        By::Type | By::Name => cell(cells.kind),
+    })
+    .hexpand(true)
+    .height_request(ROW_PX - 2)
+    .class("cells")
+}
+
+fn heads(state: &State) -> View<Msg> {
+    let head = |by: By| {
+        let is_by = state.sorting.by == by;
+        let mut parts = vec![text(by.title())];
+        if is_by {
+            let arrow = match state.sorting.is_reversed {
+                true => "pan-down-symbolic",
+                false => "pan-up-symbolic",
+            };
+            parts.push(image_named(arrow).pixel_size(12).valign(Align::Center));
+        }
+        let content = match by {
+            By::Size => row([space()].into_iter().chain(parts)),
+            _ => from_start(parts),
+        };
+        let content = content.spacing(4).hexpand(true);
+        let order = match (is_by, state.sorting.is_reversed) {
+            (false, _) => "",
+            (true, false) => ", sorted",
+            (true, true) => ", sorted from the last",
+        };
+        w::button_from(content)
+            .class("flat")
+            .halign(Align::Fill)
+            .id(&format!("sort_{}", by.title()))
+            .accessible_name(&format!("{}{order}", by.title()))
+            .on_click(Msg::Sort(by))
+    };
+    in_columns(head(By::Name), &columns_of(state), head).id("heads")
+}
+
+fn status(state: &State) -> View<Msg> {
+    let free = state.listed().and_then(|folder| folder.free);
+    let free = free.map(|free| format!("{} free", words::size(free)));
+    row([
+        text(&state.status()).id("count"),
+        space(),
+        text(&free.unwrap_or_default()).id("free"),
+    ])
+    .id("status")
+}
+
+fn panel(state: &State) -> View<Msg> {
+    let parts = match state.selected_entry() {
+        None => vec![lines("Select a file to see more about it.", 24).class("dim")],
+        Some(entry) => details(state, entry),
+    };
+    from_top(parts)
+        .spacing(14)
+        .id("panel")
+        .accessible_name("Details")
+        .width_request(PICTURE.0)
+        .hexpand(false)
+        .halign(Align::End)
+        .valign(Align::Fill)
+}
+
+fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
+    let cells = Cells::of(entry, state);
+    let shown = state.picture.as_ref().filter(|shown| shown.id == entry.id);
+    let picture = shown.and_then(|shown| shown.picture.as_ref());
+    let picture = match picture {
+        Some(picture) => picture_sized(picture, PICTURE.0, PICTURE.1).key("picture"),
+        None => image_named(cells.icon).pixel_size(128).key("icon"),
+    };
+    let picture = row([picture.halign(Align::Center).valign(Align::Center)]);
+    let fact = |name: &str, value: &str| {
+        let name = text(name)
+            .class("dim")
+            .width_request(72)
+            .valign(Align::Start);
+        row([name, lines(value, 15).hexpand(true)]).key(value)
+    };
+    let mut facts = vec![fact("Type", cells.kind)];
+    if !cells.size.is_empty() {
+        facts.push(fact("Size", &cells.size));
+    }
+    if !cells.changed.is_empty() {
+        facts.push(fact("Changed", &cells.changed));
+    }
+    let mut parts = vec![
+        picture.id("picture").height_request(PICTURE.1),
+        lines(&cells.name, 20).class("name").id("name"),
+        column(facts).spacing(8),
+    ];
+    // Files open with the step that has the compositor start their programs.
+    if entry.what == What::Folder {
+        parts.push(
+            w::button("Open")
+                .id("open")
+                .halign(Align::Fill)
+                .on_click(Msg::OpenSelected),
+        );
+    }
+    parts
+}
+
+/// The right-click menu with these rows, the order that there is marked.
+#[must_use]
+pub fn menu(choices: &[Choice], sorted_by: By) -> View<Msg> {
+    let rows = choices.iter().map(|choice| match choice {
+        Choice::Open(_) => popover_menu_item("Open"),
+        Choice::SortBy(by) => {
+            let mark = if *by == sorted_by { "  ✓" } else { "" };
+            let by = match by {
+                By::Name => "name",
+                By::Changed => "date changed",
+                By::Type => "type",
+                By::Size => "size",
+            };
+            popover_menu_item(&format!("Sort by {by}{mark}"))
+        }
+    });
+    let menu = popover_menu(rows)
+        .has_arrow(false)
+        .id("menu")
+        .halign(Align::Fill)
+        .hexpand(true)
+        .vexpand(true)
+        .on_item_activated(Msg::Chosen);
+    column([menu]).on_key(|key| (key.keysym.raw() == keysyms::KEY_Escape).then_some(Msg::CloseMenu))
+}
+
+/// How large it is.
+#[must_use]
+pub fn menu_size(choices: &[Choice]) -> (u32, u32) {
+    let rows = u32::try_from(choices.len()).unwrap_or(1);
+    (MENU_PX, rows * MENU_ROW_PX + MENU_PADDING_PX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tests::{answer, state};
+    use crate::core::{Effect, update};
+    use crate::listing::tests::entry;
+    use crate::style::{Look, sheet_in};
+    use icedtea_registry_schema::ColorScheme;
+    use icedtea_registry_schema::theme::channels;
+    use icedtea_ui::anim::ManualClock;
+    use icedtea_ui::app::ThemeEnv;
+    use icedtea_ui::icons::IconTheme;
+    use icedtea_ui::text::FontDatabase;
+    use icedtea_ui::view::app::Probe;
+    use icedtea_ui::view::{App, Cmd};
+    use std::rc::Rc;
+
+    /// As in the mockup.
+    fn filled(layout: Layout) -> State {
+        let mut m = state("/home/me/Pictures");
+        let now = m.now.timestamp().as_second();
+        let read = m.read();
+        let entries = vec![
+            entry("Holiday", What::Folder, 0, now - 86_400),
+            entry("beach-07.jpg", What::File, 4_200_000, now - 86_400),
+            entry(
+                "a very long name that has no room anywhere at all.txt",
+                What::File,
+                5,
+                now,
+            ),
+            entry("pipe", What::Special, 0, 0),
+        ];
+        answer(&mut m, vec![read], entries);
+        m.layout = layout;
+        m
+    }
+
+    fn probe(state: State, size: (u32, u32), scheme: ColorScheme) -> Probe<Msg> {
+        let look = Look {
+            scheme,
+            ..Look::default()
+        };
+        let change = |m: &mut State, msg| {
+            let _: Vec<Effect> = update(m, msg);
+            Cmd::None
+        };
+        App::new(state, change, view)
+            .probe(
+                size,
+                sheet_in(ThemeEnv::default(), &look),
+                FontDatabase::probe_only(),
+                IconTheme::with_name_and_roots("hicolor", vec![]),
+                Rc::new(ManualClock::new()),
+            )
+            .expect("it lays out")
+    }
+
+    /// Whatever there is to see can be read in both modes.
+    // Mutation check: have `.dim` be `text_disabled`.
+    #[test]
+    fn all_of_it_can_be_read_in_both_modes() {
+        type Change = fn(&mut State);
+        let changes: [Change; 6] = [
+            |_| (),
+            |m| m.selected = Some(Arc::clone(&m.shown()[0].id)),
+            |m| m.selected = Some(Arc::clone(&m.shown()[1].id)),
+            |m| m.notice = Some("“x” is gone.".to_owned()),
+            |m| m.reading = Reading::Refused("You are not allowed to.".to_owned()),
+            |m| m.reading = Reading::Counting(12_400),
+        ];
+        for scheme in ColorScheme::ALL {
+            let look = Look {
+                scheme,
+                ..Look::default()
+            };
+            let sheet = sheet_in(ThemeEnv::default(), &look);
+            // What is selected has some of the accent over the window, as in the mockup.
+            let of = |token| channels(scheme.token(token)).expect("a colour");
+            let (accent, window) = (of("accent"), of("window_bg"));
+            let part = |at: usize| f64::from(accent[at]) * 0.24 + f64::from(window[at]) * 0.76;
+            let mut hues = scheme.hues();
+            hues.push(std::array::from_fn(|at| part(at).round() as u8));
+            for layout in [Layout::Icons, Layout::Details] {
+                for (at, change) in changes.iter().enumerate() {
+                    let mut m = filled(layout);
+                    change(&mut m);
+                    let probe = probe(m, (1000, 640), scheme);
+                    let found = icedtea_ui::legible::complaints(probe.root(), &sheet, &hues);
+                    assert!(found.is_empty(), "{scheme:?} {layout:?} {at}: {found:#?}");
+                }
+            }
+        }
+    }
+
+    /// Nothing is beside the window, or on something else, at any width.
+    // Mutation check: have the name in the table keep its width.
+    #[test]
+    fn it_fits_at_every_width() {
+        for layout in [Layout::Icons, Layout::Details] {
+            for width in [640, 720, 820, 1000, 1600] {
+                let mut m = filled(layout);
+                update(&mut m, Msg::Size(width, 500));
+                let long = "a very long name of a folder/".repeat(8);
+                m.folder.push(long);
+                m.selected = Some(Arc::clone(&m.shown()[2].id));
+                let has_panel = m.has_panel();
+                let probe = probe(m, (width, 500), ColorScheme::Dark);
+                let place = |id: &str| {
+                    let mut nodes = probe.root().descendants();
+                    let node = nodes.find(|node| node.id().is_some_and(|got| got.as_str() == id));
+                    probe.allocation(&node?).map(|there| there.border_box)
+                };
+                let middle = place(MIDDLE).expect("the middle");
+                let end = middle.x + middle.width;
+                let panel = if has_panel { PANEL_PX + 1 } else { 0 };
+                assert_eq!(middle.x, SIDEBAR_PX as f32, "{layout:?} {width}");
+                assert!(
+                    (end - (width as i32 - panel) as f32).abs() <= 1.0,
+                    "{layout:?} {width}: {end}"
+                );
+                let mut first = None;
+                for node in probe.root().descendants() {
+                    let is_item = node.id().is_some_and(|id| id.as_str().starts_with("item "));
+                    let there = probe.allocation(&node).map(|there| there.border_box);
+                    let Some(there) = there.filter(|_| is_item) else {
+                        continue;
+                    };
+                    let first = *first.get_or_insert(there);
+                    assert_eq!((there.width, there.height), (first.width, first.height));
+                    let is_inside = there.x >= middle.x && there.x + there.width <= end + 1.0;
+                    assert!(is_inside, "{layout:?} {width}: {there:?} in {middle:?}");
+                }
+                let first = first.expect("an item");
+                match layout {
+                    Layout::Icons => {
+                        assert_eq!(
+                            (first.width, first.height),
+                            (TILE.0 as f32 - 2.0, TILE.1 as f32 - 2.0)
+                        );
+                    }
+                    Layout::Details => assert_eq!(first.height, ROW_PX as f32),
+                }
+            }
+        }
+    }
+
+    /// What is out of view takes as much room as what is in it, and has nothing in it. All that is
+    /// in view is there, and so is what is brought into view.
+    // Mutation checks: leave out the padding of a tile that is not in view; have the view begin
+    // at the top always.
+    #[test]
+    fn only_what_is_in_view_is_built() {
+        for (layout, line, per_line) in [
+            (Layout::Icons, TILE.1 + TILE_GAP, 4),
+            (Layout::Details, ROW_PX, 1),
+        ] {
+            for top in [0, 20] {
+                let mut m = state("/home/me");
+                m.layout = layout;
+                update(&mut m, Msg::Size(1000, 400));
+                let read = m.read();
+                let many = (0..200).map(|at| entry(&format!("f{at}"), What::File, 1, 0));
+                answer(&mut m, vec![read], many.collect());
+                update(&mut m, Msg::Scrolled(f64::from(line * top)));
+                let probe = probe(m, (1000, 400), ColorScheme::Dark);
+                let items = probe
+                    .root()
+                    .descendants()
+                    .filter(|node| node.id().is_some_and(|id| id.as_str().starts_with("item ")));
+                let items: Vec<_> = items.collect();
+                assert_eq!(items.len(), 200);
+                let y = |at: usize| probe.allocation(&items[at]).expect("laid out").border_box.y;
+                let in_view = 400 / line as usize;
+                for (at, item) in items.iter().enumerate() {
+                    let row = at / per_line;
+                    let expected = y(0) + (row as i32 * line) as f32;
+                    assert!((y(at) - expected).abs() < 0.5, "{layout:?} {at}");
+                    let top = top as usize;
+                    let is_built = item.descendants().count() > 1;
+                    if (top..=top + in_view).contains(&row) {
+                        assert!(is_built, "{layout:?} {top} {at}");
+                    }
+                    if row > in_view * 2 + 4 && row > top + in_view * 2 + 4 {
+                        assert!(!is_built, "{layout:?} {top} {at}");
+                    }
+                }
+            }
+        }
+    }
+}

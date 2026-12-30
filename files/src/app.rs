@@ -1,0 +1,198 @@
+//! A window: the state, and what does its effects.
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+
+use icedtea_ui::icons::helper::Helper;
+use icedtea_ui::layout::Rect;
+use icedtea_ui::text::FontDatabase;
+use icedtea_ui::view::app::PopupEvent;
+use icedtea_ui::view::{App, Cmd, Inbox, InboxSender, View};
+use icedtea_ui::window::popup::{PopupAnchorPoint, Positioner};
+use icedtea_ui::window::{Role, SurfaceSpec, Window};
+use jiff::Zoned;
+
+use crate::core::{Effect, Msg, State, update};
+use crate::style;
+use crate::view::{COMMANDS, ITEMS, MIDDLE, menu, menu_size, view};
+use crate::work::{PATIENCE, Worker};
+
+const SIZE: (u32, u32) = (1000, 608);
+/// Narrower, the way to a folder and the table have no room.
+const MIN_SIZE: (u32, u32) = (640, 360);
+
+/// The model of the loop: a [`State`], and all that is outside it.
+pub struct Model {
+    pub state: State,
+    worker: Worker,
+    /// Who draws pictures, if there could be one.
+    pictures: Option<Sender<PathBuf>>,
+    /// Where the middle of the window is, for the menu.
+    middle: Rc<Cell<Rect>>,
+}
+
+impl Model {
+    /// `helper` draws the pictures.
+    #[must_use]
+    pub fn new(state: State, tx: InboxSender<Msg>, helper: Helper) -> Self {
+        let drawn = tx.clone();
+        let pictures = crate::picture::spawn(helper, move |path, picture| {
+            let _ = drawn.send(Msg::Pictured { path, picture });
+        });
+        Self {
+            state,
+            worker: Worker::new(tx),
+            pictures: pictures
+                .inspect_err(|err| tracing::warn!(%err, "no thread for pictures"))
+                .ok(),
+            middle: Rc::default(),
+        }
+    }
+
+    /// Read the first folder.
+    pub fn start(&mut self) {
+        if let Effect::List {
+            number,
+            path,
+            sorting,
+        } = self.state.read()
+        {
+            self.worker.list(number, path, sorting);
+        }
+    }
+
+    pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
+        let effects = update(&mut self.state, msg);
+        Cmd::Batch(effects.into_iter().map(|effect| self.act(effect)).collect())
+    }
+
+    #[must_use]
+    pub fn view(&self) -> View<Msg> {
+        view(&self.state)
+    }
+
+    fn act(&self, effect: Effect) -> Cmd<Msg> {
+        match effect {
+            Effect::List {
+                number,
+                path,
+                sorting,
+            } => {
+                self.worker.list(number, path, sorting);
+                Cmd::After(PATIENCE, Rc::new(move || Msg::Late(number)))
+            }
+            Effect::Sort {
+                number,
+                folder,
+                sorting,
+            } => {
+                self.worker.sort(number, folder, sorting);
+                Cmd::None
+            }
+            Effect::Draw(path) => {
+                if let Some(pictures) = &self.pictures {
+                    let _ = pictures.send(path);
+                }
+                Cmd::None
+            }
+            Effect::SetTitle(title) => Cmd::SetTitle(title),
+            Effect::OpenMenu(x, y) => self.open_menu(x, y),
+            Effect::CloseMenu(key) => Cmd::ClosePopup(key),
+            // The bar has it before there is anything else.
+            Effect::Focus => Cmd::FocusBack {
+                id: ITEMS.to_owned(),
+                from: Some(COMMANDS.to_owned()),
+            },
+            Effect::WakeAtMidnight => Cmd::After(
+                until_midnight(&Zoned::now()),
+                Rc::new(|| Msg::Midnight(Zoned::now())),
+            ),
+        }
+    }
+
+    fn open_menu(&self, x: f64, y: f64) -> Cmd<Msg> {
+        let middle = self.middle.get();
+        let at = Rect {
+            x: middle.x + x as f32,
+            y: middle.y + y as f32,
+            width: 1.0,
+            height: 1.0,
+        };
+        let choices = self.state.choices();
+        let sorted_by = self.state.sorting.by;
+        Cmd::OpenPopup {
+            anchor: PopupAnchorPoint::Rect(at),
+            positioner: Positioner::menu(at, menu_size(&choices)),
+            view: Rc::new(move || menu(&choices, sorted_by)),
+        }
+    }
+}
+
+/// And a second, as one that comes too early would have to come again.
+fn until_midnight(now: &Zoned) -> Duration {
+    let next = now.tomorrow().and_then(|day| day.start_of_day());
+    let left = next.map(|next| next.duration_since(now).unsigned_abs());
+    left.unwrap_or(Duration::from_secs(3600)) + Duration::from_secs(1)
+}
+
+/// What becomes of the menu's popup.
+#[must_use]
+pub fn of_popup(event: PopupEvent) -> Option<Msg> {
+    match event {
+        PopupEvent::Opened(key) => Some(Msg::MenuOpened(key)),
+        PopupEvent::Dismissed(key) => Some(Msg::MenuClosed(key)),
+        PopupEvent::OpenFailed => Some(Msg::MenuFailed),
+        _ => None,
+    }
+}
+
+/// The loop of a window, but for the window.
+#[must_use]
+pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, Msg> {
+    let middle = Rc::clone(&model.middle);
+    let mut size = (0, 0);
+    let sheet = style::following();
+    App::new(model, Model::update, Model::view)
+        .with_inbox(inbox)
+        .on_popup(of_popup)
+        .with_popups_dismissed_by_press(true)
+        .with_autofocus_id(ITEMS)
+        .on_frame(move |window| {
+            if let Some(allocation) = window.allocation(MIDDLE) {
+                middle.set(allocation.border_box);
+            }
+            let is_now = window.size();
+            if is_now != size && tx.send(Msg::Size(is_now.0, is_now.1)).is_ok() {
+                size = is_now;
+            }
+        })
+        .with_sheet_from(move |model: &Model| sheet(&model.state))
+}
+
+/// Have a window on what `state` has, until it is closed.
+pub fn run(state: State, inbox: Inbox<Msg>, tx: InboxSender<Msg>) {
+    let spec = SurfaceSpec {
+        role: Role::Toplevel,
+        size: SIZE,
+        title: state.title(),
+        app_id: icedtea_contract::FILES_APP_ID.to_string(),
+    };
+    // Nothing is drawn before there is a model, which brings the sheet.
+    let unstyled = icedtea_ui::css::cascade::CompiledSheet::compile("");
+    let window = match Window::open(spec, unstyled, FontDatabase::new()) {
+        Ok(window) => window,
+        Err(err) => {
+            tracing::error!(?err, "cannot open a window");
+            return;
+        }
+    };
+    window.set_min_size(MIN_SIZE);
+    let mut model = Model::new(state, tx.clone(), Helper::default());
+    model.start();
+    if let Err(err) = app(model, inbox, tx).run(window) {
+        tracing::error!(?err, "the loop of a window stopped");
+    }
+}
