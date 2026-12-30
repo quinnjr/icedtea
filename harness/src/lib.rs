@@ -25,6 +25,9 @@
 //! name the right compositor. The client connects to an explicit path
 //! instead, via `Connection::from_socket`.
 
+mod typing_input_method;
+pub use typing_input_method::TypingInputMethod;
+
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};

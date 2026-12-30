@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_harness::{
-    Compositor, InputMethodClient, TestClient, VirtualKeyboardClient, VirtualPointerClient,
+    Compositor, InputMethodClient, TestClient, TypingInputMethod, VirtualKeyboardClient,
+    VirtualPointerClient,
 };
 use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::text::FontDatabase;
@@ -605,4 +606,68 @@ fn an_input_method_gets_no_password() {
             .last()
             .is_some_and(|it| it.0 == "axygeheimz")
     }));
+}
+
+/// What is typed gets into a field by way of an input method that has no use for it, once each,
+/// and into a password field as well.
+#[test]
+fn what_an_input_method_does_not_use_is_typed() {
+    const TAB: u32 = 15;
+    const SHIFT: u32 = 42;
+    const HELLO: [u32; 5] = [35, 18, 38, 38, 24];
+    let compositor = Compositor::spawn();
+    let socket_path = compositor.socket_path().to_path_buf();
+    let typed: Arc<Mutex<[String; 3]>> = Arc::default();
+    let model = Secrets {
+        typed: typed.clone(),
+        ..Secrets::default()
+    };
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_entered = entered.clone();
+    std::thread::spawn(move || {
+        let window = open_window(&socket_path, "ime-hello");
+        let update = |model: &mut Secrets, (index, text): (usize, String)| {
+            let fields = [&mut model.plain, &mut model.password, &mut model.turns];
+            fields
+                .into_iter()
+                .nth(index)
+                .expect("a field")
+                .clone_from(&text);
+            model.typed.lock().expect("typed")[index] = text;
+            Cmd::None
+        };
+        let _ = App::new(model, update, secrets_view)
+            .on_frame(move |window| {
+                let now = window.text_input_entered();
+                is_entered.store(now, std::sync::atomic::Ordering::SeqCst);
+            })
+            .run(window);
+    });
+    let mut vk = VirtualKeyboardClient::spawn(&compositor.socket);
+    let im = TypingInputMethod::spawn(&compositor.socket);
+    let soon = || Instant::now() + Duration::from_secs(20);
+    assert!(
+        poll_until(soon(), || entered.load(std::sync::atomic::Ordering::SeqCst)),
+        "the text input never entered"
+    );
+    for (index, sessions) in [(0, 1), (1, 2)] {
+        vk.key_press(TAB);
+        assert!(
+            poll_until(soon(), || im.grabs() >= sessions),
+            "{index}: it was told no keymap"
+        );
+        vk.key_down(SHIFT);
+        vk.key_press(HELLO[0]);
+        vk.key_up(SHIFT);
+        for key in HELLO {
+            vk.key_press(key);
+        }
+        let is_there = || typed.lock().expect("typed")[index] == "Hhello";
+        assert!(poll_until(soon(), is_there), "{index}: {typed:?}");
+    }
+    // Nothing comes after that, and nothing was lost.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(*typed.lock().expect("typed"), ["Hhello", "Hhello", ""]);
+    // The second Tab too.
+    assert_eq!((im.keys(), im.lost()), (15, 0));
 }
