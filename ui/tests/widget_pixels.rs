@@ -1547,19 +1547,17 @@ fn a_drawing_area_can_shape_text_through_its_paint_cx() {
                     variations: &[],
                     transform: Keyword::None,
                 });
-                if let Some(blob) = shaped.blob.as_ref() {
-                    canvas.draw_text_blob(
-                        blob,
-                        rect.x + 4.0,
-                        rect.y + 32.0,
-                        &icedtea_ui::paint::fill_paint(Rgba {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 1.0,
-                        }),
-                    );
-                }
+                shaped.draw(
+                    canvas,
+                    rect.x + 4.0,
+                    rect.y + 32.0,
+                    &icedtea_ui::paint::fill_paint(Rgba {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
+                );
             })
             .content_width(120)
             .content_height(48)

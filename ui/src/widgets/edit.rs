@@ -26,7 +26,7 @@ use zeroize::Zeroize as _;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::LayoutTree;
-use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode, step};
+use crate::text::{Ellipsize, FontDatabase, TextLayout, TextStyle, WrapMode, step};
 use crate::text_input::{
     ContentHint, ContentPurpose, Preedit, Snapshot, apply_delete_surrounding, caret_surface_rect,
 };
@@ -67,7 +67,7 @@ pub enum EditOutcome {
 }
 
 /// One recorded edit.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Edit {
     before: String,
     after: String,
@@ -135,6 +135,8 @@ impl UndoStack {
     const COALESCE: Duration = Duration::from_millis(1_000);
     /// The deepest the stack ever grows; older steps are dropped.
     pub const MAX_STEPS: usize = 512;
+    /// The most bytes in it, but for the last step: each has all of the text, twice.
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
 
     /// A stack honouring `GtkEditable:enable-undo`.
     #[must_use]
@@ -157,6 +159,15 @@ impl UndoStack {
     /// Drop all steps.
     pub(crate) fn clear(&mut self) {
         *self = UndoStack::new(self.enabled);
+    }
+
+    /// Drop all steps, and leave nothing of them in memory.
+    fn wipe(&mut self) {
+        for step in &mut self.steps {
+            step.before.zeroize();
+            step.after.zeroize();
+        }
+        self.clear();
     }
 
     /// Record the transition from `before` to `after`, each a text and where the caret is in it.
@@ -190,6 +201,13 @@ impl UndoStack {
             let excess = self.steps.len() - Self::MAX_STEPS;
             self.steps.drain(..excess);
         }
+        let mut bytes = 0;
+        let fits = self.steps.iter().rev().take_while(|step| {
+            bytes += step.before.len() + step.after.len();
+            bytes <= Self::MAX_BYTES
+        });
+        let kept = fits.count().max(1);
+        self.steps.drain(..self.steps.len() - kept);
         self.cursor = self.steps.len();
     }
 
@@ -226,6 +244,18 @@ impl UndoStack {
     }
 }
 
+/// Who is to read the text of a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Privacy {
+    /// Whoever sees the field.
+    Shown,
+    /// Nobody, until it is shown: see [`TextEditState::set_visibility`].
+    Hidden,
+    /// It is a password, and hidden. It can be shown, and stays as secret then. There is no undo,
+    /// which would keep each text there was, and what the buffer leaves behind in memory is wiped.
+    Password,
+}
+
 /// The editing state all five entry kinds embed.
 pub struct TextEditState {
     /// The plain-text buffer, as the model sees it.
@@ -250,7 +280,8 @@ pub struct TextEditState {
     pub undo: UndoStack,
     /// `GtkText:overwrite-mode`.
     pub overwrite: bool,
-    /// `GtkText:visibility`; `false` renders the invisible character.
+    /// `GtkText:visibility`; `false` renders the invisible character. See
+    /// [`TextEditState::set_visibility`].
     pub visibility: bool,
     /// `GtkText:max-length`; `None` is unlimited.
     pub max_length: Option<usize>,
@@ -268,16 +299,20 @@ pub struct TextEditState {
     pub selection_node: Option<Node>,
     /// Whether what is typed goes here.
     has_focus: bool,
-    /// See [`TextEditState::keep_secret`].
+    /// See [`Privacy::Password`].
     is_secret: bool,
+    /// What [`TextEditState::visibility`] was as the input method was last told of the field, while
+    /// it is one for it.
+    told: Option<bool>,
 }
 
 impl TextEditState {
     /// GTK's own invisible character.
     const INVISIBLE: char = '\u{2022}';
 
-    /// Build the shared `text` subtree under `parent`.
-    pub fn build(parent: &Node, text: &str, cx: &mut BuildCx<'_>) -> Self {
+    /// Build the shared `text` subtree under `parent`. Nothing of a `text` that nobody is to read is
+    /// laid out or kept, not even at first.
+    pub fn build(parent: &Node, text: &str, privacy: Privacy, cx: &mut BuildCx<'_>) -> Self {
         let text_node = Node::new("text");
         parent.append_child(&text_node);
         let placeholder_node = Node::new("placeholder");
@@ -302,9 +337,9 @@ impl TextEditState {
             shown_width: f32::INFINITY,
             block: None,
             inset: 0.0,
-            undo: UndoStack::new(true),
+            undo: UndoStack::new(privacy != Privacy::Password),
             overwrite: false,
-            visibility: true,
+            visibility: privacy == Privacy::Shown,
             max_length: None,
             text_node,
             placeholder_node,
@@ -312,22 +347,25 @@ impl TextEditState {
             preedit: None,
             selection_node: None,
             has_focus: false,
-            is_secret: false,
+            is_secret: privacy == Privacy::Password,
+            told: None,
         };
+        this.make_room(SECRET_ROOM);
         this.reshape(cx);
         this
     }
 
-    /// Have the text for a password from now on. There is no undo, which would keep each text there
-    /// was, and what the buffer leaves behind in memory is wiped.
-    pub fn keep_secret(&mut self) {
-        self.is_secret = true;
-        self.undo = UndoStack::new(false);
-        self.make_room(SECRET_ROOM);
+    /// Show the text or hide it. What is typed while it is hidden is as secret as a password, and
+    /// no step of the undo stack brings a text over from the one to the other.
+    pub fn set_visibility(&mut self, on: bool) {
+        if self.visibility != on {
+            self.visibility = on;
+            self.undo.wipe();
+        }
     }
 
     fn wipe(&self, mut text: String) {
-        if self.is_secret {
+        if !self.may_be_told() {
             text.zeroize();
         }
     }
@@ -340,7 +378,7 @@ impl TextEditState {
     /// Before the buffer grows: it would leave a copy behind where it was.
     fn make_room(&mut self, more: usize) {
         let needs = self.buffer.len() + more;
-        if self.is_secret && self.buffer.capacity() < needs {
+        if !self.may_be_told() && self.buffer.capacity() < needs {
             let mut larger = String::with_capacity(needs.max(SECRET_ROOM) * 2);
             larger.push_str(&self.buffer);
             self.replace_buffer(larger);
@@ -354,8 +392,10 @@ impl TextEditState {
 
     /// The buffer has changed from `before`: a step for the undo stack.
     fn record(&mut self, (before, caret): (String, usize), now: Duration) {
-        let after = (self.buffer.as_str(), self.cursor);
-        self.undo.record((&before, caret), after, now);
+        if self.may_be_told() {
+            let after = (self.buffer.as_str(), self.cursor);
+            self.undo.record((&before, caret), after, now);
+        }
         self.wipe(before);
     }
 
@@ -386,16 +426,23 @@ impl TextEditState {
     /// Shape the currently displayed string, unless the layout is of it.
     pub fn reshape(&mut self, cx: &mut BuildCx<'_>) {
         let display = self.display();
+        let is_secret = !self.may_be_told();
+        if is_secret && self.layout.text() != display {
+            self.layout.wipe();
+            self.layouts.forget();
+        }
         self.layouts.fit(&mut self.layout, &display, None, |style| {
-            TextLayout::build(
-                &display,
-                style,
-                cx.fonts,
-                None,
-                WrapMode::None,
-                Ellipsize::None,
-            )
+            let lay_out = |fonts: &mut FontDatabase| {
+                let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+                TextLayout::build(&display, style, fonts, None, wrap, ellipsize)
+            };
+            if is_secret {
+                cx.fonts.apart(lay_out)
+            } else {
+                lay_out(cx.fonts)
+            }
         });
+        self.wipe(display);
         self.placeholder_node.set_state(
             crate::css::node::PseudoStates::DISABLED,
             !self.buffer.is_empty(),
@@ -471,7 +518,10 @@ impl TextEditState {
     /// Where the caret comes to by a `step`. The layout can be that of what was there before the
     /// last key.
     fn stepped(&self, step: fn(&str, usize) -> usize) -> usize {
-        self.of_display(step(&self.display(), self.in_display(self.cursor)))
+        let display = self.display();
+        let to = step(&display, self.in_display(self.cursor));
+        self.wipe(display);
+        self.of_display(to)
     }
 
     /// Whether what is typed takes the place of what is after the caret.
@@ -567,7 +617,7 @@ impl TextEditState {
     /// Stage an IME `preedit_string`: display-only, never touches the buffer.
     /// `None` clears a pending preedit (the protocol's null preedit string).
     pub fn apply_ime_preedit(&mut self, preedit: Option<Preedit>) {
-        self.preedit = preedit;
+        self.preedit = preedit.filter(|it| !it.text.is_empty());
     }
 
     /// The `ImeEnable` + `ImeSync` pair a controller pushes on `FocusIn`:
@@ -580,6 +630,7 @@ impl TextEditState {
         tree: &LayoutTree,
         node: &Node,
     ) -> [Cmd<Msg>; 2] {
+        let (hint, purpose) = self.content(hint, purpose);
         [
             Cmd::ImeEnable {
                 hint: hint.wire(),
@@ -589,8 +640,24 @@ impl TextEditState {
         ]
     }
 
+    /// What the input method is told that the field is for. It is not to learn or show what is
+    /// hidden.
+    fn content(&self, hint: ContentHint, purpose: ContentPurpose) -> (ContentHint, ContentPurpose) {
+        if self.may_be_told() {
+            return (hint, purpose);
+        }
+        let hint = hint.with(ContentHint::SENSITIVE_DATA);
+        let hint = if self.visibility {
+            hint
+        } else {
+            hint.with(ContentHint::HIDDEN_TEXT)
+        };
+        (hint, ContentPurpose::Password)
+    }
+
     /// The `ImeSync` a controller pushes whenever the buffer or the caret
-    /// moves while focused.
+    /// moves while focused. Of a text that is hidden, or a secret, there is nothing in it, and the
+    /// caret is where the text begins: how it moves tells of the length, or of the letters.
     pub fn ime_sync_cmd<Msg>(
         &self,
         hint: ContentHint,
@@ -598,38 +665,61 @@ impl TextEditState {
         tree: &LayoutTree,
         node: &Node,
     ) -> Cmd<Msg> {
-        let caret = self.caret();
+        let (hint, purpose) = self.content(hint, purpose);
+        let is_told = self.may_be_told();
+        let (caret, scroll) = if is_told {
+            let block = self.block.unwrap_or(0.0);
+            (self.caret(), self.scroll_for(self.shown_width, block))
+        } else {
+            (self.layout.caret_rect(0), 0.0)
+        };
         let above = tree.allocation(node).map_or(0.0, |at| {
             self.line_rect(at.content_box).y - at.content_box.y
         });
-        Cmd::ImeSync(Snapshot::new(
-            &self.buffer,
-            self.cursor,
-            self.anchor,
-            hint,
-            purpose,
-            caret_surface_rect(
-                tree,
-                node,
-                &caret,
-                (
-                    self.scroll_for(self.shown_width, self.block.unwrap_or(0.0)) - self.inset,
-                    -above,
-                ),
-            ),
-        ))
+        let at = caret_surface_rect(tree, node, &caret, (scroll - self.inset, -above));
+        Cmd::ImeSync(if is_told {
+            Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
+        } else {
+            Snapshot::without_text(hint, purpose, at)
+        })
     }
 
-    /// Push the `ImeSync` for a buffer or caret move while focused.
+    /// Push the `ImeSync` for a buffer or caret move while focused. For a text that was shown and is
+    /// hidden now that begins another session, and what was composed in the last one is gone. That
+    /// of a password goes on.
     pub fn ime_resync<Msg>(
-        &self,
+        &mut self,
         cx: &mut EventCx<'_, Msg>,
         hint: ContentHint,
         purpose: ContentPurpose,
     ) {
+        if self.told == Some(true) && !self.visibility && !self.is_secret {
+            self.apply_ime_preedit(None);
+        }
         let tree = cx.tree;
         let node = cx.node;
         cx.cmds.push(self.ime_sync_cmd(hint, purpose, tree, node));
+        self.told = self.told.map(|_| self.visibility);
+    }
+
+    /// Whether the input method has still to be told that the text is hidden or shown now. A view
+    /// does that, which has no way to say so itself: the next tick does it, by
+    /// [`Self::ime_catch_up`].
+    #[must_use]
+    pub fn is_ime_behind(&self) -> bool {
+        self.told.is_some_and(|told| told != self.visibility)
+    }
+
+    /// See [`Self::is_ime_behind`].
+    pub fn ime_catch_up<Msg>(
+        &mut self,
+        cx: &mut EventCx<'_, Msg>,
+        hint: ContentHint,
+        purpose: ContentPurpose,
+    ) {
+        if self.is_ime_behind() {
+            self.ime_resync(cx, hint, purpose);
+        }
     }
 
     /// The caret is only there with the focus. [`Self::ime_event`] does this too.
@@ -667,14 +757,17 @@ impl TextEditState {
                 let node = cx.node;
                 cx.cmds
                     .extend(self.ime_enable_cmds(hint, purpose, tree, node));
+                self.told = Some(self.visibility);
                 Some(Vec::new())
             }
             Event::FocusOut => {
+                self.told = None;
                 self.apply_ime_preedit(None);
                 cx.cmds.push(Cmd::ImeDisable);
                 Some(Vec::new())
             }
             Event::TextInputLeave => {
+                self.told = None;
                 self.apply_ime_preedit(None);
                 Some(Vec::new())
             }
@@ -729,7 +822,7 @@ impl TextEditState {
     pub fn preedit_display(&self) -> Option<String> {
         self.preedit.as_ref().map(|preedit| {
             if self.visibility {
-                preedit.text.clone()
+                preedit.text.to_string()
             } else {
                 Self::INVISIBLE
                     .to_string()
@@ -833,8 +926,17 @@ impl TextEditState {
         style: &ComputedStyle,
         cx: &mut crate::paint::PaintCx<'_>,
     ) -> Option<TextLayout> {
-        self.preedit_display()
-            .map(|text| preedit_layout(&text, style, cx))
+        let text = self.preedit_display()?;
+        if self.may_be_told() {
+            return Some(preedit_layout(&text, style, cx));
+        }
+        let style = TextStyle::from_computed(style);
+        let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+        let layout = cx
+            .fonts
+            .apart(|fonts| TextLayout::build(&text, &style, fonts, None, wrap, ellipsize));
+        self.wipe(text);
+        Some(layout)
     }
 
     /// Paint the caret of a line that something else painted into `content`, if this has the
@@ -956,8 +1058,9 @@ impl TextEditState {
         true
     }
 
-    /// Whoever reads the clipboard is not told what is hidden, nor a secret that is shown.
-    fn may_be_copied(&self) -> bool {
+    /// Nobody is told what is hidden, nor a secret that is shown: not whoever reads the clipboard,
+    /// nor an input method.
+    pub(crate) fn may_be_told(&self) -> bool {
         self.visibility && !self.is_secret
     }
 
@@ -994,7 +1097,7 @@ impl TextEditState {
         match clip {
             ClipKey::Paste => return self.paste(cx.clipboard, cx.clock.now()),
             ClipKey::Held => return EditOutcome::Moved,
-            _ if range.is_empty() || !self.may_be_copied() => return EditOutcome::Ignored,
+            _ if range.is_empty() || !self.may_be_told() => return EditOutcome::Ignored,
             ClipKey::Copy | ClipKey::Cut => {
                 cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
             }
@@ -1171,8 +1274,9 @@ impl TextEditState {
 
 impl Drop for TextEditState {
     fn drop(&mut self) {
-        if self.is_secret {
+        if !self.may_be_told() {
             self.buffer.zeroize();
+            self.layout.wipe();
         }
     }
 }
@@ -1233,7 +1337,7 @@ pub fn paint_preedit_run(
 
 #[cfg(test)]
 mod tests {
-    use super::{TextEditState, UndoStack, clamp_to_boundary};
+    use super::{Privacy, TextEditState, UndoStack, clamp_to_boundary};
     use crate::css::node::Node;
     use crate::text_input::Preedit;
     use crate::widgets::Headless;
@@ -1242,7 +1346,7 @@ mod tests {
     fn edit_with(text: &str) -> (Headless, TextEditState) {
         let mut hx = Headless::new();
         let parent = Node::new("entry");
-        let state = TextEditState::build(&parent, text, &mut hx.cx());
+        let state = TextEditState::build(&parent, text, Privacy::Shown, &mut hx.cx());
         (hx, state)
     }
 
@@ -1520,6 +1624,46 @@ mod tests {
         );
     }
 
+    /// Of a long text there are not as many steps, but always the last.
+    // Mutation checks: keep all; not even the last.
+    #[test]
+    fn the_undo_stack_of_a_long_text_is_not_as_deep() {
+        let depth = |length: usize| {
+            let mut stack = UndoStack::new(true);
+            let texts = ["a", "b"].map(|it| it.repeat(length));
+            for step in 0..1000 {
+                let (before, after) = (&texts[step % 2], &texts[(step + 1) % 2]);
+                stack.record((before, 0), (after, 0), Duration::ZERO);
+            }
+            std::iter::from_fn(|| stack.undo()).count()
+        };
+        assert_eq!(depth(20), UndoStack::MAX_STEPS);
+        assert_eq!(depth(64 * 1024), 128);
+        assert_eq!(depth(9 * 1024 * 1024), 1);
+    }
+
+    /// The most that is pasted is there at once, and so is what is typed then.
+    // Mutation check: shape each prefix for its caret.
+    #[test]
+    fn a_long_paste_and_the_keys_after_it_take_no_time() {
+        for text in ["x".repeat(super::LONGEST_PASTE), "wörd €uro ".repeat(5041)] {
+            let (mut hx, mut edit) = edit_with("");
+            for typed in [text.as_str(), "a", "b"] {
+                let begun = std::time::Instant::now();
+                assert!(edit.apply_ime_commit(typed, Duration::ZERO));
+                edit.reshape(&mut hx.cx());
+                let took = begun.elapsed();
+                println!("{} bytes more: {took:?}", typed.len());
+                // Some 20 ms; it was minutes.
+                assert!(took < Duration::from_secs(5), "{took:?}");
+            }
+            assert_eq!(
+                edit.layout.byte_at((edit.layout.size().0, 0.0)),
+                edit.buffer.len()
+            );
+        }
+    }
+
     /// The text that the model had before is not brought back by an undo, in what
     /// may be the field of something else by now. The user's own is.
     // Mutation checks: keep the steps; drop them for the same text as well; turn
@@ -1618,7 +1762,7 @@ mod tests {
         // and a stale composition keeps painting.
         let (_hx, mut edit) = edit_with("hi");
         edit.apply_ime_preedit(Some(Preedit {
-            text: "に".to_owned(),
+            text: "に".into(),
             cursor_begin: 3,
             cursor_end: 3,
         }));
@@ -1650,7 +1794,7 @@ mod tests {
         // swap leaves a stale composition painting over the new text.
         let (mut hx, mut edit) = edit_with("hi");
         edit.apply_ime_preedit(Some(Preedit {
-            text: "に".to_owned(),
+            text: "に".into(),
             cursor_begin: 3,
             cursor_end: 3,
         }));
@@ -1664,7 +1808,7 @@ mod tests {
         use crate::layout::Rect;
         let mut hx = crate::widgets::Headless::new();
         let node = Node::new("entry");
-        let edit = TextEditState::build(&node, "hi", &mut hx.cx());
+        let edit = TextEditState::build(&node, "hi", Privacy::Shown, &mut hx.cx());
         let high = edit.layout.size().1;
         let top = |height: f32| edit.line_rect(Rect::new(3.0, 5.0, 50.0, height)).y;
         assert_eq!(top(high), 5.0);

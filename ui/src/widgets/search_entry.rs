@@ -17,7 +17,7 @@ use crate::layout::Rect;
 use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::edit::{EditOutcome, TextEditState};
+use crate::widgets::edit::{EditOutcome, Privacy, TextEditState};
 use crate::widgets::{
     PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
 };
@@ -97,7 +97,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         // they are left untouched on purpose (out of scope — widening Tab
         // order toolkit-wide is a separate change with its own gates).
         node.add_class(crate::window::focus::FOCUSABLE_CLASS);
-        let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        let mut edit = TextEditState::build(
+            node,
+            props.str(PropName::Text).unwrap_or(""),
+            Privacy::Shown,
+            cx,
+        );
         edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
         SearchEntryC {
             edit,
@@ -335,7 +340,7 @@ mod tests {
                 Handler::Text(Rc::new(|text: &str| text.to_owned())),
             );
         });
-        let msgs = c.on_event(&Event::ImeCommit("に".to_owned()), &mut cx);
+        let msgs = c.on_event(&Event::ImeCommit("に".into()), &mut cx);
         assert_eq!(msgs, vec!["hiに".to_owned()]);
     }
 }

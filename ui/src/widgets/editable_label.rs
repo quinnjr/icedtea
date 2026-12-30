@@ -18,7 +18,7 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::edit::{EditOutcome, TextEditState};
+use crate::widgets::edit::{EditOutcome, Privacy, TextEditState};
 use crate::widgets::{PointerState, focus_on_press, is_for_child};
 
 /// The floor under a measured width — `EntryC`'s own `CARET_WIDTH_PX`, so an
@@ -97,7 +97,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         let label = Node::new("label");
         stack.append_child(&label);
         let text = props.str(PropName::Text).unwrap_or("").to_owned();
-        let edit = TextEditState::build(&stack, &text, cx);
+        let edit = TextEditState::build(&stack, &text, Privacy::Shown, cx);
         let this = EditableLabelC {
             edit,
             editing: props.bool(PropName::Editable, false),
@@ -347,7 +347,7 @@ mod tests {
                 Handler::Text(Rc::new(|text: &str| text.to_owned())),
             );
         });
-        let msgs = c.on_event(&Event::ImeCommit("!".to_owned()), &mut cx);
+        let msgs = c.on_event(&Event::ImeCommit("!".into()), &mut cx);
         assert_eq!(msgs, vec!["hi!".to_owned()]);
     }
 

@@ -1560,10 +1560,23 @@ impl<Msg: std::fmt::Debug> std::fmt::Debug for View<Msg> {
         f.debug_struct("View")
             .field("kind", &self.kind)
             .field("key", &self.key)
-            .field("props", &self.props)
+            .field("props", &self.printed_props())
             .field("handlers", &self.handlers)
             .field("children", &self.children)
             .finish()
+    }
+}
+
+impl<Msg> View<Msg> {
+    /// Its properties, without a text that it hides.
+    fn printed_props(&self) -> Props {
+        let mut props = self.props.clone();
+        let is_hidden = self.kind == Kind::PasswordEntry || !props.bool(PropName::Visibility, true);
+        if is_hidden && let Some(text) = props.str(PropName::Text) {
+            let length = format!("{} bytes", text.len());
+            props.set(PropName::Text, Prop::from(length));
+        }
+        props
     }
 }
 

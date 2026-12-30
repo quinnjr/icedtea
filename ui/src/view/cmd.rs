@@ -132,10 +132,7 @@ impl<Msg> std::fmt::Debug for Cmd<Msg> {
             Cmd::ImeEnable { hint, purpose } => {
                 write!(f, "ImeEnable(hint={hint}, purpose={purpose})")
             }
-            Cmd::ImeSync(snapshot) => f
-                .debug_tuple("ImeSync")
-                .field(&snapshot.surrounding)
-                .finish(),
+            Cmd::ImeSync(snapshot) => f.debug_tuple("ImeSync").field(snapshot).finish(),
             Cmd::ImeDisable => f.write_str("ImeDisable"),
             Cmd::OpenPopup { positioner, .. } => f
                 .debug_struct("OpenPopup")

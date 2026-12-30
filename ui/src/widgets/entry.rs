@@ -19,7 +19,7 @@ use crate::layout::Rect;
 use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, DndState, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::edit::{EditOutcome, TextEditState, UndoStack};
+use crate::widgets::edit::{EditOutcome, Privacy, TextEditState, UndoStack};
 use crate::widgets::{
     PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
 };
@@ -189,7 +189,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
     }
 
     fn drag_offer(&self) -> Option<crate::dnd::DragPayload> {
-        self.dnd.offer()
+        self.dnd.offer().filter(|_| self.edit.may_be_told())
     }
 
     fn drop_accepts(&self, offered: &[&str]) -> bool {
@@ -201,9 +201,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         // (mirrors `SearchEntryC::build`); without this no entry is ever a
         // Tab stop.
         node.add_class(FOCUSABLE_CLASS);
-        let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        let privacy = match props.bool(PropName::Visibility, true) {
+            true => Privacy::Shown,
+            false => Privacy::Hidden,
+        };
+        let text = props.str(PropName::Text).unwrap_or("");
+        let mut edit = TextEditState::build(node, text, privacy, cx);
         edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
-        edit.visibility = props.bool(PropName::Visibility, true);
         edit.max_length = match props.int(PropName::MaxLength, 0) {
             0 => None,
             n => usize::try_from(n).ok(),
@@ -275,7 +279,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 self.edit.inset = self.icon_space(0);
             }
             (PropName::Visibility, Prop::Bool(on)) => {
-                self.edit.visibility = *on;
+                self.edit.set_visibility(*on);
                 self.edit.reshape(cx);
             }
             (PropName::MaxLength, Prop::Int(n)) => {
@@ -394,9 +398,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 cx.handled = true;
                 self.edit
                     .ime_resync(cx, ContentHint::NONE, ContentPurpose::Normal);
-                let text = self.edit.buffer.clone();
                 cx.handlers
-                    .fire_text(EventKind::Change, &text)
+                    .fire_text(EventKind::Change, &self.edit.buffer)
                     .map_or_else(Vec::new, |m| vec![m])
             }
             EditOutcome::Activated => {
@@ -406,6 +409,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 msg.into_iter().collect()
             }
         }
+    }
+
+    fn tick(&mut self, _now: std::time::Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        self.edit
+            .ime_catch_up(cx, ContentHint::NONE, ContentPurpose::Normal);
+        Vec::new()
+    }
+
+    fn next_deadline(&self, _now: std::time::Duration) -> Option<std::time::Duration> {
+        self.edit
+            .is_ime_behind()
+            .then_some(std::time::Duration::ZERO)
     }
 
     fn measure(
@@ -454,7 +469,7 @@ mod tests {
     use std::rc::Rc;
 
     use crate::view::cmd::Cmd;
-    use crate::view::controller::Event;
+    use crate::view::controller::{Controller, Event};
     use crate::view::{EventKind, Handler, Handlers, Kind, Prop, PropName, Props};
     use crate::widgets::{BuiltWidget, Headless, build_widget};
     use crate::window::focus::FocusCause;
@@ -472,7 +487,11 @@ mod tests {
         for cmd in cmds {
             match cmd {
                 Cmd::ImeEnable { .. } => enable = true,
-                Cmd::ImeSync(sync_snapshot) if sync_snapshot.surrounding == "hi" => sync = true,
+                Cmd::ImeSync(sync_snapshot)
+                    if sync_snapshot.surrounding.as_deref() == Some("hi") =>
+                {
+                    sync = true
+                }
                 Cmd::ImeSync(_) => {}
                 Cmd::ImeDisable => disable = true,
                 _ => {}
@@ -521,7 +540,7 @@ mod tests {
             let mut cx = hx.event_cx::<String>(&built.node);
             c.on_event(
                 &Event::ImePreedit {
-                    text: "に".to_owned(),
+                    text: "に".into(),
                     cursor_begin: 3,
                     cursor_end: 3,
                 },
@@ -630,7 +649,7 @@ mod tests {
                 Handler::Text(Rc::new(|text: &str| text.to_owned())),
             );
         });
-        let msgs = c.on_event(&Event::ImeCommit("に".to_owned()), &mut cx);
+        let msgs = c.on_event(&Event::ImeCommit("に".into()), &mut cx);
         assert_eq!(msgs, vec!["hiに".to_owned()]);
     }
 
@@ -648,7 +667,7 @@ mod tests {
         });
         let msgs = c.on_event(
             &Event::ImePreedit {
-                text: "に".to_owned(),
+                text: "に".into(),
                 cursor_begin: 3,
                 cursor_end: 3,
             },
@@ -679,10 +698,312 @@ mod tests {
             .cmds
             .iter()
             .filter_map(|cmd| match cmd {
-                Cmd::ImeSync(snapshot) => Some(snapshot.surrounding.clone()),
+                Cmd::ImeSync(snapshot) => snapshot.surrounding.clone(),
                 _ => None,
             })
             .collect();
         assert_eq!(syncs, vec!["hi!".to_owned()], "saw {:?}", cx.cmds);
+    }
+
+    /// Every way to change the text of a field, and to have it told, with what the field is: the
+    /// commands and what they print as.
+    fn told_of(
+        kind: Kind,
+        is_shown: bool,
+        steps: &[(&str, Event)],
+    ) -> Vec<(String, crate::text_input::Snapshot)> {
+        use crate::widgets::password_entry::PasswordEntryC;
+        let mut props = Props::default();
+        props.set(PropName::Text, Prop::Str("geheim".into()));
+        props.set(PropName::Visibility, Prop::Bool(is_shown));
+        let mut hx = Headless::new();
+        let built = build_widget::<String>(kind, &props);
+        hx.place_row(&built.node, 200.0);
+        let mut c = built.controller;
+        let any: &mut dyn std::any::Any = c.as_mut();
+        if let Some(c) = any.downcast_mut::<PasswordEntryC>() {
+            c.edit.set_visibility(is_shown);
+        }
+        let mut told = Vec::new();
+        for (name, event) in steps {
+            Controller::<String>::measure(c.as_mut(), (None, None), &mut hx.cx());
+            let mut cx = hx.event_cx::<String>(&built.node);
+            c.on_event(event, &mut cx);
+            c.tick(std::time::Duration::ZERO, &mut cx);
+            for cmd in cx.cmds.iter() {
+                let printed = format!("{cmd:?}");
+                assert!(!printed.contains("geh"), "{name}: {printed}");
+                match cmd {
+                    Cmd::ImeSync(it) => {
+                        told.push((format!("{kind:?} {is_shown} {name}"), it.clone()))
+                    }
+                    Cmd::ImeEnable { hint, purpose } => {
+                        assert_eq!((*hint & 0x80, *purpose), (0x80, 8), "{name}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        told
+    }
+
+    /// Nothing of a password goes to an input method, hidden or shown, nor of what an entry hides:
+    /// not the text, nor by the caret how long it is.
+    // Mutation checks: tell of the text that is hidden, or of a password that is shown; of where
+    // the caret is; leave the hint or the purpose as the widget has it.
+    #[test]
+    fn nothing_of_a_hidden_text_is_told() {
+        let focus = || Event::FocusIn {
+            cause: FocusCause::Pointer,
+        };
+        let key = |name: &str, utf8: Option<&str>| {
+            let mut key = Headless::key(name);
+            key.utf8 = utf8.map(str::to_owned);
+            Event::Key(key)
+        };
+        let steps = [
+            ("focus", focus()),
+            ("key", key("a", Some("a"))),
+            ("commit", Event::ImeCommit("gehe".into())),
+            ("home", key("Home", None)),
+            ("delete", key("Delete", None)),
+            (
+                "taken away",
+                Event::ImeDelete {
+                    before: 0,
+                    after: 2,
+                },
+            ),
+            ("back", Event::TextInputEnter),
+        ];
+        for (kind, is_shown, hint) in [
+            (Kind::PasswordEntry, false, 0xc0),
+            (Kind::PasswordEntry, true, 0x80),
+            (Kind::Entry, false, 0xc0),
+        ] {
+            let told = told_of(kind, is_shown, &steps);
+            assert!(told.len() >= 6, "{kind:?} {is_shown}: {told:?}");
+            let caret = told[0].1.cursor_rect;
+            for (when, it) in &told {
+                assert_eq!(it.surrounding, None, "{when}");
+                assert_eq!((it.cursor, it.anchor), (0, 0), "{when}");
+                assert_eq!((it.hint, it.purpose), (hint, 8), "{when}");
+                assert_eq!(it.cursor_rect, caret, "{when}");
+            }
+        }
+    }
+
+    /// Who has the focus as its text is hidden, or shown, says so without a key.
+    // Mutation checks: do not catch up; do it again with each tick.
+    #[test]
+    fn a_field_that_hides_its_text_says_so() {
+        let (mut hx, built) = entry_hi();
+        let mut c = built.controller;
+        let focus = Event::FocusIn {
+            cause: FocusCause::Pointer,
+        };
+        c.on_event(&focus, &mut hx.event_cx::<String>(&built.node));
+        let now = std::time::Duration::ZERO;
+        for (is_shown, text, content) in [
+            (false, None, (0xc0, 8)),
+            (true, Some("hi"), (0, 0)),
+            (false, None, (0xc0, 8)),
+        ] {
+            c.set_prop(
+                &built.node,
+                PropName::Visibility,
+                &Prop::Bool(is_shown),
+                &mut hx.cx(),
+            );
+            assert_eq!(c.next_deadline(now), Some(now), "{is_shown}");
+            let mut cx = hx.event_cx::<String>(&built.node);
+            c.tick(now, &mut cx);
+            c.tick(now, &mut cx);
+            let [Cmd::ImeSync(it)] = cx.cmds.as_slice() else {
+                panic!("{is_shown}: {:?}", cx.cmds);
+            };
+            assert_eq!(it.surrounding.as_deref(), text);
+            assert_eq!((it.hint, it.purpose), content);
+            assert_eq!(c.next_deadline(now), None);
+        }
+        // Without the focus there is nobody to tell.
+        c.on_event(&Event::FocusOut, &mut hx.event_cx::<String>(&built.node));
+        let shown = Prop::Bool(true);
+        c.set_prop(&built.node, PropName::Visibility, &shown, &mut hx.cx());
+        let mut cx = hx.event_cx::<String>(&built.node);
+        c.tick(now, &mut cx);
+        assert!(cx.cmds.is_empty(), "{:?}", cx.cmds);
+
+        // A password is as secret when it is shown.
+        let mut props = Props::default();
+        props.set(PropName::Text, Prop::Str("geheim".into()));
+        let built = build_widget::<String>(Kind::PasswordEntry, &props);
+        let mut c = built.controller;
+        c.on_event(&focus, &mut hx.event_cx::<String>(&built.node));
+        for (is_shown, hint) in [(true, 0x80), (false, 0xc0)] {
+            let any: &mut dyn std::any::Any = c.as_mut();
+            let field = any.downcast_mut::<crate::widgets::password_entry::PasswordEntryC>();
+            field.expect("its controller").edit.set_visibility(is_shown);
+            let mut cx = hx.event_cx::<String>(&built.node);
+            c.tick(now, &mut cx);
+            let [Cmd::ImeSync(it)] = cx.cmds.as_slice() else {
+                panic!("{is_shown}: {:?}", cx.cmds);
+            };
+            assert_eq!((it.surrounding.as_deref(), it.hint), (None, hint));
+        }
+    }
+
+    /// No step of the undo stack goes from a text that is hidden to one that is shown, or back, and
+    /// what is hidden is not dragged away.
+    // Mutation checks: record what is hidden; keep the steps as it is hidden or shown; offer it.
+    #[test]
+    fn what_was_hidden_is_not_undone_into_sight() {
+        let (mut hx, built) = entry_hi();
+        let mut c = built.controller;
+        let drag = Prop::Str("geheim".into());
+        c.set_prop(&built.node, PropName::DragSource, &drag, &mut hx.cx());
+        let text_after = |c: &mut dyn Controller<String>, hx: &mut Headless, key| {
+            c.on_event(&Event::Key(key), &mut hx.event_cx::<String>(&built.node));
+            let any: &dyn std::any::Any = c;
+            let entry = any.downcast_ref::<super::EntryC>().expect("an entry");
+            entry.edit.buffer.clone()
+        };
+        let typed = |text: &str| {
+            let mut key = Headless::key(text);
+            key.utf8 = Some(text.to_owned());
+            key
+        };
+        assert_eq!(text_after(c.as_mut(), &mut hx, typed("a")), "hia");
+        for (is_shown, now) in [(false, "hiab"), (true, "hiabb")] {
+            let shown = Prop::Bool(is_shown);
+            c.set_prop(&built.node, PropName::Visibility, &shown, &mut hx.cx());
+            assert_eq!(c.drag_offer().is_some(), is_shown);
+            let undone = |c: &mut dyn Controller<String>, hx: &mut Headless| {
+                ["z", "z", "y", "y"]
+                    .map(|key| text_after(c, hx, Headless::key_with_mods(key, &["Control"])))
+            };
+            let before = &now[..now.len() - 1];
+            assert_eq!(undone(c.as_mut(), &mut hx), [before; 4], "{is_shown}");
+            assert_eq!(text_after(c.as_mut(), &mut hx, typed("b")), now);
+            let step = if is_shown { before } else { now };
+            assert_eq!(undone(c.as_mut(), &mut hx), [step, step, now, now]);
+        }
+    }
+
+    /// A text that is hidden from the start is not even shaped then.
+    // Mutation checks: build a password, or an entry that hides its text, as any other, and hide it
+    // after that.
+    #[test]
+    fn a_hidden_text_is_not_kept_as_its_field_is_built() {
+        use crate::widgets::password_entry::PasswordEntryC;
+        for (kind, is_shown, is_kept) in [
+            (Kind::Entry, true, true),
+            (Kind::Entry, false, false),
+            (Kind::PasswordEntry, true, false),
+        ] {
+            let mut props = Props::default();
+            props.set(PropName::Text, Prop::Str("geheim".into()));
+            props.set(PropName::Visibility, Prop::Bool(is_shown));
+            let mut hx = Headless::new();
+            let node = crate::css::node::Node::new("entry");
+            let text = if kind == Kind::Entry {
+                let mut c =
+                    <super::EntryC as Controller<String>>::build(&node, &props, &mut hx.cx());
+                Controller::<String>::measure(&mut c, (None, None), &mut hx.cx());
+                c.edit.buffer.clone()
+            } else {
+                let mut c =
+                    <PasswordEntryC as Controller<String>>::build(&node, &props, &mut hx.cx());
+                Controller::<String>::measure(&mut c, (None, None), &mut hx.cx());
+                c.edit.buffer.clone()
+            };
+            assert_eq!(text, "geheim");
+            let has_it = hx.cx().fonts.has_shaped("geheim");
+            assert_eq!(has_it, is_kept, "{kind:?} {is_shown}");
+        }
+    }
+
+    /// What was being composed is gone with the session, as a text is hidden, and that of a
+    /// password stays, whose session goes on.
+    // Mutation checks: keep it; drop that of a password too; drop it as a text is shown.
+    #[test]
+    fn what_is_composed_ends_as_the_text_is_hidden() {
+        use crate::widgets::password_entry::PasswordEntryC;
+        fn edit(c: &mut dyn Controller<String>) -> &mut crate::widgets::edit::TextEditState {
+            let is_entry = c.kind() == Kind::Entry;
+            let any: &mut dyn std::any::Any = c;
+            if is_entry {
+                &mut any.downcast_mut::<super::EntryC>().expect("it").edit
+            } else {
+                &mut any.downcast_mut::<PasswordEntryC>().expect("it").edit
+            }
+        }
+        for (kind, is_shown, is_left) in [
+            (Kind::Entry, false, false),
+            (Kind::Entry, true, true),
+            (Kind::PasswordEntry, false, true),
+            (Kind::PasswordEntry, true, true),
+        ] {
+            let mut hx = Headless::new();
+            let built = build_widget::<String>(kind, &Props::default());
+            let mut c = built.controller;
+            edit(c.as_mut()).set_visibility(!is_shown);
+            for event in [
+                Event::TextInputEnter,
+                Event::ImePreedit {
+                    text: "geh".into(),
+                    cursor_begin: 3,
+                    cursor_end: 3,
+                },
+            ] {
+                c.on_event(&event, &mut hx.event_cx::<String>(&built.node));
+            }
+            edit(c.as_mut()).set_visibility(is_shown);
+            assert!(edit(c.as_mut()).preedit.is_some());
+            c.tick(
+                std::time::Duration::ZERO,
+                &mut hx.event_cx::<String>(&built.node),
+            );
+            let left = edit(c.as_mut()).preedit.is_some();
+            assert_eq!(left, is_left, "{kind:?} {is_shown}");
+        }
+    }
+
+    /// The cache of what was shaped has nothing of a password that is shown, however long it is,
+    /// and that of a plain text.
+    // Mutation check: shape it as any other text.
+    #[test]
+    fn a_password_that_is_shown_is_not_kept_as_it_is_shaped() {
+        use crate::widgets::password_entry::PasswordEntryC;
+        for text in ["geheim".to_owned(), "geheim ".repeat(700)] {
+            for (kind, is_kept) in [(Kind::Entry, true), (Kind::PasswordEntry, false)] {
+                let mut hx = Headless::new();
+                let built = build_widget::<String>(kind, &Props::default());
+                let mut c = built.controller;
+                let any: &mut dyn std::any::Any = c.as_mut();
+                if let Some(c) = any.downcast_mut::<PasswordEntryC>() {
+                    c.edit.set_visibility(true);
+                }
+                let shown = Prop::Str(text.as_str().into());
+                c.set_prop(&built.node, PropName::Text, &shown, &mut hx.cx());
+                let size = c.measure((None, None), &mut hx.cx()).expect("a size");
+                assert!(size.0 > 20.0);
+                assert_eq!(hx.cx().fonts.has_shaped("geheim"), is_kept, "{kind:?}");
+            }
+        }
+    }
+
+    /// Mutation check: print the view as any other.
+    #[test]
+    fn a_view_does_not_print_what_it_hides() {
+        use crate::view::View;
+        use crate::widgets::entry::{EntryExt as _, entry};
+        use crate::widgets::password_entry::password_entry;
+        let printed = |view: View<String>| format!("{view:?}");
+        assert!(printed(entry("geheim")).contains("geheim"));
+        assert!(!printed(entry("geheim").visibility(false)).contains("geheim"));
+        assert!(!printed(password_entry("geheim")).contains("geheim"));
+        let said = crate::window::InputEvent::ImeCommit("geheim".into());
+        assert!(!format!("{said:?}").contains("geheim"));
     }
 }

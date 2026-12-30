@@ -600,7 +600,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 cursor_begin,
                 cursor_end,
             } => {
-                self.preedit = Some(Preedit {
+                self.preedit = (!text.is_empty()).then(|| Preedit {
                     text: text.clone(),
                     cursor_begin: *cursor_begin,
                     cursor_end: *cursor_end,
@@ -859,7 +859,7 @@ mod tests {
             // `TextViewC` builds with the cursor at 0; move it to the end
             // through the public key path before composing.
             c.on_event(&Event::Key(Headless::key("End")), &mut cx);
-            c.on_event(&Event::ImeCommit("\nthere".to_owned()), &mut cx)
+            c.on_event(&Event::ImeCommit("\nthere".into()), &mut cx)
         };
         assert_eq!(msgs, vec!["hi\nthere".to_owned()]);
     }

@@ -284,6 +284,28 @@ fn password_value_is_never_exposed() {
     );
 }
 
+/// Nor what an entry hides, from when it does.
+// Mutation check: go by the kind alone.
+#[test]
+fn what_an_entry_hides_is_never_exposed() {
+    use icedtea_ui::widgets::entry::EntryExt as _;
+    let mut hx = Harness::new();
+    let mut tree = A11yTree::new();
+    for (is_shown, role, value) in [
+        (true, Role::TextInput, Some("s3cret")),
+        (false, Role::PasswordInput, None),
+        (true, Role::TextInput, Some("s3cret")),
+    ] {
+        let (_root, instances) = build_all(&mut hx, vec![entry("s3cret").visibility(is_shown)]);
+        let update = tree.build_full(&instances, None);
+        let field = update.nodes.iter().find(|(_, node)| node.role() == role);
+        let (_, field) = field.expect("a field");
+        assert_eq!(field.value(), value, "{is_shown}");
+        let has_it = format!("{update:?}").contains("s3cret");
+        assert_eq!(has_it, is_shown, "{update:?}");
+    }
+}
+
 /// Lay a reconciled tree out the way the app loop does, so a test can hand
 /// [`A11yTree::build_full_with_layout`] real allocations. Every container is
 /// a column box and every leaf measures 40x20 — enough to give each node a

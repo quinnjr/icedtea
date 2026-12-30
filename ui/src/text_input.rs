@@ -8,9 +8,12 @@
 //! map to the wire `content_type` values. The live proxy wrapper
 //! ([`TextInputConn`]) and the `Window` wiring sit on top of this.
 
+use zeroize::Zeroize as _;
+
 use crate::css::node::Node;
 use crate::layout::{LayoutTree, Rect};
 use crate::widgets::edit::clamp_to_boundary;
+use crate::window::InputEvent;
 
 /// Apply an IME `commit_string` to `buffer`: replace the selection
 /// (`cursor`..`anchor`, `None` anchor means no selection) with `text`.
@@ -66,12 +69,49 @@ pub fn apply_delete_surrounding(
     (out, start)
 }
 
+/// What an IME has composed. It may be for a password: it is wiped when it is dropped, and only its
+/// length is printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Composed(String);
+
+impl std::ops::Deref for Composed {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Composed {
+    fn from(text: String) -> Self {
+        Composed(text)
+    }
+}
+
+impl From<&str> for Composed {
+    fn from(text: &str) -> Self {
+        Composed(text.to_owned())
+    }
+}
+
+impl std::fmt::Debug for Composed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
+impl Drop for Composed {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// An in-flight IME preedit: display-only text that never touches the buffer
 /// until a `commit_string` arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preedit {
     /// The composing text.
-    pub text: String,
+    pub text: Composed,
     /// Byte offset of the cursor within [`Preedit::text`].
     pub cursor_begin: i32,
     /// Selection end within [`Preedit::text`].
@@ -114,6 +154,12 @@ impl ContentHint {
     /// The text input is multiline.
     pub const MULTILINE: Self = Self(0x200);
 
+    /// This and `other`.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     /// The wire value.
     #[must_use]
     pub fn wire(self) -> u32 {
@@ -121,11 +167,75 @@ impl ContentHint {
     }
 }
 
+/// The longest text, in bytes, that is sent in a request. A message has 4096 with all that is in
+/// it, and the connection ends with one that is longer; `set_surrounding_text` asks for this.
+const MOST_SENT: usize = 4000;
+
+/// `text` as a request can have it: not too long, and without a NUL, which would end it.
+#[must_use]
+pub fn sendable(text: &str) -> String {
+    text[..clamp_to_boundary(text, MOST_SENT)].replace('\0', " ")
+}
+
+/// The part of `text` that is sent for a caret and what is selected from it to `anchor`: all of
+/// it, or as much as goes, with about as much before as after. What is selected is in it, unless
+/// it is too long itself.
+fn around(text: &str, cursor: usize, anchor: usize) -> std::ops::Range<usize> {
+    if text.len() <= MOST_SENT {
+        return 0..text.len();
+    }
+    let (mut first, mut last) = (cursor.min(anchor), cursor.max(anchor));
+    if last - first > MOST_SENT {
+        (first, last) = (cursor, cursor);
+    }
+    let before = (MOST_SENT - (last - first)) / 2;
+    let mut start = first.saturating_sub(before).min(text.len() - MOST_SENT);
+    let end = clamp_to_boundary(text, start + MOST_SENT);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    start..end
+}
+
+/// What an IME wants done, all of it at once with the `done` that comes last.
+#[derive(Debug, Default)]
+pub(crate) struct Said {
+    /// What is being composed, and where the caret is in it.
+    pub(crate) preedit: Option<(Composed, i32, i32)>,
+    pub(crate) commit: Option<Composed>,
+    /// How many bytes to take away before the caret and after it.
+    pub(crate) delete: (u32, u32),
+    /// Whether something is being composed since the last `done`.
+    composes: bool,
+}
+
+impl Said {
+    /// All of it, in the order that the protocol has it done in, whatever it was said in. What was
+    /// being composed is gone when nothing is said of it.
+    pub(crate) fn done(&mut self) -> impl Iterator<Item = InputEvent> + use<> {
+        let said = std::mem::take(self);
+        let (before, after) = said.delete;
+        let deletes = said.delete != (0, 0);
+        let delete = deletes.then_some(InputEvent::ImeDelete { before, after });
+        let preedit = said.preedit.unwrap_or_default();
+        self.composes = !preedit.0.is_empty();
+        let (text, cursor_begin, cursor_end) = preedit;
+        let preedit = (self.composes || said.composes).then_some(InputEvent::ImePreedit {
+            text,
+            cursor_begin,
+            cursor_end,
+        });
+        let commit = said.commit.map(InputEvent::ImeCommit);
+        delete.into_iter().chain(commit).chain(preedit)
+    }
+}
+
 /// One snapshot of the double-buffered client state, as one `commit` sends.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    /// The full buffer text.
-    pub surrounding: String,
+    /// The text around the caret. The offsets are in this. Nothing of a password: the IME is not
+    /// told that there is one.
+    pub surrounding: Option<String>,
     /// Cursor byte offset, as the wire's `i32`.
     pub cursor: i32,
     /// Anchor byte offset (`== cursor` when there is no selection).
@@ -138,7 +248,38 @@ pub struct Snapshot {
     pub cursor_rect: (i32, i32, i32, i32),
 }
 
+impl std::fmt::Debug for Snapshot {
+    /// Of the text only the length.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("surrounding", &self.surrounding.as_ref().map(String::len))
+            .field("cursor", &self.cursor)
+            .field("anchor", &self.anchor)
+            .field("hint", &self.hint)
+            .field("purpose", &self.purpose)
+            .field("cursor_rect", &self.cursor_rect)
+            .finish()
+    }
+}
+
 impl Snapshot {
+    /// Of a field whose text is nobody's business, nor how long it is.
+    #[must_use]
+    pub fn without_text(
+        hint: ContentHint,
+        purpose: ContentPurpose,
+        cursor_rect: (i32, i32, i32, i32),
+    ) -> Self {
+        Snapshot {
+            surrounding: None,
+            cursor: 0,
+            anchor: 0,
+            hint: hint.wire(),
+            purpose: purpose.wire(),
+            cursor_rect,
+        }
+    }
+
     /// Build a snapshot from live widget state. Offsets are clamped to
     /// `char` boundaries and saturated to the wire's `i32`: controllers
     /// always hold valid offsets, but this is the trust boundary, so it
@@ -157,10 +298,11 @@ impl Snapshot {
         }
         let cursor = clamp_to_boundary(buffer, cursor);
         let anchor = clamp_to_boundary(buffer, anchor.unwrap_or(cursor));
+        let part = around(buffer, cursor, anchor);
         Snapshot {
-            surrounding: buffer.to_owned(),
-            cursor: wire(cursor),
-            anchor: wire(anchor),
+            surrounding: Some(sendable(&buffer[part.clone()])),
+            cursor: wire(cursor - part.start),
+            anchor: wire(anchor.clamp(part.start, part.end) - part.start),
             hint: hint.wire(),
             purpose: purpose.wire(),
             cursor_rect,
@@ -238,11 +380,14 @@ impl PendingState {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentHint, ContentPurpose, PendingState, Snapshot, apply_commit_string};
+    use super::{
+        ContentHint, ContentPurpose, MOST_SENT, PendingState, Said, Snapshot, apply_commit_string,
+        apply_delete_surrounding, sendable,
+    };
 
     fn snapshot(surrounding: &str) -> Snapshot {
         Snapshot {
-            surrounding: surrounding.to_owned(),
+            surrounding: Some(surrounding.to_owned()),
             cursor: surrounding.len() as i32,
             anchor: surrounding.len() as i32,
             hint: 0,
@@ -340,5 +485,115 @@ mod tests {
         assert_eq!(ContentHint::HIDDEN_TEXT.wire(), 0x40);
         assert_eq!(ContentHint::SENSITIVE_DATA.wire(), 0x80);
         assert_eq!(ContentHint::MULTILINE.wire(), 0x200);
+    }
+
+    /// What is to go goes before what comes is there, and what is composed is after that.
+    // Mutation checks: the order it was said in; keep what was composed; say it again.
+    #[test]
+    fn what_an_ime_says_is_done_in_order() {
+        use crate::window::InputEvent::{ImeCommit, ImeDelete, ImePreedit};
+        let mut said = Said {
+            preedit: Some(("c".into(), 0, 1)),
+            commit: Some("b".into()),
+            delete: (3, 0),
+            ..Said::default()
+        };
+        let all: Vec<_> = said.done().collect();
+        let [
+            ImeDelete {
+                before: 3,
+                after: 0,
+            },
+            ImeCommit(put),
+            ImePreedit { text, .. },
+        ] = all.as_slice()
+        else {
+            panic!("{all:?}");
+        };
+        assert_eq!((&**put, &**text), ("b", "c"));
+        let next: Vec<_> = said.done().collect();
+        assert!(
+            matches!(next.as_slice(), [ImePreedit { text, .. }] if text.is_empty()),
+            "{next:?}"
+        );
+        assert_eq!(said.done().count(), 0);
+    }
+
+    /// Of a long text the part around the caret is sent, in whole characters, and all of a short
+    /// one. What is done to it is done to the text at the same place.
+    // Mutation checks: send all; cut anywhere; leave the offsets as they are in the text; the
+    // caret at the edge; do not hold on to the anchor.
+    #[test]
+    fn a_part_of_a_long_text_is_sent() {
+        for (unit, length) in [
+            ("a", 3999),
+            ("a", 4000),
+            ("a", 4001),
+            ("a", 4095),
+            ("a", 4096),
+            ("ö", 4096),
+            ("€", 4095),
+            ("🍵", 4096),
+            ("a€", 60_000),
+            ("🍵ö€a", 60_000),
+        ] {
+            let text = unit.repeat(length / unit.len());
+            let whole = |at: usize| crate::widgets::edit::clamp_to_boundary(&text, at);
+            let end = text.len();
+            for (cursor, anchor) in [
+                (0, 0),
+                (end, end),
+                (end / 2, end / 2),
+                (end / 2, end / 2 + 1500),
+                (end / 2 + 3990, end / 2),
+                (1, 0),
+                (end, 0),
+                (0, end),
+                (end - 7, end),
+            ] {
+                let (cursor, anchor) = (whole(cursor), whole(anchor));
+                let (hint, purpose) = (ContentHint::NONE, ContentPurpose::Normal);
+                let sent = Snapshot::new(&text, cursor, Some(anchor), hint, purpose, (0, 0, 0, 0));
+                let (part, at, to) = (
+                    sent.surrounding.as_ref().expect("a text"),
+                    sent.cursor as usize,
+                    sent.anchor as usize,
+                );
+                let case = format!(
+                    "{unit} {length} {cursor} {anchor}: {at} {to} {}",
+                    part.len()
+                );
+                assert!(part.len() <= MOST_SENT, "{case}");
+                assert!(part.len() > MOST_SENT.min(end) - 8, "{case}");
+                // Where it begins in the text.
+                let start = cursor - at;
+                assert_eq!(
+                    text.get(start..start + part.len()),
+                    Some(part.as_str()),
+                    "{case}"
+                );
+                assert_eq!(
+                    start + to,
+                    anchor.clamp(start, start + part.len()),
+                    "{case}"
+                );
+                if cursor.abs_diff(anchor) <= MOST_SENT - 8 {
+                    assert_eq!(start + to, anchor, "{case}");
+                }
+                // There is something on both sides, as far as there is.
+                assert!(at >= cursor.min(1), "{case}");
+                assert!(part.len() - at >= (end - cursor).min(1), "{case}");
+                let (before, after) = (at.min(9) as u32, (part.len() - at).min(5) as u32);
+                let (whole, now) = apply_delete_surrounding(&text, cursor, before, after);
+                let (cut, here) = apply_delete_surrounding(part, at, before, after);
+                assert_eq!(
+                    whole,
+                    format!("{}{cut}{}", &text[..start], &text[start + part.len()..])
+                );
+                assert_eq!(now, start + here);
+            }
+        }
+        assert_eq!(sendable("a\0b"), "a b");
+        assert_eq!(sendable(&"€".repeat(2000)).len(), 3999);
     }
 }

@@ -22,7 +22,7 @@ use crate::layout::Rect;
 use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::edit::{EditOutcome, TextEditState};
+use crate::widgets::edit::{EditOutcome, Privacy, TextEditState};
 use crate::widgets::{
     Adjustment, Orientation, PointerState, RepeatTimer, WidgetEnum, focus_on_press, is_for_child,
     left_press, shift_event,
@@ -330,7 +330,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             .min(20);
         let up = Node::with_classes("button", &["up"]);
         let down = Node::with_classes("button", &["down"]);
-        let edit = TextEditState::build(node, &Self::format(adj.value, digits), cx);
+        let edit = TextEditState::build(node, &Self::format(adj.value, digits), Privacy::Shown, cx);
         let this = SpinButtonC {
             edit,
             adj,

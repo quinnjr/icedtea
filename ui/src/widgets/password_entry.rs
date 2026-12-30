@@ -18,7 +18,7 @@ use crate::layout::Rect;
 use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::edit::{EditOutcome, TextEditState};
+use crate::widgets::edit::{EditOutcome, Privacy, TextEditState};
 use crate::widgets::{
     PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
 };
@@ -115,11 +115,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         // (mirrors `SearchEntryC::build`); without this no password entry
         // is ever a Tab stop.
         node.add_class(FOCUSABLE_CLASS);
-        let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        let mut edit = TextEditState::build(
+            node,
+            props.str(PropName::Text).unwrap_or(""),
+            Privacy::Password,
+            cx,
+        );
         edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
-        edit.visibility = false;
-        edit.keep_secret();
-        edit.reshape(cx);
         let caps_node = Node::with_classes("image", &["caps-lock-indicator"]);
         edit.text_node.append_child(&caps_node);
         let peek_node = props.bool(PropName::ShowArrow, false).then(|| {
@@ -152,7 +154,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 // Without the icon nothing could hide the password again.
                 if !wanted && self.peek {
                     self.peek = false;
-                    self.edit.visibility = false;
+                    self.edit.set_visibility(false);
                     self.edit.reshape(cx);
                 }
             }
@@ -197,7 +199,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 Some(Rect::new(0.0, 0.0, band.width, band.height)),
             ) {
                 self.peek = !self.peek;
-                self.edit.visibility = self.peek;
+                self.edit.set_visibility(self.peek);
                 peek.set_state(PseudoStates::CHECKED, self.peek);
                 cx.handled = true;
                 return Vec::new();
@@ -274,6 +276,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 msg.into_iter().collect()
             }
         }
+    }
+
+    fn tick(&mut self, _now: std::time::Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        self.edit
+            .ime_catch_up(cx, ContentHint::SENSITIVE_DATA, ContentPurpose::Password);
+        Vec::new()
+    }
+
+    fn next_deadline(&self, _now: std::time::Duration) -> Option<std::time::Duration> {
+        self.edit
+            .is_ime_behind()
+            .then_some(std::time::Duration::ZERO)
     }
 
     fn measure(
@@ -372,8 +386,8 @@ mod tests {
             .collect();
         assert_eq!(
             enables,
-            vec![(0x80, 8)],
-            "a password entry enables sensitive-data/password, saw {:?}",
+            vec![(0xc0, 8)],
+            "a password entry enables hidden-text, sensitive-data/password, saw {:?}",
             cx.cmds
         );
 
@@ -383,7 +397,7 @@ mod tests {
                 Handler::Text(Rc::new(|text: &str| text.to_owned())),
             );
         });
-        let msgs = c.on_event(&Event::ImeCommit("x".to_owned()), &mut cx);
+        let msgs = c.on_event(&Event::ImeCommit("x".into()), &mut cx);
         assert_eq!(msgs, vec!["hix".to_owned()]);
     }
 

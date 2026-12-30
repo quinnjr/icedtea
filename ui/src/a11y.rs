@@ -361,6 +361,7 @@ fn role_of(kind: Kind) -> Role {
     match kind {
         Kind::Button | Kind::ToggleButton | Kind::MenuButton | Kind::LinkButton => Role::Button,
         Kind::Label => Role::Label,
+        // One that hides its text is a [`Role::PasswordInput`]: see `fill`.
         Kind::Entry => Role::TextInput,
         Kind::SearchEntry => Role::SearchInput,
         Kind::PasswordEntry => Role::PasswordInput,
@@ -416,7 +417,9 @@ fn fill<Msg>(instance: &Instance<Msg>, node: &mut A11yNode, option_at: Option<(u
             }
         }
         Kind::Entry | Kind::SearchEntry => {
-            if let Some(text) = props.str(PropName::Text) {
+            if !props.bool(PropName::Visibility, true) {
+                node.set_role(Role::PasswordInput);
+            } else if let Some(text) = props.str(PropName::Text) {
                 node.set_value(text);
             }
             if let Some(hint) = props.str(PropName::Placeholder) {
