@@ -158,6 +158,8 @@ pub enum Msg {
     },
     /// It was asked for a while ago, or asked after.
     Late(u64),
+    /// It does not answer, as is known from before.
+    Stuck(u64),
     /// The names are there, or all of it.
     Listed {
         number: u64,
@@ -443,6 +445,13 @@ impl State {
         }
     }
 
+    fn does_not_answer(&mut self) {
+        self.is_late = true;
+        if self.listed().is_none() {
+            self.reading = Reading::Waiting;
+        }
+    }
+
     fn reveal_again(&mut self, id: Option<Id>) {
         self.reveal = (id, self.reveal.1 + 1);
     }
@@ -457,6 +466,9 @@ impl State {
         let selected = self.selected.as_deref();
         let is_gone = selected.is_some_and(|id| folder.place_of(id).is_none());
         let is_whole = folder.is_whole;
+        // An order that is being made is of what there was before.
+        self.sorting_number += 1;
+        let sort = (folder.sorting != self.sorting).then(|| self.sorted(Arc::clone(&folder)));
         (self.is_reading, self.is_heard, self.is_late) = (!is_whole, true, false);
         self.reading = Reading::Done(folder);
         self.now = now;
@@ -475,9 +487,20 @@ impl State {
         if is_first {
             effects.push(Effect::Focus);
         }
+        effects.extend(sort);
         effects.extend(self.draw());
         effects.extend(self.wait_for_midnight());
         effects
+    }
+
+    /// Have `folder` in the order that is wanted.
+    fn sorted(&mut self, folder: Arc<Folder>) -> Effect {
+        self.sorting_number += 1;
+        Effect::Sort {
+            number: self.sorting_number,
+            folder,
+            sorting: self.sorting,
+        }
     }
 
     /// Dates that read "Today" have to say something else then.
@@ -664,15 +687,22 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 return Vec::new();
             }
             if !std::mem::take(&mut state.is_heard) {
-                state.is_late = true;
-                if state.listed().is_none() {
-                    state.reading = Reading::Waiting;
-                }
+                state.does_not_answer();
             }
             // It may answer again, and then not.
             vec![Effect::WaitFor(number)]
         }
+        Msg::Stuck(number) => {
+            if number == state.number && state.is_reading {
+                state.does_not_answer();
+            }
+            Vec::new()
+        }
         Msg::Listed { number, .. } if number != state.number => Vec::new(),
+        // Another thread has had all of it since.
+        Msg::Listed {
+            result: Ok(folder), ..
+        } if !folder.is_whole && !state.is_reading => Vec::new(),
         Msg::Listed {
             number: _,
             result: Ok(folder),
@@ -726,19 +756,10 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
 fn sort(state: &mut State, sorting: Sorting) -> Vec<Effect> {
     state.sorting = sorting;
     let Some(folder) = state.listed().map(Arc::clone) else {
-        // It comes in the order that it was asked for in.
-        return vec![state.read()];
+        // It is sorted once it is there.
+        return Vec::new();
     };
-    // Its second half is on its way in the order there was, and is of no use then.
-    if !folder.is_whole {
-        return vec![state.read()];
-    }
-    state.sorting_number += 1;
-    vec![Effect::Sort {
-        number: state.sorting_number,
-        folder,
-        sorting,
-    }]
+    vec![state.sorted(folder)]
 }
 
 /// The folder that is open is not there, or is a file: show the nearest one above it that is.
@@ -950,6 +971,8 @@ pub(crate) mod tests {
         assert!(says(&m) && m.listed().is_some());
         told(&mut m, 1, true);
         assert!(!says(&m));
+        told(&mut m, 1, false);
+        assert!(m.listed().is_some_and(|folder| folder.is_whole));
         assert_eq!(update(&mut m, Msg::Late(1)), [], "that is over");
 
         update(&mut m, Msg::Reload);
@@ -1030,6 +1053,34 @@ pub(crate) mod tests {
         assert_eq!((&names.0, &all.0), (&Some(id("a.txt")), &Some(id("a.txt"))));
         assert!(names.1 < all.1, "again");
         assert_eq!(all, again, "it stays where the user has it");
+    }
+
+    /// The order can be changed while there is more to come, and nothing is read again for that.
+    // Mutation checks: read again; take what comes in the order it was asked for in.
+    #[test]
+    fn another_order_does_not_read_again() {
+        let mut m = state("/home/me");
+        let read = m.read();
+        assert_eq!(update(&mut m, Msg::Sort(By::Size)), []);
+        let effects = answer(&mut m, vec![read], some());
+        let sort = |effects: &[Effect]| {
+            let mut all = effects.iter();
+            all.find_map(|effect| match effect {
+                Effect::Sort {
+                    number,
+                    folder,
+                    sorting,
+                } => Some((*number, Arc::new(folder.sorted(*sorting)))),
+                _ => None,
+            })
+        };
+        let (number, folder) = sort(&effects).expect("it is sorted");
+        assert_eq!(folder.sorting.by, By::Size);
+        // What comes meanwhile is not taken back.
+        let read = update(&mut m, Msg::Reload);
+        answer(&mut m, read, vec![entry("new", What::File, 1, 0)]);
+        update(&mut m, Msg::Sorted { number, folder });
+        assert_eq!(m.shown()[0].id, id("new"));
     }
 
     /// The order is that of the whole folder, also of what is not shown.

@@ -128,6 +128,7 @@ impl Sorting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
     entries: Vec<Entry>,
+    pub sorting: Sorting,
     /// Without it more is on its way: there are all the names, but not all that is said of them.
     pub is_whole: bool,
     /// How many bytes are free where it is.
@@ -140,6 +141,7 @@ impl Folder {
         sort(&mut entries, sorting);
         Self {
             entries,
+            sorting,
             is_whole: true,
             free: None,
         }

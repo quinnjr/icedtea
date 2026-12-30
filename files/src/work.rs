@@ -2,8 +2,7 @@
 //! never end, and holds up no other.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use icedtea_ui::view::InboxSender;
@@ -20,23 +19,168 @@ const STEP: usize = 1024;
 const OFTEN: Duration = Duration::from_secs(1);
 
 /// How many folders may be read at the same time. More than one is only if some do not answer.
-const MOST: usize = 8;
+const MOST: usize = 64;
+
+/// How many threads may read the same folder. One that has yet to see that it is not wanted any
+/// more does no harm.
+const MOST_OF_ONE: usize = 2;
 
 /// Reads and sorts folders for one window.
 #[derive(Clone)]
 pub struct Worker {
     tx: InboxSender<Msg>,
-    /// The number of the folder that is wanted.
-    wanted: Arc<AtomicU64>,
-    running: Arc<AtomicUsize>,
+    runs: Runs,
 }
 
-/// One that is running.
-struct Running(Arc<AtomicUsize>);
+/// A thread that reads a folder.
+#[derive(Debug)]
+struct Run {
+    id: u64,
+    path: PathBuf,
+    /// The number that the folder is wanted by.
+    number: u64,
+    /// When it last got an answer.
+    heard: Instant,
+    has_names: bool,
+    /// It does not ask for what another thread waits for already.
+    is_brief: bool,
+    /// It is to begin, or to begin anew.
+    is_due: bool,
+}
 
-impl Drop for Running {
+impl Run {
+    fn is_stuck(&self, now: Instant) -> bool {
+        now.duration_since(self.heard) >= PATIENCE
+    }
+}
+
+#[derive(Debug, Default)]
+struct All {
+    /// The number of the folder that is wanted.
+    wanted: u64,
+    next: u64,
+    runs: Vec<Run>,
+}
+
+/// What is being read. A thread that waits for a disk cannot be ended, so none is started to wait
+/// for the same.
+#[derive(Clone, Debug, Default)]
+struct Runs(Arc<Mutex<All>>);
+
+/// What becomes of a folder that is asked for.
+#[derive(Debug, PartialEq, Eq)]
+enum Start {
+    /// It takes a new thread, with this id.
+    Thread(u64),
+    /// One that is there does it, once it has its answer. Until then the place `is_stuck`, or not.
+    Taken {
+        is_stuck: bool,
+    },
+    Refused(&'static str),
+}
+
+/// What a thread is to do next.
+#[derive(Debug, PartialEq, Eq)]
+struct Round {
+    number: u64,
+    is_brief: bool,
+}
+
+impl Runs {
+    fn all(&self) -> MutexGuard<'_, All> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Have the folder at `path` read by this number, and no other.
+    fn start(&self, number: u64, path: &Path, now: Instant) -> Start {
+        let mut all = self.all();
+        all.wanted = number;
+        let is_stuck_at = |run: &Run, has_names| run.is_stuck(now) && run.has_names == has_names;
+        let all = &mut *all;
+        let mut of_it = all.runs.iter_mut().filter(|run| run.path == path);
+        if let Some(run) = of_it.find(|run| is_stuck_at(run, false)) {
+            (run.number, run.is_due) = (number, true);
+            return Start::Taken { is_stuck: true };
+        }
+        let above = |run: &&Run| path.starts_with(&run.path) && is_stuck_at(run, false);
+        if all.runs.iter().any(|run| above(&run)) {
+            return Start::Refused("This place does not answer.");
+        }
+        // Its names can be had all the same.
+        let mut of_it = all.runs.iter_mut().filter(|run| run.path == path);
+        let is_brief = match of_it.find(|run| is_stuck_at(run, true)) {
+            Some(run) => {
+                (run.number, run.is_due) = (number, true);
+                true
+            }
+            None => false,
+        };
+        let of_it = all.runs.iter_mut().filter(|run| run.path == path);
+        let mut quick: Vec<_> = of_it.filter(|run| !run.is_stuck(now)).collect();
+        if quick.len() >= MOST_OF_ONE
+            && let Some(last) = quick.pop()
+        {
+            (last.number, last.is_due) = (number, true);
+            return Start::Taken { is_stuck: false };
+        }
+        if all.runs.len() >= MOST {
+            return Start::Refused("Too many places do not answer.");
+        }
+        all.next += 1;
+        all.runs.push(Run {
+            id: all.next,
+            path: path.to_path_buf(),
+            number,
+            heard: now,
+            has_names: false,
+            is_brief,
+            is_due: true,
+        });
+        Start::Thread(all.next)
+    }
+
+    /// What the thread `id` is to do now. After `None` it is no longer one of these, and ends.
+    fn next(&self, id: u64) -> Option<Round> {
+        let mut all = self.all();
+        let wanted = all.wanted;
+        let at = all.runs.iter().position(|run| run.id == id)?;
+        let run = &mut all.runs[at];
+        if !run.is_due || run.number != wanted {
+            all.runs.swap_remove(at);
+            return None;
+        }
+        (run.is_due, run.has_names, run.heard) = (false, false, Instant::now());
+        Some(Round {
+            number: run.number,
+            is_brief: run.is_brief,
+        })
+    }
+
+    /// The disk has answered the thread `id`. Is it to go on?
+    fn goes_on(&self, id: u64) -> bool {
+        let mut all = self.all();
+        let wanted = all.wanted;
+        let mut runs = all.runs.iter_mut();
+        runs.find(|run| run.id == id).is_some_and(|run| {
+            run.heard = Instant::now();
+            run.number == wanted && !run.is_due
+        })
+    }
+
+    fn has_names(&self, id: u64) {
+        let mut all = self.all();
+        if let Some(run) = all.runs.iter_mut().find(|run| run.id == id) {
+            run.has_names = true;
+        }
+    }
+}
+
+/// Also if its thread panics, or there is none.
+struct Ends(Runs, u64);
+
+impl Drop for Ends {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.all().runs.retain(|run| run.id != self.1);
     }
 }
 
@@ -45,26 +189,32 @@ impl Worker {
     pub fn new(tx: InboxSender<Msg>) -> Self {
         Self {
             tx,
-            wanted: Arc::default(),
-            running: Arc::default(),
+            runs: Runs::default(),
         }
     }
 
     /// Read the folder at `path` instead of any other that is being read. `known` is what was read
     /// of it before.
     pub fn list(&self, number: u64, path: PathBuf, sorting: Sorting, known: Option<Arc<Folder>>) {
-        self.wanted.store(number, Ordering::Relaxed);
-        if self.running.fetch_add(1, Ordering::Relaxed) >= MOST {
-            self.running.fetch_sub(1, Ordering::Relaxed);
-            let why = "Too many places do not answer.".to_owned();
-            self.tell(number, Err(Failure::Refused(why)));
-            return;
-        }
-        let running = Running(Arc::clone(&self.running));
+        let id = match self.runs.start(number, &path, Instant::now()) {
+            Start::Thread(id) => id,
+            Start::Taken { is_stuck } => {
+                if is_stuck {
+                    let _ = self.tx.send(Msg::Stuck(number));
+                }
+                return;
+            }
+            Start::Refused(why) => {
+                return self.tell(number, Err(Failure::Refused(why.to_owned())));
+            }
+        };
+        let ends = Ends(self.runs.clone(), id);
         let worker = self.clone();
         let read = move || {
-            let _running = running;
-            worker.read(number, &path, sorting, known.as_deref());
+            let _ends = ends;
+            while let Some(round) = worker.runs.next(id) {
+                worker.read(id, &round, &path, sorting, known.as_deref());
+            }
         };
         if let Err(err) = std::thread::Builder::new()
             .name("files-list".into())
@@ -77,8 +227,14 @@ impl Worker {
         }
     }
 
-    fn read(&self, number: u64, path: &Path, sorting: Sorting, known: Option<&Folder>) {
-        let is_wanted = || self.wanted.load(Ordering::Relaxed) == number;
+    fn read(
+        &self,
+        id: u64,
+        &Round { number, is_brief }: &Round,
+        path: &Path,
+        sorting: Sorting,
+        known: Option<&Folder>,
+    ) {
         let mut told = Instant::now();
         let mut tell_count = |count: usize| {
             if count % STEP == 0 || told.elapsed() >= OFTEN {
@@ -88,13 +244,14 @@ impl Worker {
         };
         let names = listing::read_names(path, |count| {
             tell_count(count);
-            is_wanted()
+            self.runs.goes_on(id)
         });
         let mut entries = match names {
             Ok(Some(entries)) => entries,
             Ok(None) => return,
             Err(failure) => return self.tell(number, Err(failure)),
         };
+        self.runs.has_names(id);
         if let Some(known) = known {
             listing::remember(&mut entries, known);
         }
@@ -104,14 +261,18 @@ impl Worker {
         let count = entries.len();
         let mut go_on = || {
             tell_count(count);
-            is_wanted()
+            self.runs.goes_on(id)
         };
         if listing::read_facts(path, &mut entries, Part::Near, &mut go_on).is_none() {
             return;
         }
         let has = |part: Part| entries.iter().any(|entry| part.has(entry));
-        if has(Part::Near) && has(Part::Far) {
+        if has(Part::Near) && (has(Part::Far) || is_brief) {
             self.tell_so_far(number, &entries, sorting);
+        }
+        if is_brief {
+            let _ = self.tx.send(Msg::Stuck(number));
+            return;
         }
         if listing::read_facts(path, &mut entries, Part::Far, go_on).is_some() {
             let mut folder = Folder::new(entries, sorting);
@@ -154,6 +315,78 @@ mod tests {
     use super::*;
     use crate::listing::By;
     use icedtea_ui::view::Inbox;
+
+    /// One place that does not answer takes one thread, and no other place is refused for it.
+    // Mutation checks: start one with each request; count those of all places together; take one
+    // that has the names of its folder for one that answers nothing.
+    #[test]
+    fn a_place_that_hangs_is_waited_for_once() {
+        let runs = Runs::default();
+        let (dead, start) = (Path::new("/net/dead"), Instant::now());
+        let Start::Thread(hung) = runs.start(1, dead, start) else {
+            panic!("a thread");
+        };
+        assert_eq!(
+            runs.next(hung),
+            Some(Round {
+                number: 1,
+                is_brief: false
+            })
+        );
+        let late = Instant::now() + PATIENCE;
+        for number in 2..100 {
+            let taken = runs.start(number, dead, late);
+            assert_eq!(taken, Start::Taken { is_stuck: true });
+        }
+        let below = runs.start(100, Path::new("/net/dead/below"), late);
+        assert!(matches!(below, Start::Refused(_)), "{below:?}");
+        assert_eq!(runs.all().runs.len(), 1);
+        let home = runs.start(101, Path::new("/home"), late);
+        assert!(matches!(home, Start::Thread(_)), "{home:?}");
+        // It answers, but one is elsewhere.
+        assert!(!runs.goes_on(hung));
+        assert_eq!(runs.next(hung), None);
+        assert!(matches!(runs.start(102, dead, late), Start::Thread(_)));
+    }
+
+    /// With a link that hangs its folder can be looked at again, and all of it comes once the link
+    /// answers.
+    // Mutation checks: refuse the folder; have the second thread follow the link too.
+    #[test]
+    fn a_folder_with_a_link_that_hangs_is_there_again() {
+        let runs = Runs::default();
+        let (home, start) = (Path::new("/home/me"), Instant::now());
+        let thread = |start| match start {
+            Start::Thread(id) => id,
+            other => panic!("{other:?}"),
+        };
+        let hung = thread(runs.start(1, home, start));
+        runs.next(hung);
+        runs.has_names(hung);
+        let late = Instant::now() + PATIENCE;
+        thread(runs.start(2, &home.join("Documents"), late));
+        let brief = thread(runs.start(3, home, late));
+        let round = |number, is_brief| Some(Round { number, is_brief });
+        assert_eq!(runs.next(brief), round(3, true));
+        assert_eq!(runs.next(brief), None);
+        assert!(!runs.goes_on(hung), "what it has is old");
+        assert_eq!(runs.next(hung), round(3, false));
+        assert!(runs.goes_on(hung));
+        assert_eq!(runs.next(hung), None);
+    }
+
+    /// However often a slow folder is asked for, few threads read it.
+    // Mutation check: do not count them.
+    #[test]
+    fn one_folder_has_few_threads() {
+        let (runs, now) = (Runs::default(), Instant::now());
+        for number in 0..50 {
+            runs.start(number, Path::new("/slow"), now);
+        }
+        let all = runs.all();
+        assert_eq!(all.runs.len(), MOST_OF_ONE);
+        assert_eq!(all.runs.last().map(|run| run.number), Some(49));
+    }
 
     /// What a worker tells, once all of it is there.
     fn told(inbox: &Inbox<Msg>) -> Vec<Arc<Folder>> {
