@@ -340,7 +340,7 @@ pub fn read_facts(
             if entry.is_link {
                 entry.what = match &stat {
                     Ok(stat) => what(FileType::from_raw_mode(stat.st_mode)),
-                    Err(_) => What::Broken,
+                    Err(err) => not_followed(*err),
                 };
                 if stat.is_err() {
                     stat = rustix::fs::statat(&folder, &*entry.id, AtFlags::SYMLINK_NOFOLLOW);
@@ -368,6 +368,15 @@ fn what(file: FileType) -> What {
         FileType::RegularFile => What::File,
         FileType::Symlink | FileType::Unknown => What::Unknown,
         _ => What::Special,
+    }
+}
+
+/// What a link is that cannot be followed.
+fn not_followed(why: Errno) -> What {
+    match why {
+        Errno::NOENT | Errno::NOTDIR | Errno::LOOP => What::Broken,
+        // It may lead somewhere all the same, as into a folder of another user.
+        _ => What::Unknown,
     }
 }
 
@@ -483,6 +492,22 @@ pub(crate) mod tests {
         );
         assert_eq!(folder.get(OsStr::new("sub")).and_then(Entry::bytes), None);
         assert!(free(dir.path()).is_some());
+    }
+
+    // Mutation check: take every link that cannot be followed for a broken one.
+    #[test]
+    fn a_link_that_may_not_be_followed_is_not_broken() {
+        let kind = |why| {
+            let link = Entry {
+                is_link: true,
+                ..entry("link", not_followed(why), 0, 0)
+            };
+            link.kind().name
+        };
+        assert_eq!(kind(Errno::NOENT), "Broken link");
+        assert_eq!(kind(Errno::LOOP), "Broken link");
+        assert_eq!(kind(Errno::ACCESS), "Link");
+        assert_eq!(kind(Errno::STALE), "Link");
     }
 
     // Mutation check: go only one up.
