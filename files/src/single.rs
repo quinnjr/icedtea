@@ -275,15 +275,7 @@ fn is_opened_elsewhere(conn: &Connection, folders: &[PathBuf]) -> zbus::Result<b
 /// The `file:` address of `path`, which any name can be told by.
 #[must_use]
 pub fn address_of(path: &Path) -> String {
-    let mut out = "file://".to_owned();
-    for byte in path.as_os_str().as_encoded_bytes() {
-        match byte {
-            b'/' | b'-' | b'.' | b'_' | b'~' => out.push(char::from(*byte)),
-            byte if byte.is_ascii_alphanumeric() => out.push(char::from(*byte)),
-            byte => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
+    format!("file://{}", crate::names::told_apart(path.as_os_str()))
 }
 
 #[cfg(test)]

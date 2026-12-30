@@ -23,7 +23,7 @@ use xkbcommon::xkb::keysyms;
 
 use crate::core::{Choice, Layout, Msg, Reading, State};
 use crate::listing::{By, Entry, Id, What};
-use crate::names::shown;
+use crate::names::{shown, told_apart};
 use crate::places::{COMPUTER, way_to};
 use crate::words;
 
@@ -367,7 +367,7 @@ impl Cells {
 
 /// The id of an item's node.
 fn node_of(id: &Id) -> String {
-    format!("item {}", id.to_string_lossy())
+    format!("item {}", told_apart(id))
 }
 
 fn items_of(state: &State) -> View<Msg> {
@@ -412,7 +412,11 @@ fn items_of(state: &State) -> View<Msg> {
             .vexpand(true)
             .halign(Align::Fill)
             .valign(Align::Fill)
-            .scroll_reset(&format!("{:?} {}", state.layout, state.folder.display()))
+            .scroll_reset(&format!(
+                "{:?} {}",
+                state.layout,
+                told_apart(state.folder.as_os_str())
+            ))
             .scroll_to(&reveal)
             .scroll_request(*times)
             .on_scrolled(Msg::Scrolled),
@@ -856,6 +860,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Names from an old archive are often no text, and look the same.
+    // Mutation check: have the node's id be what is shown.
+    #[test]
+    fn two_items_that_look_the_same_are_two() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut m = state("/home/me");
+        let read = m.read();
+        let named = |name: &[u8]| Entry {
+            id: Arc::from(std::ffi::OsStr::from_bytes(name)),
+            ..entry("", What::File, 1, 0)
+        };
+        let both = vec![named(b"H\xf6he"), named(b"H\xe4he")];
+        answer(&mut m, vec![read], both);
+        let probe = probe(m, (1000, 640), ColorScheme::Dark);
+        let ids = probe.root().descendants().filter_map(|node| node.id());
+        let ids = ids.map(|id| id.as_str().to_owned());
+        let ids: std::collections::BTreeSet<_> = ids.filter(|id| id.starts_with("item ")).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
     }
 
     /// What is out of view takes as much room as what is in it, and has nothing in it. All that is

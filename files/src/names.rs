@@ -22,6 +22,21 @@ pub fn shown(name: &OsStr) -> String {
     name.chars().map(sign).collect()
 }
 
+/// `name` for the program itself: every other name has another one, also if both are no text.
+/// Letters without accents, digits and some signs are what they are.
+#[must_use]
+pub fn told_apart(name: &OsStr) -> String {
+    let mut out = String::new();
+    for byte in name.as_bytes() {
+        match byte {
+            b'/' | b'-' | b'.' | b'_' | b'~' => out.push(char::from(*byte)),
+            byte if byte.is_ascii_alphanumeric() => out.push(char::from(*byte)),
+            byte => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// What names are sorted by: letters without regard to their case, and numbers by their value.
 /// Letters with accents come after all others; the order of the user's language comes with GLib.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +99,16 @@ mod tests {
         for unseen in ["\u{200b}", "\u{2066}", "\u{85}", "\u{2028}", "\u{feff}"] {
             assert_eq!(of(unseen.as_bytes()), "\u{fffd}", "{unseen:?}");
         }
+    }
+
+    // Mutation check: take what is no text for the same sign.
+    #[test]
+    fn two_names_are_never_one() {
+        let of = |name: &[u8]| told_apart(OsStr::from_bytes(name));
+        assert_eq!(of(b"/a/B-1_2.txt~"), "/a/B-1_2.txt~");
+        assert_ne!(of(b"H\xf6he"), of(b"H\xe4he"));
+        assert_ne!(of(b"%41"), of(b"A"));
+        assert_eq!(of("ö b".as_bytes()), "%C3%B6%20b");
     }
 
     // Mutation checks: compare the digits as text; mind the case.
