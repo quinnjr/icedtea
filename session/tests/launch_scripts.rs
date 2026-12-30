@@ -291,6 +291,44 @@ fn the_services_find_the_pointers_that_there_are_to_choose_from() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// X11 programs that the compositor does not start itself find Xwayland too.
+// Mutation check: do not read the file, or leave the display of another session.
+#[test]
+fn wayland_env_mode_publishes_the_x11_display_if_there_is_one() {
+    for (name, says) in [
+        (
+            Some(":7"),
+            "set-environment\nWAYLAND_DISPLAY=wayland-3\nDISPLAY=:7\n",
+        ),
+        (None, "unset-environment\nDISPLAY\n"),
+    ] {
+        let dir = tmpdir(name.map_or("no-x11", |_| "x11"));
+        let unit = dir.join("runtime/icedtea-compositor");
+        let tools = dir.join("bin");
+        for new in [&unit, &tools] {
+            fs::create_dir_all(new).expect("a directory");
+        }
+        let _listener = UnixListener::bind(dir.join("runtime/wayland-3")).expect("bind socket");
+        if let Some(name) = name {
+            fs::write(unit.join("x11-display"), name).expect("write");
+        }
+        let recorded = dir.join("systemctl.argv");
+        fake_tool(&tools, "systemctl", &recorded, 0);
+        let path = std::env::var("PATH").unwrap_or_default();
+        let out = Command::new(wait_script())
+            .arg("wayland-env")
+            .env("XDG_RUNTIME_DIR", dir.join("runtime"))
+            .env("PATH", format!("{}:{path}", tools.display()))
+            .env("ICEDTEA_WAIT_TIMEOUT", "2")
+            .output()
+            .expect("run");
+        assert!(out.status.success(), "{out:?}");
+        let argv = fs::read_to_string(&recorded).expect("systemctl was called");
+        assert!(argv.contains(says), "{argv}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn name_mode_ignores_activatable_names() {
     let dir = tmpdir("name-activatable");

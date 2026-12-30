@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Thunar's own action asks Xfce for a terminal. This one asks for the
+     desktop's: icedtea-xdg-terminals.list. -->
+<actions>
+  <action>
+    <icon>utilities-terminal</icon>
+    <patterns>*</patterns>
+    <name>Open Terminal Here</name>
+    <unique-id>icedtea-open-terminal</unique-id>
+    <command>sh -c 'cd "$1" &amp;&amp; exec xdg-terminal-exec' sh %f</command>
+    <description>Open a terminal in this folder</description>
+    <startup-notify/>
+    <directories/>
+  </action>
+</actions>

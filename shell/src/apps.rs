@@ -1,6 +1,6 @@
 //! Tells the programs that are not ours whether the user wants it light or dark, and the accent.
 //!
-//! There are two places where they look, and both tell them at once when it changes:
+//! There are three places where they look, and all tell them at once when it changes:
 //!
 //! - The settings portal, `org.freedesktop.appearance`: Firefox, Chromium, Qt from 6.5 on,
 //!   libadwaita, and all that is in a sandbox. `xdg-desktop-portal` asks a backend for it, which
@@ -8,6 +8,7 @@
 //! - GNOME's settings: GTK outside of a sandbox. GTK 4 goes by `color-scheme`. GTK 3 only knows
 //!   themes by their names, so with its own one it gets that or its dark version, and with any
 //!   other the user has chosen that.
+//! - A file for terminals: see [`crate::terminals`].
 //!
 //! In GNOME's settings are also the themes, the pointer and the font that the user has chosen in
 //! ours. What they have not is left as it is there. One that is taken back, or not installed any
@@ -18,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write as _};
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -41,7 +42,8 @@ const NAMESPACE: &str = "org.freedesktop.appearance";
 const SCHEME: &str = "color-scheme";
 const ACCENT: &str = "accent-color";
 
-/// The unit of the shell sets it: only in a session of ours are GNOME's settings ours to change.
+/// The unit of the shell sets it: only in a session of ours are GNOME's settings ours to change,
+/// and the user's terminals.
 pub const SETS_GSETTINGS: &str = "ICEDTEA_SETS_GSETTINGS";
 
 /// What the portal says of `look`.
@@ -110,10 +112,11 @@ impl Portal {
 }
 
 /// Tells the other programs, each kind on a thread of its own: neither the bus nor `gsettings`
-/// may hold up what the shell itself looks like.
+/// nor a disk may hold up what the shell itself looks like.
 pub struct Apps {
     portal: Sender<News>,
     gsettings: Option<Sender<Told>>,
+    terminals: Option<Sender<ColorScheme>>,
 }
 
 /// What GTK programs are to have.
@@ -136,7 +139,8 @@ impl Apps {
         let (portal, news) = mpsc::channel();
         let closed = portal.clone();
         spawn("look-portal", move || keep_portal(&news, &closed));
-        let gsettings = std::env::var_os(SETS_GSETTINGS).map(|_| {
+        let is_ours = std::env::var_os(SETS_GSETTINGS).is_some();
+        let gsettings = is_ours.then(|| {
             let (tx, told) = mpsc::channel();
             spawn("look-gsettings", move || {
                 keep_gsettings(&told, Kept::usual_file(), LIMITS)
@@ -147,7 +151,16 @@ impl Apps {
             });
             tx
         });
-        Apps { portal, gsettings }
+        let terminals = is_ours.then(|| {
+            let (tx, told) = mpsc::channel();
+            spawn("look-terminals", move || crate::terminals::keep(&told));
+            tx
+        });
+        Apps {
+            portal,
+            gsettings,
+            terminals,
+        }
     }
 
     /// Tell them of `look` and the `themes` that are chosen, those that ask from now on and those
@@ -160,7 +173,20 @@ impl Apps {
                 themes: themes.clone(),
             }));
         }
+        if let Some(terminals) = &self.terminals {
+            let _ = terminals.send(look.scheme);
+        }
     }
+}
+
+/// Have `file` be `text`, or stay as it is.
+pub(crate) fn replace(file: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(file.parent().unwrap_or(file))?;
+    let new = file.with_extension("new");
+    let mut to = File::create(&new)?;
+    to.write_all(text.as_bytes())?;
+    to.sync_all()?;
+    std::fs::rename(new, file)
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) {
@@ -517,15 +543,7 @@ impl Kept {
             format!("{key}\t{had}\t{}\n", own.ours.join("\t"))
         };
         let text: String = self.all()?.iter().map(line).collect();
-        let write = || {
-            std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
-            let new = file.with_extension("new");
-            let mut to = File::create(&new)?;
-            to.write_all(text.as_bytes())?;
-            to.sync_all()?;
-            std::fs::rename(new, &file)
-        };
-        write().map_err(|err: std::io::Error| format!("{}: {err}", file.display()))
+        replace(&file, &text).map_err(|err| format!("{}: {err}", file.display()))
     }
 
     /// Set `key` to `value`, and keep what there was, unless that is ours.

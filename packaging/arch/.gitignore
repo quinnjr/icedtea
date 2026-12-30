@@ -1,0 +1,6 @@
+# Of makepkg.
+/icedtea/
+/pkg/
+/src/
+*.log
+*.pkg.tar*

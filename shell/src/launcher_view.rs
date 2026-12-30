@@ -8055,10 +8055,11 @@ mod tests {
         );
         // Without a setting the compositor tries the default one, which may
         // be installed here.
-        let default = if try_exec_resolves(DEFAULT_TERMINAL) {
+        let (terminal, _) = terminal_argv("").unwrap();
+        let default = if try_exec_resolves(&terminal) {
             "Could not launch Vim".to_string()
         } else {
-            format!("Vim needs a terminal, and {DEFAULT_TERMINAL} is not installed")
+            format!("Vim needs a terminal, and {terminal} is not installed")
         };
         for blank in ["", " ", "''"] {
             assert_eq!(status("vim", blank), default);

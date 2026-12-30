@@ -1,0 +1,5 @@
+# The terminals of an icedtea session, in the order of the desktop's own default.
+# xdg-terminal-exec does not know the Terminal setting: whoever changes that one
+# puts the same terminal into ~/.config/xdg-terminals.list.
+foot.desktop
+Alacritty.desktop

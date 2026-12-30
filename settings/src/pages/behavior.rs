@@ -6,7 +6,7 @@
 //! though the value it writes is `working.appearance.snap_gap` — the config
 //! layout is not part of this migration.
 
-use icedtea_registry_schema::behavior::DEFAULT_TERMINAL;
+use icedtea_registry_schema::behavior::terminal_argv;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{self as w, EntryExt, SpinButtonExt};
 
@@ -72,7 +72,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     );
     let terminal = {
         w::entry(&b.terminal)
-            .placeholder(DEFAULT_TERMINAL)
+            .placeholder(&terminal_argv("").map(|argv| argv.0).unwrap_or_default())
             .tooltip(
                 "An app's command is added at the end, after an option that takes one, if yours \
                  needs it (alacritty -e).",

@@ -14,7 +14,6 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 Environment=RUST_LOG=info
-Environment=GDK_BACKEND=wayland
 # GTK programs go by the mode of ours, light or dark (shell/src/apps.rs).
 Environment=ICEDTEA_SETS_GSETTINGS=1
 ExecStartPre=/usr/bin/env icedtea-wait name org.icedtea.Clipboard

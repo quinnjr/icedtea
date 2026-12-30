@@ -14,6 +14,10 @@ pub const TERMINAL: &str = "/org/icedtea/behavior/terminal";
 /// The terminal a program that needs one opens in, unless configured.
 pub const DEFAULT_TERMINAL: &str = "foot";
 
+/// What opens instead when that one is not installed: `icedtea-desktop` comes
+/// with this one.
+const OTHER_TERMINAL: &str = "alacritty -e";
+
 pub fn specs() -> Vec<KeySpec> {
     vec![
         spec(
@@ -89,10 +93,23 @@ impl Behavior {
 }
 
 /// The program and arguments that open a terminal, given the [`TERMINAL`]
-/// setting: the default one's when that is blank, or names no program.
+/// setting: the default one's when that is blank, or names no program. For a
+/// default that is not installed, [`OTHER_TERMINAL`] steps in if it is.
 #[must_use]
 pub fn terminal_argv(setting: &str) -> Option<(String, Vec<String>)> {
-    parse_spawn_argv(setting).or_else(|| parse_spawn_argv(DEFAULT_TERMINAL))
+    terminal_argv_of(setting, icedtea_desktop_entry::try_exec_resolves)
+}
+
+fn terminal_argv_of(
+    setting: &str,
+    is_installed: impl Fn(&str) -> bool,
+) -> Option<(String, Vec<String>)> {
+    let argv = parse_spawn_argv(setting).or_else(|| parse_spawn_argv(DEFAULT_TERMINAL))?;
+    if argv.0 != DEFAULT_TERMINAL || is_installed(DEFAULT_TERMINAL) {
+        return Some(argv);
+    }
+    let other = parse_spawn_argv(OTHER_TERMINAL).filter(|(program, _)| is_installed(program));
+    Some(other.unwrap_or(argv))
 }
 
 /// Word-splits a `"spawn"` action's command string into a program plus its
@@ -167,7 +184,7 @@ pub fn parse_spawn_argv(cmd: &str) -> Option<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_spawn_argv, terminal_argv};
+    use super::{parse_spawn_argv, terminal_argv_of};
 
     // These pin `parse_spawn_argv` as a direct argv builder, not a shell
     // invocation: it must never see `sh -c` semantics (no pipes, no `$VAR`
@@ -267,8 +284,26 @@ mod tests {
             Some((program.to_string(), args))
         };
         for blank in ["", " ", "''"] {
-            assert_eq!(terminal_argv(blank), argv("foot", &[]));
+            assert_eq!(terminal_argv_of(blank, |_| true), argv("foot", &[]));
         }
-        assert_eq!(terminal_argv("'my term' -e"), argv("my term", &["-e"]));
+        let own = terminal_argv_of("'my term' -e", |_| false);
+        assert_eq!(own, argv("my term", &["-e"]));
+    }
+
+    // Mutation check: take the other one without asking whether it is there, or
+    // for a terminal the user chose, and an assertion fails.
+    #[test]
+    fn alacritty_steps_in_for_a_default_that_is_not_installed() {
+        let opens = |setting: &str, installed: &[&str]| {
+            let argv = terminal_argv_of(setting, |program| installed.contains(&program));
+            let (program, args) = argv.unwrap();
+            [vec![program], args].concat().join(" ")
+        };
+        for setting in ["foot", ""] {
+            assert_eq!(opens(setting, &["alacritty"]), "alacritty -e");
+            assert_eq!(opens(setting, &["alacritty", "foot"]), "foot");
+            assert_eq!(opens(setting, &[]), "foot", "what is to be installed");
+        }
+        assert_eq!(opens("kitty", &["alacritty"]), "kitty");
     }
 }

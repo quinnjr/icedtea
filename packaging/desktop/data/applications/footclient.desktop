@@ -1,0 +1,9 @@
+# Started by other programs, or for testing: not for the start menu of icedtea.
+# A copy in ~/.local/share/applications comes before this one.
+[Desktop Entry]
+Type=Application
+Name=Foot Client
+Exec=footclient
+Icon=foot
+NoDisplay=true
+Categories=System;TerminalEmulator;

@@ -15,7 +15,7 @@ wrapper over wlroots 0.20.
 | `icedtea-clipboard` | Headless clipboard-history daemon (`org.icedtea.Clipboard`). |
 | `icedtea-notifications` | Notification daemon serving `org.freedesktop.Notifications` + an `org.icedtea.Notifications` query/DND surface. |
 | `icedtea-session` | logind/seat daemon serving `org.icedtea.Session`: lock/suspend/hibernate/poweroff/reboot, idle→lock, and sleep + power-key inhibitors. |
-| `icedtea-locker` | The lock screen: an `ext-session-lock-v1` client that checks the password with PAM. Each distribution's `/etc/pam.d/icedtea-locker` is in `locker/pam`. |
+| `icedtea-locker` | The lock screen: an `ext-session-lock-v1` client that checks the password with PAM. The session starts it, unless `locker_command` names another. Each distribution's `/etc/pam.d/icedtea-locker` is in `locker/pam`. |
 | `icedtea-system` | Sound, network, Bluetooth, power and brightness for the taskbar and the settings app, over `org.icedtea.System`. |
 | `icedtea-settings` | Settings & multi-monitor display-manager app. |
 | `icedtea-shell` | Shell surfaces (taskbar) driving the compositor over D-Bus. |
@@ -26,7 +26,6 @@ wrapper over wlroots 0.20.
 | `icedtea-registry-schema` | The first-party schema union, typed domain structs, and the one-shot `config.redb` importer. |
 | `icedtea-registryd` | The registry broker daemon — sole opener of `registry.redb`. |
 | `icedtea-registry-cli` | The generic `registry` CLI (`get/set/list/watch/dump/load/spec`). Belongs on `PATH`: notices tell the user which `registry` command to run. |
-| `icedtea-locker` | The lock screen, `icedtea-locker`: a Wayland client that asks PAM. Not finished: it has no text or picture yet, and nothing starts it by itself. |
 | `icedtea-harness` | Test harness that boots a headless compositor and drives it as a real Wayland/D-Bus client. |
 
 ## Status
@@ -84,6 +83,45 @@ dbus-run-session -- cargo run -p icedtea-compositor
 wlroots picks the backend from `WAYLAND_DISPLAY` or `DISPLAY`; `WLR_BACKENDS=x11`
 or `wayland` insists on one. The installed session is a Wayland session only:
 display managers do not offer it under X11.
+
+## Installing on Arch Linux
+
+`packaging/arch` builds three packages from the `develop` branch:
+
+| Package | What it is |
+|---------|------------|
+| `icedtea-git` | The desktop itself. |
+| `icedtea-theming-git` | One look for GTK 3 and 4, Qt and terminals, in icedtea sessions only. |
+| `icedtea-desktop-git` | Programs and services for a full desktop. Needs the other two. |
+
+The full desktop uses [wdm](https://github.com/quinnjr/wdm) as the login manager.
+It is in the AUR, where `makepkg` does not look, so it comes first, with its
+greeter from the same build:
+
+```sh
+git clone https://aur.archlinux.org/wdm-wayland.git ../wdm-wayland
+(cd ../wdm-wayland && makepkg -si)
+cd packaging/arch
+makepkg -si
+```
+
+For the desktop alone, without wdm and the programs:
+
+```sh
+cd packaging/arch
+makepkg -s
+sudo pacman -U icedtea-git-*.pkg.tar.zst
+```
+
+No service is enabled. For networks, Bluetooth, power modes and printing, and to
+log in with wdm, which needs seatd, from the next start on:
+
+```sh
+sudo systemctl enable --now NetworkManager bluetooth power-profiles-daemon cups.socket
+sudo systemctl enable seatd wdm
+```
+
+If another login manager is enabled, disable that one first.
 
 ## License
 

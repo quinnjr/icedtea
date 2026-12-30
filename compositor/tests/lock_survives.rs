@@ -18,6 +18,7 @@ use icedtea_harness::{
     CapturedFrame, IdleNotifyClient, OutputChange, OutputManagerClient, OutputPowerClient,
     ScreencopyClient, SessionLockClient, VirtualKeyboardClient, advertised_globals, runtime_dir,
 };
+use icedtea_registry::Value;
 
 const ABSENT: u8 = LockScreenState::Absent as u8;
 const BLANK: u8 = LockScreenState::Blank as u8;
@@ -58,9 +59,17 @@ impl Session {
         };
         let schema = icedtea_registry_schema::schema();
         let store = icedtea_registry::store::Store::open(&session.registry(), schema);
-        let color = icedtea_registry::Value::Str("#204060".to_string());
+        let color = Value::Str("#204060".to_string());
         let path = icedtea_registry_schema::appearance::PALETTE_BACKGROUND;
         store.expect("registry").set(path, &color).expect("set");
+        // Found before the wallpapers of a desktop that is installed here, which have no color.
+        let pictures = session.settings.path().join("icedtea/wallpapers");
+        std::fs::create_dir_all(&pictures).expect("made");
+        for mode in ["dark", "light"] {
+            let picture = image::RgbImage::from_pixel(8, 8, image::Rgb([0x20, 0x40, 0x60]));
+            let file = pictures.join(format!("waves-{mode}.png"));
+            picture.save(file).expect("saved");
+        }
         Some(session)
     }
 
@@ -84,6 +93,7 @@ impl Session {
     fn start_with(&self, set: impl FnOnce(&mut Command)) -> (Killed, String) {
         let mut compositor = command(runtime_dir(), "headless", &self.address);
         compositor.env("ICEDTEA_REGISTRY_DB", self.registry());
+        compositor.env("XDG_DATA_HOME", self.settings.path());
         set(&mut compositor);
         compositor.env("RUNTIME_DIRECTORY", self.unit_dir.path());
         let mut compositor = Killed(compositor.spawn().expect("spawn the compositor"));
@@ -289,13 +299,12 @@ fn no_client_is_served_before_the_lock() {
             assert!(Instant::now() < deadline, "no socket");
         };
         assert!(is_black(&socket), "the desktop shows");
-        assert_eq!(
-            std::fs::read_dir(session.unit_dir.path())
-                .expect("the unit's directory")
-                .count(),
-            1,
-            "the private socket is still there"
-        );
+        let left = std::fs::read_dir(session.unit_dir.path()).expect("the unit's directory");
+        let left = left.flatten().map(|entry| entry.file_name());
+        let private: Vec<_> = left
+            .filter(|name| name != "session-lock" && name != "x11-display")
+            .collect();
+        assert!(private.is_empty(), "the private socket is still there");
         drop(compositor);
         for suffix in ["", ".lock"] {
             let _ = std::fs::remove_file(format!("{socket}{suffix}"));
@@ -639,7 +648,7 @@ fn only_safe_key_bindings_work_while_locked() {
             key: key.to_string(),
         };
         let path = icedtea_registry_schema::keybindings::path_for(action);
-        let combo = icedtea_registry::Value::Record(combo.record());
+        let combo = Value::Record(combo.record());
         store.set(&path, &combo).expect("set");
     }
     drop(store);
@@ -1437,7 +1446,7 @@ fn nobody_unlocks_a_machine_that_is_about_to_sleep() {
         return;
     };
     let (system, held, _) = serve_logind(&session);
-    set_locker(&session);
+    set_locker(&session, &Value::Str("true".to_string()));
     let (_compositor, socket) = session.start();
     wait_for("the hold", || is_held(&held).filter(|is| *is));
     let mut locker = locked_by_a_locker(&session);
@@ -1500,6 +1509,8 @@ fn whoever_locked_by_hand_can_unlock_before_sleep() {
     let Some(session) = Session::new() else {
         return;
     };
+    // The desktop's own is there if it is installed here.
+    set_locker(&session, &Value::Null);
     let (system, held, _) = serve_logind(&session);
     let (_compositor, _socket) = session.start();
     wait_for("the hold", || is_held(&held).filter(|is| *is));
@@ -1527,13 +1538,12 @@ fn serve_logind(session: &Session) -> (Connection, Held, Holder) {
     (system.expect("serve logind"), held, holder)
 }
 
-fn set_locker(session: &Session) {
+fn set_locker(session: &Session, locker: &Value) {
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&session.registry(), schema);
-    let locker = icedtea_registry::Value::Str("true".to_string());
     let store = store.expect("registry");
     store
-        .set("/org/icedtea/power/locker_command", &locker)
+        .set("/org/icedtea/power/locker_command", locker)
         .expect("set");
 }
 
@@ -1565,7 +1575,7 @@ fn sleep_without_the_session_daemon(has_settings: bool) {
     let registry = session.registry();
     let schema = icedtea_registry_schema::schema();
     let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
-    let locker = icedtea_registry::Value::Str("true".to_string());
+    let locker = Value::Str("true".to_string());
     store
         .set("/org/icedtea/power/locker_command", &locker)
         .expect("set");

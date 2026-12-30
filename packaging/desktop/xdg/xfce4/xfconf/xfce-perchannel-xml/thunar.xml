@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Icons in the side pane that take the colour of the text. In colour, Adwaita
+     has the ones for home and for recent files only in dark grey, which is all
+     but invisible in dark mode. What the user sets in Thunar comes first. -->
+<channel name="thunar" version="1.0">
+  <property name="misc-symbolic-icons-in-sidepane" type="bool" value="true"/>
+</channel>

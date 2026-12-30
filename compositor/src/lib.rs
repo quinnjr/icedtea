@@ -40,6 +40,18 @@ const BOOT_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
 /// How often it is asked for them until then.
 const BOOT_ASKS: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// Leave the name of the X11 display, or that there is none, in the unit's runtime directory.
+/// `icedtea-wait wayland-env` publishes it from there, to all that the compositor does not start.
+fn leave_x11_display(dir: &std::path::Path, name: Option<&str>) -> std::io::Result<()> {
+    let file = dir.join("x11-display");
+    match name {
+        Some(name) => std::fs::write(file, name),
+        // That of a compositor that crashed.
+        None if file.exists() => std::fs::remove_file(file),
+        None => Ok(()),
+    }
+}
+
 /// The settings, if they can be read within `limit`. The registry daemon is started along
 /// with us, and may not be there at first. If they cannot, [`follow_settings`] has them read as
 /// soon as it answers.
@@ -211,8 +223,8 @@ pub fn run() -> wlr::Result<()> {
         tracing::error!(%err, "session locking is unavailable");
     }
     // A failure here is one of the compositor: better none than an unlocked one.
-    let boot_lock = match lock_dir.filter(|_| was_locked) {
-        Some(dir) => Some(lock::BootLock::prepare(&display, &dir).map_err(cannot_lock)?),
+    let boot_lock = match lock_dir.as_deref().filter(|_| was_locked) {
+        Some(dir) => Some(lock::BootLock::prepare(&display, dir).map_err(cannot_lock)?),
         None => None,
     };
     if let Err(err) = runtime.create_idle_notifier(&display) {
@@ -283,6 +295,12 @@ pub fn run() -> wlr::Result<()> {
     // children. Must come after `create_seat`, whose seat the bridge needs.
     if let Err(err) = runtime.create_xwayland(&display, true) {
         tracing::error!(%err, "Xwayland (X11 application support) is unavailable");
+    }
+    // Before the Wayland socket is there: who waits for that one then looks for this.
+    if let Some(dir) = &lock_dir
+        && let Err(err) = leave_x11_display(dir, runtime.xwayland_display_name().as_deref())
+    {
+        tracing::error!(%err, "only what this starts itself finds the X11 display");
     }
 
     if let Some(boot_lock) = &boot_lock {
@@ -552,6 +570,18 @@ pub fn create_compat_globals(
 mod tests {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
+
+    // Mutation check: keep the file when there is no name.
+    #[test]
+    fn the_x11_display_is_left_for_the_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left = || std::fs::read_to_string(dir.path().join("x11-display")).ok();
+        super::leave_x11_display(dir.path(), None).expect("nothing to remove");
+        super::leave_x11_display(dir.path(), Some(":3")).expect("write");
+        assert_eq!(left().as_deref(), Some(":3"));
+        super::leave_x11_display(dir.path(), None).expect("remove");
+        assert_eq!(left(), None);
+    }
 
     use icedtea_registry::{Registry, Store};
 

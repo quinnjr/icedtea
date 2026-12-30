@@ -107,6 +107,9 @@ install -m 0644 /home/vagrant/icedtea-wm/session/launch/portal/icedtea-portals.c
 install -d -m 0755 /usr/share/wayland-sessions
 rm -f /usr/share/xsessions/icedtea.desktop
 install -m 0644 /home/vagrant/icedtea-wm/session/launch/icedtea.desktop /usr/share/wayland-sessions/icedtea.desktop
+# The entry names the program only, as it is right for a package. Here it is in
+# /usr/local, which a display manager need not search.
+sed -i 's|Exec=icedtea-|Exec=/usr/local/bin/icedtea-|' /usr/share/wayland-sessions/icedtea.desktop
 
 # Container harness, not DE architecture: this box's login path is wdm (a
 # Wayland display manager) and its config is checked in so provisioning is
@@ -138,6 +141,5 @@ install -d -m 0755 /home/vagrant/.config/environment.d
 cat > /home/vagrant/.config/environment.d/99-icedtea-vm.conf <<'EOF'
 WLR_RENDERER=pixman
 GSK_RENDERER=cairo
-GDK_BACKEND=wayland
 EOF
 chown -R vagrant:vagrant /home/vagrant/.config

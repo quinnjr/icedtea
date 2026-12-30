@@ -1,0 +1,25 @@
+# The window colours of icedtea's dark mode.
+
+[colors.primary]
+background = "#1a1a1a"
+foreground = "#f2f2f2"
+
+[colors.normal]
+black = "#2d2d2d"
+red = "#e0535c"
+green = "#2ec27e"
+yellow = "#e5b310"
+blue = "#6b9bd8"
+magenta = "#c061cb"
+cyan = "#33b8cc"
+white = "#c0c0c0"
+
+[colors.bright]
+black = "#8a8a8a"
+red = "#ff7b81"
+green = "#57e389"
+yellow = "#f8e45c"
+blue = "#9cc0ee"
+magenta = "#dc8add"
+cyan = "#7fdcea"
+white = "#ffffff"

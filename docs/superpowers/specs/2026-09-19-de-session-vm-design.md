@@ -686,7 +686,7 @@ path and the DE's real boot path are one artifact.
 > with `sleep`s) is retired: wdm now starts the systemd user target.
 
 **Environment.** The environment the current script sets per-component moves
-into the units as far as it is universal (`GDK_BACKEND=wayland`, `RUST_LOG`),
+into the units as far as it is universal (`RUST_LOG`),
 and the VM-specific renderer choice (`WLR_RENDERER=pixman`,
 `GSK_RENDERER=cairo`) moves into a guest-only environment drop-in at
 `~/.config/environment.d/99-icedtea-vm.conf` (read by the user manager's
