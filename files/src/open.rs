@@ -64,21 +64,30 @@ pub fn plan(
     default_for: impl Fn(&[String]) -> Option<Program>,
 ) -> Plan {
     let mut groups = Vec::<Group>::new();
-    let mut runs = Vec::new();
+    let mut runs = Vec::<Risk>::new();
     for path in paths {
         let name = shown(path.file_name().unwrap_or(path.as_os_str()));
-        let (types, can_run) = match look(path) {
+        let (types, can_run, leads_to) = match look(path) {
             Found::Folder if paths.len() == 1 => return Plan::Folder(path.clone()),
             Found::Folder => continue,
             Found::Not(why) => return Plan::Not(format!("“{name}” {why}")),
-            Found::File { types, can_run } => (types, can_run),
+            Found::File {
+                types,
+                can_run,
+                leads_to,
+            } => (types, can_run, leads_to),
         };
         let Some(program) = default_for(&types) else {
             return Plan::Not(format!("There is no program that opens “{name}”."));
         };
         // No list of kinds is complete, so it goes by the program too.
         if program.is_runner || (can_run && !program.is_editor) {
-            runs.push((name, program.name.clone(), can_run));
+            runs.push(Risk {
+                name,
+                leads_to,
+                program: program.name.clone(),
+                can_run,
+            });
         }
         match groups.iter_mut().find(|group| group.program == program) {
             Some(group) => group.paths.push(path.clone()),
@@ -102,8 +111,24 @@ pub fn plan(
     Plan::Start(groups, asked.map(|text| Question { text, action }))
 }
 
+/// A file that could run.
+struct Risk {
+    name: String,
+    /// The name of what it leads to, if it is a link.
+    leads_to: Option<String>,
+    program: String,
+    /// By what it is. If not, by what its program is.
+    can_run: bool,
+}
+
 /// What is asked of a file that `program` could run, and how many there are.
-fn about_running((name, program, can_run): &(String, String, bool), count: usize) -> String {
+fn about_running(risk: &Risk, count: usize) -> String {
+    let Risk {
+        name,
+        leads_to,
+        program,
+        can_run,
+    } = risk;
     let (it, is) = match count {
         1 => ("it", "it is"),
         _ => ("them", "they are"),
@@ -116,7 +141,10 @@ fn about_running((name, program, can_run): &(String, String, bool), count: usize
             count - 1
         ),
     };
-    format!("{what} Open {it} only if you know where {is} from.")
+    let link = leads_to.as_ref();
+    let link = link.map(|to| format!(" It leads to “{to}”."));
+    let link = link.filter(|_| count == 1).unwrap_or_default();
+    format!("{what}{link} Open {it} only if you know where {is} from.")
 }
 
 /// Have `send` start the program of each group with its files. `Err` is what the user hears.
@@ -426,6 +454,10 @@ mod tests {
             assert!(question.text.contains(program), "{question:?}");
             assert_eq!(question.action, format!("Open with {program}"));
         }
+        std::os::unix::fs::symlink("setup.exe", at("cat.png")).expect("linked");
+        let (_, question) = asks(&["cat.png"]);
+        let question = question.expect("one").text;
+        assert!(question.starts_with("“cat.png” is") && question.contains("leads to “setup.exe”"));
         assert_eq!(asks(&["photo.png"; 10]), (1, None));
         let (_, question) = asks(&["photo.png"; 11]);
         assert_eq!(question.expect("one").action, "Open 11 files");

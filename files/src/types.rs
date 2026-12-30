@@ -241,6 +241,8 @@ pub enum Found {
     File {
         types: Vec<String>,
         can_run: bool,
+        /// The name of what a link leads to, if it is another.
+        leads_to: Option<String>,
     },
     /// Why not, after its name.
     Not(&'static str),
@@ -281,7 +283,13 @@ pub fn look_at(path: &Path, types: &Types) -> Found {
     let (types, can_run) = kind_of(name, &head[..length], types);
     // Whoever has it goes by the name that it is given.
     let can_run = can_run || is_named_to_run(path.file_name().unwrap_or_default());
-    Found::File { types, can_run }
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+    let is_other = is_link && path.file_name() != Some(name);
+    Found::File {
+        types,
+        can_run,
+        leads_to: is_other.then(|| crate::names::shown(name)),
+    }
 }
 
 enum NotOpen {
@@ -522,16 +530,17 @@ pub(crate) mod tests {
         symlink(".", at("here")).expect("linked");
         mknodat(CWD, at("pipe"), FileType::Fifo, Mode::RWXU, 0).expect("made");
         let of = |name: &str| look_at(&at(name), &types);
-        let file = |of: &str, can_run| Found::File {
+        let file = |of: &str, can_run, leads_to: Option<&str>| Found::File {
             types: vec![of.to_owned()],
             can_run,
+            leads_to: leads_to.map(str::to_owned),
         };
         assert_eq!(
             of("photo.png"),
-            file("application/x-ms-dos-executable", true)
+            file("application/x-ms-dos-executable", true, Some("setup.exe"))
         );
-        assert_eq!(of("note.bat"), file("text/plain", true));
-        assert_eq!(of("note.txt"), file("text/plain", false));
+        assert_eq!(of("note.bat"), file("text/plain", true, Some("note.txt")));
+        assert_eq!(of("note.txt"), file("text/plain", false, None));
         assert_eq!(of("here"), Found::Folder);
         for not in ["gone.txt", "pipe", "none"] {
             assert!(matches!(of(not), Found::Not(_)), "{not}");
