@@ -107,8 +107,8 @@ fn saw(seen: &Arc<Mutex<Vec<bool>>>, expected: bool, timeout: Duration) -> bool 
     }
 }
 
-/// How long the first read may take, on a host that is too busy to answer sooner.
-const STALL: Duration = Duration::from_secs(5);
+/// How long the first answer may take, on a host that is too busy to give it sooner.
+const STALL: Duration = Duration::from_secs(10);
 
 /// Do a step, and tell what came of it and how long that took: it is shown if the test fails.
 fn timed<T: Debug>(step: &str, does: impl FnOnce() -> T) -> T {
@@ -122,8 +122,8 @@ fn timed<T: Debug>(step: &str, does: impl FnOnce() -> T) -> T {
 /// is woken again, which could hide that the first wake-up was lost. The output's first frames
 /// may wake it as well, so what the test asks later is not retried.
 fn first_answer() -> zbus::Result<(bool, u8)> {
-    let bus = zbus::connection::Builder::session().method_timeout(2 * STALL);
-    let reply = icedtea_bus::connect(bus)?.call_method(
+    let bus = zbus::connection::Builder::session();
+    let reply = icedtea_registry::bus::connect(bus, STALL)?.call_method(
         Some(COMPOSITOR_BUS_NAME),
         COMPOSITOR_PATH,
         Some(COMPOSITOR_IFACE),
@@ -131,18 +131,6 @@ fn first_answer() -> zbus::Result<(bool, u8)> {
         &(),
     )?;
     reply.body().deserialize()
-}
-
-/// The lock state, asked for again for a while as long as there is no answer in time.
-fn first_lock_state(wm: &ZbusWmClient) -> LockState {
-    let started = Instant::now();
-    loop {
-        let state = timed("first lock_state", || wm.lock_state());
-        if state != LockState::Unreachable || started.elapsed() >= STALL {
-            return state;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 // Mutation checks: give the service another wake handle than that of the loop; pass on its
@@ -197,7 +185,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
 
     // Unlocked polarity, through the production client.
     assert_eq!(
-        first_lock_state(&wm),
+        timed("lock_state", || wm.lock_state()),
         LockState::Unlocked,
         "the real compositor starts unlocked"
     );

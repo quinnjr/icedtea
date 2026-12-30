@@ -131,20 +131,13 @@ fn a_configure_resize_relayouts_and_repaints() {
     // `Maximize` command's real one -- so "any line that differs from
     // `first`" is not enough; wait specifically for the one that carries
     // `MAXIMIZED`, which is the actual event under test.
-    let started = std::time::Instant::now();
-    let maximized = loop {
-        if let Some(line) = support::probe_report(report.path())
-            .into_iter()
-            .find(|line| line.starts_with("configure ") && line.contains("MAXIMIZED"))
-        {
-            break Some(line);
-        }
-        if started.elapsed() > Duration::from_secs(10) {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    .expect("maximizing produced no second configure");
+    let look = || {
+        let mut lines = probe_report(report.path()).into_iter();
+        lines.find(|line| line.starts_with("configure ") && line.contains("MAXIMIZED"))
+    };
+    let maximized = probe
+        .wait_for("a maximized configure", Duration::from_secs(10), look)
+        .expect("maximizing produced no second configure");
     assert_ne!(maximized, first, "the size did not change");
     assert!(
         maximized.contains("MAXIMIZED"),
@@ -335,16 +328,14 @@ fn a_virtual_keyboard_types_into_the_entry_and_the_glyphs_appear() {
         }
         dark
     };
-    let started = std::time::Instant::now();
-    let mut frame = screencopy.capture();
-    let mut bounds = locate_entry(&frame);
-    let mut dark = bounds.map_or(0, |b| count_dark(&frame, b));
-    while dark <= 8 && started.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(support::CAPTURE_POLL);
-        frame = screencopy.capture();
+    let mut bounds = None;
+    let mut dark = 0;
+    let _ = probe.wait_for("glyphs on screen", Duration::from_secs(10), || {
+        let frame = screencopy.capture();
         bounds = locate_entry(&frame);
         dark = bounds.map_or(0, |b| count_dark(&frame, b));
-    }
+        (dark > 8).then_some(())
+    });
     assert!(
         bounds.is_some(),
         "the entry's own background never appeared on screen: {:?}",
@@ -464,25 +455,21 @@ fn a_held_key_repeats_through_pump_and_types_more_than_one_glyph() {
     // the repeat timer.
     //
     // The deadline is the shared `REACT_TIMEOUT` rather than a snug multiple
-    // of 600ms + 1/25s: the loop breaks the moment a second glyph shows up,
+    // of 600ms + 1/25s: the wait ends the moment a second glyph shows up,
     // so a generous ceiling costs a passing run nothing and only stops a
     // loaded machine — where the delay, the pumps and the report write can
     // all slip — from failing a working repeat.
     keyboard.key_down(KEY_H);
-    let deadline = std::time::Instant::now() + support::REACT_TIMEOUT;
     let mut last = String::new();
-    while std::time::Instant::now() < deadline {
+    let _ = probe.wait_for("a repeated glyph", support::REACT_TIMEOUT, || {
         keyboard.pump();
-        std::thread::sleep(Duration::from_millis(50));
         last = probe_report(report.path())
             .into_iter()
             .rev()
             .find_map(|l| l.strip_prefix("typed ").map(str::to_owned))
             .unwrap_or_default();
-        if last.len() > 1 {
-            break;
-        }
-    }
+        (last.len() > 1).then_some(())
+    });
     keyboard.key_up(KEY_H);
     keyboard.pump();
 

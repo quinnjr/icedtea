@@ -58,7 +58,7 @@ impl Reaper {
     /// # Panics
     ///
     /// If the program has ended without it: then it does not come any more.
-    fn wait_for<T>(
+    pub fn wait_for<T>(
         &self,
         what: &str,
         timeout: Duration,
