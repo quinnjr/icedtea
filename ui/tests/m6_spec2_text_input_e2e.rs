@@ -576,7 +576,10 @@ fn an_input_method_gets_no_password() {
     has(1, "bgeheimc");
     std::thread::sleep(Duration::from_millis(200));
     im.pump();
-    assert_eq!(texts(&im), before.0, "of the password");
+    // The plain text may come once more, as its caret is told of again once it is laid out.
+    let mut since = texts(&im).split_off(before.0.len());
+    since.retain(|text| text != "a");
+    assert_eq!(since, [""; 0], "of the password");
 
     // Then of an entry: all until it hides it, and nothing from there on, in another session.
     let sessions = im.activates();
