@@ -500,8 +500,7 @@ impl GalleryModel {
 /// Fold one message into the model and print its log line.
 ///
 /// The print is the whole reason the gate can make *model* assertions across
-/// a process boundary; stdout is block-buffered when piped, so every line is
-/// flushed immediately.
+/// a process boundary.
 pub fn update(model: &mut GalleryModel, msg: GalleryMsg) -> Cmd<GalleryMsg> {
     let line = msg.log_line();
     match msg {
@@ -524,9 +523,7 @@ pub fn update(model: &mut GalleryModel, msg: GalleryMsg) -> Cmd<GalleryMsg> {
         | GalleryMsg::Search(_)
         | GalleryMsg::Closed(_) => {}
     }
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "msg {line}");
-    let _ = out.flush();
+    say(&line);
     model.log.push(line);
     Cmd::None
 }
@@ -1481,7 +1478,27 @@ pub fn run(opts: &Options) -> Result<(), AppError> {
     };
     let window =
         Window::open(spec, compile_sheet(opts), FontDatabase::new()).map_err(AppError::Surface)?;
-    App::new(model, update, scrolled_page).run(window)
+    let mut is_told = false;
+    App::new(model, update, scrolled_page)
+        .on_frame(move |window| {
+            // Asked once only, as it may take a moment.
+            let is_there = crate::icons::all_drawn() && (is_told || window.has_all_icons());
+            if is_there && !is_told {
+                say(ALL_ICONS);
+            }
+            is_told = is_there;
+        })
+        .run(window)
+}
+
+/// What the gallery says once it shows all its icons.
+pub const ALL_ICONS: &str = "all icons are there";
+
+/// Print a line for a test. As stdout is block-buffered when piped, each is flushed.
+fn say(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "msg {line}");
+    let _ = out.flush();
 }
 
 #[cfg(test)]

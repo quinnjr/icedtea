@@ -12,6 +12,7 @@ use icedtea_harness::{
     CapturedFrame, Compositor, OutputChange, OutputManagerClient, ScreencopyClient,
     VirtualPointerClient,
 };
+use icedtea_ui::gallery::ALL_ICONS;
 use support::{pixel_at, probe_points_sized, spawn_gallery_painting, wait_for_gallery};
 
 /// Once it has been the same for a while: on a busy machine the app may take longer to heed the
@@ -53,6 +54,10 @@ fn shown(compositor: &Compositor, scale: f64, widget: &str, painting: &str) -> V
     let points = probe_points_sized("light", widget, size);
     let gallery = spawn_gallery_painting(&socket, "light", widget, size, painting);
     let _ = wait_for_gallery(&gallery, &mut screencopy, probe, empty);
+
+    // An icon that is late may come after any rest: it is tried again after up to 25 s.
+    let has_icons = gallery.wait_msg(ALL_ICONS, Duration::from_secs(120));
+    assert!(has_icons, "{widget} still waits for an icon");
 
     let mut frames = vec![settled(&mut screencopy)];
     for point in points.iter().take(4) {

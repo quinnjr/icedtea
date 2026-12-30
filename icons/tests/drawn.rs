@@ -167,7 +167,8 @@ fn another_theme_is_drawn_at_once() {
 /// afterwards though nobody asks again.
 ///
 /// Mutation check: take a helper that was killed for one that got to its end;
-/// or do not try again; or do not tell who looked.
+/// or do not try again; or do not tell who looked; or say that all are drawn while one waits for
+/// the next try.
 #[test]
 fn an_icon_that_was_late_comes_by_itself() {
     let _alone = alone();
@@ -181,6 +182,8 @@ fn an_icon_that_was_late_comes_by_itself() {
         for _ in 0..50 {
             let drawn = paint(&mut theme, &path, 24, 1);
             assert_eq!(drawn.is_some(), name == "half", "{name}");
+            // Of `half` the size that is asked for is there.
+            assert_eq!(icedtea_icons::all_drawn(), name == "half", "{name}");
             std::thread::sleep(Duration::from_millis(2));
         }
         std::fs::write(dir.path().join("ready"), "").expect("written");
@@ -188,6 +191,7 @@ fn an_icon_that_was_late_comes_by_itself() {
         // The last word is "yes": nothing is owed any more.
         std::thread::sleep(Duration::from_millis(1500));
         assert!(started(dir.path(), name) <= 3, "{name}");
+        assert!(icedtea_icons::all_drawn(), "{name}");
     }
 }
 

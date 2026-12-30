@@ -466,6 +466,14 @@ pub(crate) fn can_be_drawn(
     answer
 }
 
+/// Whether there is a last word on each icon that was looked for: it is drawn, or will not be.
+/// Whoever looked for one may not have heard of that yet.
+#[must_use]
+pub fn all_drawn() -> bool {
+    // What a helper is at is wanted until it is done.
+    table().icons.values().all(|entry| entry.wanted.is_empty())
+}
+
 /// Everything may be another by now: look at each icon again when it is next
 /// used. Until then what there is stays.
 pub(crate) fn expire() {

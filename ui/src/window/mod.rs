@@ -2380,6 +2380,13 @@ impl Window {
         Ok(true)
     }
 
+    /// Whether all icons that were looked for are drawn and painted, or will not be. Of one that
+    /// has only just come this waits a moment for the news.
+    #[must_use]
+    pub fn has_all_icons(&self) -> bool {
+        crate::icons::all_drawn() && !self.has_other_icons()
+    }
+
     /// Whether an icon came that is not painted yet, or is about to.
     pub(crate) fn has_other_icons(&self) -> bool {
         let wait = rustix::event::Timespec {
