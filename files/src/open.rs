@@ -1,8 +1,10 @@
 //! Opening files: what each of them is, which program has it, and what is asked before.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Expiry, OPEN_WITH_LASTS,
@@ -17,9 +19,13 @@ use crate::names::shown;
 use crate::programs::{MimeApps, Program, default_for};
 use crate::single::address_of;
 use crate::types::{Found, Types, look_at};
+use crate::work::PATIENCE;
 
 /// How many files are opened without asking.
 const MANY: usize = 10;
+
+/// How many may hang in one folder that answers itself.
+const MOST_BESIDE: usize = 3;
 
 /// How many may be waited for. More than one is only if a place does not answer.
 const MOST_THREADS: usize = 16;
@@ -49,19 +55,19 @@ pub enum Plan {
     Not(String),
 }
 
-/// Look at each of `paths`. If one of them cannot be opened none is, and the user hears of that
+/// `look` at each of `paths`. If one of them cannot be opened none is, and the user hears of that
 /// one.
 #[must_use]
 pub fn plan(
     paths: &[PathBuf],
-    types: &Types,
+    look: impl Fn(&Path) -> Found,
     default_for: impl Fn(&[String]) -> Option<Program>,
 ) -> Plan {
     let mut groups = Vec::<Group>::new();
     let mut runs = Vec::new();
     for path in paths {
         let name = shown(path.file_name().unwrap_or(path.as_os_str()));
-        let (types, can_run) = match look_at(path, types) {
+        let (types, can_run) = match look(path) {
             Found::Folder if paths.len() == 1 => return Plan::Folder(path.clone()),
             Found::Folder => continue,
             Found::Not(why) => return Plan::Not(format!("“{name}” {why}")),
@@ -191,10 +197,68 @@ fn send(program: &str, addresses: &[String]) -> Option<(OpenOutcome, u32)> {
     Some((OpenOutcome::from_wire(outcome)?, started))
 }
 
+/// What a thread looks at.
+#[derive(Clone, Debug)]
+struct At {
+    path: PathBuf,
+    since: Instant,
+    /// Its folder has answered.
+    has_folder: bool,
+}
+
+/// What is being looked at. A thread that waits for a disk cannot be ended, so none is started to
+/// wait for the same.
+#[derive(Clone, Debug, Default)]
+struct Looks {
+    all: Arc<Mutex<HashMap<u64, At>>>,
+    next: Arc<AtomicU64>,
+}
+
+impl Looks {
+    fn all<T>(&self, change: impl FnOnce(&mut HashMap<u64, At>) -> T) -> T {
+        change(&mut self.all.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The one of `paths` that would not answer. If a folder does, but what is in it does not, as
+    /// with a link to somewhere else, the rest of it is still looked at, until a few hang.
+    fn stuck<'a>(&self, paths: &'a [PathBuf], now: Instant) -> Option<&'a PathBuf> {
+        self.all(|all| {
+            let hung = |at: &&At| now.duration_since(at.since) >= PATIENCE;
+            let hung: Vec<_> = all.values().filter(hung).collect();
+            paths.iter().find(|path| {
+                let beside = |at: &&&At| at.path.parent() == path.parent();
+                let beside: Vec<_> = hung.iter().filter(beside).collect();
+                let is_same = beside.iter().any(|at| at.path == **path || !at.has_folder);
+                is_same || beside.len() >= MOST_BESIDE
+            })
+        })
+    }
+
+    /// `look` at each path that this gets, and have it known meanwhile.
+    fn along(&self, look: impl Fn(&Path) -> Found) -> impl Fn(&Path) -> Found {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let looks = self.clone();
+        move |path| {
+            let at = At {
+                path: path.to_owned(),
+                since: Instant::now(),
+                has_folder: false,
+            };
+            looks.all(|all| all.insert(id, at));
+            let _ = path.parent().map(std::fs::symlink_metadata);
+            looks.all(|all| all.get_mut(&id).map(|at| at.has_folder = true));
+            let found = look(path);
+            looks.all(|all| all.remove(&id));
+            found
+        }
+    }
+}
+
 /// Opens files for one window, each request on a thread of its own: a disk may never answer.
 #[derive(Clone)]
 pub struct Opener {
     tx: InboxSender<Msg>,
+    looks: Looks,
     running: Arc<AtomicUsize>,
 }
 
@@ -211,19 +275,25 @@ impl Opener {
     pub fn new(tx: InboxSender<Msg>) -> Self {
         Self {
             tx,
+            looks: Looks::default(),
             running: Arc::default(),
         }
     }
 
     /// Find out what `paths` are.
     pub fn look(&self, number: u64, paths: Vec<PathBuf>) {
-        let look = move || Msg::Planned {
-            number,
-            plan: plan_for_user(&paths),
-        };
         let failed = |why| Msg::Planned {
             number,
             plan: Plan::Not(why),
+        };
+        if let Some(path) = self.looks.stuck(&paths, Instant::now()) {
+            let _ = self.tx.send(failed(no_answer(path)));
+            return;
+        }
+        let looks = self.looks.clone();
+        let look = move || Msg::Planned {
+            number,
+            plan: plan_for_user(&paths, &looks),
         };
         self.run(look, failed);
     }
@@ -261,14 +331,15 @@ impl Opener {
 }
 
 /// [`plan`] with what this user has.
-fn plan_for_user(paths: &[PathBuf]) -> Plan {
+fn plan_for_user(paths: &[PathBuf], looks: &Looks) -> Plan {
     let registry: Option<Registry> = icedtea_registry_schema::connect_in_time()
         .inspect_err(|err| tracing::warn!(%err, "no registry for the user's programs"))
         .ok();
     let types = Types::read(&icedtea_desktop_entry::data_dirs());
     let dirs = icedtea_desktop_entry::app_dirs();
     let lists = MimeApps::of_user(&dirs);
-    plan(paths, &types, |types| {
+    let look = looks.along(|path| look_at(path, &types));
+    plan(paths, look, |types| {
         default_for(types, registry.as_ref(), &lists, &dirs)
     })
 }
@@ -277,6 +348,12 @@ fn plan_for_user(paths: &[PathBuf]) -> Plan {
 #[must_use]
 pub fn name_of(path: &Path) -> String {
     path.file_name().map(shown).unwrap_or_default()
+}
+
+/// What is said of one that does not answer.
+#[must_use]
+pub fn no_answer(path: &Path) -> String {
+    format!("“{}” does not answer, and was not opened.", name_of(path))
 }
 
 #[cfg(test)]
@@ -329,7 +406,7 @@ mod tests {
         };
         let of = |names: &[&str]| {
             let paths: Vec<_> = names.iter().map(|name| at(name)).collect();
-            plan(&paths, &types, find)
+            plan(&paths, |path| look_at(path, &types), find)
         };
         let asks = |names: &[&str]| match of(names) {
             Plan::Start(groups, question) => (groups.len(), question),
@@ -362,6 +439,47 @@ mod tests {
         assert_eq!(of(&["."]), Plan::Folder(at(".")));
         assert!(matches!(of(&["odd.bin"]), Plan::Not(why) if why.contains("no program")));
         assert!(matches!(of(&["notes.txt", "gone"]), Plan::Not(_)));
+    }
+
+    /// What hangs is not waited for a second time, and does not keep the user from the rest.
+    // Mutation checks: refuse none; refuse one that has only just begun; all in the folder of a
+    // link that hangs; none however many there are.
+    #[test]
+    fn a_file_that_hangs_is_waited_for_once() {
+        let looks = Looks::default();
+        let (now, late) = (Instant::now(), Instant::now() + PATIENCE);
+        let add = |id, path: &str, has_folder| {
+            let path = path.into();
+            let since = now;
+            let at = At {
+                path,
+                since,
+                has_folder,
+            };
+            looks.all(|all| all.insert(id, at));
+        };
+        let is_stuck = |path: &str, now| looks.stuck(&[path.into()], now).is_some();
+        add(1, "/net/dead/a", false);
+        add(2, "/home/me/link", true);
+        assert!(!is_stuck("/net/dead/a", now), "it may be slow");
+        for stuck in ["/net/dead/a", "/net/dead/b", "/home/me/link"] {
+            assert!(is_stuck(stuck, late), "{stuck}");
+        }
+        for works in ["/home/me/a", "/net/a", "/net/dead"] {
+            assert!(!is_stuck(works, late), "{works}");
+        }
+        add(3, "/home/me/other", true);
+        add(4, "/home/me/third", true);
+        assert!(is_stuck("/home/me/a", late));
+
+        let looks = Looks::default();
+        let look = looks.along(|path| {
+            assert!(looks.all(|all| all.values().any(|at| at.path == path && at.has_folder)));
+            Found::Folder
+        });
+        look(Path::new("/"));
+        look(Path::new("/tmp/a"));
+        assert!(looks.all(|all| all.is_empty()));
     }
 
     /// More than the compositor takes at once goes in more than one call, and it is said how far

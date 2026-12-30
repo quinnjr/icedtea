@@ -12,7 +12,7 @@ use jiff::Zoned;
 
 use crate::kinds;
 use crate::listing::{By, Entry, Failure, Folder, Id, MOST_READ, Sorting, What};
-use crate::open::{Group, Plan, Question, name_of};
+use crate::open::{Group, Plan, Question, no_answer};
 use crate::places::Place;
 use crate::style::Look;
 use crate::words;
@@ -894,8 +894,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if let Some(Opening::Looking(paths)) = &state.opening
                 && number == state.opening_number
             {
-                let name = paths.first().map(|path| name_of(path)).unwrap_or_default();
-                state.trouble = Some(format!("“{name}” does not answer, and was not opened."));
+                state.trouble = paths.first().map(|path| no_answer(path));
                 state.leave_opening();
             }
             Vec::new()
