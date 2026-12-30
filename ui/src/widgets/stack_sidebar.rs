@@ -96,7 +96,7 @@ impl StackSidebarC {
     fn apply_selected(&mut self) {
         self.list.selection.select(self.selected);
         self.list.apply_selection();
-        self.list.cursor = Some(self.selected);
+        self.list.go_to(Some(self.selected));
     }
 
     /// Reconcile the `list`'s rows against `new_titles` IN PLACE. Every title
@@ -189,7 +189,7 @@ impl StackSidebarC {
         self.list.selection.retain_below(self.list.rows.len());
         self.list.apply_selection();
         // The arrows go on from the selected page, wherever it is now.
-        self.list.cursor = self.list.selection.first();
+        self.list.go_to(self.list.selection.first());
     }
 }
 

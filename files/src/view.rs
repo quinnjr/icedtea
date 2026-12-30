@@ -326,6 +326,8 @@ fn place_row(name: &str, icon: &str) -> View<Msg> {
 /// it. (The list for any number of items takes just this.)
 struct Items<'a> {
     length: usize,
+    /// Of which folder they are. One of the same name in another folder is another item.
+    folder: String,
     /// Asked for after the list was built too, by a click: it is of what was there to be clicked.
     id: Rc<dyn Fn(usize) -> Option<Id>>,
     cells: &'a dyn Fn(usize) -> Cells,
@@ -376,6 +378,7 @@ fn items_of(state: &State) -> View<Msg> {
     let entries = state.shown();
     let items = Items {
         length: entries.len(),
+        folder: told_apart(state.folder.as_os_str()),
         id: match state.listed() {
             Some(folder) => {
                 let folder = Arc::clone(folder);
@@ -446,6 +449,7 @@ fn list(layout: Layout, items: &Items<'_>, selected: Option<usize>) -> View<Msg>
     let all = ids.map(|(at, id)| {
         let id = &id;
         let node = node_of(id);
+        let key = format!("{} {node}", items.folder);
         if !items.in_view.iter().any(|range| range.contains(&at)) {
             let item = match layout {
                 Layout::Icons => place_of_tile(row([])),
@@ -453,10 +457,7 @@ fn list(layout: Layout, items: &Items<'_>, selected: Option<usize>) -> View<Msg>
                     w::list_box_row(row([]).height_request(ROW_PX - 2).class("cells"))
                 }
             };
-            return item
-                .id(&node)
-                .key(node.as_str())
-                .accessible_name(&shown(id));
+            return item.id(&node).key(key).accessible_name(&shown(id));
         }
         let cells = (items.cells)(at);
         let spoken = cells.spoken();
@@ -466,7 +467,7 @@ fn list(layout: Layout, items: &Items<'_>, selected: Option<usize>) -> View<Msg>
                 w::list_box_row(table_row(id, &cells, items.columns)).halign(Align::Fill)
             }
         };
-        item.id(&node).key(node.as_str()).accessible_name(&spoken)
+        item.id(&node).key(key).accessible_name(&spoken)
     });
     let list = match layout {
         Layout::Icons => w::flow_box(all)
@@ -885,6 +886,7 @@ mod tests {
         let entries = m.shown().to_vec();
         let items = Items {
             length: entries.len(),
+            folder: String::new(),
             id: {
                 let ids: Vec<Id> = entries.iter().map(|entry| Arc::clone(&entry.id)).collect();
                 Rc::new(move |at| ids.get(at).cloned())

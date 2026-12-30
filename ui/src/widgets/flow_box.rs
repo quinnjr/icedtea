@@ -54,7 +54,7 @@ use crate::layout::{Container, LayoutTree, Rect};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
-    Clicks, Universal, beside, can_focus, choose, focused_child, local_rect, place_of,
+    Clicks, Kept, Universal, beside, can_focus, choose, focused_child, local_rect, place_of,
     pressed_inside, prop_bool, prop_f64, prop_i64, prop_u16, set_container, show_wanted,
 };
 use crate::window::focus::FocusCause;
@@ -93,12 +93,13 @@ pub struct FlowBoxC {
     press_origin: Option<(f32, f32)>,
     /// The child, if any, the press landed on -- the click-select fallback
     /// `PointerUp` uses when no rubberband was ever created.
-    press_hit: Option<usize>,
+    press_hit: Option<(usize, Node)>,
     /// To know a double click.
     clicks: Clicks,
     /// The child [`PropName::Selected`] asks for, or that there be none, until the children are
     /// there: they come after the properties.
     wanted: Option<Option<usize>>,
+    kept: Kept,
     universal: Universal,
 }
 
@@ -245,6 +246,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
             press_hit: None,
             clicks: Clicks::default(),
             wanted: props.get(PropName::Selected).map(place_of),
+            kept: Kept::new(props.get(PropName::Selected).map(place_of)),
             universal: Universal::new(node, Kind::FlowBox),
         };
         me.rewrite_lines(node);
@@ -268,6 +270,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
             PropName::Homogeneous => {}
             PropName::Selected => {
                 self.wanted = Some(place_of(value));
+                self.kept.ask(place_of(value));
                 show_wanted(self.wanted, &node.children());
             }
             PropName::ActivateOnSingleClick => self.activate_single = prop_bool(value, false),
@@ -302,15 +305,26 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        use crate::window::keyboard::Mods;
-        use xkbcommon::xkb::keysyms;
-
         if self.rubberband.is_none() {
             // The children come and go without a word to this controller.
             self.children = self.node.children();
             self.selection.retain_below(self.children.len());
+            self.kept
+                .check(&mut self.cursor, &mut self.wanted, &self.children);
             self.select_wanted();
         }
+        let out = self.answer(ev, cx);
+        self.kept.keep(self.cursor, &self.children);
+        out
+    }
+}
+
+impl FlowBoxC {
+    /// What an event does, with the children and the cursor as they are now.
+    fn answer<Msg: Clone + 'static>(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        use crate::window::keyboard::Mods;
+        use xkbcommon::xkb::keysyms;
+
         let mut out = Vec::new();
         let mut changed = false;
         match ev {
@@ -323,7 +337,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 self.press_origin = Some(*local);
                 self.press_hit = self
                     .child_at(cx.tree, *local)
-                    .filter(|&at| !pressed_inside(cx.tree, cx.node, &self.children[at], *local));
+                    .filter(|&at| !pressed_inside(cx.tree, cx.node, &self.children[at], *local))
+                    .map(|at| (at, self.children[at].clone()));
                 cx.handled = true;
             }
             Event::PointerMotion { local } if self.rubberband_enabled => {
@@ -351,8 +366,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 if let Some((band, rb)) = self.rubberband.take() {
                     changed = self.select_band(cx.tree, band);
                     rb.detach();
-                } else if let Some(index) = self.press_hit
+                } else if let Some((index, pressed)) = self.press_hit.take()
                     && self.child_at(cx.tree, *local) == Some(index)
+                    && self.children[index].ptr_eq(&pressed)
                 {
                     self.cursor = Some(index);
                     changed = self.selection.select(index);
@@ -482,7 +498,7 @@ fn prop_f64_default(props: &Props, name: PropName, default: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use crate::css::node::Node;
-    use crate::view::{Event, Kind, Prop, PropName, Props};
+    use crate::view::{Event, EventKind, Handler, Kind, Prop, PropName, Props};
     use crate::widgets::flow_box::FlowBoxC;
     use crate::widgets::types::SelectionMode;
     use crate::widgets::{Headless, build_controller, build_widget, matches_fixture};
@@ -592,5 +608,52 @@ mod tests {
         );
         assert!(!FlowBoxC::rubberband_visible(c.as_ref()));
         assert!(FlowBoxC::selected_children(c.as_ref()).len() >= 2);
+    }
+
+    /// Return is for the child that the user has gone to, and for no other that is in its place
+    /// later. What the view selects counts for whatever is there.
+    // Mutation checks: keep the number alone; drop it with the selection; leave out `asked`.
+    #[test]
+    fn the_cursor_is_at_a_child_and_not_at_a_place() {
+        let node = Node::with_classes(Kind::FlowBox.css_name(), Kind::FlowBox.base_classes());
+        let fill = || {
+            while let Some(child) = node.child(0) {
+                child.detach();
+            }
+            for _ in 0..4 {
+                node.append_child(&Node::new("flowboxchild"));
+            }
+        };
+        fill();
+        let mut hx = Headless::new();
+        let mut props = Props::default();
+        props.set(PropName::Selected, Prop::Int(2));
+        let mut c = build_controller::<usize>(Kind::FlowBox, &node, &props, &mut hx.cx());
+        let mut press = |c: &mut Box<dyn crate::view::Controller<usize>>, name: &str| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                let tell = |plus| Handler::Index(std::rc::Rc::new(move |at| at + plus));
+                h.set(EventKind::Activate, tell(100));
+                h.set(EventKind::Selected, tell(0));
+            });
+            c.on_event(&Event::Key(Headless::key(name)), &mut cx)
+        };
+        assert_eq!(press(&mut c, "Return"), vec![102]);
+        // Others, for which the view says nothing new.
+        fill();
+        assert_eq!(press(&mut c, "Return"), vec![102]);
+        let say = |c: &mut Box<dyn crate::view::Controller<usize>>, at| {
+            let mut hx = Headless::new();
+            c.set_prop(&node, PropName::Selected, &Prop::Int(at), &mut hx.cx());
+        };
+        // Only the selection goes.
+        say(&mut c, -1);
+        assert_eq!(press(&mut c, "Return"), vec![2, 102]);
+        // Others, with none selected.
+        say(&mut c, -1);
+        fill();
+        assert!(press(&mut c, "Return").is_empty());
+        assert!(press(&mut c, "space").is_empty());
+        assert_eq!(press(&mut c, "Down"), vec![0]);
+        assert_eq!(press(&mut c, "Return"), vec![100]);
     }
 }

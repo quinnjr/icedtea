@@ -12,6 +12,7 @@ const PAUSE: Duration = Duration::from_millis(500);
 const KEY_BACKSPACE: u32 = 14;
 const KEY_ENTER: u32 = 28;
 const KEY_RIGHT: u32 = 106;
+const KEY_DOWN: u32 = 108;
 
 /// Folders open on a double click and not on a single one, a right click has a menu that does what
 /// it says, and the program ends with its window.
@@ -73,4 +74,41 @@ fn it_can_be_looked_around_in() {
     files.click_at((width - 20.0, -14.0), LEFT, 1);
     let ended = until("end", || files.child.try_wait().expect("a child"));
     assert!(ended.success(), "{ended}");
+}
+
+/// Return opens what the user has gone to. In a folder that was just opened that is nothing, not
+/// even what has the place and the name of what was opened before; an arrow goes to the first.
+// Mutation checks: have the lists keep the number of the item; leave the folder out of its key.
+#[test]
+fn return_opens_nothing_in_a_folder_one_has_just_come_to() {
+    let compositor = Compositor::spawn();
+    for layout in ["as_icons", "as_details"] {
+        let mut files = Files::open(&compositor, ColorScheme::Dark, |home| {
+            for folder in ["one", "three", "two/first", "two/second", "two/two"] {
+                std::fs::create_dir_all(home.join(folder)).expect("made");
+            }
+        });
+        let pid = files.child.id();
+        let titled = |name: &str| {
+            until(name, || {
+                let windows = compositor.snapshot().windows.into_iter();
+                let mut ours = windows.filter(|window| window.pid == pid);
+                ours.next().filter(|window| window.title == name)
+            });
+        };
+        files.click(layout, LEFT, 1);
+        files.click("item two", LEFT, 1);
+        files.wait_for("open");
+        std::thread::sleep(PAUSE);
+        files.keyboard.key_press(KEY_ENTER);
+        titled("two");
+        std::thread::sleep(PAUSE);
+        files.keyboard.key_press(KEY_ENTER);
+        // In "two/two", which has its name and its place, there would be nothing to go on to.
+        std::thread::sleep(PAUSE);
+        files.keyboard.key_press(KEY_DOWN);
+        std::thread::sleep(PAUSE);
+        files.keyboard.key_press(KEY_ENTER);
+        titled("first");
+    }
 }

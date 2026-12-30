@@ -1081,6 +1081,50 @@ pub(crate) fn pressed_inside(
     })
 }
 
+/// Which child of a list the keyboard is at, by the child itself: another one that is in its place
+/// later is not what the user has gone to.
+#[derive(Default)]
+pub(crate) struct Kept {
+    node: Option<Node>,
+    /// What [`PropName::Selected`] said last. It holds for whatever is there now.
+    asked: Option<Option<usize>>,
+}
+
+impl Kept {
+    pub(crate) fn new(asked: Option<Option<usize>>) -> Self {
+        Self { node: None, asked }
+    }
+
+    pub(crate) fn ask(&mut self, asked: Option<usize>) {
+        self.asked = Some(asked);
+    }
+
+    /// After an event, the keyboard is at `cursor`.
+    pub(crate) fn keep(&mut self, cursor: Option<usize>, children: &[Node]) {
+        self.node = cursor.and_then(|at| children.get(at)).cloned();
+    }
+
+    /// Before the next one: take `cursor` away if something else is in its place, and have the
+    /// view's choice count again.
+    pub(crate) fn check(
+        &self,
+        cursor: &mut Option<usize>,
+        wanted: &mut Option<Option<usize>>,
+        children: &[Node],
+    ) {
+        let now = cursor.and_then(|at| children.get(at));
+        let is_same = match (&self.node, now) {
+            (Some(node), Some(now)) => node.ptr_eq(now),
+            (None, None) => true,
+            _ => false,
+        };
+        if !is_same {
+            *cursor = None;
+            *wanted = wanted.or(self.asked);
+        }
+    }
+}
+
 /// Which of `children` the focus is in, and whether it is on the child itself
 /// rather than on something inside.
 pub(crate) fn focused_child(
