@@ -6,3 +6,4 @@ Name=Foot Client
 Exec=footclient
 Icon=foot
 NoDisplay=true
+Categories=System;TerminalEmulator;

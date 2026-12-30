@@ -6,3 +6,4 @@ Name=Foot Server
 Exec=foot --server
 Icon=foot
 NoDisplay=true
+Categories=System;TerminalEmulator;
