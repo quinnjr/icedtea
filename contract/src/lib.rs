@@ -3,7 +3,7 @@ pub mod event;
 pub mod expiry;
 pub mod notifications;
 pub mod opening;
-mod pixels;
+pub mod pixels;
 pub mod system;
 pub mod transfer;
 pub mod types;
