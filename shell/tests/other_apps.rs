@@ -32,7 +32,8 @@ esac
 
 // Mutation checks: say 1 for light; leave out `tell` in `follow_settings`, or the signal; set the
 // theme whatever it is; tell of the look each time anything changes; wait for `gsettings` for
-// ever; have the thread that follows the registry wait for it; set the buttons each time.
+// ever; have the thread that follows the registry wait for it; set the buttons each time; do not
+// tell the terminals, or leave the home as it is.
 #[test]
 fn other_programs_are_told_of_the_mode() {
     let Some(bus) = private_bus::spawn() else {
@@ -54,6 +55,8 @@ fn other_programs_are_told_of_the_mode() {
         std::env::set_var("PATH", format!("{}:{path}", dir.path().display()));
         std::env::set_var(apps::SETS_GSETTINGS, "1");
         std::env::set_var("XDG_STATE_HOME", dir.path());
+        // What terminals read is in there, and is not to be that of whoever runs this.
+        std::env::set_var("HOME", dir.path());
     }
     let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
     let (changes, changed) = crossbeam_channel::unbounded();
@@ -196,6 +199,22 @@ fn other_programs_are_told_of_the_mode() {
     registry.set(height, &Stored::Uint(48)).expect("set");
     std::thread::sleep(Duration::from_millis(500));
     assert!(is_as_wanted(&wanted), "{:?}", asked_for());
+    // The terminals have heard of the last one as well, in this home. A process does not end while a
+    // thread waits for the disk to have a file: with that of a real home it can take minutes.
+    let foot = dir.path().join(".local/state/icedtea/foot.ini");
+    let is_dark = || {
+        let said = std::fs::read_to_string(&foot);
+        said.is_ok_and(|said| said.lines().any(|line| line == "initial-color-theme=dark"))
+    };
+    let begun = Instant::now();
+    while !is_dark() {
+        assert!(
+            begun.elapsed() < WAIT,
+            "{:?}",
+            std::fs::read_to_string(&foot)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let me = std::process::id().to_string();
     let left = || -> Vec<String> {
         let all = std::fs::read_dir("/proc").expect("proc").flatten();
