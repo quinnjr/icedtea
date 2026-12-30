@@ -132,9 +132,9 @@ pub enum Msg {
     Forward,
     Up,
     Reload,
-    Selected(usize),
+    Selected(Id),
     Deselect,
-    Activated(usize),
+    Activated(Id),
     OpenSelected,
     Scrolled(f64),
     Show(Layout),
@@ -150,7 +150,7 @@ pub enum Msg {
     MenuOpened(PopupKey),
     MenuClosed(PopupKey),
     MenuFailed,
-    Chosen(usize),
+    Chosen(Choice),
     CloseMenu,
     Counted {
         number: u64,
@@ -411,8 +411,8 @@ impl State {
         })
     }
 
-    fn open(&mut self, at: usize) -> Vec<Effect> {
-        match self.shown().get(at) {
+    fn open(&mut self, id: &OsStr) -> Vec<Effect> {
+        match self.listed().and_then(|folder| folder.get(id)) {
             // A link that does not answer is told of as a place that does not.
             Some(entry)
                 if entry.what == What::Folder || (entry.what == What::Unknown && entry.is_link) =>
@@ -598,17 +598,18 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.picture = None;
             vec![state.read()]
         }
-        Msg::Selected(at) => {
-            let id = state.shown().get(at).map(|entry| Arc::clone(&entry.id));
-            state.select(id)
+        Msg::Selected(id) => {
+            // It may be gone since it was clicked.
+            let is_there = state.shown().iter().any(|entry| entry.id == id);
+            state.select(is_there.then_some(id))
         }
         Msg::Deselect => match state.menu {
             Some(_) => state.close_menu(),
             None => state.select(None),
         },
-        Msg::Activated(at) => state.open(at),
-        Msg::OpenSelected => match state.selected_place() {
-            Some(at) => state.open(at),
+        Msg::Activated(id) => state.open(&id),
+        Msg::OpenSelected => match state.selected.clone() {
+            Some(id) => state.open(&id),
             None => Vec::new(),
         },
         Msg::Scrolled(offset) => {
@@ -669,12 +670,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::CloseMenu => state.close_menu(),
-        Msg::Chosen(at) => {
-            let choice = state.choices().into_iter().nth(at);
+        Msg::Chosen(choice) => {
             let mut effects = state.close_menu();
             effects.extend(match choice {
-                Some(Choice::Open(id)) => state.go(state.folder.join(&*id), None),
-                Some(Choice::SortBy(by)) if by != state.sorting.by => sort(state, Sorting::by(by)),
+                Choice::Open(id) => state.open(&id),
+                Choice::SortBy(by) if by != state.sorting.by => sort(state, Sorting::by(by)),
                 _ => Vec::new(),
             });
             effects
@@ -867,8 +867,8 @@ pub(crate) mod tests {
     #[test]
     fn one_can_go_back_to_what_was_left() {
         let mut m = opened("/home/me");
-        update(&mut m, Msg::Selected(0));
-        let effects = update(&mut m, Msg::Activated(0));
+        update(&mut m, Msg::Selected(id("sub")));
+        let effects = update(&mut m, Msg::Activated(id("sub")));
         assert_eq!(m.folder, Path::new("/home/me/sub"));
         assert!(effects.contains(&Effect::SetTitle("sub".into())));
         answer(&mut m, effects, vec![]);
@@ -900,8 +900,8 @@ pub(crate) mod tests {
     #[test]
     fn only_folders_open() {
         let mut m = opened("/home/me");
-        assert!(update(&mut m, Msg::Activated(1)).is_empty());
-        assert!(update(&mut m, Msg::Activated(99)).is_empty());
+        assert!(update(&mut m, Msg::Activated(id("a.txt"))).is_empty());
+        assert!(update(&mut m, Msg::Activated(id("gone"))).is_empty());
         assert_eq!(m.folder, Path::new("/home/me"));
     }
 
@@ -993,7 +993,7 @@ pub(crate) mod tests {
     #[test]
     fn the_selection_stays_with_its_file() {
         let mut m = opened("/home/me");
-        update(&mut m, Msg::Selected(1));
+        update(&mut m, Msg::Selected(id("a.txt")));
         assert_eq!(m.status(), "3 items, 1 selected (4 KB)");
         let effects = update(&mut m, Msg::Sort(By::Name));
         let [
@@ -1037,7 +1037,7 @@ pub(crate) mod tests {
     #[test]
     fn what_was_left_is_in_view_once_all_is_there() {
         let mut m = opened("/home/me");
-        update(&mut m, Msg::Selected(1));
+        update(&mut m, Msg::Selected(id("a.txt")));
         update(&mut m, Msg::Go("/tmp".into()));
         update(&mut m, Msg::Back);
         let number = m.number;
@@ -1102,7 +1102,7 @@ pub(crate) mod tests {
             m.status().replace('\u{a0}', " "),
             "Showing 200 of 3 214 items"
         );
-        update(&mut m, Msg::Selected(3));
+        update(&mut m, Msg::Selected(id("f3")));
         let effects = update(&mut m, Msg::Sort(By::Size));
         let [
             Effect::Sort {
@@ -1185,10 +1185,10 @@ pub(crate) mod tests {
     #[test]
     fn a_picture_is_drawn_when_it_is_to_be_seen() {
         let mut m = opened("/home/me");
-        assert!(update(&mut m, Msg::Selected(1)).is_empty());
+        assert!(update(&mut m, Msg::Selected(id("a.txt"))).is_empty());
         let path = PathBuf::from("/home/me/b.png");
         let draws = vec![Effect::Draw(path.clone())];
-        assert_eq!(update(&mut m, Msg::Selected(2)), draws);
+        assert_eq!(update(&mut m, Msg::Selected(id("b.png"))), draws);
         update(&mut m, Msg::TogglePanel);
         assert_eq!(update(&mut m, Msg::Size(600, 600)), []);
         assert_eq!(update(&mut m, Msg::TogglePanel), []);
@@ -1202,7 +1202,7 @@ pub(crate) mod tests {
         );
         assert_eq!(update(&mut m, Msg::Size(901, 600)), []);
         // One that comes too late is of another file.
-        update(&mut m, Msg::Selected(1));
+        update(&mut m, Msg::Selected(id("a.txt")));
         let path = PathBuf::from("/home/me/b.png");
         update(
             &mut m,
@@ -1217,8 +1217,8 @@ pub(crate) mod tests {
         let odd = [("d.png", What::Folder), ("p.png", What::Special)];
         let odd = odd.map(|(name, what)| entry(name, what, 0, 0));
         answer(&mut m, read, odd.to_vec());
-        assert_eq!(update(&mut m, Msg::Selected(0)), []);
-        assert_eq!(update(&mut m, Msg::Selected(1)), []);
+        assert_eq!(update(&mut m, Msg::Selected(id("d.png"))), []);
+        assert_eq!(update(&mut m, Msg::Selected(id("p.png"))), []);
     }
 
     /// A right click on a file is about that, and one beside them about the folder.
@@ -1227,7 +1227,7 @@ pub(crate) mod tests {
     fn a_menu_is_of_what_was_clicked() {
         let key = |raw| PopupKey::from_raw(raw);
         let mut m = opened("/home/me");
-        update(&mut m, Msg::Selected(1));
+        update(&mut m, Msg::Selected(id("a.txt")));
         update(&mut m, Msg::PressedOn(id("sub")));
         assert_eq!(
             update(&mut m, Msg::MenuAsked(5.0, 6.0)),
@@ -1249,7 +1249,7 @@ pub(crate) mod tests {
         update(&mut m, Msg::MenuClosed(key(1)));
         assert!(m.menu.is_some(), "that was the other one");
         update(&mut m, Msg::MenuOpened(key(2)));
-        let effects = update(&mut m, Msg::Chosen(3));
+        let effects = update(&mut m, Msg::Chosen(Choice::SortBy(By::Size)));
         assert_eq!(effects[0], Effect::CloseMenu(key(2)));
         assert!(matches!(&effects[1], Effect::Sort { sorting, .. } if sorting.by == By::Size));
         // It opens after it was closed.

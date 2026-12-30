@@ -2,6 +2,7 @@
 //! details of the one that is selected.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use icedtea_ui::layout::{Align, children_per_line};
@@ -325,7 +326,8 @@ fn place_row(name: &str, icon: &str) -> View<Msg> {
 /// it. (The list for any number of items takes just this.)
 struct Items<'a> {
     length: usize,
-    id: &'a dyn Fn(usize) -> &'a Id,
+    /// Asked for after the list was built too, by a click: it is of what was there to be clicked.
+    id: Rc<dyn Fn(usize) -> Option<Id>>,
     cells: &'a dyn Fn(usize) -> Cells,
     /// Which are in view. Of any other there is only the place: it takes a hundredth of the time.
     in_view: [Range<usize>; 2],
@@ -374,7 +376,13 @@ fn items_of(state: &State) -> View<Msg> {
     let entries = state.shown();
     let items = Items {
         length: entries.len(),
-        id: &|at| &entries[at].id,
+        id: match state.listed() {
+            Some(folder) => {
+                let folder = Arc::clone(folder);
+                Rc::new(move |at| folder.entries().get(at).map(|entry| Arc::clone(&entry.id)))
+            }
+            None => Rc::new(|_| None),
+        },
         cells: &|at| Cells::of(&entries[at], state),
         in_view: state.in_view(),
         columns: &columns_of(state),
@@ -434,8 +442,9 @@ fn items_of(state: &State) -> View<Msg> {
 
 /// The items, as `layout` has them.
 fn list(layout: Layout, items: &Items<'_>, selected: Option<usize>) -> View<Msg> {
-    let all = (0..items.length).map(|at| {
-        let id = (items.id)(at);
+    let ids = (0..items.length).filter_map(|at| Some((at, (items.id)(at)?)));
+    let all = ids.map(|(at, id)| {
+        let id = &id;
         let node = node_of(id);
         if !items.in_view.iter().any(|range| range.contains(&at)) {
             let item = match layout {
@@ -478,8 +487,14 @@ fn list(layout: Layout, items: &Items<'_>, selected: Option<usize>) -> View<Msg>
         .halign(Align::Fill)
         .hexpand(true)
         .selected_if_any(selected)
-        .on_selected(Msg::Selected)
-        .on_item_activated(Msg::Activated)
+        .on_selected(told(items, Msg::Selected))
+        .on_item_activated(told(items, Msg::Activated))
+}
+
+/// What `msg` tells of the item in this place.
+fn told(items: &Items<'_>, msg: fn(Id) -> Msg) -> impl Fn(usize) -> Msg + 'static {
+    let id = Rc::clone(&items.id);
+    move |at| id(at).map_or(Msg::Nothing, msg)
 }
 
 /// How much room there is for the items in a window of this width, in px.
@@ -681,6 +696,7 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
 /// The right-click menu with these rows, the order that there is marked.
 #[must_use]
 pub fn menu(choices: &[Choice], sorted_by: By) -> View<Msg> {
+    let chosen = choices.to_vec();
     let rows = choices.iter().map(|choice| match choice {
         Choice::Open(_) => popover_menu_item("Open"),
         Choice::SortBy(by) => {
@@ -700,7 +716,7 @@ pub fn menu(choices: &[Choice], sorted_by: By) -> View<Msg> {
         .halign(Align::Fill)
         .hexpand(true)
         .vexpand(true)
-        .on_item_activated(Msg::Chosen);
+        .on_item_activated(move |at| chosen.get(at).cloned().map_or(Msg::Nothing, Msg::Chosen));
     column([menu]).on_key(|key| (key.keysym.raw() == keysyms::KEY_Escape).then_some(Msg::CloseMenu))
 }
 
@@ -726,7 +742,6 @@ mod tests {
     use icedtea_ui::text::FontDatabase;
     use icedtea_ui::view::app::Probe;
     use icedtea_ui::view::{App, Cmd};
-    use std::rc::Rc;
 
     /// As in the mockup.
     fn filled(layout: Layout) -> State {
@@ -860,6 +875,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A click is on what was there to be clicked, whatever is in its place by now.
+    // Mutation check: go by the place in what there is now.
+    #[test]
+    fn a_click_is_told_with_what_was_clicked() {
+        let mut m = filled(Layout::Icons);
+        let entries = m.shown().to_vec();
+        let items = Items {
+            length: entries.len(),
+            id: {
+                let ids: Vec<Id> = entries.iter().map(|entry| Arc::clone(&entry.id)).collect();
+                Rc::new(move |at| ids.get(at).cloned())
+            },
+            cells: &|_| unreachable!("nothing is built"),
+            in_view: [0..0, 0..0],
+            columns: &[],
+        };
+        let (select, open) = (told(&items, Msg::Selected), told(&items, Msg::Activated));
+        let msg = select(1);
+        let read = update(&mut m, Msg::Reload);
+        let mut more = entries.clone();
+        more.push(entry("a first one", What::File, 1, 0));
+        answer(&mut m, read, more);
+        update(&mut m, msg);
+        assert_eq!(m.selected.as_ref(), Some(&entries[1].id));
+        assert_eq!(m.selected_place(), Some(2));
+        assert!(matches!(open(99), Msg::Nothing));
     }
 
     /// Names from an old archive are often no text, and look the same.
