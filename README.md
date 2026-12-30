@@ -18,6 +18,7 @@ wrapper over wlroots 0.20.
 | `icedtea-locker` | The lock screen: an `ext-session-lock-v1` client that checks the password with PAM. The session starts it, unless `locker_command` names another. Each distribution's `/etc/pam.d/icedtea-locker` is in `locker/pam`. |
 | `icedtea-system` | Sound, network, Bluetooth, power and brightness for the taskbar and the settings app, over `org.icedtea.System`. |
 | `icedtea-settings` | Settings & multi-monitor display-manager app. |
+| `icedtea-files` | File manager: icons or a table, a panel with details and a picture, for looking around so far. |
 | `icedtea-shell` | Shell surfaces (taskbar) driving the compositor over D-Bus. |
 | `icedtea-ui` | Pure-Rust, GTK4-theme-compatible widget toolkit shared by settings and shell: CSS engine, layout, widgets, reactive view layer (no GTK). |
 | `icedtea-contract` | Shared IPC vocabulary (D-Bus names, wire types) every component depends on. |
