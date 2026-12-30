@@ -130,6 +130,10 @@ pub struct State {
     opening: Option<Opening>,
     /// By which an answer is known to be of the present one.
     opening_number: u64,
+    /// The question has been there long enough to be answered with yes.
+    can_agree: bool,
+    /// By which the end of that wait is known.
+    wait_number: u64,
     /// Why something was not opened.
     trouble: Option<String>,
     /// There is more to come of the folder.
@@ -207,6 +211,10 @@ pub enum Msg {
         number: u64,
         result: Result<(), String>,
     },
+    /// There was a click on what asks the user something.
+    QuestionPressed,
+    /// The wait of this number is over.
+    CanAgree(u64),
     /// The user agrees to what is asked, or does not.
     Agree,
     Refuse,
@@ -245,6 +253,8 @@ pub enum Effect {
     },
     /// The keyboard goes to the question.
     FocusQuestion,
+    /// Say in a moment that the question can be answered.
+    WaitToAgree(u64),
     /// Draw a file, instead of what is still to be drawn.
     Draw(PathBuf),
     SetTitle(String),
@@ -288,6 +298,8 @@ impl State {
             notice: None,
             opening: None,
             opening_number: 0,
+            can_agree: false,
+            wait_number: 0,
             trouble: None,
             is_reading: false,
             is_heard: false,
@@ -532,7 +544,7 @@ impl State {
             Plan::Start(groups, None) => self.start(groups),
             Plan::Start(groups, Some(question)) => {
                 self.opening = Some(Opening::Asking(groups, question));
-                vec![Effect::FocusQuestion]
+                vec![Effect::FocusQuestion, self.wait_to_agree()]
             }
             Plan::Not(why) => {
                 self.opening = None;
@@ -540,6 +552,20 @@ impl State {
                 Vec::new()
             }
         }
+    }
+
+    /// The question comes up where items were a moment ago, and maybe under a pointer that is still
+    /// clicking there. So it is not answered with yes before it could be read.
+    fn wait_to_agree(&mut self) -> Effect {
+        self.can_agree = false;
+        self.wait_number += 1;
+        Effect::WaitToAgree(self.wait_number)
+    }
+
+    /// Whether the question can be answered with yes by now.
+    #[must_use]
+    pub fn can_agree(&self) -> bool {
+        self.can_agree
     }
 
     /// The question is answered with no.
@@ -907,6 +933,18 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if let Err(why) = result {
                 state.trouble = Some(why);
             }
+            Vec::new()
+        }
+        Msg::QuestionPressed | Msg::Agree if !state.can_agree => {
+            let is_asked = state.question().is_some();
+            is_asked
+                .then(|| state.wait_to_agree())
+                .into_iter()
+                .collect()
+        }
+        Msg::QuestionPressed => Vec::new(),
+        Msg::CanAgree(number) => {
+            state.can_agree |= number == state.wait_number && state.question().is_some();
             Vec::new()
         }
         Msg::Agree => match state.opening.take() {
@@ -1650,7 +1688,8 @@ pub(crate) mod tests {
     }
 
     /// What could run is started if the user agrees, and at nothing else.
-    // Mutation checks: start it before; start it again at the second click.
+    // Mutation checks: start it before; start it again at the second click; agree at once; have the
+    // first wait count after another click.
     #[test]
     fn a_question_is_answered_before_it_starts() {
         let mut m = opened("/home/me");
@@ -1662,8 +1701,11 @@ pub(crate) mod tests {
             };
             let plan = plan_of("a.txt", Some(question));
             let effects = update(m, Msg::Planned { number, plan });
-            assert_eq!(effects, [Effect::FocusQuestion]);
-            assert!(m.question().is_some());
+            let [Effect::FocusQuestion, Effect::WaitToAgree(wait)] = effects[..] else {
+                panic!("{effects:?}");
+            };
+            assert!(m.question().is_some() && !m.can_agree());
+            wait
         };
         ask(&mut m);
         assert_eq!(update(&mut m, Msg::Deselect), [Effect::Focus]);
@@ -1671,7 +1713,21 @@ pub(crate) mod tests {
         assert_eq!(update(&mut m, Msg::Agree), []);
         ask(&mut m);
         assert_eq!(update(&mut m, Msg::Refuse), [Effect::Focus]);
-        ask(&mut m);
+        // Clicks that were meant for what was there before do not count, and put it off.
+        let wait = ask(&mut m);
+        let again = |effects: Vec<Effect>| match effects[..] {
+            [Effect::WaitToAgree(wait)] => wait,
+            _ => panic!("{effects:?}"),
+        };
+        let second = again(update(&mut m, Msg::QuestionPressed));
+        let third = again(update(&mut m, Msg::Agree));
+        for early in [wait, second] {
+            assert_eq!(update(&mut m, Msg::CanAgree(early)), []);
+            assert!(!m.can_agree());
+        }
+        update(&mut m, Msg::CanAgree(third));
+        assert!(m.can_agree());
+        assert_eq!(update(&mut m, Msg::QuestionPressed), []);
         let effects = update(&mut m, Msg::Agree);
         assert!(matches!(
             &*effects,

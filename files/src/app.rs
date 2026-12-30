@@ -21,6 +21,9 @@ use crate::style;
 use crate::view::{COMMANDS, ITEMS, MIDDLE, REFUSE, menu, menu_size, view};
 use crate::work::{PATIENCE, Worker};
 
+/// How long a question is there before it can be answered with yes.
+const READ: Duration = Duration::from_secs(1);
+
 const SIZE: (u32, u32) = (1000, 608);
 /// Narrower, the way to a folder and the table have no room.
 const MIN_SIZE: (u32, u32) = (640, 360);
@@ -98,6 +101,7 @@ impl Model {
             }
             // With the ring: who presses Return is to see what that answers.
             Effect::FocusQuestion => Cmd::FocusShown(REFUSE.to_owned()),
+            Effect::WaitToAgree(number) => Cmd::After(READ, Rc::new(move || Msg::CanAgree(number))),
             Effect::Draw(path) => {
                 if let Some(pictures) = &self.pictures {
                     let _ = pictures.send(path);

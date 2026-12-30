@@ -15,6 +15,8 @@ use support::{Files, LEFT, until};
 const LONG: Duration = Duration::from_secs(60);
 /// For something to come that must not.
 const PAUSE: Duration = Duration::from_millis(700);
+/// Longer than the question has to be there before it is answered.
+const READ: Duration = Duration::from_millis(1300);
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
 
@@ -115,8 +117,97 @@ fn files_open_with_their_programs() {
     is_gone(&files);
     assert!(calls.recv_timeout(PAUSE).is_err(), "nobody agreed");
     files.click("item setup.exe", LEFT, 2);
+    files.wait_for("agree");
+    std::thread::sleep(READ);
     files.click("agree", LEFT, 1);
     assert_eq!(next(), ("windows".to_owned(), vec![setup]));
     is_gone(&files);
     assert!(calls.recv_timeout(PAUSE).is_err(), "once");
+
+    // One press of Return opens once, however long it is held.
+    files.click("item a.txt", LEFT, 1);
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_down(KEY_ENTER);
+    assert_eq!(next(), ("edit".to_owned(), vec![note]));
+    let held = calls.recv_timeout(READ);
+    files.keyboard.key_up(KEY_ENTER);
+    assert!(held.is_err(), "it opens again and again");
+}
+
+/// The question comes up under a pointer that has just clicked twice, and is not answered by the
+/// clicks that go on there. It is once the user has had the time to read it.
+// Mutation checks: have the button work at once; do not begin anew with a click that is too early.
+#[test]
+fn clicks_that_go_on_answer_nothing() {
+    let Some(bus) = bus::spawn() else {
+        eprintln!("{} no dbus-daemon", bus::SKIP_MARKER);
+        return;
+    };
+    let (_served, calls) = serve(&bus.address);
+    let compositor = Compositor::spawn();
+    let scheme = ColorScheme::Light;
+    let mut files = Files::start_on(&bus.address, &compositor, scheme, true, |home| {
+        for folder in ["A", "B", "C"] {
+            std::fs::create_dir(home.join(folder)).expect("made");
+        }
+        // The fourth tile here, and the first row there.
+        for path in ["setup.exe", "A/setup.exe"] {
+            std::fs::write(home.join(path), b"MZ").expect("written");
+        }
+        let data = home.parent().expect("a folder");
+        for folder in ["mime", "applications"] {
+            std::fs::create_dir(data.join(folder)).expect("made");
+        }
+        std::fs::write(
+            data.join("mime/globs2"),
+            "50:application/x-test-exe:*.exe\n",
+        )
+        .expect("written");
+        let entry = "[Desktop Entry]\nType=Application\nName=Wine\nExec=true %f\n\
+                     MimeType=application/x-test-exe;\n";
+        std::fs::write(data.join("applications/windows.desktop"), entry).expect("written");
+    });
+    for is_table in [false, true] {
+        if is_table {
+            files.click("item A", LEFT, 2);
+            until("the folder", || {
+                files.place("item B").is_none().then_some(())
+            });
+            files.click("as_details", LEFT, 1);
+            files.wait_for("heads");
+        }
+        let [x, y, w, h] = files.wait_for("item setup.exe");
+        // Where the button will be: at the right end of the first line.
+        let at = match is_table {
+            true => (x + w - 60.0, y + h / 2.0),
+            false => (x + w / 2.0, y + h / 2.0),
+        };
+        files.click_at(at, LEFT, 2);
+        let [bx, by, bw, bh] = files.wait_for("agree");
+        let is_under = (bx..bx + bw).contains(&at.0) && (by..by + bh).contains(&at.1);
+        assert!(
+            is_under,
+            "{is_table}: {at:?} is not on it, and this says nothing"
+        );
+        // One more is a usual slip. Together they take longer than one wait.
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(400));
+            files.press(LEFT);
+        }
+        assert!(
+            calls.recv_timeout(PAUSE).is_err(),
+            "{is_table}: nobody has read it"
+        );
+        assert!(
+            files.place("agree").is_some(),
+            "{is_table}: it is still asked"
+        );
+        std::thread::sleep(READ);
+        files.press(LEFT);
+        let (program, opened) = calls.recv_timeout(LONG).expect("it is opened");
+        assert_eq!((&*program, opened.len()), ("windows", 1));
+        until("no question", || {
+            files.place("agree").is_none().then_some(())
+        });
+    }
 }

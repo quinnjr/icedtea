@@ -105,7 +105,8 @@ fn lines(text: &str, most: i32) -> View<Msg> {
 pub fn view(state: &State) -> View<Msg> {
     let mut middle = Vec::new();
     middle.extend(state.notice().map(|notice| lines(&notice, 60).id("notice")));
-    middle.extend(state.question().map(question));
+    let can_agree = state.can_agree();
+    middle.extend(state.question().map(|asked| question(asked, can_agree)));
     middle.push(items_of(state));
     middle.push(status(state));
     let mut parts = vec![
@@ -130,19 +131,20 @@ pub fn view(state: &State) -> View<Msg> {
 }
 
 /// Above the items, which stay in view: what it asks of is among them.
-fn question(question: &Question) -> View<Msg> {
+fn question(question: &Question, can_agree: bool) -> View<Msg> {
     let button = |name: &str, id, msg| w::button(name).id(id).valign(Align::Center).on_click(msg);
     column([
         lines(&question.text, 60),
         row([
             space(),
             button("Cancel", REFUSE, Msg::Refuse),
-            button(&question.action, "agree", Msg::Agree),
+            button(&question.action, "agree", Msg::Agree).sensitive(can_agree),
         ])
         .spacing(8),
     ])
     .spacing(8)
     .id("question")
+    .on_pointer_down(|_, _| Msg::QuestionPressed)
     .accessible_name(&question.text)
 }
 
