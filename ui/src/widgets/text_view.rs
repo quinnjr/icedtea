@@ -37,9 +37,9 @@ use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 use crate::window::pointer::Kinetic;
 
-/// The least width that a view asks for, if there is as much. An empty one can be hit with the
-/// pointer then, and there is room to see something of what is composed in it, which is no part of
-/// its text yet.
+/// The least width that a view asks for, or all there is if the layout says that it is less, which
+/// it does not always. An empty one can be hit with the pointer then, and there is room to see
+/// something of what is composed in it, which is no part of its text yet.
 const LEAST_WIDTH: f32 = 48.0;
 
 /// A `GtkTextView` over `text`.
@@ -755,7 +755,7 @@ mod tests {
         assert_eq!(lines(&mut c, Some(Prop::None)), 1);
     }
 
-    /// An empty view asks for some width, but for no more than there is.
+    /// An empty view asks for some width, but for no more than the layout says there is.
     // Mutation checks: ask for none; ask for it in any case.
     #[test]
     fn an_empty_view_takes_what_width_there_is() {

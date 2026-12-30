@@ -1478,21 +1478,26 @@ pub fn run(opts: &Options) -> Result<(), AppError> {
     };
     let window =
         Window::open(spec, compile_sheet(opts), FontDatabase::new()).map_err(AppError::Surface)?;
-    let mut is_told = false;
+    let mut told = None;
     App::new(model, update, scrolled_page)
         .on_frame(move |window| {
             // Asked once only, as it may take a moment.
-            let is_there = crate::icons::all_drawn() && (is_told || window.has_all_icons());
-            if is_there && !is_told {
-                say(ALL_ICONS);
+            let scale = window.exact_scale();
+            if !crate::icons::all_drawn() {
+                told = None;
+            } else if told != Some(scale) && window.has_all_icons() {
+                say(&all_icons_at(f64::from(scale.as_120ths()) / 120.0));
+                told = Some(scale);
             }
-            is_told = is_there;
         })
         .run(window)
 }
 
-/// What the gallery says once it shows all its icons.
-pub const ALL_ICONS: &str = "all icons are there";
+/// What the gallery says once it shows all its icons as they are at `scale`.
+#[must_use]
+pub fn all_icons_at(scale: f64) -> String {
+    format!("all icons are there at {scale}")
+}
 
 /// Print a line for a test. As stdout is block-buffered when piped, each is flushed.
 fn say(line: &str) {
