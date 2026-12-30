@@ -21,8 +21,14 @@ use crate::picture::Picture;
 /// How long a helper has each time an icon is tried, and how long the pause is
 /// before the next. After the last there is no next: the icon cannot be drawn,
 /// or not without more than a helper may use.
-const TRIES: [(Duration, Duration); 4] = [
-    (Duration::from_millis(500), Duration::from_secs(1)),
+///
+/// The first is short, so that a file that hangs holds up the others for no longer. That is too
+/// short for a disk that is busy or has not read any of this yet, as after an update. The next
+/// one, which has the time and does not take it from the others, comes at once then: nothing is
+/// shown in the meantime.
+const TRIES: [(Duration, Duration); 5] = [
+    (Duration::from_millis(500), Duration::from_millis(100)),
+    (Duration::from_secs(2), Duration::from_secs(1)),
     (Duration::from_secs(2), Duration::from_secs(5)),
     (Duration::from_secs(4), Duration::from_secs(25)),
     (Duration::from_secs(8), Duration::ZERO),
@@ -34,9 +40,14 @@ const RECHECK: Duration = Duration::from_secs(1);
 /// The same for one that was given up.
 const RECHECK_GIVEN_UP: Duration = Duration::from_secs(60);
 
-/// The most helpers at once, and how many of them may be busy with icons that
-/// were tried before.
+/// The most helpers at once. Half of [those there may be](most_at_once) may be busy with icons
+/// that were tried before.
 const MAX_AT_ONCE: usize = 8;
+
+fn most_at_once() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    cores.clamp(2, MAX_AT_ONCE)
+}
 
 /// The most bytes of pixels kept, but for those in use: the icons of a thousand
 /// apps, at every size the shell shows them.
@@ -112,6 +123,8 @@ struct Entry {
     epoch: u64,
     /// Whether a helper is at it.
     busy: bool,
+    /// Whether it was to be painted since then, and there was nothing to paint.
+    is_missed: bool,
     /// How often in a row a helper did not get to its end.
     tries: usize,
     /// Whether that was as often as it may be.
@@ -172,6 +185,7 @@ impl Entry {
             wanted: Vec::new(),
             epoch: 0,
             busy: false,
+            is_missed: false,
             tries: 0,
             given_up: false,
             due: now,
@@ -230,6 +244,7 @@ impl Entry {
     fn take(&mut self, task: &Task, drawing: Drawing, now: Instant) -> (bool, isize) {
         let (mut news, mut grown) = (false, 0);
         self.busy = false;
+        self.is_missed = false;
         self.checked = now;
         // What was asked after `task` was started is asked again.
         news |= self.epoch != task.epoch;
@@ -334,17 +349,19 @@ impl Table {
         entry
     }
 
-    /// The next icon to have drawn: those that were never tried go first.
-    fn next(&mut self) -> Next {
+    /// The next icon to have drawn: a hole on the screen goes first, and of those one that was
+    /// never tried. Else a menu has to wait for its own icons until those of all apps are drawn,
+    /// which are asked for as it opens.
+    fn next(&mut self, most: usize) -> Next {
         let now = Instant::now();
-        let may_retry = self.retrying < MAX_AT_ONCE / 2;
+        let may_retry = self.retrying < most / 2;
         let idle = |entry: &Entry| !entry.busy && !entry.wanted.is_empty();
         let ready = self
             .icons
             .iter_mut()
             .filter(|(_, entry)| idle(entry) && entry.due <= now)
             .filter(|(_, entry)| entry.tries == 0 || may_retry)
-            .min_by_key(|(_, entry)| (entry.tries, entry.due));
+            .min_by_key(|(_, entry)| (!entry.is_missed, entry.tries, entry.due));
         if let Some((icon, entry)) = ready {
             entry.busy = true;
             let sizes: Vec<Size> = entry.wanted.iter().copied().take(MAX_SIZES).collect();
@@ -402,7 +419,10 @@ pub(crate) fn look(icon: &Icon, size: Size, listener: Option<&Arc<Listener>>) ->
         (Some(picture), _) => Look::Picture(picture.clone()),
         // Also while it is looked at again.
         (None, Some(answer)) if matches!(answer.found, Found::Nothing) => Look::Nothing,
-        (None, _) => entry.without(),
+        (None, _) => {
+            entry.is_missed = true;
+            entry.without()
+        }
     };
     see_to(table, icon);
     look
@@ -500,8 +520,7 @@ fn see_to(mut table: MutexGuard<'static, Table>, icon: &Icon) {
         return;
     }
     // One that sleeps later finds it by itself.
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    if table.threads >= cores.clamp(2, MAX_AT_ONCE) {
+    if table.threads >= most_at_once() {
         return;
     }
     let Some(helper) = helper::installed() else {
@@ -520,7 +539,7 @@ fn see_to(mut table: MutexGuard<'static, Table>, icon: &Icon) {
 fn work(helper: &Helper) {
     let mut table = table();
     loop {
-        match table.next() {
+        match table.next(most_at_once()) {
             Next::Draw(task) => {
                 drop(table);
                 let told = draw(helper, &task);
@@ -625,9 +644,9 @@ mod tests {
             assert!(!entry.given_up);
             run(&mut entry, drawing(vec![], End::Cut));
             assert_eq!(entry.without(), Look::Late);
-            pauses.push((entry.due - before).as_secs());
+            pauses.push((entry.due - before).as_millis() / 100);
         }
-        assert_eq!(pauses, [1, 5, 25]);
+        assert_eq!(pauses, [1, 10, 50, 250]);
         assert!(run(&mut entry, drawing(vec![], End::Cut)).0, "news");
         assert_eq!(entry.without(), Look::Nothing);
         entry.want(SIZE, true);
@@ -665,6 +684,36 @@ mod tests {
             let gone = drawing(vec![Piece::Nothing { version: 2 }], End::Finished);
             assert_eq!(run(&mut entry, gone), (news, 0));
         }
+    }
+
+    /// What is missing on the screen is drawn before what somebody asked about, however many and
+    /// however long ago. Of the helpers there may be, half are for what was never tried.
+    // Mutation checks: go by the time alone; by the tries first; let as many be tried again on a
+    // machine with few cores as on others.
+    #[test]
+    fn a_hole_on_the_screen_goes_first() {
+        let mut table = Table::default();
+        let now = Instant::now();
+        for (name, is_missed, tries, age) in [
+            ("asked", false, 0, 9),
+            ("missed", true, 0, 1),
+            ("missed again", true, 1, 5),
+            ("asked again", false, 1, 8),
+        ] {
+            let mut entry = Entry::new(now - Duration::from_millis(age));
+            entry.want(SIZE, true);
+            (entry.is_missed, entry.tries) = (is_missed, tries);
+            let icon = name.into();
+            let symbolic = false;
+            table.icons.insert(Icon { icon, symbolic }, entry);
+        }
+        let mut order = Vec::new();
+        while let Next::Draw(task) = table.next(2) {
+            order.push(task.icon.icon);
+        }
+        assert_eq!(order, ["missed", "missed again", "asked"]);
+        table.retrying = 0;
+        assert!(matches!(table.next(2), Next::Draw(task) if task.icon.icon == "asked again"));
     }
 
     /// A stuck helper is not given company.

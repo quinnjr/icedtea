@@ -40,6 +40,8 @@ mkdir "$dir/theme.$ICEDTEA_ICON_THEME.$$"
 [ -e "$dir/ready" ] || case $name in
     slow*) exec sleep 60;;
     killed*) kill -KILL $$;;
+    # The disk has to read it first.
+    cold*) mkdir "$dir/$name.read" && exec sleep 60;;
 esac
 for side in "${sizes[@]}"; do
     case $name in
@@ -187,6 +189,27 @@ fn an_icon_that_was_late_comes_by_itself() {
         std::thread::sleep(Duration::from_millis(1500));
         assert!(started(dir.path(), name) <= 3, "{name}");
     }
+}
+
+/// The first try is too short for a cold disk. What it has read by then is there for the next,
+/// which does not let the user look at a hole for long.
+// Mutation check: wait a second before it.
+#[test]
+fn an_icon_from_a_cold_disk_is_not_waited_for_twice() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The machine may have other things to do: once is enough.
+    let mut waited = (0..5).map(|n| {
+        let path = dir.path().join(format!("cold{n}"));
+        let (mut theme, news) = painter();
+        assert_eq!(paint(&mut theme, &path, 24, 1), None);
+        news.recv_timeout(AGES).expect("the first try is over");
+        let began = Instant::now();
+        paint_until(&mut theme, &news, &path, 24);
+        assert_eq!(started(dir.path(), &format!("cold{n}")), 2);
+        began.elapsed()
+    });
+    assert!(waited.any(|waited| waited < Duration::from_millis(700)));
 }
 
 /// The same when no helper can be started.
