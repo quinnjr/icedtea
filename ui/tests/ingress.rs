@@ -27,21 +27,21 @@ fn a_watched_pipe_wakes_pump_with_fd_ready() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "ingress",
         theme.path(),
         report.path(),
         &[],
     );
-    let registered = wait_for_report_line(report.path(), "watch-registered ", REPORT)
+    let registered = wait_for_report_line(&probe, report.path(), "watch-registered ", REPORT)
         .expect("the probe never registered its pipe");
     let id = registered
         .split_whitespace()
         .nth(1)
         .expect("the line carries the watch id")
         .to_string();
-    let ready = wait_for_report_line(report.path(), "fd-ready ", REPORT)
+    let ready = wait_for_report_line(&probe, report.path(), "fd-ready ", REPORT)
         .expect("a byte on the watched pipe never woke pump");
     assert_eq!(
         ready.split_whitespace().nth(1),
@@ -57,7 +57,7 @@ fn an_unwatched_fd_stops_waking_the_loop() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "ingress",
         theme.path(),
@@ -65,7 +65,7 @@ fn an_unwatched_fd_stops_waking_the_loop() {
         &[],
     );
     assert!(
-        wait_for_report_line(report.path(), "fd-quiet", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "fd-quiet", REPORT).is_some(),
         "the probe still saw readiness after unwatching: {:?}",
         probe_report(report.path())
     );
@@ -96,7 +96,7 @@ fn two_watched_fds_report_in_registration_order() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "ingress",
         theme.path(),
@@ -104,7 +104,7 @@ fn two_watched_fds_report_in_registration_order() {
         &["--two-watches"],
     );
     assert!(
-        wait_for_report_line(report.path(), "fd-pair ", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "fd-pair ", REPORT).is_some(),
         "the probe never saw both fds ready in one batch: {:?}",
         probe_report(report.path())
     );
@@ -133,7 +133,7 @@ fn a_watch_does_not_turn_a_wayland_wakeup_into_a_timeout() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "ingress",
         theme.path(),
@@ -141,11 +141,11 @@ fn a_watch_does_not_turn_a_wayland_wakeup_into_a_timeout() {
         &["--silent-watch"],
     );
     assert!(
-        wait_for_report_line(report.path(), "configure ", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "configure ", REPORT).is_some(),
         "a window with a silent watch never configured"
     );
     assert!(
-        wait_for_report_line(report.path(), "frame ", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "frame ", REPORT).is_some(),
         "a window with a silent watch never painted a frame"
     );
 }
@@ -157,7 +157,7 @@ fn unwatching_an_unknown_id_is_a_no_op() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "ingress",
         theme.path(),
@@ -165,7 +165,7 @@ fn unwatching_an_unknown_id_is_a_no_op() {
         &[],
     );
     assert!(
-        wait_for_report_line(report.path(), "unwatch-unknown-ok", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "unwatch-unknown-ok", REPORT).is_some(),
         "unwatching an unknown id was not survivable: {:?}",
         probe_report(report.path())
     );
@@ -182,14 +182,14 @@ fn an_idle_watch_costs_no_extra_wakeups() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "ingress",
         theme.path(),
         report.path(),
         &["--silent-watch"],
     );
-    let line = wait_for_report_line(report.path(), "wakes ", REPORT)
+    let line = wait_for_report_line(&probe, report.path(), "wakes ", REPORT)
         .expect("the probe never closed its idle window");
     let wakes: u64 = line
         .split_whitespace()
@@ -210,7 +210,7 @@ fn on_fd_maps_a_foreign_fd_to_messages() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "app-inbox",
         theme.path(),
@@ -218,7 +218,7 @@ fn on_fd_maps_a_foreign_fd_to_messages() {
         &[],
     );
     assert!(
-        wait_for_report_line(report.path(), "folded fd", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "folded fd", REPORT).is_some(),
         "an `on_fd` closure never produced a message: {:?}",
         probe_report(report.path())
     );
@@ -241,7 +241,7 @@ fn cmd_unwatch_retires_a_watch_on_a_running_app() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "app-inbox",
         theme.path(),
@@ -249,7 +249,7 @@ fn cmd_unwatch_retires_a_watch_on_a_running_app() {
         &[],
     );
     assert!(
-        wait_for_report_line(report.path(), "folded both", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "folded both", REPORT).is_some(),
         "the app never folded both sources: {:?}",
         probe_report(report.path())
     );
@@ -275,7 +275,7 @@ fn an_inbox_message_wakes_a_live_app() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "app-inbox",
         theme.path(),
@@ -283,10 +283,21 @@ fn an_inbox_message_wakes_a_live_app() {
         &[],
     );
     assert!(
-        wait_for_report_line(report.path(), "folded inbox", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "folded inbox", REPORT).is_some(),
         "a worker's message never reached update: {:?}",
         probe_report(report.path())
     );
+}
+
+// Mutation check: do not ask in `Reaper::wait_for` whether the program has ended.
+#[test]
+#[should_panic(expected = "window-probe ended without a line \"configure \"")]
+fn a_wait_for_a_probe_that_has_ended_fails() {
+    let theme = probe_theme();
+    let report = tempfile::NamedTempFile::new().expect("report");
+    let probe =
+        spawn_window_probe_with("no-such-socket", "entry", theme.path(), report.path(), &[]);
+    let _ = wait_for_report_line(&probe, report.path(), "configure ", REPORT);
 }
 
 /// An app running offscreen still publishes its geometry, so a settings or
@@ -379,7 +390,7 @@ fn a_running_app_writes_its_probe_report() {
     let compositor = Compositor::spawn();
     let theme = probe_theme();
     let report = tempfile::NamedTempFile::new().expect("report file");
-    let _probe = spawn_window_probe_with(
+    let probe = spawn_window_probe_with(
         &compositor.socket_path().to_string_lossy(),
         "app-inbox",
         theme.path(),
@@ -387,7 +398,7 @@ fn a_running_app_writes_its_probe_report() {
         &[],
     );
     assert!(
-        wait_for_report_line(report.path(), "alloc status ", REPORT).is_some(),
+        wait_for_report_line(&probe, report.path(), "alloc status ", REPORT).is_some(),
         "the running app never reported its `status` allocation: {:?}",
         probe_report(report.path())
     );

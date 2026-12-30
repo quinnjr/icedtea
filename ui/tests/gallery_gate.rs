@@ -226,7 +226,7 @@ fn every_widget_renders_at_rest(theme: &str) {
     let mut scroll = 0;
     while scroll < page_height {
         let gallery = spawn_gallery(&socket, theme, scroll);
-        let frame = wait_for_gallery(&mut screencopy, background_probe, wallpaper);
+        let frame = wait_for_gallery(&gallery, &mut screencopy, background_probe, wallpaper);
         let page_background =
             pixel_at(&frame, background_probe.0, background_probe.1).expect("inside the frame");
         for (widget, rect) in visible_in_slice(&allocations, scroll, out_h) {
@@ -338,7 +338,7 @@ fn popover_menu_bar_paints_at_rest(theme: &str) {
         .expect("the background probe is inside the frame");
 
     let gallery = spawn_gallery_widget_sized(&socket, theme, "popover_menu_bar", output);
-    let frame = wait_for_gallery(&mut screencopy, background_probe, wallpaper);
+    let frame = wait_for_gallery(&gallery, &mut screencopy, background_probe, wallpaper);
     let page_background =
         pixel_at(&frame, background_probe.0, background_probe.1).expect("inside the frame");
 
@@ -414,7 +414,7 @@ fn probe_pixels(theme: &str) -> std::collections::BTreeMap<(String, String), (u8
     let mut scroll = 0;
     while scroll < page_height {
         let gallery = spawn_gallery(&socket, theme, scroll);
-        let frame = wait_for_gallery(&mut screencopy, background_probe, wallpaper);
+        let frame = wait_for_gallery(&gallery, &mut screencopy, background_probe, wallpaper);
         for point in &points {
             let y = point.y - scroll;
             if y < 2 || y >= out_h - 2 {

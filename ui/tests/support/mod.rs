@@ -5,7 +5,10 @@
 
 #![allow(dead_code)]
 
-use std::process::{Child, Command, Stdio};
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use icedtea_harness::{
@@ -16,14 +19,109 @@ use icedtea_harness::{
 /// developer's own `gtk.css`.
 pub const TEST_THEME: &str = "bundled";
 
-/// Kill the child on the way out however the test ends.
-pub struct Reaper(pub Child);
+/// A program that a test runs: killed on the way out however the test ends. If that is with a
+/// failure, how the program did and all that it wrote to its stderr is printed.
+pub struct Reaper {
+    name: &'static str,
+    child: RefCell<Child>,
+    /// Its stderr. A file, as a pipe that nobody reads would stop it once it is full.
+    said: File,
+}
+
+impl Reaper {
+    fn spawn(name: &'static str, command: &mut Command) -> Reaper {
+        let said = tempfile::tempfile().expect("a file for its stderr");
+        let stderr = said.try_clone().expect("the same file");
+        let child = command
+            .stderr(stderr)
+            .spawn()
+            .unwrap_or_else(|err| panic!("failed to spawn {name}: {err}"));
+        Reaper {
+            name,
+            child: RefCell::new(child),
+            said,
+        }
+    }
+
+    /// How it ended, if it has.
+    ///
+    /// # Panics
+    ///
+    /// If the system does not say.
+    pub fn ended(&self) -> Option<ExitStatus> {
+        let mut child = self.child.borrow_mut();
+        child.try_wait().expect("asked for a child of our own")
+    }
+
+    /// Look until there is something, or `timeout` passes.
+    ///
+    /// # Panics
+    ///
+    /// If the program has ended without it: then it does not come any more.
+    pub fn wait_for<T>(
+        &self,
+        what: &str,
+        timeout: Duration,
+        mut look: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        let started = Instant::now();
+        loop {
+            // Asked first, so that there is a look at all that it left behind.
+            let ended = self.ended();
+            if let Some(found) = look() {
+                return Some(found);
+            }
+            if let Some(status) = ended {
+                panic!("{} ended without {what}: {status}", self.name);
+            }
+            if started.elapsed() >= timeout {
+                return None;
+            }
+            std::thread::sleep(CAPTURE_POLL);
+        }
+    }
+}
 
 impl Drop for Reaper {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let ended = self.child.get_mut().try_wait();
+        let _ = self.child.get_mut().kill();
+        let _ = self.child.get_mut().wait();
+        if std::thread::panicking() {
+            // Only now: the place in the file is the program's as well.
+            let mut said = Vec::new();
+            let _ = self.said.rewind();
+            let _ = self.said.read_to_end(&mut said);
+            let how = match ended {
+                Ok(Some(status)) => format!("had ended ({status})"),
+                Ok(None) => "was still running".to_owned(),
+                Err(err) => format!("is not known to have ended ({err})"),
+            };
+            eprintln!(
+                "{} {how} when the test failed. Its stderr:\n{}",
+                self.name,
+                String::from_utf8_lossy(&said)
+            );
+        }
     }
+}
+
+/// What a program prints that is run to its end.
+///
+/// # Panics
+///
+/// If it cannot be run, fails, which shows its stderr, or prints something other than UTF-8.
+fn stdout_of(name: &str, command: &mut Command) -> String {
+    let output = command
+        .output()
+        .unwrap_or_else(|err| panic!("failed to run {name}: {err}"));
+    assert!(
+        output.status.success(),
+        "{name} exited with {}. Its stderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap_or_else(|err| panic!("{name} printed {err}"))
 }
 
 /// A `themed-button` command with the hermetic environment every test wants.
@@ -62,17 +160,10 @@ pub struct PrintedAllocation {
 /// than the four numbers `--print-allocation` documents.
 #[must_use]
 pub fn allocation_of(label: &str, classes: &str) -> PrintedAllocation {
-    let output = themed_button(label, classes)
-        .arg("--print-allocation")
-        .stderr(Stdio::null())
-        .output()
-        .expect("failed to run themed-button --print-allocation");
-    assert!(
-        output.status.success(),
-        "themed-button --print-allocation exited with {}",
-        output.status
+    let stdout = stdout_of(
+        "themed-button --print-allocation",
+        themed_button(label, classes).arg("--print-allocation"),
     );
-    let stdout = String::from_utf8(output.stdout).expect("allocation is not UTF-8");
     let numbers: Vec<f32> = stdout
         .split_whitespace()
         .map(|field| {
@@ -101,12 +192,11 @@ pub fn allocation_of(label: &str, classes: &str) -> PrintedAllocation {
 /// If the binary cannot be spawned.
 #[must_use]
 pub fn spawn_themed_button(socket: &str, label: &str, classes: &str) -> Reaper {
-    Reaper(
+    Reaper::spawn(
+        "themed-button",
         themed_button(label, classes)
             .env("WAYLAND_DISPLAY", socket)
-            .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
-            .spawn()
-            .expect("failed to spawn themed-button"),
+            .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir()),
     )
 }
 
@@ -125,16 +215,14 @@ pub fn spawn_themed_button_with_theme(
     label: &str,
     classes: &str,
 ) -> Reaper {
-    Reaper(
+    Reaper::spawn(
+        "themed-button",
         Command::new(env!("CARGO_BIN_EXE_themed-button"))
             .env("WAYLAND_DISPLAY", socket)
             .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
             .env("ICEDTEA_UI_THEME", theme)
             .env("ICEDTEA_UI_LABEL", label)
-            .env("ICEDTEA_UI_CLASSES", classes)
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn themed-button"),
+            .env("ICEDTEA_UI_CLASSES", classes),
     )
 }
 
@@ -216,25 +304,17 @@ pub fn probe_theme() -> tempfile::NamedTempFile {
 /// missing one would make the assertions that follow vacuous.
 #[must_use]
 pub fn wait_for_probe_window(
+    probe: &Reaper,
     compositor: &icedtea_harness::Compositor,
     timeout: Duration,
 ) -> icedtea_contract::WindowInfo {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if let Some(window) = compositor
-            .snapshot()
-            .windows
-            .into_iter()
-            .find(|w| w.app_id == "org.icedtea.WindowProbe")
-        {
-            return window;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the probe's window never entered the compositor's model"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let look = || {
+        let mut windows = compositor.snapshot().windows.into_iter();
+        windows.find(|w| w.app_id == "org.icedtea.WindowProbe")
+    };
+    probe
+        .wait_for("a window in the compositor's model", timeout, look)
+        .expect("the probe's window never entered the compositor's model")
 }
 
 /// Spawn `window-probe` against `socket`, reaped when the guard drops.
@@ -263,17 +343,15 @@ pub fn spawn_window_probe_with(
     report: &std::path::Path,
     args: &[&str],
 ) -> Reaper {
-    Reaper(
+    Reaper::spawn(
+        "window-probe",
         Command::new(env!("CARGO_BIN_EXE_window-probe"))
             .args(args)
             .env("WAYLAND_DISPLAY", socket)
             .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
             .env("ICEDTEA_UI_THEME", theme)
             .env("ICEDTEA_PROBE_MODE", mode)
-            .env("ICEDTEA_PROBE_REPORT", report)
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn window-probe"),
+            .env("ICEDTEA_PROBE_REPORT", report),
     )
 }
 
@@ -292,23 +370,21 @@ pub fn probe_report(path: &std::path::Path) -> Vec<String> {
 /// Polling a file, not a pipe: the probe is a separate process whose stdout
 /// buffering is not ours to control, and a test that reads a pipe has to keep
 /// draining it or deadlock the child.
+///
+/// # Panics
+///
+/// If the probe has ended and there is no such line.
 #[must_use]
 pub fn wait_for_report_line(
+    probe: &Reaper,
     path: &std::path::Path,
     prefix: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if let Some(line) = probe_report(path)
-            .into_iter()
-            .find(|l| l.starts_with(prefix))
-        {
-            return Some(line);
-        }
-        std::thread::sleep(CAPTURE_POLL);
-    }
-    None
+    probe.wait_for(&format!("a line {prefix:?}"), timeout, || {
+        let mut lines = probe_report(path).into_iter();
+        lines.find(|l| l.starts_with(prefix))
+    })
 }
 
 /// Capture until `ready` accepts the pixel at `sample`, pumping `pointer` so
@@ -348,6 +424,7 @@ pub fn capture_until(
 
 use std::io::{BufRead, BufReader};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// One `<widget> <label> <x> <y>` line from `gallery --probe-points`.
 ///
@@ -449,17 +526,7 @@ pub fn probe_points(theme: &str, widget: Option<&str>) -> Vec<ProbePoint> {
     if let Some(widget) = widget {
         command.arg("--widget").arg(widget);
     }
-    let output = command
-        .arg("--probe-points")
-        .stderr(Stdio::null())
-        .output()
-        .expect("failed to run gallery --probe-points");
-    assert!(
-        output.status.success(),
-        "gallery --probe-points exited with {}",
-        output.status
-    );
-    let stdout = String::from_utf8(output.stdout).expect("probe points are not UTF-8");
+    let stdout = stdout_of("gallery --probe-points", command.arg("--probe-points"));
     stdout
         .lines()
         .map(|line| parse_probe_line(line).unwrap_or_else(|| panic!("bad probe line {line:?}")))
@@ -473,17 +540,10 @@ pub fn probe_points(theme: &str, widget: Option<&str>) -> Vec<ProbePoint> {
 /// As [`probe_points`].
 #[must_use]
 pub fn entry_allocations(theme: &str) -> Vec<EntryAllocation> {
-    let output = gallery(theme)
-        .arg("--print-allocation")
-        .stderr(Stdio::null())
-        .output()
-        .expect("failed to run gallery --print-allocation");
-    assert!(
-        output.status.success(),
-        "gallery --print-allocation exited with {}",
-        output.status
+    let stdout = stdout_of(
+        "gallery --print-allocation",
+        gallery(theme).arg("--print-allocation"),
     );
-    let stdout = String::from_utf8(output.stdout).expect("allocations are not UTF-8");
     stdout
         .lines()
         .map(|line| {
@@ -513,21 +573,15 @@ pub fn row_matches(a: &[(u8, u8, u8)], b: &[(u8, u8, u8)]) -> bool {
 /// As [`probe_points`], plus if `widget` prints no allocation at all.
 #[must_use]
 pub fn allocation_sized(theme: &str, widget: &str, size: (u32, u32)) -> EntryAllocation {
-    let output = gallery(theme)
-        .arg("--widget")
-        .arg(widget)
-        .arg("--size")
-        .arg(format!("{}x{}", size.0, size.1))
-        .arg("--print-allocation")
-        .stderr(Stdio::null())
-        .output()
-        .expect("failed to run gallery --print-allocation");
-    assert!(
-        output.status.success(),
-        "gallery --print-allocation exited with {}",
-        output.status
+    let stdout = stdout_of(
+        "gallery --print-allocation",
+        gallery(theme)
+            .arg("--widget")
+            .arg(widget)
+            .arg("--size")
+            .arg(format!("{}x{}", size.0, size.1))
+            .arg("--print-allocation"),
     );
-    let stdout = String::from_utf8(output.stdout).expect("allocations are not UTF-8");
     stdout
         .lines()
         .filter_map(parse_allocation_line)
@@ -549,22 +603,16 @@ pub fn allocation_sized(theme: &str, widget: &str, size: (u32, u32)) -> EntryAll
 /// As [`allocation_sized`].
 #[must_use]
 pub fn allocation_open(theme: &str, widget: &str, size: (u32, u32)) -> EntryAllocation {
-    let output = gallery(theme)
-        .arg("--widget")
-        .arg(widget)
-        .arg("--size")
-        .arg(format!("{}x{}", size.0, size.1))
-        .arg("--open")
-        .arg("--print-allocation")
-        .stderr(Stdio::null())
-        .output()
-        .expect("failed to run gallery --print-allocation --open");
-    assert!(
-        output.status.success(),
-        "gallery --print-allocation --open exited with {}",
-        output.status
+    let stdout = stdout_of(
+        "gallery --print-allocation --open",
+        gallery(theme)
+            .arg("--widget")
+            .arg(widget)
+            .arg("--size")
+            .arg(format!("{}x{}", size.0, size.1))
+            .arg("--open")
+            .arg("--print-allocation"),
     );
-    let stdout = String::from_utf8(output.stdout).expect("allocations are not UTF-8");
     stdout
         .lines()
         .filter_map(parse_allocation_line)
@@ -579,7 +627,9 @@ pub fn allocation_open(theme: &str, widget: &str, size: (u32, u32)) -> EntryAllo
 /// the interaction gate can assert on the model without sharing memory with
 /// it.
 pub struct GalleryProc {
-    child: Child,
+    process: Reaper,
+    /// What fills `messages`, until the gallery closes its stdout.
+    reader: JoinHandle<()>,
     messages: Arc<Mutex<Vec<String>>>,
 }
 
@@ -589,8 +639,29 @@ impl GalleryProc {
     /// # Panics
     ///
     /// If the system does not say.
-    pub fn ended(&mut self) -> Option<std::process::ExitStatus> {
-        self.child.try_wait().expect("asked for a child of our own")
+    pub fn ended(&self) -> Option<ExitStatus> {
+        self.process.ended()
+    }
+
+    /// Look at the messages until there is something, or `timeout` passes.
+    fn wait_in_messages(
+        &self,
+        what: &str,
+        timeout: Duration,
+        there: impl Fn(&[String]) -> bool,
+    ) -> bool {
+        let look = || {
+            if self.ended().is_some() {
+                // Its last messages may still be in the pipe. Not for ever, as a program that
+                // it started may keep that open.
+                let started = Instant::now();
+                while !self.reader.is_finished() && started.elapsed() < Duration::from_secs(1) {
+                    std::thread::sleep(CAPTURE_POLL);
+                }
+            }
+            there(&self.messages()).then_some(())
+        };
+        self.process.wait_for(what, timeout, look).is_some()
     }
 
     /// Every `msg` line seen so far, in order, without the `msg ` prefix.
@@ -612,7 +683,9 @@ impl GalleryProc {
     /// after the phase name — uses [`GalleryProc::wait_msg_prefix`] instead.
     #[must_use]
     pub fn wait_msg(&self, needle: &str, timeout: Duration) -> bool {
-        self.wait_msg_matching(timeout, |line| line == needle)
+        self.wait_in_messages(&format!("the message {needle:?}"), timeout, |lines| {
+            lines.iter().any(|line| line == needle)
+        })
     }
 
     /// How many message lines equal `needle`.
@@ -626,14 +699,9 @@ impl GalleryProc {
     /// `timeout` passes: for one that has been logged already.
     #[must_use]
     pub fn wait_another_msg(&self, needle: &str, before: usize, timeout: Duration) -> bool {
-        let started = Instant::now();
-        while self.count_msg(needle) <= before {
-            if started.elapsed() >= timeout {
-                return false;
-            }
-            std::thread::sleep(CAPTURE_POLL);
-        }
-        true
+        self.wait_in_messages(&format!("another message {needle:?}"), timeout, |lines| {
+            lines.iter().filter(|line| *line == needle).count() > before
+        })
     }
 
     /// Wait until some message line starts with `prefix`, or `timeout` passes.
@@ -642,51 +710,36 @@ impl GalleryProc {
     /// such as `drawing_area`'s `"changed drawing_area down <x> <y> <b>"`.
     #[must_use]
     pub fn wait_msg_prefix(&self, prefix: &str, timeout: Duration) -> bool {
-        self.wait_msg_matching(timeout, |line| line.starts_with(prefix))
-    }
-
-    fn wait_msg_matching(&self, timeout: Duration, pred: impl Fn(&str) -> bool) -> bool {
-        let started = Instant::now();
-        loop {
-            if self.messages().iter().any(|line| pred(line)) {
-                return true;
-            }
-            if started.elapsed() >= timeout {
-                return false;
-            }
-            std::thread::sleep(CAPTURE_POLL);
-        }
-    }
-}
-
-impl Drop for GalleryProc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.wait_in_messages(&format!("a message {prefix:?}"), timeout, |lines| {
+            lines.iter().any(|line| line.starts_with(prefix))
+        })
     }
 }
 
 /// Spawn `command` against `socket` with its stdout drained by a reader
 /// thread, so a full pipe can never block the child.
 fn spawn_gallery_command(mut command: Command, socket: &str) -> GalleryProc {
-    let mut child = command
+    command
         .env("WAYLAND_DISPLAY", socket)
         .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to spawn gallery");
-    let stdout = child.stdout.take().expect("piped stdout");
+        .stdout(Stdio::piped());
+    let mut process = Reaper::spawn("gallery", &mut command);
+    let stdout = process.child.get_mut().stdout.take();
+    let stdout = stdout.expect("piped stdout");
     let messages = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&messages);
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(msg) = line.strip_prefix("msg ") {
                 sink.lock().expect("message log").push(msg.to_string());
             }
         }
     });
-    GalleryProc { child, messages }
+    GalleryProc {
+        process,
+        reader,
+        messages,
+    }
 }
 
 /// The whole page, scrolled to `scroll`.
@@ -762,21 +815,15 @@ pub fn spawn_gallery_widget_sized(
 /// As [`probe_points`].
 #[must_use]
 pub fn probe_points_sized(theme: &str, widget: &str, size: (u32, u32)) -> Vec<ProbePoint> {
-    let output = gallery(theme)
-        .arg("--widget")
-        .arg(widget)
-        .arg("--size")
-        .arg(format!("{}x{}", size.0, size.1))
-        .arg("--probe-points")
-        .stderr(Stdio::null())
-        .output()
-        .expect("failed to run gallery --probe-points");
-    assert!(
-        output.status.success(),
-        "gallery --probe-points exited with {}",
-        output.status
+    let stdout = stdout_of(
+        "gallery --probe-points",
+        gallery(theme)
+            .arg("--widget")
+            .arg(widget)
+            .arg("--size")
+            .arg(format!("{}x{}", size.0, size.1))
+            .arg("--probe-points"),
     );
-    let stdout = String::from_utf8(output.stdout).expect("probe points are not UTF-8");
     stdout
         .lines()
         .map(|line| parse_probe_line(line).unwrap_or_else(|| panic!("bad probe line {line:?}")))
@@ -797,22 +844,16 @@ pub fn probe_points_sized(theme: &str, widget: &str, size: (u32, u32)) -> Vec<Pr
 /// As [`probe_points`].
 #[must_use]
 pub fn probe_points_open(theme: &str, widget: &str, size: (u32, u32)) -> Vec<ProbePoint> {
-    let output = gallery(theme)
-        .arg("--widget")
-        .arg(widget)
-        .arg("--size")
-        .arg(format!("{}x{}", size.0, size.1))
-        .arg("--open")
-        .arg("--probe-points")
-        .stderr(Stdio::null())
-        .output()
-        .expect("failed to run gallery --probe-points --open");
-    assert!(
-        output.status.success(),
-        "gallery --probe-points --open exited with {}",
-        output.status
+    let stdout = stdout_of(
+        "gallery --probe-points --open",
+        gallery(theme)
+            .arg("--widget")
+            .arg(widget)
+            .arg("--size")
+            .arg(format!("{}x{}", size.0, size.1))
+            .arg("--open")
+            .arg("--probe-points"),
     );
-    let stdout = String::from_utf8(output.stdout).expect("probe points are not UTF-8");
     stdout
         .lines()
         .map(|line| parse_probe_line(line).unwrap_or_else(|| panic!("bad probe line {line:?}")))
@@ -831,27 +872,27 @@ pub const GALLERY_MAP_TIMEOUT: Duration = Duration::from_secs(480);
 /// # Panics
 ///
 /// If nothing changes within [`GALLERY_MAP_TIMEOUT`], which means the gallery
-/// never mapped.
+/// never mapped, or if it has ended.
 pub fn wait_for_gallery(
+    gallery: &GalleryProc,
     screencopy: &mut ScreencopyClient,
     probe: (u32, u32),
     before: (u8, u8, u8),
 ) -> CapturedFrame {
-    let started = Instant::now();
-    loop {
+    let look = || {
         let frame = screencopy.capture();
         let px = pixel_at(&frame, probe.0, probe.1).expect("the probe is inside the frame");
-        if !matches(px, before) {
-            return frame;
-        }
-        assert!(
-            started.elapsed() < GALLERY_MAP_TIMEOUT,
+        (!matches(px, before)).then_some(frame)
+    };
+    let painted = gallery
+        .process
+        .wait_for("a first frame", GALLERY_MAP_TIMEOUT, look);
+    painted.unwrap_or_else(|| {
+        panic!(
             "the gallery never painted: ({}, {}) is still {before:?}",
-            probe.0,
-            probe.1
-        );
-        std::thread::sleep(CAPTURE_POLL);
-    }
+            probe.0, probe.1
+        )
+    })
 }
 
 /// Whether anything inside `rect` differs from `background`.
@@ -974,7 +1015,12 @@ impl Driver {
         self.theme = theme.to_string();
         self.widget = widget.to_string();
         let gallery = spawn_gallery_widget_sized(&self.socket, theme, widget, self.output);
-        let _ = wait_for_gallery(&mut self.screencopy, self.background_probe, self.background);
+        let _ = wait_for_gallery(
+            &gallery,
+            &mut self.screencopy,
+            self.background_probe,
+            self.background,
+        );
         gallery
     }
 
