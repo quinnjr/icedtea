@@ -21,7 +21,9 @@ pub const FOLDER: Kind = kind("Folder", "folder");
 pub const SPECIAL: Kind = kind("Special file", "text-x-generic");
 /// A link to nothing.
 pub const BROKEN: Kind = kind("Broken link", "text-x-generic");
-const UNKNOWN: Kind = kind("File", "text-x-generic");
+/// One that leads to something not known, or not yet.
+pub const LINK: Kind = kind("Link", "text-x-generic");
+pub const UNKNOWN: Kind = kind("File", "text-x-generic");
 pub const PICTURE: Kind = kind("Picture", "image-x-generic");
 const TEXT: Kind = kind("Text", "text-x-generic");
 const SOURCE: Kind = kind("Source code", "text-x-script");

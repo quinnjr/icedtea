@@ -1,7 +1,7 @@
 //! What takes a disk, on threads. Each folder has one of its own: one on a disk that is gone may
 //! never end, and holds up no other.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use icedtea_ui::view::InboxSender;
 use jiff::Zoned;
 
 use crate::core::Msg;
-use crate::listing::{self, Failure, Folder, Sorting};
+use crate::listing::{self, Entry, Failure, Folder, Part, Sorting};
 
 /// After how long the user is told that a place does not answer.
 pub const PATIENCE: Duration = Duration::from_secs(10);
@@ -46,8 +46,9 @@ impl Worker {
         }
     }
 
-    /// Read the folder at `path` instead of any other that is being read.
-    pub fn list(&self, number: u64, path: PathBuf, sorting: Sorting) {
+    /// Read the folder at `path` instead of any other that is being read. `known` is what was read
+    /// of it before.
+    pub fn list(&self, number: u64, path: PathBuf, sorting: Sorting, known: Option<Arc<Folder>>) {
         self.wanted.store(number, Ordering::Relaxed);
         if self.running.fetch_add(1, Ordering::Relaxed) >= MOST {
             self.running.fetch_sub(1, Ordering::Relaxed);
@@ -59,7 +60,7 @@ impl Worker {
         let worker = self.clone();
         let read = move || {
             let _running = running;
-            worker.read(number, &path, sorting);
+            worker.read(number, &path, sorting, known.as_deref());
         };
         if let Err(err) = std::thread::Builder::new()
             .name("files-list".into())
@@ -72,7 +73,7 @@ impl Worker {
         }
     }
 
-    fn read(&self, number: u64, path: &std::path::Path, sorting: Sorting) {
+    fn read(&self, number: u64, path: &Path, sorting: Sorting, known: Option<&Folder>) {
         let is_wanted = || self.wanted.load(Ordering::Relaxed) == number;
         let names = listing::read_names(path, |count| {
             let _ = self.tx.send(Msg::Counted { number, count });
@@ -83,17 +84,29 @@ impl Worker {
             Ok(None) => return,
             Err(failure) => return self.tell(number, Err(failure)),
         };
-        // Those by date and by size have to wait for these.
-        if matches!(sorting.by, listing::By::Name | listing::By::Type) {
-            let names = Folder::new(entries, sorting);
-            entries = names.entries().to_vec();
-            self.tell(number, Ok(names));
+        if let Some(known) = known {
+            listing::remember(&mut entries, known);
         }
-        if listing::read_facts(path, &mut entries, is_wanted).is_some() {
+        // What is there is told of before what may never answer is asked for.
+        self.tell_so_far(number, &entries, sorting);
+        if listing::read_facts(path, &mut entries, Part::Near, is_wanted).is_none() {
+            return;
+        }
+        let has = |part: Part| entries.iter().any(|entry| part.has(entry));
+        if has(Part::Near) && has(Part::Far) {
+            self.tell_so_far(number, &entries, sorting);
+        }
+        if listing::read_facts(path, &mut entries, Part::Far, is_wanted).is_some() {
             let mut folder = Folder::new(entries, sorting);
             folder.free = listing::free(path);
             self.tell(number, Ok(folder));
         }
+    }
+
+    fn tell_so_far(&self, number: u64, entries: &[Entry], sorting: Sorting) {
+        let mut folder = Folder::new(entries.to_vec(), sorting);
+        folder.is_whole = false;
+        self.tell(number, Ok(folder));
     }
 
     fn tell(&self, number: u64, result: Result<Folder, Failure>) {
@@ -115,6 +128,55 @@ impl Worker {
             .spawn(sort)
         {
             tracing::warn!(%err, "no thread to sort a folder; it stays as it is");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing::By;
+    use icedtea_ui::view::Inbox;
+
+    /// What a worker tells, once all of it is there.
+    fn told(inbox: &Inbox<Msg>) -> Vec<Arc<Folder>> {
+        let mut told = Vec::new();
+        let start = std::time::Instant::now();
+        while !told
+            .last()
+            .is_some_and(|folder: &Arc<Folder>| folder.is_whole)
+        {
+            assert!(start.elapsed() < Duration::from_secs(60), "{told:?}");
+            match inbox.try_recv() {
+                Some(Msg::Listed { result, .. }) => told.push(result.expect("read")),
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        told
+    }
+
+    /// The names are there first in any order, then what is said of files, and at last what may
+    /// never answer: where links lead.
+    // Mutation checks: wait for all of it by date or by size; follow links with the names.
+    #[test]
+    fn what_may_never_answer_holds_up_nothing_else() {
+        let dir = tempfile::tempdir().expect("a directory");
+        std::fs::create_dir(dir.path().join("sub")).expect("made");
+        std::os::unix::fs::symlink("sub", dir.path().join("link")).expect("linked");
+        std::fs::write(dir.path().join("file"), "12345").expect("written");
+        for by in By::ALL {
+            let (inbox, tx) = Inbox::new().expect("an inbox");
+            let worker = Worker::new(tx);
+            worker.list(1, dir.path().to_path_buf(), Sorting::by(by), None);
+            let of = |folder: &Arc<Folder>| {
+                let entry = |name: &str| folder.get(std::ffi::OsStr::new(name)).expect("there");
+                (entry("file").bytes(), entry("link").kind().name)
+            };
+            assert_eq!(
+                told(&inbox).iter().map(of).collect::<Vec<_>>(),
+                [(None, "Link"), (Some(5), "Link"), (Some(5), "Folder")],
+                "{by:?}"
+            );
         }
     }
 }

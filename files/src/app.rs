@@ -58,9 +58,10 @@ impl Model {
             number,
             path,
             sorting,
+            known,
         } = self.state.read()
         {
-            self.worker.list(number, path, sorting);
+            self.worker.list(number, path, sorting, known);
         }
     }
 
@@ -80,8 +81,9 @@ impl Model {
                 number,
                 path,
                 sorting,
+                known,
             } => {
-                self.worker.list(number, path, sorting);
+                self.worker.list(number, path, sorting, known);
                 Cmd::After(PATIENCE, Rc::new(move || Msg::Late(number)))
             }
             Effect::Sort {

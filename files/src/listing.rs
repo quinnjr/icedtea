@@ -1,6 +1,7 @@
 //! What is in a folder, and in which order.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ pub enum What {
     Special,
     /// A link to nothing.
     Broken,
+    /// It is not known, or not yet: a link that nobody has followed.
+    Unknown,
 }
 
 /// What the disk says of an item, in the second pass.
@@ -50,6 +53,8 @@ impl Entry {
             What::File => kinds::of(&self.id),
             What::Special => kinds::SPECIAL,
             What::Broken => kinds::BROKEN,
+            What::Unknown if self.is_link => kinds::LINK,
+            What::Unknown => kinds::UNKNOWN,
         }
     }
 
@@ -119,10 +124,12 @@ impl Sorting {
     }
 }
 
-/// A folder that was read, all of it, in order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A folder that was read, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
     entries: Vec<Entry>,
+    /// Without it more is on its way: there are all the names, but not all that is said of them.
+    pub is_whole: bool,
     /// How many bytes are free where it is.
     pub free: Option<u64>,
 }
@@ -133,6 +140,7 @@ impl Folder {
         sort(&mut entries, sorting);
         Self {
             entries,
+            is_whole: true,
             free: None,
         }
     }
@@ -147,6 +155,7 @@ impl Folder {
     pub fn sorted(&self, sorting: Sorting) -> Self {
         Self {
             free: self.free,
+            is_whole: self.is_whole,
             ..Self::new(self.entries.clone(), sorting)
         }
     }
@@ -159,6 +168,21 @@ impl Folder {
     #[must_use]
     pub fn get(&self, id: &OsStr) -> Option<&Entry> {
         self.place_of(id).map(|at| &self.entries[at])
+    }
+}
+
+/// Say of `entries` what was `known` of them, until it is read again.
+pub fn remember(entries: &mut [Entry], known: &Folder) {
+    let known = known.entries.iter().map(|entry| (&*entry.id, entry));
+    let known: HashMap<&OsStr, &Entry> = known.collect();
+    for entry in entries {
+        let Some(known) = known.get(&*entry.id) else {
+            continue;
+        };
+        let is_same = known.is_link == entry.is_link;
+        if is_same && (entry.what == What::Unknown || known.what == entry.what) {
+            (entry.what, entry.facts) = (known.what, known.facts);
+        }
     }
 }
 
@@ -203,7 +227,8 @@ pub enum Failure {
 /// How often one that reads says how far it is, in items.
 const STEP: usize = 1024;
 
-/// Read the names in the folder at `path`, and what they are. What is hidden is left out.
+/// Read the names in the folder at `path`, and what they are, but for links: one that leads to a
+/// disk that is gone would hold up all others. What is hidden is left out.
 /// `go_on` is told how many there are so far, and says whether anybody still wants them: `None`
 /// if not.
 pub fn read_names(
@@ -227,19 +252,20 @@ pub fn read_names(
         if name.starts_with(b".") {
             continue;
         }
-        let what = match entry.file_type() {
-            FileType::Symlink | FileType::Unknown => {
-                rustix::fs::statat(&folder, entry.file_name(), AtFlags::empty())
-                    .map_or(What::Broken, |stat| {
-                        what(FileType::from_raw_mode(stat.st_mode))
-                    })
+        let file_type = entry.file_type();
+        let file_type = match file_type {
+            // Not every file system says it with the name.
+            FileType::Unknown => {
+                let flags = AtFlags::SYMLINK_NOFOLLOW;
+                let stat = rustix::fs::statat(&folder, entry.file_name(), flags);
+                stat.map_or(file_type, |stat| FileType::from_raw_mode(stat.st_mode))
             }
-            known => what(known),
+            known => known,
         };
         entries.push(Entry {
             id: Arc::from(OsStr::from_bytes(name)),
-            what,
-            is_link: entry.file_type() == FileType::Symlink,
+            what: what(file_type),
+            is_link: file_type == FileType::Symlink,
             facts: None,
         });
         if entries.len() % STEP == 0 && !go_on(entries.len()) {
@@ -249,11 +275,29 @@ pub fn read_names(
     Ok(Some(entries))
 }
 
-/// Read sizes and dates of `entries`, which are in the folder at `path`. `None` once `go_on` says
-/// no.
+/// Of which items there is something to be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// What is on the disk of the folder itself.
+    Near,
+    /// Folders, which another disk may be mounted on, and links. Any of them may never answer.
+    Far,
+}
+
+impl Part {
+    #[must_use]
+    pub fn has(self, entry: &Entry) -> bool {
+        let is_far = entry.is_link || entry.what == What::Folder;
+        is_far == (self == Part::Far)
+    }
+}
+
+/// Read sizes and dates of `part` of `entries`, which are in the folder at `path`, and what links
+/// lead to. `None` once `go_on` says no.
 pub fn read_facts(
     path: &Path,
     entries: &mut [Entry],
+    part: Part,
     mut go_on: impl FnMut() -> bool,
 ) -> Option<()> {
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -261,20 +305,29 @@ pub fn read_facts(
     let Ok(folder) = rustix::fs::open(path, flags, Mode::empty()) else {
         return Some(());
     };
-    for (at, entry) in entries.iter_mut().enumerate() {
-        if at % STEP == 0 && !go_on() {
-            return None;
-        }
-        let flags = match entry.what {
-            What::Broken => AtFlags::SYMLINK_NOFOLLOW,
-            _ => AtFlags::empty(),
-        };
-        entry.facts = rustix::fs::statat(&folder, &*entry.id, flags)
-            .ok()
-            .map(|stat| Facts {
+    // Links last, as they lead anywhere.
+    for is_link in [false, true] {
+        let entries = entries.iter_mut().filter(|entry| part.has(entry));
+        let entries = entries.filter(|entry| entry.is_link == is_link);
+        for (at, entry) in entries.enumerate() {
+            if at % STEP == 0 && !go_on() {
+                return None;
+            }
+            let mut stat = rustix::fs::statat(&folder, &*entry.id, AtFlags::empty());
+            if entry.is_link {
+                entry.what = match &stat {
+                    Ok(stat) => what(FileType::from_raw_mode(stat.st_mode)),
+                    Err(_) => What::Broken,
+                };
+                if stat.is_err() {
+                    stat = rustix::fs::statat(&folder, &*entry.id, AtFlags::SYMLINK_NOFOLLOW);
+                }
+            }
+            entry.facts = stat.ok().map(|stat| Facts {
                 bytes: u64::try_from(stat.st_size).unwrap_or(0),
                 changed: stat.st_mtime,
             });
+        }
     }
     Some(())
 }
@@ -290,6 +343,7 @@ fn what(file: FileType) -> What {
     match file {
         FileType::Directory => What::Folder,
         FileType::RegularFile => What::File,
+        FileType::Symlink | FileType::Unknown => What::Unknown,
         _ => What::Special,
     }
 }
@@ -355,7 +409,8 @@ pub(crate) mod tests {
     }
 
     /// Links are what they lead to, a name need be no text, and a pipe is not waited for.
-    // Mutation checks: do not follow links; leave out `Broken`; take the names for text.
+    // Mutation checks: do not follow links, or follow them for the names; leave out `Broken`;
+    // take the names for text.
     #[test]
     fn a_folder_is_read_as_it_is() {
         use rustix::fs::{CWD, mknodat};
@@ -372,7 +427,18 @@ pub(crate) mod tests {
         let mut all = read_names(dir.path(), |_| true)
             .expect("read")
             .expect("wanted");
-        read_facts(dir.path(), &mut all, || true).expect("wanted");
+        // No link is followed for the names, nor for what is near.
+        let links = |all: &[Entry]| {
+            let links = all.iter().filter(|entry| entry.is_link);
+            links.map(|entry| entry.what).collect::<Vec<_>>()
+        };
+        assert_eq!(links(&all), [What::Unknown; 2]);
+        read_facts(dir.path(), &mut all, Part::Near, || true).expect("wanted");
+        assert_eq!(links(&all), [What::Unknown; 2]);
+        let facts = |all: &[Entry]| all.iter().filter(|entry| entry.facts.is_some()).count();
+        assert_eq!(facts(&all), 3, "the files and the pipe");
+        read_facts(dir.path(), &mut all, Part::Far, || true).expect("wanted");
+        assert_eq!(facts(&all), 6);
         let folder = Folder::new(all, Sorting::default());
         let all = folder.entries().iter();
         let all: Vec<_> = all.map(|e| (e.id.as_bytes(), e.what, e.is_link)).collect();
@@ -424,6 +490,42 @@ pub(crate) mod tests {
             .expect("read")
             .expect("wanted");
         assert_eq!(all.len(), STEP + 5);
-        assert_eq!(read_facts(dir.path(), &mut all, || false), None);
+        assert_eq!(read_facts(dir.path(), &mut all, Part::Near, || false), None);
+    }
+
+    /// What is read again is where it was until then, and says what it said.
+    // Mutation check: take what is known of a file for a folder of its name.
+    #[test]
+    fn what_was_known_is_said_until_it_is_read_again() {
+        let mut link = entry("link", What::Folder, 1, 2);
+        link.is_link = true;
+        let known = vec![
+            link,
+            entry("a", What::File, 3, 4),
+            entry("b", What::File, 5, 6),
+        ];
+        let known = Folder::new(known, Sorting::default());
+        let unread = |name, what, is_link| Entry {
+            is_link,
+            facts: None,
+            ..entry(name, what, 0, 0)
+        };
+        let mut now = vec![
+            unread("link", What::Unknown, true),
+            unread("a", What::File, false),
+            unread("b", What::Folder, false),
+            unread("c", What::File, false),
+        ];
+        remember(&mut now, &known);
+        let of = |entry: &Entry| (entry.what, entry.facts.map(|facts| facts.bytes));
+        assert_eq!(
+            now.iter().map(of).collect::<Vec<_>>(),
+            [
+                (What::Folder, Some(1)),
+                (What::File, Some(3)),
+                (What::Folder, None),
+                (What::File, None)
+            ]
+        );
     }
 }

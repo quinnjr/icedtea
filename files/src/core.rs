@@ -96,6 +96,8 @@ pub struct State {
     pub selected: Option<Id>,
     /// What is at the top of the view.
     top: Option<Id>,
+    /// What was in view when the folder was left, until all of it is there again.
+    returns_to: Option<Id>,
     /// What is to be brought into view, and how often there was something.
     pub reveal: (Option<Id>, i64),
     pub layout: Layout,
@@ -174,6 +176,8 @@ pub enum Effect {
         number: u64,
         path: PathBuf,
         sorting: Sorting,
+        /// What is known of it, if it is read again.
+        known: Option<Arc<Folder>>,
     },
     Sort {
         number: u64,
@@ -209,6 +213,7 @@ impl State {
             sorting: Sorting::default(),
             selected: None,
             top: None,
+            returns_to: None,
             reveal: (None, 0),
             layout: Layout::Icons,
             wants_panel: true,
@@ -329,6 +334,7 @@ impl State {
             number: self.number,
             path: self.folder.clone(),
             sorting: self.sorting,
+            known: self.listed().map(Arc::clone),
         }
     }
 
@@ -345,7 +351,8 @@ impl State {
         self.folder = visit.folder;
         self.selected = visit.selected;
         self.top = visit.top;
-        self.reveal_again(self.selected.clone().or_else(|| self.top.clone()));
+        self.returns_to = self.selected.clone().or_else(|| self.top.clone());
+        self.reveal_again(self.returns_to.clone());
         self.reading = Reading::Counting(0);
         self.notice = None;
         self.picture = None;
@@ -374,7 +381,10 @@ impl State {
 
     fn open(&mut self, at: usize) -> Vec<Effect> {
         match self.shown().get(at) {
-            Some(entry) if entry.what == What::Folder => {
+            // A link that does not answer is told of as a place that does not.
+            Some(entry)
+                if entry.what == What::Folder || (entry.what == What::Unknown && entry.is_link) =>
+            {
                 let path = self.folder.join(&*entry.id);
                 self.go(path, None)
             }
@@ -387,6 +397,7 @@ impl State {
             return Vec::new();
         }
         self.selected = id;
+        self.returns_to = None;
         self.picture = None;
         self.draw()
     }
@@ -421,6 +432,7 @@ impl State {
         let is_first = !matches!(self.reading, Reading::Done(_));
         let selected = self.selected.as_deref();
         let is_gone = selected.is_some_and(|id| folder.place_of(id).is_none());
+        let is_whole = folder.is_whole;
         self.reading = Reading::Done(folder);
         self.now = now;
         if is_gone {
@@ -428,8 +440,14 @@ impl State {
             self.picture = None;
         }
         let mut effects = Vec::new();
+        // By date or by size it may be elsewhere once those are known.
+        if is_first || (is_whole && self.returns_to.is_some()) {
+            self.reveal_again(self.returns_to.clone());
+        }
+        if is_whole {
+            self.returns_to = None;
+        }
         if is_first {
-            self.reveal_again(self.selected.clone().or_else(|| self.top.clone()));
             effects.push(Effect::Focus);
         }
         effects.extend(self.draw());
@@ -675,8 +693,7 @@ fn sort(state: &mut State, sorting: Sorting) -> Vec<Effect> {
         return vec![state.read()];
     };
     // Its second half is on its way in the order there was, and is of no use then.
-    let is_whole = folder.entries().iter().all(|entry| entry.facts.is_some());
-    if !is_whole {
+    if !folder.is_whole {
         return vec![state.read()];
     }
     state.sorting_number += 1;
@@ -897,6 +914,35 @@ pub(crate) mod tests {
         let effects = update(&mut m, Msg::Reload);
         answer(&mut m, effects, vec![]);
         assert_eq!(m.selected, None, "it is gone");
+    }
+
+    /// Dates come after the names, and with them another order: what was left is in view then too.
+    // Mutation check: bring it into view with the names only.
+    #[test]
+    fn what_was_left_is_in_view_once_all_is_there() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Selected(1));
+        update(&mut m, Msg::Go("/tmp".into()));
+        update(&mut m, Msg::Back);
+        let number = m.number;
+        let told = |m: &mut State, is_whole| {
+            let mut folder = Folder::new(some(), m.sorting);
+            folder.is_whole = is_whole;
+            let (result, now) = (Ok(Arc::new(folder)), m.now.clone());
+            update(
+                m,
+                Msg::Listed {
+                    number,
+                    result,
+                    now,
+                },
+            );
+            m.reveal.clone()
+        };
+        let (names, all, again) = (told(&mut m, false), told(&mut m, true), told(&mut m, true));
+        assert_eq!((&names.0, &all.0), (&Some(id("a.txt")), &Some(id("a.txt"))));
+        assert!(names.1 < all.1, "again");
+        assert_eq!(all, again, "it stays where the user has it");
     }
 
     /// The order is that of the whole folder, also of what is not shown.
