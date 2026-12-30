@@ -42,6 +42,8 @@ fn sign(before: Option<char>, c: char, after: Option<char>) -> char {
             let ends_letter = before.is_some_and(is_virama);
             if is_spelt || ends_letter { c } else { NO_SIGN }
         }
+        // A digit has another form only as a key.
+        '\u{fe0f}' if before.is_some_and(is_key) && after == Some('\u{20e3}') => c,
         // Which form of what is before it is meant.
         '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' if before.is_some_and(has_forms) => c,
         '\u{180b}'..='\u{180d}' | '\u{180f}' if before.is_some_and(is_mongolian) => c,
@@ -90,9 +92,13 @@ fn has_forms(c: char) -> bool {
     );
     let is_sign = matches!(
         c,
-        '#' | '*' | '0'..='9' | '©' | '®' | '‼' | '⁉' | '™' | 'ℹ' | '〰' | '〽' | '㊗' | '㊙'
+        '©' | '®' | '‼' | '⁉' | '™' | 'ℹ' | '〰' | '〽' | '㊗' | '㊙'
     );
     is_ideograph || is_sign || is_small_picture(c)
+}
+
+fn is_key(c: char) -> bool {
+    matches!(c, '#' | '*' | '0'..='9')
 }
 
 fn is_mongolian(c: char) -> bool {
@@ -208,7 +214,8 @@ mod tests {
 
     /// Languages and small pictures that are spelt with what cannot be seen are left as they are,
     /// but nothing is hidden after them.
-    // Mutation checks: have a sign for every joiner; for none beside such a letter.
+    // Mutation checks: have a sign for every joiner; for none beside such a letter; leave any form
+    // of a digit.
     #[test]
     fn words_are_spelt_as_they_are() {
         let of = |name: &str| shown(OsStr::new(name));
@@ -225,6 +232,9 @@ mod tests {
             assert_eq!(of(name), name);
         }
         assert_eq!(of("م\u{200d}"), "م\u{fffd}");
+        assert_eq!(of("a1\u{fe0e}.pdf"), "a1\u{fffd}.pdf");
+        assert_eq!(of("a1\u{fe0f}.pdf"), "a1\u{fffd}.pdf");
+        assert_eq!(of("1\u{fe0e}\u{20e3}"), "1\u{fffd}\u{20e3}");
         assert_eq!(of("م\u{200d}\u{200d}م"), "م\u{fffd}\u{fffd}م");
         assert_eq!(of("م\u{61c}\u{200c}م"), "م\u{fffd}\u{fffd}م");
         assert_eq!(of("😀\u{fe0f}\u{fe0f}"), "😀\u{fe0f}\u{fffd}");
