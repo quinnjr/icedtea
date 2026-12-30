@@ -1,6 +1,6 @@
 # icedtea Files: Design
 
-**Date:** 2026-12-30, revised the same day after two reviews (toolkit, data safety)
+**Date:** 2026-12-30, revised the same day after two reviews (toolkit, data safety), read twice
 **Status:** decided by Joseph on 2026-12-30, see *Decided* at the end; no open questions
 **Replaces:** `2026-08-05-icedtea-fm-design.md` (GTK 4)
 **Builds on:** the toolkit (`ui/`), the icon helper process (`icons/src/helper.rs`),
@@ -37,8 +37,10 @@ of its own, and GIO for every write do not.
 | Status row | How many items, how many selected and their size, free space |
 
 - Icons and Details are as in the mockup. It has no button for the panel, so the third is new.
-- "This computer" opens `/`. "Network" comes later; until then Ctrl+L takes an address.
-- The search field filters the open folder, which is all the mockup does.
+- "This computer" opens `/`. Trash, drives and Network are in the sidebar only from the step on that
+  makes them work.
+- The search field filters the open folder, which is all the mockup does. Filter and sorting always
+  take in the whole folder, also where step 1 shows only a part of it.
 - Dates read "Today 14:05", "Yesterday 14:05", then the date in the user's format. A window that
   shows one of the first two wakes once at midnight.
 - The design's menus are followed as drawn, with names like "Undo move to trash". A command that a
@@ -69,8 +71,14 @@ selection, and then the Menu key opens the menu of the folder.
 
 - One process, however many windows. A second start hands its folders to the first over the bus,
   as Settings does. Each window has a thread and an `App` of its own, as the Start menu has.
+- **That call comes from outside**, so it has the rules of `FileManager1` from the start: only from
+  the same user, only a plain path or `file://` without a host, a limit on windows, and it never
+  mounts anything. `smb://` and the like are opened by Ctrl+L alone.
 - It starts when needed and ends with its last window. A running copy keeps it alive.
 - The core is `update(state, message) -> effects`, without a display, a clock or a disk.
+- **So that step 3 throws little away**, from the first line on: a selection is ids in the program's
+  state and never row numbers; the middle of the window is one function of a length, an id at a row
+  and the cells at a row; what is at the top of the view is remembered by id.
 
 ## GIO: the crate, not D-Bus by hand
 
@@ -145,7 +153,7 @@ Sizes are estimates in lines with tests, for rows that are Views.
 
 | Missing | What is built | Lines | Step |
 |---|---|---|---|
-| Breadcrumbs | A row of buttons. Those that do not fit go into a menu at the left. Ctrl+L turns it into a field | 400 | 1 |
+| Breadcrumbs | A row of buttons. Those that do not fit go into a menu at the left. Ctrl+L turns it into a field | 400 | 1a, 1b |
 | **List and grid for 100 000** | A model trait: length, id at a row, row of an id, cells at a row. The widget holds the model by pointer and a revision, so a rebuild compares two numbers. Position is a row and a rest in pixels | 2 500 | 3 |
 | Columns | Cells with icon and text, a header that sorts, widths that hold, also by keyboard | 1 200 | 3 |
 | Selection | By id. Ctrl, Shift, a caret apart from the selection, Ctrl+A, typing jumps to a name. Reports the whole selection | 700 | 3 |
@@ -179,7 +187,9 @@ A real disk with a cold cache is slower and has not been measured. Step 3 does.
 - Names sort in the user's language, with numbers by value; folders come first.
 - **The keys are not kept.** A name that comes later gets a key, and finds its place by making keys
   for the about 17 names it is compared with. Sorting anew makes them again, on a worker.
-- A type is guessed from the name. The content is read only for the selected file and before opening.
+- A type is guessed from the name. The content is read only for the selected file and before opening,
+  **and only of a regular file**: it is opened without waiting and looked at before it is read, as a
+  pipe would hold the worker for good.
 - A name that is not valid UTF-8 is shown with replacement characters, and used with its real bytes.
 - **Names are shown so that they cannot lie.** Line breaks, control characters and direction marks
   (U+202E makes `exe.pdf` of `fdp.exe`) appear as visible signs, in the list, in questions, in
@@ -220,6 +230,12 @@ The user's file is taken aside into a folder and not under a longer name, so tha
 whole and never gets too long. Whether `O_TMPFILE` and `linkat` work is tried with an empty file, once
 per target file system.
 
+- **What is in a `kept` folder is always complete.** A copy of ours comes there only after it was
+  written without a name, or as `.part`, and flushed. Otherwise half a file could get the final name
+  after a crash.
+- **Files shows `.icedtea-kept-…` folders even when hidden files are off**, with a line that says what
+  they are. On another computer there is no journal, and nobody would find the file.
+
 **The journal is a hint where to look, and nothing is deleted on its word alone.** It is in
 `$XDG_STATE_HOME/icedtea/files`, one file per running process.
 
@@ -229,6 +245,8 @@ per target file system.
 - The process holds a lock on its journal and writes the machine's id into it. A start cleans up only
   after journals of the same machine whose lock is free. So neither a second session nor another
   computer with the same home loses its running copy.
+- **A journal stays until all it names has been looked at.** If the stick with a `kept` folder is not
+  plugged in at the next start, its lines wait until it is.
 - **If the journal cannot be written**, with a full home for example, no replace and no move to
   another disk starts, and the user is told why. Everything else works.
 
@@ -243,19 +261,28 @@ setuid) and attributes. Then give it its name, which fails if that is taken.
 **When it is flushed.** Before its name on network file systems, as a full disk or a quota may show
 only then. On local ones once per item, with `syncfs`, before "done" is said and before a source is
 removed. That covers the names in the parent folder too. Where `syncfs` is not known to work, each
-file and then its folder are flushed.
+file and then its folder are flushed. The folder for `syncfs` is opened **before the first write**: it
+reports only errors that nobody has seen yet, or that came after it was opened.
 
 **Move.** `renameat2(RENAME_NOREPLACE)` is always tried first. Whether two folders are on one file
 system is not looked up, as bind mounts share a device number and still refuse. Only when the kernel
 says `EXDEV` is it a move to another disk:
 
-1. The whole item is copied and flushed.
-2. Each file that was copied is taken aside into a `kept` folder next to it. To look first and then
+1. For each file a **lease** is taken, see below, and only then its date and size are noted. It is held
+   while the file is copied, and looked at every 8 MiB and at the end. If any program can write to the
+   file, or wants to, the item fails as "in use" before anything was copied for nothing.
+2. The whole item is flushed.
+3. Each file that was copied is taken aside into a `kept` folder next to it. To look first and then
    remove would hit a file that a program saves in between.
-3. A **lease** is taken on it, see below. It is refused if any program can still write to the file.
-4. It is compared with what was noted: inode, size and content date. Not `ctime`, which our own
-   rename changes. FAT keeps dates to 2 s.
-5. It is removed. If 3 or 4 fails, it gets its name back and the report says "in use" or "changed".
+4. The lease is taken again. It is refused if any program can still write to the file.
+5. The file is compared with what was noted: inode, size and content date. Not `ctime`, which our own
+   rename changes. FAT keeps dates to 2 s. On tmpfs, where writing through a mapping may not change
+   the date, the content is compared with the copy.
+6. It is removed. If 4 or 5 fails, it gets its name back and the report says "in use" or "changed".
+
+Why the lease comes first: a program that writes through a mapping, is copied, and writes again to the
+same page does not change the date a second time. The reviewer showed this on ext4 and tmpfs. A lease
+and a comparison only at the end would let the source go, with content that the copy lacks.
 
 What came into the source meanwhile stays, with its folders. If anything failed to copy, all of that
 item's source stays.
@@ -270,20 +297,26 @@ item's source stays.
 | a writable mapping, its descriptor closed | refused | refused |
 
 `F_RDLCK` is the right one: a player or an indexer that reads does no harm. Who opens the file for
-writing while we hold it is made to wait, and `F_GETLEASE` shows it, so that is asked once more right
-before the removal. The kernel tells us by `SIGIO`, **which ends a program that does not expect it**
-(also tried), so it is ignored from the start. A lease needs a file of the user's own.
+writing while we hold it is made to wait, for 45 s at most, and `F_GETLEASE` shows it. So we let go
+as soon as we give up, and ask once more right before the removal. The kernel tells us by `SIGIO`,
+**which ends a program that does not expect it** (also tried), so it is ignored from the start. A
+lease needs a file of the user's own.
 
 **Replace.** The user has seen both files.
 
 1. Find the trash for the old file, reserve its name there, and try it with an empty file of ours.
    A trash that only looks as if it were on the same file system is found out here.
-2. Write the new file into a `kept` folder, under the final name, and flush it.
+2. Write the new file without a name, or as `.part`, and flush it. Only then does it go into a `kept`
+   folder, under the final name.
 3. Swap the two in one step (`RENAME_EXCHANGE`), and flush the parent folder.
 4. Compare what was swapped out with what the user saw. If it is another file, swap back, **and
    compare again**, as the second swap can meet a new file too. Whatever is then in the `kept` folder
    and is not our copy is never removed. The question comes again.
-5. Move the old file to its place in the trash.
+5. Move the old file to its place in the trash. The empty file from 1 goes first, by its identity.
+
+**Replace where there is no trash**, and the user agreed to lose the old file: take the old one aside
+into a `kept` folder, give the new one its name, flush, and only then remove the old one. If the name
+was taken in between, the old file goes back or stays in `kept`, and the user is told.
 
 **What this operation made itself is never offered for Replace.** A folder with `A` and `a` copied to
 FAT, exFAT or SMB makes the second conflict with the first. "Do the same for the next: Replace" would
@@ -317,7 +350,9 @@ and does not cross into another mounted drive.
 | Stick pulled out | The same as a full disk, with its own text | Error injected at each call; a real stick by hand |
 | Two running copies, one home | The lock and the machine's id | Two processes, and a journal of another machine |
 | Cancel | Checked every 8 MiB and between files. What is complete stays and can be undone; the rest is removed | Cancel at every step |
-| A program still writes to the source | The lease | An open writer, a mapping, a reader |
+| A program still writes to the source | The lease, before the date is noted and until the copy is done, and again before the removal | An open writer, a mapping, a reader |
+| A program writes twice to the same page of a mapping, with our copy in between | The same. Date and size do not show it | That very order, on ext4 and tmpfs |
+| Removing the old name fails after a `link` | Both names stay, and the user is told. The new one is never removed to tidy up | Error injected there |
 | Names that differ only in case | Never Replace for our own | The layer below can ignore case; VM with FAT |
 | Symbolic links | Copied as links, never followed inside a tree. Delete does not touch their target | Links to a file, a folder, themselves, nothing, and outside the tree |
 | A folder swapped for a link while we work | Everything goes through open folders (`openat`, `O_NOFOLLOW`) | A thread that swaps them; nothing outside may change |
@@ -341,8 +376,11 @@ not always fail where it does not hold (kernel source, `master` of today).
 | FUSE and unknown ones | tried as for NFS; else look, then rename | no |
 
 - Without the swap: the old file goes to the trash first, then the new one takes its name.
-- If the answer to a `link` over NFS is lost, the second try says "exists" about our own. So its
-  identity is compared before it counts as a conflict.
+- **Only the trial with an empty file says that a place has no `link`.** One `link` that fails later
+  does not: over SMB the kernel says "not supported" for other errors too. That item then fails, and
+  is not renamed the unsafe way.
+- If the answer to a `link` over NFS or SMB is lost, the second try says "exists" about our own. So
+  its identity is compared before it counts as a conflict.
 
 **Gaps that stay.** All of these look first and then rename, and another program can create the name in
 between. Over a network that is a round trip, and not microseconds. One place in the code does it, and
@@ -362,9 +400,12 @@ to or from them in the first version.** Cut and drag offer a copy, and say so.
 
 - **From there to a local disk** the engine does all, with GIO's stream as its reader. So every rule
   holds for the target, and Replace goes to the trash.
+- If that stream ends early without an error, the file does not get its name: its length is compared
+  with the one announced.
 - **To there**, a file is written under a `.part` name and then renamed, or created under its own name
   where the place cannot rename. It is created only if the name is free. A partial one of ours is
-  deleted.
+  deleted. For SMB the renaming is gap 3, so there it is created under its own name, which the server
+  can refuse, and a part of it is seen for a while. Step 7 tries that before it is settled.
 - **Replace there destroys the old file**, and the question says so. The new one is there completely
   before the old one goes.
 - GIO cannot flush there, so "done" is only as true as the server.
@@ -413,8 +454,11 @@ By the freedesktop rules, so they are shared with other programs: `~/.cache/thum
 256, 512 and 1024, named by the MD5 of the address, valid only if address and date match, failures
 remembered.
 
-**Pictures only at first, by our own helper process**, as icons are: limits on time, memory and files,
-one picture each. The cache is written by other programs too, so it is **read only through that helper**.
+**Pictures only at first, by our own helper process**, as icons are: limits on time, memory and
+files, one picture each. The details panel has the picture of the selected file from step 1 on, and
+it comes from that helper too. The helper draws icons today and gets a second job for pictures.
+(Settings decodes wallpapers on a thread of its own process, which is not enough for any file from
+anywhere.) The cache is written by other programs too, so it is **read only through that helper**.
 Videos and PDFs show the icon of their type, or a thumbnail that is in the cache already.
 
 Not through tumbler. It is Xfce's service. Its source has no sandbox, and no limit on memory or time,
@@ -432,8 +476,8 @@ tried again only once it has changed, and not before it has been still for 2 s.
 - **Drives** come from `VolumeMonitor`. A click mounts and opens. "Safely remove" unmounts, ejects,
   and says when it may be pulled out. If a program still uses it, its name is shown.
 - **What is plugged in is mounted by `icedtea-system`**, over UDisks2's public bus API, and a
-  notification offers "Open". It runs in
-  each session anyway, and Files need not. Thunar has to run all day for this. A setting turns it off.
+  notification offers "Open". It runs in each session anyway, and Files need not. Thunar has to run
+  all day for this. A setting turns it off.
   - Only FAT, exFAT, NTFS, ISO 9660, UDF, ext4 and btrfs, as the kernel parses what a stranger
     plugged in. Others mount on a click.
   - Only what UDisks marks with `HintAuto`, and never `HintIgnore` or `HintSystem`.
@@ -442,13 +486,51 @@ tried again only once it has changed, and not before it has been still for 2 s.
     mounted at unlock, if it is still there, with the same notification.
   - Nothing on the drive is started.
 - **Passphrases for encrypted drives and passwords for servers** share one window, with the password
-  field that is wiped. It comes in step 8, just before Thunar leaves, so that nobody is cut off from
-  an encrypted stick. Until then Files says that the drive is encrypted and opens in Thunar.
-- **Network**: Ctrl+L takes `smb://`, `sftp://` and `dav://`. Before step 8 it reaches places that ask
-  nothing. A list of what is near comes after the first version, and the sidebar has no "Network"
-  until then.
-- **Trash** is `trash:///`, which joins the trashes of all drives. "Put back" is the engine's. "Empty
-  the trash" asks, with the number of items.
+  field that is wiped. It comes at the end of step 7, before the network list, which needs it, and
+  before Thunar leaves, so that nobody is cut off from an encrypted stick. Until then Files says
+  that the drive is encrypted and opens in Thunar.
+- **Servers**: Ctrl+L takes `smb://`, `sftp://` and `dav://`.
+- **Trash** is `trash:///`, which joins the trashes of all drives. Its view, "Put back" and "Empty
+  the trash" come in one step, 5a, and Trash in the sidebar with them. "Put back" is the engine's.
+  "Empty the trash" asks, with the number of items.
+
+### The network list
+
+"Network" in the sidebar shows the computers near, and a computer shows its shared folders. A folder
+opens with the password window when the server asks. GVfs finds them, as `network:///`:
+
+| Found by | Finds | Package | On the network |
+|---|---|---|---|
+| DNS-SD (`dns-sd:///`) | Macs, many network drives, Linux with SFTP, WebDAV or SMB announced | `gvfs-dnssd`, with `avahi` | The Avahi service: UDP 5353, multicast. **While it runs it tells the local network this computer's name and addresses**, whether the list is shown or not |
+| WS-Discovery (`wsdd:///`) | Windows 10 and later, Samba beside `wsdd` | `gvfs-wsdd`, with `wsdd` | GVfs starts `wsdd --no-host --discovery` as the user: questions to UDP 3702, multicast, and their answers. It does not announce this computer |
+| SMB's own (`smb-network`) | Computers with SMB 1 | `gvfs-smb` | **Stays off**, as GVfs has it. SMB 1 is old and unsafe, and Windows has dropped it |
+| A computer's shares (`smb://name/`) | | `gvfs-smb` | TCP 445 to that computer, only once it is opened |
+
+- **The packages bring `gvfs-dnssd` and `gvfs-wsdd`; `gvfs-smb` is there. No service is switched on**,
+  as with all others we depend on. `wsdd` needs none: `wsdd.service` would announce this computer, and
+  is not for this. So Windows computers are found at once.
+- **Avahi is the user's choice**, as it speaks all the time. The README gives the line,
+  `systemctl enable --now avahi-daemon`, with what it tells the network. Without it the list says at
+  its end: "Macs and many network drives are found only with Avahi, which is not running." It never
+  asks for a password to start it. `nss-mdns` is not needed: GVfs then uses addresses for names.
+- **Nothing is searched for while the list isn't shown.** GVfs alone does not do that. Its
+  `network` part ends 10 minutes after its last use, but those for DNS-SD and WS-Discovery stay until
+  logout, and `wsdd` with them (source of today). So when the last window leaves the list, Files
+  unmounts the three, unless another program has the list open. Whether GVfs allows that, and whether
+  `wsdd` then ends, is **tried first**. If not, Files asks Avahi over the bus and runs `wsdd` itself,
+  both only while the list is shown. That adds about 800 lines.
+- The list appears at once and grows as answers come, sorted by name. As with files, nothing moves
+  under the pointer. "Looking for computers…" is shown for the first 5 s, and F5 asks again.
+- Names come from strangers. They are shown like names of files, and nothing is connected to, no
+  icon fetched and no password sent before the user opens it. A computer found in two ways is shown
+  once, as GVfs joins them.
+- On an unknown network the list works as anywhere, since only a click starts it.
+
+**Tests.** The core gets made-up answers: none, late, twice, 500 of them, hostile names. In the VM a
+network namespace, joined by a cable of its own, is the other computer, with Samba, `wsdd` and Avahi:
+found, opened with and without a password, wrong password, gone while shown. `ss` and `tcpdump` there
+show which ports are open and that all is quiet within 30 s after the list is left. A real Windows and
+a Mac are tried by hand.
 
 ## Opening, and default programs
 
@@ -469,8 +551,9 @@ tried again only once it has changed, and not before it has been still for 2 s.
   them. A `.desktop` file outside the program folders is shown as text, under its real name.
 - **A default program can itself run the file.** For these it asks first, and names the program:
   `.exe`, `.msi`, `.bat`, `.com`, `.lnk` (Wine), `.jar` (Java), AppImages, `.flatpakref`, `.run`, and
-  anything with the executable bit that its program does not open as text. The kind is taken from the
-  content, not only from the name. The list is one table in the code.
+  programs and scripts whose default program is not an editor. The kind is taken from the content
+  and that table, which is one place in the code. **The executable bit alone never asks**: drives with
+  NTFS and exFAT can show it on every file, and who is asked for each photo learns to click it away.
 - "Open a terminal here" uses the chosen terminal. "Set as wallpaper" writes what Settings writes.
   "Compress…" starts engrampa.
 
@@ -529,7 +612,7 @@ first.
 - The startup id becomes the activation token, so the window comes to the front only if the user was
   in that program.
 
-Until step 8 Thunar runs and owns the name, so it is tested on a private bus. Our own name is
+Until step 9 Thunar runs and owns the name, so it is tested on a private bus. Our own name is
 `org.icedtea.Files`.
 
 ## Settings
@@ -550,31 +633,32 @@ all but the last are set by using them, and that one is on Settings' Behavior pa
 | At rest without a window | no process | |
 | Idle with a window | no wakeups, but one at midnight if it shows "Today" or "Yesterday" | test |
 
-These are goals, not measurements. Steps 1 and 3 measure them, and one that proves wrong is changed
+These are goals, not measurements. Steps 1a and 3 measure them, and one that proves wrong is changed
 here with the reason.
 
 ## Open and save windows for other programs
 
-They get a spec of their own after step 8. What this one does for it: the core, the GIO thread and
+They get a spec of their own after step 9. What this one does for it: the core, the GIO thread and
 the item views know nothing of a main window. For then: the portal's `FileChooser` needs a bus name and
 a `.portal` file apart from the shell's; and the asking window is named by `xdg-foreign`, which our
 `wlr` 0.20.45 has already, so only the compositor's side is missing. Until then GTK's stays.
 
 ## Replacing Thunar in the packages
 
-Only when step 7 has been used for a while. Until then both are installed, and Thunar is the default.
+Only when steps 7 and 8 have been used for a while. Until then both are installed, and Thunar is the
+default.
 
 | Today | Then |
 |---|---|
-| depends `thunar`, `thunar-archive-plugin`, `thunar-volman`, `tumbler` | gone; `udisks2` comes in. `glib2` is there |
+| depends `thunar`, `thunar-archive-plugin`, `thunar-volman`, `tumbler` | gone; `udisks2`, `gvfs-dnssd` and `gvfs-wsdd` come in. `glib2` is there |
 | `gvfs` and its parts, `engrampa` | stay |
 | `thunar.service` in three session files | gone, with the unit that clears up after it |
 | `xdg/Thunar/uca.xml`, `thunar.xml`, `thunar-volman.xml` | gone |
 | `inode/directory=thunar.desktop` | `org.icedtea.Files.desktop` |
 | Thunar's `FileManager1` service file | ours |
 
-What the user loses with it is said in the release notes: thumbnails of videos and PDFs, the network
-list, renaming many at once. Who has Thunar keeps it; pacman removes nothing. Both then ship a service
+What the user loses with it is said in the release notes: thumbnails of videos and PDFs, and
+renaming many at once. Who has Thunar keeps it; pacman removes nothing. Both then ship a service
 file for the same bus name. Which one wins is tried in the VM, and ours must in a session of ours. A
 default that the user chose is not changed. The VM test: fresh install, upgrade with Thunar, a stick,
 an encrypted stick, a phone, "Show in folder" in Firefox.
@@ -586,34 +670,46 @@ include tests, the toolkit's part from above, and the packages' files.
 
 | | What | What can be shown | Lines |
 |---|---|---|---|
-| **1** | **The window of mockup B, on today's widgets.** Sidebar, breadcrumbs, Icons, Details, the panel, status row, filter, hidden files, settings; the GIO thread, listing, sorting and watching. Up to 500 items as ordinary views; above that the first 500 in order, and a line that says "Showing 500 of 3 214". One selected item | The real program, for looking around | 5 000 |
-| **2** | **Opening files.** `OpenWith` in the compositor, the user's default, the list of kinds that ask first | It is useful for looking | 1 500 |
-| **3** | **The item core.** The trial first, then 100 000 files, many selected, keys, rubber band, columns, screen reader. The line at 500 goes | Large folders | 6 500 |
+| **1a** | **The window of mockup B, on today's widgets.** Listing with `rustix`, sorting, Icons and Details, folders and back, plain breadcrumbs, the standard places, the panel with the picture, status row. One selected item. A small right-click menu | The real program, for looking around | 3 500 |
+| **2** | **Opening files.** `OpenWith` in the compositor, the user's default, the list of kinds that ask first | **Joseph's first look** | 1 500 |
+| **1b** | The GIO thread and watching, the filter, hidden files, the user's own places, settings per folder, breadcrumbs that do not fit, Ctrl+L for folders | | 2 800 |
+| **3** | **The item core.** The trial first, then 100 000 files, many selected, keys, rubber band, columns, screen reader. The limit goes | Large folders | 6 500 |
 | **4** | **Menus** with icons and submenus, Open with, Properties to read. Then picture thumbnails, and `FileManager1` on a private bus | The design's second page | 5 000 |
-| **5a** | **The engine, first part:** the layer and its faults, names, journal, new folder, rename, trash, put back, undo of these. **Review.** Then these commands in the program | Writing, with no copy yet | 4 700 |
-| **5b** | **The engine, second part:** copy, move, replace, merge, delete for good, undo. **Review.** Then clipboard, progress, conflicts | Daily local work without Thunar | 7 600 |
+| **5a** | **The engine, first part:** the layer and its faults, names, journal, new folder, rename, trash, put back, undo of these. **Review.** Then these commands in the program, and the trash's view | Writing, with no copy yet | 5 200 |
+| **5b** | **The engine, second part:** copy, move, replace, merge, delete for good, undo. **Review.** Then clipboard, progress, conflicts | Daily local work without Thunar | 7 800 |
 | **6** | **Drag and drop**, inside and with other programs. Tried with Firefox, a GTK 4, a Qt and an Xwayland program | | 2 800 |
-| **7** | **Drives.** Mounting in `icedtea-system`, the sidebar's devices, safely remove, the trash's view, Ctrl+L for servers, copying to and from places without a path | A stick, a phone | 3 500 |
-| **8** | **The packages.** First the window for passphrases and passwords, then Thunar goes | A fresh install without Thunar | 1 800 |
+| **7** | **Drives.** Mounting in `icedtea-system`, the sidebar's devices, safely remove, Ctrl+L for servers, copying to and from places without a path. Then the window for passphrases and passwords | A stick, an encrypted one, a phone | 4 200 |
+| **8** | **The network list** | Computers near, and their folders | 2 200 |
+| **9** | **The packages.** Thunar goes | A fresh install without Thunar | 900 |
 
-**In all about 38 000 lines**, of which 11 600 are in the toolkit. An honest range is 30 000 to 48 000:
+**In all about 42 000 lines**, of which 11 600 are in the toolkit. An honest range is 33 000 to 53 000:
 the trial, drag with other programs, and what the reviews of the engine find can each add thousands.
 For scale, with tests: the shell has 54 000 lines, Settings 26 000, `icedtea-system` 9 000.
 
+**Step 1a in detail.**
+
+- What the toolkit needs for it: `flow_box` puts as many beside each other as its width holds (its
+  `columns_for` is called by a test hook only), and `list_box` and `flow_box` activate on a double
+  click.
+- The right-click menu stands on today's `popover_menu`: Open, and Sort by Name, Date changed, Type,
+  Size. "Show hidden files" joins it in 1b. At most about 150 lines, as step 4 replaces it.
+- **At most 500 items are shown**, the first in order, and a line says "Showing 500 of 3 214". The
+  number is measured in the first pull request: a click, scrolling and a new window size must each
+  need less than 8 ms of our own time per frame in a release build. If 500 is too many, it is fewer.
+
 - In 5a and 5b the engine is a pull request of its own without a caller. It is shown by its tests and
   its review, and the program's part follows.
-- Files is in the packages and the Start menu from step 1, beside Thunar. Until 5a it is described
+- Files is in the packages and the Start menu from step 1a, beside Thunar. Until 5a it is described
   there as one for looking.
 
-The first version is steps 1 to 8.
+The first version is steps 1a to 9.
 
 ## Not in the first version
 
 - Tabs and two panes; redo.
-- Renaming many at once, which comes first after step 8.
+- Renaming many at once, which comes first after step 9.
 - Moving to and from places without a path: copying only.
 - Thumbnails of videos, PDFs and others.
-- The network list.
 - Search below the folder, in contents, an index, tags, ratings.
 - Changing permissions and owners: Properties shows them.
 - Working as administrator (`admin://`).
@@ -634,7 +730,8 @@ By Joseph, on 2026-12-30:
 | **A replaced file goes to the trash** | Windows and Thunar destroy it, which is the most common way to lose a file by one wrong click. It takes up space until the trash is emptied |
 | **A stick is mounted, and a notification offers "Open"** | Never while the screen is locked. A window that opens by itself would take the keyboard away from what is being typed |
 | **No tabs in the first version** | The mockup has none. Windows side by side do the same work, and the core allows tabs later |
-| **Renaming many files at once comes later** | It is the first thing after step 8. Who needs it can keep Thunar installed |
+| **Renaming many files at once comes later** | It is the first thing after step 9. Who needs it can keep Thunar installed |
+| **The network list is built before Thunar leaves the packages** | Else its users would lose it. It is step 8 |
 
 He was also told of these, and did not object: the order of the steps; the third button, "Details
 panel"; thumbnails of pictures only; copying only, to and from places without a path; passphrases for
