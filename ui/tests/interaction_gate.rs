@@ -327,7 +327,7 @@ fn typing_into_a_search_entry_fires_one_search_after_the_delay() {
 /// band breaks — observed once the dev profile's optimised `skia-rs` made the
 /// repaint fast enough for the poll to land inside the fade.
 ///
-/// Mutation check: drop `self.edit.visibility = self.peek;` from
+/// Mutation check: drop `self.edit.set_visibility(self.peek);` from
 /// `PasswordEntryC::on_event`'s peek arm; the *second* assertion below fails
 /// ("a second peek must hide the text again"). Note that the first one still
 /// passes under that mutation -- the click does change the rendering, through
