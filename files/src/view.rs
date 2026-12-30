@@ -916,9 +916,9 @@ mod tests {
                 ..Look::default()
             };
             let sheet = sheet_in(ThemeEnv::default(), &look);
-            // What is selected has some of the accent over the window, as in the mockup.
+            // What is selected has some of the accent over the list, as in the mockup.
             let of = |token| channels(scheme.token(token)).expect("a colour");
-            let (accent, window) = (of("accent"), of("window_bg"));
+            let (accent, window) = (of("accent"), of("field_bg"));
             let part = |at: usize| f64::from(accent[at]) * 0.24 + f64::from(window[at]) * 0.76;
             let mut hues = scheme.hues();
             hues.push(std::array::from_fn(|at| part(at).round() as u8));

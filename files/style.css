@@ -95,6 +95,10 @@ window {
 }
 
 /* The items: tiles, or rows of a table. */
+#middle {
+    background-color: @field_bg;
+}
+
 .icons {
     padding: 14px;
 }
@@ -172,6 +176,7 @@ window {
 }
 
 #status {
+    background-color: @field_bg;
     min-height: 27px;
     border-top: 1px solid @line;
     padding: 0 14px;
@@ -187,7 +192,7 @@ window {
 }
 
 #picture {
-    background-color: @window_bg;
+    background-color: @field_bg;
 }
 
 .name {
@@ -230,4 +235,22 @@ window {
 #menu button:hover,
 #menu button:focus {
     background-color: @control_hover_bg;
+}
+
+/* In the light mode the items are on white, and what is around them is grey. */
+@media (prefers-color-scheme: light) {
+    #commands,
+    #way,
+    #notice,
+    #question,
+    #panel {
+        background-color: @window_bg;
+    }
+
+    /* The paper of many icons is nearly white, and has no edge of its own. */
+    .icons image,
+    .details image,
+    #picture image {
+        -gtk-icon-shadow: 0 0 1px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.25);
+    }
 }
