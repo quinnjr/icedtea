@@ -106,6 +106,8 @@ pub struct State {
     pub width: u32,
     height: u32,
     pub picture: Option<Shown>,
+    /// The file that a picture was asked for of last, until there may be another one in it.
+    drawn: Option<PathBuf>,
     pub menu: Option<Menu>,
     /// What the right button was pressed on, until all of the press is heard.
     pressed_on: Option<Id>,
@@ -232,6 +234,7 @@ impl State {
             width: u32::MAX,
             height: 1000,
             picture: None,
+            drawn: None,
             menu: None,
             pressed_on: None,
             notice: None,
@@ -387,7 +390,7 @@ impl State {
         self.reveal_again(self.returns_to.clone());
         self.reading = Reading::Counting(0);
         self.notice = None;
-        self.picture = None;
+        (self.picture, self.drawn) = (None, None);
         let mut effects = self.close_menu();
         effects.push(Effect::SetTitle(self.title()));
         effects.push(self.read());
@@ -430,23 +433,23 @@ impl State {
         }
         self.selected = id;
         self.returns_to = None;
-        self.picture = None;
+        (self.picture, self.drawn) = (None, None);
         self.draw()
     }
 
     /// Have the picture of what is selected drawn, if it is one and is to be seen.
-    fn draw(&self) -> Vec<Effect> {
+    fn draw(&mut self) -> Vec<Effect> {
         let is_picture = |entry: &&Entry| {
             // It is known of these that they are regular files.
             entry.what == What::File && entry.kind() == kinds::PICTURE
         };
         let entry = self.selected_entry().filter(is_picture);
-        let is_there = |entry: &&Entry| {
-            let there = self.picture.as_ref();
-            there.is_none_or(|shown| shown.id != entry.id)
-        };
-        match entry.filter(is_there) {
-            Some(entry) if self.has_panel() => vec![Effect::Draw(self.folder.join(&*entry.id))],
+        let path = entry.map(|entry| self.folder.join(&*entry.id));
+        match path {
+            Some(path) if self.has_panel() && self.drawn.as_ref() != Some(&path) => {
+                self.drawn = Some(path.clone());
+                vec![Effect::Draw(path)]
+            }
             _ => Vec::new(),
         }
     }
@@ -595,7 +598,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             None => Vec::new(),
         },
         Msg::Reload => {
-            state.picture = None;
+            // The picture stays until there is a new one.
+            state.drawn = None;
             vec![state.read()]
         }
         Msg::Selected(id) => {
@@ -1188,8 +1192,8 @@ pub(crate) mod tests {
         assert!(update(&mut m, Msg::Selected(id("a.txt"))).is_empty());
         let path = PathBuf::from("/home/me/b.png");
         let draws = vec![Effect::Draw(path.clone())];
-        assert_eq!(update(&mut m, Msg::Selected(id("b.png"))), draws);
         update(&mut m, Msg::TogglePanel);
+        assert_eq!(update(&mut m, Msg::Selected(id("b.png"))), []);
         assert_eq!(update(&mut m, Msg::Size(600, 600)), []);
         assert_eq!(update(&mut m, Msg::TogglePanel), []);
         assert_eq!(update(&mut m, Msg::Size(900, 600)), draws);
@@ -1219,6 +1223,71 @@ pub(crate) mod tests {
         answer(&mut m, read, odd.to_vec());
         assert_eq!(update(&mut m, Msg::Selected(id("d.png"))), []);
         assert_eq!(update(&mut m, Msg::Selected(id("p.png"))), []);
+    }
+
+    /// It is asked for once, whatever is told of the folder since. If the folder is read again so
+    /// is the picture, and the old one stays until then.
+    // Mutation checks: ask until it is there; take the old one away.
+    #[test]
+    fn a_picture_is_drawn_once_and_does_not_blink() {
+        let mut m = opened("/home/me");
+        let path = PathBuf::from("/home/me/b.png");
+        let draws = |effects: &[Effect]| {
+            let is_draw = |effect: &&Effect| matches!(effect, Effect::Draw(_));
+            effects.iter().filter(is_draw).count()
+        };
+        assert_eq!(draws(&update(&mut m, Msg::Selected(id("b.png")))), 1);
+        assert_eq!(draws(&update(&mut m, Msg::Size(1001, 600))), 0);
+        let pictured = |m: &mut State| {
+            let path = path.clone();
+            let picture = None;
+            update(m, Msg::Pictured { path, picture });
+        };
+        pictured(&mut m);
+        let read = update(&mut m, Msg::Reload);
+        assert!(m.picture.is_some(), "the old one");
+        let names = answer(&mut m, read, some());
+        assert_eq!(draws(&names), 1, "it may be another one");
+        assert!(m.picture.is_some());
+        let number = m.number;
+        let (result, now) = (Ok(Arc::new(Folder::new(some(), m.sorting))), m.now.clone());
+        let all = update(
+            &mut m,
+            Msg::Listed {
+                number,
+                result,
+                now,
+            },
+        );
+        assert_eq!(draws(&all), 0);
+        update(&mut m, Msg::Go("/tmp".into()));
+        let read = update(&mut m, Msg::Back);
+        assert!(m.picture.is_none());
+        assert_eq!(draws(&answer(&mut m, read, some())), 1);
+    }
+
+    /// The old folder in its new order, once another one is open and there.
+    // Mutation check: take the order that was asked for last, whatever has come since.
+    #[test]
+    fn an_order_that_comes_late_is_of_the_old_folder() {
+        let mut m = opened("/home/me");
+        let effects = update(&mut m, Msg::Sort(By::Size));
+        let [
+            Effect::Sort {
+                number,
+                folder,
+                sorting,
+            },
+        ] = &effects[..]
+        else {
+            panic!("{effects:?}");
+        };
+        let (number, folder) = (*number, Arc::new(folder.sorted(*sorting)));
+        let read = update(&mut m, Msg::Go("/tmp".into()));
+        answer(&mut m, read, vec![entry("new", What::File, 1, 0)]);
+        update(&mut m, Msg::Sorted { number, folder });
+        assert_eq!(m.shown().len(), 1);
+        assert_eq!(m.shown()[0].id, id("new"));
     }
 
     /// A right click on a file is about that, and one beside them about the folder.
