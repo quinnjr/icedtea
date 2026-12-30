@@ -182,12 +182,35 @@ impl Types {
     }
 }
 
-/// A list, if it is a file of a usual size.
+/// A list that programs share, as far as it is text: what one of them has written wrongly is no
+/// reason to do without the rest. Of one that is too large it is the lines that fit.
 pub(crate) fn text_of(path: &Path) -> Option<String> {
-    let file = open_file(path).ok()?;
-    let mut text = String::new();
-    file.take(MOST_BYTES).read_to_string(&mut text).ok()?;
-    Some(text)
+    let not_read = |why: &dyn std::fmt::Display| {
+        tracing::warn!(path = %path.display(), %why, "cannot read this list");
+    };
+    let file = match open_file(path) {
+        Ok(file) => file,
+        Err(NotOpen::Error(Errno::NOENT | Errno::NOTDIR)) => return None,
+        Err(NotOpen::Error(err)) => {
+            not_read(&err);
+            return None;
+        }
+        Err(NotOpen::Folder | NotOpen::Special) => {
+            not_read(&"it is no file");
+            return None;
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(err) = file.take(MOST_BYTES).read_to_end(&mut bytes) {
+        not_read(&err);
+        return None;
+    }
+    if bytes.len() as u64 == MOST_BYTES {
+        not_read(&"it is too large for all of it");
+        let end = bytes.iter().rposition(|byte| *byte == b'\n');
+        bytes.truncate(end.map_or(0, |end| end + 1));
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// What there is at a path that is to be opened.
@@ -371,6 +394,23 @@ pub(crate) mod tests {
         let parents = ["application/x-executable", "text/plain"].map(str::to_owned);
         types.parents.insert(script, parents.into());
         types
+    }
+
+    /// A list with something wrong in it is read all the same.
+    // Mutation checks: want all of it to be text; keep the line that was cut.
+    #[test]
+    fn a_list_counts_as_far_as_it_is_text() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let list = dir.path().join("list");
+        std::fs::write(&list, b"# caf\xe9\nimage/png=view\n").expect("written");
+        let text = text_of(&list).expect("a list");
+        assert_eq!(text.lines().nth(1), Some("image/png=view"));
+        let mut large = b"a=b\n".repeat(MOST_BYTES as usize / 4 - 1);
+        large.extend(b"cut=off\n");
+        std::fs::write(&list, large).expect("written");
+        assert!(text_of(&list).is_some_and(|text| text.ends_with("a=b\n")));
+        assert_eq!(text_of(dir.path()), None);
+        assert_eq!(text_of(&dir.path().join("none")), None);
     }
 
     // Mutation checks: take the shortest ending; let the last line win; mind no case.
