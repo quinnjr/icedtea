@@ -700,6 +700,12 @@ For scale, with tests: the shell has 54 000 lines, Settings 26 000, `icedtea-sys
   A click takes about 15 ms per frame with 40 items, 22 to 26 ms with 200, and 40 to 75 ms with 500,
   on a busy machine. From 100 items on, half of it and more is styles and layout, which grow with
   the number. Step 3 has to deal with both, and its trial measures painting apart.
+- **Painting only what has changed is the first part of step 3**, on a toolkit branch of its own.
+  Today `Tree::lay_out` (`ui/src/view/app/frame.rs`) marks the whole window as damaged whenever a
+  node came, went or was laid out again, or a style changed that isn't about paint alone, though most
+  nodes stay where they were. So a click that fills the details panel paints all the items again.
+  Where each node was before is known there (`Shown::geometry`), so only those that moved or look
+  different need to be marked. It serves every program, and changes no picture.
 - Only items in view, and half a window around them, have anything in them. The others are empty
   boxes of the same size. Without that a click with 500 rows took 440 ms.
 
