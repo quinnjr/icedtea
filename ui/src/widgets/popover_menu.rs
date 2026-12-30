@@ -60,13 +60,13 @@ use std::rc::Rc;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::css::value::image::IconRef;
-use crate::layout::{BoxDirection, Container, LayoutTree};
+use crate::layout::{Align, BoxDirection, ChildLayout, Container, LayoutTree};
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
 use crate::widgets::types::{DisplayHint, MenuFlags};
-use crate::widgets::{focus_on_press, local_rect, set_container};
+use crate::widgets::{focus_on_press, local_rect, set_child_layout, set_container};
 use crate::window::keyboard::{KeyEvent, Mods};
 use crate::window::popup::PopupKey;
 
@@ -268,12 +268,33 @@ impl PopoverMenuC {
             BoxDirection::Row
         };
         set_container(&section_box, Container::Box { direction });
+        // As in GTK: each is as wide as the menu, with what it says at its start.
+        let fills = ChildLayout {
+            hexpand: true,
+            halign: Align::Fill,
+            ..ChildLayout::default()
+        };
+        set_child_layout(&section_box, fills);
         self.popover.contents.append_child(&section_box);
         for text in &self.labels {
             let item = Node::with_classes("button", &["model"]);
             let label = Node::new("label");
             crate::widgets::set_text(&label, &without_mnemonic(text));
             item.append_child(&label);
+            set_container(
+                &item,
+                Container::Box {
+                    direction: BoxDirection::Row,
+                },
+            );
+            set_child_layout(&item, fills);
+            set_child_layout(
+                &label,
+                ChildLayout {
+                    halign: Align::Start,
+                    ..fills
+                },
+            );
             section_box.append_child(&item);
             self.items.push(item);
         }
