@@ -72,6 +72,17 @@ impl Word {
     }
 }
 
+/// Whether an interpreter runs what comes after this: `-c`, `-e`, one of those with others before
+/// it as in `bash -lc`, or a long one. Longer words with one dash are options by name, as `-file`.
+fn is_script(option: &str) -> bool {
+    let option = option.strip_suffix('=').unwrap_or(option);
+    let letters = option.strip_prefix('-').unwrap_or_default();
+    matches!(option, "--command" | "--eval")
+        || (letters.len() <= 3
+            && letters.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && letters.ends_with(['c', 'e', 'E']))
+}
+
 impl Exec {
     /// Split `line`, as one that opens nothing is (`parse_spawn_argv` of the registry's schema).
     /// `None` if there is no program in it.
@@ -120,7 +131,7 @@ impl Exec {
 
     /// How it takes files. `None` if it takes none, or in a place where a name could be read as
     /// something else: in quotes, which the specification leaves open, as the program, or as what
-    /// an interpreter runs, after `-c` or `-e`. `sh -c '… "$1"' sh %f` has the name in its own
+    /// an interpreter runs, after `-c`, `-e` and the like. `sh -c '… "$1"' sh %f` has the name in its own
     /// word, which is safe.
     #[must_use]
     pub fn takes(&self) -> Option<Takes> {
@@ -129,7 +140,6 @@ impl Exec {
         for (at, word) in self.0.iter().enumerate() {
             let text = word.text();
             for (code, is_quoted) in word.files() {
-                let is_script = |text: &str| matches!(text, "-c" | "-e");
                 let is_alone = word.0.len() == 1;
                 let is_all = matches!(code, 'F' | 'U');
                 if at == 0
@@ -278,11 +288,23 @@ mod tests {
             "env sh -c %f",
             "perl -e %u",
             "python3 -c%f",
+            "bash -lc %f",
+            "perl -ne %f",
+            "perl -E %f",
+            "node --eval %f",
+            "node --eval=%f",
             "flatpak run --command=sh org.x.App -c %f",
             "",
             "\"\" %f",
         ] {
             assert_eq!(lines(refused, 1), None, "{refused}");
+        }
+        for taken in [
+            "view -file %f",
+            "view -c 3 %f",
+            "flatpak run --command=view org.x.App %f",
+        ] {
+            assert!(lines(taken, 1).is_some(), "{taken}");
         }
     }
 }

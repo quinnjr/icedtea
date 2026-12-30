@@ -556,8 +556,8 @@ a Mac are tried by hand.
   - The compositor finds the entry itself. The line is split first, and the files are put into its
     words after that, so nothing in a name is read as a quote, a code or another word.
   - An entry is refused if it has no place for files, or more than one, or if that is in quotes, is
-    the program itself, comes right after `-c` or `-e`, or, for `%F` and `%U`, is not a word of its
-    own. `sh -c '… "$1"' _ %f` is safe, and is not refused.
+    the program itself, comes right after `-c`, `-e` or the like (`bash -lc`, `perl -E`,
+    `--eval`), or, for `%F` and `%U`, is not a word of its own. `sh -c '… "$1"' _ %f` is safe, and is not refused.
   - An entry with `%f` or `%u` is started once for each file, at most ten times for one call. Files
     makes more calls for more.
   - It is started in the home folder, never in that of the file: some programs run what lies there.
