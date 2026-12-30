@@ -23,7 +23,10 @@ pub fn of_user(home: &Path, dirs: &UserDirs) -> Vec<Place> {
         icon,
         path: path.to_path_buf(),
     };
-    let mut places = vec![place("Home".to_owned(), "user-home-symbolic", home)];
+    let mut places = Vec::new();
+    if has_home(home) {
+        places.push(place("Home".to_owned(), "user-home-symbolic", home));
+    }
     for (dir, path) in dirs.iter() {
         let is_there = places.iter().any(|place| place.path == path);
         if let Some(name) = path.file_name()
@@ -40,7 +43,7 @@ pub fn of_user(home: &Path, dirs: &UserDirs) -> Vec<Place> {
 /// top.
 #[must_use]
 pub fn way_to(path: &Path, home: &Path) -> Vec<(String, PathBuf)> {
-    let (first, start) = match path.starts_with(home) {
+    let (first, start) = match has_home(home) && path.starts_with(home) {
         true => ("Home", home),
         false => (COMPUTER, Path::new("/")),
     };
@@ -53,7 +56,12 @@ pub fn way_to(path: &Path, home: &Path) -> Vec<(String, PathBuf)> {
     way
 }
 
-/// `$HOME` and `$XDG_CONFIG_HOME`.
+/// Without a home of the user its place is taken by the top, which is not called so.
+fn has_home(home: &Path) -> bool {
+    home != Path::new("/")
+}
+
+/// `$HOME` and `$XDG_CONFIG_HOME`, or what is taken for them if they are not set.
 #[must_use]
 pub fn home_and_config() -> (PathBuf, PathBuf) {
     let of = |name| std::env::var_os(name).map(PathBuf::from);
@@ -83,6 +91,17 @@ mod tests {
         assert_eq!(of("/home/me/Pictures/a\nb"), "Home > Pictures > a\u{240a}b");
         assert_eq!(of("/home/me2"), "This computer > home > me2");
         assert_eq!(of("/"), "This computer");
+    }
+
+    // Mutation check: take the top for a home.
+    #[test]
+    fn the_top_is_never_called_home() {
+        let top = Path::new("/");
+        let way = way_to(Path::new("/tmp"), top);
+        let names: Vec<_> = way.iter().map(|(name, _)| &**name).collect();
+        assert_eq!(names, [COMPUTER, "tmp"]);
+        assert_eq!(way_to(top, top)[0].0, COMPUTER);
+        assert!(of_user(top, &UserDirs::parse(b"", top)).is_empty());
     }
 
     // Mutation check: leave the desktop's folder in, or one that is there twice.

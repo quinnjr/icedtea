@@ -274,7 +274,7 @@ fn sidebar(state: &State) -> View<Msg> {
     let here = above
         .max_by_key(|(_, path)| path.components().count())
         // At home only in the home itself: it is not where all of its folders are.
-        .filter(|(at, path)| *at > 0 || state.folder == *path)
+        .filter(|(_, path)| **path != *state.home || state.folder == *path)
         .map(|(at, _)| at);
     let places = state.places.iter();
     let places = places.map(|place| place_row(&place.name, place.icon));
