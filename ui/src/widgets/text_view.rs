@@ -37,10 +37,10 @@ use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 use crate::window::pointer::Kinetic;
 
-/// The floor `measure` reports for an empty buffer's width — a real caret's
-/// worth of area, so the node is never zero-area and so never unhittable
-/// (`window/pointer.rs::descend` skips zero-area nodes outright).
-const CARET_WIDTH_PX: f32 = 8.0;
+/// The least width that a view asks for, if there is as much. An empty one can be hit with the
+/// pointer then, and there is room to see something of what is composed in it, which is no part of
+/// its text yet.
+const LEAST_WIDTH: f32 = 48.0;
 
 /// A `GtkTextView` over `text`.
 #[must_use]
@@ -647,15 +647,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         available: (Option<f32>, Option<f32>),
         cx: &mut BuildCx<'_>,
     ) -> Option<(f32, f32)> {
-        self.reshape(cx, available.0.filter(|w| w.is_finite() && *w > 0.0));
+        let room = available.0.filter(|w| w.is_finite() && *w > 0.0);
+        self.reshape(cx, room);
         let (w, h) = self.layout.size();
-        // Plan reconciliation: `TextLayout::size` alone measures an empty
-        // buffer to zero width, and a zero-area node is one the hit-tester
-        // (`window/pointer.rs::descend`) skips outright — an empty
-        // `TextView` could never be clicked into focus. GTK reserves the
-        // caret's own width even with nothing typed yet; `CARET_WIDTH_PX`
-        // is that floor, so the node always has *some* area to hit.
-        Some((w.max(CARET_WIDTH_PX), h))
+        let least = room.map_or(LEAST_WIDTH, |room| room.min(LEAST_WIDTH));
+        Some((w.max(least), h))
     }
 
     fn measure_styled(
@@ -757,6 +753,24 @@ mod tests {
         assert_eq!(lines(&mut c, Some(Prop::Enum(1))), 2);
         assert!(lines(&mut c, Some(Prop::Enum(2))) > 2);
         assert_eq!(lines(&mut c, Some(Prop::None)), 1);
+    }
+
+    /// An empty view asks for some width, but for no more than there is.
+    // Mutation checks: ask for none; ask for it in any case.
+    #[test]
+    fn an_empty_view_takes_what_width_there_is() {
+        let node = Node::new("textview");
+        let mut hx = Headless::new();
+        let props = Props::default();
+        let mut c = <TextViewC as Controller<()>>::build(&node, &props, &mut hx.cx());
+        let mut width = |room| {
+            let size = Controller::<()>::measure(&mut c, (room, None), &mut hx.cx());
+            size.expect("a size").0
+        };
+        assert_eq!(
+            [None, Some(200.0), Some(20.0)].map(&mut width),
+            [48.0, 48.0, 20.0]
+        );
     }
 
     /// Mutation checks: keep the steps; drop them for the same text as well.

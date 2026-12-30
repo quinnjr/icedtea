@@ -2137,6 +2137,34 @@ fn a_text_view_shows_what_is_composed_after_a_long_line() {
     assert!(selected.abs_diff(begin) <= 1, "{at:?} for {begin}");
 }
 
+/// What is composed shows also in a text view that is as small as it can be, and stays in there.
+// Mutation check: have it only as wide as a caret.
+#[test]
+fn an_empty_text_view_has_room_for_what_is_composed() {
+    let view = || {
+        let text = w::text_view("").on_change(str::to_owned);
+        let text = text.halign(Align::Start).valign(Align::Center);
+        w::box_(Orientation::Horizontal, [text]).halign(Align::Start)
+    };
+    let sheet = "textview { color: rgb(255, 0, 0); }";
+    let all = [
+        TAB,
+        Do::Compose("ee", 2, 2),
+        Do::Compose("eeeeeeeeeeee", 12, 12),
+    ];
+    let (_, frames) = play(sheet, view, &all);
+    let inked = |frame| {
+        let is_red = |x, y| frames.pixel(frame, x, y).is_some_and(|p| p.0 > 100);
+        (0..SIZE.0)
+            .filter(|x| (0..SIZE.1).any(|y| is_red(*x, y)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(inked(1).len(), 1, "the caret");
+    let (short, long) = (inked(2), inked(3));
+    assert!(short.len() > 8, "{short:?}");
+    assert!(long.len() > 30 && long.last() <= Some(&48), "{long:?}");
+}
+
 /// The keypad moves it as well, without Num Lock.
 // Mutation checks: go by the keysym as it is; do so where the text is only read.
 #[test]
