@@ -124,7 +124,8 @@ impl Runs {
         if quick.len() >= MOST_OF_ONE
             && let Some(last) = quick.pop()
         {
-            (last.number, last.is_due) = (number, true);
+            // One that only had to have the names may now have to have all of it.
+            (last.number, last.is_due, last.is_brief) = (number, true, is_brief);
             return Start::Taken { is_stuck: false };
         }
         if all.runs.len() >= MOST {
@@ -246,10 +247,9 @@ impl Worker {
         sorting: Sorting,
         known: Option<&Folder>,
     ) {
-        let mut told = Instant::now();
+        let mut told = Told::at(Instant::now());
         let mut tell_count = |count: usize| {
-            if count.is_multiple_of(STEP) || told.elapsed() >= OFTEN {
-                told = Instant::now();
+            if told.is_due(count, Instant::now()) {
                 let _ = self.tx.send(Msg::Counted { number, count });
             }
         };
@@ -342,6 +342,28 @@ pub(crate) fn last<T>(asked: &Receiver<T>) -> Option<T> {
     Some(asked.try_iter().last().unwrap_or(first))
 }
 
+/// What was last said of how much there is, and when.
+struct Told {
+    count: usize,
+    at: Instant,
+}
+
+impl Told {
+    fn at(at: Instant) -> Self {
+        Self { count: 0, at }
+    }
+
+    /// Whether `count` is to be told: it is another step, or nothing was said for a while.
+    fn is_due(&mut self, count: usize, now: Instant) -> bool {
+        let is_step = count.is_multiple_of(STEP) && count != self.count;
+        let is_due = is_step || now.duration_since(self.at) >= OFTEN;
+        if is_due {
+            *self = Self { count, at: now };
+        }
+        is_due
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +427,42 @@ mod tests {
         assert_eq!(runs.next(hung), round(3, false));
         assert!(runs.goes_on(hung));
         assert_eq!(runs.next(hung), None);
+    }
+
+    /// The window hears of each step once, and that there is still somebody, also if the number stays
+    /// the same: hidden names do not count, and later it is all of it each time.
+    // Mutation checks: tell of each multiple; do not mind the time.
+    #[test]
+    fn a_number_is_told_once() {
+        let start = Instant::now();
+        let mut told = Told::at(start);
+        let counts = [0, 0, 1, STEP, STEP, STEP, STEP + 1, 2 * STEP];
+        let due = counts.map(|count| told.is_due(count, start));
+        assert_eq!(due, [false, false, false, true, false, false, false, true]);
+        assert!(told.is_due(2 * STEP, start + OFTEN));
+        assert!(!told.is_due(2 * STEP, start + OFTEN));
+    }
+
+    /// One that was to have only the names has all of it, if the link has answered since.
+    // Mutation check: leave it as it was.
+    #[test]
+    fn all_of_a_folder_comes_once_its_link_has_answered() {
+        let runs = Runs::default();
+        let (home, start) = (Path::new("/home/me"), Instant::now());
+        let Start::Thread(hung) = runs.start(1, home, start) else {
+            panic!("a thread");
+        };
+        runs.next(hung);
+        runs.has_names(hung);
+        let late = Instant::now() + PATIENCE;
+        let Start::Thread(brief) = runs.start(2, home, late) else {
+            panic!("a thread");
+        };
+        assert!(runs.next(brief).is_some_and(|round| round.is_brief));
+        runs.goes_on(hung);
+        let again = runs.start(3, home, Instant::now());
+        assert_eq!(again, Start::Taken { is_stuck: false });
+        assert!(runs.next(brief).is_some_and(|round| !round.is_brief));
     }
 
     /// However often a slow folder is asked for, few threads read it.
