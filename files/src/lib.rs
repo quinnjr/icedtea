@@ -14,6 +14,7 @@ pub mod core;
 pub mod kinds;
 pub mod listing;
 pub mod names;
+pub mod open;
 pub mod picture;
 pub mod places;
 pub mod programs;

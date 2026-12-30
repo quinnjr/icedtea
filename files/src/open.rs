@@ -1,0 +1,417 @@
+//! Opening files: what each of them is, which program has it, and what is asked before.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use icedtea_contract::{
+    COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Expiry, OPEN_WITH_LASTS,
+    OPEN_WITH_MOST, OPEN_WITH_MOST_BYTES, OPEN_WITH_MOST_STARTS, OpenOutcome,
+};
+use icedtea_desktop_entry::exec::Takes;
+use icedtea_registry::Registry;
+use icedtea_ui::view::InboxSender;
+
+use crate::core::Msg;
+use crate::names::shown;
+use crate::programs::{MimeApps, Program, default_for};
+use crate::single::address_of;
+use crate::types::{Found, Types, look_at};
+
+/// How many files are opened without asking.
+const MANY: usize = 10;
+
+/// How many may be waited for. More than one is only if a place does not answer.
+const MOST_THREADS: usize = 16;
+
+/// Files, and the program that is to have them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub program: Program,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Asked before anything is started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub text: String,
+    /// What the button says that does it.
+    pub action: String,
+}
+
+/// What there is to be done with what is to be opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// It is one to go to.
+    Folder(PathBuf),
+    Start(Vec<Group>, Option<Question>),
+    /// Why nothing is opened.
+    Not(String),
+}
+
+/// Look at each of `paths`. If one of them cannot be opened none is, and the user hears of that
+/// one.
+#[must_use]
+pub fn plan(
+    paths: &[PathBuf],
+    types: &Types,
+    default_for: impl Fn(&[String]) -> Option<Program>,
+) -> Plan {
+    let mut groups = Vec::<Group>::new();
+    let mut runs = Vec::new();
+    for path in paths {
+        let name = shown(path.file_name().unwrap_or(path.as_os_str()));
+        let (types, can_run) = match look_at(path, types) {
+            Found::Folder if paths.len() == 1 => return Plan::Folder(path.clone()),
+            Found::Folder => continue,
+            Found::Not(why) => return Plan::Not(format!("“{name}” {why}")),
+            Found::File { types, can_run } => (types, can_run),
+        };
+        let Some(program) = default_for(&types) else {
+            return Plan::Not(format!("There is no program that opens “{name}”."));
+        };
+        // No list of kinds is complete, so it goes by the program too.
+        if program.is_runner || (can_run && !program.is_editor) {
+            runs.push((name, program.name.clone(), can_run));
+        }
+        match groups.iter_mut().find(|group| group.program == program) {
+            Some(group) => group.paths.push(path.clone()),
+            None => groups.push(Group {
+                program,
+                paths: vec![path.clone()],
+            }),
+        }
+    }
+    let count = groups.iter().map(|group| group.paths.len()).sum::<usize>();
+    let action = match &*groups {
+        _ if count > MANY => format!("Open {count} files"),
+        [one] => format!("Open with {}", one.program.name),
+        _ => "Open".to_owned(),
+    };
+    let mut asked = runs.first().map(|first| about_running(first, runs.len()));
+    if count > MANY {
+        let many = format!("Open {count} files at once?");
+        asked = Some(asked.map_or(many.clone(), |running| format!("{running} {many}")));
+    }
+    Plan::Start(groups, asked.map(|text| Question { text, action }))
+}
+
+/// What is asked of a file that `program` could run, and how many there are.
+fn about_running((name, program, can_run): &(String, String, bool), count: usize) -> String {
+    let (it, is) = match count {
+        1 => ("it", "it is"),
+        _ => ("them", "they are"),
+    };
+    let what = match (count, can_run) {
+        (1, true) => format!("“{name}” is a program or a script, and {program} may run it."),
+        (1, false) => format!("“{name}” opens with {program}, which can run what it opens."),
+        _ => format!(
+            "“{name}” and {} more may be run by what opens them.",
+            count - 1
+        ),
+    };
+    format!("{what} Open {it} only if you know where {is} from.")
+}
+
+/// Have `send` start the program of each group with its files. `Err` is what the user hears.
+///
+/// `send` has the answer of the compositor, or `None` if there is none.
+pub fn start(
+    groups: &[Group],
+    send: impl Fn(&str, &[String]) -> Option<(OpenOutcome, u32)>,
+) -> Result<(), String> {
+    let all = groups.iter().map(|group| group.paths.len()).sum::<usize>();
+    let mut opened = 0;
+    for Group { program, paths } in groups {
+        let addresses: Vec<_> = paths.iter().map(|path| address_of(path)).collect();
+        let most = match program.takes {
+            Takes::One => OPEN_WITH_MOST_STARTS,
+            Takes::Many => OPEN_WITH_MOST,
+        };
+        let mut rest = &addresses[..];
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let fits = rest.iter().take(most).take_while(|address| {
+                bytes += address.len();
+                bytes <= OPEN_WITH_MOST_BYTES
+            });
+            // One that is too long alone is refused there.
+            let (now, later) = rest.split_at(fits.count().max(1));
+            let name = &program.name;
+            let why = match send(&program.id, now) {
+                Some((OpenOutcome::Started, _)) => {
+                    opened += now.len();
+                    rest = later;
+                    continue;
+                }
+                Some((OpenOutcome::Failed, started)) => {
+                    if program.takes == Takes::One {
+                        opened += started as usize;
+                    }
+                    format!("{name} could not be started.")
+                }
+                Some((OpenOutcome::NoProgram, _)) => format!("{name} is not there any more."),
+                Some((OpenOutcome::TakesNoFiles | OpenOutcome::Refused, _)) => {
+                    format!("{name} cannot open this.")
+                }
+                Some((OpenOutcome::Late, _)) | None => "The desktop does not answer.".to_owned(),
+            };
+            return Err(match opened {
+                0 => format!("{why} Nothing was opened."),
+                _ => format!("{why} Only {opened} of {all} files were opened."),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Ask the compositor.
+fn send(program: &str, addresses: &[String]) -> Option<(OpenOutcome, u32)> {
+    let until = Expiry::after(OPEN_WITH_LASTS);
+    // Longer than the call is good for: what has no answer by then is not opened later either.
+    let patience = icedtea_registry::bus::PATIENCE;
+    let answer =
+        icedtea_registry::bus::connect_shared(zbus::connection::Builder::session(), patience)
+            .and_then(|bus| {
+                bus.call_method(
+                    Some(COMPOSITOR_BUS_NAME),
+                    COMPOSITOR_PATH,
+                    Some(COMPOSITOR_IFACE),
+                    "OpenWith",
+                    &(program, addresses, until),
+                )
+            })
+            .and_then(|answer| answer.body().deserialize::<(u8, u32)>());
+    let (outcome, started) = answer
+        .inspect_err(|err| tracing::warn!(%err, program, "the compositor opens nothing"))
+        .ok()?;
+    Some((OpenOutcome::from_wire(outcome)?, started))
+}
+
+/// Opens files for one window, each request on a thread of its own: a disk may never answer.
+#[derive(Clone)]
+pub struct Opener {
+    tx: InboxSender<Msg>,
+    running: Arc<AtomicUsize>,
+}
+
+struct Running(Arc<AtomicUsize>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Opener {
+    #[must_use]
+    pub fn new(tx: InboxSender<Msg>) -> Self {
+        Self {
+            tx,
+            running: Arc::default(),
+        }
+    }
+
+    /// Find out what `paths` are.
+    pub fn look(&self, number: u64, paths: Vec<PathBuf>) {
+        let look = move || Msg::Planned {
+            number,
+            plan: plan_for_user(&paths),
+        };
+        let failed = |why| Msg::Planned {
+            number,
+            plan: Plan::Not(why),
+        };
+        self.run(look, failed);
+    }
+
+    pub fn start(&self, number: u64, groups: Vec<Group>) {
+        let start = move || Msg::Started {
+            number,
+            result: start(&groups, send),
+        };
+        let failed = |why| Msg::Started {
+            number,
+            result: Err(why),
+        };
+        self.run(start, failed);
+    }
+
+    fn run(&self, work: impl FnOnce() -> Msg + Send + 'static, failed: impl Fn(String) -> Msg) {
+        let is_too_much = self.running.fetch_add(1, Ordering::Relaxed) >= MOST_THREADS;
+        let running = Running(Arc::clone(&self.running));
+        if is_too_much {
+            let why = "Too many places do not answer.".to_owned();
+            let _ = self.tx.send(failed(why));
+            return;
+        }
+        let tx = self.tx.clone();
+        let work = move || {
+            let _running = running;
+            let _ = tx.send(work());
+        };
+        let thread = std::thread::Builder::new().name("files-open".into());
+        if let Err(err) = thread.spawn(work) {
+            let _ = self.tx.send(failed(format!("No thread for it: {err}.")));
+        }
+    }
+}
+
+/// [`plan`] with what this user has.
+fn plan_for_user(paths: &[PathBuf]) -> Plan {
+    let registry: Option<Registry> = icedtea_registry_schema::connect_in_time()
+        .inspect_err(|err| tracing::warn!(%err, "no registry for the user's programs"))
+        .ok();
+    let types = Types::read(&icedtea_desktop_entry::data_dirs());
+    let dirs = icedtea_desktop_entry::app_dirs();
+    let lists = MimeApps::of_user(&dirs);
+    plan(paths, &types, |types| {
+        default_for(types, registry.as_ref(), &lists, &dirs)
+    })
+}
+
+/// The name of what is at `path`, as the user sees it.
+#[must_use]
+pub fn name_of(path: &Path) -> String {
+    path.file_name().map(shown).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn program(name: &str, takes: Takes) -> Program {
+        Program {
+            id: name.to_lowercase(),
+            name: name.to_owned(),
+            is_editor: name == "Editor",
+            is_runner: name == "Wine",
+            takes,
+        }
+    }
+
+    /// It asks if what opens a file could run it, by the file and by the program. What the disk
+    /// says of who may run it is nothing.
+    // Mutation checks: ask for everything with the bit; ask for an editor too; never ask; go by
+    // the kind of file alone; ask of many only if none runs.
+    #[test]
+    fn it_asks_before_something_could_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a directory");
+        let at = |name: &str| dir.path().join(name);
+        for (name, text) in [
+            ("photo.png", "\x7f"),
+            ("odd.png", "MZ"),
+            ("setup.exe", "MZ"),
+            ("data.gz", "\0"),
+            ("run.sh", "#!/bin/sh"),
+            ("notes.txt", "x"),
+            ("odd.bin", "\0"),
+        ] {
+            std::fs::write(at(name), text).expect("written");
+            let all = std::fs::Permissions::from_mode(0o777);
+            std::fs::set_permissions(at(name), all).expect("set");
+        }
+        let types = crate::types::tests::types();
+        let find = |types: &[String]| match &**types.first()? {
+            "image/png" => Some(program("Viewer", Takes::Many)),
+            "application/x-ms-dos-executable" | "application/gzip" => {
+                Some(program("Wine", Takes::One))
+            }
+            _ => {
+                let is_text = types.iter().any(|of| of == "text/plain");
+                is_text.then(|| program("Editor", Takes::Many))
+            }
+        };
+        let of = |names: &[&str]| {
+            let paths: Vec<_> = names.iter().map(|name| at(name)).collect();
+            plan(&paths, &types, find)
+        };
+        let asks = |names: &[&str]| match of(names) {
+            Plan::Start(groups, question) => (groups.len(), question),
+            other => panic!("{other:?}"),
+        };
+        for harmless in ["photo.png", "run.sh", "notes.txt"] {
+            assert_eq!(asks(&[harmless]), (1, None), "{harmless}");
+        }
+        for (name, program) in [
+            ("setup.exe", "Wine"),
+            ("data.gz", "Wine"),
+            ("odd.png", "Viewer"),
+        ] {
+            let (_, question) = asks(&[name]);
+            let question = question.expect(name);
+            assert!(question.text.contains(&format!("“{name}”")), "{question:?}");
+            assert!(question.text.contains(program), "{question:?}");
+            assert_eq!(question.action, format!("Open with {program}"));
+        }
+        assert_eq!(asks(&["photo.png"; 10]), (1, None));
+        let (_, question) = asks(&["photo.png"; 11]);
+        assert_eq!(question.expect("one").action, "Open 11 files");
+        let mut many = ["photo.png"; 11];
+        many[5] = "setup.exe";
+        let (_, question) = asks(&many);
+        let question = question.expect("one");
+        assert!(question.text.contains("setup.exe") && question.text.contains("11 files"));
+        let (groups, question) = asks(&["photo.png", "setup.exe", "photo.png"]);
+        assert!(groups == 2 && question.is_some());
+        assert_eq!(of(&["."]), Plan::Folder(at(".")));
+        assert!(matches!(of(&["odd.bin"]), Plan::Not(why) if why.contains("no program")));
+        assert!(matches!(of(&["notes.txt", "gone"]), Plan::Not(_)));
+    }
+
+    /// More than the compositor takes at once goes in more than one call, and it is said how far
+    /// it came.
+    // Mutation checks: send all at once; count no bytes; start one that takes one file as often as
+    // there are files; say that nothing was opened.
+    #[test]
+    fn many_files_go_in_parts() {
+        let group = |takes, paths: Vec<PathBuf>| Group {
+            program: program("Viewer", takes),
+            paths,
+        };
+        let calls = RefCell::new(Vec::new());
+        let send = |_: &str, addresses: &[String]| {
+            let bytes: usize = addresses.iter().map(String::len).sum();
+            assert!(addresses.len() <= OPEN_WITH_MOST && bytes <= OPEN_WITH_MOST_BYTES);
+            calls.borrow_mut().push(addresses.len());
+            Some((OpenOutcome::Started, 1))
+        };
+        let some = |count| vec![PathBuf::from("/a b"); count];
+        start(&[group(Takes::Many, some(250))], send).expect("started");
+        assert_eq!(calls.take(), [100, 100, 50]);
+        start(&[group(Takes::One, some(25))], send).expect("started");
+        assert_eq!(calls.take(), [10, 10, 5]);
+        let long = PathBuf::from(format!("/{}", "a".repeat(20_000)));
+        start(&[group(Takes::Many, vec![long; 4])], send).expect("started");
+        assert_eq!(calls.take(), [3, 1]);
+
+        let fails_at = |call: usize, answer| {
+            let calls = RefCell::new(0);
+            start(&[group(Takes::One, some(25))], |_, _| {
+                *calls.borrow_mut() += 1;
+                match *calls.borrow() == call {
+                    true => answer,
+                    false => Some((OpenOutcome::Started, 10)),
+                }
+            })
+            .expect_err("not all of them")
+        };
+        let failed = fails_at(2, Some((OpenOutcome::Failed, 3)));
+        assert!(
+            failed.contains("Viewer") && failed.contains("13 of 25"),
+            "{failed}"
+        );
+        for answer in [
+            None,
+            Some((OpenOutcome::Late, 0)),
+            Some((OpenOutcome::NoProgram, 0)),
+            Some((OpenOutcome::Refused, 0)),
+            Some((OpenOutcome::Failed, 0)),
+        ] {
+            let why = fails_at(1, answer);
+            assert!(why.contains("Nothing was opened"), "{why}");
+        }
+    }
+}

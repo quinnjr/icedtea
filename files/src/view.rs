@@ -23,8 +23,9 @@ use icedtea_ui::window::pointer::BTN_RIGHT;
 use xkbcommon::xkb::keysyms;
 
 use crate::core::{Choice, Layout, Msg, Reading, State};
-use crate::listing::{By, Entry, Id, What};
+use crate::listing::{By, Entry, Id};
 use crate::names::{shown, told_apart};
+use crate::open::Question;
 use crate::places::{COMPUTER, way_to};
 use crate::words;
 
@@ -54,6 +55,8 @@ const LAST_CRUMBS: usize = 3;
 pub const MIDDLE: &str = "middle";
 /// The bar with what can be done.
 pub const COMMANDS: &str = "commands";
+/// The button that answers a question with no.
+pub const REFUSE: &str = "refuse";
 /// The items, in either layout.
 pub const ITEMS: &str = "items";
 
@@ -102,6 +105,7 @@ fn lines(text: &str, most: i32) -> View<Msg> {
 pub fn view(state: &State) -> View<Msg> {
     let mut middle = Vec::new();
     middle.extend(state.notice().map(|notice| text(&notice).id("notice")));
+    middle.extend(state.question().map(question));
     middle.push(items_of(state));
     middle.push(status(state));
     let mut parts = vec![
@@ -123,6 +127,23 @@ pub fn view(state: &State) -> View<Msg> {
     .vexpand(true)
     .valign(Align::Fill)
     .on_key(key)
+}
+
+/// Above the items, which stay in view: what it asks of is among them.
+fn question(question: &Question) -> View<Msg> {
+    let button = |name: &str, id, msg| w::button(name).id(id).valign(Align::Center).on_click(msg);
+    column([
+        lines(&question.text, 60),
+        row([
+            space(),
+            button("Cancel", REFUSE, Msg::Refuse),
+            button(&question.action, "agree", Msg::Agree),
+        ])
+        .spacing(8),
+    ])
+    .spacing(8)
+    .id("question")
+    .accessible_name(&question.text)
 }
 
 /// What a key does wherever the focus is. The rest is with what has it.
@@ -682,8 +703,7 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
         lines(&cells.name, 20).class("name").id("name"),
         column(facts).spacing(8),
     ];
-    // Files open with the step that has the compositor start their programs.
-    if entry.what == What::Folder {
+    if entry.opens() {
         parts.push(
             w::button("Open")
                 .id("open")
@@ -733,6 +753,7 @@ mod tests {
     use super::*;
     use crate::core::tests::{answer, state};
     use crate::core::{Effect, update};
+    use crate::listing::What;
     use crate::listing::tests::entry;
     use crate::style::{Look, sheet_in};
     use icedtea_registry_schema::ColorScheme;

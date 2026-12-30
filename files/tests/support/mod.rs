@@ -46,6 +46,18 @@ impl Files {
         tells: bool,
         fill: impl FnOnce(&Path),
     ) -> Self {
+        let bus = icedtea_harness::NO_SUCH_BUS;
+        Self::start_on(bus, compositor, scheme, tells, fill)
+    }
+
+    /// The same, on this session bus. What is beside the home is the user's data folder.
+    pub fn start_on(
+        bus: &str,
+        compositor: &Compositor,
+        scheme: ColorScheme,
+        tells: bool,
+        fill: impl FnOnce(&Path),
+    ) -> Self {
         let dir = tempfile::tempdir().expect("a directory");
         let home = dir.path().join("home");
         std::fs::create_dir(&home).expect("made");
@@ -71,7 +83,7 @@ impl Files {
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_DATA_HOME", dir.path())
             .env("ICEDTEA_REGISTRY_DB", &db)
-            .env("DBUS_SESSION_BUS_ADDRESS", icedtea_harness::NO_SUCH_BUS)
+            .env("DBUS_SESSION_BUS_ADDRESS", bus)
             .env_remove("ICEDTEA_UI_THEME")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -109,11 +121,13 @@ impl Files {
         self.dir.path().join("home")
     }
 
-    /// Where the node of this id is by now, in the window.
+    /// Where the node of this id is by now, in the window. One that was in an earlier frame only is
+    /// gone.
     pub fn place(&self, id: &str) -> Option<[f32; 4]> {
         let report = icedtea_ui::report::read(&self.dir.path().join("report")).ok()?;
-        let line = report.lines().rev();
-        let mut lines = line.filter_map(|line| line.strip_prefix("alloc ")?.strip_prefix(id));
+        let frame = report.lines().rev();
+        let frame = frame.take_while(|line| !line.starts_with("frame "));
+        let mut lines = frame.filter_map(|line| line.strip_prefix("alloc ")?.strip_prefix(id));
         lines.find_map(|rest| {
             let numbers = rest.strip_prefix(' ')?.split(' ');
             let numbers: Result<Vec<f32>, _> = numbers.map(str::parse).collect();

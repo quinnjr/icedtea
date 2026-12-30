@@ -159,10 +159,16 @@ window {
     padding: 60px 20px;
 }
 
-#notice {
+#notice,
+#question {
     background-color: @raised_bg;
     border-bottom: 1px solid @line;
     padding: 8px 14px;
+}
+
+#question button {
+    min-height: 30px;
+    padding: 0 14px;
 }
 
 #status {

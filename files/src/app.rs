@@ -16,8 +16,9 @@ use icedtea_ui::window::{Role, SurfaceSpec, Window};
 use jiff::Zoned;
 
 use crate::core::{Effect, Msg, State, update};
+use crate::open::Opener;
 use crate::style;
-use crate::view::{COMMANDS, ITEMS, MIDDLE, menu, menu_size, view};
+use crate::view::{COMMANDS, ITEMS, MIDDLE, REFUSE, menu, menu_size, view};
 use crate::work::{PATIENCE, Worker};
 
 const SIZE: (u32, u32) = (1000, 608);
@@ -28,6 +29,7 @@ const MIN_SIZE: (u32, u32) = (640, 360);
 pub struct Model {
     pub state: State,
     worker: Worker,
+    opener: Opener,
     /// Who draws pictures, if there could be one.
     pictures: Option<Sender<PathBuf>>,
     /// Where the middle of the window is, for the menu.
@@ -44,6 +46,7 @@ impl Model {
         });
         Self {
             state,
+            opener: Opener::new(tx.clone()),
             worker: Worker::new(tx),
             pictures: pictures
                 .inspect_err(|err| tracing::warn!(%err, "no thread for pictures"))
@@ -82,6 +85,19 @@ impl Model {
                 self.worker.sort(number, folder, sorting);
                 Cmd::None
             }
+            Effect::LookAt { number, paths } => {
+                self.opener.look(number, paths);
+                Cmd::None
+            }
+            Effect::WaitForPlan(number) => {
+                Cmd::After(PATIENCE, Rc::new(move || Msg::PlanLate(number)))
+            }
+            Effect::OpenWith { number, groups } => {
+                self.opener.start(number, groups);
+                Cmd::None
+            }
+            // With the ring: who presses Return is to see what that answers.
+            Effect::FocusQuestion => Cmd::FocusShown(REFUSE.to_owned()),
             Effect::Draw(path) => {
                 if let Some(pictures) = &self.pictures {
                     let _ = pictures.send(path);

@@ -48,6 +48,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether there may be something to open: a folder, or a file with a program for it.
+    #[must_use]
+    pub fn opens(&self) -> bool {
+        !matches!(self.what, What::Special | What::Broken)
+    }
+
     #[must_use]
     pub fn kind(&self) -> Kind {
         match self.what {
