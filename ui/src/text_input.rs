@@ -112,10 +112,31 @@ impl Drop for Composed {
 pub struct Preedit {
     /// The composing text.
     pub text: Composed,
-    /// Byte offset of the cursor within [`Preedit::text`].
+    /// Byte offset of the cursor within [`Preedit::text`]. There is none if this and
+    /// [`Preedit::cursor_end`] are -1.
     pub cursor_begin: i32,
-    /// Selection end within [`Preedit::text`].
+    /// Where what is marked from the cursor on ends within [`Preedit::text`].
     pub cursor_end: i32,
+}
+
+impl Preedit {
+    /// Where the caret is in [`Preedit::text`], if there is to be one.
+    #[must_use]
+    pub fn caret(&self) -> Option<usize> {
+        let is_hidden = self.cursor_begin < 0 && self.cursor_end < 0;
+        (!is_hidden).then(|| self.offset(self.cursor_begin))
+    }
+
+    /// What of [`Preedit::text`] is marked, as the word that the choice is of.
+    #[must_use]
+    pub fn marked(&self) -> std::ops::Range<usize> {
+        let ends = [self.cursor_begin, self.cursor_end].map(|end| self.offset(end));
+        ends[0].min(ends[1])..ends[0].max(ends[1])
+    }
+
+    fn offset(&self, said: i32) -> usize {
+        clamp_to_boundary(&self.text, usize::try_from(said).unwrap_or(0))
+    }
 }
 
 /// The toolkit-side content purpose, mapped 1:1 to the wire

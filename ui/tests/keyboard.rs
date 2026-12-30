@@ -44,6 +44,8 @@ enum Do {
     Click(f64, f64),
     /// The same with the right button.
     RightClick(f64, f64),
+    /// An input method has this composed, with its caret at the first and marked up to the other.
+    Compose(&'static str, i32, i32),
 }
 
 const TAB: Do = Do::Key(keysyms::KEY_Tab);
@@ -104,6 +106,13 @@ fn play<Msg: Clone + Debug + 'static>(
         };
         match act {
             Do::With(..) => {}
+            Do::Compose(text, cursor_begin, cursor_end) => {
+                steps.push(ScriptStep::Event(InputEvent::ImePreedit {
+                    text: text.into(),
+                    cursor_begin,
+                    cursor_end,
+                }));
+            }
             Do::Key(sym) => steps.extend([true, false].map(|pressed| {
                 let keysym = xkb::Keysym::from(sym);
                 ScriptStep::Event(InputEvent::Key(KeyEvent {
@@ -1958,7 +1967,8 @@ fn carets(
     all: &[Do],
 ) -> (Vec<String>, Vec<Option<u32>>, Frames) {
     TOLD.set(0);
-    let sheet = "entry { min-width: 0; min-height: 30px; color: rgb(255, 0, 0); }";
+    let sheet = "entry, textview, editablelabel { min-width: 0; min-height: 30px;
+        color: rgb(255, 0, 0); }";
     let view = move || {
         let field = field(&text(TOLD.get())).hexpand(true);
         let beside = SIZE.0.cast_signed() - width(TOLD.get());
@@ -2026,6 +2036,60 @@ fn the_caret_of_a_long_text_is_in_its_field() {
         assert!(clicked.abs_diff(40) <= 5, "{kind}: {carets:?}");
         let typed = told[0].find('x').expect("typed");
         assert!((25..61).contains(&typed), "{kind}: {told:?}");
+    }
+}
+
+/// While something is composed the caret is where the input method has it in that, or nowhere, and
+/// it is seen also if that is wider than the field.
+// Mutation checks: leave it before what is composed; show it at -1; go by the letters of what is
+// hidden; do not mark anything; do not move the line for it.
+#[test]
+fn the_caret_is_in_what_is_composed() {
+    const WORD: &str = "\u{e4}bcdef";
+    let [entry, search, password] = FIELDS;
+    let view = |text: &str| w::text_view(text).on_change(str::to_owned);
+    let label = |text: &str| w::editable_label(text).on_change(str::to_owned);
+    for (kind, field) in [entry, search, password, view, label]
+        .into_iter()
+        .enumerate()
+    {
+        let starts: &[Do] = if kind == 4 { &[TAB, RETURN] } else { &[TAB] };
+        let end = i32::try_from(WORD.len()).expect("short");
+        let all = [
+            Do::Compose(WORD, 0, 0),
+            Do::Compose(WORD, 2, 2),
+            // In the middle of a letter is before it.
+            Do::Compose(WORD, 1, 1),
+            Do::Compose(WORD, end, end),
+            Do::Compose(WORD, -1, -1),
+            Do::Compose(WORD, 0, end),
+            Do::Compose("", 0, 0),
+        ];
+        let all = [starts, &all].concat();
+        let (_, at, frames) = carets(field, |_| "ab".into(), |_| 150, &all);
+        let first = starts.len();
+        let at = &at[first..];
+        assert!(at[0].is_some(), "{kind}: {at:?}");
+        assert_eq!(at[1], at[0], "{kind}: {at:?}");
+        assert!(at[2] > at[1], "{kind}: {at:?}");
+        assert_eq!(at[3], at[1], "{kind}: {at:?}");
+        let (second, last) = (at[2].expect("a caret"), at[4].expect("a caret"));
+        assert!(last > second + 20, "{kind}: {at:?}");
+        assert_eq!(at[5], None, "{kind}: {at:?}");
+        assert_eq!(at[7], at[0], "{kind}: {at:?}");
+        // All of it is marked, and only the caret and that are other than before.
+        let marked = changed((&frames, first + 1), (&frames, first + 6));
+        assert!(marked > 200, "{kind}: {marked}");
+        assert_eq!(changed((&frames, first), (&frames, first + 7)), 0, "{kind}");
+    }
+
+    const LONG: &str = "wwwwwwwwwwwwwwwwwwww";
+    for (kind, field) in FIELDS.into_iter().enumerate() {
+        let all = [TAB, Do::Compose(LONG, 20, 20), Do::Compose(LONG, 0, 0)];
+        let (_, at, _) = carets(field, |_| "ab".into(), |_| 60, &all);
+        let (end, begin) = (at[2].expect("a caret"), at[3].expect("a caret"));
+        assert!((50..=60).contains(&end), "{kind}: {at:?}");
+        assert!(begin <= 25, "{kind}: {at:?}");
     }
 }
 

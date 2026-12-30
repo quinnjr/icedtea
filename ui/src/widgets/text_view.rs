@@ -687,28 +687,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             (content.x - self.scroll.0, content.y - self.scroll.1),
             style.color(),
         );
-        // An in-flight composition paints at the caret, ahead of it. A text
-        // view never masks, so the raw preedit text is what shows.
+        // An in-flight composition paints at the caret. A text view never
+        // masks, so the raw preedit text is what shows.
+        let caret = self.layout.caret_rect(self.cursor);
+        let at = (
+            content.x + caret.x - self.scroll.0,
+            content.y + caret.y - self.scroll.1,
+        );
+        let mut shift = Some(0.0);
         if let Some(preedit) = self.preedit.as_ref() {
-            let caret = self.layout.caret_rect(self.cursor);
-            crate::widgets::edit::paint_preedit_run(
-                canvas,
-                &content,
-                style,
-                &caret,
-                self.scroll,
-                &preedit.text,
-                cx,
-            );
+            let composed = crate::widgets::edit::ComposedLine::of(preedit, style, cx);
+            composed.draw(canvas, at, style, cx);
+            shift = composed.caret;
         }
-        if self.focused {
-            let caret = self.layout.caret_rect(self.cursor);
-            let placed = Rect::new(
-                content.x + caret.x - self.scroll.0,
-                content.y + caret.y - self.scroll.1,
-                1.0,
-                caret.height,
-            );
+        if let Some(shift) = shift.filter(|_| self.focused) {
+            let placed = Rect::new(at.0 + shift, at.1, 1.0, caret.height);
             crate::scale::draw_rect(canvas, &placed, &crate::paint::fill_paint(style.color()));
         }
         true
