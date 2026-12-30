@@ -52,19 +52,6 @@ impl Model {
         }
     }
 
-    /// Read the first folder.
-    pub fn start(&mut self) {
-        if let Effect::List {
-            number,
-            path,
-            sorting,
-            known,
-        } = self.state.read()
-        {
-            self.worker.list(number, path, sorting, known);
-        }
-    }
-
     pub fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         let effects = update(&mut self.state, msg);
         Cmd::Batch(effects.into_iter().map(|effect| self.act(effect)).collect())
@@ -84,8 +71,9 @@ impl Model {
                 known,
             } => {
                 self.worker.list(number, path, sorting, known);
-                Cmd::After(PATIENCE, Rc::new(move || Msg::Late(number)))
+                late(number)
             }
+            Effect::WaitFor(number) => late(number),
             Effect::Sort {
                 number,
                 folder,
@@ -133,6 +121,11 @@ impl Model {
     }
 }
 
+/// Ask in a while whether the folder of this number is there.
+fn late(number: u64) -> Cmd<Msg> {
+    Cmd::After(PATIENCE, Rc::new(move || Msg::Late(number)))
+}
+
 /// And a second, as one that comes too early would have to come again.
 fn until_midnight(now: &Zoned) -> Duration {
     let next = now.tomorrow().and_then(|day| day.start_of_day());
@@ -157,6 +150,8 @@ pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, 
     let middle = Rc::clone(&model.middle);
     let mut size = (0, 0);
     let sheet = style::following();
+    // The loop has nothing it does first.
+    let _ = tx.send(Msg::Start);
     App::new(model, Model::update, Model::view)
         .with_inbox(inbox)
         .on_popup(of_popup)
@@ -192,9 +187,34 @@ pub fn run(state: State, inbox: Inbox<Msg>, tx: InboxSender<Msg>) {
         }
     };
     window.set_min_size(MIN_SIZE);
-    let mut model = Model::new(state, tx.clone(), Helper::default());
-    model.start();
+    let model = Model::new(state, tx.clone(), Helper::default());
     if let Err(err) = app(model, inbox, tx).run(window) {
         tracing::error!(?err, "the loop of a window stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waits(cmd: &Cmd<Msg>) -> bool {
+        match cmd {
+            Cmd::After(after, msg) => *after == PATIENCE && matches!(msg(), Msg::Late(_)),
+            Cmd::Batch(all) => all.iter().any(waits),
+            _ => false,
+        }
+    }
+
+    /// A place that never answers is told of whichever way one came there, also from the start.
+    // Mutation check: have only the worker told of the first folder.
+    #[test]
+    fn each_folder_that_is_asked_for_is_waited_for() {
+        let (_inbox, tx) = Inbox::new().expect("an inbox");
+        let state = crate::core::tests::state("/nowhere");
+        let mut model = Model::new(state, tx, Helper::default());
+        assert!(waits(&model.update(Msg::Start)));
+        assert!(waits(&model.update(Msg::Go("/nowhere/else".into()))));
+        assert!(waits(&model.update(Msg::Reload)));
+        assert!(!waits(&model.update(Msg::TogglePanel)));
     }
 }

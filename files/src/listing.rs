@@ -224,13 +224,10 @@ pub enum Failure {
     Refused(String),
 }
 
-/// How often one that reads says how far it is, in items.
-const STEP: usize = 1024;
-
 /// Read the names in the folder at `path`, and what they are, but for links: one that leads to a
 /// disk that is gone would hold up all others. What is hidden is left out.
-/// `go_on` is told how many there are so far, and says whether anybody still wants them: `None`
-/// if not.
+/// `go_on` is told with each how many there are so far, and says whether anybody still wants them:
+/// `None` if not.
 pub fn read_names(
     path: &Path,
     mut go_on: impl FnMut(usize) -> bool,
@@ -268,7 +265,7 @@ pub fn read_names(
             is_link: file_type == FileType::Symlink,
             facts: None,
         });
-        if entries.len() % STEP == 0 && !go_on(entries.len()) {
+        if !go_on(entries.len()) {
             return Ok(None);
         }
     }
@@ -309,8 +306,8 @@ pub fn read_facts(
     for is_link in [false, true] {
         let entries = entries.iter_mut().filter(|entry| part.has(entry));
         let entries = entries.filter(|entry| entry.is_link == is_link);
-        for (at, entry) in entries.enumerate() {
-            if at % STEP == 0 && !go_on() {
+        for entry in entries {
+            if !go_on() {
                 return None;
             }
             let mut stat = rustix::fs::statat(&folder, &*entry.id, AtFlags::empty());
@@ -477,7 +474,7 @@ pub(crate) mod tests {
     #[test]
     fn reading_ends_when_it_is_no_longer_wanted() {
         let dir = tempfile::tempdir().expect("a directory");
-        for at in 0..STEP + 5 {
+        for at in 0..5 {
             std::fs::write(dir.path().join(at.to_string()), "").expect("written");
         }
         let mut told = Vec::new();
@@ -485,11 +482,11 @@ pub(crate) mod tests {
             told.push(count);
             false
         });
-        assert_eq!((read, told), (Ok(None), vec![STEP]));
+        assert_eq!((read, told), (Ok(None), vec![1]));
         let mut all = read_names(dir.path(), |_| true)
             .expect("read")
             .expect("wanted");
-        assert_eq!(all.len(), STEP + 5);
+        assert_eq!(all.len(), 5);
         assert_eq!(read_facts(dir.path(), &mut all, Part::Near, || false), None);
     }
 

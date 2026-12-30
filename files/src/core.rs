@@ -110,7 +110,13 @@ pub struct State {
     /// What the right button was pressed on, until all of the press is heard.
     pressed_on: Option<Id>,
     /// Something the user should know of the folder.
-    pub notice: Option<String>,
+    notice: Option<String>,
+    /// There is more to come of the folder.
+    is_reading: bool,
+    /// Something came of it since it was last asked whether it answers.
+    is_heard: bool,
+    /// It has not answered for long.
+    is_late: bool,
     pub now: Zoned,
     waits_for_midnight: bool,
 }
@@ -119,6 +125,8 @@ pub struct State {
 pub enum Msg {
     /// What a press elsewhere, or another button, comes to.
     Nothing,
+    /// The window is there.
+    Start,
     Go(PathBuf),
     Back,
     Forward,
@@ -148,7 +156,7 @@ pub enum Msg {
         number: u64,
         count: usize,
     },
-    /// It is still not there.
+    /// It was asked for a while ago, or asked after.
     Late(u64),
     /// The names are there, or all of it.
     Listed {
@@ -179,6 +187,8 @@ pub enum Effect {
         /// What is known of it, if it is read again.
         known: Option<Arc<Folder>>,
     },
+    /// Say in a while that this one is late.
+    WaitFor(u64),
     Sort {
         number: u64,
         folder: Arc<Folder>,
@@ -223,6 +233,9 @@ impl State {
             menu: None,
             pressed_on: None,
             notice: None,
+            is_reading: false,
+            is_heard: false,
+            is_late: false,
             now,
             waits_for_midnight: false,
         }
@@ -298,6 +311,16 @@ impl State {
             .collect()
     }
 
+    /// What is said above the items.
+    #[must_use]
+    pub fn notice(&self) -> Option<&str> {
+        // Without any items it is said in their place.
+        match self.is_late && self.listed().is_some() {
+            true => Some("This place does not answer. What is shown may be old, or not all of it."),
+            false => self.notice.as_deref(),
+        }
+    }
+
     /// The left half of the status row.
     #[must_use]
     pub fn status(&self) -> String {
@@ -330,6 +353,7 @@ impl State {
     #[must_use]
     pub fn read(&mut self) -> Effect {
         self.number += 1;
+        (self.is_reading, self.is_heard, self.is_late) = (true, false, false);
         Effect::List {
             number: self.number,
             path: self.folder.clone(),
@@ -433,6 +457,7 @@ impl State {
         let selected = self.selected.as_deref();
         let is_gone = selected.is_some_and(|id| folder.place_of(id).is_none());
         let is_whole = folder.is_whole;
+        (self.is_reading, self.is_heard, self.is_late) = (!is_whole, true, false);
         self.reading = Reading::Done(folder);
         self.now = now;
         if is_gone {
@@ -519,6 +544,7 @@ fn above(path: &Path) -> Option<(PathBuf, Option<Id>)> {
 pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::Nothing => Vec::new(),
+        Msg::Start => vec![state.read()],
         Msg::Go(path) => state.go(path, None),
         Msg::Back => match state.back.pop() {
             Some(visit) => {
@@ -625,16 +651,26 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             effects
         }
         Msg::Counted { number, count } => {
-            if number == state.number && !matches!(state.reading, Reading::Done(_)) {
-                state.reading = Reading::Counting(count);
+            if number == state.number && state.is_reading {
+                (state.is_heard, state.is_late) = (true, false);
+                if state.listed().is_none() {
+                    state.reading = Reading::Counting(count);
+                }
             }
             Vec::new()
         }
         Msg::Late(number) => {
-            if number == state.number && state.reading == Reading::Counting(0) {
-                state.reading = Reading::Waiting;
+            if number != state.number || !state.is_reading {
+                return Vec::new();
             }
-            Vec::new()
+            if !std::mem::take(&mut state.is_heard) {
+                state.is_late = true;
+                if state.listed().is_none() {
+                    state.reading = Reading::Waiting;
+                }
+            }
+            // It may answer again, and then not.
+            vec![Effect::WaitFor(number)]
         }
         Msg::Listed { number, .. } if number != state.number => Vec::new(),
         Msg::Listed {
@@ -652,6 +688,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         } => {
             state.selected = None;
             state.picture = None;
+            (state.is_reading, state.is_late) = (false, false);
             state.reading = Reading::Refused(why);
             state.close_menu()
         }
@@ -718,6 +755,7 @@ fn gone(state: &mut State, above: PathBuf) -> Vec<Effect> {
         .map(Arc::<OsStr>::from);
     let name = was.file_name().map(crate::names::shown);
     if above == was {
+        (state.is_reading, state.is_late) = (false, false);
         state.reading = Reading::Refused("This folder is not there.".to_owned());
         return Vec::new();
     }
@@ -872,6 +910,55 @@ pub(crate) mod tests {
         assert_eq!(m.status(), "3 items");
     }
 
+    /// Also if it stops in the middle, or when all of it was there before.
+    // Mutation checks: ask only while nothing is there; do not ask again after it has answered.
+    #[test]
+    fn one_that_stops_answering_says_so() {
+        let says = |m: &State| {
+            m.notice()
+                .is_some_and(|notice| notice.contains("not answer"))
+        };
+        let mut m = state("/home/me");
+        let _ = m.read();
+        let count = |count| Msg::Counted { number: 1, count };
+        update(&mut m, count(1024));
+        assert_eq!(update(&mut m, Msg::Late(1)), [Effect::WaitFor(1)]);
+        assert_eq!(m.reading, Reading::Counting(1024), "it is only slow");
+        update(&mut m, Msg::Late(1));
+        assert_eq!(m.reading, Reading::Waiting);
+        update(&mut m, count(2048));
+        assert_eq!(m.reading, Reading::Counting(2048));
+
+        // The names are there, and no more comes.
+        let told = |m: &mut State, number, is_whole| {
+            let mut folder = Folder::new(some(), m.sorting);
+            folder.is_whole = is_whole;
+            let (result, now) = (Ok(Arc::new(folder)), m.now.clone());
+            update(
+                m,
+                Msg::Listed {
+                    number,
+                    result,
+                    now,
+                },
+            );
+        };
+        told(&mut m, 1, false);
+        update(&mut m, Msg::Late(1));
+        assert!(!says(&m));
+        update(&mut m, Msg::Late(1));
+        assert!(says(&m) && m.listed().is_some());
+        told(&mut m, 1, true);
+        assert!(!says(&m));
+        assert_eq!(update(&mut m, Msg::Late(1)), [], "that is over");
+
+        update(&mut m, Msg::Reload);
+        assert_eq!(update(&mut m, Msg::Late(2)), [Effect::WaitFor(2)]);
+        assert!(says(&m) && m.listed().is_some());
+        told(&mut m, 2, true);
+        assert!(!says(&m));
+    }
+
     /// The selection is of a file and not of a place in the list.
     // Mutation check: keep the number of the row.
     #[test]
@@ -1002,11 +1089,7 @@ pub(crate) mod tests {
             (&*m.folder, m.selected.clone()),
             (Path::new("/home/me/a"), Some(id("b")))
         );
-        assert!(
-            m.notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("“c”"))
-        );
+        assert!(m.notice().is_some_and(|notice| notice.contains("“c”")));
         assert!(matches!(effects.last(), Some(Effect::List { .. })));
         // Not to itself for ever.
         let mut m = state("/");

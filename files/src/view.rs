@@ -100,12 +100,7 @@ fn lines(text: &str, most: i32) -> View<Msg> {
 #[must_use]
 pub fn view(state: &State) -> View<Msg> {
     let mut middle = Vec::new();
-    middle.extend(
-        state
-            .notice
-            .as_deref()
-            .map(|notice| text(notice).id("notice")),
-    );
+    middle.extend(state.notice().map(|notice| text(notice).id("notice")));
     middle.push(items_of(state));
     middle.push(status(state));
     let mut parts = vec![
@@ -779,7 +774,11 @@ mod tests {
             |_| (),
             |m| m.selected = Some(Arc::clone(&m.shown()[0].id)),
             |m| m.selected = Some(Arc::clone(&m.shown()[1].id)),
-            |m| m.notice = Some("“x” is gone.".to_owned()),
+            |m| {
+                let _ = m.read();
+                update(m, Msg::Late(2));
+                assert!(m.notice().is_some());
+            },
             |m| m.reading = Reading::Refused("You are not allowed to.".to_owned()),
             |m| m.reading = Reading::Counting(12_400),
         ];

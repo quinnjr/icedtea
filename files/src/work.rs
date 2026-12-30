@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use icedtea_ui::view::InboxSender;
 use jiff::Zoned;
@@ -14,6 +14,10 @@ use crate::listing::{self, Entry, Failure, Folder, Part, Sorting};
 
 /// After how long the user is told that a place does not answer.
 pub const PATIENCE: Duration = Duration::from_secs(10);
+
+/// How often one that is read says how far it is: in items, and at least so often if it goes on.
+const STEP: usize = 1024;
+const OFTEN: Duration = Duration::from_secs(1);
 
 /// How many folders may be read at the same time. More than one is only if some do not answer.
 const MOST: usize = 8;
@@ -75,8 +79,15 @@ impl Worker {
 
     fn read(&self, number: u64, path: &Path, sorting: Sorting, known: Option<&Folder>) {
         let is_wanted = || self.wanted.load(Ordering::Relaxed) == number;
+        let mut told = Instant::now();
+        let mut tell_count = |count: usize| {
+            if count % STEP == 0 || told.elapsed() >= OFTEN {
+                told = Instant::now();
+                let _ = self.tx.send(Msg::Counted { number, count });
+            }
+        };
         let names = listing::read_names(path, |count| {
-            let _ = self.tx.send(Msg::Counted { number, count });
+            tell_count(count);
             is_wanted()
         });
         let mut entries = match names {
@@ -89,14 +100,20 @@ impl Worker {
         }
         // What is there is told of before what may never answer is asked for.
         self.tell_so_far(number, &entries, sorting);
-        if listing::read_facts(path, &mut entries, Part::Near, is_wanted).is_none() {
+        // However slow it is, it answers.
+        let count = entries.len();
+        let mut go_on = || {
+            tell_count(count);
+            is_wanted()
+        };
+        if listing::read_facts(path, &mut entries, Part::Near, &mut go_on).is_none() {
             return;
         }
         let has = |part: Part| entries.iter().any(|entry| part.has(entry));
         if has(Part::Near) && has(Part::Far) {
             self.tell_so_far(number, &entries, sorting);
         }
-        if listing::read_facts(path, &mut entries, Part::Far, is_wanted).is_some() {
+        if listing::read_facts(path, &mut entries, Part::Far, go_on).is_some() {
             let mut folder = Folder::new(entries, sorting);
             folder.free = listing::free(path);
             self.tell(number, Ok(folder));
@@ -141,7 +158,7 @@ mod tests {
     /// What a worker tells, once all of it is there.
     fn told(inbox: &Inbox<Msg>) -> Vec<Arc<Folder>> {
         let mut told = Vec::new();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         while !told
             .last()
             .is_some_and(|folder: &Arc<Folder>| folder.is_whole)
