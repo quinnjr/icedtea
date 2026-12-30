@@ -134,7 +134,7 @@ pub struct TextViewC {
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
     pub anchor: Option<usize>,
-    /// Scroll offset in px.
+    /// Scroll offset in px: to the right while what is being composed would not fit otherwise.
     pub scroll: (f32, f32),
     /// Kinetic scrolling state, fed from touch and finger axis events.
     pub kinetic: Kinetic,
@@ -565,7 +565,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
             if let Some(local) = left_press(&shifted) {
-                self.cursor = clamp_to_boundary(&self.buffer, self.layout.byte_at(local));
+                let at = (local.0 + self.scroll.0, local.1 + self.scroll.1);
+                self.cursor = clamp_to_boundary(&self.buffer, self.layout.byte_at(at));
                 self.anchor = None;
                 self.sync_selection();
                 cx.handled = true;
@@ -679,40 +680,43 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
         let content = alloc.content_box;
+        // An in-flight composition paints at the caret. A text view never
+        // masks, so the raw preedit text is what shows.
+        let preedit = self.preedit.as_ref();
+        let composed =
+            preedit.map(|preedit| crate::widgets::edit::ComposedLine::of(preedit, style, cx));
+        let caret = self.layout.caret_rect(self.cursor);
+        self.scroll.0 = composed
+            .as_ref()
+            .map_or(0.0, |it| it.scroll_for(caret.x, content.width));
+        if composed.is_some() {
+            // With the caret at its end. It does not go on over what is beside the view.
+            let shown = Rect::new(content.x, content.y, content.width + 1.0, content.height);
+            canvas.save();
+            crate::scale::clip_rect(canvas, &shown, true);
+        }
+        let origin = (content.x - self.scroll.0, content.y - self.scroll.1);
         for rect in self.layout.selection_rects(self.selection_range()) {
-            let placed = Rect::new(
-                content.x + rect.x,
-                content.y + rect.y,
-                rect.width,
-                rect.height,
-            );
+            let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
+            let placed = Rect::new(x, y, rect.width, rect.height);
             crate::scale::draw_rect(
                 canvas,
                 &placed,
                 &crate::widgets::edit::selection_paint(style, cx),
             );
         }
-        self.layout.draw(
-            canvas,
-            (content.x - self.scroll.0, content.y - self.scroll.1),
-            style.color(),
-        );
-        // An in-flight composition paints at the caret. A text view never
-        // masks, so the raw preedit text is what shows.
-        let caret = self.layout.caret_rect(self.cursor);
-        let at = (
-            content.x + caret.x - self.scroll.0,
-            content.y + caret.y - self.scroll.1,
-        );
-        let mut shift = Some(0.0);
-        if let Some(preedit) = self.preedit.as_ref() {
-            let composed = crate::widgets::edit::ComposedLine::of(preedit, style, cx);
+        self.layout.draw(canvas, origin, style.color());
+        let at = (origin.0 + caret.x, origin.1 + caret.y);
+        if let Some(composed) = &composed {
             composed.draw(canvas, at, style, cx);
-            shift = composed.caret;
         }
+        let shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
         if let Some(shift) = shift.filter(|_| self.focused) {
             let placed = Rect::new(at.0 + shift, at.1, 1.0, caret.height);
             crate::scale::draw_rect(canvas, &placed, &crate::paint::fill_paint(style.color()));
+        }
+        if composed.is_some() {
+            canvas.restore();
         }
         true
     }

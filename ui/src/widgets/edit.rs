@@ -887,7 +887,7 @@ impl TextEditState {
         let caret = self.caret().x;
         let end = caret + composed;
         let longest = (self.layout.size().0.max(end) - width).max(0.0);
-        let least = (end - width).min(caret).max(caret + shift - width).max(0.0);
+        let least = least_scroll(caret, composed, shift, width);
         self.scroll_offset
             .clamp(least, caret.max(least))
             .min(longest)
@@ -1346,6 +1346,13 @@ fn preedit_layout(
     )
 }
 
+/// How far a line has to move to the left for what is `wide` and at `start` to be in the `width`
+/// that is shown, or if that is too wide what is before the caret, `shift` into it.
+fn least_scroll(start: f32, wide: f32, shift: f32, width: f32) -> f32 {
+    let whole = (start + wide - width).min(start);
+    whole.max(start + shift - width).max(0.0)
+}
+
 /// What is being composed, on a line of its own.
 pub(crate) struct ComposedLine {
     layout: TextLayout,
@@ -1373,6 +1380,17 @@ impl ComposedLine {
         cx: &mut crate::paint::PaintCx<'_>,
     ) -> Self {
         Self::new(preedit_layout(&preedit.text, style, cx), preedit, |at| at)
+    }
+
+    /// How far to move the line it is on to the left, with this at `start` there, to have it in
+    /// the `width` that is shown. If it is too wide it is what is before the caret.
+    pub(crate) fn scroll_for(&self, start: f32, width: f32) -> f32 {
+        least_scroll(
+            start,
+            self.layout.size().0,
+            self.caret.unwrap_or(0.0),
+            width,
+        )
     }
 
     /// Paint it from `at` on.

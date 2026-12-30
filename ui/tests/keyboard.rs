@@ -2042,7 +2042,7 @@ fn the_caret_of_a_long_text_is_in_its_field() {
 /// While something is composed the caret is where the input method has it in that, or nowhere, and
 /// it is seen also if that is wider than the field.
 // Mutation checks: leave it before what is composed; show it at -1; go by the letters of what is
-// hidden; do not mark anything; do not move the line for it.
+// hidden; do not mark anything; do not move the line for it; do not clip it.
 #[test]
 fn the_caret_is_in_what_is_composed() {
     const WORD: &str = "\u{e4}bcdef";
@@ -2084,13 +2084,57 @@ fn the_caret_is_in_what_is_composed() {
     }
 
     const LONG: &str = "wwwwwwwwwwwwwwwwwwww";
-    for (kind, field) in FIELDS.into_iter().enumerate() {
+    for (kind, field) in [entry, search, password, view].into_iter().enumerate() {
         let all = [TAB, Do::Compose(LONG, 20, 20), Do::Compose(LONG, 0, 0)];
-        let (_, at, _) = carets(field, |_| "ab".into(), |_| 60, &all);
+        let (_, at, frames) = carets(field, |_| "ab".into(), |_| 60, &all);
         let (end, begin) = (at[2].expect("a caret"), at[3].expect("a caret"));
         assert!((50..=60).contains(&end), "{kind}: {at:?}");
         assert!(begin <= 25, "{kind}: {at:?}");
+        // It does not go on over what is beside the field, which is bare.
+        let bare = frames.pixel(3, 200, 130);
+        let mut beside = (0..SIZE.1).flat_map(|y| (62..SIZE.0).map(move |x| (x, y)));
+        let over = beside.find(|&(x, y)| frames.pixel(3, x, y) != bare);
+        assert_eq!(over, None, "{kind}");
     }
+}
+
+/// A text view is moved for what is composed in it, and is where it was once that is over; and what
+/// is clicked is where it is seen.
+// Mutation checks, in `TextViewC`: do not move it; paint the selection without the offset; keep
+// that; click without it.
+#[test]
+fn a_text_view_shows_what_is_composed_after_a_long_line() {
+    const X: Do = Do::With(Mods::SHIFT, keysyms::KEY_x);
+    const SELECT: Do = Do::With(Mods::SHIFT, keysyms::KEY_Left);
+    let view = |text: &str| w::text_view(text).on_change(str::to_owned);
+    let long = |_| "w".repeat(8);
+    let mut all = [
+        TAB,
+        END,
+        LEFT,
+        Do::Compose("eeeeeeee", 8, 8),
+        Do::Compose("eeeeeeee", 0, 0),
+        Do::Compose("", 0, 0),
+        Do::Compose("eeeeeeee", 8, 8),
+        Do::Click(4.0, 130.0),
+        X,
+    ];
+    let (told, at, frames) = carets(view, long, |_| 100, &all);
+    let [before, end, begin, over] = [3, 4, 5, 6].map(|frame| at[frame].expect("a caret"));
+    assert!((90..=100).contains(&end), "{at:?}");
+    assert!(begin < before && begin > 10, "{at:?}");
+    assert_eq!(over, before, "{at:?}");
+    assert_eq!(changed((&frames, 3), (&frames, 6)), 0);
+    let typed = told[0].find('x').expect("typed");
+    assert!((1..8).contains(&typed), "{told:?}");
+
+    // What is selected moves along. It is as high as a caret, and first there at the end of
+    // what is composed: the caret itself is further on.
+    all[2] = SELECT;
+    let at = carets(view, long, |_| 100, &all).1;
+    assert_eq!(at[3], Some(before), "{at:?}");
+    let selected = at[4].expect("a selection");
+    assert!(selected.abs_diff(begin) <= 1, "{at:?} for {begin}");
 }
 
 /// The keypad moves it as well, without Num Lock.
