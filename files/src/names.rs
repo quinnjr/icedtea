@@ -9,17 +9,94 @@ use std::os::unix::ffi::OsStrExt as _;
 #[must_use]
 pub fn shown(name: &OsStr) -> String {
     let name = String::from_utf8_lossy(name.as_bytes());
-    let sign = |c: char| match c {
+    let mut out = String::with_capacity(name.len());
+    let mut before = None;
+    let mut rest = name.chars().peekable();
+    while let Some(c) = rest.next() {
+        out.push(sign(before, c, rest.peek().copied()));
+        before = Some(c);
+    }
+    out
+}
+
+/// What is shown for `c` between these two.
+fn sign(before: Option<char>, c: char, after: Option<char>) -> char {
+    const NO_SIGN: char = '\u{fffd}';
+    /// The open box, for room that is more than one usual space.
+    const ROOM: char = '\u{2423}';
+    match c {
+        // Many of them would push the ending of a name out of sight.
+        ' ' if matches!(before, None | Some(' ')) || matches!(after, None | Some(' ')) => ROOM,
+        '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => {
+            ROOM
+        }
+        // Letters that are blank.
+        '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{2800}' => ROOM,
         // The pictures that Unicode has of them.
-        '\0'..='\x1f' => char::from_u32(0x2400 + u32::from(c)).unwrap_or('\u{fffd}'),
+        '\0'..='\x1f' => char::from_u32(0x2400 + u32::from(c)).unwrap_or(NO_SIGN),
         '\x7f' => '\u{2421}',
-        '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => '\u{fffd}',
-        // Which way the text goes, and characters without a width.
-        '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' => '\u{fffd}',
-        '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ad}' | '\u{180e}' => '\u{fffd}',
+        '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => NO_SIGN,
+        // Words of some languages, and some small pictures, are spelt with these.
+        '\u{200c}' | '\u{200d}' => {
+            let is_spelt = before.is_some_and(joins) && after.is_some_and(joins);
+            let ends_letter = before.is_some_and(is_virama);
+            if is_spelt || ends_letter { c } else { NO_SIGN }
+        }
+        // Which form of what is before it is meant.
+        '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' if before.is_some_and(has_forms) => c,
+        '\u{180b}'..='\u{180d}' | '\u{180f}' if before.is_some_and(is_mongolian) => c,
+        // Which way the text goes, and what else has no width.
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{17b4}' | '\u{17b5}' => NO_SIGN,
+        '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{200e}' | '\u{200f}' => NO_SIGN,
+        '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => NO_SIGN,
+        '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}' => NO_SIGN,
+        '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' => NO_SIGN,
+        // Tags, which are a whole alphabet that cannot be seen, and more forms.
+        '\u{e0000}'..='\u{e0fff}' => NO_SIGN,
         c => c,
-    };
-    name.chars().map(sign).collect()
+    }
+}
+
+/// Is `c` of a script, or one of the small pictures, that has joiners in what it spells?
+fn joins(c: char) -> bool {
+    let is_mark = matches!(c, '\u{61c}' | '\u{180e}');
+    let is_letter = matches!(
+        c,
+        '\u{600}'..='\u{8ff}'
+            | '\u{900}'..='\u{dff}'
+            | '\u{f00}'..='\u{109f}'
+            | '\u{1780}'..='\u{18af}'
+            | '\u{fb50}'..='\u{fdff}'
+            | '\u{fe70}'..='\u{fefc}'
+    );
+    (is_letter && !is_mark) || is_small_picture(c) || c == '\u{fe0f}'
+}
+
+/// Has it no vowel after it? A joiner at the end of a word makes another letter of such a one.
+fn is_virama(c: char) -> bool {
+    let c = u32::from(c);
+    c == 0x0dca || (0x0900..0x0d80).contains(&c) && c % 0x80 == 0x4d
+}
+
+fn is_small_picture(c: char) -> bool {
+    matches!(c, '\u{2190}'..='\u{27ff}' | '\u{2900}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}')
+}
+
+/// Is `c` one that Unicode has more than one form of?
+fn has_forms(c: char) -> bool {
+    let is_ideograph = matches!(
+        c,
+        '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}'
+    );
+    let is_sign = matches!(
+        c,
+        '#' | '*' | '0'..='9' | '©' | '®' | '‼' | '⁉' | '™' | 'ℹ' | '〰' | '〽' | '㊗' | '㊙'
+    );
+    is_ideograph || is_sign || is_small_picture(c)
+}
+
+fn is_mongolian(c: char) -> bool {
+    matches!(c, '\u{1820}'..='\u{18aa}')
 }
 
 /// `name` for the program itself: every other name has another one, also if both are no text.
@@ -96,9 +173,61 @@ mod tests {
         assert_eq!(of("a\u{202e}fdp.exe".as_bytes()), "a\u{fffd}fdp.exe");
         assert_eq!(of(b"a\nb\tc\x7f"), "a\u{240a}b\u{2409}c\u{2421}");
         assert_eq!(of(b"caf\xe9"), "caf\u{fffd}");
-        for unseen in ["\u{200b}", "\u{2066}", "\u{85}", "\u{2028}", "\u{feff}"] {
-            assert_eq!(of(unseen.as_bytes()), "\u{fffd}", "{unseen:?}");
+        for unseen in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{85}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2028}',
+            '\u{2066}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{e0100}',
+        ] {
+            let name = format!("a{unseen}b");
+            assert_eq!(of(name.as_bytes()), "a\u{fffd}b", "{unseen:?}");
         }
+        let blanks = "\u{a0}\u{1680}\u{2003}\u{202f}\u{205f}\u{3000}\u{115f}\u{1160}\u{3164}\u{ffa0}\u{2800}";
+        for blank in blanks.chars() {
+            let name = format!("photo.jpg{blank}.exe");
+            assert_eq!(of(name.as_bytes()), "photo.jpg␣.exe", "{blank:?}");
+        }
+        assert_eq!(of(b"photo.jpg   .exe "), "photo.jpg␣␣␣.exe␣");
+    }
+
+    /// Languages and small pictures that are spelt with what cannot be seen are left as they are,
+    /// but nothing is hidden after them.
+    // Mutation checks: have a sign for every joiner; for none beside such a letter.
+    #[test]
+    fn words_are_spelt_as_they_are() {
+        let of = |name: &str| shown(OsStr::new(name));
+        for name in [
+            "می\u{200c}خواهم.txt",
+            "क्\u{200d}ष",
+            "അവന്\u{200d}.txt",
+            "👩\u{200d}💻.png",
+            "❤\u{fe0f}\u{200d}🔥",
+            "1\u{fe0f}\u{20e3}",
+            "葛\u{e0100}",
+            "two words",
+        ] {
+            assert_eq!(of(name), name);
+        }
+        assert_eq!(of("م\u{200d}"), "م\u{fffd}");
+        assert_eq!(of("م\u{200d}\u{200d}م"), "م\u{fffd}\u{fffd}م");
+        assert_eq!(of("م\u{61c}\u{200c}م"), "م\u{fffd}\u{fffd}م");
+        assert_eq!(of("😀\u{fe0f}\u{fe0f}"), "😀\u{fe0f}\u{fffd}");
     }
 
     // Mutation check: take what is no text for the same sign.
