@@ -650,10 +650,11 @@ fn what_an_input_method_does_not_use_is_typed() {
         poll_until(soon(), || entered.load(std::sync::atomic::Ordering::SeqCst)),
         "the text input never entered"
     );
-    for (index, sessions) in [(0, 1), (1, 2)] {
+    for index in 0..2 {
+        let before = im.grabs();
         vk.key_press(TAB);
         assert!(
-            poll_until(soon(), || im.grabs() >= sessions),
+            poll_until(soon(), || im.grabs() > before),
             "{index}: it was told no keymap"
         );
         vk.key_down(SHIFT);
