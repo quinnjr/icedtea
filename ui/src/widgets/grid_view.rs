@@ -633,6 +633,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                 let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
                 let columns = self.columns.max(1);
+                // One that is held down does it once.
+                if key.repeat
+                    && matches!(
+                        sym,
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                    )
+                {
+                    cx.handled = true;
+                    return out;
+                }
                 match sym {
                     keysyms::KEY_Right => {
                         self.cursor = Some(

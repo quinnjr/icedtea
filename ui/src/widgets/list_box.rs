@@ -306,6 +306,16 @@ impl ListBoxC {
                         return out;
                     }
                 }
+                // One that is held down does it once.
+                if key.repeat
+                    && matches!(
+                        sym,
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                    )
+                {
+                    cx.handled = true;
+                    return out;
+                }
                 match sym {
                     // Under `Multiple`, arrow keys move the keyboard cursor
                     // only -- GTK reserves actually changing the selection
@@ -640,5 +650,32 @@ mod tests {
         assert!(press(&mut c, "space").is_empty());
         assert_eq!(press(&mut c, "Down"), vec![0]);
         assert_eq!(press(&mut c, "Return"), vec![100]);
+    }
+
+    /// A key that is held down opens once, and no window or default button hears of the rest of it.
+    /// With an arrow one goes on.
+    // Mutation checks: activate with each repeat; leave the repeats to who is around.
+    #[test]
+    fn a_held_key_activates_once() {
+        let (node, mut c) = list_box_with_rows::<usize>(3, SelectionMode::Single);
+        let mut hx = Headless::new();
+        let mut press = |name: &str, repeat| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                h.set(
+                    EventKind::Activate,
+                    Handler::Index(std::rc::Rc::new(|at| at)),
+                );
+            });
+            let mut key = Headless::key(name);
+            key.repeat = repeat;
+            let told = c.on_event(&Event::Key(key), &mut cx);
+            (told, cx.handled)
+        };
+        press("Down", false);
+        press("Down", true);
+        for name in ["Return", "KP_Enter", "space"] {
+            assert_eq!(press(name, false), (vec![1], true), "{name}");
+            assert_eq!(press(name, true), (vec![], true), "{name}");
+        }
     }
 }

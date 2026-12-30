@@ -400,6 +400,16 @@ impl FlowBoxC {
                         return out;
                     }
                 }
+                // One that is held down does it once.
+                if key.repeat
+                    && matches!(
+                        sym,
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                    )
+                {
+                    cx.handled = true;
+                    return out;
+                }
                 match sym {
                     keysyms::KEY_Right | keysyms::KEY_Down => {
                         self.cursor = if sym == keysyms::KEY_Down {
@@ -655,5 +665,37 @@ mod tests {
         assert!(press(&mut c, "space").is_empty());
         assert_eq!(press(&mut c, "Down"), vec![0]);
         assert_eq!(press(&mut c, "Return"), vec![100]);
+    }
+
+    /// A key that is held down opens once, and no window or default button hears of the rest of it.
+    /// With an arrow one goes on.
+    // Mutation checks: activate with each repeat; leave the repeats to who is around.
+    #[test]
+    fn a_held_key_activates_once() {
+        let node = Node::with_classes(Kind::FlowBox.css_name(), Kind::FlowBox.base_classes());
+        for _ in 0..3 {
+            node.append_child(&Node::new("flowboxchild"));
+        }
+        let mut hx = Headless::new();
+        let mut c =
+            build_controller::<usize>(Kind::FlowBox, &node, &Props::default(), &mut hx.cx());
+        let mut press = |name: &str, repeat| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                h.set(
+                    EventKind::Activate,
+                    Handler::Index(std::rc::Rc::new(|at| at)),
+                );
+            });
+            let mut key = Headless::key(name);
+            key.repeat = repeat;
+            let told = c.on_event(&Event::Key(key), &mut cx);
+            (told, cx.handled)
+        };
+        press("Right", false);
+        press("Right", true);
+        for name in ["Return", "KP_Enter", "space"] {
+            assert_eq!(press(name, false), (vec![1], true), "{name}");
+            assert_eq!(press(name, true), (vec![], true), "{name}");
+        }
     }
 }
