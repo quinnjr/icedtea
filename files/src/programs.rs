@@ -37,6 +37,44 @@ const RUNNERS: &[&str] = &[
     "plasma-discover",
     "gnome-software",
     "appimagelauncher",
+    "wineconsole",
+    "msiexec",
+    "umu-run",
+    "lutris",
+    "steam",
+    "portproton",
+    "cxrun",
+    "love",
+    // These have another program open it, which nobody was asked about.
+    "xdg-open",
+    "gio",
+    "gvfs-open",
+    "kde-open",
+    "kioclient",
+    "exo-open",
+];
+
+/// Terminals. One that is given the file itself runs it, or a shell in it.
+const TERMINALS: &[&str] = &[
+    "foot",
+    "footclient",
+    "konsole",
+    "kitty",
+    "alacritty",
+    "xterm",
+    "urxvt",
+    "rxvt",
+    "wezterm",
+    "ghostty",
+    "gnome-terminal",
+    "xfce4-terminal",
+    "mate-terminal",
+    "ptyxis",
+    "kgx",
+    "tilix",
+    "terminator",
+    "terminology",
+    "st",
 ];
 
 /// A program that opens files.
@@ -229,7 +267,9 @@ fn runs(exec: &Exec) -> bool {
         return true;
     }
     let mut known = RUNNERS.iter().chain(INTERPRETERS);
-    known.any(|name| is_there(name))
+    let has_it = exec.given_to();
+    let is_terminal = has_it.iter().any(|name| TERMINALS.contains(&&**name));
+    is_terminal || known.any(|name| is_there(name))
 }
 
 #[cfg(test)]
@@ -370,6 +410,11 @@ mod tests {
             "sh -c 'exec \"$1\"' _ %f",
             "env -S \"sh -c\" %f",
             "tool --with 'wine start' %f",
+            "msiexec /i %f",
+            "xdg-open %u",
+            "kioclient5 exec %u",
+            "foot %f",
+            "konsole --workdir %f",
             "flatpak run --command=bash org.x.App %f",
             "flatpak run org.winehq.Wine %f",
             "flatpak run com.usebottles.bottles %u",
@@ -385,6 +430,8 @@ mod tests {
             "/usr/bin/code --new-window %F",
             "eog %U",
             "/opt/idea/bin/idea.sh %f",
+            "foot -e vim %f",
+            "kitty nvim %F",
             "shotwell %U",
         ] {
             assert!(!of(other), "{other}");

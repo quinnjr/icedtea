@@ -299,6 +299,17 @@ impl Exec {
             })
     }
 
+    /// The [names](names_in) of the word that has the files after it, if only options are between.
+    #[must_use]
+    pub fn given_to(&self) -> Vec<String> {
+        let before = self
+            .0
+            .iter()
+            .take_while(|word| word.files().next().is_none());
+        let words = before.map(Word::text).filter(|text| !text.starts_with('-'));
+        words.last().map(|word| names_in(&word)).unwrap_or_default()
+    }
+
     /// Every [name](names_in) of a program that is anywhere in it.
     #[must_use]
     pub fn names(&self) -> Vec<String> {
