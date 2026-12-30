@@ -693,9 +693,15 @@ For scale, with tests: the shell has 54 000 lines, Settings 26 000, `icedtea-sys
   click.
 - The right-click menu stands on today's `popover_menu`: Open, and Sort by Name, Date changed, Type,
   Size. "Show hidden files" joins it in 1b. At most about 150 lines, as step 4 replaces it.
-- **At most 500 items are shown**, the first in order, and a line says "Showing 500 of 3 214". The
-  number is measured in the first pull request: a click, scrolling and a new window size must each
-  need less than 8 ms of our own time per frame in a release build. If 500 is too many, it is fewer.
+- **At most 200 items are shown**, the first in order, and a line says "Showing 200 of 3 214". The
+  number was measured (`files/tests/cost.rs`), against 8 ms of our own time per frame in a release
+  build for a click, scrolling and a new window size. **No number meets that on today's widgets**:
+  painting a whole window of 1280 × 720 takes about 10 ms by itself, and every click paints it all.
+  A click takes about 15 ms per frame with 40 items, 22 to 26 ms with 200, and 40 to 75 ms with 500,
+  on a busy machine. From 100 items on, half of it and more is styles and layout, which grow with
+  the number. Step 3 has to deal with both, and its trial measures painting apart.
+- Only items in view, and half a window around them, have anything in them. The others are empty
+  boxes of the same size. Without that a click with 500 rows took 440 ms.
 
 - In 5a and 5b the engine is a pull request of its own without a caller. It is shown by its tests and
   its review, and the program's part follows.
