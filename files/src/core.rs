@@ -98,6 +98,8 @@ pub struct State {
     top: Option<Id>,
     /// What was in view when the folder was left, until all of it is there again.
     returns_to: Option<Id>,
+    /// Where that was in the order when it was brought into view.
+    returned_at: Option<usize>,
     /// What is to be brought into view, and how often there was something.
     pub reveal: (Option<Id>, i64),
     pub layout: Layout,
@@ -228,6 +230,7 @@ impl State {
             selected: None,
             top: None,
             returns_to: None,
+            returned_at: None,
             reveal: (None, 0),
             layout: Layout::Icons,
             wants_panel: true,
@@ -475,6 +478,8 @@ impl State {
         let selected = self.selected.as_deref();
         let is_gone = selected.is_some_and(|id| folder.place_of(id).is_none());
         let is_whole = folder.is_whole;
+        let returns_to = self.returns_to.as_deref();
+        let place = returns_to.and_then(|id| folder.place_of(id));
         // An order that is being made is of what there was before.
         self.sorting_number += 1;
         let sort = (folder.sorting != self.sorting).then(|| self.sorted(Arc::clone(&folder)));
@@ -486,9 +491,12 @@ impl State {
             self.picture = None;
         }
         let mut effects = Vec::new();
-        // By date or by size it may be elsewhere once those are known.
-        if is_first || (is_whole && self.returns_to.is_some()) {
+        // By date or by size it may be elsewhere once those are known. If it is not, the user may
+        // have scrolled away from it since, and stays there.
+        let has_moved = is_whole && self.returns_to.is_some() && place != self.returned_at;
+        if is_first || has_moved {
             self.reveal_again(self.returns_to.clone());
+            self.returned_at = place;
         }
         if is_whole {
             self.returns_to = None;
@@ -1368,5 +1376,44 @@ pub(crate) mod tests {
         update(&mut m, Msg::Scrolled(133.0));
         update(&mut m, Msg::Show(Layout::Details));
         assert_eq!(m.reveal.0, Some(id("f4")));
+    }
+
+    /// Who goes back is where they were as soon as the names are there. When all of it is, they are
+    /// brought there again only if it is elsewhere by then.
+    // Mutation checks: bring it into view each time; never the second time.
+    #[test]
+    fn one_who_scrolls_while_a_folder_is_read_stays_there() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Selected(id("b.png")));
+        let effects = update(&mut m, Msg::Go("/home".into()));
+        answer(&mut m, effects, vec![entry("me", What::Folder, 0, 0)]);
+        // All of it, and only the names, which are in the order of the names.
+        let list = |m: &mut State, entries: Vec<Entry>, is_whole: bool| {
+            let mut folder = Folder::new(entries, m.sorting);
+            folder.is_whole = is_whole;
+            let msg = Msg::Listed {
+                number: m.number,
+                result: Ok(Arc::new(folder)),
+                now: m.now.clone(),
+            };
+            update(m, msg);
+            m.reveal.clone()
+        };
+        update(&mut m, Msg::Back);
+        let names = list(&mut m, some(), false);
+        assert_eq!(names.0, Some(id("b.png")));
+        update(&mut m, Msg::Scrolled(500.0));
+        assert_eq!(list(&mut m, some(), true), names, "in the same place");
+
+        update(&mut m, Msg::Up);
+        let up = list(&mut m, vec![entry("me", What::Folder, 0, 0)], true);
+        assert_eq!(up.0, Some(id("me")));
+        update(&mut m, Msg::Back);
+        let names = list(&mut m, some(), false);
+        update(&mut m, Msg::Scrolled(500.0));
+        let mut more = some();
+        more.push(entry("a", What::Folder, 0, 0));
+        let whole = list(&mut m, more, true);
+        assert_eq!(whole, (Some(id("b.png")), names.1 + 1), "in another place");
     }
 }
