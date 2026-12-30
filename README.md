@@ -115,11 +115,11 @@ sudo pacman -U icedtea-git-*.pkg.tar.zst
 ```
 
 No service is enabled. For networks, Bluetooth, power modes and printing, and to
-log in with wdm, which needs seatd, from the next start on:
+log in with wdm from the next start on:
 
 ```sh
 sudo systemctl enable --now NetworkManager bluetooth power-profiles-daemon cups.socket
-sudo systemctl enable seatd wdm
+sudo systemctl enable wdm
 ```
 
 If another login manager is enabled, disable that one first.
