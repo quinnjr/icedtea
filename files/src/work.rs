@@ -9,7 +9,7 @@ use icedtea_ui::view::InboxSender;
 use jiff::Zoned;
 
 use crate::core::Msg;
-use crate::listing::{self, Entry, Failure, Folder, Part, Sorting};
+use crate::listing::{self, Entry, Failure, Folder, Names, Part, Sorting};
 
 /// After how long the user is told that a place does not answer.
 pub const PATIENCE: Duration = Duration::from_secs(10);
@@ -242,12 +242,15 @@ impl Worker {
                 let _ = self.tx.send(Msg::Counted { number, count });
             }
         };
-        let names = listing::read_names(path, |count| {
+        let names = listing::read_names(path, listing::MOST_READ, |count| {
             tell_count(count);
             self.runs.goes_on(id)
         });
-        let mut entries = match names {
-            Ok(Some(entries)) => entries,
+        let Names {
+            mut entries,
+            is_cut,
+        } = match names {
+            Ok(Some(names)) => names,
             Ok(None) => return,
             Err(failure) => return self.tell(number, Err(failure)),
         };
@@ -256,7 +259,12 @@ impl Worker {
             listing::remember(&mut entries, known);
         }
         // What is there is told of before what may never answer is asked for.
-        self.tell_so_far(number, &entries, sorting);
+        let tell_so_far = |entries: &[Entry]| {
+            let mut folder = Folder::new(entries.to_vec(), sorting);
+            (folder.is_whole, folder.is_cut) = (false, is_cut);
+            self.tell(number, Ok(folder));
+        };
+        tell_so_far(&entries);
         // However slow it is, it answers.
         let count = entries.len();
         let mut go_on = || {
@@ -268,7 +276,7 @@ impl Worker {
         }
         let has = |part: Part| entries.iter().any(|entry| part.has(entry));
         if has(Part::Near) && (has(Part::Far) || is_brief) {
-            self.tell_so_far(number, &entries, sorting);
+            tell_so_far(&entries);
         }
         if is_brief {
             let _ = self.tx.send(Msg::Stuck(number));
@@ -276,15 +284,10 @@ impl Worker {
         }
         if listing::read_facts(path, &mut entries, Part::Far, go_on).is_some() {
             let mut folder = Folder::new(entries, sorting);
+            folder.is_cut = is_cut;
             folder.free = listing::free(path);
             self.tell(number, Ok(folder));
         }
-    }
-
-    fn tell_so_far(&self, number: u64, entries: &[Entry], sorting: Sorting) {
-        let mut folder = Folder::new(entries.to_vec(), sorting);
-        folder.is_whole = false;
-        self.tell(number, Ok(folder));
     }
 
     fn tell(&self, number: u64, result: Result<Folder, Failure>) {

@@ -11,7 +11,7 @@ use icedtea_ui::window::popup::PopupKey;
 use jiff::Zoned;
 
 use crate::kinds;
-use crate::listing::{By, Entry, Failure, Folder, Id, Sorting, What};
+use crate::listing::{By, Entry, Failure, Folder, Id, MOST_READ, Sorting, What};
 use crate::places::Place;
 use crate::style::Look;
 use crate::words;
@@ -315,12 +315,18 @@ impl State {
 
     /// What is said above the items.
     #[must_use]
-    pub fn notice(&self) -> Option<&str> {
+    pub fn notice(&self) -> Option<String> {
         // Without any items it is said in their place.
-        match self.is_late && self.listed().is_some() {
-            true => Some("This place does not answer. What is shown may be old, or not all of it."),
-            false => self.notice.as_deref(),
+        if self.is_late && self.listed().is_some() {
+            let late = "This place does not answer. What is shown may be old, or not all of it.";
+            return Some(late.to_owned());
         }
+        let is_cut = |folder: &&Arc<Folder>| folder.is_cut;
+        let cut = self.listed().filter(is_cut).map(|_| {
+            let most = words::number(MOST_READ);
+            format!("This folder has more than {most} items. The rest is not shown.")
+        });
+        self.notice.clone().or(cut)
     }
 
     /// The left half of the status row.
@@ -1118,6 +1124,20 @@ pub(crate) mod tests {
         );
         assert_eq!(m.shown()[0].id, id("f3213"));
         assert_eq!(m.selected, None, "it is not among those that are shown");
+    }
+
+    // Mutation check: say nothing of it.
+    #[test]
+    fn a_folder_that_is_not_read_to_its_end_says_so() {
+        let mut m = opened("/home/me");
+        assert_eq!(m.notice(), None);
+        let mut folder = Folder::new(some(), m.sorting);
+        folder.is_cut = true;
+        m.reading = Reading::Done(Arc::new(folder.sorted(Sorting::by(By::Size))));
+        assert!(
+            m.notice()
+                .is_some_and(|notice| notice.contains("more than"))
+        );
     }
 
     // Mutation checks: stay in the folder; leave the way back to it.

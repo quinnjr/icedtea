@@ -131,6 +131,8 @@ pub struct Folder {
     pub sorting: Sorting,
     /// Without it more is on its way: there are all the names, but not all that is said of them.
     pub is_whole: bool,
+    /// It has more items than are ever read.
+    pub is_cut: bool,
     /// How many bytes are free where it is.
     pub free: Option<u64>,
 }
@@ -143,6 +145,7 @@ impl Folder {
             entries,
             sorting,
             is_whole: true,
+            is_cut: false,
             free: None,
         }
     }
@@ -158,6 +161,7 @@ impl Folder {
         Self {
             free: self.free,
             is_whole: self.is_whole,
+            is_cut: self.is_cut,
             ..Self::new(self.entries.clone(), sorting)
         }
     }
@@ -226,14 +230,26 @@ pub enum Failure {
     Refused(String),
 }
 
+/// How many items are read of a folder. A disk that has no end of them would fill the memory.
+pub const MOST_READ: usize = 2_000_000;
+
+/// The items of a folder, by their names.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Names {
+    pub entries: Vec<Entry>,
+    /// There are more than were to be read.
+    pub is_cut: bool,
+}
+
 /// Read the names in the folder at `path`, and what they are, but for links: one that leads to a
 /// disk that is gone would hold up all others. What is hidden is left out.
 /// `go_on` is told with each how many there are so far, and says whether anybody still wants them:
-/// `None` if not.
+/// `None` if not. No more than `most` are read, with those that are hidden.
 pub fn read_names(
     path: &Path,
+    most: usize,
     mut go_on: impl FnMut(usize) -> bool,
-) -> Result<Option<Vec<Entry>>, Failure> {
+) -> Result<Option<Names>, Failure> {
     let failure = |err: Errno| match err {
         Errno::NOENT | Errno::NOTDIR => Failure::Gone(nearest_above(path)),
         Errno::ACCESS | Errno::PERM => {
@@ -244,10 +260,21 @@ pub fn read_names(
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let folder = rustix::fs::open(path, flags, Mode::empty()).map_err(failure)?;
     let mut entries = Vec::new();
+    let (mut read, mut is_cut) = (0, false);
     for entry in Dir::read_from(&folder).map_err(failure)? {
         let entry = entry.map_err(failure)?;
         let name = entry.file_name().to_bytes();
-        // Those of the folder itself and the one above it as well.
+        if name == b"." || name == b".." {
+            continue;
+        }
+        if read == most {
+            is_cut = true;
+            break;
+        }
+        read += 1;
+        if !go_on(entries.len()) {
+            return Ok(None);
+        }
         if name.starts_with(b".") {
             continue;
         }
@@ -267,11 +294,8 @@ pub fn read_names(
             is_link: file_type == FileType::Symlink,
             facts: None,
         });
-        if !go_on(entries.len()) {
-            return Ok(None);
-        }
     }
-    Ok(Some(entries))
+    Ok(Some(Names { entries, is_cut }))
 }
 
 /// Of which items there is something to be read.
@@ -423,9 +447,10 @@ pub(crate) mod tests {
         symlink("sub", at("to-sub")).expect("linked");
         symlink("nowhere", at("to-nothing")).expect("linked");
         mknodat(CWD, at("pipe"), FileType::Fifo, Mode::RWXU, 0).expect("made");
-        let mut all = read_names(dir.path(), |_| true)
+        let mut all = read_names(dir.path(), 9, |_| true)
             .expect("read")
-            .expect("wanted");
+            .expect("wanted")
+            .entries;
         // No link is followed for the names, nor for what is near.
         let links = |all: &[Entry]| {
             let links = all.iter().filter(|entry| entry.is_link);
@@ -464,31 +489,29 @@ pub(crate) mod tests {
     #[test]
     fn one_that_is_gone_leads_to_what_is_left() {
         let dir = tempfile::tempdir().expect("a directory");
-        let gone = read_names(&dir.path().join("a/b/c"), |_| true);
+        let gone = read_names(&dir.path().join("a/b/c"), 9, |_| true);
         assert_eq!(gone, Err(Failure::Gone(dir.path().to_path_buf())));
         std::fs::write(dir.path().join("file"), "").expect("written");
-        let file = read_names(&dir.path().join("file"), |_| true);
+        let file = read_names(&dir.path().join("file"), 9, |_| true);
         assert_eq!(file, Err(Failure::Gone(dir.path().to_path_buf())));
     }
 
     /// One that nobody waits for any more is given up.
-    // Mutation check: ask only at the end.
+    // Mutation checks: ask only at the end, or only with those that are not hidden.
     #[test]
     fn reading_ends_when_it_is_no_longer_wanted() {
         let dir = tempfile::tempdir().expect("a directory");
         for at in 0..5 {
-            std::fs::write(dir.path().join(at.to_string()), "").expect("written");
+            std::fs::write(dir.path().join(format!(".{at}")), "").expect("written");
         }
         let mut told = Vec::new();
-        let read = read_names(dir.path(), |count| {
+        let read = read_names(dir.path(), 9, |count| {
             told.push(count);
             false
         });
-        assert_eq!((read, told), (Ok(None), vec![1]));
-        let mut all = read_names(dir.path(), |_| true)
-            .expect("read")
-            .expect("wanted");
-        assert_eq!(all.len(), 5);
+        assert_eq!((read, told), (Ok(None), vec![0]));
+        std::fs::write(dir.path().join("a"), "").expect("written");
+        let mut all = vec![entry("a", What::File, 0, 0)];
         assert_eq!(read_facts(dir.path(), &mut all, Part::Near, || false), None);
     }
 
@@ -526,5 +549,22 @@ pub(crate) mod tests {
                 (What::File, None)
             ]
         );
+    }
+
+    /// A disk can say that there is no end of them.
+    // Mutation check: count only those that are not hidden.
+    #[test]
+    fn no_more_is_read_than_there_is_room_for() {
+        let dir = tempfile::tempdir().expect("a directory");
+        for name in ["a", "b", ".c", ".d"] {
+            std::fs::write(dir.path().join(name), "").expect("written");
+        }
+        let read = |most| {
+            let names = read_names(dir.path(), most, |_| true).expect("read");
+            names.expect("wanted")
+        };
+        assert_eq!((read(4).entries.len(), read(4).is_cut), (2, false));
+        assert!(read(3).is_cut && !read(3).entries.is_empty());
+        assert_eq!((read(0).entries.len(), read(0).is_cut), (0, true));
     }
 }

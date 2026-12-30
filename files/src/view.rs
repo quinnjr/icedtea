@@ -100,7 +100,7 @@ fn lines(text: &str, most: i32) -> View<Msg> {
 #[must_use]
 pub fn view(state: &State) -> View<Msg> {
     let mut middle = Vec::new();
-    middle.extend(state.notice().map(|notice| text(notice).id("notice")));
+    middle.extend(state.notice().map(|notice| text(&notice).id("notice")));
     middle.push(items_of(state));
     middle.push(status(state));
     let mut parts = vec![
