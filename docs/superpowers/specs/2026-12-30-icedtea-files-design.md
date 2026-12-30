@@ -575,12 +575,16 @@ a Mac are tried by hand.
     again. Nothing is started once the session ends.
 - **A file that could run is not run.** Scripts and programs open as text or say that nothing opens
   them. A `.desktop` file outside the program folders is shown as text, under its real name.
+- **The question can be answered with yes after one second.** It comes up where the items were, and
+  a third click must not answer it. Each click on it that comes too early begins that time anew.
+  "Cancel" has the keyboard, and works at once.
 - **A default program can itself run the file.** For these it asks first, and names the program:
   `.exe`, `.msi`, `.bat`, `.com`, `.lnk` (Wine), `.jar` (Java), AppImages, `.flatpakref`, `.run`, and
   programs and scripts whose default program is not an editor. The kind is taken from the content
   and that table, which is one place in the code, and of a link it is that of what it leads to. No
   table has every ending, so it also asks whenever the program is Wine, Java, a shell, another
-  interpreter, or one that installs packages. The compositor cannot know whether the user was asked:
+  interpreter, a terminal, one that installs packages, or one that hands the file on
+  (`xdg-open`). A link is named with what it leads to. The compositor cannot know whether the user was asked:
   that is for whoever calls it. **The executable bit alone never asks**: drives with
   NTFS and exFAT can show it on every file, and who is asked for each photo learns to click it away.
 - "Open a terminal here" uses the chosen terminal. "Set as wallpaper" writes what Settings writes.
