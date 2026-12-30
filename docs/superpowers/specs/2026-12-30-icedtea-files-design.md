@@ -537,22 +537,43 @@ a Mac are tried by hand.
 - Enter or a double click opens. The registry has the programs per type (`registry-schema`), with
   the user's default first. "Open with" lists them. "Another program…" shows all, with "Always use
   this one", which writes the same default as Settings. More than ten files at once ask first.
+- **Which program is the default**, for the nearest type of the file that has one: what the registry
+  has, then `[Default Applications]` of the `mimeapps.list` files, then what these add, and then what
+  is installed and claims the type. The files count in the usual order: `icedtea-mimeapps.list`
+  before `mimeapps.list` in each folder, those of the user first, then `/etc/xdg`, then beside the
+  programs. What the registry or a file takes away does not come back from what counts less.
 - **The compositor gets `OpenWith(id, addresses)`.** Today `SpawnApp` takes an id only, and no
   argument crosses the bus. This widens that rule, so it has its own limits:
   - Only from the user's own programs, as `SpawnApp`.
   - At most 100 addresses and 64 KiB in all. More is refused, not cut short.
   - Only absolute `file://` addresses without a host, or those of GVfs schemes on a list. No control
     characters.
-  - The compositor finds the entry itself. An entry without `%f`, `%F`, `%u` or `%U` is refused.
-  - Each address is one argument, put in place after the line was split, and no shell reads it. As
-    each starts with `/` or a scheme, none can pass for an option.
-  - An entry with `%f` or `%u` is started once for each file.
+  - No password in an address, as every user can read what a program is started with. No `.` or
+    `..`, no zero and no `/` that is written with a percent sign. The address is written anew from
+    what was read of it.
+  - It goes by the text alone. The compositor never looks at a file: a dead mount would stop the
+    desktop. A program that wants paths does not get a file that has none.
+  - The compositor finds the entry itself. The line is split first, and the files are put into its
+    words after that, so nothing in a name is read as a quote, a code or another word.
+  - An entry is refused if it has no place for files, or more than one, or if that is in quotes, is
+    the program itself, comes right after `-c` or `-e`, or, for `%F` and `%U`, is not a word of its
+    own. `sh -c '… "$1"' _ %f` is safe, and is not refused.
+  - An entry with `%f` or `%u` is started once for each file, at most ten times for one call. Files
+    makes more calls for more.
+  - It is started in the home folder, never in that of the file: some programs run what lies there.
+  - All is checked before the first start. The answer says what happened, and how many were started:
+    started, no such program, takes no files, refused, could not start, too late.
+  - A call is good for five seconds, as one to log out is for its time. A desktop that hangs does not
+    open the file later, when the user has clicked again.
 - **A file that could run is not run.** Scripts and programs open as text or say that nothing opens
   them. A `.desktop` file outside the program folders is shown as text, under its real name.
 - **A default program can itself run the file.** For these it asks first, and names the program:
   `.exe`, `.msi`, `.bat`, `.com`, `.lnk` (Wine), `.jar` (Java), AppImages, `.flatpakref`, `.run`, and
   programs and scripts whose default program is not an editor. The kind is taken from the content
-  and that table, which is one place in the code. **The executable bit alone never asks**: drives with
+  and that table, which is one place in the code, and of a link it is that of what it leads to. No
+  table has every ending, so it also asks whenever the program is Wine, Java, a shell, another
+  interpreter, or one that installs packages. The compositor cannot know whether the user was asked:
+  that is for whoever calls it. **The executable bit alone never asks**: drives with
   NTFS and exFAT can show it on every file, and who is asked for each photo learns to click it away.
 - "Open a terminal here" uses the chosen terminal. "Set as wallpaper" writes what Settings writes.
   "Compress…" starts engrampa.
