@@ -140,7 +140,8 @@ impl Types {
     /// By the whole name, or else by the longest ending that there is a type for.
     #[must_use]
     pub fn by_name(&self, name: &OsStr) -> Option<&str> {
-        let name = name.to_str()?;
+        // Endings are ASCII nearly always, whatever is before them.
+        let name = &*name.to_string_lossy();
         let small = name.to_lowercase();
         if let Some((_, of)) = self.names.get(&small) {
             return Some(of);
@@ -427,6 +428,9 @@ pub(crate) mod tests {
         assert_eq!(of("a.txt"), Some("text/plain"));
         // A letter that is longer when it is small.
         assert_eq!(of("\u{130}.png"), Some("image/png"));
+        use std::os::unix::ffi::OsStrExt as _;
+        let latin = OsStr::from_bytes(b"caf\xe9.png");
+        assert_eq!(types.by_name(latin), Some("image/png"));
         for none in [".png", "png", "a.", "a.1", ""] {
             assert_eq!(of(none), None, "{none}");
         }
