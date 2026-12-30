@@ -347,7 +347,8 @@ fn run_ingress(mut window: Window, two_watches: bool, silent_watch: bool) {
             report("fd-quiet");
             quiet_from = None;
         }
-        if silent_watch && started.elapsed() > Duration::from_secs(1) {
+        // Not before its first frame, which may take longer than that on a busy machine.
+        if silent_watch && frames > 0 && started.elapsed() > Duration::from_secs(1) {
             report(&format!("wakes {wakes}"));
             return;
         }
