@@ -9,6 +9,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::Pixels;
+use icedtea_ui::css::value::Rgba;
 use icedtea_ui::icons::helper::{Helper, Job, Piece};
 use icedtea_ui::icons::{Palette, Picture};
 use icedtea_ui::widgets::picture::DecodedPicture;
@@ -21,6 +22,14 @@ const SECONDS: u64 = 5;
 /// How many pixels its longer side has: enough for the panel on a screen of twice the usual
 /// density.
 const SIDE: u32 = 2 * crate::view::PICTURE.0 as u32;
+
+/// Symbols have no colour of their own. This one can be seen on a dark panel and on a light one.
+const SYMBOLIC: Rgba = Rgba {
+    r: 0.5,
+    g: 0.5,
+    b: 0.5,
+    a: 1.0,
+};
 
 /// Draw what is asked for, one at a time, on a thread. If more is asked for meanwhile, only the
 /// last of it is drawn. It ends with the sender.
@@ -58,9 +67,7 @@ fn draw(helper: &Helper, path: &Path) -> Option<DecodedPicture> {
 /// `picture` without what a square has above and below a wide one, or beside a high one.
 fn whole(picture: &Picture) -> Option<DecodedPicture> {
     let side = usize::try_from(picture.side()).ok()?;
-    // It has colours of its own, and takes none.
-    let none = icedtea_ui::css::value::Rgba::TRANSPARENT;
-    let pixels = picture.coloured(&Palette::for_color(none));
+    let pixels = picture.coloured(&Palette::for_color(SYMBOLIC));
     let is_seen = |x: usize, y: usize| pixels[(y * side + x) * 4 + 3] != 0;
     let above = (0..side / 2).find(|&y| {
         let mut row = 0..side;
