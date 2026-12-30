@@ -5,7 +5,7 @@
 //! (`icons/src/helper.rs`).
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::Pixels;
@@ -28,10 +28,10 @@ pub fn spawn(
     helper: Helper,
     done: impl Fn(PathBuf, Option<DecodedPicture>) + Send + 'static,
 ) -> std::io::Result<Sender<PathBuf>> {
-    let (ask, asked) = channel();
+    let (ask, asked) = channel::<PathBuf>();
     let helper = helper.with_seconds(SECONDS);
     let work = move || {
-        while let Some(path) = last(&asked) {
+        while let Some(path) = crate::work::last(&asked) {
             let picture = draw(&helper, &path);
             done(path, picture);
         }
@@ -39,11 +39,6 @@ pub fn spawn(
     let thread = std::thread::Builder::new().name("files-picture".into());
     thread.spawn(work)?;
     Ok(ask)
-}
-
-fn last(asked: &Receiver<PathBuf>) -> Option<PathBuf> {
-    let first = asked.recv().ok()?;
-    Some(asked.try_iter().last().unwrap_or(first))
 }
 
 fn draw(helper: &Helper, path: &Path) -> Option<DecodedPicture> {

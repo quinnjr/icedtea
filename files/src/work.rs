@@ -2,6 +2,7 @@
 //! never end, and holds up no other.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,8 @@ const MOST_OF_ONE: usize = 2;
 pub struct Worker {
     tx: InboxSender<Msg>,
     runs: Runs,
+    /// Who sorts folders again, if there could be one.
+    sorts: Option<Sorts>,
 }
 
 /// A thread that reads a folder.
@@ -187,9 +190,13 @@ impl Drop for Ends {
 impl Worker {
     #[must_use]
     pub fn new(tx: InboxSender<Msg>) -> Self {
+        let sorts = sorts(tx.clone());
         Self {
             tx,
             runs: Runs::default(),
+            sorts: sorts
+                .inspect_err(|err| tracing::warn!(%err, "no thread to sort folders"))
+                .ok(),
         }
     }
 
@@ -237,7 +244,7 @@ impl Worker {
     ) {
         let mut told = Instant::now();
         let mut tell_count = |count: usize| {
-            if count % STEP == 0 || told.elapsed() >= OFTEN {
+            if count.is_multiple_of(STEP) || told.elapsed() >= OFTEN {
                 told = Instant::now();
                 let _ = self.tx.send(Msg::Counted { number, count });
             }
@@ -298,25 +305,42 @@ impl Worker {
         });
     }
 
+    /// Have `folder` in this order, instead of any that is still to be made.
     pub fn sort(&self, number: u64, folder: Arc<Folder>, sorting: Sorting) {
-        let tx = self.tx.clone();
-        let sort = move || {
-            let folder = Arc::new(folder.sorted(sorting));
-            let _ = tx.send(Msg::Sorted { number, folder });
-        };
-        if let Err(err) = std::thread::Builder::new()
-            .name("files-sort".into())
-            .spawn(sort)
-        {
-            tracing::warn!(%err, "no thread to sort a folder; it stays as it is");
+        if let Some(sorts) = &self.sorts {
+            let _ = sorts.send((number, folder, sorting));
         }
     }
+}
+
+/// Folders to be sorted, each by its number.
+type Sorts = Sender<(u64, Arc<Folder>, Sorting)>;
+
+/// Sort what is asked for, one at a time. It ends with the sender.
+fn sorts(tx: InboxSender<Msg>) -> std::io::Result<Sorts> {
+    let (ask, asked) = channel();
+    let work = move || {
+        while let Some((number, folder, sorting)) = last(&asked) {
+            let folder: Arc<Folder> = folder;
+            let folder = Arc::new(folder.sorted(sorting));
+            let _ = tx.send(Msg::Sorted { number, folder });
+        }
+    };
+    let thread = std::thread::Builder::new().name("files-sort".into());
+    thread.spawn(work)?;
+    Ok(ask)
+}
+
+/// Wait for something to do. If more is asked for meanwhile, only the last of it is done.
+pub(crate) fn last<T>(asked: &Receiver<T>) -> Option<T> {
+    let first = asked.recv().ok()?;
+    Some(asked.try_iter().last().unwrap_or(first))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::listing::By;
+    use crate::listing::{By, What};
     use icedtea_ui::view::Inbox;
 
     /// One place that does not answer takes one thread, and no other place is refused for it.
@@ -431,5 +455,30 @@ mod tests {
                 "{by:?}"
             );
         }
+    }
+
+    /// Of many orders in a row only the last one is made, after the one in hand.
+    // Mutation check: make each of them.
+    #[test]
+    fn only_the_last_order_is_made() {
+        let (inbox, tx) = Inbox::new().expect("an inbox");
+        let worker = Worker::new(tx);
+        let entry = |at: u64| crate::listing::tests::entry(&at.to_string(), What::File, at, 0);
+        let folder = Arc::new(Folder::new(
+            (0..50_000).map(entry).collect(),
+            Sorting::default(),
+        ));
+        for number in 1..=30 {
+            worker.sort(number, Arc::clone(&folder), Sorting::by(By::Size));
+        }
+        let (mut made, start) = (Vec::new(), Instant::now());
+        while made.last() != Some(&30) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{made:?}");
+            match inbox.try_recv() {
+                Some(Msg::Sorted { number, .. }) => made.push(number),
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert!(made.len() < 30, "{made:?}");
     }
 }
