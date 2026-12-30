@@ -19,6 +19,7 @@
 //! Only the `[Desktop Entry]` group is read, and of a key that is there twice
 //! the first. An entry without a `Type` is taken for an application.
 
+pub mod exec;
 pub mod user_dirs;
 
 use std::collections::HashMap;
@@ -540,6 +541,20 @@ impl DesktopEntry {
             return false;
         }
         true
+    }
+
+    /// How its `Exec` takes files, if it does.
+    #[must_use]
+    pub fn takes(&self) -> Option<exec::Takes> {
+        exec::Exec::parse(&self.exec)?.takes()
+    }
+
+    /// Whether the compositor opens files with this one: it is installed, for this desktop, and its
+    /// `Exec` has a place for them. The menu may well leave it out.
+    #[must_use]
+    pub fn opens_files(&self) -> bool {
+        let is_ours = self.application && !self.hidden && self.is_complete();
+        is_ours && self.is_for(SHOW_IN_ENV) && self.takes().is_some() && self.launchable()
     }
 
     /// Whether the compositor launches this entry, given that it is

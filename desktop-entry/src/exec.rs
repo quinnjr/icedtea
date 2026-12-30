@@ -1,0 +1,288 @@
+//! An `Exec` line with files in it.
+//!
+//! It is split first, and what is opened is put into its words after that: nothing in a file's name
+//! is ever read as a quote, a code or another word. No shell has a part in it.
+
+use std::ffi::{OsStr, OsString};
+
+/// What may come after a `%`. All but those for files are of no use any more, or say what the
+/// entry is called.
+const CODES: &[char] = &[
+    'f', 'F', 'u', 'U', 'd', 'D', 'n', 'N', 'i', 'c', 'k', 'v', 'm',
+];
+
+/// An `Exec` line by its words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exec(Vec<Word>);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Word(Vec<Part>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Text(String),
+    Code { code: char, is_quoted: bool },
+}
+
+/// How many files a program takes at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    /// It is started for each.
+    One,
+    Many,
+}
+
+/// Something to open.
+#[derive(Clone, Copy, Debug)]
+pub struct Opened<'a> {
+    pub address: &'a str,
+    /// Of a file on this computer.
+    pub path: Option<&'a OsStr>,
+}
+
+impl Word {
+    fn push(&mut self, c: char) {
+        match self.0.last_mut() {
+            Some(Part::Text(text)) => text.push(c),
+            _ => self.0.push(Part::Text(c.to_string())),
+        }
+    }
+
+    /// The code for files in it, and whether that is in quotes.
+    fn files(&self) -> impl Iterator<Item = (char, bool)> {
+        self.0.iter().filter_map(|part| match part {
+            Part::Code { code, is_quoted } if matches!(code, 'f' | 'F' | 'u' | 'U') => {
+                Some((*code, *is_quoted))
+            }
+            _ => None,
+        })
+    }
+
+    fn text(&self) -> String {
+        let texts = self.0.iter().filter_map(|part| match part {
+            Part::Text(text) => Some(&**text),
+            Part::Code { .. } => None,
+        });
+        texts.collect()
+    }
+
+    /// Whether there was nothing in it but codes that stand for nothing.
+    fn is_nothing(&self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|part| matches!(part, Part::Code { .. }))
+    }
+}
+
+impl Exec {
+    /// Split `line`, as one that opens nothing is (`parse_spawn_argv` of the registry's schema).
+    /// `None` if there is no program in it.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut words = Vec::new();
+        let mut word = None::<Word>;
+        let mut quote = None;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                _ if quote == Some(c) => quote = None,
+                '\'' | '"' if quote.is_none() => {
+                    quote = Some(c);
+                    word.get_or_insert_default();
+                }
+                '\\' if quote != Some('\'') => {
+                    if let Some(next) = chars.next() {
+                        word.get_or_insert_default().push(next);
+                    } else if quote.is_some() {
+                        word.get_or_insert_default().push(c);
+                    }
+                }
+                '%' if chars.next_if_eq(&'%').is_some() => {
+                    word.get_or_insert_default().push('%');
+                }
+                '%' => {
+                    let word = word.get_or_insert_default();
+                    match chars.next_if(|code| CODES.contains(code)) {
+                        Some(code) => word.0.push(Part::Code {
+                            code,
+                            is_quoted: quote.is_some(),
+                        }),
+                        None => word.push('%'),
+                    }
+                }
+                c if c.is_whitespace() && quote.is_none() => words.extend(word.take()),
+                c => word.get_or_insert_default().push(c),
+            }
+        }
+        words.extend(word);
+        words.retain(|word| !word.is_nothing() || word.files().next().is_some());
+        let program = words.first()?.text();
+        (!program.is_empty()).then_some(Self(words))
+    }
+
+    /// How it takes files. `None` if it takes none, or in a place where a name could be read as
+    /// something else: in quotes, which the specification leaves open, as the program, or as what
+    /// an interpreter runs, after `-c` or `-e`. `sh -c '… "$1"' sh %f` has the name in its own
+    /// word, which is safe.
+    #[must_use]
+    pub fn takes(&self) -> Option<Takes> {
+        let mut found = None;
+        let mut before = String::new();
+        for (at, word) in self.0.iter().enumerate() {
+            let text = word.text();
+            for (code, is_quoted) in word.files() {
+                let is_script = |text: &str| matches!(text, "-c" | "-e");
+                let is_alone = word.0.len() == 1;
+                let is_all = matches!(code, 'F' | 'U');
+                if at == 0
+                    || is_quoted
+                    || found.is_some()
+                    || is_script(&before)
+                    || is_script(&text)
+                    || (is_all && !is_alone)
+                {
+                    return None;
+                }
+                found = Some(if is_all { Takes::Many } else { Takes::One });
+            }
+            before = text;
+        }
+        found
+    }
+
+    /// The command lines that open `files`: one, or one for each. `None` if it does not
+    /// [take](Self::takes) files, or if one that it wants a path of has none.
+    #[must_use]
+    pub fn lines(&self, files: &[Opened<'_>]) -> Option<Vec<Vec<OsString>>> {
+        match self.takes()? {
+            Takes::Many => Some(vec![self.line(files)?]),
+            Takes::One => files.chunks(1).map(|file| self.line(file)).collect(),
+        }
+    }
+
+    fn line(&self, files: &[Opened<'_>]) -> Option<Vec<OsString>> {
+        let value = |file: &Opened<'_>, code| match code {
+            'f' | 'F' => file.path.map(OsStr::to_owned),
+            _ => Some(OsString::from(file.address)),
+        };
+        let mut line = Vec::new();
+        for word in &self.0 {
+            if let [Part::Code { code, .. }] = &*word.0 {
+                for file in files {
+                    line.push(value(file, *code)?);
+                }
+                continue;
+            }
+            let mut out = OsString::new();
+            for part in &word.0 {
+                match part {
+                    Part::Text(text) => out.push(text),
+                    Part::Code {
+                        code: code @ ('f' | 'u'),
+                        ..
+                    } => {
+                        out.push(value(files.first()?, *code)?);
+                    }
+                    Part::Code { .. } => {}
+                }
+            }
+            line.push(out);
+        }
+        Some(line)
+    }
+
+    /// The words without what stands for something else, the program first.
+    pub fn words(&self) -> impl Iterator<Item = String> {
+        self.0.iter().map(Word::text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    const ODD: &str = "/a \"b';$HOME %f";
+
+    fn lines(exec: &str, count: usize) -> Option<Vec<Vec<String>>> {
+        let odd = Opened {
+            address: "file:///a%20b",
+            path: Some(OsStr::new(ODD)),
+        };
+        let lines = Exec::parse(exec)?.lines(&vec![odd; count])?;
+        let text = |word: OsString| word.into_string().expect("text");
+        let lines = lines.into_iter();
+        Some(
+            lines
+                .map(|line| line.into_iter().map(text).collect())
+                .collect(),
+        )
+    }
+
+    // Mutation checks: put the name in before the line is split; start one that takes one file
+    // once for all; drop a word that is empty in quotes.
+    #[test]
+    fn each_file_is_a_word_of_its_own() {
+        let one = |words: &[&str]| Some(vec![words.iter().map(|it| (*it).to_owned()).collect()]);
+        assert_eq!(
+            lines("view --new %F --end", 2),
+            one(&["view", "--new", ODD, ODD, "--end"])
+        );
+        assert_eq!(lines("view %U", 1), one(&["view", "file:///a%20b"]));
+        assert_eq!(lines("view %f", 3).map(|all| all.len()), Some(3));
+        assert_eq!(
+            lines("view --file=%u %i 100%% %x \"\" '%c' \"a b\"", 1),
+            one(&["view", "--file=file:///a%20b", "100%", "%x", "", "a b"])
+        );
+        assert_eq!(
+            lines("sh -c 'view \"$1\"' _ %f", 1),
+            one(&["sh", "-c", "view \"$1\"", "_", ODD])
+        );
+        assert_eq!(
+            lines("flatpak run --file-forwarding org.x.App @@u %U @@", 1).map(|all| all[0].len()),
+            Some(7)
+        );
+        let path = OsStr::from_bytes(b"/caf\xe9");
+        let file = Opened {
+            address: "file:///caf%E9",
+            path: Some(path),
+        };
+        let line = Exec::parse("view %f").and_then(|exec| exec.lines(&[file]));
+        assert_eq!(line, Some(vec![vec!["view".into(), path.to_owned()]]));
+        let far = Opened {
+            address: "smb://nas/a",
+            path: None,
+        };
+        let of = |exec| Exec::parse(exec).and_then(|exec| exec.lines(&[far]));
+        assert_eq!(of("view %f"), None);
+        assert_eq!(of("view %F"), None);
+        assert!(of("view %u").is_some());
+    }
+
+    // Mutation checks: leave out each of the conditions.
+    #[test]
+    fn a_name_is_never_where_it_could_be_a_script() {
+        for refused in [
+            "view",
+            "view %%f",
+            "view %i %c",
+            "%f",
+            "%f %f",
+            "view %f %f",
+            "view %f %U",
+            "view \"%f\"",
+            "view '%F'",
+            "view --files=%F",
+            "view %U%i",
+            "sh -c 'view %f'",
+            "sh -c \"view '%u'\"",
+            "bash -c %f",
+            "env sh -c %f",
+            "perl -e %u",
+            "python3 -c%f",
+            "flatpak run --command=sh org.x.App -c %f",
+            "",
+            "\"\" %f",
+        ] {
+            assert_eq!(lines(refused, 1), None, "{refused}");
+        }
+    }
+}
