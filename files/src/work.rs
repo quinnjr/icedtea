@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use icedtea_ui::icons::heap;
 use icedtea_ui::view::InboxSender;
 use jiff::Zoned;
 
@@ -222,6 +223,9 @@ impl Worker {
             while let Some(round) = worker.runs.next(id) {
                 worker.read(id, &round, &path, sorting, known.as_deref());
             }
+            // Of what it had the program keeps a part, and of the folder before nothing.
+            drop((path, known));
+            heap::closed();
         };
         if let Err(err) = std::thread::Builder::new()
             .name("files-list".into())
@@ -324,6 +328,7 @@ fn sorts(tx: InboxSender<Msg>) -> std::io::Result<Sorts> {
             let folder: Arc<Folder> = folder;
             let folder = Arc::new(folder.sorted(sorting));
             let _ = tx.send(Msg::Sorted { number, folder });
+            heap::closed();
         }
     };
     let thread = std::thread::Builder::new().name("files-sort".into());

@@ -14,6 +14,7 @@ use icedtea_files::places::{home_and_config, of_user};
 use icedtea_files::single::{self, Door, Event, Start, folders_from_args};
 use icedtea_files::style::Look;
 use icedtea_registry_schema::loading::{in_background, until_it_works};
+use icedtea_ui::icons::heap;
 use icedtea_ui::view::{Inbox, InboxSender};
 
 /// How long the first window waits to know what it is to look like.
@@ -54,8 +55,10 @@ impl Shared {
 
 fn main() {
     icedtea_ui::icons::helper::enter();
-    // Pictures are decoded elsewhere, but come as large as they are drawn.
-    let gives_back = icedtea_ui::icons::heap::give_large_back();
+    // Pictures are decoded elsewhere, but come as large as they are drawn. What it takes to sort a
+    // large folder is in many small pieces.
+    let gives_back = heap::give_large_back();
+    let failed = heap::keep_small();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -64,6 +67,9 @@ fn main() {
         .init();
     if !gives_back {
         tracing::warn!("the C library keeps the large pieces of memory that are freed");
+    }
+    for failed in failed {
+        tracing::warn!("this process keeps more memory than it uses: {failed}");
     }
 
     let (home, config) = home_and_config();
