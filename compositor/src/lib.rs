@@ -14,6 +14,7 @@ pub mod icons;
 pub mod ime_overlay;
 pub mod input;
 pub mod input_method;
+pub mod launch;
 pub mod layout;
 pub mod lock;
 pub mod open;

@@ -569,6 +569,10 @@ a Mac are tried by hand.
     started, no such program, takes no files, refused, could not start, too late.
   - A call is good for five seconds, as one to log out is for its time. A desktop that hangs does not
     open the file later, when the user has clicked again.
+  - Every launch, also of `SpawnApp` and of a key, has a thread of its own: the program or its entry
+    may be on a disk that does not answer, and neither the windows nor other launches wait for that.
+    The time is looked at before each start and after it. A program that starts too late is ended
+    again. Nothing is started once the session ends.
 - **A file that could run is not run.** Scripts and programs open as text or say that nothing opens
   them. A `.desktop` file outside the program folders is shown as text, under its real name.
 - **A default program can itself run the file.** For these it asks first, and names the program:

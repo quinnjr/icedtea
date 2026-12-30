@@ -144,17 +144,20 @@ pub fn start(
                     rest = later;
                     continue;
                 }
-                Some((OpenOutcome::Failed, started)) => {
+                Some((outcome @ (OpenOutcome::Failed | OpenOutcome::Late), started)) => {
                     if program.takes == Takes::One {
                         opened += started as usize;
                     }
-                    format!("{name} could not be started.")
+                    match outcome {
+                        OpenOutcome::Late => format!("{name} did not start in time."),
+                        _ => format!("{name} could not be started."),
+                    }
                 }
                 Some((OpenOutcome::NoProgram, _)) => format!("{name} is not there any more."),
                 Some((OpenOutcome::TakesNoFiles | OpenOutcome::Refused, _)) => {
                     format!("{name} cannot open this.")
                 }
-                Some((OpenOutcome::Late, _)) | None => "The desktop does not answer.".to_owned(),
+                None => "The desktop does not answer.".to_owned(),
             };
             return Err(match opened {
                 0 => format!("{why} Nothing was opened."),
@@ -168,7 +171,7 @@ pub fn start(
 /// Ask the compositor.
 fn send(program: &str, addresses: &[String]) -> Option<(OpenOutcome, u32)> {
     let until = Expiry::after(OPEN_WITH_LASTS);
-    // Longer than the call is good for: what has no answer by then is not opened later either.
+    // Longer than the call is good for: the compositor says itself that it was too late.
     let patience = icedtea_registry::bus::PATIENCE;
     let answer =
         icedtea_registry::bus::connect_shared(zbus::connection::Builder::session(), patience)
@@ -402,6 +405,11 @@ mod tests {
         assert!(
             failed.contains("Viewer") && failed.contains("13 of 25"),
             "{failed}"
+        );
+        let late = fails_at(2, Some((OpenOutcome::Late, 1)));
+        assert!(
+            late.contains("in time") && late.contains("11 of 25"),
+            "{late}"
         );
         for answer in [
             None,

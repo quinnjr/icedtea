@@ -56,6 +56,7 @@
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select_biased};
@@ -126,6 +127,8 @@ pub enum DbCommand {
     /// Round-trip shape follows `GetState` above.
     SpawnApp {
         app_id: String,
+        /// It is not launched later than this.
+        until: Expiry,
         reply: Sender<bool>,
     },
     /// Open `addresses` with the program of this id, if it is not too late by then. What
@@ -137,13 +140,16 @@ pub enum DbCommand {
         app_id: String,
         addresses: Vec<String>,
         until: Expiry,
-        /// How it ended, and how many programs were started.
-        reply: Sender<(OpenOutcome, u32)>,
+        /// How many programs were started so far.
+        started: Arc<AtomicU32>,
+        /// How it ended.
+        reply: Sender<OpenOutcome>,
     },
     /// Launch the settings app like [`DbCommand::SpawnApp`] does, on the page of this name, or on
     /// none in particular for an empty one. `false` for a name that no page has.
     OpenSettings {
         page: String,
+        until: Expiry,
         reply: Sender<bool>,
     },
     /// Test-only: synthesize a touch-down at `(x, y)` for touch point `id`
@@ -530,6 +536,9 @@ pub struct CompositorInterface {
     locker_socket: Arc<std::sync::Mutex<Option<crate::lock::ContextSocket>>>,
 }
 
+/// How long a launch may take. The menu waits a little longer for the answer.
+const LAUNCH_LASTS: Duration = Duration::from_secs(4);
+
 impl CompositorInterface {
     fn send(&self, cmd: DbCommand) {
         let _ = self.cmd_tx.send(cmd);
@@ -545,28 +554,45 @@ impl CompositorInterface {
             .map_err(|_| zbus::fdo::Error::Failed("the compositor does not answer".into()))
     }
 
-    /// Have the loop end the session, if it gets to that in time.
+    /// Ask for files to be opened. What this returns waits for the answer.
     fn open_until(
         &self,
         app_id: String,
         addresses: Vec<String>,
         until: Expiry,
-    ) -> zbus::fdo::Result<(u8, u32)> {
+    ) -> impl FnOnce() -> (u8, u32) + Send + 'static {
+        let started = Arc::new(AtomicU32::new(0));
         let (reply, answer) = crossbeam_channel::bounded(1);
         self.send(DbCommand::OpenWith {
             app_id,
             addresses,
             until,
+            started: Arc::clone(&started),
             reply,
         });
-        // The loop may just have taken it at the last moment.
-        let left = until.left().unwrap_or_default() + Duration::from_secs(1);
-        let (outcome, started) = answer
-            .recv_timeout(left)
-            .map_err(|_| zbus::fdo::Error::TimedOut("the compositor did not get to it".into()))?;
-        Ok((outcome as u8, started))
+        move || {
+            // One may be starting at the last moment. After that none is, or it is ended again.
+            let left = until.left().unwrap_or_default() + Duration::from_secs(1);
+            let outcome = answer.recv_timeout(left).unwrap_or(OpenOutcome::Late);
+            (outcome as u8, started.load(Ordering::Relaxed))
+        }
     }
 
+    /// Ask for a program to be launched. What this returns waits for whether it was.
+    fn launch_until(
+        &self,
+        command: impl FnOnce(Expiry, Sender<bool>) -> DbCommand,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        self.send(command(Expiry::after(LAUNCH_LASTS), reply));
+        // As above.
+        move || {
+            let left = LAUNCH_LASTS + Duration::from_secs(1);
+            answer.recv_timeout(left).unwrap_or(false)
+        }
+    }
+
+    /// Have the loop end the session, if it gets to that in time.
     fn quit_until(&self, until: Expiry) -> zbus::fdo::Result<()> {
         let (reply, ends) = crossbeam_channel::bounded(1);
         self.send(DbCommand::Quit(until, reply));
@@ -839,30 +865,26 @@ impl CompositorInterface {
         }
         self.quit_until(until)
     }
-    /// Launch one allowlisted app by id. Synchronous round-trip like
-    /// `get_state`: the main loop answers the moment it drains the
-    /// `SpawnApp` command (see `State::handle_command`), so this blocks the
-    /// zbus dispatch for this connection only as long as one loop iteration
-    /// plus the `spawn` itself takes. A dropped reply (loop gone) reads as
-    /// `false`; a loop that stays wedged past the 5s round-trip budget also
-    /// reads as `false` (timeout-means-false, never a panic, never a hang);
-    /// anything subtler still blocks only to that budget.
-    fn spawn_app(&self, app_id: String, #[zbus(header)] header: zbus::message::Header<'_>) -> bool {
+    /// Launch one allowlisted app by id, on a thread of the loop's (see `crate::launch`). `false`
+    /// if that takes too long: the program is not there then, or not for long.
+    async fn spawn_app(
+        &self,
+        app_id: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> bool {
         if !caller_is_self(&header) {
             return false;
         }
-        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        self.send(DbCommand::SpawnApp {
+        let answer = self.launch_until(|until, reply| DbCommand::SpawnApp {
             app_id,
-            reply: reply_tx,
+            until,
+            reply,
         });
-        reply_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or(false)
+        icedtea_bus::aside(answer).await.unwrap_or(false)
     }
     /// Open files with the program of this id: an [`OpenOutcome`], and how many programs were
     /// started. One that the loop does not get to in time is not carried out later.
-    fn open_with(
+    async fn open_with(
         &self,
         app_id: String,
         addresses: Vec<String>,
@@ -872,11 +894,13 @@ impl CompositorInterface {
         if !caller_is_self(&header) {
             return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
         }
-        self.open_until(app_id, addresses, until)
+        let answer = self.open_until(app_id, addresses, until);
+        let no_thread = || zbus::fdo::Error::LimitsExceeded("no thread to wait for it".into());
+        icedtea_bus::aside(answer).await.ok_or_else(no_thread)
     }
     /// Launch the settings app on one of its pages, see [`Self::spawn_app`]. A window of it that
     /// is there already goes to that page and comes to the front.
-    fn open_settings(
+    async fn open_settings(
         &self,
         page: String,
         #[zbus(header)] header: zbus::message::Header<'_>,
@@ -884,9 +908,9 @@ impl CompositorInterface {
         if !caller_is_self(&header) {
             return false;
         }
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        self.send(DbCommand::OpenSettings { page, reply });
-        answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+        let answer =
+            self.launch_until(|until, reply| DbCommand::OpenSettings { page, until, reply });
+        icedtea_bus::aside(answer).await.unwrap_or(false)
     }
     /// The shell has done what the `StartMenuRequested`, `TrayRequested` or `StartMenuDismissed` of
     /// this number asked for: that is on screen now, or it is closed. Whatever was typed since goes
@@ -1392,11 +1416,8 @@ pub(crate) mod tests {
             locker_socket: Default::default(),
         };
         let until = Expiry::after(Duration::from_millis(50));
-        let late = iface.open_until("view".into(), vec!["file:///a".into()], until);
-        assert!(
-            matches!(late, Err(zbus::fdo::Error::TimedOut(_))),
-            "{late:?}"
-        );
+        let late = iface.open_until("view".into(), vec!["file:///a".into()], until)();
+        assert_eq!(late, (OpenOutcome::Late as u8, 0));
         let command = commands.try_recv();
         assert!(matches!(command, Ok(DbCommand::OpenWith { until, .. }) if until.left().is_none()));
     }

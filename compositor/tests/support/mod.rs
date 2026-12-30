@@ -13,7 +13,8 @@
 )]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use icedtea_compositor::dbus::DbCommand;
@@ -62,6 +63,7 @@ pub fn spawn_app(state: &mut State, app_id: &str) -> bool {
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     state.handle_command(DbCommand::SpawnApp {
         app_id: app_id.to_string(),
+        until: Expiry::after(Duration::from_secs(10)),
         reply: reply_tx,
     });
     reply_rx
@@ -76,23 +78,30 @@ pub fn open_with(
     addresses: &[&str],
     until: Expiry,
 ) -> (OpenOutcome, u32) {
+    let started = Arc::new(AtomicU32::new(0));
     let (reply, answer) = crossbeam_channel::bounded(1);
     state.handle_command(DbCommand::OpenWith {
         app_id: app_id.to_string(),
         addresses: addresses.iter().map(|it| (*it).to_string()).collect(),
         until,
+        started: Arc::clone(&started),
         reply,
     });
-    answer
+    let outcome = answer
         .recv_timeout(Duration::from_secs(10))
-        .expect("OpenWith replies")
+        .expect("OpenWith replies");
+    (outcome, started.load(Ordering::SeqCst))
 }
 
 /// The same with `OpenSettings`.
 pub fn open_settings(state: &mut State, page: &str) -> bool {
     let (reply, answer) = crossbeam_channel::bounded(1);
     let page = page.to_string();
-    state.handle_command(DbCommand::OpenSettings { page, reply });
+    state.handle_command(DbCommand::OpenSettings {
+        page,
+        until: Expiry::after(Duration::from_secs(10)),
+        reply,
+    });
     answer
         .recv_timeout(Duration::from_secs(10))
         .expect("OpenSettings replies")
