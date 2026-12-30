@@ -12,13 +12,15 @@
 //! that never binds a toplevel.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::PoisonError;
 
 use std::time::Instant;
 
 use icedtea_contract::{
-    AltTabState, Event, Rectangle, SETTINGS_APP_ID, SETTINGS_PAGES, SeqEvent, WindowId,
+    AltTabState, Event, Expiry, OPEN_WITH_MOST_STARTS, OpenOutcome, Rectangle, SETTINGS_APP_ID,
+    SETTINGS_PAGES, SeqEvent, WindowId,
 };
 use icedtea_icons::entry;
 use icedtea_registry::Registry;
@@ -1733,13 +1735,22 @@ fn x_resources(scale: i32, themes: &icedtea_registry_schema::Themes) -> String {
 /// It has the pointer that is chosen in `themes`: the variables go before all else that a program
 /// may go by. `scale` is that of [`State::primary_output_scale`].
 fn spawn_reaped(
-    program: &str,
-    args: &[String],
+    program: impl AsRef<OsStr>,
+    args: &[impl AsRef<OsStr>],
     themes: &icedtea_registry_schema::Themes,
     scale: i32,
 ) -> std::io::Result<()> {
     let mut command = std::process::Command::new(program);
     command.args(args);
+    run_reaped(command, themes, scale)
+}
+
+/// [`spawn_reaped`], for a `command` that has more to it.
+fn run_reaped(
+    mut command: std::process::Command,
+    themes: &icedtea_registry_schema::Themes,
+    scale: i32,
+) -> std::io::Result<()> {
     if let Some(cursor) = chosen_cursor(themes) {
         command.env("XCURSOR_THEME", cursor);
     }
@@ -1762,7 +1773,8 @@ fn spawn_reaped(
             let _ = child.wait();
         });
     if let Err(err) = reaper {
-        tracing::warn!(%err, program, "nobody waits for its end");
+        let program = command.get_program().display();
+        tracing::warn!(%err, %program, "nobody waits for its end");
     }
     Ok(())
 }
@@ -7311,6 +7323,77 @@ impl State {
         }
     }
 
+    /// Have the program of this id open `addresses`: how that ended, and how many were started.
+    /// All that can be known before is checked before the first is.
+    ///
+    /// The log has the program, and not what is opened with it.
+    fn open_with(&self, app_id: &str, addresses: &[String], until: Expiry) -> (OpenOutcome, u32) {
+        let not = |outcome: OpenOutcome, why: &str| {
+            tracing::warn!(%app_id, why, "OpenWith: starting nothing");
+            (outcome, 0)
+        };
+        let addresses = match crate::open::checked(addresses) {
+            Ok(addresses) => addresses,
+            Err(why) => return not(OpenOutcome::Refused, why),
+        };
+        let entry = entry::is_plain_id(app_id).then(|| entry::find(app_id, &self.app_dirs));
+        let Some((_, entry)) = entry.flatten() else {
+            return not(OpenOutcome::NoProgram, "there is no such program");
+        };
+        if entry.takes().is_none() {
+            return not(
+                OpenOutcome::TakesNoFiles,
+                "it takes no files, or not safely",
+            );
+        }
+        if !entry.opens_files() {
+            return not(
+                OpenOutcome::NoProgram,
+                "it is not installed, or not for this desktop",
+            );
+        }
+        let files: Vec<_> = addresses.iter().map(crate::open::Address::opened).collect();
+        let exec = entry::exec::Exec::parse(&entry.exec);
+        let Some(mut lines) = exec.and_then(|exec| exec.lines(&files)) else {
+            return not(
+                OpenOutcome::TakesNoFiles,
+                "it wants paths, and one has none",
+            );
+        };
+        if lines.len() > OPEN_WITH_MOST_STARTS {
+            return not(OpenOutcome::Refused, "it would be started too often");
+        }
+        if entry.terminal {
+            let Some((terminal, words)) = terminal_argv(&self.config.behavior.terminal) else {
+                return not(OpenOutcome::Failed, "there is no terminal for it");
+            };
+            let before = || std::iter::once(&terminal).chain(&words).map(OsString::from);
+            for line in &mut lines {
+                line.splice(0..0, before());
+            }
+        }
+        if until.left().is_none() {
+            return not(OpenOutcome::Late, "it was asked for too long ago");
+        }
+        // Not where the files are: some programs run what lies in the folder they are started in.
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = home.filter(|home| home.is_absolute());
+        let home = home.unwrap_or_else(|| PathBuf::from("/"));
+        let scale = self.primary_output_scale();
+        let mut started = 0;
+        for line in lines {
+            let mut words = line.into_iter();
+            let mut command = std::process::Command::new(words.next().unwrap_or_default());
+            command.args(words).current_dir(&home);
+            if let Err(err) = run_reaped(command, &self.config.themes, scale) {
+                tracing::warn!(%app_id, %err, started, "OpenWith: it does not start");
+                return (OpenOutcome::Failed, started);
+            }
+            started += 1;
+        }
+        (OpenOutcome::Started, started)
+    }
+
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
         use crate::dbus::DbCommand;
         // A window that is hidden is closed for all others. This one was named before that was
@@ -7422,6 +7505,15 @@ impl State {
                 // config keybinding. An unknown id or an unparseable `Exec`
                 // replies `false` having spawned nothing.
                 let _ = reply.send(self.spawn_app(&app_id, &[]));
+                return Some(());
+            }
+            DbCommand::OpenWith {
+                app_id,
+                addresses,
+                until,
+                reply,
+            } => {
+                let _ = reply.send(self.open_with(&app_id, &addresses, until));
                 return Some(());
             }
             DbCommand::OpenSettings { page, reply } => {

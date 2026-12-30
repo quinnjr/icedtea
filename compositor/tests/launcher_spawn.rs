@@ -22,9 +22,11 @@
 mod support;
 
 use icedtea_compositor::state::State;
+use icedtea_contract::{Expiry, OPEN_WITH_LASTS, OPEN_WITH_MOST_STARTS, OpenOutcome};
 use icedtea_registry_schema::default_config;
 use support::{
-    assert_quiescent, open_settings, seed_touch_entry, spawn_app, tmpdir, wait_for, write_entry,
+    assert_quiescent, open_settings, open_with, seed_touch_entry, spawn_app, tmpdir, wait_for,
+    write_entry,
 };
 
 fn state_with_app_dir(dir: &std::path::Path) -> State {
@@ -258,5 +260,102 @@ fn spawn_app_opens_a_terminal_app_in_the_terminal() {
     let mut state = State::new(config, tx);
     state.set_app_dirs(vec![dir.to_path_buf()]);
     assert!(!spawn_app(&mut state, "vim"), "no terminal, no launch");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file reaches the program of the entry as one word, whatever its name, and it is started in the
+/// home. Nothing is started for what is no file, too late, or with a program that takes none.
+// Mutation checks: do not check the addresses; go by `shown`; start it wherever the compositor
+// is; do not look at the time.
+#[test]
+fn open_with_hands_over_files_as_they_are() {
+    let dir = tmpdir("open-with");
+    let out = dir.join("args");
+    let write = |id: &str, code: &str, more: &str| {
+        let entry = format!(
+            "[Desktop Entry]\nName=View\n{more}\nExec=sh -c '(pwd; printf \"%%s|\" \"$@\") >{0}.new; mv {0}.new {0}' sh {code}\n",
+            out.display()
+        );
+        write_entry(&dir, id, &entry);
+    };
+    write("view", "%F", "NoDisplay=true");
+    write("gone", "%F", "Hidden=true");
+    write("other", "%F", "OnlyShowIn=KDE;");
+    write("missing", "%F", "TryExec=/no/such/program");
+    write("clock", "", "");
+    write("quoted", "\"%f\"", "");
+    let mut state = state_with_app_dir(&dir);
+    let soon = || Expiry::after(OPEN_WITH_LASTS);
+
+    let odd = "file:///tmp/a%20%22;touch%20x;%24(id)";
+    let opened = open_with(&mut state, "view", &[odd, "file:///b"], soon());
+    assert_eq!(opened, (OpenOutcome::Started, 1));
+    wait_for(&out);
+    let given = std::fs::read_to_string(&out).expect("what it was started with");
+    let home = std::env::var("HOME").expect("a home");
+    let home = std::fs::canonicalize(home).expect("it is there");
+    let expected = format!("{}\n/tmp/a \";touch x;$(id)|/b|", home.display());
+    assert_eq!(given, expected);
+    std::fs::remove_file(&out).expect("it is there");
+
+    use OpenOutcome::{Late, NoProgram, Refused, TakesNoFiles};
+    for (id, address, outcome) in [
+        ("view", "/tmp/a", Refused),
+        ("view", "--help", Refused),
+        ("view", "file://host/a", Refused),
+        ("view", "https://example.org/", Refused),
+        ("view", "smb://nas/a", TakesNoFiles),
+        ("clock", "file:///a", TakesNoFiles),
+        ("quoted", "file:///a", TakesNoFiles),
+        ("gone", "file:///a", NoProgram),
+        ("other", "file:///a", NoProgram),
+        ("missing", "file:///a", NoProgram),
+        ("../view", "file:///a", NoProgram),
+        ("no-such-app", "file:///a", NoProgram),
+    ] {
+        let ended = open_with(&mut state, id, &[address], soon());
+        assert_eq!(ended, (outcome, 0), "{id} {address}");
+    }
+    assert_eq!(open_with(&mut state, "view", &[], soon()), (Refused, 0));
+    let over = Expiry::after(std::time::Duration::ZERO);
+    let late = open_with(&mut state, "view", &["file:///a"], over);
+    assert_eq!(late, (Late, 0));
+    assert_quiescent("nothing to open, no launch", || !out.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One that takes a file at a time is started once for each, in the terminal if it is for one, and
+/// it is said how far that came. For too many it is not started at all.
+// Mutation checks: start it for the first only; leave the terminal out; have no limit; go on after
+// one that failed.
+#[test]
+fn open_with_starts_one_for_each_file_where_it_must() {
+    let dir = tmpdir("open-each");
+    let entry = |id: &str, exec: &str| {
+        let text = format!("[Desktop Entry]\nName=Edit\nTerminal=true\nExec={exec}\n");
+        write_entry(&dir, id, &text);
+    };
+    entry("edit", &format!("touch {}/%f", dir.display()));
+    let state_in = |terminal: &str| {
+        let mut config = default_config();
+        config.behavior.terminal = terminal.to_string();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(config, tx);
+        state.set_app_dirs(vec![dir.clone()]);
+        state
+    };
+    let soon = || Expiry::after(OPEN_WITH_LASTS);
+    let mut state = state_in("env --");
+    let both = open_with(&mut state, "edit", &["file:///a", "file:///b"], soon());
+    assert_eq!(both, (OpenOutcome::Started, 2));
+    wait_for(&dir.join("a"));
+    wait_for(&dir.join("b"));
+    let many = ["file:///many"; OPEN_WITH_MOST_STARTS + 1];
+    let many = open_with(&mut state, "edit", &many, soon());
+    assert_eq!(many, (OpenOutcome::Refused, 0));
+    let mut state = state_in("/no/such/terminal");
+    let none = open_with(&mut state, "edit", &["file:///many"], soon());
+    assert_eq!(none, (OpenOutcome::Failed, 0));
+    assert_quiescent("none of many", || !dir.join("many").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

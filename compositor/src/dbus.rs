@@ -61,7 +61,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, select_biased};
 use icedtea_bus::{Connection, block_on};
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, ScreenLayout, SeqEvent, Snapshot, WindowId,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, OpenOutcome, ScreenLayout, SeqEvent,
+    Snapshot, WindowId,
 };
 use icedtea_registry::bus;
 use zbus::OwnedVariant;
@@ -126,6 +127,18 @@ pub enum DbCommand {
     SpawnApp {
         app_id: String,
         reply: Sender<bool>,
+    },
+    /// Open `addresses` with the program of this id, if it is not too late by then. What
+    /// [`crate::open`] takes, and nothing else, becomes words of its command line.
+    ///
+    /// Whether the user was asked about a file that could be run cannot be known here: that is for
+    /// whoever calls this.
+    OpenWith {
+        app_id: String,
+        addresses: Vec<String>,
+        until: Expiry,
+        /// How it ended, and how many programs were started.
+        reply: Sender<(OpenOutcome, u32)>,
     },
     /// Launch the settings app like [`DbCommand::SpawnApp`] does, on the page of this name, or on
     /// none in particular for an empty one. `false` for a name that no page has.
@@ -533,6 +546,27 @@ impl CompositorInterface {
     }
 
     /// Have the loop end the session, if it gets to that in time.
+    fn open_until(
+        &self,
+        app_id: String,
+        addresses: Vec<String>,
+        until: Expiry,
+    ) -> zbus::fdo::Result<(u8, u32)> {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        self.send(DbCommand::OpenWith {
+            app_id,
+            addresses,
+            until,
+            reply,
+        });
+        // The loop may just have taken it at the last moment.
+        let left = until.left().unwrap_or_default() + Duration::from_secs(1);
+        let (outcome, started) = answer
+            .recv_timeout(left)
+            .map_err(|_| zbus::fdo::Error::TimedOut("the compositor did not get to it".into()))?;
+        Ok((outcome as u8, started))
+    }
+
     fn quit_until(&self, until: Expiry) -> zbus::fdo::Result<()> {
         let (reply, ends) = crossbeam_channel::bounded(1);
         self.send(DbCommand::Quit(until, reply));
@@ -825,6 +859,20 @@ impl CompositorInterface {
         reply_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or(false)
+    }
+    /// Open files with the program of this id: an [`OpenOutcome`], and how many programs were
+    /// started. One that the loop does not get to in time is not carried out later.
+    fn open_with(
+        &self,
+        app_id: String,
+        addresses: Vec<String>,
+        until: Expiry,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<(u8, u32)> {
+        if !caller_is_self(&header) {
+            return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
+        }
+        self.open_until(app_id, addresses, until)
     }
     /// Launch the settings app on one of its pages, see [`Self::spawn_app`]. A window of it that
     /// is there already goes to that page and comes to the front.
@@ -1309,6 +1357,48 @@ pub(crate) mod tests {
                 "{member} returns one bool out-arg: {body}"
             );
         }
+    }
+
+    /// Programs are built against this, as the shell is against `SpawnApp`.
+    #[test]
+    fn open_with_has_the_signature_of_the_contract() {
+        let (cmd_tx, _commands) = crossbeam_channel::unbounded();
+        let (_held, wake) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        let iface = CompositorInterface {
+            cmd_tx,
+            wake,
+            reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
+        };
+        let mut xml = String::new();
+        iface.introspect_to_writer(&mut xml, 0);
+        let method = xml.split("<method").find(|it| it.contains("\"OpenWith\""));
+        let method = method.expect("the method").split("</method>").next();
+        let types = method.expect("its end").split("type=\"").skip(1);
+        let types: Vec<_> = types.filter_map(|it| it.split('"').next()).collect();
+        assert_eq!(types, ["s", "as", "t", "y", "u"]);
+    }
+
+    /// One that the loop does not get to in time has failed, and is over when the loop does.
+    // Mutation check: hand on another time than the caller's.
+    #[test]
+    fn files_that_a_hung_loop_does_not_get_to_are_not_opened_later() {
+        let (cmd_tx, commands) = crossbeam_channel::unbounded();
+        let (_held, wake) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        let iface = CompositorInterface {
+            cmd_tx,
+            wake,
+            reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
+        };
+        let until = Expiry::after(Duration::from_millis(50));
+        let late = iface.open_until("view".into(), vec!["file:///a".into()], until);
+        assert!(
+            matches!(late, Err(zbus::fdo::Error::TimedOut(_))),
+            "{late:?}"
+        );
+        let command = commands.try_recv();
+        assert!(matches!(command, Ok(DbCommand::OpenWith { until, .. }) if until.left().is_none()));
     }
 
     /// Whoever asks hears that the session ends only if the loop has taken it. One that hangs

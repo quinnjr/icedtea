@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_compositor::state::State;
+use icedtea_contract::{Expiry, OpenOutcome};
 
 /// A temp dir unique per test: pid + tag + nonce, so parallel tests (and
 /// reruns that outlive a previous cleanup) never share a directory.
@@ -66,6 +67,25 @@ pub fn spawn_app(state: &mut State, app_id: &str) -> bool {
     reply_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("SpawnApp replies")
+}
+
+/// The same with `OpenWith`.
+pub fn open_with(
+    state: &mut State,
+    app_id: &str,
+    addresses: &[&str],
+    until: Expiry,
+) -> (OpenOutcome, u32) {
+    let (reply, answer) = crossbeam_channel::bounded(1);
+    state.handle_command(DbCommand::OpenWith {
+        app_id: app_id.to_string(),
+        addresses: addresses.iter().map(|it| (*it).to_string()).collect(),
+        until,
+        reply,
+    });
+    answer
+        .recv_timeout(Duration::from_secs(10))
+        .expect("OpenWith replies")
 }
 
 /// The same with `OpenSettings`.
