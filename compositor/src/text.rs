@@ -60,6 +60,23 @@ pub(crate) fn cap_title(text: &str) -> &str {
     &text[..end]
 }
 
+/// How wide `text` is, as [`rasterize_title`] draws it in a band as high as a title bar.
+pub fn title_width(fonts: &mut cosmic_text::FontSystem, text: &str) -> i32 {
+    use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping};
+    let height = crate::decoration::TITLE_BAR_HEIGHT as f32;
+    let mut buffer = Buffer::new(fonts, Metrics::new(height * 0.55, height));
+    let mut buffer = buffer.borrow_with(fonts);
+    buffer.set_size(None, Some(height));
+    buffer.set_text(
+        cap_title(text),
+        &Attrs::new().family(Family::SansSerif),
+        Shaping::Advanced,
+    );
+    buffer.shape_until_scroll(true);
+    let widths = buffer.layout_runs().map(|run| run.line_w.ceil() as i32);
+    widths.max().unwrap_or(0)
+}
+
 pub fn rasterize_title(
     fonts: &mut cosmic_text::FontSystem,
     swash: &mut cosmic_text::SwashCache,
@@ -205,6 +222,20 @@ pub fn rasterize_glyph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_is_as_wide_as_what_is_drawn_of_it() {
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut swash = cosmic_text::SwashCache::new();
+        assert_eq!(title_width(&mut fonts, ""), 0);
+        let width = title_width(&mut fonts, "Hill");
+        let height = crate::decoration::TITLE_BAR_HEIGHT;
+        let drawn = rasterize_title(&mut fonts, &mut swash, "Hill", 200, height, 0, [255; 4]);
+        let drawn = drawn.expect("there are fonts");
+        let inked = drawn.chunks(4).enumerate().filter(|(_, px)| px[3] > 0);
+        let end = inked.map(|(at, _)| at as i32 % 200 + 1).max().expect("ink");
+        assert!((width - 3..=width + 1).contains(&end), "{end} of {width}");
+    }
 
     #[test]
     fn a_title_rasterizes_nonempty_pixels() {

@@ -95,7 +95,7 @@ impl PopupKey {
 /// surface. Override-redirect X11 surfaces are never modelled and so never
 /// carry a `SurfaceKey`.
 ///
-/// Retained for the focus path only (`focus_key` / `apply_focus_key`);
+/// Retained for the focus path only (`focus_key` / `keyboard_focus`);
 /// window ops dispatch via [`backend`](Wayland::backend).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SurfaceKey {
@@ -110,7 +110,7 @@ pub(crate) enum SurfaceKey {
 /// a dozen matches.
 ///
 /// `SurfaceKey` above stays for the focus path (`focus_key` /
-/// `apply_focus_key`), whose `None`-means-clear fallback has no backend
+/// `keyboard_focus`), whose `None`-means-clear fallback has no backend
 /// object to hang on — unifying it would drag `State`'s focus callers
 /// along for no parity gain.
 #[derive(Clone, Copy)]
@@ -754,7 +754,7 @@ impl Wayland {
     /// (every window in a test that never bound one). Derived from
     /// [`backend`](Wayland::backend) so the focus path dispatches through
     /// the same single point as the window-op seams; retained as a
-    /// `SurfaceKey` because the focus path (`focus_key` / `apply_focus_key`)
+    /// `SurfaceKey` because the focus path (`focus_key` / `keyboard_focus`)
     /// and its `None`-means-clear fallback have no backend object to hang
     /// on.
     fn surface_key(&self, id: WindowId) -> Option<SurfaceKey> {
@@ -917,22 +917,7 @@ impl Wayland {
         let Some(runtime) = self.runtime() else {
             return;
         };
-        Self::apply_focus_key(runtime, self.focus_key(id));
-    }
-
-    /// The focus target `id` resolves to — the value form of `surface_key`,
-    /// exposed so `State::change_keyboard_focus` can run the same dispatch
-    /// inside its IME-active transition guard without duplicating the match.
-    pub(crate) fn focus_key(&self, id: Option<WindowId>) -> Option<SurfaceKey> {
-        id.and_then(|id| self.surface_key(id))
-    }
-
-    /// Run the `keyboard_focus` dispatch against an explicit runtime: the
-    /// mechanism `keyboard_focus` uses, factored out so the `State` focus
-    /// helper shares it instead of reimplementing the fallback-to-clear on
-    /// a refused focus.
-    pub(crate) fn apply_focus_key(runtime: &wlr::Runtime, key: Option<SurfaceKey>) {
-        match key {
+        match self.focus_key(id) {
             Some(SurfaceKey::Xdg(key)) => {
                 if runtime.focus_toplevel_keyboard(key.0).is_none() {
                     runtime.clear_keyboard_focus();
@@ -945,6 +930,11 @@ impl Wayland {
             }
             None => runtime.clear_keyboard_focus(),
         }
+    }
+
+    /// The focus target `id` resolves to — the value form of `surface_key`.
+    pub(crate) fn focus_key(&self, id: Option<WindowId>) -> Option<SurfaceKey> {
+        id.and_then(|id| self.surface_key(id))
     }
 
     /// Unconstrain `popup` against `constraint` and answer its

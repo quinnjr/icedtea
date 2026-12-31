@@ -11,7 +11,6 @@ pub mod dbus;
 pub mod decoration;
 mod drawn;
 pub mod icons;
-pub mod ime_overlay;
 pub mod input;
 pub mod input_method;
 pub mod layout;

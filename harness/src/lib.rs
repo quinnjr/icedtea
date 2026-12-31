@@ -889,34 +889,6 @@ impl Compositor {
             .expect("compositor never answered SceneNodePosition")
     }
 
-    /// The scene position of the preedit overlay, or `None` when no
-    /// composing text is shown. The compositor half of the M8-6 overlay
-    /// tests: `Some` after an IME preedit commit, `None` after
-    /// commit-string, deactivate, or keyboard-focus change.
-    pub fn preedit_overlay(&self) -> Option<(i32, i32)> {
-        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        self.send(DbCommand::PreeditOverlay { reply: reply_tx });
-        reply_rx
-            .recv_timeout(timeout())
-            .expect("compositor never answered PreeditOverlay")
-    }
-
-    /// Poll `preedit_overlay()` until `pred` accepts or `TIMEOUT` elapses,
-    /// mirroring `TestClient::wait_until` but for the compositor oracle.
-    pub fn wait_until_preedit_overlay(&self, pred: impl Fn(Option<(i32, i32)>) -> bool) -> bool {
-        let deadline = std::time::Instant::now() + timeout();
-        loop {
-            let v = self.preedit_overlay();
-            if pred(v) {
-                return true;
-            }
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-
     /// Poll `input_popup_position()` until `pred` accepts or `TIMEOUT`
     /// elapses.
     pub fn wait_until_popup_position(&self, pred: impl Fn(Option<(i32, i32)>) -> bool) -> bool {
