@@ -212,7 +212,14 @@ impl Drop for Session {
 /// session is still locked, and nobody else will bring up a lock screen.
 #[test]
 fn a_locker_that_ends_without_unlocking_is_replaced() {
-    for ending in ["kill -SEGV $$", "exit 1", "exit 0", "kill -KILL $$"] {
+    // `BUS` is what ends it if a font that it has open is cut off.
+    for ending in [
+        "kill -SEGV $$",
+        "kill -BUS $$",
+        "exit 1",
+        "exit 0",
+        "kill -KILL $$",
+    ] {
         let session = Session::new(LOCKED, ending);
         session.wait_for_lockers(3);
         assert_eq!(session.unlocks(), 0, "{ending}: it did not unlock");
