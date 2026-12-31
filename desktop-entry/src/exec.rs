@@ -316,7 +316,7 @@ impl Exec {
             let mut is_value = false;
             let own = after.iter().take_while(|word| {
                 let is_own = is_value || word.starts_with('-') || word.contains('=');
-                is_value = !is_value && takes_a_word(word);
+                is_value = takes_a_word(word);
                 is_own
             });
             own.into_iter().any(splits)
@@ -538,6 +538,10 @@ mod tests {
             "timeout -k 1.5m 5 %f",
             "env -u A -S \"sh -c\" %f",
             "env --unset A -iS %f",
+            // Not every long option has a word.
+            "env --ignore-environment -u A -S \"sh -c\" %f",
+            "env --debug -u A -S \"sh -c\" %f",
+            "env --null -u A -S \"sh -c\" %f",
             "env A=1 nice env -S %f",
             "flatpak run --command=env org.x.App -S %f",
             "flatpak run --command=sh org.x.App -c %f",
