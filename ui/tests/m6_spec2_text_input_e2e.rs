@@ -186,6 +186,7 @@ fn window_ime_calls_drive_the_relay() {
     assert!(!comp.input_method_active(), "oracle: IME must be idle");
 }
 
+// Mutation check: tell of the text at once, and of the caret after the layout.
 #[test]
 fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
     let compositor = Compositor::spawn();
@@ -398,6 +399,7 @@ fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
     );
 
     // The text gets longer than what is sent of it; what the IME takes away is at the caret.
+    let dones = im.dones();
     let long = "にち".repeat(600);
     for times in 1..=2 {
         im.send_commit(None, Some(&long), None);
@@ -423,6 +425,10 @@ fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
             )),
             "{times}: the IME does not have the end of it"
         );
+        // It takes its time, and does not look whether there is more: with a second word on the
+        // same change what it writes next would be lost, as wlroots drops what is not an answer to
+        // the last one.
+        std::thread::sleep(Duration::from_millis(500));
     }
     im.send_commit(None, Some("x"), Some((6, 0)));
     let whole = format!("にちa{}x", "にち".repeat(1199));
@@ -437,6 +443,17 @@ fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
             .map(String::len)
             .collect::<Vec<_>>()
     );
+    // It hears of each change once.
+    assert!(
+        im.wait_until(|client| client
+            .surroundings()
+            .last()
+            .is_some_and(|(text, _, _)| text.ends_with('x'))),
+        "the IME never heard of its last text"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    im.pump();
+    assert_eq!(im.dones() - dones, 3, "more than one word on a change");
 
     // Another window has the keyboard for a while. Composition goes on when it
     // comes back, to the entry that had the focus all along.

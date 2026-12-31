@@ -3780,6 +3780,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut backlog: VecDeque<InputEvent> = VecDeque::new();
         // When the last paint was done.
         let mut last_paint = Duration::ZERO;
+        // What the input method is to be told of the field, once it is laid out.
+        let mut unsaid = None;
         // The time that what is on screen was animated to.
         let mut shown_at = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
@@ -3959,9 +3961,15 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             for cmd in window_cmds {
                 match cmd {
                     Cmd::SetTitle(title) => window.set_title(&title),
-                    Cmd::ImeEnable { hint, purpose } => window.ime_enable(hint, purpose),
-                    Cmd::ImeSync(snapshot) => window.ime_sync(snapshot),
-                    Cmd::ImeDisable => window.ime_disable(),
+                    Cmd::ImeEnable { hint, purpose } => {
+                        unsaid = None;
+                        window.ime_enable(hint, purpose);
+                    }
+                    Cmd::ImeSync(snapshot) => unsaid = Some(snapshot),
+                    Cmd::ImeDisable => {
+                        unsaid = None;
+                        window.ime_disable();
+                    }
                     Cmd::Minimize => window.minimize(),
                     Cmd::ToggleMaximized => window.toggle_maximized(),
                     Cmd::OpenPopup {
@@ -4148,9 +4156,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 }
             }
 
-            // As it is seen from now on. Who has just got the focus told of where it was before
-            // the layout, or of nowhere.
-            if let Some(place) = caret_place(&rt) {
+            // As it is seen from now on, and all of it at once: what an input method writes before
+            // it has heard of the last thing said to it is lost, as wlroots drops it.
+            let place = caret_place(&rt);
+            if let Some(mut snapshot) = unsaid.take() {
+                snapshot.cursor_rect = place.unwrap_or(snapshot.cursor_rect);
+                window.ime_sync(snapshot);
+            } else if let Some(place) = place {
                 window.ime_moved(place);
             }
 
