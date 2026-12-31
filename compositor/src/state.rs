@@ -7162,7 +7162,8 @@ impl State {
         reply: crossbeam_channel::Sender<bool>,
     ) {
         let setting = self.launch_setting();
-        self.launcher.run(move || {
+        let what = app_id.clone();
+        self.launcher.run(&what, until, move || {
             let _ = reply.send(setting.spawn_app(&app_id, &args, until));
         });
     }
@@ -7292,7 +7293,8 @@ impl State {
                 reply,
             } => {
                 let setting = self.launch_setting();
-                self.launcher.run(move || {
+                let what = app_id.clone();
+                self.launcher.run(&what, until, move || {
                     let _ = reply.send(setting.open_with(&app_id, &addresses, until, &started));
                 });
                 return Some(());

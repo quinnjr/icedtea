@@ -8,8 +8,8 @@ use std::ffi::OsString;
 use std::io::Result as IoResult;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use icedtea_contract::{Expiry, OPEN_WITH_MOST_STARTS, OpenOutcome};
@@ -22,6 +22,9 @@ use crate::state::chosen_cursor;
 /// How many launches there may be at once. More than a few are only if disks do not answer.
 const MOST: usize = 64;
 
+/// How many of those only keys get, so that there is a terminal whatever else hangs.
+const FOR_KEYS: usize = 8;
+
 /// How long what a key is bound to may take to start. Whoever pressed it does something else by
 /// then, or has pressed it again.
 const KEY_LASTS: Duration = Duration::from_secs(10);
@@ -30,9 +33,16 @@ type Start = Arc<dyn Fn(&mut Command) -> IoResult<Child> + Send + Sync>;
 
 /// Has the threads.
 pub struct Launcher {
-    running: Arc<AtomicUsize>,
+    running: Arc<Mutex<Vec<Arc<Launch>>>>,
     is_over: Arc<AtomicBool>,
     start: Start,
+}
+
+/// One that has not ended.
+struct Launch {
+    /// The id of an app, or the command of a key.
+    what: String,
+    until: Expiry,
 }
 
 impl Default for Launcher {
@@ -51,23 +61,55 @@ impl Drop for Launcher {
     }
 }
 
-struct Running(Arc<AtomicUsize>);
+/// Has a launch count for as long as it is there.
+struct Running {
+    all: Arc<Mutex<Vec<Arc<Launch>>>>,
+    this: Arc<Launch>,
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|other| !Arc::ptr_eq(other, &self.this));
     }
 }
 
 impl Launcher {
-    /// Do `work` on a thread. If there is none for it, it is dropped, with the reply it has.
-    pub fn run(&self, work: impl FnOnce() + Send + 'static) {
-        let is_too_much = self.running.fetch_add(1, Ordering::Relaxed) >= MOST;
-        let running = Running(Arc::clone(&self.running));
-        if is_too_much {
-            tracing::warn!("too many programs do not start; not trying another");
-            return;
-        }
+    /// Do `work`, which launches the app of the id `what`, on a thread. If there is none for it, or
+    /// the last launch of that app still hangs, it is dropped, with the reply it has.
+    pub fn run(&self, what: &str, until: Expiry, work: impl FnOnce() + Send + 'static) {
+        self.add(what, until, MOST - FOR_KEYS, work);
+    }
+
+    /// Run what a key is bound to, on a thread as well.
+    pub fn run_action(&self, setting: Setting, command: String) {
+        let until = Expiry::after(KEY_LASTS);
+        let what = command.trim().to_owned();
+        self.add(&what, until, MOST, move || {
+            setting.run_action(&command, until);
+        });
+    }
+
+    fn add(&self, what: &str, until: Expiry, most: usize, work: impl FnOnce() + Send + 'static) {
+        let this = Arc::new(Launch {
+            what: what.to_owned(),
+            until,
+        });
+        let running = {
+            let mut all = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            let hangs = |other: &Arc<Launch>| other.what == what && other.until.left().is_none();
+            if all.iter().any(hangs) {
+                tracing::warn!(what, "it still does not start; not trying it again");
+                return;
+            }
+            if all.len() >= most {
+                tracing::warn!(what, "too many programs do not start; not trying another");
+                return;
+            }
+            all.push(Arc::clone(&this));
+            let all = Arc::clone(&self.running);
+            Running { all, this }
+        };
         let work = move || {
             let _running = running;
             work();
@@ -76,12 +118,6 @@ impl Launcher {
         if let Err(err) = thread.spawn(work) {
             tracing::warn!(%err, "no thread to start a program");
         }
-    }
-
-    /// Run what a key is bound to, on a thread as well.
-    pub fn run_action(&self, setting: Setting, command: String) {
-        let until = Expiry::after(KEY_LASTS);
-        self.run(move || setting.run_action(&command, until));
     }
 
     /// The session ends: nothing is started from now on.
@@ -395,4 +431,113 @@ pub struct LaunchEntry {
     pub exec: String,
     /// Whether the program runs in a terminal (`Terminal=true`).
     pub terminal: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    fn setting(launcher: &Launcher) -> Setting {
+        launcher.setting(&[], "", &Themes::default(), 1)
+    }
+
+    /// One that hangs is not tried again until that is over. All others are, and so is one that may
+    /// still start in time.
+    // Mutation checks: try it again; refuse one that is in time; refuse others too; have it count
+    // after it has ended.
+    #[test]
+    fn one_that_hangs_is_not_tried_again() {
+        let launcher = Launcher::default();
+        let (release, wait) = channel::<()>();
+        let (late, soon) = (Expiry::after(Duration::ZERO), Expiry::after(LONG));
+        let runs = |what: &str| {
+            let (tx, rx) = channel();
+            launcher.run(what, soon, move || tx.send(()).expect("it is waited for"));
+            // It is dropped if it does not run.
+            rx.recv_timeout(LONG).is_ok()
+        };
+        launcher.run("hangs", late, move || {
+            let _ = wait.recv();
+        });
+        assert!(!runs("hangs"));
+        assert!(runs("works"));
+        let (release_slow, wait) = channel::<()>();
+        launcher.run("slow", soon, move || {
+            let _ = wait.recv();
+        });
+        assert!(runs("slow"));
+        drop((release, release_slow));
+        let start = std::time::Instant::now();
+        while !runs("hangs") {
+            assert!(start.elapsed() < LONG, "never again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// However many apps hang, a key still opens a terminal, and not one that comes much later.
+    // Mutation checks: keep no places for keys; have no end to them; give a key all the time there
+    // is; start one that is late.
+    #[test]
+    fn a_key_has_a_place_and_an_end() {
+        let mut launcher = Launcher::default();
+        let (tx, started) = channel();
+        launcher.set_start(move |command| {
+            tx.send(command.get_program().to_owned()).expect("a test");
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        let (release, wait) = channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let hang = |most: usize| {
+            // More than there are places for.
+            for n in 0..MOST + 5 {
+                let wait = Arc::clone(&wait);
+                let until = Expiry::after(LONG);
+                launcher.add(&format!("app {most} {n}"), until, most, move || {
+                    let _ = wait.lock().map(|wait| wait.recv());
+                });
+            }
+        };
+        hang(MOST - FOR_KEYS);
+        let (tx, ran) = channel::<()>();
+        launcher.run("app", Expiry::after(LONG), move || {
+            let _ = tx.send(());
+        });
+        assert!(ran.recv_timeout(LONG).is_err(), "it has the place of a key");
+        launcher.run_action(setting(&launcher), "foot --new".into());
+        assert_eq!(started.recv_timeout(LONG), Ok("foot".into()));
+
+        let start = std::time::Instant::now();
+        while launcher.running.lock().expect("a list").len() > MOST - FOR_KEYS {
+            assert!(start.elapsed() < LONG, "it does not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        hang(MOST);
+        launcher.run_action(setting(&launcher), "foot".into());
+        assert!(started.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(release);
+        let start = std::time::Instant::now();
+        while !launcher.running.lock().expect("a list").is_empty() {
+            assert!(start.elapsed() < LONG, "they do not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        setting(&launcher).run_action("foot", Expiry::after(Duration::ZERO));
+        assert!(started.try_recv().is_err(), "it was too late");
+        let (tx, ends) = channel();
+        let running = Arc::clone(&launcher.running);
+        launcher.set_start(move |_| {
+            let running = running.lock().expect("a list");
+            tx.send(running[0].until.left()).expect("a test");
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        launcher.run_action(setting(&launcher), "foot".into());
+        let left = ends
+            .recv_timeout(LONG)
+            .expect("it starts")
+            .expect("in time");
+        assert!(left <= KEY_LASTS, "{left:?}");
+    }
 }
