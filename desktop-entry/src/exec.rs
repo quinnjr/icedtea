@@ -290,13 +290,31 @@ impl Exec {
 
     /// `env -S` makes more words of one, by rules of its own.
     fn splits_a_word(&self, words: &[String], names: &[Vec<String>]) -> bool {
-        let mut words = words.iter().zip(names);
-        words.any(|(_, names)| has(names, &["env"]))
-            && words.any(|(word, _)| {
-                let letters = word.strip_prefix('-').unwrap_or_default();
-                // A long option may be cut short.
-                word.starts_with("--s") || (!letters.starts_with('-') && letters.contains('S'))
-            })
+        let splits = |word: &String| {
+            let letters = word.strip_prefix('-').unwrap_or_default();
+            // A long option may be cut short.
+            word.starts_with("--s") || (!letters.starts_with('-') && letters.contains('S'))
+        };
+        let takes_a_word = |word: &str| {
+            let is_long = word.starts_with("--") && !word.contains('=');
+            is_long || (word.starts_with('-') && word.ends_with(['u', 'C', 'a']))
+        };
+        let is_env = |(at, names): (usize, &Vec<String>)| has(names, &["env"]).then_some(at);
+        names.iter().enumerate().filter_map(is_env).any(|at| {
+            let after = &words[at + 1..];
+            // In an option or a script it is not clear what comes after it.
+            if words[at].starts_with('-') || words[at].contains(char::is_whitespace) {
+                return after.iter().any(splits);
+            }
+            // What comes after its program is for that.
+            let mut is_value = false;
+            let own = after.iter().take_while(|word| {
+                let is_own = is_value || word.starts_with('-') || word.contains('=');
+                is_value = !is_value && takes_a_word(word);
+                is_own
+            });
+            own.into_iter().any(splits)
+        })
     }
 
     /// The [names](names_in) of the word that has the files after it, if only options are between.
@@ -481,6 +499,10 @@ mod tests {
             "env A=1 %f",
             "nice -n 10 %f",
             "sudo -- %f",
+            "env -u A -S \"sh -c\" %f",
+            "env --unset A -iS %f",
+            "env A=1 nice env -S %f",
+            "flatpak run --command=env org.x.App -S %f",
             "flatpak run --command=sh org.x.App -c %f",
             "",
             "\"\" %f",
@@ -494,6 +516,8 @@ mod tests {
             "view -p %f",
             "env A=1 view %f",
             "nice -n 10 view %f",
+            "env A=1 view --single %f",
+            "env -u A view -NoSplash %f",
             "foot -e vim %f",
             "sh -c 'exec view \"$1\"' _ %f",
             "bash -euc 'exec view \"$1\"' _ %f",
