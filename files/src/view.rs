@@ -339,6 +339,7 @@ fn sidebar(state: &State) -> View<Msg> {
             .id("places")
             .halign(Align::Fill)
             .accessible_name("Places")
+            .one_tab_stop(true)
             .selected_if_any(here)
             .on_item_activated(go),
         heading("Devices"),
@@ -346,6 +347,7 @@ fn sidebar(state: &State) -> View<Msg> {
             .id("devices")
             .halign(Align::Fill)
             .accessible_name("Devices")
+            .one_tab_stop(true)
             .selected_if_any(is_top.then_some(0))
             .on_item_activated(move |_| Msg::Go(top.clone())),
     ];
@@ -542,6 +544,7 @@ fn list(layout: Layout, items: &Items<'_>, selected: Option<usize>) -> View<Msg>
             Layout::Details => "details",
         })
         .accessible_name("Items")
+        .one_tab_stop(true)
         .halign(Align::Fill)
         .hexpand(true)
         .selected_if_any(selected)

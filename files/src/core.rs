@@ -130,6 +130,11 @@ pub struct State {
     opening: Option<Opening>,
     /// By which an answer is known to be of the present one.
     opening_number: u64,
+    /// What was started last, for as long as it is said in the status row, by its number.
+    started: Option<(u64, String)>,
+    /// What was started a moment ago: more of the same press, or of an impatient one, is not
+    /// another.
+    just_started: Option<(u64, Vec<PathBuf>)>,
     /// The question has been there long enough to be answered with yes.
     can_agree: bool,
     /// By which the end of that wait is known.
@@ -211,6 +216,10 @@ pub enum Msg {
         number: u64,
         result: Result<(), String>,
     },
+    /// What was started with this number can be started again.
+    CanStartAgain(u64),
+    /// The program of this number has had the time to show itself.
+    SaidStarted(u64),
     /// There was a click on what asks the user something.
     QuestionPressed,
     /// The wait of this number is over.
@@ -251,6 +260,10 @@ pub enum Effect {
         number: u64,
         groups: Vec<Group>,
     },
+    /// Say in a moment that what was started with this number can be again.
+    WaitToStartAgain(u64),
+    /// Say in a while that its program has had the time to show itself.
+    WaitForProgram(u64),
     /// The keyboard goes to the question.
     FocusQuestion,
     /// Say in a moment that the question can be answered.
@@ -298,6 +311,8 @@ impl State {
             notice: None,
             opening: None,
             opening_number: 0,
+            started: None,
+            just_started: None,
             can_agree: false,
             wait_number: 0,
             trouble: None,
@@ -417,6 +432,9 @@ impl State {
             Reading::Refused(_) => return String::new(),
             Reading::Done(folder) => folder,
         };
+        if let Some((_, started)) = &self.started {
+            return started.clone();
+        }
         let count = folder.entries().len();
         let mut status = match count > MOST_SHOWN {
             true => format!(
@@ -512,6 +530,10 @@ impl State {
         {
             return Vec::new();
         }
+        if matches!(&self.just_started, Some((_, started)) if *started == paths) {
+            return Vec::new();
+        }
+        self.just_started = None;
         self.opening_number += 1;
         self.trouble = None;
         self.opening = Some(Opening::Looking(paths.clone()));
@@ -530,9 +552,16 @@ impl State {
 
     fn start(&mut self, groups: Vec<Group>) -> Vec<Effect> {
         let paths = groups.iter().flat_map(|group| &group.paths).cloned();
-        self.opening = Some(Opening::Starting(paths.collect()));
+        let paths: Vec<_> = paths.collect();
         let number = self.opening_number;
-        vec![Effect::OpenWith { number, groups }]
+        self.started = Some((number, words_of(&groups)));
+        self.just_started = Some((number, paths.clone()));
+        self.opening = Some(Opening::Starting(paths));
+        vec![
+            Effect::OpenWith { number, groups },
+            Effect::WaitToStartAgain(number),
+            Effect::WaitForProgram(number),
+        ]
     }
 
     fn planned(&mut self, plan: Plan) -> Vec<Effect> {
@@ -723,6 +752,24 @@ impl State {
             .filter(|_| line > 0)
             .map(|entry| Arc::clone(&entry.id))
     }
+}
+
+/// What is said while the programs of `groups` start.
+fn words_of(groups: &[Group]) -> String {
+    let what = match groups {
+        [Group { program, paths }] => match &paths[..] {
+            [path] => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                format!("“{}” with {}", crate::names::short(name), program.name)
+            }
+            _ => format!("{} files with {}", paths.len(), program.name),
+        },
+        _ => {
+            let count = groups.iter().map(|group| group.paths.len()).sum::<usize>();
+            format!("{count} files")
+        }
+    };
+    format!("Opening {what}…")
 }
 
 /// `path` without what is after its last name, and that name.
@@ -933,7 +980,18 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             // Wherever the user has gone since.
             if let Err(why) = result {
                 state.trouble = Some(why);
+                // It can be tried again, and nothing is on its way.
+                state.started.take_if(|(of, _)| *of == number);
+                state.just_started.take_if(|(of, _)| *of == number);
             }
+            Vec::new()
+        }
+        Msg::CanStartAgain(number) => {
+            state.just_started.take_if(|(of, _)| *of == number);
+            Vec::new()
+        }
+        Msg::SaidStarted(number) => {
+            state.started.take_if(|(of, _)| *of == number);
             Vec::new()
         }
         Msg::QuestionPressed | Msg::Agree if !state.can_agree => {
@@ -1675,17 +1733,62 @@ pub(crate) mod tests {
         };
         assert_eq!(update(&mut m, planned(number + 1)), []);
         let effects = update(&mut m, planned(number));
-        assert!(matches!(&*effects, [Effect::OpenWith { groups, .. }] if groups[0].paths == paths));
+        assert!(matches!(&effects[0], Effect::OpenWith { groups, .. } if groups[0].paths == paths));
         assert_eq!(update(&mut m, Msg::Activated(id("a.txt"))), []);
         let result = Ok(());
         update(&mut m, Msg::Started { number, result });
         assert_eq!(m.notice(), None);
+        update(&mut m, Msg::CanStartAgain(number));
 
         let number = look(&mut m, "a.txt");
         update(&mut m, Msg::Up);
         assert_eq!(update(&mut m, planned(number)), []);
         assert_eq!(update(&mut m, Msg::PlanLate(number)), []);
         assert_eq!(m.notice(), None);
+    }
+
+    /// It is said that a program starts, as a slow one shows nothing itself. Who presses Return again
+    /// a moment later, when the compositor has started it, has it once; another file is another.
+    // Mutation checks: say nothing; say it for ever; open it again at once; never again; not after
+    // one that failed.
+    #[test]
+    fn what_starts_is_said_and_starts_once() {
+        let mut m = opened("/home/me");
+        let start = |m: &mut State, name: &str| {
+            let number = look(m, name);
+            let plan = plan_of(name, None);
+            let effects = update(m, Msg::Planned { number, plan });
+            assert!(effects.contains(&Effect::WaitToStartAgain(number)));
+            assert!(effects.contains(&Effect::WaitForProgram(number)));
+            number
+        };
+        let counted = m.status();
+        let first = start(&mut m, "a.txt");
+        assert_eq!(m.status(), "Opening “a.txt” with Viewer…");
+        let result = Ok(());
+        let number = first;
+        update(&mut m, Msg::Started { number, result });
+        assert_eq!(m.status(), "Opening “a.txt” with Viewer…");
+        assert_eq!(update(&mut m, Msg::Activated(id("a.txt"))), []);
+
+        let second = start(&mut m, "b.png");
+        for late in [Msg::CanStartAgain(first), Msg::SaidStarted(first)] {
+            update(&mut m, late);
+        }
+        assert_eq!(m.status(), "Opening “b.png” with Viewer…");
+        let result = Ok(());
+        let number = second;
+        update(&mut m, Msg::Started { number, result });
+        assert_eq!(update(&mut m, Msg::Activated(id("b.png"))), []);
+        update(&mut m, Msg::CanStartAgain(second));
+        update(&mut m, Msg::SaidStarted(second));
+        assert_eq!(m.status(), counted);
+
+        let number = start(&mut m, "b.png");
+        let result = Err("no".to_owned());
+        update(&mut m, Msg::Started { number, result });
+        assert_eq!(m.status(), counted);
+        look(&mut m, "b.png");
     }
 
     /// What could run is started if the user agrees, and at nothing else.
@@ -1732,7 +1835,7 @@ pub(crate) mod tests {
         let effects = update(&mut m, Msg::Agree);
         assert!(matches!(
             &*effects,
-            [Effect::OpenWith { .. }, Effect::Focus]
+            [Effect::OpenWith { .. }, .., Effect::Focus]
         ));
         assert_eq!(update(&mut m, Msg::Agree), []);
     }

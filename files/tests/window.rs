@@ -11,8 +11,10 @@ use support::{Files, LEFT, RIGHT, fill, until};
 const PAUSE: Duration = Duration::from_millis(500);
 const KEY_1: u32 = 2;
 const KEY_BACKSPACE: u32 = 14;
+const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_CTRL: u32 = 29;
+const KEY_SHIFT: u32 = 42;
 const KEY_HOME: u32 = 102;
 const KEY_RIGHT: u32 = 106;
 const KEY_END: u32 = 107;
@@ -168,11 +170,76 @@ fn the_keyboard_is_with_the_items_wherever_one_goes() {
             titled("Home");
         }
     }
-    // Who has clicked a button for the view goes on with the items.
-    files.click("as_details", LEFT, 1);
-    files.wait_for("heads");
+    for view in ["as_icons", "as_details"] {
+        // Who has clicked a button for the view goes on with the items.
+        if view == "as_details" {
+            files.click(view, LEFT, 1);
+            files.wait_for("heads");
+            std::thread::sleep(PAUSE);
+        }
+        go_to(&mut files, KEY_END, "f59");
+        // Scrolled out of view, it is shown first and opened then.
+        files.click("item f58", LEFT, 1);
+        for _ in 0..20 {
+            files.turn(-10);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        until("the first one", || {
+            let [_, y, ..] = files.place("item f00")?;
+            let [_, top, ..] = files.place("scroller")?;
+            (y >= top - 1.0).then_some(())
+        });
+        std::thread::sleep(PAUSE);
+        go_to(&mut files, KEY_ENTER, "f58");
+        std::thread::sleep(PAUSE);
+        assert_eq!(title().as_deref(), Some("Home"));
+        files.keyboard.key_press(KEY_ENTER);
+        titled("f58");
+        files.keyboard.key_press(KEY_BACKSPACE);
+        titled("Home");
+    }
+}
+
+/// Tab goes to the items once, to the one that is selected, and on from there. So it does with the
+/// places, and those are before.
+// Mutation check: leave out that the list is one stop.
+#[test]
+fn the_items_are_one_stop_for_tab() {
+    let compositor = Compositor::spawn();
+    let mut files = Files::open(&compositor, ColorScheme::Dark, |home| {
+        for at in 0..9 {
+            std::fs::create_dir(home.join(format!("f{at}"))).expect("made");
+        }
+    });
+    let titled = |name: &str| {
+        until(name, || {
+            let windows = compositor.snapshot().windows.into_iter();
+            windows
+                .map(|window| window.title)
+                .find(|title| title == name)
+        });
+        std::thread::sleep(PAUSE);
+    };
+    let back = |files: &mut Files| {
+        files.keyboard.key_down(KEY_SHIFT);
+        files.keyboard.key_press(KEY_TAB);
+        files.keyboard.key_up(KEY_SHIFT);
+        std::thread::sleep(PAUSE);
+    };
+    titled("Home");
+    files.click("item f5", LEFT, 1);
+    files.wait_for("open");
     std::thread::sleep(PAUSE);
-    go_to(&mut files, KEY_END, "f59");
+    back(&mut files);
+    files.keyboard.key_press(KEY_TAB);
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_ENTER);
+    titled("f5");
+    files.keyboard.key_press(KEY_BACKSPACE);
+    titled("Home");
+    back(&mut files);
+    files.keyboard.key_press(KEY_ENTER);
+    titled("This computer");
 }
 
 /// The button of the view that there is stays lit, however often it is pressed, and the other one

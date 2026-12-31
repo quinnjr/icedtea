@@ -24,6 +24,12 @@ use crate::work::{PATIENCE, Worker};
 /// How long a question is there before it can be answered with yes.
 const READ: Duration = Duration::from_secs(1);
 
+/// How long after a file was opened doing so again is taken for the same.
+const AGAIN: Duration = Duration::from_secs(1);
+
+/// How long a program is said to be starting.
+const STARTS: Duration = Duration::from_secs(4);
+
 pub(crate) const SIZE: (u32, u32) = (1000, 608);
 /// Narrower, the way to a folder and the table have no room.
 pub(crate) const MIN_SIZE: (u32, u32) = (640, 360);
@@ -98,6 +104,12 @@ impl Model {
             Effect::OpenWith { number, groups } => {
                 self.opener.start(number, groups);
                 Cmd::None
+            }
+            Effect::WaitToStartAgain(number) => {
+                Cmd::After(AGAIN, Rc::new(move || Msg::CanStartAgain(number)))
+            }
+            Effect::WaitForProgram(number) => {
+                Cmd::After(STARTS, Rc::new(move || Msg::SaidStarted(number)))
             }
             // With the ring: who presses Return is to see what that answers.
             Effect::FocusQuestion => Cmd::FocusShown(REFUSE.to_owned()),
