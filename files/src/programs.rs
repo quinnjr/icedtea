@@ -258,12 +258,12 @@ fn program(entry: &DesktopEntry) -> Option<Program> {
     })
 }
 
-/// Whether one of the programs in `exec` runs what it is given. It need not be the first: `env
+/// Whether one of the programs in `exec` runs what it is given, or may do so. It need not be the first: `env
 /// WINEPREFIX=… wine start /unix %f`.
 fn runs(exec: &Exec) -> bool {
     let names = exec.names();
     let is_there = |name: &str| names.iter().any(|known| known == name);
-    if is_there("flatpak") && !is_there("run") {
+    if exec.may_be_program() || (is_there("flatpak") && !is_there("run")) {
         return true;
     }
     let mut known = RUNNERS.iter().chain(INTERPRETERS);
@@ -421,6 +421,7 @@ mod tests {
             "flatpak install %f",
             "pamac-manager %F",
             "gnome-software --local-filename=%f",
+            "sudo -u me %f",
         ] {
             assert!(of(runner), "{runner}");
         }
@@ -432,6 +433,7 @@ mod tests {
             "/opt/idea/bin/idea.sh %f",
             "foot -e vim %f",
             "kitty nvim %F",
+            "env A=1 eog %U",
             "shotwell %U",
         ] {
             assert!(!of(other), "{other}");

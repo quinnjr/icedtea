@@ -189,6 +189,13 @@ fn names_in(word: &str) -> Vec<String> {
     names
 }
 
+/// Whether `word` is a number or a time as `5s`, which a wrapper goes by.
+fn is_number(word: &str) -> bool {
+    let digits = word.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(word);
+    let is_part = |byte: u8| byte.is_ascii_digit() || byte == b'.';
+    !digits.is_empty() && digits.bytes().all(is_part)
+}
+
 fn has(names: &[String], list: &[&str]) -> bool {
     names.iter().any(|name| list.contains(&&**name))
 }
@@ -281,8 +288,7 @@ impl Exec {
                 // `bash -c -o pipefail %f`: what an option of a shell has is one word, and no
                 // script worth its own shell is.
                 wants_script &= interprets && !text.contains(char::is_whitespace);
-                let is_number = text.bytes().all(|byte| byte.is_ascii_digit());
-                has_program |= !has(names, WRAPPERS) && !text.contains('=') && !is_number;
+                has_program |= !has(names, WRAPPERS) && !text.contains('=') && !is_number(text);
             }
         }
         found
@@ -315,6 +321,35 @@ impl Exec {
             });
             own.into_iter().any(splits)
         })
+    }
+
+    /// Whether what is opened may be the program itself, as in `sudo -u me %f`: all that is between a
+    /// wrapper and it could be what the options go by.
+    #[must_use]
+    pub fn may_be_program(&self) -> bool {
+        let mut has_program = false;
+        // Whether the next word may be for the one before it.
+        let mut is_value = false;
+        for word in &self.0 {
+            if word.files().next().is_some() {
+                break;
+            }
+            let text = word.text();
+            if text.starts_with('-') {
+                is_value = text != "--" && !text.contains('=');
+                continue;
+            }
+            let names = names_in(&text);
+            if has(&names, WRAPPERS) {
+                has_program = false;
+                is_value = has(&names, &["timeout"]);
+                continue;
+            }
+            let is_other = text.is_empty() || text.contains('=') || is_number(&text);
+            has_program |= !is_other && !is_value;
+            is_value = false;
+        }
+        !has_program
     }
 
     /// The [names](names_in) of the word that has the files after it, if only options are between.
@@ -499,6 +534,8 @@ mod tests {
             "env A=1 %f",
             "nice -n 10 %f",
             "sudo -- %f",
+            "timeout 5s %f",
+            "timeout -k 1.5m 5 %f",
             "env -u A -S \"sh -c\" %f",
             "env --unset A -iS %f",
             "env A=1 nice env -S %f",
@@ -518,6 +555,7 @@ mod tests {
             "nice -n 10 view %f",
             "env A=1 view --single %f",
             "env -u A view -NoSplash %f",
+            "timeout 5s view %f",
             "foot -e vim %f",
             "sh -c 'exec view \"$1\"' _ %f",
             "bash -euc 'exec view \"$1\"' _ %f",
@@ -525,6 +563,40 @@ mod tests {
             "flatpak run --command=view org.x.App %f",
         ] {
             assert!(lines(taken, 1).is_some(), "{taken}");
+        }
+    }
+    // Mutation checks: take the value of an option for a program; and what a time limit goes by;
+    // have a wrapper that comes later count for nothing.
+    #[test]
+    fn a_file_after_a_wrapper_may_be_the_program() {
+        let of = |exec| Exec::parse(exec).expect("a line").may_be_program();
+        for unclear in [
+            "sudo -u me %f",
+            "sudo -u me -g staff %f",
+            "stdbuf -o L %f",
+            "timeout -s KILL %f",
+            "timeout infinity %f",
+            "env -u A %f",
+            "foot -e sudo -u me %f",
+            "env A=1 sudo -u me %f",
+        ] {
+            assert!(of(unclear), "{unclear}");
+        }
+        for clear in [
+            "view %f",
+            "view -o L %f",
+            "env view %f",
+            "env A=1 view --single %f",
+            "sudo -u me view %f",
+            "sudo -u me -- view %f",
+            "sudo --user=me view %f",
+            "stdbuf -o L view %f",
+            "nice -n 10 view %f",
+            "timeout 5s view %f",
+            "timeout infinity view %f",
+            "foot -e vim %f",
+        ] {
+            assert!(!of(clear), "{clear}");
         }
     }
 }
