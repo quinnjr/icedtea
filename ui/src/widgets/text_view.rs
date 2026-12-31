@@ -37,10 +37,10 @@ use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 use crate::window::pointer::Kinetic;
 
-/// The floor `measure` reports for an empty buffer's width — a real caret's
-/// worth of area, so the node is never zero-area and so never unhittable
-/// (`window/pointer.rs::descend` skips zero-area nodes outright).
-const CARET_WIDTH_PX: f32 = 8.0;
+/// The least width that a view asks for, or all there is if the layout says that it is less, which
+/// it does not always. An empty one can be hit with the pointer then, and there is room to see
+/// something of what is composed in it, which is no part of its text yet.
+const LEAST_WIDTH: f32 = 48.0;
 
 /// A `GtkTextView` over `text`.
 #[must_use]
@@ -134,7 +134,7 @@ pub struct TextViewC {
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
     pub anchor: Option<usize>,
-    /// Scroll offset in px.
+    /// Scroll offset in px: to the right while what is being composed would not fit otherwise.
     pub scroll: (f32, f32),
     /// Kinetic scrolling state, fed from touch and finger axis events.
     pub kinetic: Kinetic,
@@ -448,6 +448,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         Kind::TextView
     }
 
+    fn caret_place(
+        &self,
+        tree: &crate::layout::LayoutTree,
+        node: &Node,
+    ) -> Option<crate::text_input::CaretPlace> {
+        tree.allocation(node)?;
+        let caret = self.layout.caret_rect(self.cursor);
+        Some(caret_surface_rect(tree, node, &caret, self.scroll))
+    }
+
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         node.add_class("view");
         // The focus ring only walks nodes carrying `FOCUSABLE_CLASS`
@@ -555,7 +565,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
             if let Some(local) = left_press(&shifted) {
-                self.cursor = clamp_to_boundary(&self.buffer, self.layout.byte_at(local));
+                let at = (local.0 + self.scroll.0, local.1 + self.scroll.1);
+                self.cursor = clamp_to_boundary(&self.buffer, self.layout.byte_at(at));
                 self.anchor = None;
                 self.sync_selection();
                 cx.handled = true;
@@ -636,15 +647,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         available: (Option<f32>, Option<f32>),
         cx: &mut BuildCx<'_>,
     ) -> Option<(f32, f32)> {
-        self.reshape(cx, available.0.filter(|w| w.is_finite() && *w > 0.0));
+        let room = available.0.filter(|w| w.is_finite() && *w > 0.0);
+        self.reshape(cx, room);
         let (w, h) = self.layout.size();
-        // Plan reconciliation: `TextLayout::size` alone measures an empty
-        // buffer to zero width, and a zero-area node is one the hit-tester
-        // (`window/pointer.rs::descend`) skips outright — an empty
-        // `TextView` could never be clicked into focus. GTK reserves the
-        // caret's own width even with nothing typed yet; `CARET_WIDTH_PX`
-        // is that floor, so the node always has *some* area to hit.
-        Some((w.max(CARET_WIDTH_PX), h))
+        let least = room.map_or(LEAST_WIDTH, |room| room.min(LEAST_WIDTH));
+        Some((w.max(least), h))
     }
 
     fn measure_styled(
@@ -669,47 +676,43 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
         let content = alloc.content_box;
+        // An in-flight composition paints at the caret. A text view never
+        // masks, so the raw preedit text is what shows.
+        let preedit = self.preedit.as_ref();
+        let composed =
+            preedit.map(|preedit| crate::widgets::edit::ComposedLine::of(preedit, style, cx));
+        let caret = self.layout.caret_rect(self.cursor);
+        self.scroll.0 = composed
+            .as_ref()
+            .map_or(0.0, |it| it.scroll_for(caret.x, content.width));
+        if composed.is_some() {
+            // With the caret at its end. It does not go on over what is beside the view.
+            let shown = Rect::new(content.x, content.y, content.width + 1.0, content.height);
+            canvas.save();
+            crate::scale::clip_rect(canvas, &shown, true);
+        }
+        let origin = (content.x - self.scroll.0, content.y - self.scroll.1);
         for rect in self.layout.selection_rects(self.selection_range()) {
-            let placed = Rect::new(
-                content.x + rect.x,
-                content.y + rect.y,
-                rect.width,
-                rect.height,
-            );
+            let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
+            let placed = Rect::new(x, y, rect.width, rect.height);
             crate::scale::draw_rect(
                 canvas,
                 &placed,
                 &crate::widgets::edit::selection_paint(style, cx),
             );
         }
-        self.layout.draw(
-            canvas,
-            (content.x - self.scroll.0, content.y - self.scroll.1),
-            style.color(),
-        );
-        // An in-flight composition paints at the caret, ahead of it. A text
-        // view never masks, so the raw preedit text is what shows.
-        if let Some(preedit) = self.preedit.as_ref() {
-            let caret = self.layout.caret_rect(self.cursor);
-            crate::widgets::edit::paint_preedit_run(
-                canvas,
-                &content,
-                style,
-                &caret,
-                self.scroll,
-                &preedit.text,
-                cx,
-            );
+        self.layout.draw(canvas, origin, style.color());
+        let at = (origin.0 + caret.x, origin.1 + caret.y);
+        if let Some(composed) = &composed {
+            composed.draw(canvas, at, style, cx);
         }
-        if self.focused {
-            let caret = self.layout.caret_rect(self.cursor);
-            let placed = Rect::new(
-                content.x + caret.x - self.scroll.0,
-                content.y + caret.y - self.scroll.1,
-                1.0,
-                caret.height,
-            );
+        let shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
+        if let Some(shift) = shift.filter(|_| self.focused) {
+            let placed = Rect::new(at.0 + shift, at.1, 1.0, caret.height);
             crate::scale::draw_rect(canvas, &placed, &crate::paint::fill_paint(style.color()));
+        }
+        if composed.is_some() {
+            canvas.restore();
         }
         true
     }
@@ -750,6 +753,24 @@ mod tests {
         assert_eq!(lines(&mut c, Some(Prop::Enum(1))), 2);
         assert!(lines(&mut c, Some(Prop::Enum(2))) > 2);
         assert_eq!(lines(&mut c, Some(Prop::None)), 1);
+    }
+
+    /// An empty view asks for some width, but for no more than the layout says there is.
+    // Mutation checks: ask for none; ask for it in any case.
+    #[test]
+    fn an_empty_view_takes_what_width_there_is() {
+        let node = Node::new("textview");
+        let mut hx = Headless::new();
+        let props = Props::default();
+        let mut c = <TextViewC as Controller<()>>::build(&node, &props, &mut hx.cx());
+        let mut width = |room| {
+            let size = Controller::<()>::measure(&mut c, (room, None), &mut hx.cx());
+            size.expect("a size").0
+        };
+        assert_eq!(
+            [None, Some(200.0), Some(20.0)].map(&mut width),
+            [48.0, 48.0, 20.0]
+        );
     }
 
     /// Mutation checks: keep the steps; drop them for the same text as well.

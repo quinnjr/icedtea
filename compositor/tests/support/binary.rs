@@ -19,8 +19,10 @@ impl Drop for Killed {
     }
 }
 
+/// The limit is for a program that never gets there. To start on a machine that others keep busy has
+/// taken more than 20 s, for what is done within 0.1 s otherwise.
 pub fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(found) = poll() {
             return found;

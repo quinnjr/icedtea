@@ -40,6 +40,8 @@ mkdir "$dir/theme.$ICEDTEA_ICON_THEME.$$"
 [ -e "$dir/ready" ] || case $name in
     slow*) exec sleep 60;;
     killed*) kill -KILL $$;;
+    # The disk has to read it first.
+    cold*) mkdir "$dir/$name.read" && exec sleep 60;;
 esac
 for side in "${sizes[@]}"; do
     case $name in
@@ -165,7 +167,8 @@ fn another_theme_is_drawn_at_once() {
 /// afterwards though nobody asks again.
 ///
 /// Mutation check: take a helper that was killed for one that got to its end;
-/// or do not try again; or do not tell who looked.
+/// or do not try again; or do not tell who looked; or say that all are drawn while one waits for
+/// the next try.
 #[test]
 fn an_icon_that_was_late_comes_by_itself() {
     let _alone = alone();
@@ -179,6 +182,8 @@ fn an_icon_that_was_late_comes_by_itself() {
         for _ in 0..50 {
             let drawn = paint(&mut theme, &path, 24, 1);
             assert_eq!(drawn.is_some(), name == "half", "{name}");
+            // Of `half` the size that is asked for is there.
+            assert_eq!(icedtea_icons::all_drawn(), name == "half", "{name}");
             std::thread::sleep(Duration::from_millis(2));
         }
         std::fs::write(dir.path().join("ready"), "").expect("written");
@@ -186,7 +191,29 @@ fn an_icon_that_was_late_comes_by_itself() {
         // The last word is "yes": nothing is owed any more.
         std::thread::sleep(Duration::from_millis(1500));
         assert!(started(dir.path(), name) <= 3, "{name}");
+        assert!(icedtea_icons::all_drawn(), "{name}");
     }
+}
+
+/// The first try is too short for a cold disk. What it has read by then is there for the next,
+/// which does not let the user look at a hole for long.
+// Mutation check: wait a second before it.
+#[test]
+fn an_icon_from_a_cold_disk_is_not_waited_for_twice() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The machine may have other things to do: once is enough.
+    let mut waited = (0..5).map(|n| {
+        let path = dir.path().join(format!("cold{n}"));
+        let (mut theme, news) = painter();
+        assert_eq!(paint(&mut theme, &path, 24, 1), None);
+        news.recv_timeout(AGES).expect("the first try is over");
+        let began = Instant::now();
+        paint_until(&mut theme, &news, &path, 24);
+        assert_eq!(started(dir.path(), &format!("cold{n}")), 2);
+        began.elapsed()
+    });
+    assert!(waited.any(|waited| waited < Duration::from_millis(700)));
 }
 
 /// The same when no helper can be started.

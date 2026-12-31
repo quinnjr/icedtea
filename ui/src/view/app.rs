@@ -2193,6 +2193,16 @@ fn sync_focus<Msg: Clone + 'static>(
     out
 }
 
+/// Where the caret of what has the focus is on its surface.
+fn caret_place<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<crate::text_input::CaretPlace> {
+    let node = rt.focus.focus()?;
+    let popups = rt.popups.iter().map(|it| (&it.instances, &it.layout));
+    std::iter::once((&rt.instances, &rt.layout))
+        .chain(popups)
+        .find_map(|(instances, tree)| Some((instance_for(instances, &node)?, tree)))
+        .and_then(|(instance, tree)| instance.controller.caret_place(tree, &node))
+}
+
 /// Whether `node` or any ancestor of it is recorded `display: none`.
 ///
 /// `LayoutTree::is_displayed` answers for the node it was asked about only,
@@ -4136,6 +4146,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     let shown = (picture, Some(&buffer[..]));
                     tree.check(&mut look, images, now, shown, &has_other_icons)?;
                 }
+            }
+
+            // As it is seen from now on. Who has just got the focus told of where it was before
+            // the layout, or of nowhere.
+            if let Some(place) = caret_place(&rt) {
+                window.ime_moved(place);
             }
 
             // What a paint has found, or the check, is owed, too.

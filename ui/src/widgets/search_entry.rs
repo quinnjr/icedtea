@@ -84,6 +84,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         Kind::SearchEntry
     }
 
+    fn caret_place(
+        &self,
+        tree: &crate::layout::LayoutTree,
+        node: &Node,
+    ) -> Option<crate::text_input::CaretPlace> {
+        self.edit.shown_place(tree, node)
+    }
+
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         node.add_class("search");
         // P3's focus ring only walks nodes carrying `FOCUSABLE_CLASS`, and

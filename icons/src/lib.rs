@@ -51,7 +51,7 @@ pub use icedtea_desktop_entry as entry;
 
 pub use chosen::choose_theme;
 pub use color::{GRAPHIC_CONTRAST, Rgba};
-pub use drawn::Look;
+pub use drawn::{Look, all_drawn};
 pub use picture::Picture;
 pub use theme::{
     DirKind, IconEnv, IconFile, IconListing, IconTheme, Palette, SubDir, ThemeIndex,

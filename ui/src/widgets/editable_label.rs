@@ -91,6 +91,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         Kind::EditableLabel
     }
 
+    fn caret_place(
+        &self,
+        tree: &crate::layout::LayoutTree,
+        node: &Node,
+    ) -> Option<crate::text_input::CaretPlace> {
+        self.edit.shown_place(tree, node)
+    }
+
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let stack = Node::new("stack");
         node.append_child(&stack);

@@ -27,7 +27,7 @@ use support::{MockClip, MockWm, TempDir};
 
 const APP: &str = "late-app";
 
-/// How long the helpers are no good: well into the second try.
+/// How long the helpers are no good: well after the second try.
 const LATE: Duration = Duration::from_secs(3);
 
 /// How many pixels of the screen are the app's icon.

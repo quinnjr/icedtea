@@ -21,8 +21,14 @@ use crate::picture::Picture;
 /// How long a helper has each time an icon is tried, and how long the pause is
 /// before the next. After the last there is no next: the icon cannot be drawn,
 /// or not without more than a helper may use.
-const TRIES: [(Duration, Duration); 4] = [
-    (Duration::from_millis(500), Duration::from_secs(1)),
+///
+/// The first is short, so that a file that hangs holds up the others for no longer. That is too
+/// short for a disk that is busy or has not read any of this yet, as after an update. The next
+/// one, which has the time and does not take it from the others, comes at once then: nothing is
+/// shown in the meantime.
+const TRIES: [(Duration, Duration); 5] = [
+    (Duration::from_millis(500), Duration::from_millis(100)),
+    (Duration::from_secs(2), Duration::from_secs(1)),
     (Duration::from_secs(2), Duration::from_secs(5)),
     (Duration::from_secs(4), Duration::from_secs(25)),
     (Duration::from_secs(8), Duration::ZERO),
@@ -34,9 +40,14 @@ const RECHECK: Duration = Duration::from_secs(1);
 /// The same for one that was given up.
 const RECHECK_GIVEN_UP: Duration = Duration::from_secs(60);
 
-/// The most helpers at once, and how many of them may be busy with icons that
-/// were tried before.
+/// The most helpers at once. Half of [those there may be](most_at_once) may be busy with icons
+/// that were tried before, and the others with a second try if nothing else is to be done.
 const MAX_AT_ONCE: usize = 8;
+
+fn most_at_once() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    cores.clamp(2, MAX_AT_ONCE)
+}
 
 /// The most bytes of pixels kept, but for those in use: the icons of a thousand
 /// apps, at every size the shell shows them.
@@ -112,6 +123,9 @@ struct Entry {
     epoch: u64,
     /// Whether a helper is at it.
     busy: bool,
+    /// Whether it was to be painted, and there was nothing to paint, since a helper had the last
+    /// word on it.
+    is_missed: bool,
     /// How often in a row a helper did not get to its end.
     tries: usize,
     /// Whether that was as often as it may be.
@@ -172,6 +186,7 @@ impl Entry {
             wanted: Vec::new(),
             epoch: 0,
             busy: false,
+            is_missed: false,
             tries: 0,
             given_up: false,
             due: now,
@@ -276,6 +291,7 @@ impl Entry {
             grown -= old.map_or(0, |old| old.bytes().len() as isize);
         }
         if done {
+            self.is_missed = false;
             (self.tries, self.given_up) = (0, false);
             return (news, grown);
         }
@@ -293,6 +309,7 @@ impl Entry {
             return (news, grown);
         }
         tracing::debug!(icon = %task.icon.icon.display(), "an icon was given up");
+        self.is_missed = false;
         (self.tries, self.given_up) = (0, true);
         for size in std::mem::take(&mut self.wanted) {
             // The picture there was is better than none.
@@ -334,17 +351,26 @@ impl Table {
         entry
     }
 
-    /// The next icon to have drawn: those that were never tried go first.
-    fn next(&mut self) -> Next {
+    /// The next icon to have drawn: a hole on the screen goes first, and of those one that was
+    /// never tried. Else a menu has to wait for its own icons until those of all apps are drawn,
+    /// which are asked for as it opens.
+    fn next(&mut self, most: usize) -> Next {
         let now = Instant::now();
-        let may_retry = self.retrying < MAX_AT_ONCE / 2;
         let idle = |entry: &Entry| !entry.busy && !entry.wanted.is_empty();
+        let is_untried = |entry: &Entry| idle(entry) && entry.tries == 0;
+        // A helper with nothing else to do may as well try a second time. Not a third: its
+        // file most likely hangs, and what is asked for in the meantime would find all of them stuck.
+        let most_tries = match self.retrying < most / 2 {
+            true => TRIES.len(),
+            false if self.icons.values().any(is_untried) => 0,
+            false => 1,
+        };
         let ready = self
             .icons
             .iter_mut()
             .filter(|(_, entry)| idle(entry) && entry.due <= now)
-            .filter(|(_, entry)| entry.tries == 0 || may_retry)
-            .min_by_key(|(_, entry)| (entry.tries, entry.due));
+            .filter(|(_, entry)| entry.tries <= most_tries)
+            .min_by_key(|(_, entry)| (!entry.is_missed, entry.tries, entry.due));
         if let Some((icon, entry)) = ready {
             entry.busy = true;
             let sizes: Vec<Size> = entry.wanted.iter().copied().take(MAX_SIZES).collect();
@@ -402,7 +428,10 @@ pub(crate) fn look(icon: &Icon, size: Size, listener: Option<&Arc<Listener>>) ->
         (Some(picture), _) => Look::Picture(picture.clone()),
         // Also while it is looked at again.
         (None, Some(answer)) if matches!(answer.found, Found::Nothing) => Look::Nothing,
-        (None, _) => entry.without(),
+        (None, _) => {
+            entry.is_missed = true;
+            entry.without()
+        }
     };
     see_to(table, icon);
     look
@@ -435,6 +464,14 @@ pub(crate) fn can_be_drawn(
     };
     see_to(table, icon);
     answer
+}
+
+/// Whether there is a last word on each icon that was looked for: it is drawn, or will not be.
+/// Whoever looked for one may not have heard of that yet.
+#[must_use]
+pub fn all_drawn() -> bool {
+    // What a helper is at is wanted until it is done.
+    table().icons.values().all(|entry| entry.wanted.is_empty())
 }
 
 /// Everything may be another by now: look at each icon again when it is next
@@ -500,8 +537,7 @@ fn see_to(mut table: MutexGuard<'static, Table>, icon: &Icon) {
         return;
     }
     // One that sleeps later finds it by itself.
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    if table.threads >= cores.clamp(2, MAX_AT_ONCE) {
+    if table.threads >= most_at_once() {
         return;
     }
     let Some(helper) = helper::installed() else {
@@ -520,7 +556,7 @@ fn see_to(mut table: MutexGuard<'static, Table>, icon: &Icon) {
 fn work(helper: &Helper) {
     let mut table = table();
     loop {
-        match table.next() {
+        match table.next(most_at_once()) {
             Next::Draw(task) => {
                 drop(table);
                 let told = draw(helper, &task);
@@ -625,9 +661,9 @@ mod tests {
             assert!(!entry.given_up);
             run(&mut entry, drawing(vec![], End::Cut));
             assert_eq!(entry.without(), Look::Late);
-            pauses.push((entry.due - before).as_secs());
+            pauses.push((entry.due - before).as_millis() / 100);
         }
-        assert_eq!(pauses, [1, 5, 25]);
+        assert_eq!(pauses, [1, 10, 50, 250]);
         assert!(run(&mut entry, drawing(vec![], End::Cut)).0, "news");
         assert_eq!(entry.without(), Look::Nothing);
         entry.want(SIZE, true);
@@ -664,6 +700,79 @@ mod tests {
             entry.want(SIZE, true);
             let gone = drawing(vec![Piece::Nothing { version: 2 }], End::Finished);
             assert_eq!(run(&mut entry, gone), (news, 0));
+        }
+    }
+
+    fn icon(name: &str) -> Icon {
+        Icon {
+            icon: name.into(),
+            symbolic: false,
+        }
+    }
+
+    /// One of `table` that was asked for `age` milliseconds ago.
+    fn add(table: &mut Table, name: &str, is_missed: bool, tries: usize, age: u64) {
+        let mut entry = Entry::new(Instant::now() - Duration::from_millis(age));
+        entry.want(SIZE, true);
+        (entry.is_missed, entry.tries) = (is_missed, tries);
+        table.icons.insert(icon(name), entry);
+    }
+
+    /// What `most` helpers that never end would be given.
+    fn given(table: &mut Table, most: usize) -> Vec<OsString> {
+        let tasks = std::iter::from_fn(|| match table.next(most) {
+            Next::Draw(task) => Some(task.icon.icon),
+            _ => None,
+        });
+        tasks.collect()
+    }
+
+    /// What is missing on the screen is drawn before what somebody asked about, however many and
+    /// however long ago.
+    // Mutation checks: go by the time alone; by the tries first.
+    #[test]
+    fn a_hole_on_the_screen_goes_first() {
+        let mut table = Table::default();
+        add(&mut table, "asked", false, 0, 9);
+        add(&mut table, "asked again", false, 1, 8);
+        add(&mut table, "missed", true, 0, 1);
+        add(&mut table, "missed again", true, 1, 5);
+        let all = ["missed", "missed again", "asked", "asked again"];
+        assert_eq!(given(&mut table, 8), all);
+    }
+
+    /// Half of the helpers there may be are for what was never tried. If there is nothing of that,
+    /// they do a second try, but no later one: those take long, and it may come to more.
+    // Mutation checks: keep them idle; let them do a second try though something was never tried;
+    // or a third one; let as many be tried again on a machine with few cores as on others.
+    #[test]
+    fn idle_helpers_try_a_second_time() {
+        let mut table = Table::default();
+        add(&mut table, "third", true, 2, 9);
+        add(&mut table, "third too", true, 2, 8);
+        assert_eq!(given(&mut table, 2), ["third"]);
+        add(&mut table, "second", true, 1, 7);
+        add(&mut table, "untried", false, 0, 1);
+        assert_eq!(given(&mut table, 2), ["untried", "second"]);
+        table.retrying = 0;
+        assert_eq!(given(&mut table, 2), ["third too"]);
+    }
+
+    /// An icon that is late is still missing. Nobody who shows it says so again.
+    // Mutation check: take a helper that was cut off for the last word.
+    #[test]
+    fn a_hole_is_one_until_the_last_word() {
+        for finishes in [true, false] {
+            let mut entry = Entry::new(Instant::now());
+            entry.is_missed = true;
+            entry.want(SIZE, true);
+            for _ in 1..TRIES.len() {
+                run(&mut entry, drawing(vec![], End::Cut));
+                assert!(entry.is_missed);
+            }
+            let end = if finishes { End::Finished } else { End::Cut };
+            run(&mut entry, drawing(vec![], end));
+            assert!(!entry.is_missed && entry.given_up != finishes);
         }
     }
 
