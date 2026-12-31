@@ -688,6 +688,7 @@ default.
 | `thunar.service` in three session files | gone, with the unit that clears up after it |
 | `xdg/Thunar/uca.xml`, `thunar.xml`, `thunar-volman.xml` | gone |
 | `inode/directory=thunar.desktop` | `org.icedtea.Files.desktop` |
+| our `.desktop` entry has no `MimeType` | `MimeType=inode/directory;`. It sorts before Thunar's, so with that it would be the default wherever our `mimeapps.list` is not |
 | Thunar's `FileManager1` service file | ours |
 
 What the user loses with it is said in the release notes: thumbnails of videos and PDFs, and

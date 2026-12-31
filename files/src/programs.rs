@@ -277,6 +277,16 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// Folders stay with the user's file manager until ours can do all that one does. An entry that
+    /// claims them takes them wherever no list of ours says otherwise.
+    // Mutation check: have the entry claim `inode/directory`.
+    #[test]
+    fn our_own_entry_claims_no_files() {
+        let entry = include_str!("../data/org.icedtea.Files.desktop");
+        assert!(entry.contains("Exec=icedtea-files %U\n"));
+        assert!(!entry.contains("MimeType"), "{entry}");
+    }
+
     fn apps() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("a directory");
         for (id, rest) in [
