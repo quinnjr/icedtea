@@ -201,14 +201,15 @@ fn names_in(word: &str) -> Vec<String> {
 }
 
 /// Whether `word` is what a wrapper goes by: a number, a time as `5s` or `infinity`, or some
-/// processors as `0-3,8` or `0xf`.
+/// processors as `0-3,8` or `0xf`. All that starts as a hexadecimal number counts as one: some take
+/// `0x1.8p3s` too.
 fn is_number(word: &str) -> bool {
     let time = word.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(word);
     let is_list = |byte: u8| byte.is_ascii_digit() || b",-:".contains(&byte);
-    let hex = word.strip_prefix("0x").filter(|hex| !hex.is_empty());
     // That takes `inf` and `infinity` too.
     time.parse::<f64>().is_ok()
-        || hex.is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || word.starts_with("0x")
+        || word.starts_with("0X")
         || (word.starts_with(|c: char| c.is_ascii_digit()) && word.bytes().all(is_list))
 }
 
@@ -573,6 +574,10 @@ mod tests {
             "timeout infinity %f",
             "timeout -k 5 infinity %f",
             "timeout -k 5 INFs %f",
+            "timeout -k 5 0x5s %f",
+            "timeout -k 5 0X5 %f",
+            "timeout -k 5 0x1.8 %f",
+            "timeout -k 5 0x1p3 %f",
             "primusrun %f",
             "taskset 0xf %f",
             "taskset -a 0-3,8 %f",
