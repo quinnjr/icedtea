@@ -388,6 +388,22 @@ impl Cells {
         }
     }
 
+    /// Whether its icon is a sheet of paper, which is nearly white.
+    fn is_sheet(&self) -> bool {
+        let others = ["folder", "application-x-executable", "package-x-generic"];
+        !others.contains(&self.icon)
+    }
+
+    /// Its icon among the others, which has some grey behind it if it needs that.
+    fn picture(&self, px: i32) -> View<Msg> {
+        let icon = image_named(self.icon).pixel_size(px);
+        if self.is_sheet() {
+            icon.class("sheet")
+        } else {
+            icon
+        }
+    }
+
     /// All of it, for who does not see it.
     fn spoken(&self) -> String {
         let all = [&*self.name, self.kind, &*self.size, &*self.changed];
@@ -556,7 +572,7 @@ fn grip(part: View<Msg>, id: &Id) -> View<Msg> {
 }
 
 fn tile(id: &Id, cells: &Cells) -> View<Msg> {
-    let icon = image_named(cells.icon).pixel_size(56);
+    let icon = cells.picture(56);
     let icon = icon.halign(Align::Center).height_request(58);
     let name = w::label(&cells.name)
         .wrap_mode(WrapMode::WordChar)
@@ -606,10 +622,7 @@ fn in_columns(name: View<Msg>, columns: &[(By, i32)], cell: impl Fn(By) -> View<
 }
 
 fn table_row(id: &Id, cells: &Cells, columns: &[(By, i32)]) -> View<Msg> {
-    let icon = image_named(cells.icon)
-        .pixel_size(22)
-        .width_request(22)
-        .valign(Align::Center);
+    let icon = cells.picture(22).width_request(22).valign(Align::Center);
     let name = row([icon, text(&cells.name)]).spacing(11);
     // What is beside the name is as empty as what is below the last row.
     let name = grip(name.halign(Align::Start), id);
@@ -704,8 +717,14 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
     if !cells.changed.is_empty() {
         facts.push(fact("Changed", &cells.changed));
     }
+    let picture = picture.id("picture").height_request(PICTURE.1);
+    let picture = if cells.is_sheet() {
+        picture.class("sheet")
+    } else {
+        picture
+    };
     let mut parts = vec![
-        picture.id("picture").height_request(PICTURE.1),
+        picture,
         lines(&cells.name, 20).class("name").id("name"),
         column(facts).spacing(8),
     ];
