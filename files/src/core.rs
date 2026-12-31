@@ -784,6 +784,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if state.layout != layout {
                 state.layout = layout;
                 state.reveal_again(state.top.clone().or_else(|| state.selected.clone()));
+                return vec![Effect::Focus];
             }
             Vec::new()
         }

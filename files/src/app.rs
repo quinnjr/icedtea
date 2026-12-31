@@ -24,9 +24,9 @@ use crate::work::{PATIENCE, Worker};
 /// How long a question is there before it can be answered with yes.
 const READ: Duration = Duration::from_secs(1);
 
-const SIZE: (u32, u32) = (1000, 608);
+pub(crate) const SIZE: (u32, u32) = (1000, 608);
 /// Narrower, the way to a folder and the table have no room.
-const MIN_SIZE: (u32, u32) = (640, 360);
+pub(crate) const MIN_SIZE: (u32, u32) = (640, 360);
 
 /// The model of the loop: a [`State`], and all that is outside it.
 pub struct Model {
@@ -111,7 +111,7 @@ impl Model {
             Effect::SetTitle(title) => Cmd::SetTitle(title),
             Effect::OpenMenu(x, y) => self.open_menu(x, y),
             Effect::CloseMenu(key) => Cmd::ClosePopup(key),
-            // The bar has it before there is anything else.
+            // Who has just pressed something in the bar goes on with the items.
             Effect::Focus => Cmd::FocusBack {
                 id: ITEMS.to_owned(),
                 from: Some(COMMANDS.to_owned()),

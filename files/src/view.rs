@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use icedtea_ui::css::value::image::IconRef;
 use icedtea_ui::layout::{Align, children_per_line};
 use icedtea_ui::text::{Ellipsize, WrapMode};
 use icedtea_ui::view::builders::{
@@ -15,7 +16,7 @@ use icedtea_ui::widgets::image::{ImageExt, image_named};
 use icedtea_ui::widgets::label::LabelExt;
 use icedtea_ui::widgets::picture::picture_sized;
 use icedtea_ui::widgets::popover::PopoverExt;
-use icedtea_ui::widgets::popover_menu::{popover_menu, popover_menu_item};
+use icedtea_ui::widgets::popover_menu::{PopoverMenuItemExt, popover_menu, popover_menu_item};
 use icedtea_ui::widgets::toggle_button::ToggleButtonExt;
 use icedtea_ui::widgets::types::{Orientation, Policy};
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
@@ -44,6 +45,10 @@ const COLUMNS_GAP: i32 = 12;
 /// How much the names have at least, with what is around a row.
 const NAME_PX: i32 = 136;
 /// A row of the menu, and what is above and below them all.
+/// How many lines the name has in the panel at most, and how long one is that fits in them
+/// whatever its letters are.
+const NAME_LINES: i32 = 4;
+const SHORT_NAME: usize = 40;
 const MENU_ROW_PX: u32 = 32;
 const MENU_PADDING_PX: u32 = 10;
 const MENU_PX: u32 = 220;
@@ -67,12 +72,6 @@ fn row(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
 /// A row whose parts are at its start: those of a box are in its middle if none expands.
 fn from_start(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
     row(parts.into_iter().chain([space()]))
-}
-
-/// The same from the top.
-fn from_top(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
-    let rest = w::box_(Orientation::Vertical, []).key("rest").vexpand(true);
-    column(parts.into_iter().chain([rest]))
 }
 
 fn column(parts: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
@@ -192,14 +191,20 @@ fn icon_button(button: View<Msg>, icon: &str, name: &str) -> View<Msg> {
 
 /// What can be done. Commands join it with the step that has them do something.
 fn commands(state: &State) -> View<Msg> {
-    let toggle = |id, icon, name, is_on, msg: Msg| {
+    let toggle = |id, icon, name, is_on| {
         icon_button(View::new(Kind::ToggleButton), icon, name)
             .id(id)
             .active(is_on)
-            .on_toggle(move |_| msg.clone())
     };
-    let layout =
-        |id, icon, name, layout| toggle(id, icon, name, state.layout == layout, Msg::Show(layout));
+    // One of these is on, whichever is pressed.
+    let layout = |id, icon, name, layout| {
+        toggle(id, icon, name, state.layout == layout)
+            .group("layout")
+            .on_toggle(move |is_on| match is_on {
+                true => Msg::Show(layout),
+                false => Msg::Nothing,
+            })
+    };
     row([
         space(),
         layout("as_icons", "view-grid-symbolic", "Icons", Layout::Icons),
@@ -214,8 +219,8 @@ fn commands(state: &State) -> View<Msg> {
             "sidebar-show-right-symbolic",
             "Details panel",
             state.has_panel(),
-            Msg::TogglePanel,
         )
+        .on_toggle(|_| Msg::TogglePanel)
         .sensitive(state.panel_fits()),
     ])
     .spacing(2)
@@ -290,6 +295,17 @@ fn way(state: &State) -> View<Msg> {
     .id("way")
 }
 
+/// What is beside the items, from the top: in a low window it is scrolled, not pressed together.
+fn beside(parts: impl IntoIterator<Item = View<Msg>>, spacing: i32, width: i32) -> View<Msg> {
+    let content = column(parts).spacing(spacing).class("content");
+    w::scrolled_window(content.valign(Align::Start))
+        .hscrollbar_policy(Policy::Never)
+        .width_request(width)
+        .hexpand(false)
+        .vexpand(true)
+        .valign(Align::Fill)
+}
+
 fn sidebar(state: &State) -> View<Msg> {
     let heading = |name| text(name).class("heading").halign(Align::Fill);
     let computer = std::path::Path::new("/");
@@ -317,7 +333,7 @@ fn sidebar(state: &State) -> View<Msg> {
     };
     let is_top = state.folder == computer;
     let top = computer.to_path_buf();
-    from_top([
+    let parts = [
         heading("Places").class("first"),
         w::list_box(places)
             .id("places")
@@ -332,12 +348,10 @@ fn sidebar(state: &State) -> View<Msg> {
             .accessible_name("Devices")
             .selected_if_any(is_top.then_some(0))
             .on_item_activated(move |_| Msg::Go(top.clone())),
-    ])
-    .id("sidebar")
-    .width_request(SIDEBAR_PX)
-    .hexpand(false)
-    .halign(Align::Start)
-    .valign(Align::Fill)
+    ];
+    beside(parts, 0, SIDEBAR_PX)
+        .id("sidebar")
+        .halign(Align::Start)
 }
 
 fn place_row(name: &str, icon: &str) -> View<Msg> {
@@ -684,14 +698,12 @@ fn panel(state: &State) -> View<Msg> {
         None => vec![lines("Select a file to see more about it.", 24).class("dim")],
         Some(entry) => details(state, entry),
     };
-    from_top(parts)
-        .spacing(14)
+    let of = state.selected.as_deref().map(told_apart);
+    beside(parts, 14, PANEL_PX)
         .id("panel")
         .accessible_name("Details")
-        .width_request(PICTURE.0)
-        .hexpand(false)
+        .scroll_reset(&of.unwrap_or_default())
         .halign(Align::End)
-        .valign(Align::Fill)
 }
 
 fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
@@ -723,11 +735,15 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
     } else {
         picture
     };
-    let mut parts = vec![
-        picture,
-        lines(&cells.name, 20).class("name").id("name"),
-        column(facts).spacing(8),
-    ];
+    let name = lines(&cells.name, 20).class("name").id("name");
+    // There is no room for the longest ones: all of it is where the pointer rests on it.
+    let name = name.lines(NAME_LINES).ellipsize(Ellipsize::End);
+    let name = if cells.name.chars().count() > SHORT_NAME {
+        name.tooltip(&cells.name)
+    } else {
+        name
+    };
+    let mut parts = vec![picture, name, column(facts).spacing(8).id("facts")];
     if entry.opens() {
         parts.push(
             w::button("Open")
@@ -746,14 +762,21 @@ pub fn menu(choices: &[Choice], sorted_by: By) -> View<Msg> {
     let rows = choices.iter().map(|choice| match choice {
         Choice::Open(_) => popover_menu_item("Open"),
         Choice::SortBy(by) => {
-            let mark = if *by == sorted_by { "  ✓" } else { "" };
+            let is_by = *by == sorted_by;
             let by = match by {
                 By::Name => "name",
                 By::Changed => "date changed",
                 By::Type => "type",
                 By::Size => "size",
             };
-            popover_menu_item(&format!("Sort by {by}{mark}"))
+            let item = popover_menu_item(&format!("Sort by {by}"));
+            if is_by {
+                item.icon(IconRef::Theme {
+                    name: Rc::from("object-select-symbolic"),
+                })
+            } else {
+                item
+            }
         }
     });
     let menu = popover_menu(rows)
@@ -776,6 +799,7 @@ pub fn menu_size(choices: &[Choice]) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{MIN_SIZE, SIZE};
     use crate::core::tests::{answer, state};
     use crate::core::{Effect, update};
     use crate::listing::What;
@@ -789,7 +813,7 @@ mod tests {
     use icedtea_ui::icons::IconTheme;
     use icedtea_ui::text::FontDatabase;
     use icedtea_ui::view::app::Probe;
-    use icedtea_ui::view::{App, Cmd};
+    use icedtea_ui::view::{App, Cmd, Prop, PropName};
 
     /// As in the mockup.
     fn filled(layout: Layout) -> State {
@@ -1123,5 +1147,103 @@ mod tests {
             assert_eq!(here.len(), 1, "{here:?}");
             assert_ne!(here, keys("/home/me/same"));
         }
+    }
+
+    /// The longest name leaves the facts below it alone, and is whole where the pointer rests on
+    /// it. One that fits is not said twice.
+    // Mutation checks: have as many lines as there are; leave the tooltip out.
+    #[test]
+    fn a_long_name_leaves_room_for_the_facts() {
+        for layout in [Layout::Icons, Layout::Details] {
+            let long = format!("{}.txt", "long-".repeat(48));
+            for (name, has_tip) in [("a.txt", false), (&long, true)] {
+                let place = |height: u32| {
+                    let mut m = filled(layout);
+                    let read = m.read();
+                    let now = m.now.timestamp().as_second();
+                    answer(&mut m, vec![read], vec![entry(name, What::File, 5, now)]);
+                    m.selected = Some(Arc::clone(&m.shown()[0].id));
+                    update(&mut m, Msg::Size(1000, height));
+                    let probe = probe(m, (1000, height), ColorScheme::Dark);
+                    let find = |id: &str| {
+                        let mut nodes = probe.root().descendants();
+                        nodes.find(|node| node.id().is_some_and(|got| got.as_str() == id))
+                    };
+                    let place = |id: &str| {
+                        let there = probe.allocation(&find(id).expect(id));
+                        there.expect("laid out").border_box
+                    };
+                    (place("name"), place("facts"), place("open"))
+                };
+                // With all the room it wants, in the window as it opens, and in the lowest one.
+                let tall = place(4000);
+                for height in [SIZE.1, MIN_SIZE.1] {
+                    let (name_at, facts, open) = place(height);
+                    let heights = [name_at.height, facts.height, open.height];
+                    assert_eq!(heights, [tall.0.height, tall.1.height, tall.2.height]);
+                    assert!(name_at.bottom() <= facts.y, "{name_at:?} {facts:?}");
+                    assert!(facts.bottom() <= open.y, "{facts:?} {open:?}");
+                    if height == SIZE.1 {
+                        assert!(open.bottom() <= height as f32, "{open:?}");
+                    }
+                }
+
+                let mut m = filled(layout);
+                let read = m.read();
+                answer(&mut m, vec![read], vec![entry(name, What::File, 5, 0)]);
+                let parts = details(&m, &m.shown()[0]);
+                let label = parts
+                    .iter()
+                    .find(|part| part.props.str(PropName::Id) == Some("name"));
+                let tip = label.expect("the name").props.str(PropName::Tooltip);
+                assert_eq!(tip, has_tip.then_some(name));
+            }
+        }
+    }
+
+    /// Nothing in the sidebar is on something else in the lowest window.
+    // Mutation check: leave the scrolling out.
+    #[test]
+    fn the_sidebar_is_not_pressed_together() {
+        let of = |height: u32| {
+            let mut m = filled(Layout::Icons);
+            for at in 0..6 {
+                m.places.push(crate::places::Place {
+                    name: format!("Place {at}"),
+                    icon: "folder-symbolic",
+                    path: format!("/home/me/{at}").into(),
+                });
+            }
+            update(&mut m, Msg::Size(MIN_SIZE.0, height));
+            let probe = probe(m, (MIN_SIZE.0, height), ColorScheme::Dark);
+            let list = probe
+                .root()
+                .descendants()
+                .find(|node| node.id().is_some_and(|id| id.as_str() == "places"));
+            let content = list.and_then(|list| list.parent()).expect("the content");
+            let parts = content.children().into_iter();
+            let parts = parts.map(|part| probe.allocation(&part).expect("a place").border_box);
+            parts.map(|at| (at.y, at.height)).collect::<Vec<_>>()
+        };
+        let all = of(MIN_SIZE.1);
+        assert_eq!(all, of(4000));
+        assert!(all.len() == 4 && all.windows(2).all(|two| two[0].0 + two[0].1 <= two[1].0));
+    }
+
+    /// The order that there is has a mark in the menu that is no letter: not every font has one.
+    // Mutation check: have it in the text.
+    #[test]
+    fn the_order_is_marked_with_an_icon() {
+        let choices = [By::Name, By::Size].map(Choice::SortBy);
+        let menu = menu(&choices, By::Size);
+        let items = menu.children[0].props.get(PropName::Menus);
+        let Some(Prop::Items(items)) = items else {
+            panic!("{items:?}");
+        };
+        let of = |at: usize| (&*items[at].text, items[at].icon.is_some());
+        assert_eq!(
+            [of(0), of(1)],
+            [("Sort by name", false), ("Sort by size", true)]
+        );
     }
 }

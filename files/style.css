@@ -57,6 +57,9 @@ window {
 /* The places. */
 #sidebar {
     background-color: @sidebar_bg;
+}
+
+#sidebar .content {
     padding: 8px 0;
 }
 
@@ -188,6 +191,9 @@ window {
 #panel {
     background-color: @raised_bg;
     border-left: 1px solid @line;
+}
+
+#panel .content {
     padding: 20px 18px;
 }
 

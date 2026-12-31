@@ -19,6 +19,8 @@ const PAUSE: Duration = Duration::from_millis(700);
 const READ: Duration = Duration::from_millis(1300);
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
+const KEY_HOME: u32 = 102;
+const KEY_END: u32 = 107;
 
 type Call = (String, Vec<String>);
 
@@ -64,6 +66,9 @@ fn files_open_with_their_programs() {
         write("a.txt", b"text");
         write("odd.bin", b"\0\x01");
         write("setup.exe", b"MZ");
+        for at in 0..40 {
+            write(&format!("z{at:02}"), b"");
+        }
         write(
             "../mime/globs2",
             b"50:text/plain:*.txt\n50:application/x-test-exe:*.exe\n",
@@ -116,6 +121,15 @@ fn files_open_with_their_programs() {
     files.keyboard.key_press(KEY_ESC);
     is_gone(&files);
     assert!(calls.recv_timeout(PAUSE).is_err(), "nobody agreed");
+    // It goes on from there, and what it comes to comes into view.
+    for (key, item) in [(KEY_END, "item z39"), (KEY_HOME, "item a.txt")] {
+        files.keyboard.key_press(key);
+        until(item, || {
+            let [_, y, _, h] = files.place(item)?;
+            let [_, top, _, height] = files.place("scroller")?;
+            (y >= top - 1.0 && y + h <= top + height + 1.0).then_some(())
+        });
+    }
     files.click("item setup.exe", LEFT, 2);
     files.wait_for("agree");
     std::thread::sleep(READ);
