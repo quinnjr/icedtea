@@ -477,8 +477,12 @@ impl FlowBoxC {
                     }
                     _ => {}
                 }
-                if let Some((from, _)) = focused
-                    && let Some(at) = self.cursor.filter(|at| *at != from)
+                // Or on the list itself, as an app puts it there. What scrolls goes by the focus,
+                // so that goes along from there as well.
+                let is_own = cx.focus.focus().is_some_and(|it| it.ptr_eq(cx.node));
+                let from = focused.map(|(from, _)| from);
+                if (from.is_some() || is_own && cx.handled)
+                    && let Some(at) = self.cursor.filter(|at| Some(*at) != from)
                     && let Some(child) = self.children.get(at).filter(|child| can_focus(child))
                 {
                     cx.focus.set_focus(Some(child), FocusCause::Keyboard);
@@ -696,6 +700,35 @@ mod tests {
         for name in ["Return", "KP_Enter", "space"] {
             assert_eq!(press(name, false), (vec![1], true), "{name}");
             assert_eq!(press(name, true), (vec![], true), "{name}");
+        }
+    }
+
+    /// Whatever has put the focus on the list itself, an arrow takes it to the item: that is what
+    /// scrolls to it. Also if the keyboard is there already.
+    // Mutation checks: have it go from an item only; only if the keyboard moves.
+    #[test]
+    fn the_focus_goes_along_from_the_list_itself() {
+        use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
+        let node = Node::with_classes(Kind::FlowBox.css_name(), Kind::FlowBox.base_classes());
+        let items: Vec<Node> = (0..4)
+            .map(|_| Node::with_classes("flowboxchild", &[FOCUSABLE_CLASS]))
+            .collect();
+        for item in &items {
+            node.append_child(item);
+        }
+        let mut hx = Headless::new();
+        let mut props = Props::default();
+        props.set(PropName::Selected, Prop::Int(3));
+        let mut c = build_controller::<usize>(Kind::FlowBox, &node, &props, &mut hx.cx());
+        for (key, at) in [("End", 3), ("Home", 0), ("Right", 1), ("End", 3)] {
+            if key == "Right" && Kind::FlowBox == Kind::ListBox {
+                continue;
+            }
+            let mut cx = hx.event_cx(&node);
+            cx.focus.set_focus(Some(&node), FocusCause::Programmatic);
+            c.on_event(&Event::Key(Headless::key(key)), &mut cx);
+            let focus = cx.focus.focus().expect("the focus");
+            assert!(focus.ptr_eq(&items[at]), "{key}");
         }
     }
 }

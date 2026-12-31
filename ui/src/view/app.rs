@@ -1225,7 +1225,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     /// [`App::with_autofocus_first`], landing on the focusable node named
     /// `id` rather than the first one: for a surface whose main widget is
     /// not first in reading order (the launcher's search box, after its
-    /// rail). While no such node is laid out, the first one takes it.
+    /// rail). While no such node is laid out, the first one takes it. A list,
+    /// which Tab goes into and not to, can be named as well, and has it from
+    /// the start.
     #[must_use]
     pub fn with_autofocus_id(mut self, id: &str) -> Self {
         self.autofocus_first = true;
@@ -2251,8 +2253,12 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
         .as_deref()
         .and_then(|id| {
             rt.root.descendants().find(|node| {
+                // What Tab does not go to is only here to have it, and has it before the first
+                // layout too: else a list that takes the place of another would not.
+                let is_ready = !crate::widgets::can_focus(node)
+                    || crate::window::focus::is_focusable(node, &rt.layout);
                 node.id().is_some_and(|got| got.as_str() == id)
-                    && crate::window::focus::is_focusable(node, &rt.layout)
+                    && is_ready
                     && !is_insensitive(node)
                     && !is_hidden(&rt.layout, node)
             })
@@ -5217,6 +5223,76 @@ mod tests {
         };
         assert_eq!(focused("second"), ["second"]);
         assert_eq!(focused("absent"), ["first"]);
+    }
+
+    /// A list that is named has the focus from the start, and so has the one that takes its place,
+    /// which nobody has laid out yet. The first button would be pressed by the next Return.
+    // Mutation check: have only what Tab goes to, or what is laid out, in `autofocus_target`.
+    #[test]
+    fn a_list_that_is_named_keeps_the_focus() {
+        use crate::layout::Align;
+        use crate::view::builders::{box_, button, label, list_box, list_box_row};
+        use crate::widgets::Orientation;
+        let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+        let sink = Rc::clone(&log);
+        App::new(
+            false,
+            move |is_other: &mut bool, msg: &'static str| {
+                sink.borrow_mut().push(msg);
+                *is_other |= msg == "swap";
+                Cmd::None
+            },
+            |is_other: &bool| {
+                let (key, says) = match is_other {
+                    false => ("one", "at one"),
+                    true => ("other", "at other"),
+                };
+                box_(
+                    Orientation::Vertical,
+                    [
+                        button("a").id("first").on_focus_in("at first"),
+                        list_box([list_box_row(label("x"))])
+                            .id("list")
+                            .key(key)
+                            .on_focus_in(says),
+                    ],
+                )
+                .halign(Align::Fill)
+                .on_key(|key| key.pressed.then_some("swap"))
+            },
+        )
+        .with_autofocus_id("list")
+        .with_fonts(crate::text::FontDatabase::probe_only())
+        .with_icons(crate::icons::IconTheme::with_name_and_roots(
+            "hicolor",
+            vec![],
+        ))
+        .run_offscreen(
+            (200, 120),
+            Rc::new(crate::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::keyboard_enter(1)),
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::Key(
+                    crate::window::keyboard::KeyEvent {
+                        keycode: 0,
+                        keysym: xkbcommon::xkb::Keysym::F5,
+                        base: xkbcommon::xkb::Keysym::F5,
+                        utf8: None,
+                        mods: crate::window::keyboard::Mods::empty(),
+                        consumed: crate::window::keyboard::Mods::empty(),
+                        pressed: true,
+                        repeat: false,
+                        serial: 0,
+                        time_ms: 0,
+                    },
+                )),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("the offscreen loop runs");
+        assert_eq!(*log.borrow(), ["at one", "swap", "at other"]);
     }
 
     /// A button that has nothing more to do once it was pressed is off, and Tab goes on from there.
