@@ -5405,6 +5405,50 @@ impl LayerPanelClient {
         )
     }
 
+    /// Have a field in this surface, which has the keyboard, with its caret at `caret`.
+    pub fn write_at(&mut self, caret: (i32, i32, i32, i32)) {
+        let manager = self.state.text_input_manager.as_ref();
+        let manager = manager.expect("no zwp_text_input_manager_v3");
+        let seat = self.state.seat.as_ref().expect("no wl_seat");
+        let field = manager.get_text_input(seat, &self.qh, ());
+        self.state.text_input = Some(field.clone());
+        assert!(
+            self.wait_until(|c| c.state.text_input_enters > 0),
+            "the field never got the focus"
+        );
+        field.enable();
+        field.set_cursor_rectangle(caret.0, caret.1, caret.2, caret.3);
+        field.commit();
+        self.conn.flush().expect("flush");
+        self.pump();
+    }
+
+    /// Be this high from now on.
+    pub fn set_height(&mut self, height: i32) {
+        let width = self.size.0;
+        self.layer_surface.set_size(width as u32, height as u32);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+        assert!(
+            self.wait_until(|c| c.layer_configure() == Some((width, height))),
+            "never told to be that high: {:?}",
+            self.layer_configure()
+        );
+        let shm = self.state.shm.clone().expect("no wl_shm");
+        (self._shm_file, self._pool, self.buffer) =
+            create_shm_buffer(&shm, &self.qh, width, height);
+        self.size = (width, height);
+        self.commit_buffer();
+    }
+
+    fn commit_buffer(&mut self) {
+        let (width, height) = self.size;
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, width, height);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+    }
+
     /// Whether the panel surface itself has the keyboard.
     pub fn panel_has_keyboard(&self) -> bool {
         self.state.keyboard_focus.as_ref() == Some(&self.surface)
@@ -5453,11 +5497,7 @@ impl LayerPanelClient {
         if !self.wait_until(|c| c.layer_configure_count() > before) {
             return false;
         }
-        let (w, h) = self.size;
-        self.surface.attach(Some(&self.buffer), 0, 0);
-        self.surface.damage_buffer(0, 0, w, h);
-        self.surface.commit();
-        self.conn.flush().expect("flush");
+        self.commit_buffer();
         true
     }
 }
@@ -7649,28 +7689,29 @@ impl InputMethodClient {
             .compositor
             .clone()
             .expect("compositor did not advertise wl_compositor");
-        let shm = self
-            .state
-            .shm
-            .clone()
-            .expect("compositor did not advertise wl_shm");
 
         let surface = compositor.create_surface(&self.qh, ());
         let popup = self
             .input_method
             .get_input_popup_surface(&surface, &self.qh, ());
 
-        // Attach a small opaque buffer and commit so the popup surface maps
-        // with a real size, exactly as a real IME does before its candidate
-        // list can be shown.
-        let (file, pool, buffer) = create_shm_buffer(&shm, &self.qh, 120, 80);
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage(0, 0, 120, 80);
-        surface.commit();
-
         self.popup = Some(popup);
         self.popup_surface = Some(surface);
-        self._popup_shm = Some((file, pool, buffer));
+        // A small opaque buffer, so the popup surface maps with a real size,
+        // exactly as a real IME does before its candidate list can be shown.
+        self.set_popup_size(120, 80);
+    }
+
+    /// Have the candidate popup be this large from now on.
+    pub fn set_popup_size(&mut self, width: i32, height: i32) {
+        let surface = self.popup_surface.as_ref().expect("there is no popup");
+        let shm = self.state.shm.as_ref();
+        let shm = shm.expect("compositor did not advertise wl_shm");
+        let shown = create_shm_buffer(shm, &self.qh, width, height);
+        surface.attach(Some(&shown.2), 0, 0);
+        surface.damage(0, 0, width, height);
+        surface.commit();
+        self._popup_shm = Some(shown);
         self.flush();
     }
 

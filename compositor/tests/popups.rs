@@ -16,10 +16,10 @@ use std::time::Duration;
 
 use icedtea_contract::{Event, Rectangle};
 use icedtea_harness::{
-    Compositor, InputMethodClient, OutputChange, OutputManagerClient, PointerConstraintsClient,
-    PopupAnchor, PopupConstraint, PopupGravity, PopupSpec, ScreencopyClient, SessionLockClient,
-    ShortcutsInhibitClient, TestClient, TextInputClient, TouchClient, VirtualKeyboardClient,
-    VirtualPointerClient,
+    Compositor, InputMethodClient, LayerPanelClient, OutputChange, OutputManagerClient,
+    PointerConstraintsClient, PopupAnchor, PopupConstraint, PopupGravity, PopupSpec,
+    ScreencopyClient, SessionLockClient, ShortcutsInhibitClient, TestClient, TextInputClient,
+    TouchClient, VirtualKeyboardClient, VirtualPointerClient,
 };
 
 /// `BTN_LEFT`, the only button the compositor's decoration path acts on.
@@ -1204,6 +1204,37 @@ fn input_method_candidates_follow_the_caret_into_a_popup() {
     let below_the_caret = (below_the_caret.0 + 2 - 8, below_the_caret.1 - 8);
     comp.wait_until_popup_position(|at| at == Some(below_the_caret));
     assert_eq!(comp.input_popup_position(), Some(below_the_caret));
+}
+
+/// So they do when that is all that moves: a panel at the bottom that grows has its field further
+/// up, and at the same place in the panel, of which nobody is told anything. And they stay on
+/// screen, and off the text, as there are more of them.
+// Mutation checks: place them only as the program or the input method says something; go by the
+// size that they had at first.
+#[test]
+fn input_method_candidates_follow_a_field_that_moves_with_its_panel() {
+    const CARET: (i32, i32, i32, i32) = (10, 20, 2, 16);
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut im = InputMethodClient::spawn(&comp.socket);
+    let mut panel = LayerPanelClient::map_for(&comp.socket, "panel");
+    assert!(panel.wait_until(LayerPanelClient::panel_has_keyboard));
+    panel.write_at(CARET);
+    assert!(im.wait_until(|s| s.activates() >= 1), "IME never activated");
+    im.create_popup();
+    let (_, bottom) = comp.output_size();
+    let is_at = |place| {
+        comp.wait_until_popup_position(|at| at == Some(place));
+        assert_eq!(comp.input_popup_position(), Some(place));
+    };
+    is_at((10, bottom - 200 + 36));
+
+    panel.set_height(300);
+    is_at((10, bottom - 300 + 36));
+    im.set_popup_size(120, 280);
+    is_at((10, bottom - 300 + 20 - 280));
+    im.set_popup_size(120, 80);
+    is_at((10, bottom - 300 + 36));
 }
 
 /// While a window holds back the shortcuts, a popup of something else has them work: what is

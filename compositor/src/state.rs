@@ -10528,6 +10528,7 @@ impl wlr::LoopHandler for State {
         self.tell_of_inhibitors();
         self.keep_grip_cursor();
         self.keep_button_hover();
+        self.keep_input_popups();
         self.quitting
     }
 }
@@ -11706,6 +11707,46 @@ impl State {
         }
         a
     }
+
+    /// Where `popup` belongs now, as large as it is.
+    fn input_popup_place(
+        &self,
+        popup: wlr::InputPopupSurfaceId,
+        at: &AnchorInputs,
+    ) -> Option<(i32, i32)> {
+        let (width, height) = self.wayland.runtime()?.input_popup_size(popup)?;
+        let size = icedtea_contract::Rectangle {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let place = crate::input_method::place_below_clamped(at.anchor, size, at.output);
+        Some(place)
+    }
+
+    /// Have the words of an input method stay at the caret. We are told as the program says where
+    /// that is, which is in its surface: not as the surface moves, like a panel that grows upwards,
+    /// nor as there are more words. So it is looked at with each turn of the loop while there are
+    /// any.
+    fn keep_input_popups(&mut self) {
+        let Some(rt) = self.wayland.runtime().filter(|rt| {
+            !self.input_popup_nodes.is_empty() && !self.session_locked && rt.input_method_active()
+        }) else {
+            return;
+        };
+        let at = self.anchor_inputs();
+        if !at.had_caret {
+            return;
+        }
+        for (popup, node) in &self.input_popup_nodes {
+            if let Some(place) = self.input_popup_place(*popup, &at)
+                && rt.node_position(*node) != Some(place)
+            {
+                rt.set_node_position(*node, place.0, place.1);
+            }
+        }
+    }
 }
 
 impl wlr::SeatHandler for State {
@@ -12409,21 +12450,10 @@ impl wlr::SeatHandler for State {
         // the surface-local echo) fresh rather than reusing the
         // creation-time position.
         let a = self.popup_anchor(popup);
-        let anchor = a.anchor;
-        let output = a.output;
         let echo = a.echo;
-        // The popup's own extent, now that it may have committed a buffer.
-        // Unknown id, destroyed popup, or no surface yet → (0, 0): the same
-        // zero-size placement creation uses, harmless for a popup whose node
-        // lookup below then misses anyway.
-        let size = rt.input_popup_size(popup).unwrap_or((0, 0));
-        let popup_rect = icedtea_contract::Rectangle {
-            x: 0,
-            y: 0,
-            width: size.0,
-            height: size.1,
+        let Some((x, y)) = self.input_popup_place(popup, &a) else {
+            return;
         };
-        let (x, y) = crate::input_method::place_below_clamped(anchor, popup_rect, output);
         // The record is untouched: the node was tracked at creation, and a
         // popup destroyed while this event was queued already cleared it via
         // `popup_surface_destroyed` — an unknown id is a silent no-op.
