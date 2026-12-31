@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use icedtea_contract::{Expiry, OPEN_WITH_MOST_STARTS, OpenOutcome};
 use icedtea_icons::entry;
@@ -20,6 +21,10 @@ use crate::state::chosen_cursor;
 
 /// How many launches there may be at once. More than a few are only if disks do not answer.
 const MOST: usize = 64;
+
+/// How long what a key is bound to may take to start. Whoever pressed it does something else by
+/// then, or has pressed it again.
+const KEY_LASTS: Duration = Duration::from_secs(10);
 
 type Start = Arc<dyn Fn(&mut Command) -> IoResult<Child> + Send + Sync>;
 
@@ -71,6 +76,12 @@ impl Launcher {
         if let Err(err) = thread.spawn(work) {
             tracing::warn!(%err, "no thread to start a program");
         }
+    }
+
+    /// Run what a key is bound to, on a thread as well.
+    pub fn run_action(&self, setting: Setting, command: String) {
+        let until = Expiry::after(KEY_LASTS);
+        self.run(move || setting.run_action(&command, until));
     }
 
     /// The session ends: nothing is started from now on.
@@ -182,8 +193,8 @@ impl Setting {
     /// Start `command`, unless it is after `until`.
     ///
     /// It has the pointer that is chosen: the variables go before all else that a program may go by.
-    pub fn start(&self, mut command: Command, until: Option<Expiry>) -> Result<(), NotStarted> {
-        let is_late = || until.is_some_and(|until| until.left().is_none());
+    pub fn start(&self, mut command: Command, until: Expiry) -> Result<(), NotStarted> {
+        let is_late = || until.left().is_none();
         if is_late() || self.is_over.load(Ordering::Relaxed) {
             return Err(NotStarted::Late);
         }
@@ -227,14 +238,14 @@ impl Setting {
     }
 
     /// Run what a key is bound to.
-    pub fn run_action(&self, action: &str) {
+    fn run_action(&self, action: &str, until: Expiry) {
         let Some((program, args)) = self.spawn_argv(action) else {
             tracing::warn!("spawn action: empty or unparseable command: {action:?}");
             return;
         };
         let mut command = Command::new(&program);
         command.args(args);
-        if let Err(err) = self.start(command, None) {
+        if let Err(err) = self.start(command, until) {
             tracing::warn!(?err, program, "could not run what a key is bound to");
         }
     }
@@ -254,7 +265,7 @@ impl Setting {
         };
         let mut command = Command::new(&program);
         command.args(words).args(args);
-        let started = self.start(command, Some(until));
+        let started = self.start(command, until);
         if let Err(err) = &started {
             tracing::warn!(%app_id, %program, ?err, "SpawnApp: spawn failed");
         }
@@ -325,7 +336,7 @@ impl Setting {
             let mut words = line.into_iter();
             let mut command = Command::new(words.next().unwrap_or_default());
             command.args(words).current_dir(&home);
-            if let Err(err) = self.start(command, Some(until)) {
+            if let Err(err) = self.start(command, until) {
                 tracing::warn!(%app_id, ?err, ?started, "OpenWith: it does not start");
                 return match err {
                     NotStarted::Late => OpenOutcome::Late,

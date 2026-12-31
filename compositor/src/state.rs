@@ -7930,7 +7930,7 @@ impl State {
             "spawn" => {
                 let cmd = arg?;
                 let setting = self.launch_setting();
-                self.launcher.run(move || setting.run_action(&cmd));
+                self.launcher.run_action(setting, cmd);
             }
             // Task 11 review #4: `n: u32` from an externally-parseable
             // action string (this dispatcher's own doc says it's also
@@ -16551,7 +16551,8 @@ mod tests {
             let mut command = std::process::Command::new("sh");
             command.args(&args);
             let setting = state.launcher.setting(&[], "", &state.config.themes, scale);
-            setting.start(command, None).expect("it starts");
+            let until = Expiry::after(std::time::Duration::from_secs(20));
+            setting.start(command, until).expect("it starts");
             let start = std::time::Instant::now();
             loop {
                 let is = std::fs::read_to_string(&file).unwrap_or_default();
