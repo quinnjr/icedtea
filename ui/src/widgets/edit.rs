@@ -440,7 +440,7 @@ impl TextEditState {
             self.layouts.forget();
             self.lacking.get_mut().keep_those_in(&display);
         }
-        self.layouts.fit(&mut self.layout, &display, None, |style| {
+        let last = self.layouts.fit(&mut self.layout, &display, None, |style| {
             let lay_out = |fonts: &mut FontDatabase| {
                 let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
                 TextLayout::build(&display, style, fonts, None, wrap, ellipsize)
@@ -451,6 +451,10 @@ impl TextEditState {
                 lay_out(cx.fonts)
             }
         });
+        // It may be of the same text, in another font.
+        if let Some(mut last) = last.filter(|_| is_secret) {
+            last.wipe();
+        }
         self.wipe(display);
         self.placeholder_node.set_state(
             crate::css::node::PseudoStates::DISABLED,

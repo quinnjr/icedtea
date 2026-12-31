@@ -84,6 +84,10 @@ pub struct ListViewC {
     /// A row's height, px. `<= 0.0` (its `build`-time default) means real
     /// metrics are not known yet, and `rebind` is a no-op until they are.
     pub row_height: f32,
+    /// Whether `row_height` is of other items than there are now, which may be
+    /// smaller.
+    remeasure: bool,
+    seen_style: crate::widgets::SeenStyle,
     /// What is selected, by model index.
     pub selection: Selection,
     /// Keyboard cursor, a model index.
@@ -129,6 +133,7 @@ impl ListViewC {
     /// far.
     pub(crate) fn set_model(&mut self, model: Rc<[ListItem]>) {
         self.model = model;
+        self.remeasure = true;
         let count = self.model.len();
         self.selection.retain_below(count);
         within_model(
@@ -274,7 +279,7 @@ impl ListViewC {
         }
     }
 
-    /// A pooled row's own height, from the sheet and the font rather than
+    /// The height of the highest row there is or was: from the sheet and the font rather than
     /// from the last layout pass: the taller of `min-height` and the row
     /// text's own line box, plus the vertical padding, border and margin a
     /// `listview > row` declares: how far apart the rows are.
@@ -298,7 +303,11 @@ impl ListViewC {
         styles: &crate::view::StyleMap,
         fonts: &mut crate::text::FontDatabase,
     ) -> Option<f32> {
-        crate::widgets::pooled_extent(self.pool.first()?, styles, fonts).map(|(_, height)| height)
+        let extents = self.pool.iter();
+        let extents = extents.filter_map(|row| crate::widgets::pooled_extent(row, styles, fonts));
+        let highest = extents.map(|(_, height)| height).reduce(f32::max)?;
+        let least = if self.remeasure { 0.0 } else { self.row_height };
+        Some(highest.max(least))
     }
 
     /// **The viewport is the extent this view was *asked* to be, never what
@@ -350,18 +359,25 @@ impl ListViewC {
         } else {
             alloc.content_box.height
         };
+        self.remeasure |= self.seen_style.has_changed(&self.node, cx.styles);
         let Some(row_height) = self.css_row_height(cx.styles, cx.fonts) else {
             return;
         };
         if !viewport.is_finite() || viewport <= 0.0 {
             return;
         }
+        self.remeasure = false;
+        self.dirty |= crate::widgets::even_out(&self.pool, cx.styles, row_height);
         if (viewport - self.viewport).abs() < f32::EPSILON
             && (row_height - self.row_height).abs() < f32::EPSILON
         {
             return;
         }
         self.viewport = viewport;
+        if self.row_height > 0.0 {
+            // The same items stay in view.
+            self.offset *= row_height / self.row_height;
+        }
         self.row_height = row_height;
         self.offset = self.offset.clamp(0.0, self.max_offset(viewport));
         self.rebind(viewport);
@@ -544,6 +560,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
             first_visible: 0,
             offset: 0.0,
             row_height: 0.0,
+            remeasure: false,
+            seen_style: crate::widgets::SeenStyle::default(),
             selection: Selection::new(mode),
             cursor: None,
             kinetic: Kinetic::default(),
@@ -576,6 +594,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                     Prop::Factory(factory) => factory.clone(),
                     _ => ItemFactory::label_only(),
                 };
+                self.remeasure = true;
                 self.rebind(self.viewport);
             }
             PropName::SelectionMode => {
@@ -1288,6 +1307,186 @@ pub(crate) mod tests {
                         let is_there = is_in_high || is_dark(&high, of_plain, y);
                         assert!(is_there || !is_letter, "{place}: {y}");
                     }
+                }
+            }
+        }
+
+        /// Rows of several heights are all as high as the highest, once it was seen, and there is no
+        /// end to it else. They are lower again with other items, with another factory, or if the
+        /// list has another font; cells of a grid as well.
+        // Mutation checks: take the height of the first row; have it from the rows that are there
+        // only; leave the others as high as they are; do not measure anew for other items, another
+        // factory or another style, in a list and in a grid; stay at the same offset.
+        #[test]
+        fn rows_of_several_heights_are_as_high_as_the_highest() {
+            #[derive(Clone, Copy)]
+            struct Shown {
+                is_grid: bool,
+                /// Which row is high, if any.
+                high: Option<usize>,
+                /// Whether another factory says so, or the item.
+                by_factory: bool,
+                is_small: bool,
+            }
+            let row = |is_high: bool| RowContent {
+                classes: is_high.then(|| Rc::from("high")).into_iter().collect(),
+                ..RowContent::from_label("H")
+            };
+            let by_item = ItemFactory::new(move |_, item: &ListItem| row(&*item.text == "high"));
+            let view = move |shown: &Shown| {
+                let Shown {
+                    high, by_factory, ..
+                } = *shown;
+                let text = |id| {
+                    let is_high = !by_factory && high == Some(id);
+                    if is_high { "high" } else { "" }
+                };
+                let items: Rc<[ListItem]> = (0..40)
+                    .map(|id| ListItem::new(id as u64, text(id)))
+                    .collect();
+                let factory = if by_factory {
+                    ItemFactory::new(move |index, _: &ListItem| row(high == Some(index)))
+                } else {
+                    by_item.clone()
+                };
+                let view = if shown.is_grid {
+                    w::grid_view(items, factory).max_columns(1)
+                } else {
+                    w::list_view(items, factory)
+                };
+                let view = view.width_request(200).height_request(120);
+                if shown.is_small {
+                    view.class("small")
+                } else {
+                    view
+                }
+            };
+            let sheet = crate::css::cascade::CompiledSheet::compile(
+                "* { color: #000; background: none; border: none; padding: 0; margin: 0;
+                     min-height: 0; outline: none; }
+                 window { background: #fff; }
+                 listview, gridview { font-size: 20px; }
+                 .small { font-size: 10px; }
+                 row, child { border-top: 1px solid #f00; margin-bottom: 2px; }
+                 .high { min-height: 40px; background: #00f; }",
+            );
+            let play = |first: Shown, script: Vec<ScriptStep<Shown>>| {
+                crate::view::App::new(
+                    first,
+                    |shown: &mut Shown, now| {
+                        *shown = now;
+                        Cmd::None
+                    },
+                    view.clone(),
+                )
+                .with_sheet(sheet.clone())
+                .with_fonts(crate::text::FontDatabase::new())
+                .run_offscreen((200, 300), Rc::new(crate::anim::ManualClock::new()), script)
+                .expect("frames")
+            };
+            let settle = || (0..4).map(|_| ScriptStep::Advance(Duration::from_millis(16)));
+            // Where the rows begin.
+            let tops = |out: &Frames, frame| -> Vec<u32> {
+                let is_red = |y: &u32| px(out, frame, 100, *y) == (255, 0, 0, 255);
+                (0..300).filter(is_red).collect()
+            };
+            let distances = |out: &Frames, frame| {
+                let tops = tops(out, frame);
+                assert!(tops.len() > 2, "{tops:?}");
+                tops.windows(2)
+                    .map(|two| two[1] - two[0])
+                    .collect::<Vec<_>>()
+            };
+            let list = Shown {
+                is_grid: false,
+                high: Some(5),
+                by_factory: false,
+                is_small: false,
+            };
+
+            let wheel = |dy| {
+                ScriptStep::Event(InputEvent::Scroll(Scroll {
+                    dx: 0.0,
+                    dy,
+                    source: ScrollSource::Wheel,
+                    stop: false,
+                    time_ms: 0,
+                }))
+            };
+            let point = || {
+                ScriptStep::Event(InputEvent::PointerMotion {
+                    x: 100.0,
+                    y: 150.0,
+                    time_ms: 0,
+                })
+            };
+            // The high one is the first that shows, then it is out of sight.
+            let mut script: Vec<_> = settle().chain([point(), wheel(5.0 * 43.0)]).collect();
+            for _ in 0..4 {
+                script.extend([
+                    ScriptStep::Advance(Duration::from_millis(16)),
+                    ScriptStep::Capture,
+                ]);
+            }
+            script.extend([wheel(4.0 * 43.0)].into_iter().chain(settle()));
+            script.push(ScriptStep::Capture);
+            let out = play(list, script);
+            for frame in 0..4 {
+                assert!(whole(&out, frame) == whole(&out, 3), "{frame}");
+            }
+            for frame in [3, 4] {
+                assert!(distances(&out, frame).iter().all(|it| *it == 43), "{frame}");
+            }
+
+            // One that comes into sight later leaves the first where it is.
+            for is_grid in [false, true] {
+                let late = Shown {
+                    is_grid,
+                    high: Some(24),
+                    ..list
+                };
+                let script: Vec<_> = settle()
+                    .chain([ScriptStep::Capture, point(), wheel(20.0 * 26.0)])
+                    .chain(settle())
+                    .chain([ScriptStep::Capture])
+                    .collect();
+                let out = play(late, script);
+                let plain = distances(&out, 0)[0];
+                assert!(plain < 30, "{is_grid} {plain}");
+                assert_eq!(distances(&out, 1)[0], 43, "{is_grid}");
+                let is_blue = |y: &u32| px(&out, 1, 100, *y) == (0, 0, 255, 255);
+                let high = (0..300).find(is_blue).expect("the high one");
+                let before = tops(&out, 1).iter().filter(|top| **top < high).count();
+                // The first is where 20 rows of 26 px or little more have gone.
+                assert!((5..=6).contains(&before), "{is_grid} {before}");
+            }
+
+            for (is_grid, by_factory) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let first = Shown {
+                    is_grid,
+                    by_factory,
+                    ..list
+                };
+                let plain = Shown {
+                    high: None,
+                    ..first
+                };
+                let small = Shown {
+                    is_small: true,
+                    ..plain
+                };
+                // The last with nothing else that is new.
+                for (from, to) in [(first, plain), (plain, small)] {
+                    let script = settle()
+                        .chain([ScriptStep::Message(to)])
+                        .chain(settle())
+                        .chain([ScriptStep::Capture]);
+                    let out = play(from, script.collect());
+                    let fresh = play(to, settle().chain([ScriptStep::Capture]).collect());
+                    let is_same = whole(&out, 0) == whole(&fresh, 0);
+                    assert!(is_same, "{is_grid} {by_factory} {}", to.is_small);
                 }
             }
         }

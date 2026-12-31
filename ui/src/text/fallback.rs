@@ -489,7 +489,6 @@ impl Drop for Mapped {
     }
 }
 
-/// These need fonts with Chinese, such as those of `fonts-noto-cjk`, and with Hebrew.
 /// Whether `text` is higher than a line of letters, for a test that needs that. It depends on what
 /// fonts there are.
 #[cfg(test)]
@@ -509,6 +508,7 @@ pub(crate) fn is_higher_than_a_line(text: &str) -> bool {
     is_higher
 }
 
+/// These need fonts with Chinese, such as those of `fonts-noto-cjk`, and with Hebrew.
 #[cfg(all(test, feature = "fontconfig"))]
 mod tests {
     use std::cell::Cell;
@@ -527,18 +527,24 @@ mod tests {
         pub(super) static WIPED: Cell<usize> = const { Cell::new(0) };
     }
 
+    const LEFT: u32 = Budget::MOST - 1;
+
     /// Nothing is known to it yet, whatever other tests have asked, and it can not ask more
     /// often with time.
     fn fonts() -> FontDatabase {
         let mut fonts = FontDatabase::new();
         fonts.fallbacks.answers = Arc::new(Mutex::new(Answers::default()));
         let later = Instant::now() + Duration::from_secs(3600);
-        fonts.fallbacks.answers().budget.at = later;
+        // One that is full begins to count anew.
+        fonts.fallbacks.answers().budget = Budget {
+            left: LEFT,
+            at: later,
+        };
         fonts
     }
 
     fn asked(fonts: &FontDatabase) -> u32 {
-        Budget::MOST - fonts.fallbacks.answers().budget.left
+        LEFT - fonts.fallbacks.answers().budget.left
     }
 
     /// Whether there is a font with `characters`, for a test that needs one.
@@ -843,12 +849,52 @@ mod tests {
         }
         assert_eq!(asked(hx.cx().fonts), 1);
         assert_eq!(hx.cx().fonts.fallbacks.answers().lacking.0.len(), 0);
-        let before = WIPED.get();
         let any: &mut dyn std::any::Any = c.as_mut();
         let field = any.downcast_mut::<PasswordEntryC>().expect("it");
+        let before = WIPED.get();
         field.edit.set_visibility(false);
         field.edit.reshape(&mut hx.cx());
         assert_eq!(WIPED.get() - before, 2);
+    }
+
+    /// The layout of a password is wiped as well if another takes its place that is of the same text.
+    // Mutation check: drop it as it is.
+    #[test]
+    fn a_layout_of_a_password_that_is_made_anew_is_wiped() {
+        use crate::text::WIPED_LAYOUTS;
+        use crate::widgets::Headless;
+        use crate::widgets::edit::{Privacy, TextEditState};
+        let mut hx = Headless::new();
+        hx.cx().fonts.fallbacks.answers = fonts().fallbacks.answers;
+        let node = crate::css::node::Node::new("entry");
+        let mut edit = TextEditState::build(&node, "a你", Privacy::Password, &mut hx.cx());
+        edit.set_visibility(true);
+        let has_font = is_there(hx.cx().fonts, "你");
+        hx.cx().fonts.fallbacks.answers().budget.left = 0;
+        edit.reshape(&mut hx.cx());
+        assert!(edit.layout.is_waiting());
+
+        // Once there is time to look for its font.
+        hx.cx().fonts.fallbacks.answers().budget.left = 1;
+        let before = WIPED_LAYOUTS.get();
+        edit.reshape(&mut hx.cx());
+        assert_eq!(WIPED_LAYOUTS.get() - before, 1);
+        assert_eq!(edit.layout.text(), "a你");
+        assert!(!edit.layout.is_waiting());
+        let boxes = edit.layout.lines[0].runs.iter();
+        let is_drawn = boxes
+            .flat_map(|run| glyphs(&run.shaped))
+            .all(|it| it.1 != 0);
+        assert_eq!(is_drawn, has_font);
+        edit.reshape(&mut hx.cx());
+        assert_eq!(WIPED_LAYOUTS.get() - before, 1, "it is kept");
+
+        // In another font.
+        let style = crate::text::tests::style_for("label { font-size: 31px; }");
+        edit.layouts.restyle(&style);
+        edit.reshape(&mut hx.cx());
+        assert_eq!(WIPED_LAYOUTS.get() - before, 2);
+        assert_eq!(edit.layout.text(), "a你");
     }
 
     /// fontconfig says that the font with pictures is the best one, where that is what is wanted.

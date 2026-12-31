@@ -718,6 +718,45 @@ pub(crate) fn pooled_extent(
     (width.is_finite() && height.is_finite() && height > 0.0).then_some((width, height))
 }
 
+/// Have each of the rows in `pool` take `height`, with its margins, if it has not so much of its
+/// own. Whether that is new for one of them.
+pub(crate) fn even_out(pool: &[Node], styles: &crate::view::StyleMap, height: f32) -> bool {
+    let mut is_new = false;
+    for row in pool {
+        let Some(style) = styles.get(&crate::view::node_addr(row)) else {
+            continue;
+        };
+        let [m_top, _, m_bottom, _] = style.margin(0.0).map(|side| side.unwrap_or(0.0));
+        let [top, _, bottom, _] = style.border_widths();
+        let [pad_top, _, pad_bottom, _] = style.padding(0.0);
+        // What is asked for is without the padding and the border.
+        let around = m_top + m_bottom + top + bottom + pad_top + pad_bottom;
+        let asked = (0.0, (height - around).max(0.0));
+        if size_request_of(row) != asked {
+            set_size_request(row, asked.0, asked.1);
+            is_new = true;
+        }
+    }
+    is_new
+}
+
+/// The style of a list, as it was when the height of its rows was taken.
+#[derive(Default)]
+pub(crate) struct SeenStyle(Option<Rc<crate::css::computed::ComputedStyle>>);
+
+impl SeenStyle {
+    /// Whether that of `node` is another now. The rows may be smaller then.
+    pub(crate) fn has_changed(&mut self, node: &Node, styles: &crate::view::StyleMap) -> bool {
+        let now = styles.get(&crate::view::node_addr(node));
+        let is_same = match (&self.0, now) {
+            (Some(last), Some(now)) => Rc::ptr_eq(last, now) || last == now,
+            (last, now) => last.is_none() && now.is_none(),
+        };
+        self.0 = now.cloned();
+        !is_same
+    }
+}
+
 /// Measure a pooled row's bound text, or `None` when `node` is not a bound
 /// row at all.
 ///

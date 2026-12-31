@@ -1650,6 +1650,8 @@ pub struct TextLayout {
 thread_local! {
     /// How many paragraphs have been laid out.
     pub(crate) static LAYOUTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many layouts were wiped.
+    pub(crate) static WIPED_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How much wider than its room a text may be and still fit.
@@ -1884,6 +1886,8 @@ impl TextLayout {
 
     /// Have nothing of the text left in memory. There is nothing to draw any more.
     pub(crate) fn wipe(&mut self) {
+        #[cfg(test)]
+        WIPED_LAYOUTS.set(WIPED_LAYOUTS.get() + 1);
         self.text.zeroize();
         self.line_display.iter_mut().for_each(Zeroize::zeroize);
         self.lines.clear();
@@ -2882,7 +2886,7 @@ mod tests {
     };
     use std::rc::Rc;
 
-    fn style_for(css: &str) -> ComputedStyle {
+    pub(super) fn style_for(css: &str) -> ComputedStyle {
         let sheet = CompiledSheet::compile(css);
         let node = Node::new("label");
         let mut cx = MatchCx::new();

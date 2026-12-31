@@ -64,21 +64,22 @@ impl Layouts {
     }
 
     /// Make `current` the layout of `text` for `width`: the one it is, one it
-    /// was, or else what `build` makes in the font it is given.
+    /// was, or else what `build` makes in the font it is given. Returns what `current` was if that
+    /// is not kept, for a text that has to be wiped.
     pub fn fit(
         &mut self,
         current: &mut TextLayout,
         text: &str,
         width: Option<f32>,
         build: impl FnOnce(&TextStyle) -> TextLayout,
-    ) {
+    ) -> Option<TextLayout> {
         if current.text() != text {
             self.forget();
         }
         // One with boxes for want of time to look for a font is not kept.
         let last = self.built.replace(width).filter(|_| !current.is_waiting());
         if last == Some(width) {
-            return;
+            return None;
         }
         let known = self.others.iter().position(|(at, _)| *at == width);
         let layout = match known {
@@ -86,12 +87,14 @@ impl Layouts {
             None => build(&self.style),
         };
         let was = std::mem::replace(current, layout);
-        if let Some(last) = last {
-            if self.others.len() >= OTHER_WIDTHS {
-                self.others.remove(0);
-            }
-            self.others.push((last, was));
+        let Some(last) = last else {
+            return Some(was);
+        };
+        if self.others.len() >= OTHER_WIDTHS {
+            self.others.remove(0);
         }
+        self.others.push((last, was));
+        None
     }
 }
 
