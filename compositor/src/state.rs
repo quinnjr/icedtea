@@ -7006,6 +7006,9 @@ impl State {
     /// at `create_xwayland` time, so `display_name` is already known here, well
     /// before the first client triggers the actual Xwayland start.
     ///
+    /// Nor may anything set a variable later on: a program that hangs as it starts can have the
+    /// lock of the environment until it does (`crate::launch`), and the main loop would wait for it.
+    ///
     /// A theme the session already exported is respected; an absent one gets a
     /// sane `default` so X11 apps never fall back to the tiny bitmap core-X
     /// cursor. `XCURSOR_SIZE` is deliberately *not* forced here: the output scale
