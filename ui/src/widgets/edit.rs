@@ -265,6 +265,8 @@ pub struct TextEditState {
     pub layout: TextLayout,
     /// The font it is shaped in, and whether it still has to be.
     pub layouts: Layouts,
+    /// What no font has of a text that is secret. Who else is asked for a font does not hear of it.
+    lacking: std::cell::RefCell<crate::text::Lacking>,
     /// Cursor byte offset into `buffer`.
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
@@ -335,6 +337,7 @@ impl TextEditState {
                 Ellipsize::None,
             ),
             layouts,
+            lacking: std::cell::RefCell::default(),
             cursor: text.len(),
             anchor: None,
             scroll_offset: 0.0,
@@ -435,6 +438,7 @@ impl TextEditState {
         if is_secret && self.layout.text() != display {
             self.layout.wipe();
             self.layouts.forget();
+            self.lacking.get_mut().keep_those_in(&display);
         }
         self.layouts.fit(&mut self.layout, &display, None, |style| {
             let lay_out = |fonts: &mut FontDatabase| {
@@ -442,7 +446,7 @@ impl TextEditState {
                 TextLayout::build(&display, style, fonts, None, wrap, ellipsize)
             };
             if is_secret {
-                cx.fonts.apart(lay_out)
+                cx.fonts.apart(self.lacking.get_mut(), lay_out)
             } else {
                 lay_out(cx.fonts)
             }
@@ -969,9 +973,9 @@ impl TextEditState {
         }
         let style = TextStyle::from_computed(style);
         let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
-        let layout = cx
-            .fonts
-            .apart(|fonts| TextLayout::build(&text, &style, fonts, None, wrap, ellipsize));
+        let layout = cx.fonts.apart(&mut self.lacking.borrow_mut(), |fonts| {
+            TextLayout::build(&text, &style, fonts, None, wrap, ellipsize)
+        });
         self.wipe(text);
         Some(layout)
     }

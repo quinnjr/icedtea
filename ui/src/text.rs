@@ -15,6 +15,7 @@
 //! (see [`fallback`]).
 
 mod fallback;
+pub(crate) use fallback::Lacking;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -242,14 +243,21 @@ struct BoundedCache<K, V> {
     entries: HashMap<K, V>,
     order: VecDeque<K>,
     capacity: usize,
+    /// What is done with a key that is not needed any more: one with a secret is wiped.
+    dispose: fn(K),
 }
 
 impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
     fn new(capacity: usize) -> Self {
+        Self::disposing(capacity, drop)
+    }
+
+    fn disposing(capacity: usize, dispose: fn(K)) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
             capacity: capacity.max(1),
+            dispose,
         }
     }
 
@@ -258,14 +266,16 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
     }
 
     fn insert(&mut self, key: K, value: V) {
-        if self.entries.insert(key.clone(), value).is_none() {
-            self.order.push_back(key);
+        if let Some(old) = self.entries.get_mut(&key) {
+            *old = value;
+            (self.dispose)(key);
+            return;
         }
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
         while self.entries.len() > self.capacity {
             match self.order.pop_front() {
-                Some(oldest) => {
-                    self.entries.remove(&oldest);
-                }
+                Some(oldest) => self.remove(oldest),
                 // Unreachable while `order` and `entries` agree; breaking
                 // rather than looping keeps a bookkeeping bug from hanging
                 // the UI thread.
@@ -274,14 +284,26 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
         }
     }
 
+    /// `key` is not in `order` any more.
+    fn remove(&mut self, key: K) {
+        if let Some((same, _)) = self.entries.remove_entry(&key) {
+            (self.dispose)(same);
+        }
+        (self.dispose)(key);
+    }
+
     fn forget(&mut self, mut which: impl FnMut(&K) -> bool) {
-        self.entries.retain(|key, _| !which(key));
-        self.order.retain(|key| self.entries.contains_key(key));
+        for key in std::mem::take(&mut self.order) {
+            if which(&key) {
+                self.remove(key);
+            } else {
+                self.order.push_back(key);
+            }
+        }
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.forget(|_| true);
     }
 
     fn len(&self) -> usize {
@@ -343,7 +365,7 @@ pub struct FontDatabase {
     typefaces: BoundedCache<(PathBuf, u32), Option<Arc<Typeface>>>,
     faces: BoundedCache<String, Option<FontFace>>,
     shapes: BoundedCache<OwnedShapeKey, Rc<ShapedText>>,
-    lacking: fallback::Lacking,
+    fallbacks: fallback::Fallbacks,
     shaper: Shaper,
 }
 
@@ -372,7 +394,7 @@ impl FontDatabase {
                     typefaces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     faces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
-                    lacking: fallback::Lacking::default(),
+                    fallbacks: fallback::Fallbacks::default(),
                     shaper: Shaper::new(),
                 }
             }
@@ -406,7 +428,7 @@ impl FontDatabase {
             typefaces: BoundedCache::new(FACE_CACHE_CAPACITY),
             faces: BoundedCache::new(FACE_CACHE_CAPACITY),
             shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
-            lacking: fallback::Lacking::default(),
+            fallbacks: fallback::Fallbacks::default(),
             shaper: Shaper::new(),
         }
     }
@@ -488,16 +510,20 @@ impl FontDatabase {
     }
 
     /// Have `lay_out` keep nothing in the cache, for a text that is a password: what it shapes is
-    /// forgotten, and the text of that wiped.
-    pub(crate) fn apart<T>(&mut self, lay_out: impl FnOnce(&mut FontDatabase) -> T) -> T {
-        let own = BoundedCache::new(SHAPE_CACHE_CAPACITY);
+    /// forgotten, and the text of that wiped. Only `lacking` has something of it after that.
+    pub(crate) fn apart<T>(
+        &mut self,
+        lacking: &mut Lacking,
+        lay_out: impl FnOnce(&mut FontDatabase) -> T,
+    ) -> T {
+        let own = BoundedCache::disposing(SHAPE_CACHE_CAPACITY, |mut key: OwnedShapeKey| {
+            key.text.zeroize()
+        });
         let kept = std::mem::replace(&mut self.shapes, own);
-        let lacking = std::mem::take(&mut self.lacking);
+        let before = self.fallbacks.go_apart(Some(std::mem::take(lacking)));
         let laid_out = lay_out(self);
-        let own = std::mem::replace(&mut self.shapes, kept);
-        std::mem::replace(&mut self.lacking, lacking).wipe();
-        let keys = own.entries.into_keys().chain(own.order);
-        keys.for_each(|mut key| key.text.zeroize());
+        *lacking = self.fallbacks.go_apart(before).unwrap_or_default();
+        std::mem::replace(&mut self.shapes, kept).clear();
         laid_out
     }
 
@@ -528,11 +554,23 @@ impl FontDatabase {
 
         let owned = OwnedShapeKey::from_key(key);
         if let Some(cached) = self.shapes.get(&owned) {
-            return Rc::clone(cached);
+            let cached = Rc::clone(cached);
+            (self.shapes.dispose)(owned);
+            return cached;
         }
 
         let text = apply_text_transform(key.text, key.transform);
         let shaped = Rc::new(self.shape_uncached(&text, key));
+        if let Cow::Owned(mut text) = text
+            && self.fallbacks.are_apart()
+        {
+            text.zeroize();
+        }
+        if self.fallbacks.was_put_off() {
+            // The next time there may be a font for it.
+            (self.shapes.dispose)(owned);
+            return shaped;
+        }
         if owned.text.len() > LONG_TEXT {
             self.shapes.forget(|key| key.text.len() > LONG_TEXT);
         }
@@ -563,6 +601,7 @@ impl FontDatabase {
                 advances: Vec::new(),
             };
         };
+        // `FontMetrics::ascent` is negative (above the baseline).
         let font_metrics = font.metrics();
         let spacing = if key.letter_spacing_px.is_finite() {
             key.letter_spacing_px
@@ -576,8 +615,19 @@ impl FontDatabase {
             self.shaper.shape_auto(text, &font)
         };
         let is_lacking = |run: &FontRun| run.glyphs.iter().any(|it| it.glyph_id.0 == 0);
+        let (mut ascent, mut descent) = (-font_metrics.ascent, font_metrics.descent);
+        let mut line_height = font_metrics.line_height();
         if let Some(whole) = runs.as_mut().filter(|runs| runs.iter().any(is_lacking)) {
-            self.fall_back(whole, text, key.face, &font);
+            // Only what does not fit makes the line higher: one with a Chinese name is as high as
+            // the others, and one with Tibetan is not cut off.
+            let (above, below) = self.fall_back(whole, text, key.face, &font);
+            let more = (
+                (above - ascent).max(0.0).ceil(),
+                (below - descent).max(0.0).ceil(),
+            );
+            ascent += more.0;
+            descent += more.1;
+            line_height += more.0 + more.1;
         }
 
         let mut blobs = Vec::new();
@@ -636,10 +686,9 @@ impl FontDatabase {
             blobs,
             metrics: TextMetrics {
                 width,
-                // `FontMetrics::ascent` is negative (above the baseline).
-                ascent: -font_metrics.ascent,
-                descent: font_metrics.descent,
-                line_height: font_metrics.line_height(),
+                ascent,
+                descent,
+                line_height,
             },
             face: key.face.clone(),
             size_px,
@@ -667,7 +716,7 @@ impl FontDatabase {
         self.typefaces.clear();
         self.faces.clear();
         self.shapes.clear();
-        std::mem::take(&mut self.lacking).wipe();
+        self.fallbacks.forget();
         #[cfg(feature = "fontconfig")]
         self.matched
             .lock()
@@ -736,21 +785,18 @@ fn fc_match_once(
     if let Some(face) = matched.get(&key) {
         return face.clone();
     }
-    let face = fc_match(fc, query, "");
+    let face = fc_match(fc, query);
     matched.insert(key, face.clone());
     face
 }
 
 /// One `FcPattern` carrying the whole family list in priority order plus
-/// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`, then `FcFontMatch` — the same path `fc-match` takes, so aliases, generic families and user rules in
-/// `~/.config/fontconfig` are honoured without any special-casing here. A font that has
-/// `characters` goes before one that is of the right family, if there are any.
+/// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`.
 #[cfg(feature = "fontconfig")]
-fn fc_match(
-    fc: &fontconfig::Fontconfig,
+fn fc_pattern<'fc>(
+    fc: &'fc fontconfig::Fontconfig,
     query: &FontQuery<'_>,
-    characters: &str,
-) -> Option<FontFace> {
+) -> Option<fontconfig::Pattern<'fc>> {
     let mut pattern = fontconfig::Pattern::new(fc).ok()?;
     for family in query.families {
         for name in family_names(family) {
@@ -769,36 +815,37 @@ fn fc_match(
     let _ = pattern.add_integer(fontconfig::FC_WEIGHT, css_weight_to_fc(query.weight));
     let _ = pattern.add_integer(fontconfig::FC_SLANT, css_style_to_fc_slant(query.style));
     let _ = pattern.add_integer(fontconfig::FC_WIDTH, css_stretch_to_fc(query.stretch));
+    Some(pattern)
+}
 
-    if !characters.is_empty() {
-        let mut set = fontconfig::CharSet::new(fc).ok()?;
-        for character in characters.chars() {
-            set.add_char(character).ok()?;
-        }
-        pattern.add_charset(set).ok()?;
-    }
-
-    // `font_match` runs FcConfigSubstitute + FcDefaultSubstitute itself, and
-    // the pattern it returns borrows this one -- copy everything out here.
-    let matched = match pattern.font_match() {
-        Ok(matched) => matched,
-        Err(error) => {
-            tracing::debug!(?error, "FcFontMatch found nothing");
-            return None;
-        }
-    };
-    let path = PathBuf::from(matched.filename().ok()?);
-    let index = matched.face_index().unwrap_or(0);
-    let family = matched
+/// The font that `found` is: everything is copied out of it.
+#[cfg(feature = "fontconfig")]
+fn fc_face(found: &fontconfig::Pattern<'_>) -> Option<FontFace> {
+    let family = found
         .get_string(fontconfig::FC_FAMILY)
-        .or_else(|_| matched.name())
+        .or_else(|_| found.name())
         .map(str::to_owned)
         .unwrap_or_default();
     Some(FontFace {
-        path,
-        index,
+        path: PathBuf::from(found.filename().ok()?),
+        index: found.face_index().unwrap_or(0),
         family,
     })
+}
+
+/// `FcFontMatch` for [`fc_pattern`] — the same path `fc-match` takes, so aliases, generic
+/// families and user rules in `~/.config/fontconfig` are honoured without any special-casing here.
+#[cfg(feature = "fontconfig")]
+fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFace> {
+    // `font_match` runs FcConfigSubstitute + FcDefaultSubstitute itself, and
+    // the pattern it returns borrows this one.
+    match fc_pattern(fc, query)?.font_match() {
+        Ok(matched) => fc_face(&matched),
+        Err(error) => {
+            tracing::debug!(?error, "FcFontMatch found nothing");
+            None
+        }
+    }
 }
 
 /// The no-fontconfig path: a named family that is itself a readable font file
@@ -3267,6 +3314,33 @@ mod tests {
         tiny.insert(1, 1);
         tiny.insert(2, 2);
         assert_eq!(tiny.len(), 1);
+    }
+
+    /// Both that it has, of each: a password is wiped there.
+    // Mutation checks: drop the key of an entry that is evicted, of one that is replaced, or of one
+    // that is forgotten.
+    #[test]
+    fn a_bounded_cache_disposes_of_each_key_that_it_does_not_need() {
+        thread_local!(static GONE: std::cell::RefCell<Vec<u32>> = const {
+            std::cell::RefCell::new(Vec::new())
+        });
+        let mut cache = super::BoundedCache::disposing(2, |key| {
+            GONE.with_borrow_mut(|gone| gone.push(key));
+        });
+        let mut gone_after = |key| {
+            match key {
+                0 => cache.forget(|key| *key == 2),
+                9 => cache.clear(),
+                _ => cache.insert(key, ()),
+            }
+            GONE.take()
+        };
+        assert!(gone_after(1).is_empty());
+        assert_eq!(gone_after(1), [1]);
+        assert!(gone_after(2).is_empty());
+        assert_eq!(gone_after(3), [1, 1]);
+        assert_eq!(gone_after(0), [2, 2]);
+        assert_eq!(gone_after(9), [3, 3]);
     }
 
     #[test]
