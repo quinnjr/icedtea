@@ -293,8 +293,8 @@ mod tests {
     #[test]
     fn a_locker_that_could_not_unlock_is_tried_once() {
         let directory = tempfile::tempdir().expect("a directory");
-        let tries = directory.path().join("tries");
-        let script = format!("echo >> {}\nexit {CANNOT_UNLOCK}", tries.display());
+        // Each counts for itself.
+        let script = format!("echo >> \"$0.tries\"\nexit {CANNOT_UNLOCK}");
         let script = format!("[ \"$1\" = \"\" ] || exit 1\n{script}");
         let (flow, told) = flow(directory.path(), &script);
         let now = || *told.lock().unwrap();
@@ -302,7 +302,6 @@ mod tests {
         let other = directory.path().join("other");
         std::fs::copy(&program, &other).expect("copy");
         for (program, trouble) in [(&other, None), (&program, Some(Trouble::CannotUnlock))] {
-            let _ = std::fs::remove_file(&tries);
             flow.set_policy(Power {
                 locker_command: Some(program.display().to_string()),
                 lock_before_sleep: false,
@@ -322,7 +321,15 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "it does not end");
             }
             assert_eq!(now(), trouble, "{program:?}");
-            assert_eq!(std::fs::read(&tries).expect("tries").len(), 1);
+            let tries = std::fs::read(format!("{}.tries", program.display()));
+            let tries = tries.expect("tries").len();
+            // The other one is tried again, which may have been by now.
+            let is_once = if trouble.is_some() {
+                tries == 1
+            } else {
+                tries > 0
+            };
+            assert!(is_once, "{program:?}: {tries} tries");
             assert_eq!(flow.bell.is_lock_wanted(), trouble.is_none());
         }
         flow.check_now(PATIENCE);
