@@ -39,7 +39,7 @@
 //! calls that instead of inventing a new accessor.
 //!
 //! Reconciliation: this build is driven entirely by `PropName::Menus` (a
-//! flat `Prop::Classes` list of item labels), `PropName::Section` and
+//! flat list of item labels, with their icons as `Prop::Items`), `PropName::Section` and
 //! `PropName::DisplayHint` -- there is no per-item `Kind::PopoverMenuItem`
 //! child in the retained tree (`build_widget`/`node_tree_of`, which the
 //! task's own fixture test uses, never attach real children -- see
@@ -63,7 +63,7 @@ use crate::css::value::image::IconRef;
 use crate::layout::{Align, BoxDirection, ChildLayout, Container, LayoutTree};
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx, Phase};
-use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
+use crate::view::{BuildCx, EventKind, Kind, ListItem, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
 use crate::widgets::types::{DisplayHint, MenuFlags};
 use crate::widgets::{focus_on_press, local_rect, set_child_layout, set_container};
@@ -77,13 +77,11 @@ use crate::window::popup::PopupKey;
 /// a later `.section` on a different item does not open a second section.
 #[must_use]
 pub fn popover_menu<Msg: Clone + 'static>(items: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
-    let mut labels: Vec<Rc<str>> = Vec::new();
+    let mut all: Vec<ListItem> = Vec::new();
     let mut section: Option<Rc<str>> = None;
     let mut hint = DisplayHint::Normal;
     for item in items {
-        if let Some(label) = item.props.str(PropName::Label) {
-            labels.push(Rc::from(label));
-        }
+        all.extend(entry_of(&item));
         if let Some(name) = item.props.str(PropName::Section) {
             section.get_or_insert_with(|| Rc::from(name));
             if let Some(Prop::Enum(raw)) = item.props.get(PropName::DisplayHint) {
@@ -91,8 +89,7 @@ pub fn popover_menu<Msg: Clone + 'static>(items: impl IntoIterator<Item = View<M
             }
         }
     }
-    let mut view =
-        View::new(Kind::PopoverMenu).prop(PropName::Menus, Prop::Classes(Rc::from(labels)));
+    let mut view = View::new(Kind::PopoverMenu).prop(PropName::Menus, Prop::Items(Rc::from(all)));
     if let Some(name) = section {
         view = view.prop(PropName::Section, Prop::Str(name));
     }
@@ -124,7 +121,8 @@ impl<Msg: Clone + 'static> PopoverMenuExt<Msg> for View<Msg> {
 
 /// [`popover_menu_item`]'s own setters.
 pub trait PopoverMenuItemExt<Msg>: Sized {
-    /// `GtkPopoverMenuItem`'s icon (`GMenuModel`'s `icon` attribute).
+    /// `GtkPopoverMenuItem`'s icon (`GMenuModel`'s `icon` attribute). It is at
+    /// the item's end, so that what the items say begins at the same place.
     fn icon(self, icon: IconRef) -> Self;
     /// The item's accelerator label (`GMenuModel`'s `accel` attribute).
     fn accel(self, accel: &str) -> Self;
@@ -163,10 +161,35 @@ pub struct PopoverMenuC {
     /// `(section name, its box)`, in the order sections were built. This
     /// controller's flat prop shape only ever builds at most one.
     pub sections: Vec<(Rc<str>, Node)>,
-    /// The items' raw labels, mnemonic markup intact.
-    labels: Vec<Rc<str>>,
+    /// The items' raw labels, mnemonic markup intact, and their icons.
+    labels: Vec<(Rc<str>, Option<IconRef>)>,
     section_name: Rc<str>,
     hint: DisplayHint,
+}
+
+/// What a menu shows of `item`, a [`popover_menu_item`].
+pub(crate) fn entry_of<Msg>(item: &View<Msg>) -> Option<ListItem> {
+    Some(ListItem {
+        id: 0,
+        text: Rc::from(item.props.str(PropName::Label)?),
+        subtitle: None,
+        icon: match item.props.get(PropName::Icon) {
+            Some(Prop::Icon(icon)) => Some(icon.clone()),
+            _ => None,
+        },
+    })
+}
+
+/// The labels and the icons that a [`PropName::Menus`] has.
+fn labels_of(menus: &Prop) -> Vec<(Rc<str>, Option<IconRef>)> {
+    match menus {
+        Prop::Classes(list) => list.iter().map(|text| (Rc::clone(text), None)).collect(),
+        Prop::Items(list) => list
+            .iter()
+            .map(|item| (Rc::clone(&item.text), item.icon.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `label` as it is shown: the `_` before a mnemonic is not, and `__` is one.
@@ -189,7 +212,7 @@ impl PopoverMenuC {
     #[must_use]
     pub fn mnemonic_target(&self, ch: char) -> Option<usize> {
         let want = ch.to_ascii_lowercase();
-        self.labels.iter().position(|label| {
+        self.labels.iter().position(|(label, _)| {
             let mut chars = label.chars();
             while let Some(c) = chars.next() {
                 // `__` is a `_` that is shown.
@@ -276,7 +299,7 @@ impl PopoverMenuC {
         };
         set_child_layout(&section_box, fills);
         self.popover.contents.append_child(&section_box);
-        for text in &self.labels {
+        for (text, icon) in &self.labels {
             let item = Node::with_classes("button", &["model"]);
             let label = Node::new("label");
             crate::widgets::set_text(&label, &without_mnemonic(text));
@@ -295,6 +318,11 @@ impl PopoverMenuC {
                     ..fills
                 },
             );
+            if let Some(icon) = icon {
+                let image = Node::new("image");
+                crate::widgets::set_icon(&image, icon.clone());
+                item.append_child(&image);
+            }
             section_box.append_child(&item);
             self.items.push(item);
         }
@@ -335,10 +363,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let popover = <PopoverC as Controller<Msg>>::build(node, props, cx);
-        let labels: Vec<Rc<str>> = match props.get(PropName::Menus) {
-            Some(Prop::Classes(list)) => list.to_vec(),
-            _ => Vec::new(),
-        };
+        let labels = props.get(PropName::Menus).map_or_else(Vec::new, labels_of);
         let hint = match props.get(PropName::DisplayHint) {
             Some(Prop::Enum(raw)) => DisplayHint::from_u16(*raw),
             _ => DisplayHint::default(),
@@ -362,8 +387,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match (name, value) {
-            (PropName::Menus, Prop::Classes(list)) => {
-                self.labels = list.to_vec();
+            (PropName::Menus, Prop::Classes(_) | Prop::Items(_)) => {
+                self.labels = labels_of(value);
                 self.rebuild_items();
             }
             (PropName::Section, Prop::Str(s)) => {
@@ -635,5 +660,33 @@ mod tests {
             let said = c.on_event(&Event::Key(Headless::key("Return")), &mut cx);
             assert_eq!(said.is_empty(), labels.is_empty(), "{labels:?}, and down");
         }
+    }
+
+    /// An icon is after what the item says, and gone with it.
+    // Mutation check: leave the icons out of `popover_menu`.
+    #[test]
+    fn an_item_can_have_an_icon() {
+        use super::{PopoverMenuItemExt as _, popover_menu, popover_menu_item};
+        let icon = crate::css::value::image::IconRef::Theme {
+            name: "object-select-symbolic".into(),
+        };
+        let menu = popover_menu::<()>([popover_menu_item("a").icon(icon), popover_menu_item("b")]);
+        let built = build_widget::<()>(Kind::PopoverMenu, &menu.props);
+        let parts = |c: &dyn crate::view::Controller<()>| -> Vec<Vec<String>> {
+            let any: &dyn std::any::Any = c;
+            let menu = any.downcast_ref::<PopoverMenuC>().expect("the menu");
+            let of = |item: &crate::css::node::Node| {
+                let parts = item.children().into_iter();
+                parts.map(|part| part.name().to_string()).collect()
+            };
+            menu.items.iter().map(of).collect()
+        };
+        let mut c = built.controller;
+        assert_eq!(parts(c.as_ref()), [vec!["label", "image"], vec!["label"]]);
+        let without = popover_menu::<()>([popover_menu_item("a")]);
+        let menus = without.props.get(PropName::Menus).expect("the items");
+        let mut hx = Headless::new();
+        c.set_prop(&built.node, PropName::Menus, menus, &mut hx.cx());
+        assert_eq!(parts(c.as_ref()), [vec!["label"]]);
     }
 }
