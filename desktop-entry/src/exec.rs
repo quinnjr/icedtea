@@ -189,11 +189,16 @@ fn names_in(word: &str) -> Vec<String> {
     names
 }
 
-/// Whether `word` is a number or a time as `5s`, which a wrapper goes by.
+/// Whether `word` is what a wrapper goes by: a number, a time as `5s` or `infinity`, or some
+/// processors as `0-3,8` or `0xf`.
 fn is_number(word: &str) -> bool {
-    let digits = word.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(word);
-    let is_part = |byte: u8| byte.is_ascii_digit() || byte == b'.';
-    !digits.is_empty() && digits.bytes().all(is_part)
+    let time = word.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(word);
+    let is_list = |byte: u8| byte.is_ascii_digit() || b",-:".contains(&byte);
+    let hex = word.strip_prefix("0x").filter(|hex| !hex.is_empty());
+    // That takes `inf` and `infinity` too.
+    time.parse::<f64>().is_ok()
+        || hex.is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || (word.starts_with(|c: char| c.is_ascii_digit()) && word.bytes().all(is_list))
 }
 
 fn has(names: &[String], list: &[&str]) -> bool {
@@ -536,6 +541,9 @@ mod tests {
             "sudo -- %f",
             "timeout 5s %f",
             "timeout -k 1.5m 5 %f",
+            "timeout infinity %f",
+            "timeout -k 5 infinity %f",
+            "timeout -k 5 INFs %f",
             "env -u A -S \"sh -c\" %f",
             "env --unset A -iS %f",
             // Not every long option has a word.
@@ -579,6 +587,7 @@ mod tests {
             "sudo -u me -g staff %f",
             "stdbuf -o L %f",
             "timeout -s KILL %f",
+            "timeout -s KILL infinity %f",
             "timeout infinity %f",
             "env -u A %f",
             "foot -e sudo -u me %f",
