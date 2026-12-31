@@ -16,6 +16,8 @@
 
 mod fallback;
 pub(crate) use fallback::Lacking;
+#[cfg(test)]
+pub(crate) use fallback::is_higher_than_a_line;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -168,6 +170,9 @@ pub struct ShapedText {
     pub face: FontFace,
     /// The size the run was shaped at.
     pub size_px: f32,
+    /// How much of the ascent and the descent is for characters of another font, which are higher
+    /// than the line that the text's own font has.
+    higher: (f32, f32),
     /// How far each part of the text goes that is drawn as one, by the byte (of the text as it is
     /// transformed) at which it begins, in the order of the text.
     advances: Vec<(usize, f32)>,
@@ -177,6 +182,17 @@ pub struct ShapedText {
 const BLOB_GLYPHS: usize = 256;
 
 impl ShapedText {
+    /// The extents with the line that the font of the text has, whatever is in the text.
+    pub(crate) fn own_line(&self) -> TextMetrics {
+        let (above, below) = self.higher;
+        TextMetrics {
+            ascent: self.metrics.ascent - above,
+            descent: self.metrics.descent - below,
+            line_height: self.metrics.line_height - above - below,
+            ..self.metrics
+        }
+    }
+
     /// Draw what may show of it, the baseline beginning at `(x, y)`.
     pub fn draw(&self, canvas: &mut Canvas<'_>, x: f32, y: f32, paint: &Paint) {
         // A glyph may go further than its own place, but not by this much.
@@ -567,7 +583,8 @@ impl FontDatabase {
             text.zeroize();
         }
         if self.fallbacks.was_put_off() {
-            // The next time there may be a font for it.
+            // Whoever lays it out again finds a font for it, if there is one. See
+            // `TextLayout::is_waiting`.
             (self.shapes.dispose)(owned);
             return shaped;
         }
@@ -589,6 +606,7 @@ impl FontDatabase {
         };
         let Some(font) = self.font(key.face, size_px) else {
             return ShapedText {
+                higher: (0.0, 0.0),
                 blobs: Vec::new(),
                 metrics: TextMetrics {
                     width: 0.0,
@@ -617,17 +635,18 @@ impl FontDatabase {
         let is_lacking = |run: &FontRun| run.glyphs.iter().any(|it| it.glyph_id.0 == 0);
         let (mut ascent, mut descent) = (-font_metrics.ascent, font_metrics.descent);
         let mut line_height = font_metrics.line_height();
+        let mut higher = (0.0, 0.0);
         if let Some(whole) = runs.as_mut().filter(|runs| runs.iter().any(is_lacking)) {
             // Only what does not fit makes the line higher: one with a Chinese name is as high as
             // the others, and one with Tibetan is not cut off.
             let (above, below) = self.fall_back(whole, text, key.face, &font);
-            let more = (
+            higher = (
                 (above - ascent).max(0.0).ceil(),
                 (below - descent).max(0.0).ceil(),
             );
-            ascent += more.0;
-            descent += more.1;
-            line_height += more.0 + more.1;
+            ascent += higher.0;
+            descent += higher.1;
+            line_height += higher.0 + higher.1;
         }
 
         let mut blobs = Vec::new();
@@ -684,6 +703,7 @@ impl FontDatabase {
 
         ShapedText {
             blobs,
+            higher,
             metrics: TextMetrics {
                 width,
                 ascent,
@@ -1535,6 +1555,7 @@ impl Look {
         match self.face.as_ref() {
             Some(face) => fonts.shape(&self.style.shape_key(text, face)),
             None => Rc::new(ShapedText {
+                higher: (0.0, 0.0),
                 blobs: Vec::new(),
                 metrics: TextMetrics {
                     width: 0.0,
@@ -1622,6 +1643,7 @@ pub struct TextLayout {
     /// was not ellipsized, and the shortened form for one that was. Diagnostics
     /// and tests only; painting goes through the shaped runs.
     line_display: Vec<String>,
+    is_waiting: bool,
 }
 
 #[cfg(test)]
@@ -1701,6 +1723,7 @@ impl TextLayout {
             .width
             .filter(|w| w.is_finite() && *w > 0.0)
             .map(|w| w + ROUNDING_PX);
+        let put_off = fonts.fallbacks.put_off();
         let styled = Styled::new(text, spans, style, fonts);
         let mut layout = TextLayout {
             text: text.to_owned(),
@@ -1708,6 +1731,7 @@ impl TextLayout {
             width: 0.0,
             height: 0.0,
             line_display: Vec::new(),
+            is_waiting: false,
         };
 
         // Paragraphs first: a hard newline always breaks, whatever `wrap` says.
@@ -1762,6 +1786,7 @@ impl TextLayout {
             layout.lines.push(line);
         }
         layout.height = top;
+        layout.is_waiting = fonts.fallbacks.put_off() != put_off;
         layout
     }
 
@@ -1927,6 +1952,19 @@ impl TextLayout {
         self.lines
             .partition_point(|line| line.range.start <= byte)
             .saturating_sub(1)
+    }
+
+    /// Whether there are boxes in it only because no font could be looked for at the time. Who
+    /// keeps layouts makes such a one anew as it is next asked for it, which is with the next
+    /// layout of the window. No frame is asked for: until something else changes the boxes stay.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.is_waiting
+    }
+
+    /// How far down the letters stand that are on the line of `byte`.
+    pub(crate) fn baseline(&self, byte: usize) -> f32 {
+        let line = self.lines.get(self.line_of(byte));
+        line.map_or(0.0, |line| line.top + line.baseline)
     }
 
     /// The caret rectangle for `byte`: a zero-width, line-box-tall sliver at
@@ -5324,6 +5362,7 @@ mod tests {
         }
         // One glyph for three letters, and then one for one.
         let mut shaped = super::ShapedText {
+            higher: (0.0, 0.0),
             blobs: Vec::new(),
             metrics: super::TextMetrics {
                 width: 40.0,

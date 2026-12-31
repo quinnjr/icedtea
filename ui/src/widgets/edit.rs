@@ -872,10 +872,8 @@ impl TextEditState {
         self.caret_shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
         if let Some(composed) = composed {
             let caret = self.caret();
-            let at = (
-                content.x - self.scroll_offset + caret.x,
-                content.y + caret.y,
-            );
+            let down = composed.down(&self.layout, self.in_display(self.cursor));
+            let at = (content.x - self.scroll_offset + caret.x, content.y + down);
             composed.draw(canvas, at, style, cx);
         }
     }
@@ -927,6 +925,10 @@ impl TextEditState {
                 ..content
             };
             canvas.save();
+            let at = self.in_display(self.cursor);
+            let shown = composed
+                .as_ref()
+                .map_or(shown, |it| it.with_room(shown, &self.layout, at));
             crate::scale::clip_rect(canvas, &shown, true);
         }
         let origin = (content.x - self.scroll_offset, content.y);
@@ -941,7 +943,8 @@ impl TextEditState {
         self.paint_placeholder(canvas, &content, style, cx);
         if let Some(composed) = composed {
             let caret = self.caret();
-            let at = (origin.0 + caret.x, origin.1 + caret.y);
+            let down = composed.down(&self.layout, self.in_display(self.cursor));
+            let at = (origin.0 + caret.x, origin.1 + down);
             composed.draw(canvas, at, style, cx);
         }
         self.paint_caret_now(canvas, &content, style);
@@ -1397,6 +1400,25 @@ impl ComposedLine {
         )
     }
 
+    /// Where it begins in `text`, from the top, to stand on the same line as what is at `byte`
+    /// there: either of them may be higher than the other.
+    pub(crate) fn down(&self, text: &TextLayout, byte: usize) -> f32 {
+        text.baseline(byte) - self.layout.baseline(0)
+    }
+
+    /// `shown`, which is as wide as `text` may be, as high as this is there, too.
+    pub(crate) fn with_room(
+        &self,
+        shown: crate::layout::Rect,
+        text: &TextLayout,
+        byte: usize,
+    ) -> crate::layout::Rect {
+        let line = text.caret_rect(byte);
+        let above = line.y - self.down(text, byte);
+        let below = self.layout.size().1 - line.height - above;
+        shown.outset([above.max(0.0), 0.0, below.max(0.0), 0.0])
+    }
+
     /// Paint it from `at` on.
     pub(crate) fn draw(
         &self,
@@ -1456,6 +1478,100 @@ mod tests {
         };
         assert!(shows_red("placeholder_text_color"));
         assert!(!shows_red("another_color"));
+    }
+
+    /// What is composed stands on the line of the text, also if one of them has a character that
+    /// is higher than the line, and that is not cut off.
+    // Mutation checks: draw it from the top of the line, in a field and in a text view; clip it to
+    // the line, in either.
+    #[test]
+    fn what_is_composed_is_on_the_line_of_the_text() {
+        use crate::view::{App, Cmd, View, app::ScriptStep, builders as w};
+        use crate::window::{InputEvent, SurfaceTarget};
+        const SIZE: (u32, u32) = (200, 100);
+        if !crate::text::is_higher_than_a_line("〱") {
+            return;
+        }
+        // Where each letter begins and ends from top to bottom, from left to right.
+        let letters = |is_view: bool, text: &'static str, composed: &'static str| {
+            let view = move |(): &()| -> View<()> {
+                let field = if is_view {
+                    w::text_view(text).on_change(|_| ())
+                } else {
+                    crate::widgets::entry::entry(text).on_change(|_| ())
+                };
+                field
+                    .halign(crate::layout::Align::Fill)
+                    .valign(crate::layout::Align::Center)
+            };
+            let css = "* { min-height: 0; padding: 0; border: none; background: #fff; \
+                       color: #f00; font-size: 24px; outline: none; }";
+            let sym = xkbcommon::xkb::keysyms::KEY_End.into();
+            let end = crate::window::keyboard::KeyEvent {
+                keycode: 0,
+                keysym: sym,
+                base: sym,
+                utf8: None,
+                mods: crate::window::keyboard::Mods::empty(),
+                consumed: crate::window::keyboard::Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            };
+            let frames = App::new((), |(): &mut (), ()| Cmd::None, view)
+                .with_autofocus_first(true)
+                .with_sheet(crate::css::cascade::CompiledSheet::compile(css))
+                .with_fonts(crate::text::FontDatabase::new())
+                .run_offscreen(
+                    SIZE,
+                    std::rc::Rc::new(crate::anim::ManualClock::new()),
+                    vec![
+                        ScriptStep::Event(InputEvent::KeyboardEnter {
+                            serial: 1,
+                            target: SurfaceTarget::Window,
+                        }),
+                        ScriptStep::Advance(Duration::from_millis(16)),
+                        ScriptStep::Event(InputEvent::Key(end)),
+                        ScriptStep::Event(InputEvent::ImePreedit {
+                            text: composed.into(),
+                            cursor_begin: -1,
+                            cursor_end: -1,
+                        }),
+                        ScriptStep::Advance(Duration::from_millis(16)),
+                        ScriptStep::Capture,
+                    ],
+                )
+                .expect("the offscreen loop runs");
+            let is_ink = |x, y| frames.pixel(0, x, y).is_some_and(|it| it.1 < 128);
+            let mut letters: Vec<(u32, u32)> = Vec::new();
+            let mut is_in_one = false;
+            for x in 0..SIZE.0 {
+                let ink: Vec<u32> = (0..SIZE.1).filter(|y| is_ink(x, *y)).collect();
+                if let (Some(top), Some(bottom)) = (ink.first(), ink.last()) {
+                    if !is_in_one {
+                        letters.push((*top, *bottom));
+                    }
+                    let last = letters.last_mut().expect("one");
+                    *last = (last.0.min(*top), last.1.max(*bottom));
+                }
+                is_in_one = !ink.is_empty();
+            }
+            letters
+        };
+        for is_view in [false, true] {
+            let mut heights = Vec::new();
+            for (text, composed) in [("〱H", "H"), ("H", "〱H")] {
+                let mut letters = letters(is_view, text, composed);
+                assert_eq!(letters.len(), 3, "{is_view} {text}: {letters:?}");
+                let highest = (0..3).max_by_key(|at| letters[*at].1 - letters[*at].0);
+                let high = letters.remove(highest.expect("three"));
+                assert_eq!(letters[0], letters[1], "{is_view} {text}: {high:?}");
+                assert!(high.0 < letters[0].0, "{is_view} {text}: {high:?}");
+                heights.push(high.1 - high.0);
+            }
+            assert_eq!(heights[0], heights[1], "{is_view}: it is cut off");
+        }
     }
 
     /// The placeholder shows in an empty entry, goes with the first

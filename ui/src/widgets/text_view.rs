@@ -689,6 +689,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             // With the caret at its end. It does not go on over what is beside the view.
             let shown = Rect::new(content.x, content.y, content.width + 1.0, content.height);
             canvas.save();
+            let shown = composed
+                .as_ref()
+                .map_or(shown, |it| it.with_room(shown, &self.layout, self.cursor));
             crate::scale::clip_rect(canvas, &shown, true);
         }
         let origin = (content.x - self.scroll.0, content.y - self.scroll.1);
@@ -704,6 +707,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         self.layout.draw(canvas, origin, style.color());
         let at = (origin.0 + caret.x, origin.1 + caret.y);
         if let Some(composed) = &composed {
+            let at = (at.0, origin.1 + composed.down(&self.layout, self.cursor));
             composed.draw(canvas, at, style, cx);
         }
         let shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);

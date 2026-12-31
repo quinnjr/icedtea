@@ -75,7 +75,8 @@ impl Layouts {
         if current.text() != text {
             self.forget();
         }
-        let last = self.built.replace(width);
+        // One with boxes for want of time to look for a font is not kept.
+        let last = self.built.replace(width).filter(|_| !current.is_waiting());
         if last == Some(width) {
             return;
         }
@@ -131,6 +132,7 @@ impl Caption {
 
     /// The text, laid out if it was not.
     pub fn layout(&mut self, fonts: &mut FontDatabase) -> &TextLayout {
+        self.layout.take_if(|layout| layout.is_waiting());
         self.layout.get_or_insert_with(|| {
             TextLayout::build(
                 &self.text,

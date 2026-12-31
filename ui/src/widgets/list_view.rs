@@ -1112,7 +1112,7 @@ pub(crate) mod tests {
         use std::time::Duration;
 
         use crate::view::app::ScriptStep;
-        use crate::view::builders::{self as w, ListBoxExt, StackPagesExt};
+        use crate::view::builders::{self as w, GridViewExt, ListBoxExt, StackPagesExt};
         use crate::view::{Cmd, Frames, View};
         use crate::widgets::offscreen::{frames, px};
         use crate::widgets::types::{ItemFactory, ListItem, RowContent, SelectionMode};
@@ -1223,6 +1223,73 @@ pub(crate) mod tests {
                 .flat_map(|y| (0..out.width()).map(move |x| (x, y)))
                 .map(|(x, y)| px(out, frame, x, y))
                 .collect()
+        }
+
+        /// What is in a row does not move the others, nor its own letters, wherever the list is
+        /// scrolled to, and it rests there. All are as high as a line of the font.
+        // Mutation checks: have a row as high as its text, for where the rows are, or in the
+        // layout; paint what is higher from the top of the row; have an empty one without a line.
+        #[test]
+        fn a_row_is_as_high_as_the_others_whatever_is_in_it() {
+            #[derive(Clone, Copy)]
+            struct Shown {
+                is_grid: bool,
+                at: usize,
+                text: &'static str,
+            }
+            let view = |shown: &Shown| {
+                let Shown { is_grid, at, text } = *shown;
+                let item = |id| ListItem::new(id as u64, if id == at { text } else { "H" });
+                let items: Rc<[ListItem]> = (0..10).map(item).collect();
+                let factory =
+                    ItemFactory::new(|_, item: &ListItem| RowContent::from_label(&item.text));
+                let view = if is_grid {
+                    w::grid_view(items, factory).max_columns(1)
+                } else {
+                    w::list_view(items, factory)
+                };
+                view.width_request(200).height_request(120)
+            };
+            let shown = |shown: Shown, by: f32| {
+                let settle = || ScriptStep::Advance(Duration::from_millis(16));
+                let mut script = vec![settle(), settle(), settle(), point(130.0), wheel(by)];
+                for _ in 0..6 {
+                    script.extend([settle(), ScriptStep::Capture]);
+                }
+                frames(shown, |_, _| Cmd::None, view, (200, 260), script)
+            };
+            // Where the first letter of a row, its left stem, goes from top to bottom: of the widest
+            // row, as they are all in the middle.
+            let is_dark = |out: &Frames, x, y| px(out, 5, x, y).0 < 160;
+            let stem = |out: &Frames| {
+                let is_stem = |x: &u32| (0..260).filter(|y| is_dark(out, *x, *y)).count() > 6;
+                (0..200).find(is_stem).expect("a letter")
+            };
+            let has_high = crate::text::is_higher_than_a_line("〱");
+            for is_grid in [false, true] {
+                // The row is the first one that shows, or one in the middle, or the last one of all.
+                for (at, by) in [(5, 100.0), (5, 60.0), (9, 1000.0), (0, 0.0)] {
+                    let show = |text| shown(Shown { is_grid, at, text }, by);
+                    let place = format!("{is_grid} {at} {by}");
+                    assert!(whole(&show(""), 5) == whole(&show(" "), 5), "{place}");
+                    if !has_high {
+                        continue;
+                    }
+                    let (high, plain) = (show("H〱"), show("H"));
+                    for frame in 0..5 {
+                        assert!(whole(&high, frame) == whole(&high, 5), "{place}: no rest");
+                    }
+                    let (of_high, of_plain) = (stem(&high), stem(&plain));
+                    assert!(of_high < of_plain, "{place}");
+                    for y in 0..260 {
+                        let is_letter = is_dark(&plain, of_plain, y);
+                        let is_in_high = is_dark(&high, of_high, y);
+                        assert!(is_letter || !is_in_high, "{place}: {y}");
+                        let is_there = is_in_high || is_dark(&high, of_plain, y);
+                        assert!(is_there || !is_letter, "{place}: {y}");
+                    }
+                }
+            }
         }
 
         /// Rows paint their bound text at all.

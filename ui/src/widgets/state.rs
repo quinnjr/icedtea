@@ -476,7 +476,8 @@ pub(crate) fn mark_overlay_children(node: &Node) {
 #[derive(Clone)]
 struct RowBinding {
     text: Rc<str>,
-    index: usize,
+    /// What a pooled row or cell shows of the model.
+    index: Option<usize>,
     classes: Rc<[Rc<str>]>,
     /// A symbolic/themed icon bound to a controllerless node, drawn by
     /// [`paint_row`] the way GTK's `gtk_image_set_from_icon_name` gives an
@@ -496,7 +497,7 @@ impl Default for RowBinding {
     fn default() -> Self {
         Self {
             text: Rc::from(""),
-            index: 0,
+            index: None,
             classes: Rc::from(&[][..]),
             icon: None,
             fill: None,
@@ -671,13 +672,24 @@ fn shaped_row(
     fonts: &mut crate::text::FontDatabase,
 ) -> Option<(crate::text::TextStyle, Rc<crate::text::ShapedText>)> {
     let text = text_of(node);
-    if text.is_empty() {
+    // A row of a model has a line also if there is nothing on it.
+    if text.is_empty() && row_index_of(node).is_none() {
         return None;
     }
     let style = crate::text::TextStyle::from_computed(computed);
     let face = fonts.match_face(&style.query())?;
     let shaped = fonts.shape(&style.shape_key(&text, &face));
     Some((style, shaped))
+}
+
+/// How high the line of `shaped` is. The rows of a model are all equally high, whatever is in
+/// them: where each is depends on the height of one, and which that is changes as they scroll.
+fn row_line(node: &Node, style: &crate::text::TextStyle, shaped: &crate::text::ShapedText) -> f32 {
+    if row_index_of(node).is_some() {
+        style.line_height_px(&shaped.own_line())
+    } else {
+        style.line_height_px(&shaped.metrics)
+    }
 }
 
 /// The border box of a pooled row, from the sheet and the font: the larger of
@@ -695,7 +707,7 @@ pub(crate) fn pooled_extent(
     let style = styles.get(&crate::view::node_addr(node))?;
     let min = style.min_size((0.0, 0.0));
     let text = shaped_row(node, style, fonts).map_or((0.0, 0.0), |(font, shaped)| {
-        (shaped.metrics.width, font.line_height_px(&shaped.metrics))
+        (shaped.metrics.width, row_line(node, &font, &shaped))
     });
     let [pad_top, pad_right, pad_bottom, pad_left] = style.padding(0.0);
     let [top, right, bottom, left] = style.border_widths();
@@ -732,17 +744,15 @@ pub(crate) fn measure_row(
     available: (Option<f32>, Option<f32>),
     cx: &mut BuildCx<'_>,
 ) -> Option<(f32, f32)> {
-    if text_of(node).is_empty() {
-        return icon_of(node).map(|_| {
-            (
-                available.0.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
-                available.1.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
-            )
-        });
+    if text_of(node).is_empty() && icon_of(node).is_some() {
+        return Some((
+            available.0.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
+            available.1.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
+        ));
     }
     let (style, shaped) = shaped_row(node, computed, cx.fonts)?;
     let width = shaped.metrics.width;
-    let height = style.line_height_px(&shaped.metrics);
+    let height = row_line(node, &style, &shaped);
     Some((
         available.0.map_or(width, |cap| width.min(cap)),
         available.1.map_or(height, |cap| height.min(cap)),
@@ -791,13 +801,11 @@ pub(crate) fn paint_row(
         }
     }
     if let Some((_, shaped)) = shaped_row(node, style, cx.fonts) {
-        crate::paint::text::paint_text(
-            canvas,
-            &shaped,
-            alloc.content_box,
-            style,
-            &cx.base_length_ctx(),
-        );
+        let mut content = alloc.content_box;
+        if row_index_of(node).is_some() {
+            content.y += crate::paint::text::as_if_plain(&shaped, content.height);
+        }
+        crate::paint::text::paint_text(canvas, &shaped, content, style, &cx.base_length_ctx());
         drew = true;
     }
     drew
@@ -810,23 +818,28 @@ pub(crate) fn row_ink(
     style: &crate::css::computed::ComputedStyle,
     fonts: &mut crate::text::FontDatabase,
 ) -> crate::layout::Rect {
-    let width = shaped_row(node, style, fonts).map_or(0.0, |(_, shaped)| shaped.metrics.width);
+    let Some((_, shaped)) = shaped_row(node, style, fonts) else {
+        return content;
+    };
     // The text is somewhere in the box, or past either end of it.
-    let over = (width - content.width).max(0.0);
-    content.outset([0.0, over, 0.0, over])
+    let over = (shaped.metrics.width - content.width).max(0.0);
+    let own = shaped.own_line();
+    let above = shaped.metrics.ascent - own.ascent;
+    let below = shaped.metrics.descent - own.descent;
+    content.outset([above, over, below, over])
 }
 
 /// Record which *model* index a pooled row currently displays -- never its
 /// pool slot, which changes on every scroll while the row's identity does
 /// not.
 pub(crate) fn set_row_index(node: &Node, index: usize) {
-    ROW_BINDING.with(|m| m.borrow_mut().entry_mut(node).index = index);
+    ROW_BINDING.with(|m| m.borrow_mut().entry_mut(node).index = Some(index));
 }
 
 /// The model index last bound to this row, if any.
 #[must_use]
 pub(crate) fn row_index_of(node: &Node) -> Option<usize> {
-    ROW_BINDING.with(|m| m.borrow().get(node).map(|b| b.index))
+    ROW_BINDING.with(|m| m.borrow().get(node).and_then(|b| b.index))
 }
 
 /// Replace a pooled row's extra classes with exactly `classes`, leaving every

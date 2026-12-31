@@ -120,6 +120,8 @@ pub(super) struct Fallbacks {
     /// In place of what everybody knows, while a text is laid out that is secret.
     apart: Option<Lacking>,
     was_put_off: bool,
+    /// How often that was.
+    put_off: usize,
 }
 
 impl Default for Fallbacks {
@@ -128,6 +130,7 @@ impl Default for Fallbacks {
             answers: Arc::clone(&ANSWERS),
             apart: None,
             was_put_off: false,
+            put_off: 0,
         }
     }
 }
@@ -148,7 +151,14 @@ impl Fallbacks {
 
     /// Whether a font was not looked for since the last call, as there was too much of that.
     pub(super) fn was_put_off(&mut self) -> bool {
-        std::mem::take(&mut self.was_put_off)
+        let was_put_off = std::mem::take(&mut self.was_put_off);
+        self.put_off += usize::from(was_put_off);
+        was_put_off
+    }
+
+    /// How many texts had to do without a font that was not looked for.
+    pub(super) fn put_off(&self) -> usize {
+        self.put_off
     }
 
     /// Leave nothing of a text.
@@ -480,6 +490,25 @@ impl Drop for Mapped {
 }
 
 /// These need fonts with Chinese, such as those of `fonts-noto-cjk`, and with Hebrew.
+/// Whether `text` is higher than a line of letters, for a test that needs that. It depends on what
+/// fonts there are.
+#[cfg(test)]
+pub(crate) fn is_higher_than_a_line(text: &str) -> bool {
+    let layout = super::TextLayout::build(
+        text,
+        &super::TextStyle::from_computed(&crate::css::computed::ComputedStyle::default()),
+        &mut FontDatabase::new(),
+        None,
+        super::WrapMode::None,
+        super::Ellipsize::None,
+    );
+    let is_higher = layout.lines[0].runs[0].shaped.higher.0 > 2.0;
+    if !is_higher {
+        eprintln!("SKIPPED: {text:?} is not higher than a line, or no font has it");
+    }
+    is_higher
+}
+
 #[cfg(all(test, feature = "fontconfig"))]
 mod tests {
     use std::cell::Cell;
@@ -717,6 +746,46 @@ mod tests {
         assert_eq!(glyphs(&shape(&mut fonts, "你", &face))[0].1, 0);
         fonts.fallbacks.answers().budget.left = 1;
         assert_ne!(glyphs(&shape(&mut fonts, "你", &face))[0].1, 0);
+    }
+
+    /// Whoever keeps the layout has it made anew, for each width, and only then.
+    // Mutation checks, in `Layouts` and `Caption`: keep one that is waiting; keep it for when the
+    // width is that one again.
+    #[test]
+    fn a_layout_that_had_to_wait_for_a_font_is_not_kept() {
+        use crate::css::computed::ResolveEnv;
+        use crate::widgets::layouts::{Caption, Layouts};
+        let mut fonts = fonts();
+        if !is_there(&fonts, "你") {
+            return;
+        }
+        let is_drawn = |layout: &TextLayout| {
+            let runs = &layout.lines[0].runs;
+            let glyphs: Vec<_> = runs.iter().flat_map(|run| glyphs(&run.shaped)).collect();
+            glyphs.iter().all(|(_, glyph)| *glyph != 0)
+        };
+        let mut layouts = Layouts::new(&ResolveEnv::default());
+        let mut caption = Caption::new("你", &ResolveEnv::default());
+        let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+        let mut current = TextLayout::build("", layouts.style(), &mut fonts, None, wrap, ellipsize);
+        let mut fit = |fonts: &mut FontDatabase, width| {
+            let mut built = 0;
+            layouts.fit(&mut current, "你", width, |style| {
+                built += 1;
+                TextLayout::build("你", style, fonts, width, wrap, ellipsize)
+            });
+            (built, is_drawn(&current))
+        };
+        fonts.fallbacks.answers().budget.left = 0;
+        assert_eq!(fit(&mut fonts, None), (1, false));
+        assert_eq!(fit(&mut fonts, Some(90.0)), (1, false));
+        assert!(!is_drawn(caption.layout(&mut fonts)));
+        fonts.fallbacks.answers().budget.left = 1;
+        assert_eq!(fit(&mut fonts, None), (1, true));
+        assert_eq!(fit(&mut fonts, None), (0, true));
+        assert_eq!(fit(&mut fonts, Some(90.0)), (1, true));
+        assert_eq!(fit(&mut fonts, None), (0, true));
+        assert!(is_drawn(caption.layout(&mut fonts)));
     }
 
     // Mutation checks: let a password leave what is lacking for it with the others; forget it
