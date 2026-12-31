@@ -10,6 +10,11 @@
 //! and stop there: nothing here hands them on to `skia-rs-text`'s
 //! `Shaper`, so they are dropped there with a one-time warning rather than
 //! silently ignored.
+//!
+//! What the face of a text has no glyph for is drawn with that of another font
+//! (see [`fallback`]).
+
+mod fallback;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -24,7 +29,7 @@ use std::sync::{LazyLock, Mutex};
 use skia_rs_safe::canvas::Canvas;
 use skia_rs_safe::core::Point;
 use skia_rs_safe::paint::Paint;
-use skia_rs_safe::text::{Font, Shaper, TextBlob, TextBlobBuilder, Typeface};
+use skia_rs_safe::text::{Font, ShapedRun as FontRun, Shaper, TextBlob, TextBlobBuilder, Typeface};
 
 use zeroize::Zeroize;
 
@@ -338,6 +343,7 @@ pub struct FontDatabase {
     typefaces: BoundedCache<(PathBuf, u32), Option<Arc<Typeface>>>,
     faces: BoundedCache<String, Option<FontFace>>,
     shapes: BoundedCache<OwnedShapeKey, Rc<ShapedText>>,
+    lacking: fallback::Lacking,
     shaper: Shaper,
 }
 
@@ -366,6 +372,7 @@ impl FontDatabase {
                     typefaces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     faces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
+                    lacking: fallback::Lacking::default(),
                     shaper: Shaper::new(),
                 }
             }
@@ -399,6 +406,7 @@ impl FontDatabase {
             typefaces: BoundedCache::new(FACE_CACHE_CAPACITY),
             faces: BoundedCache::new(FACE_CACHE_CAPACITY),
             shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
+            lacking: fallback::Lacking::default(),
             shaper: Shaper::new(),
         }
     }
@@ -484,8 +492,10 @@ impl FontDatabase {
     pub(crate) fn apart<T>(&mut self, lay_out: impl FnOnce(&mut FontDatabase) -> T) -> T {
         let own = BoundedCache::new(SHAPE_CACHE_CAPACITY);
         let kept = std::mem::replace(&mut self.shapes, own);
+        let lacking = std::mem::take(&mut self.lacking);
         let laid_out = lay_out(self);
         let own = std::mem::replace(&mut self.shapes, kept);
+        std::mem::replace(&mut self.lacking, lacking).wipe();
         let keys = own.entries.into_keys().chain(own.order);
         keys.for_each(|mut key| key.text.zeroize());
         laid_out
@@ -560,11 +570,15 @@ impl FontDatabase {
             0.0
         };
 
-        let runs = if text.is_empty() {
+        let mut runs = if text.is_empty() {
             None
         } else {
             self.shaper.shape_auto(text, &font)
         };
+        let is_lacking = |run: &FontRun| run.glyphs.iter().any(|it| it.glyph_id.0 == 0);
+        if let Some(whole) = runs.as_mut().filter(|runs| runs.iter().any(is_lacking)) {
+            self.fall_back(whole, text, key.face, &font);
+        }
 
         let mut blobs = Vec::new();
         let mut pen_x = 0.0f32;
@@ -653,6 +667,7 @@ impl FontDatabase {
         self.typefaces.clear();
         self.faces.clear();
         self.shapes.clear();
+        std::mem::take(&mut self.lacking).wipe();
         #[cfg(feature = "fontconfig")]
         self.matched
             .lock()
@@ -721,16 +736,21 @@ fn fc_match_once(
     if let Some(face) = matched.get(&key) {
         return face.clone();
     }
-    let face = fc_match(fc, query);
+    let face = fc_match(fc, query, "");
     matched.insert(key, face.clone());
     face
 }
 
 /// One `FcPattern` carrying the whole family list in priority order plus
 /// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`, then `FcFontMatch` — the same path `fc-match` takes, so aliases, generic families and user rules in
-/// `~/.config/fontconfig` are honoured without any special-casing here.
+/// `~/.config/fontconfig` are honoured without any special-casing here. A font that has
+/// `characters` goes before one that is of the right family, if there are any.
 #[cfg(feature = "fontconfig")]
-fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFace> {
+fn fc_match(
+    fc: &fontconfig::Fontconfig,
+    query: &FontQuery<'_>,
+    characters: &str,
+) -> Option<FontFace> {
     let mut pattern = fontconfig::Pattern::new(fc).ok()?;
     for family in query.families {
         for name in family_names(family) {
@@ -749,6 +769,14 @@ fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFa
     let _ = pattern.add_integer(fontconfig::FC_WEIGHT, css_weight_to_fc(query.weight));
     let _ = pattern.add_integer(fontconfig::FC_SLANT, css_style_to_fc_slant(query.style));
     let _ = pattern.add_integer(fontconfig::FC_WIDTH, css_stretch_to_fc(query.stretch));
+
+    if !characters.is_empty() {
+        let mut set = fontconfig::CharSet::new(fc).ok()?;
+        for character in characters.chars() {
+            set.add_char(character).ok()?;
+        }
+        pattern.add_charset(set).ok()?;
+    }
 
     // `font_match` runs FcConfigSubstitute + FcDefaultSubstitute itself, and
     // the pattern it returns borrows this one -- copy everything out here.
@@ -815,6 +843,9 @@ fn face_from_file(path: &Path) -> Option<FontFace> {
 /// Read a font file and parse the face `index` of it into a [`Typeface`],
 /// with no caching.
 fn load_typeface(path: &Path, index: u32) -> Option<Arc<Typeface>> {
+    if let Some(data) = fallback::Mapped::large(path) {
+        return Typeface::from_shared_data(Arc::new(data), index).map(Arc::new);
+    }
     let data = std::fs::read(path).ok()?;
     Typeface::from_data_with_index(data, index).map(Arc::new)
 }
