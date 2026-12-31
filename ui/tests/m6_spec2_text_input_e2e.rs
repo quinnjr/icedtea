@@ -576,7 +576,10 @@ fn an_input_method_gets_no_password() {
     has(1, "bgeheimc");
     std::thread::sleep(Duration::from_millis(200));
     im.pump();
-    assert_eq!(texts(&im), before.0, "of the password");
+    // The plain text may come once more, as its caret is told of again once it is laid out.
+    let mut since = texts(&im).split_off(before.0.len());
+    since.retain(|text| text != "a");
+    assert_eq!(since, [""; 0], "of the password");
 
     // Then of an entry: all until it hides it, and nothing from there on, in another session.
     let sessions = im.activates();
@@ -671,4 +674,100 @@ fn what_an_input_method_does_not_use_is_typed() {
     assert_eq!(*typed.lock().expect("typed"), ["Hhello", "Hhello", ""]);
     // The second Tab too.
     assert_eq!((im.keys(), im.lost()), (15, 0));
+}
+
+/// The input method is told where the caret is seen: in a field that has the focus as it comes, and
+/// again when that moves, with what is typed and as something above it grows.
+// Mutation check: tell of it only with the keys and the focus.
+#[test]
+fn an_input_method_knows_where_the_caret_is() {
+    use icedtea_ui::view::builders::box_;
+    use icedtea_ui::widgets::types::Orientation;
+    const B: u32 = 48;
+    let compositor = Compositor::spawn();
+    let socket_path = compositor.socket_path().to_path_buf();
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_entered = entered.clone();
+    // The middle of each field.
+    let fields: Arc<Mutex<Vec<(String, i32, i32)>>> = Arc::default();
+    let seen_fields = fields.clone();
+    std::thread::spawn(move || {
+        let spec = SurfaceSpec {
+            role: Role::Toplevel,
+            size: (240, 300),
+            title: "ime-caret".to_string(),
+            app_id: "org.icedtea.ImeE2e".to_string(),
+        };
+        let sheet = CompiledSheet::compile("entry { min-width: 200px; min-height: 28px; }");
+        let window =
+            Window::open_at_path(&socket_path, spec, sheet, FontDatabase::new()).expect("a window");
+        let update = |texts: &mut [String; 2], (index, text): (usize, String)| {
+            texts[index] = text;
+            match index {
+                0 => Cmd::FocusId("second".to_owned()),
+                _ => Cmd::None,
+            }
+        };
+        let view = |texts: &[String; 2]| {
+            let field = |index: usize, id: &str| {
+                entry(&texts[index])
+                    .id(id)
+                    .on_change(move |text: &str| (index, text.to_owned()))
+            };
+            // The second comes with the first letter, and what is above it grows with the next.
+            let above = box_(Orientation::Vertical, []);
+            let above = above.height_request(if texts[1].is_empty() { 50 } else { 120 });
+            let mut all = vec![field(0, "first")];
+            if !texts[0].is_empty() {
+                all.extend([above, field(1, "second")]);
+            }
+            box_(Orientation::Vertical, all)
+        };
+        let _ = App::new([String::new(), String::new()], update, view)
+            .with_autofocus_id("first")
+            .on_frame(move |window| {
+                let now = window.text_input_entered();
+                is_entered.store(now, std::sync::atomic::Ordering::SeqCst);
+                let points = window.probe_points().into_iter();
+                let points = points.map(|point| (point.label, point.x, point.y));
+                *seen_fields.lock().expect("fields") = points.collect();
+            })
+            .run(window);
+    });
+    let mut vk = VirtualKeyboardClient::spawn(&compositor.socket);
+    let mut im = InputMethodClient::spawn(&compositor.socket);
+    im.create_popup();
+    let soon = Instant::now() + Duration::from_secs(20);
+    assert!(
+        poll_until(soon, || entered.load(std::sync::atomic::Ordering::SeqCst)),
+        "the text input never entered"
+    );
+    let middle = |id: &str| {
+        let fields = fields.lock().expect("fields");
+        let field = fields.iter().find(|(label, ..)| label == id);
+        field.map(|&(_, x, y)| (x, y))
+    };
+    let mut place_in = |id: &str, after: i32| {
+        let is_there = |im: &InputMethodClient| {
+            let (Some(at), Some((x, y))) = (im.popup_text_input_rectangle(), middle(id)) else {
+                return false;
+            };
+            // At its left end but for what is typed.
+            let is_in = (y - at.1 - at.3 / 2).abs() <= 3 && (after..x).contains(&at.0);
+            is_in && at.3 > 10
+        };
+        assert!(
+            im.wait_until(is_there),
+            "{id}: {:?} {:?}",
+            im.popup_text_input_rectangle(),
+            fields.lock().expect("fields")
+        );
+        im.popup_text_input_rectangle().expect("a place")
+    };
+    place_in("first", 1);
+    vk.key_press(KEY_A);
+    let second = place_in("second", 1);
+    vk.key_press(B);
+    let moved = place_in("second", second.0 + 1);
+    assert_ne!(moved.1, second.1, "it has not moved");
 }

@@ -17,6 +17,7 @@ const KEY_TAB: u32 = 15;
 const KEY_CTRL: u32 = 29;
 const KEY_A: u32 = 30;
 const KEY_C: u32 = 46;
+const KEY_B: u32 = 48;
 const KEY_V: u32 = 47;
 const KEY_END: u32 = 107;
 
@@ -58,7 +59,15 @@ fn a_field_shares_the_clipboard_with_other_programs() {
         keyboard.key_press(KEY_A);
         std::thread::sleep(Duration::from_millis(200));
     }
-    let typed = last().expect("a text");
+    // On a slow machine more than one of them is on its way. This comes after all of those.
+    keyboard.key_press(KEY_B);
+    let typed = loop {
+        assert!(Instant::now() < deadline, "not all came: {:?}", last());
+        match last() {
+            Some(text) if text.ends_with('b') => break text,
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
     let ctrl = |keyboard: &mut VirtualKeyboardClient, key| {
         keyboard.key_down(KEY_CTRL);
         keyboard.key_press(key);

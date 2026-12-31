@@ -28,7 +28,8 @@ use crate::css::node::Node;
 use crate::layout::LayoutTree;
 use crate::text::{Ellipsize, FontDatabase, TextLayout, TextStyle, WrapMode, step};
 use crate::text_input::{
-    ContentHint, ContentPurpose, Preedit, Snapshot, apply_delete_surrounding, caret_surface_rect,
+    CaretPlace, ContentHint, ContentPurpose, Preedit, Snapshot, apply_delete_surrounding,
+    caret_surface_rect,
 };
 use crate::view::BuildCx;
 use crate::view::cmd::Cmd;
@@ -295,6 +296,9 @@ pub struct TextEditState {
     /// [`TextEditState::buffer`] until a `commit_string` arrives. Painted by
     /// the embedding controller after the buffer's own text.
     pub preedit: Option<Preedit>,
+    /// How far to the right of where it is in the text the caret is shown, for what is being
+    /// composed there. `None` while the input method shows none.
+    caret_shift: Option<f32>,
     /// The `selection` subnode, present only while a selection exists.
     pub selection_node: Option<Node>,
     /// Whether what is typed goes here.
@@ -345,6 +349,7 @@ impl TextEditState {
             placeholder_node,
             placeholder: String::new(),
             preedit: None,
+            caret_shift: Some(0.0),
             selection_node: None,
             has_focus: false,
             is_secret: privacy == Privacy::Password,
@@ -503,10 +508,15 @@ impl TextEditState {
     /// Where in [`Self::display`], and so in the layout, that is what is at `offset` of the
     /// buffer.
     fn in_display(&self, offset: usize) -> usize {
+        self.as_displayed(&self.buffer, offset)
+    }
+
+    /// The same for any `text` that is shown as that of the buffer is.
+    fn as_displayed(&self, text: &str, offset: usize) -> usize {
         if self.visibility {
             return offset;
         }
-        let before = &self.buffer[..clamp_to_boundary(&self.buffer, offset)];
+        let before = &text[..clamp_to_boundary(text, offset)];
         before.chars().count() * Self::INVISIBLE.len_utf8()
     }
 
@@ -666,22 +676,35 @@ impl TextEditState {
         node: &Node,
     ) -> Cmd<Msg> {
         let (hint, purpose) = self.content(hint, purpose);
-        let is_told = self.may_be_told();
-        let (caret, scroll) = if is_told {
-            let block = self.block.unwrap_or(0.0);
-            (self.caret(), self.scroll_for(self.shown_width, block))
+        let block = self.block.unwrap_or(0.0);
+        let at = self.place(tree, node, self.scroll_for(self.shown_width, block, 0.0));
+        Cmd::ImeSync(if self.may_be_told() {
+            Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
+        } else {
+            Snapshot::without_text(hint, purpose, at)
+        })
+    }
+
+    /// Where the caret is on the surface with the line moved to the left by `scroll`; of a text
+    /// that nobody is to know the length of, where it begins.
+    fn place(&self, tree: &LayoutTree, node: &Node, scroll: f32) -> CaretPlace {
+        let (caret, scroll) = if self.may_be_told() {
+            (self.caret(), scroll)
         } else {
             (self.layout.caret_rect(0), 0.0)
         };
         let above = tree.allocation(node).map_or(0.0, |at| {
             self.line_rect(at.content_box).y - at.content_box.y
         });
-        let at = caret_surface_rect(tree, node, &caret, (scroll - self.inset, -above));
-        Cmd::ImeSync(if is_told {
-            Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
-        } else {
-            Snapshot::without_text(hint, purpose, at)
-        })
+        caret_surface_rect(tree, node, &caret, (scroll - self.inset, -above))
+    }
+
+    /// The same as it is shown now, once it is: see
+    /// [`Controller::caret_place`](crate::view::Controller::caret_place).
+    #[must_use]
+    pub fn shown_place(&self, tree: &LayoutTree, node: &Node) -> Option<CaretPlace> {
+        tree.allocation(node)?;
+        Some(self.place(tree, node, self.scroll_offset))
     }
 
     /// Push the `ImeSync` for a buffer or caret move while focused. For a text that was shown and is
@@ -832,41 +855,39 @@ impl TextEditState {
     }
 
     /// Paint the pending preedit at the caret, if one is staged: the display
-    /// string over a throwaway single-line layout at the caret origin. A
-    /// no-op without a preedit.
+    /// string over a throwaway single-line layout at the caret origin. The caret
+    /// is painted after this, by [`Self::paint_caret`].
     pub fn paint_preedit(
-        &self,
+        &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
         content: &crate::layout::Rect,
         style: &ComputedStyle,
         cx: &mut crate::paint::PaintCx<'_>,
     ) {
-        let Some(text) = self.preedit_display() else {
-            return;
-        };
-        let caret = self.caret();
-        paint_preedit_run(
-            canvas,
-            content,
-            style,
-            &caret,
-            (self.scroll_offset, 0.0),
-            &text,
-            cx,
-        );
+        let composed = self.composed(style, cx);
+        self.caret_shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
+        if let Some(composed) = composed {
+            let caret = self.caret();
+            let at = (
+                content.x - self.scroll_offset + caret.x,
+                content.y + caret.y,
+            );
+            composed.draw(canvas, at, style, cx);
+        }
     }
 
     /// How far the line is moved to the left for the caret, and the `composed` width of what is
-    /// being composed there or of a caret that is a block, to be in the `width` that is shown.
+    /// being composed there or of a caret that is a block, to be in the `width` that is shown. If
+    /// that is too wide it is what is before the caret, `shift` into it.
     /// Without the focus the line shows its start.
-    fn scroll_for(&self, width: f32, composed: f32) -> f32 {
+    fn scroll_for(&self, width: f32, composed: f32, shift: f32) -> f32 {
         if !self.has_focus {
             return 0.0;
         }
         let caret = self.caret().x;
         let end = caret + composed;
         let longest = (self.layout.size().0.max(end) - width).max(0.0);
-        let least = (end - width).min(caret).max(0.0);
+        let least = least_scroll(caret, composed, shift, width);
         self.scroll_offset
             .clamp(least, caret.max(least))
             .min(longest)
@@ -882,11 +903,16 @@ impl TextEditState {
         style: &ComputedStyle,
         cx: &mut crate::paint::PaintCx<'_>,
     ) {
-        let composed = self.preedit_layout(style, cx);
-        let composed_width = composed.as_ref().map_or(0.0, |layout| layout.size().0);
+        let composed = self.composed(style, cx);
+        let composed_width = composed.as_ref().map_or(0.0, |it| it.layout.size().0);
+        self.caret_shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
         self.block = self.block_width(style, cx);
         let caret_width = self.block.unwrap_or(0.0);
-        self.scroll_offset = self.scroll_for(content.width, composed_width.max(caret_width));
+        self.scroll_offset = self.scroll_for(
+            content.width,
+            composed_width.max(caret_width),
+            self.caret_shift.unwrap_or(0.0),
+        );
         self.shown_width = content.width;
         let end = self.layout.size().0.max(self.caret().x + caret_width);
         let is_whole = end <= content.width && composed.is_none();
@@ -912,7 +938,7 @@ impl TextEditState {
         if let Some(composed) = composed {
             let caret = self.caret();
             let at = (origin.0 + caret.x, origin.1 + caret.y);
-            composed.draw(canvas, at, style.color());
+            composed.draw(canvas, at, style, cx);
         }
         self.paint_caret_now(canvas, &content, style);
         if !is_whole {
@@ -921,6 +947,17 @@ impl TextEditState {
     }
 
     /// The preedit as one line, if one is staged.
+    fn composed(
+        &self,
+        style: &ComputedStyle,
+        cx: &mut crate::paint::PaintCx<'_>,
+    ) -> Option<ComposedLine> {
+        let preedit = self.preedit.as_ref()?;
+        let layout = self.preedit_layout(style, cx)?;
+        let shown = |at| self.as_displayed(&preedit.text, at);
+        Some(ComposedLine::new(layout, preedit, shown))
+    }
+
     fn preedit_layout(
         &self,
         style: &ComputedStyle,
@@ -959,13 +996,13 @@ impl TextEditState {
         content: &crate::layout::Rect,
         style: &ComputedStyle,
     ) {
-        if !self.has_focus {
+        let Some(shift) = self.caret_shift.filter(|_| self.has_focus) else {
             return;
-        }
+        };
         let caret = self.caret();
         let origin = (content.x - self.scroll_offset, content.y);
         let placed = crate::layout::Rect::new(
-            origin.0 + caret.x,
+            origin.0 + caret.x + shift,
             origin.1 + caret.y,
             self.block.unwrap_or(1.0),
             caret.height,
@@ -1309,30 +1346,68 @@ fn preedit_layout(
     )
 }
 
-/// Paint one preedit run at `caret` (line-local), scrolled by `scroll`.
-///
-/// The shared tail of [`TextEditState::paint_preedit`] for controllers that
-/// do not embed a [`TextEditState`] (a text view owns its buffer and scroll
-/// itself). A throwaway single-line layout over `text`; the caller decides
-/// what `text` is (already masked for a password field, raw otherwise).
-pub fn paint_preedit_run(
-    canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
-    content: &crate::layout::Rect,
-    style: &ComputedStyle,
-    caret: &crate::layout::Rect,
-    scroll: (f32, f32),
-    text: &str,
-    cx: &mut crate::paint::PaintCx<'_>,
-) {
-    let preedit = preedit_layout(text, style, cx);
-    preedit.draw(
-        canvas,
-        (
-            content.x - scroll.0 + caret.x,
-            content.y - scroll.1 + caret.y,
-        ),
-        style.color(),
-    );
+/// How far a line has to move to the left for what is `wide` and at `start` to be in the `width`
+/// that is shown, or if that is too wide what is before the caret, `shift` into it.
+fn least_scroll(start: f32, wide: f32, shift: f32, width: f32) -> f32 {
+    let whole = (start + wide - width).min(start);
+    whole.max(start + shift - width).max(0.0)
+}
+
+/// What is being composed, on a line of its own.
+pub(crate) struct ComposedLine {
+    layout: TextLayout,
+    /// Where the caret is on it, if there is to be one.
+    pub(crate) caret: Option<f32>,
+    marked: std::ops::Range<usize>,
+}
+
+impl ComposedLine {
+    /// With `shown` telling where in the layout an offset in the text of `preedit` is.
+    fn new(layout: TextLayout, preedit: &Preedit, shown: impl Fn(usize) -> usize) -> Self {
+        let caret = preedit.caret().map(|at| layout.caret_rect(shown(at)).x);
+        let marked = preedit.marked();
+        Self {
+            layout,
+            caret,
+            marked: shown(marked.start)..shown(marked.end),
+        }
+    }
+
+    /// For a text view, which hides nothing.
+    pub(crate) fn of(
+        preedit: &Preedit,
+        style: &ComputedStyle,
+        cx: &mut crate::paint::PaintCx<'_>,
+    ) -> Self {
+        Self::new(preedit_layout(&preedit.text, style, cx), preedit, |at| at)
+    }
+
+    /// How far to move the line it is on to the left, with this at `start` there, to have it in
+    /// the `width` that is shown. If it is too wide it is what is before the caret.
+    pub(crate) fn scroll_for(&self, start: f32, width: f32) -> f32 {
+        least_scroll(
+            start,
+            self.layout.size().0,
+            self.caret.unwrap_or(0.0),
+            width,
+        )
+    }
+
+    /// Paint it from `at` on.
+    pub(crate) fn draw(
+        &self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        at: (f32, f32),
+        style: &ComputedStyle,
+        cx: &crate::paint::PaintCx<'_>,
+    ) {
+        for rect in self.layout.selection_rects(self.marked.clone()) {
+            let (x, y) = (at.0 + rect.x, at.1 + rect.y);
+            let placed = crate::layout::Rect::new(x, y, rect.width, rect.height);
+            crate::scale::draw_rect(canvas, &placed, &selection_paint(style, cx));
+        }
+        self.layout.draw(canvas, at, style.color());
+    }
 }
 
 #[cfg(test)]
