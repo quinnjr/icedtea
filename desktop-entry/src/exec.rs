@@ -140,6 +140,17 @@ const WRAPPERS: &[&str] = &[
     "flatpak-spawn",
     "app2unit",
     "uwsm-app",
+    "optirun",
+    "primusrun",
+    "taskset",
+    "gamescope",
+    "torsocks",
+    "xvfb-run",
+    "strace",
+    "chroot",
+    "unshare",
+    "setpriv",
+    "bwrap",
 ];
 
 /// Whether an interpreter may run what comes after this option: `-c`, `-e`, one of those with
@@ -329,12 +340,16 @@ impl Exec {
     }
 
     /// Whether what is opened may be the program itself, as in `sudo -u me %f`: all that is between a
-    /// wrapper and it could be what the options go by.
+    /// wrapper and it could be what that goes by itself.
     #[must_use]
     pub fn may_be_program(&self) -> bool {
         let mut has_program = false;
         // Whether the next word may be for the one before it.
         let mut is_value = false;
+        // Whether a wrapper has a word of its own before the program: a folder, or processors.
+        let (mut wants_folder, mut wants_processors) = (false, false);
+        // Options of `bwrap` have up to three words.
+        let mut wants_dashes = false;
         for word in &self.0 {
             if word.files().next().is_some() {
                 break;
@@ -342,16 +357,30 @@ impl Exec {
             let text = word.text();
             if text.starts_with('-') {
                 is_value = text != "--" && !text.contains('=');
+                wants_dashes &= text != "--";
                 continue;
             }
             let names = names_in(&text);
             if has(&names, WRAPPERS) {
                 has_program = false;
                 is_value = has(&names, &["timeout"]);
+                // It may be no program, but what another goes by: that one still wants its own.
+                wants_folder |= has(&names, &["chroot"]);
+                wants_processors |= has(&names, &["taskset"]);
+                wants_dashes |= has(&names, &["bwrap"]);
                 continue;
             }
-            let is_other = text.is_empty() || text.contains('=') || is_number(&text);
-            has_program |= !is_other && !is_value;
+            if is_number(&text) {
+                wants_processors = false;
+            } else if !text.is_empty() && !text.contains('=') && !is_value && !wants_dashes {
+                if wants_folder {
+                    wants_folder = false;
+                } else if wants_processors {
+                    wants_processors = false;
+                } else {
+                    has_program = true;
+                }
+            }
             is_value = false;
         }
         !has_program
@@ -544,6 +573,10 @@ mod tests {
             "timeout infinity %f",
             "timeout -k 5 infinity %f",
             "timeout -k 5 INFs %f",
+            "primusrun %f",
+            "taskset 0xf %f",
+            "taskset -a 0-3,8 %f",
+            "bwrap --unshare-all %f",
             "env -u A -S \"sh -c\" %f",
             "env --unset A -iS %f",
             // Not every long option has a word.
@@ -592,6 +625,24 @@ mod tests {
             "env -u A %f",
             "foot -e sudo -u me %f",
             "env A=1 sudo -u me %f",
+            "optirun -b virtualgl %f",
+            "torsocks -a localhost %f",
+            "gamescope -W 1920 -O HDMI-A-1 %f",
+            "xvfb-run -s \"-screen 0\" %f",
+            "strace -o log %f",
+            "unshare --map-user me %f",
+            "setpriv --reuid me --regid us %f",
+            "taskset ff %f",
+            "chroot /srv %f",
+            "chroot --userspec=me /srv %f",
+            "chroot --skip-chdir /srv %f",
+            "chroot --groups 5 /srv %f",
+            "chroot --groups env /srv %f",
+            "chroot -- /srv %f",
+            "bwrap --bind / / %f",
+            "bwrap --overlay a b c %f",
+            "bwrap --bind /usr/bin/env /x %f",
+            "bwrap --bind / / -- chroot /srv %f",
         ] {
             assert!(of(unclear), "{unclear}");
         }
@@ -607,7 +658,16 @@ mod tests {
             "nice -n 10 view %f",
             "timeout 5s view %f",
             "timeout infinity view %f",
+            "timeout -k 5 infinity view %f",
             "foot -e vim %f",
+            "primusrun view %f",
+            "gamescope -W 1920 -H 1080 -- view %f",
+            "strace -o log view %f",
+            "taskset ff view %f",
+            "taskset -c 0-3,8 view %f",
+            "chroot /srv view %f",
+            "chroot --userspec=me /srv view %f",
+            "bwrap --bind / / -- view %f",
         ] {
             assert!(!of(clear), "{clear}");
         }
