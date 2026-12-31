@@ -157,6 +157,8 @@ pub struct FocusRing {
     key_focus: Option<Option<Node>>,
     /// The key that is down has closed a popup.
     has_closed: bool,
+    /// What has the focus is to hear of it again.
+    is_told_again: bool,
 }
 
 impl Default for FocusRing {
@@ -170,6 +172,7 @@ impl Default for FocusRing {
             default: None,
             key_focus: None,
             has_closed: false,
+            is_told_again: false,
         }
     }
 }
@@ -196,6 +199,18 @@ impl FocusRing {
             node.set_tree_focus_visible(self.focus_visible());
             self.focus = Some(node.clone());
         }
+    }
+
+    /// The user has gone to what has the focus already: it hears of that as if it were new there,
+    /// and what scrolls brings it into view.
+    pub fn tell_again(&mut self) {
+        self.is_told_again = true;
+        self.note_moved_within();
+    }
+
+    /// Whether [`Self::tell_again`] was called since this was asked.
+    pub(crate) fn take_told_again(&mut self) -> bool {
+        std::mem::take(&mut self.is_told_again)
     }
 
     /// Whether the focus ring is drawn.
@@ -401,11 +416,30 @@ fn collect(
             out.extend(kept.cloned());
             continue;
         }
+        let start = out.len();
         if is_focusable(&child, tree) {
             out.push(child.clone());
         }
         collect(&child, tree, dir, kept, out, depth + 1);
+        if crate::widgets::is_one_tab_stop(&child) {
+            let parts = out.split_off(start);
+            out.extend(one_of(&child, parts, dir, kept));
+        }
     }
+}
+
+/// Where Tab stops in `list`, of all that it could in there, `parts`: where the focus is, or else
+/// at what is selected, or at the first.
+fn one_of(list: &Node, parts: Vec<Node>, dir: FocusDirection, kept: Option<&Node>) -> Option<Node> {
+    if let Some(kept) = kept.filter(|kept| kept.ptr_eq(list) || list.is_ancestor_of(kept)) {
+        return Some(kept.clone());
+    }
+    let is_selected = |node: &&Node| node.states().contains(PseudoStates::SELECTED);
+    let first = match dir {
+        FocusDirection::TabBackward | FocusDirection::Left | FocusDirection::Up => parts.last(),
+        _ => parts.first(),
+    };
+    parts.iter().find(is_selected).or(first).cloned()
 }
 
 /// A window-level key binding, applied before the focused node sees the event.
@@ -858,6 +892,50 @@ mod tests {
         a.set_state(PseudoStates::DISABLED, true);
         assert_eq!(next(&grid, &inner, forward).as_deref(), Some("d"));
         assert_eq!(next(&grid, &inner, backward).as_deref(), Some("b"));
+    }
+
+    /// A list that is one stop has Tab stop at what is selected in it, or at the first, whichever way
+    /// it comes, and go on from any item, and from the list itself, to what is outside.
+    // Mutation checks: keep all of its items; go by the first alone; by the first of the ring.
+    #[test]
+    fn a_list_can_be_one_stop() {
+        use crate::view::{Prop, PropName, Props};
+        let mut grid = grid();
+        let mut all = grid.container.children().into_iter();
+        let list = all.find(|node| node.id().is_some_and(|it| it.as_str() == "a"));
+        let list = list.expect("one of the four");
+        // In the order of Tab they are b, a, d, c, and `a` is only what the items are in.
+        list.remove_class(FOCUSABLE_CLASS);
+        let items = ["one", "two", "three"].map(|id| {
+            let item = Node::with_classes("button", &[FOCUSABLE_CLASS]);
+            item.set_id(Some(id));
+            list.append_child(&item);
+            item
+        });
+        let mut props = Props::default();
+        props.set(PropName::OneTabStop, Prop::Bool(true));
+        crate::widgets::record_props(&list, &props);
+        relayout(&mut grid);
+        let mut all = grid.container.children().into_iter();
+        let b = all.find(|node| node.id().is_some_and(|it| it.as_str() == "b"));
+        let b = b.expect("b");
+        let mut all = grid.container.children().into_iter();
+        let d = all.find(|node| node.id().is_some_and(|it| it.as_str() == "d"));
+        let d = d.expect("d");
+        let (forward, backward) = (FocusDirection::TabForward, FocusDirection::TabBackward);
+        let next = |from: &Node, dir| {
+            let next = navigate(&grid.root, &grid.tree, Some(from), dir);
+            next.map(|node| node.id().expect("an id").as_str().to_string())
+        };
+        assert_eq!(next(&b, forward).as_deref(), Some("one"));
+        assert_eq!(next(&d, backward).as_deref(), Some("one"));
+        items[1].set_state(PseudoStates::SELECTED, true);
+        assert_eq!(next(&b, forward).as_deref(), Some("two"));
+        assert_eq!(next(&d, backward).as_deref(), Some("two"));
+        for from in items.iter().chain([&list]) {
+            assert_eq!(next(from, forward).as_deref(), Some("d"));
+            assert_eq!(next(from, backward).as_deref(), Some("b"));
+        }
     }
 
     #[test]

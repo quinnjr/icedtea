@@ -882,11 +882,12 @@ pub use headless::{BuiltWidget, Headless, build_widget};
 pub use state::flush_layout;
 pub(crate) use state::{
     apply_universal, centred_child_layout, child_layout_of, child_layout_or_centred, container_of,
-    forget_subtree, mark_grid_children, mark_overlay_children, measure_row, paint_row,
-    pooled_extent, props_of, record_props, restore_own_layout, row_index_of, row_ink, set_aligned,
-    set_child_layout, set_container, set_displayed, set_fill, set_gap, set_homogeneous, set_icon,
-    set_layer, set_margin, set_row_classes, set_row_index, set_size_request, set_tail, set_text,
-    set_transition_progress, set_viewport, size_request_of, text_of,
+    forget_subtree, is_one_tab_stop, mark_grid_children, mark_overlay_children, measure_row,
+    paint_row, pooled_extent, props_of, record_props, restore_own_layout, row_index_of, row_ink,
+    set_aligned, set_child_layout, set_container, set_displayed, set_fill, set_gap,
+    set_homogeneous, set_icon, set_layer, set_margin, set_row_classes, set_row_index,
+    set_size_request, set_tail, set_text, set_transition_progress, set_viewport, size_request_of,
+    text_of,
 };
 
 /// The `:hover`/`:active` bookkeeping every pointer-reactive widget shares.
@@ -1136,6 +1137,35 @@ pub(crate) fn focused_child(
         let own = child.ptr_eq(&focus);
         (own || child.is_ancestor_of(&focus)).then_some((index, own))
     })
+}
+
+/// Whether at least half of `node` is in view, as far as it is scrolled. Before the first layout
+/// it is.
+pub(crate) fn is_in_sight(tree: &crate::layout::LayoutTree, node: &Node) -> bool {
+    let Some(at) = tree.allocation(node).map(|it| it.border_box) else {
+        return true;
+    };
+    let shows = |from: f32, to: f32, start: f32, end: f32| {
+        to.min(end) - from.max(start) >= (to - from).min(end - start) / 2.0
+    };
+    let mut clips = node.ancestors().filter_map(|it| tree.viewport_clip(&it));
+    clips.all(|clip| {
+        shows(at.x, at.right(), clip.x, clip.right())
+            && shows(at.y, at.bottom(), clip.y, clip.bottom())
+    })
+}
+
+/// The keyboard of a list is at `child` now: so is the focus, and what scrolls goes by that.
+pub(crate) fn show_cursor<Msg>(cx: &mut EventCx<'_, Msg>, child: &Node) {
+    let is_there = |focus: &Node| child.ptr_eq(focus) || child.is_ancestor_of(focus);
+    if cx.focus.focus().is_some_and(|focus| is_there(&focus)) {
+        if !is_in_sight(cx.tree, child) {
+            cx.focus.tell_again();
+        }
+    } else if can_focus(child) {
+        cx.focus
+            .set_focus(Some(child), crate::window::focus::FocusCause::Keyboard);
+    }
 }
 
 /// The sensitive one of `children` that the keyboard goes to from `from`: the

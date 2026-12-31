@@ -35,10 +35,9 @@ use crate::view::controller::DndState;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
-    Clicks, Kept, Universal, beside, can_focus, choose, focused_child, local_rect, place_of,
-    pressed_inside, prop_bool, prop_u16, set_container, show_wanted,
+    Clicks, Kept, Universal, beside, choose, focused_child, is_in_sight, local_rect, place_of,
+    pressed_inside, prop_bool, prop_u16, set_container, show_cursor, show_wanted,
 };
-use crate::window::focus::FocusCause;
 
 /// Put a row's own `Activatable` on it, as the class that says so.
 fn mark_activatable(row: &Node) {
@@ -293,26 +292,33 @@ impl ListBoxC {
                 let count = self.rows.len();
                 let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
+                let press = matches!(
+                    sym,
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                );
                 // The keyboard is at the child that has the focus. On something
                 // inside it, Return and Space are for that.
                 let focused = focused_child(&self.rows, cx.focus);
                 if let Some((index, own)) = focused {
                     self.cursor = Some(index);
-                    let press = matches!(
-                        sym,
-                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
-                    );
                     if press && !own {
                         return out;
                     }
                 }
-                // One that is held down does it once.
-                if key.repeat
-                    && matches!(
-                        sym,
-                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
-                    )
+                // Or it is on the list itself, as an app puts it there.
+                let is_own = cx.focus.focus().is_some_and(|it| it.ptr_eq(cx.node));
+                // Scrolled away from since, it is not opened unseen: it comes into view first.
+                if press
+                    && (focused.is_some() || is_own)
+                    && let Some(child) = self.cursor.and_then(|at| self.rows.get(at))
+                    && !is_in_sight(cx.tree, child)
                 {
+                    show_cursor(cx, child);
+                    cx.handled = true;
+                    return out;
+                }
+                // One that is held down does it once.
+                if key.repeat && press {
                     cx.handled = true;
                     return out;
                 }
@@ -380,15 +386,11 @@ impl ListBoxC {
                     }
                     _ => {}
                 }
-                // Or on the list itself, as an app puts it there. What scrolls goes by the focus,
-                // so that goes along from there as well.
-                let is_own = cx.focus.focus().is_some_and(|it| it.ptr_eq(cx.node));
-                let from = focused.map(|(from, _)| from);
-                if (from.is_some() || is_own && cx.handled)
-                    && let Some(at) = self.cursor.filter(|at| Some(*at) != from)
-                    && let Some(child) = self.rows.get(at).filter(|child| can_focus(child))
+                if (focused.is_some() || is_own)
+                    && cx.handled
+                    && let Some(child) = self.cursor.and_then(|at| self.rows.get(at))
                 {
-                    cx.focus.set_focus(Some(child), FocusCause::Keyboard);
+                    show_cursor(cx, child);
                 }
             }
             _ => {}

@@ -2133,13 +2133,17 @@ fn sync_focus<Msg: Clone + 'static>(
     clock: &Rc<dyn Clock>,
 ) -> Vec<Msg> {
     let current = rt.focus.focus();
+    let is_told_again = rt.focus.take_told_again();
     let same = match (rt.focused.as_ref(), current.as_ref()) {
         (Some(old), Some(new)) => old.ptr_eq(new),
         (None, None) => true,
         _ => false,
     };
-    if same {
+    if same && !is_told_again {
         return Vec::new();
+    }
+    if same {
+        rt.focused = None;
     }
     note_window_focus(rt);
     let in_window = |node: &Node| rt.window_root.is_ancestor_of(node);
@@ -3132,8 +3136,7 @@ fn route_surface<Msg: Clone + 'static>(
                 if let Some(next) = &next {
                     // It comes back to the one with the focus from where the app told.
                     if is_told && rt.focused.as_ref().is_some_and(|had| had.ptr_eq(next)) {
-                        rt.focused = None;
-                        rt.focus.note_moved_within();
+                        rt.focus.tell_again();
                     }
                     rt.focus.set_focus(Some(next), FocusCause::Keyboard);
                 }
