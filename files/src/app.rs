@@ -393,6 +393,20 @@ mod tests {
             });
         }
 
+        /// Whether Return has to open what is highlighted: nobody has gone elsewhere with the keys,
+        /// or not since it was selected.
+        fn is_to_open(&self) -> bool {
+            let mut before = self.acts[..self.now].iter();
+            let has_stayed = !before.any(|act| {
+                matches!(
+                    act,
+                    Act::Key(keysyms::KEY_Tab) | Act::BackTab | Act::Head(_)
+                )
+            });
+            let is_lit = self.was_fresh || (self.lit.is_some() && has_stayed);
+            is_lit && self.model.state.question().is_none()
+        }
+
         /// The act before this one is over.
         fn mark(&mut self, next_act: usize) {
             if let Some(Act::Key(key)) = self.acts.get(self.now)
@@ -400,9 +414,7 @@ mod tests {
                 && next_act > self.now
             {
                 match &self.opened[..] {
-                    [] if self.was_fresh && self.model.state.question().is_none() => {
-                        self.fail("nothing is opened");
-                    }
+                    [] if self.is_to_open() => self.fail("nothing is opened"),
                     [] => self.log.borrow_mut().opens_none += 1,
                     [one] if Some(one) == self.may_open.as_ref() => {
                         self.log.borrow_mut().opens += 1
@@ -709,8 +721,7 @@ mod tests {
 
     /// Return opens what is highlighted, or where Tab has gone since, or nothing, whatever was done
     /// before.
-    // Mutation checks: have a name leave where Tab has gone; go by the cursor alone; know the
-    // tiles by their place.
+    // Mutation checks: have a name leave where Tab has gone; go by the cursor alone.
     #[test]
     fn return_opens_what_is_highlighted_whatever_came_before() {
         // More of them, for when something changes here.
