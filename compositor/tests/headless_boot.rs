@@ -106,7 +106,13 @@ fn a_headless_compositor_boots_runs_and_stops() {
         icedtea_compositor::backend::wake_source(&runtime).expect("cmd wake source");
     state.set_cmd_wake_source(cmd_wake_id);
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // The boot takes as long as it takes. Once this is answered the loop runs, and the timer of
+        // the frame, which is a matter of milliseconds, is before the `Quit`.
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::GetState(reply));
+        icedtea_compositor::backend::wake(&cmd_wake_write);
+        let _ = answer.recv_timeout(std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(200));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
             icedtea_contract::Expiry::of_now(),
             crossbeam_channel::bounded(1).0,
