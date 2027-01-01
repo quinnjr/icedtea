@@ -721,9 +721,9 @@ impl State {
         };
         let mut effects = if folder == self.folder {
             let mut effects = Vec::new();
-            if let Some(id) = &item {
+            if let Some(id) = item.as_ref().or(hidden.as_ref()) {
                 let listed = self.listed();
-                if listed.is_some_and(|all| all.find(id).is_some() && all.get(id).is_none()) {
+                if listed.is_some_and(|all| all.get(id).is_none()) {
                     effects.extend(self.filter(""));
                 }
             }
@@ -1031,7 +1031,12 @@ impl State {
     fn listed_now(&mut self, folder: Arc<Folder>, now: Zoned) -> Vec<Effect> {
         let is_first = !matches!(self.reading, Reading::Done(_));
         let selected = self.selected.as_deref();
-        let is_gone = selected.is_some_and(|id| folder.place_of(id).is_none());
+        // In another order than is wanted it is only not seen yet, as a hidden one.
+        let is_in = |id| match folder.order == self.order {
+            true => folder.get(id).is_some(),
+            false => folder.find(id).is_some(),
+        };
+        let is_gone = selected.is_some_and(|id| !is_in(id));
         let facts = |folder: &Folder| folder.find(selected?).and_then(|entry| entry.facts);
         let (before, after) = (self.listed().and_then(|old| facts(old)), facts(&folder));
         let is_other = before.zip(after).is_some_and(|(old, new)| old != new);
@@ -1048,6 +1053,7 @@ impl State {
         }
         self.reading = Reading::Done(folder);
         self.now = now;
+        self.see_unseen();
         if is_gone {
             self.selected = None;
             self.picture = None;
@@ -1092,15 +1098,8 @@ impl State {
         }
         self.keep_view(&before, &folder, line);
         let is_moved = before.order != folder.order;
-        let has_hidden = folder.order.has_hidden;
         self.reading = Reading::Done(folder);
-        // Unless the user has gone on with another one.
-        if has_hidden
-            && let Some(id) = self.unseen.take()
-            && self.selected.is_none()
-        {
-            self.selected = Some(id);
-        }
+        self.see_unseen();
         match self.selected_entry() {
             // What was among those shown may not be any more.
             None => {
@@ -1118,6 +1117,22 @@ impl State {
         effects.extend(self.wait_for_midnight());
         effects.extend(changes.map(|_| Effect::TellWhenSeen(self.number)));
         effects
+    }
+
+    /// Select the hidden file that was typed if it is seen by now, unless the user has gone on with
+    /// another one. As long as not all of the folder is read it may still come.
+    fn see_unseen(&mut self) {
+        let (Some(id), Some(folder)) = (&self.unseen, self.listed()) else {
+            return;
+        };
+        let is_seen = folder.get(id).is_some();
+        let may_come = !folder.is_whole || !folder.order.has_hidden;
+        if self.selected.is_some() || (!is_seen && !may_come) {
+            self.unseen = None;
+        } else if is_seen {
+            self.selected = self.unseen.take();
+            self.reveal_again(self.selected.clone());
+        }
     }
 
     /// In which line of `folder` the one is that is at the top of the view.
@@ -3334,6 +3349,88 @@ pub(crate) mod tests {
         );
         assert_eq!(m.reveal.0, Some(id("b.png")));
         assert!(m.selected_entry().is_some());
+
+        // A hidden one is not kept back by the filter, either.
+        let effects = update(&mut m, Msg::ToggleHidden);
+        arrange(&mut m, effects);
+        let effects = update(&mut m, Msg::Filter("txt".to_owned()));
+        arrange(&mut m, effects);
+        let effects = typed(&mut m, "/srv", ".a");
+        arrange(&mut m, effects);
+        assert!(says(&m) && m.order.filter.is_empty());
+        let effects = update(&mut m, Msg::ToggleHidden);
+        arrange(&mut m, effects);
+        assert_eq!((m.notice(), m.selected.clone()), (None, Some(id(".a"))));
+        assert!(m.selected_entry().is_some());
+    }
+
+    /// A hidden file that was typed is selected in a folder that takes long, too, whether it is
+    /// among the first or the last that are read, and whenever hidden ones are asked for.
+    // Mutation checks: look for it once, or only in what was arranged; take one for gone that is not
+    // seen yet; never give up.
+    #[test]
+    fn a_typed_file_is_waited_for() {
+        for (is_early, asks_after) in [(true, 1), (false, 1), (true, 0), (false, 0), (true, 2)] {
+            let case = format!("{is_early} {asks_after}");
+            let mut m = opened("/home/me");
+            let read = m.go("/srv".into(), None);
+            let asked = read.iter().find_map(|effect| match effect {
+                Effect::List { number, order, .. } => Some((*number, order.clone())),
+                _ => None,
+            });
+            let (number, order) = asked.expect("it is read");
+            (m.unseen, m.trouble) = (Some(id(".a")), Some(is_hidden_words(&id(".a"))));
+            for part in 0..3 {
+                if part == asks_after {
+                    let effects = update(&mut m, Msg::ToggleHidden);
+                    if effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Arrange { .. }))
+                    {
+                        arrange(&mut m, effects);
+                    }
+                }
+                if part == 2 {
+                    break;
+                }
+                let mut all = some();
+                if is_early || part == 1 {
+                    all.push(entry(".a", What::File, 1, 0));
+                }
+                let mut folder = Folder::new(all, order.clone());
+                folder.is_whole = part == 1;
+                let (result, now) = (Ok(Arc::new(folder)), m.now.clone());
+                let listed = Msg::Listed {
+                    number,
+                    result,
+                    now,
+                };
+                let effects = update(&mut m, listed);
+                if part >= asks_after {
+                    // It stays while the order of before is there.
+                    assert!(m.selected.is_some() || m.unseen.is_some(), "{case}");
+                    arrange(&mut m, effects);
+                }
+            }
+            assert_eq!(m.selected, Some(id(".a")), "{case}");
+            assert!(m.selected_entry().is_some() && m.unseen.is_none(), "{case}");
+            assert_eq!(m.reveal.0, Some(id(".a")), "{case}");
+        }
+        // Read again, the folder may come with the hidden ones at once.
+        let mut m = opened("/home/me");
+        m.unseen = Some(id(".a"));
+        update(&mut m, Msg::ToggleHidden);
+        let read = m.read();
+        let mut all = some();
+        all.push(entry(".a", What::File, 1, 0));
+        answer(&mut m, vec![read], all);
+        assert_eq!((m.selected.clone(), m.unseen), (Some(id(".a")), None));
+        // One that is not there by then does not turn up later.
+        let mut m = opened("/home/me");
+        m.unseen = Some(id(".a"));
+        let effects = update(&mut m, Msg::ToggleHidden);
+        arrange(&mut m, effects);
+        assert!(m.selected.is_none() && m.unseen.is_none());
     }
 
     /// What has changed in a folder is nothing to the one that is gone to.
