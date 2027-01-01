@@ -740,20 +740,23 @@ pub(crate) fn even_out(pool: &[Node], styles: &crate::view::StyleMap, height: f3
     is_new
 }
 
-/// The style of a list, as it was when the height of its rows was taken.
+/// What the rows of a list have from it that they are measured by, as it was when that was done.
 #[derive(Default)]
-pub(crate) struct SeenStyle(Option<Rc<crate::css::computed::ComputedStyle>>);
+pub(crate) struct SeenStyle {
+    style: Option<Rc<crate::css::computed::ComputedStyle>>,
+    text: Option<crate::text::TextStyle>,
+}
 
 impl SeenStyle {
     /// Whether that of `node` is another now. The rows may be smaller then.
     pub(crate) fn has_changed(&mut self, node: &Node, styles: &crate::view::StyleMap) -> bool {
         let now = styles.get(&crate::view::node_addr(node));
-        let is_same = match (&self.0, now) {
-            (Some(last), Some(now)) => Rc::ptr_eq(last, now) || last == now,
-            (last, now) => last.is_none() && now.is_none(),
-        };
-        self.0 = now.cloned();
-        !is_same
+        if self.style.as_ref().map(Rc::as_ptr) == now.map(Rc::as_ptr) {
+            return false;
+        }
+        self.style = now.cloned();
+        let text = now.map(|now| crate::text::TextStyle::from_computed(now));
+        std::mem::replace(&mut self.text, text) != self.text
     }
 }
 

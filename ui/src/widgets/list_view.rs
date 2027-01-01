@@ -1316,7 +1316,8 @@ pub(crate) mod tests {
         /// list has another font; cells of a grid as well.
         // Mutation checks: take the height of the first row; have it from the rows that are there
         // only; leave the others as high as they are; do not measure anew for other items, another
-        // factory or another style, in a list and in a grid; stay at the same offset.
+        // factory or another style, in a list and in a grid, or do so for another background; stay at
+        // the same offset.
         #[test]
         fn rows_of_several_heights_are_as_high_as_the_highest() {
             #[derive(Clone, Copy)]
@@ -1327,6 +1328,7 @@ pub(crate) mod tests {
                 /// Whether another factory says so, or the item.
                 by_factory: bool,
                 is_small: bool,
+                is_marked: bool,
             }
             let row = |is_high: bool| RowContent {
                 classes: is_high.then(|| Rc::from("high")).into_iter().collect(),
@@ -1355,7 +1357,9 @@ pub(crate) mod tests {
                     w::list_view(items, factory)
                 };
                 let view = view.width_request(200).height_request(120);
-                if shown.is_small {
+                if shown.is_marked {
+                    view.class("marked")
+                } else if shown.is_small {
                     view.class("small")
                 } else {
                     view
@@ -1367,6 +1371,7 @@ pub(crate) mod tests {
                  window { background: #fff; }
                  listview, gridview { font-size: 20px; }
                  .small { font-size: 10px; }
+                 .marked { background: #eee; }
                  row, child { border-top: 1px solid #f00; margin-bottom: 2px; }
                  .high { min-height: 40px; background: #00f; }",
             );
@@ -1402,6 +1407,7 @@ pub(crate) mod tests {
                 high: Some(5),
                 by_factory: false,
                 is_small: false,
+                is_marked: false,
             };
 
             let wheel = |dy| {
@@ -1436,6 +1442,25 @@ pub(crate) mod tests {
             }
             for frame in [3, 4] {
                 assert!(distances(&out, frame).iter().all(|it| *it == 43), "{frame}");
+            }
+
+            // Another look of the list alone is no reason to measure again.
+            for is_grid in [false, true] {
+                let first = Shown { is_grid, ..list };
+                let marked = Shown {
+                    is_marked: true,
+                    ..first
+                };
+                let script = settle()
+                    .chain([point(), wheel(9.0 * 43.0)])
+                    .chain(settle())
+                    .chain([ScriptStep::Capture, ScriptStep::Message(marked)])
+                    .chain(settle())
+                    .chain([ScriptStep::Capture]);
+                let out = play(first, script.collect());
+                assert!(whole(&out, 0) != whole(&out, 1), "{is_grid}");
+                assert_eq!(distances(&out, 1), distances(&out, 0), "{is_grid}");
+                assert_eq!(distances(&out, 1)[0], 43, "{is_grid}");
             }
 
             // One that comes into sight later leaves the first where it is.
