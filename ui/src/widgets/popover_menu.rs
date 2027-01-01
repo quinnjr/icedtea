@@ -102,6 +102,13 @@ pub fn popover_menu_item<Msg: Clone + 'static>(label: &str) -> View<Msg> {
     View::new(Kind::PopoverMenuItem).prop(PropName::Label, Prop::Str(Rc::from(label)))
 }
 
+/// `name` as a label that shows all of it: that of a file or a program may have a `_`, which is
+/// none of a mnemonic.
+#[must_use]
+pub fn menu_name(name: &str) -> String {
+    name.replace('_', "__")
+}
+
 /// [`popover_menu`]'s own setters.
 pub trait PopoverMenuExt<Msg>: Sized {
     /// `GtkPopoverMenu:flags`.
@@ -302,7 +309,7 @@ impl PopoverMenuC {
         for (text, icon) in &self.labels {
             let item = Node::with_classes("button", &["model"]);
             let label = Node::new("label");
-            crate::widgets::set_text(&label, &without_mnemonic(text));
+            crate::widgets::set_name(&label, &without_mnemonic(text));
             item.append_child(&label);
             set_container(
                 &item,
