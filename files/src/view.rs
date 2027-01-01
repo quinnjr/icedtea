@@ -17,7 +17,9 @@ use icedtea_ui::widgets::image::{ImageExt, image_named};
 use icedtea_ui::widgets::label::LabelExt;
 use icedtea_ui::widgets::picture::picture_sized;
 use icedtea_ui::widgets::popover::PopoverExt;
-use icedtea_ui::widgets::popover_menu::{PopoverMenuItemExt, popover_menu, popover_menu_item};
+use icedtea_ui::widgets::popover_menu::{
+    PopoverMenuItemExt, menu_name, popover_menu, popover_menu_item,
+};
 use icedtea_ui::widgets::toggle_button::ToggleButtonExt;
 use icedtea_ui::widgets::types::{Orientation, Policy};
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
@@ -939,7 +941,7 @@ pub fn menu(choices: &[Choice], order: &Order) -> View<Msg> {
     };
     let rows = choices.iter().map(|choice| match choice {
         Choice::Open(_) | Choice::Go(_) => popover_menu_item("Open"),
-        Choice::Above(name, _) => popover_menu_item(name),
+        Choice::Above(name, _) => popover_menu_item(&menu_name(name)),
         Choice::AddPlace(_) => popover_menu_item("Add to sidebar"),
         Choice::RemovePlace(_) => popover_menu_item("Remove from sidebar"),
         Choice::SortBy(by) => {
@@ -1403,6 +1405,45 @@ mod tests {
         let all = of(MIN_SIZE.1);
         assert_eq!(all, of(4000));
         assert!(all.len() == 4 && all.windows(2).all(|two| two[0].0 + two[0].1 <= two[1].0));
+    }
+
+    /// A long name ends within its line of the menu, and one with a `_` is said as it is.
+    // Mutation checks: have `_` be that of a mnemonic; cut the name off where the menu ends.
+    #[test]
+    fn a_name_in_the_menu_is_that_of_the_folder() {
+        let above = |name: &str| Choice::Above(name.to_owned(), "/".into());
+        let choices = [above("a_b"), above(&"a rather long name ".repeat(9))];
+        let all = menu(&choices, &Order::default());
+        let Some(Prop::Items(items)) = all.children[0].props.get(PropName::Menus) else {
+            panic!("no lines");
+        };
+        assert_eq!(&*items[0].text, "a__b");
+        let shown = move |_: &()| menu(&choices, &Order::default());
+        let size = (MENU_PX, 2 * MENU_ROW_PX + MENU_PADDING_PX);
+        let sheet = sheet_in(ThemeEnv::default(), &Look::default());
+        let icons = IconTheme::with_name_and_roots("hicolor", vec![]);
+        let probe = App::new((), |(), _| Cmd::None, shown)
+            // As a popup is.
+            .with_root_width_capped(true)
+            .probe(
+                size,
+                sheet,
+                FontDatabase::probe_only(),
+                icons,
+                Rc::new(ManualClock::new()),
+            )
+            .expect("laid out");
+        let nodes = probe.root().descendants();
+        let labels: Vec<_> = nodes.filter(|node| &*node.name() == "label").collect();
+        assert_eq!(labels.len(), 2);
+        for label in labels {
+            let line = label.parent().expect("its line");
+            let line = probe.allocation(&line).expect("a place").content_box;
+            let label = probe.allocation(&label).expect("a place").border_box;
+            let end = line.x + line.width;
+            assert!(label.x + label.width <= end, "{label:?} in {line:?}");
+            assert!(end < MENU_PX as f32, "{line:?}");
+        }
     }
 
     /// The order that there is has a mark in the menu that is no letter: not every font has one.
