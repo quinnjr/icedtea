@@ -229,9 +229,9 @@ fn send(program: &str, addresses: &[String]) -> Option<(OpenOutcome, u32)> {
 #[derive(Clone, Debug)]
 struct At {
     path: PathBuf,
+    /// Which of the folders that lead there, or what there is, it waits for.
+    asks: PathBuf,
     since: Instant,
-    /// Its folder has answered.
-    has_folder: bool,
 }
 
 /// What there is at `path`.
@@ -267,17 +267,17 @@ impl Looks {
         change(&mut self.all.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// The one of `paths` that would not answer. If a folder does, but what is in it does not, as
-    /// with a link to somewhere else, the rest of it is still looked at, until a few hang.
+    /// The one of `paths` that would not answer: all that is below what does not. If a folder does,
+    /// but what is in it does not, as with a link to somewhere else, the rest of it is still looked
+    /// at, until a few hang.
     fn stuck<'a>(&self, paths: &'a [PathBuf], now: Instant) -> Option<&'a PathBuf> {
         self.all(|all| {
             let hung = |at: &&At| now.duration_since(at.since) >= PATIENCE;
             let hung: Vec<_> = all.values().filter(hung).collect();
             paths.iter().find(|path| {
+                let is_below = hung.iter().any(|at| path.starts_with(&at.asks));
                 let beside = |at: &&&At| at.path.parent() == path.parent();
-                let beside: Vec<_> = hung.iter().filter(beside).collect();
-                let is_same = beside.iter().any(|at| at.path == **path || !at.has_folder);
-                is_same || beside.len() >= MOST_BESIDE
+                is_below || hung.iter().filter(beside).count() >= MOST_BESIDE
             })
         })
     }
@@ -287,14 +287,19 @@ impl Looks {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let looks = self.clone();
         move |path| {
-            let at = At {
-                path: path.to_owned(),
-                since: Instant::now(),
-                has_folder: false,
-            };
-            looks.all(|all| all.insert(id, at));
-            let _ = path.parent().map(std::fs::symlink_metadata);
-            looks.all(|all| all.get_mut(&id).map(|at| at.has_folder = true));
+            // From the top, so that the first that hangs is the one that is known to.
+            let mut way: Vec<_> = path.ancestors().collect();
+            while let Some(asks) = way.pop() {
+                let at = At {
+                    path: path.to_owned(),
+                    asks: asks.to_owned(),
+                    since: Instant::now(),
+                };
+                looks.all(|all| all.insert(id, at));
+                if !way.is_empty() {
+                    let _ = std::fs::metadata(asks);
+                }
+            }
             let found = look(path);
             looks.all(|all| all.remove(&id));
             found
@@ -483,6 +488,12 @@ mod tests {
             opener.looks.stuck(&paths, late).is_some()
         };
         assert!(is_stuck());
+        // Wherever one goes below it, it takes no other thread.
+        for at in 0..2 * MOST_THREADS as u64 {
+            let late = Instant::now() + PATIENCE;
+            let path = PathBuf::from(format!("/net/dead/{at}/a"));
+            assert!(opener.looks.stuck(&[path], late).is_some());
+        }
         drop(answer);
         let end = Instant::now() + Duration::from_secs(60);
         while is_stuck() {
@@ -588,33 +599,35 @@ mod tests {
     fn a_file_that_hangs_is_waited_for_once() {
         let looks = Looks::default();
         let (now, late) = (Instant::now(), Instant::now() + PATIENCE);
-        let add = |id, path: &str, has_folder| {
-            let path = path.into();
-            let since = now;
-            let at = At {
-                path,
-                since,
-                has_folder,
-            };
+        let add = |id, path: &str, asks: &str| {
+            let (path, asks, since) = (path.into(), asks.into(), now);
+            let at = At { path, asks, since };
             looks.all(|all| all.insert(id, at));
         };
         let is_stuck = |path: &str, now| looks.stuck(&[path.into()], now).is_some();
-        add(1, "/net/dead/a", false);
-        add(2, "/home/me/link", true);
+        add(1, "/net/dead/a", "/net/dead");
+        add(2, "/home/me/link", "/home/me/link");
         assert!(!is_stuck("/net/dead/a", now), "it may be slow");
-        for stuck in ["/net/dead/a", "/net/dead/b", "/home/me/link"] {
+        for stuck in [
+            "/net/dead",
+            "/net/dead/a",
+            "/net/dead/b",
+            "/net/dead/c/d/e",
+            "/home/me/link",
+            "/home/me/link/a",
+        ] {
             assert!(is_stuck(stuck, late), "{stuck}");
         }
-        for works in ["/home/me/a", "/net/a", "/net/dead"] {
+        for works in ["/home/me/a", "/net/a", "/net/dead2", "/net", "/"] {
             assert!(!is_stuck(works, late), "{works}");
         }
-        add(3, "/home/me/other", true);
-        add(4, "/home/me/third", true);
+        add(3, "/home/me/other", "/home/me/other");
+        add(4, "/home/me/third", "/home/me/third");
         assert!(is_stuck("/home/me/a", late));
 
         let looks = Looks::default();
         let look = looks.along(|path| {
-            assert!(looks.all(|all| all.values().any(|at| at.path == path && at.has_folder)));
+            assert!(looks.all(|all| all.values().any(|at| at.path == path && at.asks == path)));
             Found::Folder
         });
         look(Path::new("/"));
