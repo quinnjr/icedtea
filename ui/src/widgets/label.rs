@@ -570,8 +570,6 @@ mod tests {
     use super::*;
     use crate::view::app::App;
 
-    /// It is as wide as so many digits at most, and then has more lines; without a limit, or with
-    /// one that is not reached, it is as wide as its text.
     /// Lines that are high are fewer, and there is always one.
     // Mutation check: leave out the limit in `fit`.
     #[test]
@@ -610,6 +608,8 @@ mod tests {
         }
     }
 
+    /// It is as wide as so many digits at most, and then has more lines; without a limit, or with
+    /// one that is not reached, it is as wide as its text.
     // Mutation checks: do not look at the limit in `fit`; do not take a new one.
     #[test]
     fn a_label_is_no_wider_than_it_is_told_to_be() {
