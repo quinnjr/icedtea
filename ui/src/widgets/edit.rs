@@ -562,12 +562,18 @@ impl TextEditState {
         self.overwrite && self.selection().is_empty()
     }
 
-    /// Before what is typed is put in: select what that takes the place of, of which there may be
-    /// nothing.
-    fn select_overwritten(&mut self) {
-        if self.overwrites() {
+    /// [`Self::insert`] what is typed, in the place of what is after the caret if it is to
+    /// overwrite that.
+    fn type_in(&mut self, text: &str, now: Duration) -> bool {
+        let overwrites = self.overwrites();
+        if overwrites {
             self.anchor = Some(self.stepped(step::next_grapheme));
         }
+        let is_new = self.insert(text, now);
+        if overwrites {
+            self.anchor = None;
+        }
+        is_new
     }
 
     /// How wide the caret is where that is a block: as what it is on, or as usual after the last
@@ -624,7 +630,8 @@ impl TextEditState {
     /// Insert `text` at the cursor, replacing any selection and honouring
     /// `max_length` (counted in characters, as GTK does) and `max_bytes`, which cuts no character
     /// as it is seen.
-    fn insert(&mut self, text: &str, now: Duration) -> bool {
+    fn insert(&mut self, wanted: &str, now: Duration) -> bool {
+        let text = wanted;
         let (before, caret) = self.before();
         let range = self.selection();
         let remaining = self.max_length.map(|max| {
@@ -649,7 +656,8 @@ impl TextEditState {
             }
             None => text,
         };
-        if text.is_empty() && range.is_empty() {
+        // What there is no room for takes the place of nothing.
+        if text.is_empty() && (range.is_empty() || !wanted.is_empty()) {
             self.wipe(before);
             return false;
         }
@@ -1114,11 +1122,12 @@ impl TextEditState {
     /// controller fires `Change` — and re-syncs surrounding text — only on
     /// `true`).
     pub fn apply_ime_commit(&mut self, text: &str, now: Duration) -> bool {
-        if !text.is_empty() {
-            self.select_overwritten();
-        }
         self.preedit = None;
-        let is_new = self.insert(text, now);
+        let is_new = if text.is_empty() {
+            self.insert(text, now)
+        } else {
+            self.type_in(text, now)
+        };
         self.sync_selection_node();
         is_new
     }
@@ -1345,8 +1354,7 @@ impl TextEditState {
                 if text.chars().all(char::is_control) {
                     return EditOutcome::Ignored;
                 }
-                self.select_overwritten();
-                if self.insert(text, now) {
+                if self.type_in(text, now) {
                     EditOutcome::Changed
                 } else {
                     EditOutcome::Ignored
@@ -1968,6 +1976,23 @@ mod tests {
         edit.max_bytes = Some(7);
         assert!(edit.apply_ime_commit("中e\u{301}", Duration::ZERO));
         assert_eq!(edit.buffer, "abc中");
+    }
+
+    /// With a letter that there is no room for, neither what it is typed over nor what is selected
+    /// goes.
+    // Mutation checks: take it away; leave it selected.
+    #[test]
+    fn what_has_no_room_overwrites_nothing() {
+        let (_hx, mut edit) = edit_with("abc");
+        (edit.max_bytes, edit.overwrite, edit.cursor) = (Some(4), true, 0);
+        assert!(!edit.apply_ime_commit("中", Duration::ZERO));
+        assert_eq!((edit.buffer.as_str(), edit.cursor), ("abc", 0));
+        assert!(edit.selection().is_empty(), "it looks selected");
+        assert!(edit.apply_ime_commit("é", Duration::ZERO));
+        assert_eq!((edit.buffer.as_str(), edit.cursor), ("ébc", 2));
+        edit.anchor = Some(3);
+        assert!(!edit.apply_ime_commit("中", Duration::ZERO));
+        assert_eq!((edit.buffer.as_str(), edit.selection()), ("ébc", 2..3));
     }
 
     /// What is pasted is one line, without the end that it was copied with.
