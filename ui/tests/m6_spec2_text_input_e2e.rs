@@ -125,6 +125,11 @@ fn window_ime_calls_drive_the_relay() {
         im.content_types()
     );
     assert!(comp.input_method_active(), "oracle: IME must be active");
+    assert_eq!(
+        im.dones(),
+        1,
+        "the session and its text are not one message"
+    );
 
     // Of a long text the part around the caret, and the connection goes on: a message that is
     // longer than 4096 bytes ends it.
@@ -553,11 +558,10 @@ fn an_input_method_gets_no_password() {
         let is_there = || typed.lock().expect("typed")[index] == text;
         assert!(poll_until(soon(), is_there), "{index} {text}: {typed:?}");
     };
-    // The session begins with one word of the field, and goes on with another that has all of it.
-    // Before that what it says is out of date.
+    // The session begins with what the field is for.
     let begins = |im: &mut InputMethodClient, sessions: u32, content: (u32, u32)| {
         let is_new = |im: &InputMethodClient| {
-            im.activates() >= sessions && im.content_types().ends_with(&[content; 2])
+            im.activates() >= sessions && im.content_types().last() == Some(&content)
         };
         assert!(
             im.wait_until(is_new),
@@ -593,10 +597,7 @@ fn an_input_method_gets_no_password() {
     has(1, "bgeheimc");
     std::thread::sleep(Duration::from_millis(200));
     im.pump();
-    // The plain text may come once more, as its caret is told of again once it is laid out.
-    let mut since = texts(&im).split_off(before.0.len());
-    since.retain(|text| text != "a");
-    assert_eq!(since, [""; 0], "of the password");
+    assert_eq!(texts(&im), before.0, "of the password");
 
     // Then of an entry: all until it hides it, and nothing from there on, in another session.
     let sessions = im.activates();
@@ -787,4 +788,95 @@ fn an_input_method_knows_where_the_caret_is() {
     vk.key_press(B);
     let moved = place_in("second", second.0 + 1);
     assert_ne!(moved.1, second.1, "it has not moved");
+}
+
+/// What gets the focus is told of once, with its text and the caret where it is, and what an input
+/// method writes in answer to that is not lost. It has the same surface for its words all the time.
+// Mutation checks: say that the session begins on its own; let the surface for the words hear of
+// the caret only as it moves.
+#[test]
+fn a_session_begins_with_the_text_and_the_caret() {
+    use icedtea_ui::view::builders::box_;
+    use icedtea_ui::widgets::types::Orientation;
+    const TAB: u32 = 15;
+    let compositor = Compositor::spawn();
+    let socket_path = compositor.socket_path().to_path_buf();
+    let texts = Arc::new(Mutex::new(["one".to_owned(), "two".to_owned()]));
+    let seen = texts.clone();
+    // The middle of each field.
+    let fields: Arc<Mutex<Vec<(String, i32, i32)>>> = Arc::default();
+    let seen_fields = fields.clone();
+    std::thread::spawn(move || {
+        let spec = SurfaceSpec {
+            role: Role::Toplevel,
+            size: (240, 200),
+            title: "ime-begin".to_string(),
+            app_id: "org.icedtea.ImeE2e".to_string(),
+        };
+        let sheet = CompiledSheet::compile("entry { min-width: 200px; min-height: 28px; }");
+        let window =
+            Window::open_at_path(&socket_path, spec, sheet, FontDatabase::new()).expect("a window");
+        let update = move |texts: &mut [String; 2], (index, text): (usize, String)| {
+            texts[index] = text;
+            seen.lock().expect("texts").clone_from(texts);
+            Cmd::None
+        };
+        let view = |texts: &[String; 2]| {
+            let fields = [0, 1].map(|index: usize| {
+                entry(&texts[index])
+                    .id(&format!("field_{index}"))
+                    .on_change(move |text: &str| (index, text.to_owned()))
+            });
+            box_(Orientation::Vertical, fields)
+        };
+        let _ = App::new(["one".to_owned(), "two".to_owned()], update, view)
+            .with_autofocus_id("field_0")
+            .on_frame(move |window| {
+                let points = window.probe_points().into_iter();
+                let points = points.map(|point| (point.label, point.x, point.y));
+                *seen_fields.lock().expect("fields") = points.collect();
+            })
+            .run(window);
+    });
+    let mut im = InputMethodClient::spawn(&compositor.socket);
+    im.create_popup();
+    let mut vk = VirtualKeyboardClient::spawn(&compositor.socket);
+    let is_written = |index: usize, letter: char| {
+        poll_until(Instant::now() + Duration::from_secs(5), || {
+            texts.lock().expect("texts")[index].contains(letter)
+        })
+    };
+
+    // In a new window. It does not look whether there is more before it writes.
+    assert!(im.wait_until(|im| im.activates() == 1), "no session");
+    std::thread::sleep(Duration::from_millis(500));
+    im.send_commit(None, Some("x"), None);
+    assert!(is_written(0, 'x'), "what was written at once is lost");
+    std::thread::sleep(Duration::from_millis(500));
+    im.pump();
+    assert!(im.dones() <= 3, "with the letter {}", im.dones());
+
+    // In a field that has been there. The end of the last session is a message, too.
+    let dones = im.dones();
+    vk.key_press(TAB);
+    assert!(im.wait_until(|im| im.activates() == 2), "no session");
+    std::thread::sleep(Duration::from_millis(500));
+    im.pump();
+    assert_eq!(im.dones() - dones, 2, "more than one message");
+    assert_eq!(im.surroundings().last().expect("a text").0, "two");
+    let (x, y, _, height) = im.popup_text_input_rectangle().expect("a place");
+    let fields = fields.lock().expect("fields").clone();
+    let field = fields.iter().find(|(label, ..)| label == "field_1");
+    let (_, _, middle) = field.expect("the second field");
+    assert!(
+        (y + height / 2 - middle).abs() <= 3,
+        "{y} {height} {middle}"
+    );
+    assert!(x > 0 && height > 10, "{x} {height}");
+
+    vk.key_press(TAB);
+    assert!(im.wait_until(|im| im.activates() == 3), "no session");
+    std::thread::sleep(Duration::from_millis(500));
+    im.send_commit(None, Some("z"), None);
+    assert!(is_written(0, 'z'), "what was written at once is lost");
 }

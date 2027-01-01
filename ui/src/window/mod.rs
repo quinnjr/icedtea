@@ -2104,7 +2104,9 @@ impl Window {
     }
 
     /// Enable IME composition for the focused text field: `enable` plus the
-    /// field's content type, committed as one unit.
+    /// field's content type. It goes out with the [`Self::ime_sync`] that has
+    /// to follow: what an input method writes in answer to a first message is
+    /// lost if there is a second one.
     ///
     /// A no-op without a text-input (the compositor never advertised
     /// `zwp_text_input_manager_v3`): typing works everywhere, composition
@@ -2126,7 +2128,6 @@ impl Window {
         self.state.ime_pending.reset();
         text_input.enable();
         text_input.set_content_type(wire_hint(hint), wire_purpose(purpose));
-        text_input.commit();
     }
 
     /// Push fresh buffer state to a live IME session: surrounding text,

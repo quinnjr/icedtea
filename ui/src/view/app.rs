@@ -3782,6 +3782,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut last_paint = Duration::ZERO;
         // What the input method is to be told of the field, once it is laid out.
         let mut unsaid = None;
+        // Whether it is to be told of a field at once, as the session with it begins: the next keys
+        // are for it.
+        let mut begins = false;
         // The time that what is on screen was animated to.
         let mut shown_at = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
@@ -3963,7 +3966,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     Cmd::SetTitle(title) => window.set_title(&title),
                     Cmd::ImeEnable { hint, purpose } => {
                         unsaid = None;
+                        begins = true;
                         window.ime_enable(hint, purpose);
+                    }
+                    Cmd::ImeSync(snapshot) if std::mem::take(&mut begins) => {
+                        window.ime_sync(snapshot);
                     }
                     Cmd::ImeSync(snapshot) => unsaid = Some(snapshot),
                     Cmd::ImeDisable => {

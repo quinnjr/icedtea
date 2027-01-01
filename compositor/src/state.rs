@@ -1498,6 +1498,8 @@ pub struct State {
     /// test-only `DbCommand::InputPopupPosition` oracle can resolve a placed
     /// popup's scene position through `wlr::Runtime::node_position`.
     input_popup_nodes: HashMap<wlr::InputPopupSurfaceId, wlr::NodeId>,
+    /// The caret that each of them was last told of, on the surface it is on.
+    told_carets: HashMap<wlr::InputPopupSurfaceId, icedtea_contract::Rectangle>,
 }
 
 /// What a cached title raster depends on: the title text, the room there is
@@ -2001,6 +2003,7 @@ impl State {
             window_over_menus: None,
             xwayland_display: None,
             input_popup_nodes: HashMap::new(),
+            told_carets: HashMap::new(),
         }
     }
 
@@ -11728,7 +11731,7 @@ impl State {
     /// Have the words of an input method stay at the caret. We are told as the program says where
     /// that is, which is in its surface: not as the surface moves, like a panel that grows upwards,
     /// nor as there are more words. So it is looked at with each turn of the loop while there are
-    /// any.
+    /// any. A session that begins with the caret in the same message says so to nobody else.
     fn keep_input_popups(&mut self) {
         let Some(rt) = self.wayland.runtime().filter(|rt| {
             !self.input_popup_nodes.is_empty() && !self.session_locked && rt.input_method_active()
@@ -11744,6 +11747,13 @@ impl State {
                 && rt.node_position(*node) != Some(place)
             {
                 rt.set_node_position(*node, place.0, place.1);
+            }
+        }
+        let caret = at.echo;
+        for popup in self.input_popup_nodes.keys() {
+            if self.told_carets.insert(*popup, caret) != Some(caret) {
+                let place = wlr::Box2D::new(caret.x, caret.y, caret.width, caret.height);
+                rt.send_input_popup_rectangle(*popup, place);
             }
         }
     }
@@ -12435,6 +12445,7 @@ impl wlr::SeatHandler for State {
         // Tell the popup which rectangle it was anchored against
         // (surface-local — see `State::popup_anchor` for why the echo is not
         // the translated anchor).
+        self.told_carets.insert(popup, echo);
         let anchor_box = wlr::Box2D::new(echo.x, echo.y, echo.width, echo.height);
         rt.send_input_popup_rectangle(popup, anchor_box);
     }
@@ -12473,6 +12484,7 @@ impl wlr::SeatHandler for State {
         }
         // Re-tell the popup its (possibly moved) rectangle, surface-local —
         // never the translated anchor (see `State::popup_anchor`).
+        self.told_carets.insert(popup, echo);
         let anchor_box = wlr::Box2D::new(echo.x, echo.y, echo.width, echo.height);
         rt.send_input_popup_rectangle(popup, anchor_box);
     }
@@ -12483,6 +12495,7 @@ impl wlr::SeatHandler for State {
         // clears our by-id lookup so the InputPopupPosition oracle stops
         // reporting a gone popup.
         self.input_popup_nodes.remove(&popup);
+        self.told_carets.remove(&popup);
     }
 }
 
