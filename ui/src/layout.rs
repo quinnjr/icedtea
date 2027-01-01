@@ -22,9 +22,9 @@ use std::rc::Rc;
 use selectors::Element as _;
 use selectors::OpaqueElement;
 use taffy::prelude::{
-    AlignItems, AlignSelf, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    JustifyItems, LengthPercentage, LengthPercentageAuto, Position, Size, Style, TaffyAuto as _,
-    TaffyTree, auto, fr, length, line, min_content, minmax, percent, span,
+    AlignContent, AlignItems, AlignSelf, BoxSizing, Dimension, Display, FlexDirection,
+    JustifyContent, JustifyItems, LengthPercentage, LengthPercentageAuto, Position, Size, Style,
+    TaffyAuto as _, TaffyTree, auto, fr, length, line, min_content, minmax, percent, span,
 };
 
 use crate::css::computed::{ComputedStyle, ResolveEnv};
@@ -242,6 +242,19 @@ pub enum Container {
         /// Every row track the same height.
         row_homogeneous: bool,
     },
+    /// `GtkFlowBox`: lines with as many children beside each other as there is
+    /// room for, `least..=most` of them. They are all as wide as the widest
+    /// wants to be, from the start of the line.
+    Flow {
+        /// The fewest on a line, however narrow that gets.
+        least: u16,
+        /// The most on a line, however wide it is.
+        most: u16,
+        /// Gap between columns, px.
+        column_spacing: f32,
+        /// Gap between lines, px.
+        row_spacing: f32,
+    },
     /// `GtkCenterBox`: exactly three children, the middle one centred in the
     /// whole allocation. The *first* child is allocated per text direction
     /// (`gtk/gtkcenterbox.c:45`).
@@ -261,6 +274,20 @@ impl Default for Container {
             direction: BoxDirection::Column,
         }
     }
+}
+
+/// How many children `width` wide fit beside each other in `room`, with `gap`
+/// between them, `bounds` at least and at most.
+#[must_use]
+pub fn children_per_line(room: f32, width: f32, gap: f32, bounds: (u16, u16)) -> u16 {
+    let least = bounds.0.clamp(1, 1024);
+    let most = bounds.1.clamp(least, 1024);
+    let each = width + gap;
+    if !(each > 0.0 && each.is_finite() && room.is_finite()) {
+        return least;
+    }
+    // Of a number that is too large this makes the largest there is.
+    (((room + gap) / each).floor() as u16).clamp(least, most)
 }
 
 /// Per-child placement, as GTK's `GtkWidget` expresses it.
@@ -458,6 +485,8 @@ struct NodeCtx {
     style: Rc<ComputedStyle>,
     /// The container this node *is*.
     container: Container,
+    /// For a [`Container::Flow`], how many are on a line, and how wide each is.
+    line: (u16, f32),
     /// How this node is placed inside its parent. `None` -- the M2 state --
     /// means "unaligned": the parent's own centring decides, which is what
     /// keeps every M1/M2 number bit-identical.
@@ -641,6 +670,7 @@ impl LayoutTree {
                     node: node.clone(),
                     style: Rc::clone(&self.initial),
                     container: Container::default(),
+                    line: (1, 0.0),
                     child: None,
                     measure: None,
                     env: ResolveEnv::default(),
@@ -1437,6 +1467,21 @@ impl LayoutTree {
                 out.align_items = Some(AlignItems::CENTER);
                 out.justify_items = Some(JustifyItems::CENTER);
             }
+            Container::Flow {
+                column_spacing,
+                row_spacing,
+                ..
+            } => {
+                out.display = Display::Grid;
+                out.gap = Size {
+                    width: length(finite(column_spacing).max(0.0)),
+                    height: length(finite(row_spacing).max(0.0)),
+                };
+                out.align_items = Some(AlignItems::START);
+                out.justify_items = Some(JustifyItems::STRETCH);
+                out.align_content = Some(AlignContent::START);
+                out.justify_content = Some(JustifyContent::START);
+            }
             Container::Leaf => {
                 out.display = Display::Flex;
                 out.flex_direction = FlexDirection::Row;
@@ -1594,6 +1639,7 @@ impl LayoutTree {
             node,
             style,
             container,
+            line,
             child,
             env,
             gap_floor,
@@ -1605,6 +1651,7 @@ impl LayoutTree {
             ctx.node.clone(),
             Rc::clone(&ctx.style),
             ctx.container,
+            ctx.line,
             ctx.child,
             ctx.env,
             ctx.gap_floor,
@@ -1628,6 +1675,16 @@ impl LayoutTree {
             taffy_style.max_size.height = length(h);
         }
         Self::container_style(container, node.direction(), &mut taffy_style);
+        if let Container::Flow { least, .. } = container {
+            let (count, width) = line;
+            // Those beyond the fewest have no say in how narrow the box gets: it has to be able
+            // to, for the lines to be broken anew.
+            let column = |at| match at < least.max(1) {
+                true => length(width),
+                false => minmax(length(0.0), length(width)),
+            };
+            taffy_style.grid_template_columns = (0..count).map(column).collect();
+        }
         if let Some(viewport) = self.viewports.get(&id) {
             Self::viewport_style(&viewport.spec, size_floor, &mut taffy_style);
         }
@@ -1656,8 +1713,11 @@ impl LayoutTree {
                 )
             );
             // A viewport's frame is a one-cell grid (`frame_style`).
-            let parent_is_grid =
-                in_viewport || matches!(parent_container, Some(Container::Grid { .. }));
+            let parent_is_grid = in_viewport
+                || matches!(
+                    parent_container,
+                    Some(Container::Grid { .. } | Container::Flow { .. })
+                );
             folded = Self::child_style(child, parent_is_row, parent_is_grid, &mut taffy_style);
         }
         // Last, so it survives `container_style`'s own `display` write: a
@@ -1852,7 +1912,11 @@ impl LayoutTree {
         for &id in self.ids.values() {
             self.tree.mark_dirty(id)?;
         }
+        let flows = self.measure_flows(measure)?;
         self.lay_out(root_id, available, measure)?;
+        if self.break_lines(&flows)? {
+            self.lay_out(root_id, available, measure)?;
+        }
         self.settle_offsets();
         for layer in self.layers.keys().copied().collect::<Vec<_>>() {
             self.place_layer(layer, measure)?;
@@ -1886,6 +1950,91 @@ impl LayoutTree {
                 )
             })?;
         Ok(())
+    }
+
+    /// Every [`Container::Flow`] that is shown, with how wide its widest child
+    /// wants to be.
+    fn measure_flows(
+        &mut self,
+        measure: &mut dyn Measure,
+    ) -> Result<Vec<(taffy::NodeId, f32)>, LayoutError> {
+        let ids = self.ids.values().copied();
+        let is_flow = |id: &taffy::NodeId| {
+            let ctx = self.tree.get_node_context(*id);
+            ctx.is_some_and(|ctx| ctx.displayed && matches!(ctx.container, Container::Flow { .. }))
+        };
+        let flows: Vec<taffy::NodeId> = ids.filter(is_flow).collect();
+        let mut all = Vec::with_capacity(flows.len());
+        for flow in flows {
+            let mut widest = 0.0f32;
+            let children = self.tree.children(flow)?;
+            for &child in &children {
+                let wants = taffy::Size {
+                    width: taffy::AvailableSpace::MaxContent,
+                    height: taffy::AvailableSpace::MaxContent,
+                };
+                self.lay_out(child, wants, measure)?;
+                let layout = self.tree.layout(child)?;
+                let width = layout.size.width + layout.margin.left + layout.margin.right;
+                widest = widest.max(finite(width));
+            }
+            let width = widest.ceil();
+            if let Some(ctx) = self.tree.get_node_context_mut(flow)
+                && let Container::Flow { least, most, .. } = ctx.container
+            {
+                // One that is as wide as its place starts with the lines of the
+                // last time. Any other wants to be as wide as its children take.
+                let fills = |child: ChildLayout| child.halign == Align::Fill;
+                let is_wide = ctx.line.1 > 0.0 && ctx.child.is_some_and(fills);
+                let line = if is_wide {
+                    (ctx.line.0, width)
+                } else {
+                    let count = u16::try_from(children.len()).unwrap_or(u16::MAX);
+                    let most = most.clamp(1, 1024);
+                    (count.clamp(least.clamp(1, most), most), width)
+                };
+                if ctx.line != line {
+                    ctx.line = line;
+                    self.write_taffy_style(flow);
+                }
+            }
+            all.push((flow, width));
+        }
+        Ok(all)
+    }
+
+    /// Have each of `flows` as many children on a line as its width holds.
+    /// Whether that is another number, or another width of them, than before.
+    fn break_lines(&mut self, flows: &[(taffy::NodeId, f32)]) -> Result<bool, LayoutError> {
+        let mut is_changed = false;
+        for &(flow, width) in flows {
+            let layout = self.tree.layout(flow)?;
+            let sides = layout.padding.left
+                + layout.padding.right
+                + layout.border.left
+                + layout.border.right;
+            let room = finite(layout.size.width - sides);
+            let Some(ctx) = self.tree.get_node_context_mut(flow) else {
+                continue;
+            };
+            let Container::Flow {
+                least,
+                most,
+                column_spacing,
+                ..
+            } = ctx.container
+            else {
+                continue;
+            };
+            let gap = finite(column_spacing).max(0.0);
+            let count = children_per_line(room, width, gap, (least, most));
+            if ctx.line != (count, width) {
+                ctx.line = (count, width);
+                self.write_taffy_style(flow);
+                is_changed = true;
+            }
+        }
+        Ok(is_changed)
     }
 
     /// Have each viewport scrolled no further than its content goes.
@@ -3109,6 +3258,91 @@ mod tests {
         assert_eq!(tree.allocation(&a).unwrap().border_box.height, 100.0);
         assert_eq!(tree.allocation(&b).unwrap().border_box.height, 10.0);
         assert_eq!(tree.allocation(&b).unwrap().border_box.y, 0.0);
+    }
+
+    /// Mutation checks: leave out the gap; let the most, or the least, be exceeded.
+    #[test]
+    fn a_line_has_as_many_children_as_fit() {
+        use super::children_per_line;
+        let of = |room| children_per_line(room, 100.0, 10.0, (2, 4));
+        assert_eq!(of(320.0), 3);
+        assert_eq!(of(319.0), 2);
+        assert_eq!(of(1000.0), 4);
+        assert_eq!(of(50.0), 2);
+        assert_eq!(children_per_line(f32::INFINITY, 1.0, 0.0, (1, 7)), 1);
+        assert_eq!(children_per_line(100.0, 0.0, 0.0, (0, 7)), 1);
+        assert_eq!(children_per_line(100.0, f32::NAN, 0.0, (3, 1)), 3);
+    }
+
+    /// Mutation check: keep the lines of the first layout.
+    #[test]
+    fn a_flow_breaks_its_lines_anew_for_each_width() {
+        let root = Node::new("window");
+        let flow = Node::new("flowbox");
+        root.append_child(&flow);
+        let children: Vec<Node> = (0..5).map(|_| Node::new("flowboxchild")).collect();
+        for child in &children {
+            flow.append_child(child);
+        }
+        let mut tree = LayoutTree::new();
+        tree.sync(&root).expect("it syncs");
+        tree.set_container(
+            &root,
+            Container::Box {
+                direction: BoxDirection::Column,
+            },
+        );
+        tree.set_container(
+            &flow,
+            Container::Flow {
+                least: 1,
+                most: 100,
+                column_spacing: 6.0,
+                row_spacing: 4.0,
+            },
+        );
+        tree.set_child_layout(
+            &flow,
+            ChildLayout {
+                halign: Align::Fill,
+                ..ChildLayout::default()
+            },
+        );
+        for child in &children {
+            tree.set_size_floor(child, 50.0, 20.0);
+        }
+        let mut places = |width: f32| {
+            tree.set_size_cap(&root, Some(width), None);
+            tree.set_size_floor(&root, width, 0.0);
+            let space = taffy::Size {
+                width: taffy::AvailableSpace::Definite(width),
+                height: taffy::AvailableSpace::MaxContent,
+            };
+            tree.compute(&root, space, &mut FixedMeasure(Size::ZERO))
+                .expect("it lays out");
+            let of = |node: &Node| tree.allocation(node).expect("a place").border_box;
+            let places = children.iter().map(|child| (of(child).x, of(child).y));
+            (places.collect::<Vec<_>>(), of(&flow).height)
+        };
+        let two = [
+            (0.0, 0.0),
+            (56.0, 0.0),
+            (0.0, 24.0),
+            (56.0, 24.0),
+            (0.0, 48.0),
+        ];
+        let three = [
+            (0.0, 0.0),
+            (56.0, 0.0),
+            (112.0, 0.0),
+            (0.0, 24.0),
+            (56.0, 24.0),
+        ];
+        for _ in 0..2 {
+            assert_eq!(places(110.0), (two.to_vec(), 68.0));
+            assert_eq!(places(165.0), (three.to_vec(), 44.0));
+        }
+        assert_eq!(places(1000.0).1, 20.0);
     }
 
     #[test]

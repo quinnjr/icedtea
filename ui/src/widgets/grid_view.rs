@@ -18,7 +18,7 @@
 //! `set_metrics`/`pool_len`/`pool_ids`/`select`/`selected`/`scroll_to`
 //! type-erased test hooks), adapted from one row height to a `(width,
 //! height)` cell and from a row index to a column count derived the same way
-//! `FlowBoxC::columns_for` derives one -- clamped to `[min_columns,
+//! [`children_per_line`](crate::layout::children_per_line) counts them -- clamped to `[min_columns,
 //! max_columns]`, floor-dividing the viewport width by the cell width, never
 //! zero. The cell node is `child`, not `row`: GTK's `GtkGridView` recycles
 //! `GtkListItemWidget`s under a bare `child` CSS name, unlike
@@ -107,7 +107,7 @@ pub struct GridViewC {
 
 impl GridViewC {
     /// How many cells fit per row at `width`, clamped to `[min_columns,
-    /// max_columns]` and never zero -- `FlowBoxC::columns_for`'s own rule,
+    /// max_columns]` and never zero -- [`children_per_line`](crate::layout::children_per_line)'s own rule,
     /// over a cell width instead of a child measure.
     #[must_use]
     fn columns_for(&self, width: f32) -> usize {
@@ -633,6 +633,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                 let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
                 let columns = self.columns.max(1);
+                // One that is held down does it once.
+                if key.repeat
+                    && matches!(
+                        sym,
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                    )
+                {
+                    cx.handled = true;
+                    return out;
+                }
                 match sym {
                     keysyms::KEY_Right => {
                         self.cursor = Some(

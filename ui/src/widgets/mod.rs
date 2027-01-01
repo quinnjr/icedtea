@@ -882,11 +882,12 @@ pub use headless::{BuiltWidget, Headless, build_widget};
 pub use state::flush_layout;
 pub(crate) use state::{
     apply_universal, centred_child_layout, child_layout_of, child_layout_or_centred, container_of,
-    forget_subtree, mark_grid_children, mark_overlay_children, measure_row, paint_row,
-    pooled_extent, props_of, record_props, restore_own_layout, row_index_of, row_ink, set_aligned,
-    set_child_layout, set_container, set_displayed, set_fill, set_gap, set_homogeneous, set_icon,
-    set_layer, set_margin, set_row_classes, set_row_index, set_size_request, set_tail, set_text,
-    set_transition_progress, set_viewport, size_request_of, text_of,
+    forget_subtree, is_one_tab_stop, mark_grid_children, mark_overlay_children, measure_row,
+    paint_row, pooled_extent, props_of, record_props, restore_own_layout, row_index_of, row_ink,
+    set_aligned, set_child_layout, set_container, set_displayed, set_fill, set_gap,
+    set_homogeneous, set_icon, set_layer, set_margin, set_row_classes, set_row_index,
+    set_size_request, set_tail, set_text, set_transition_progress, set_viewport, size_request_of,
+    text_of,
 };
 
 /// The `:hover`/`:active` bookkeeping every pointer-reactive widget shares.
@@ -968,6 +969,52 @@ pub(crate) fn left_press(ev: &Event) -> Option<(f32, f32)> {
     }
 }
 
+/// How soon after a click another one makes it a double click: GTK's `gtk-double-click-time`.
+pub(crate) const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The clicks on the children of a widget.
+#[derive(Debug, Default)]
+pub(crate) struct Clicks {
+    last: Option<(usize, std::time::Duration)>,
+}
+
+impl Clicks {
+    /// Whether a click on the child `at` makes a double click of the one before. The next one is
+    /// a first one again.
+    pub(crate) fn is_double(&mut self, at: usize, now: std::time::Duration) -> bool {
+        let is_soon = |(before, then): (usize, std::time::Duration)| {
+            before == at && now.saturating_sub(then) <= DOUBLE_CLICK
+        };
+        let is_double = self.last.take().is_some_and(is_soon);
+        if !is_double {
+            self.last = Some((at, now));
+        }
+        is_double
+    }
+}
+
+/// The child that a [`PropName::Selected`] of `value` names: none if it is below zero.
+pub(crate) fn place_of(value: &Prop) -> Option<usize> {
+    usize::try_from(prop_i64(value, 0)).ok()
+}
+
+/// Have the child that is asked for look selected, before the widget with its next event has it so.
+pub(crate) fn show_wanted(wanted: Option<Option<usize>>, children: &[Node]) {
+    if let Some(wanted) = wanted {
+        for (at, child) in children.iter().enumerate() {
+            child.set_state(PseudoStates::SELECTED, Some(at) == wanted);
+        }
+    }
+}
+
+/// Select `wanted` alone, or nothing.
+fn choose(selection: &mut types::Selection, wanted: Option<usize>) {
+    selection.clear();
+    if let Some(at) = wanted {
+        selection.select(at);
+    }
+}
+
 /// Whether `ev` went to something in this widget that has a use for it itself.
 /// For the widgets whose keys and presses are all about themselves, unlike a
 /// list's or a dialog's.
@@ -1035,6 +1082,162 @@ pub(crate) fn pressed_inside(
     })
 }
 
+/// Which child of a list the keyboard is at, by the child itself: another one that is in its place
+/// later is not what the user has gone to.
+///
+/// Return opens what is highlighted, or what the user has gone to by a key and that has the focus
+/// for it, or nothing: [`Kept::opens`]. Where the app names what is selected, with
+/// [`PropName::Selected`], each name puts an end to where the user has gone before.
+#[derive(Default)]
+pub(crate) struct Kept {
+    node: Option<Node>,
+    /// What was before and after it, also once it is gone.
+    beside: [Option<Node>; 2],
+    /// What [`PropName::Selected`] said last. It holds for whatever is there now.
+    asked: Option<Option<usize>>,
+    /// The user has gone to it by a key since.
+    is_picked: bool,
+}
+
+impl Kept {
+    pub(crate) fn new(asked: Option<Option<usize>>) -> Self {
+        Self {
+            asked,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn ask(&mut self, asked: Option<usize>) {
+        self.asked = Some(asked);
+        self.is_picked = false;
+    }
+
+    /// After an event, the keyboard is at `cursor`.
+    pub(crate) fn keep(&mut self, cursor: Option<usize>, children: &[Node]) {
+        self.node = cursor.and_then(|at| children.get(at)).cloned();
+        if let Some(at) = cursor {
+            let before = at.checked_sub(1).and_then(|at| children.get(at));
+            self.beside = [before, children.get(at + 1)].map(Option::<&Node>::cloned);
+        }
+    }
+
+    /// Where an arrow goes on from: `cursor`, or the gap that its child has left.
+    pub(crate) fn from(
+        &self,
+        cursor: Option<usize>,
+        children: &[Node],
+        forward: bool,
+    ) -> Option<usize> {
+        cursor.or_else(|| {
+            let [before, after] = self.beside.each_ref().map(|node| {
+                let node = node.as_ref()?;
+                children.iter().position(|child| child.ptr_eq(node))
+            });
+            let gap = after.or(before.map(|at| at + 1))?;
+            if forward {
+                gap.checked_sub(1)
+            } else {
+                Some(gap)
+            }
+        })
+    }
+
+    /// The keyboard is nowhere, and was nowhere.
+    pub(crate) fn forget(&mut self) {
+        (self.node, self.beside, self.is_picked) = (None, [None, None], false);
+    }
+
+    /// Before the next one: whether something else is in the place of `cursor`. That goes along
+    /// then, or away with its child, and the view's choice counts again.
+    pub(crate) fn check(
+        &self,
+        cursor: &mut Option<usize>,
+        wanted: &mut Option<Option<usize>>,
+        children: &[Node],
+    ) -> bool {
+        let now = cursor.and_then(|at| children.get(at));
+        if is_same(self.node.as_ref(), now) {
+            return false;
+        }
+        let node = self.node.as_ref();
+        *cursor = node.and_then(|node| children.iter().position(|child| child.ptr_eq(node)));
+        *wanted = wanted.or(self.asked);
+        true
+    }
+
+    /// Select what is `wanted`, once it is there. Whether it was.
+    pub(crate) fn choose(
+        &mut self,
+        cursor: &mut Option<usize>,
+        wanted: &mut Option<Option<usize>>,
+        selection: &mut types::Selection,
+        children: &[Node],
+    ) -> bool {
+        let count = children.len();
+        let Some(wanted) = wanted.take_if(|at| at.is_none_or(|at| at < count)) else {
+            return false;
+        };
+        choose(selection, wanted);
+        // The same once more, for other children, leaves the user where they have gone since.
+        if !self.is_picked || cursor.is_none() {
+            *cursor = wanted.or(*cursor);
+        }
+        true
+    }
+
+    /// The focus came to a child, or to something in it if it is not its `own`.
+    pub(crate) fn focus_came(
+        &mut self,
+        cursor: &mut Option<usize>,
+        (at, own): (usize, bool),
+        cause: FocusCause,
+        selection: &types::Selection,
+    ) {
+        // A press is a click only once the button is up there, too. And what comes by itself, as in
+        // the stead of one that is gone, is not where the user went.
+        let is_elsewhere = self.asked.is_some() && selection.first().is_some_and(|it| it != at);
+        let goes = match cause {
+            FocusCause::Keyboard => true,
+            FocusCause::Pointer => false,
+            FocusCause::Programmatic => !is_elsewhere,
+        };
+        if goes || !own {
+            *cursor = Some(at);
+        }
+        self.is_picked = cause == FocusCause::Keyboard;
+    }
+
+    /// The user has gone to the cursor by a key.
+    pub(crate) fn pick(&mut self) {
+        self.is_picked = true;
+    }
+
+    /// Whether Return is for the child at `cursor`. An app that does not say what is selected has
+    /// it go by the cursor alone.
+    pub(crate) fn opens(
+        &self,
+        cursor: Option<usize>,
+        focused: Option<(usize, bool)>,
+        selection: &types::Selection,
+        wanted: Option<Option<usize>>,
+    ) -> bool {
+        let Some(at) = cursor.filter(|_| self.asked.is_some()) else {
+            return self.asked.is_none();
+        };
+        let has_focus = focused.is_some_and(|(it, _)| it == at);
+        // What is named and not there yet is another one.
+        wanted.is_none() && (selection.contains(at) || self.is_picked && has_focus)
+    }
+}
+
+fn is_same(a: Option<&Node>, b: Option<&Node>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Which of `children` the focus is in, and whether it is on the child itself
 /// rather than on something inside.
 pub(crate) fn focused_child(
@@ -1046,6 +1249,35 @@ pub(crate) fn focused_child(
         let own = child.ptr_eq(&focus);
         (own || child.is_ancestor_of(&focus)).then_some((index, own))
     })
+}
+
+/// Whether at least half of `node` is in view, as far as it is scrolled. Before the first layout
+/// it is.
+pub(crate) fn is_in_sight(tree: &crate::layout::LayoutTree, node: &Node) -> bool {
+    let Some(at) = tree.allocation(node).map(|it| it.border_box) else {
+        return true;
+    };
+    let shows = |from: f32, to: f32, start: f32, end: f32| {
+        to.min(end) - from.max(start) >= (to - from).min(end - start) / 2.0
+    };
+    let mut clips = node.ancestors().filter_map(|it| tree.viewport_clip(&it));
+    clips.all(|clip| {
+        shows(at.x, at.right(), clip.x, clip.right())
+            && shows(at.y, at.bottom(), clip.y, clip.bottom())
+    })
+}
+
+/// The keyboard of a list is at `child` now: so is the focus, and what scrolls goes by that.
+pub(crate) fn show_cursor<Msg>(cx: &mut EventCx<'_, Msg>, child: &Node) {
+    let is_there = |focus: &Node| child.ptr_eq(focus) || child.is_ancestor_of(focus);
+    if cx.focus.focus().is_some_and(|focus| is_there(&focus)) {
+        if !is_in_sight(cx.tree, child) {
+            cx.focus.tell_again();
+        }
+    } else if can_focus(child) {
+        cx.focus
+            .set_focus(Some(child), crate::window::focus::FocusCause::Keyboard);
+    }
 }
 
 /// The sensitive one of `children` that the keyboard goes to from `from`: the

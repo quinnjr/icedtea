@@ -395,8 +395,7 @@ fn is_escape(key: &KeyEvent) -> bool {
     key.pressed && key.keysym.raw() == xkb::keysyms::KEY_Escape
 }
 
-/// What a key does that an icon has no use for, without a popup, and with one. The toolkit has
-/// closed that by the time this hears of the key, so it goes by what was there before.
+/// What a key does that an icon has no use for. An Escape that closes a popup does not come here.
 fn closes(key: &KeyEvent) -> Option<KeysMsg> {
     is_escape(key).then_some(KeysMsg::Close)
 }

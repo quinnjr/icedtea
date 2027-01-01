@@ -160,6 +160,8 @@ impl Drawing {
 #[derive(Clone, Debug)]
 pub struct Helper {
     program: PathBuf,
+    /// How much of a processor's time one may take for each size, in seconds.
+    seconds: u64,
 }
 
 impl Default for Helper {
@@ -382,7 +384,15 @@ impl Helper {
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Helper {
             program: program.into(),
+            seconds: CPU_SECONDS,
         }
+    }
+
+    /// The same with this much of a processor's time for each size, in seconds: a photo is larger
+    /// than any icon.
+    #[must_use]
+    pub fn with_seconds(self, seconds: u64) -> Self {
+        Helper { seconds, ..self }
     }
 
     /// Have `job` drawn, as far as that is done by `deadline`.
@@ -403,7 +413,7 @@ impl Helper {
                 return Drawing::NONE;
             }
         };
-        let said = ask(&mut child, job, &request, deadline).unwrap_or_default();
+        let said = ask(&mut child, job, self.seconds, &request, deadline).unwrap_or_default();
         // It has closed its end, or is late: if it ends at once it ended by
         // itself.
         let ended = gone_within(&child, deadline.saturating_duration_since(Instant::now()));
@@ -480,9 +490,15 @@ fn no_more_than(most: u64) -> Rlimit {
 
 /// Set limits on `child`, send it the `request` that `job` is, and take what
 /// it says until it ends or `deadline` comes.
-fn ask(child: &mut Child, job: &Job, request: &[u8], deadline: Instant) -> Option<Vec<u8>> {
+fn ask(
+    child: &mut Child,
+    job: &Job,
+    seconds: u64,
+    request: &[u8],
+    deadline: Instant,
+) -> Option<Vec<u8>> {
     let pid = Pid::from_child(child);
-    let seconds = CPU_SECONDS * job.sizes.len() as u64;
+    let seconds = seconds * job.sizes.len() as u64;
     for (resource, most) in LIMITS.into_iter().chain([(Resource::Cpu, seconds)]) {
         if let Err(err) = prlimit(Some(pid), resource, no_more_than(most)) {
             tracing::warn!(%err, "a helper takes no limits");

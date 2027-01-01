@@ -1,0 +1,267 @@
+/* icedtea Files' own sheet, over the look that all our programs have (`ui/themes/controls.css`).
+ * Mockup B. The colours are those of the mode, by what they are for
+ * (`registry-schema/theme/dark.css`). */
+
+window {
+    font-size: 13.5px;
+}
+
+/* The two rows at the top. */
+#commands,
+#way {
+    background-color: @raised_bg;
+    border-bottom: 1px solid @line;
+    padding: 0 10px;
+}
+
+#commands {
+    min-height: 45px;
+}
+
+#way {
+    min-height: 47px;
+}
+
+#commands button,
+#way button {
+    min-height: 34px;
+    min-width: 34px;
+    padding: 0;
+    border-radius: 2px;
+}
+
+/* What is on. */
+#commands button:checked {
+    background-color: @control_active_bg;
+    border-bottom: 2px solid @accent;
+}
+
+#way button:disabled {
+    border-color: transparent;
+}
+
+#crumbs {
+    min-height: 32px;
+    border: 1px solid @control_border;
+    border-radius: 2px;
+    background-color: @field_bg;
+    padding: 0 4px;
+}
+
+#crumbs button {
+    min-height: 28px;
+    min-width: 0;
+    padding: 0 8px;
+}
+
+/* The places. */
+#sidebar {
+    background-color: @sidebar_bg;
+}
+
+#sidebar .content {
+    padding: 8px 0;
+}
+
+.heading {
+    color: @text_dim;
+    font-size: 12px;
+    font-weight: normal;
+    padding: 12px 16px 5px 16px;
+}
+
+.heading.first {
+    padding-top: 4px;
+}
+
+#sidebar list {
+    background-color: transparent;
+}
+
+#sidebar row {
+    min-height: 34px;
+    padding: 0 12px;
+    margin: 0;
+    border-radius: 0;
+    border-left: 4px solid transparent;
+}
+
+#sidebar row:selected {
+    background-color: transparent;
+    border-left-color: @accent;
+    font-weight: 600;
+}
+
+#sidebar row:hover,
+#sidebar row:selected:hover {
+    background-color: @control_hover_bg;
+}
+
+/* The items: tiles, or rows of a table. */
+#middle {
+    background-color: @field_bg;
+}
+
+.icons {
+    padding: 14px;
+}
+
+.icons > flowboxchild,
+.details > row {
+    padding: 0;
+    margin: 0;
+    border: 1px solid transparent;
+    border-radius: 0;
+    background-color: transparent;
+    color: @text;
+}
+
+.icons > flowboxchild:hover,
+.details > row:hover {
+    background-color: @control_hover_bg;
+}
+
+.icons > flowboxchild:selected,
+.details > row:selected {
+    background-color: alpha(@accent, 0.24);
+    border-color: @accent;
+    color: @text;
+}
+
+.tile {
+    padding: 9px 5px;
+}
+
+#heads {
+    border-bottom: 1px solid @line;
+    padding: 0 13px;
+}
+
+#heads button {
+    min-height: 33px;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
+    color: @text_dim;
+    font-size: 12.5px;
+    font-weight: normal;
+}
+
+#heads button:hover {
+    color: @text;
+}
+
+.cells {
+    padding: 0 12px;
+}
+
+.dim,
+.message {
+    color: @text_dim;
+}
+
+.message {
+    padding: 60px 20px;
+}
+
+#notice,
+#question {
+    background-color: @raised_bg;
+    border-bottom: 1px solid @line;
+    padding: 8px 14px;
+}
+
+#question button {
+    min-height: 30px;
+    padding: 0 14px;
+}
+
+#status {
+    background-color: @field_bg;
+    min-height: 27px;
+    border-top: 1px solid @line;
+    padding: 0 14px;
+    color: @text_dim;
+    font-size: 12.5px;
+}
+
+/* The details of what is selected. */
+#panel {
+    background-color: @raised_bg;
+    border-left: 1px solid @line;
+}
+
+#panel .content {
+    padding: 20px 18px;
+}
+
+#picture {
+    background-color: @field_bg;
+}
+
+.name {
+    font-size: 16px;
+    font-weight: 600;
+}
+
+#panel button {
+    min-height: 32px;
+    border: 1px solid @control_border;
+    border-radius: 2px;
+}
+
+/* The right-click menu: flat, and all of its popup. */
+#menu {
+    padding: 0;
+    background-color: @raised_bg;
+}
+
+#menu > contents {
+    /* `MENU_PX` without its border. */
+    min-width: 218px;
+    padding: 4px 0;
+    margin: 0;
+    border: 1px solid @line;
+    border-radius: 0;
+    box-shadow: none;
+}
+
+#menu button {
+    min-height: 32px;
+    padding: 0 12px;
+    margin: 0;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
+    font-weight: normal;
+}
+
+#menu button:hover,
+#menu button:focus {
+    background-color: @control_hover_bg;
+}
+
+/* In the light mode the items are on white, and what is around them is grey. */
+@media (prefers-color-scheme: light) {
+    #commands,
+    #way,
+    #notice,
+    #question,
+    #panel {
+        background-color: @window_bg;
+    }
+
+    /* The paper of many icons is nearly white, and has no edge of its own. A shadow would take as
+       long to draw as all else in the window. */
+    .sheet,
+    #picture.sheet {
+        background-color: #ebebeb;
+    }
+
+    .icons > flowboxchild:selected .sheet,
+    .details > row:selected .sheet {
+        background-color: transparent;
+    }
+}

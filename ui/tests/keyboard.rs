@@ -1315,6 +1315,105 @@ fn up_and_down_go_by_line_in_a_flow_box() {
     assert_eq!(past.as_deref(), Some("7"));
 }
 
+/// A click selects, and a second one soon after it activates. Two that are far apart, or on two of
+/// them, are two clicks, and a third one is no double click again.
+// Mutation checks: count from the first of three; mind only the time, or only the place.
+#[test]
+fn a_double_click_activates_in_a_flow_and_in_a_list() {
+    #[derive(Clone, Debug, PartialEq)]
+    enum Told {
+        Selected(usize),
+        Activated(usize),
+    }
+    use Told::{Activated, Selected};
+    type Of = fn() -> View<Told>;
+    let flow: Of = || {
+        let all = (0..3).map(|_| w::label("").width_request(300).height_request(20));
+        w::flow_box(all)
+    };
+    let list: Of = || {
+        let all =
+            (0..3).map(|_| w::list_box_row(w::label("").width_request(300).height_request(20)));
+        w::list_box(all).prop(PropName::ActivateOnSingleClick, false)
+    };
+    for of in [flow, list] {
+        let told = |clicks: &[(f64, u64)]| {
+            let log: Rc<RefCell<Vec<Told>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            let mut steps = vec![ScriptStep::Advance(Duration::from_millis(10))];
+            for (y, wait) in clicks {
+                steps.push(ScriptStep::Event(InputEvent::PointerEnter {
+                    x: 20.0,
+                    y: *y,
+                    serial: 3,
+                    target: SurfaceTarget::Window,
+                }));
+                steps.extend([true, false].map(|pressed| {
+                    ScriptStep::Event(InputEvent::PointerButton {
+                        button: BTN_LEFT,
+                        pressed,
+                        serial: 4,
+                        time_ms: 0,
+                    })
+                }));
+                steps.push(ScriptStep::Advance(Duration::from_millis(*wait)));
+            }
+            App::new(
+                (),
+                move |(), msg| {
+                    sink.borrow_mut().push(msg);
+                    Cmd::None
+                },
+                move |()| {
+                    let all = of().valign(Align::Start).halign(Align::Fill);
+                    let all = all.on_selected(Selected).on_item_activated(Activated);
+                    w::box_(Orientation::Vertical, [all, w::label("").vexpand(true)])
+                        .vexpand(true)
+                        .halign(Align::Fill)
+                },
+            )
+            .with_sheet(compiled(""))
+            .with_fonts(FontDatabase::probe_only())
+            .run_offscreen(SIZE, Rc::new(ManualClock::new()), steps)
+            .expect("it runs");
+            log.take()
+        };
+        assert_eq!(
+            told(&[(10.0, 100), (10.0, 100)]),
+            [Selected(0), Activated(0)]
+        );
+        assert_eq!(told(&[(10.0, 600), (10.0, 100)]), [Selected(0)]);
+        assert_eq!(
+            told(&[(10.0, 100), (30.0, 100)]),
+            [Selected(0), Selected(1)]
+        );
+        let three = [(30.0, 100), (30.0, 100), (30.0, 100)];
+        assert_eq!(told(&three), [Selected(1), Activated(1)]);
+    }
+}
+
+/// What is selected goes to where the application has it, and away.
+// Mutation checks: do nothing with a flow's `selected`; take none for the first.
+#[test]
+fn an_application_can_move_the_selection_and_take_it_away() {
+    type Of = fn() -> View<usize>;
+    let flow: Of =
+        || w::FlowBoxExt::max_children_per_line(w::flow_box((0..4).map(|_| w::label("a"))), 1);
+    let list: Of = || w::list_box((0..4).map(|_| w::list_box_row(w::label("a"))));
+    for of in [flow, list] {
+        TOLD.set(0);
+        let view = move || {
+            let wanted = [Some(1), Some(2), None][TOLD.get().min(2)];
+            w::StackPagesExt::selected_if_any(of(), wanted).on_selected(|i| i)
+        };
+        // Down is from where the application has put it, and from there on without a selection.
+        assert_eq!(
+            told(view, &[TAB, DOWN, DOWN]).first().map(String::as_str),
+            Some("2")
+        );
+    }
+}
+
 /// Mutation check: do nothing with a subtitle, or leave its box when it goes.
 #[test]
 fn a_header_bar_has_a_subtitle_under_the_title() {
@@ -2668,4 +2767,58 @@ fn the_focus_of_a_widget_that_goes_does_not_land_where_typing_writes() {
             }
         }
     }
+}
+
+/// With less room, as a line of text below takes it, what the user is at stays in view. What they
+/// have scrolled away from does not come back.
+// Mutation checks: leave the offset; bring it back wherever it was.
+#[test]
+fn what_is_selected_stays_in_view_with_less_room() {
+    let view = |selected: i64| {
+        move || {
+            let rows = (0..20).map(|_| w::list_box_row(w::label("").height_request(30)));
+            let list = w::list_box(rows).prop(PropName::Selected, Prop::Int(selected));
+            let page = w::scrolled_window(list).vexpand(true).valign(Align::Fill);
+            let page = page.on_scrolled(|to| to as i64);
+            let more = TOLD.get() > 0;
+            let notice = w::button("").on_click(-1).halign(Align::Fill);
+            let notice = notice.height_request(if more { 120 } else { 40 });
+            w::box_(Orientation::Vertical, [page, notice])
+                .vexpand(true)
+                .valign(Align::Fill)
+                .halign(Align::Fill)
+                .hexpand(true)
+        }
+    };
+    let sheet = "* { padding: 0; margin: 0; border: none; min-height: 0; }";
+    let click = Do::Click(150.0, 250.0);
+    // Of 220 px 140 are left.
+    let of = |selected| {
+        TOLD.set(0);
+        play(sheet, view(selected), &[click]).0
+    };
+    assert_eq!(of(2), ["-1"]);
+    assert_eq!(of(6), ["-1", "74"]);
+    assert_eq!(of(12), ["-1"]);
+}
+
+/// Tab goes from left to right in a row, also if one of it is higher than the others or sits a
+/// little lower, and then to the next row.
+// Mutation check: have only those in a row whose middles are level to half a px.
+#[test]
+fn tab_goes_along_a_row_of_uneven_buttons() {
+    let view = || {
+        let one = |at: usize, height: i32| {
+            let button = w::button("").on_click(at).width_request(40);
+            button.height_request(height).valign(Align::Start)
+        };
+        let row = |all| w::box_(Orientation::Horizontal, all);
+        let rows = [
+            row([one(0, 40), one(1, 34), one(2, 40), one(3, 46)]),
+            row([one(4, 46), one(5, 34), one(6, 40), one(7, 40)]),
+        ];
+        w::box_(Orientation::Vertical, rows)
+    };
+    let keys: Vec<Do> = (0..8).flat_map(|_| [TAB, SPACE]).collect();
+    assert_eq!(told(view, &keys), ["0", "1", "2", "3", "4", "5", "6", "7"]);
 }

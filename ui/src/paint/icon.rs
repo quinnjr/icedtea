@@ -435,13 +435,29 @@ fn tint_matrix(color: Rgba) -> [f32; 20] {
     ]
 }
 
-/// Run `draw` inside a save-layer carrying `matrix` as its colour filter.
-fn with_color_matrix(canvas: &mut Canvas<'_>, matrix: [f32; 20], draw: &dyn Fn(&mut Canvas<'_>)) {
+/// Run `draw`, which draws an icon at `dst`, inside a save-layer carrying `matrix` as its colour
+/// filter.
+///
+/// The layer is as large as the icon, and some more for one that is drawn over its edge. One as
+/// large as the window takes longer than all else in it.
+fn with_color_matrix(
+    canvas: &mut Canvas<'_>,
+    matrix: [f32; 20],
+    dst: SkRect,
+    draw: &dyn Fn(&mut Canvas<'_>),
+) {
+    let more = 2.0 + dst.width().max(dst.height()) / 4.0;
+    let bounds = SkRect::new(
+        dst.left - more,
+        dst.top - more,
+        dst.right + more,
+        dst.bottom + more,
+    );
     let mut paint = Paint::new();
     let filter: ColorFilterRef = Arc::new(ColorMatrixFilter::new(matrix));
     paint.set_color_filter(Some(filter));
     let save = canvas.save_layer(&SaveLayerRec {
-        bounds: None,
+        bounds: Some(&bounds),
         paint: Some(&paint),
         flags: SaveLayerFlags::NONE,
     });
@@ -488,7 +504,7 @@ fn paint_icon_shadows(
         if blur <= 0.0 {
             let save = canvas.save();
             canvas.concat(&Matrix::translate(dx, dy));
-            with_color_matrix(canvas, matrix, draw);
+            with_color_matrix(canvas, matrix, dst, draw);
             canvas.restore_to_count(save);
             continue;
         }
@@ -499,7 +515,7 @@ fn paint_icon_shadows(
         blit_blurred(canvas, shape, blur, None, |offscreen, offset, _| {
             let save = offscreen.save();
             offscreen.concat(&Matrix::translate(dx - offset.0, dy - offset.1));
-            with_color_matrix(offscreen, matrix, draw);
+            with_color_matrix(offscreen, matrix, dst, draw);
             offscreen.restore_to_count(save);
         });
     }
@@ -521,7 +537,7 @@ fn with_icon_effects(
     }
     paint_icon_shadows(canvas, style, dst, cx, draw);
     match icon_color_matrix(style) {
-        Some(matrix) => with_color_matrix(canvas, matrix, draw),
+        Some(matrix) => with_color_matrix(canvas, matrix, dst, draw),
         None => draw(canvas),
     }
     canvas.restore_to_count(save);

@@ -24,15 +24,8 @@
 //!   controller resolves each child's rect through the real `&LayoutTree`
 //!   `EventCx::tree` hands `on_event`, via a `Rect::intersects` method this
 //!   task adds, mirroring `ListBoxC::row_at`'s use of `local_rect`.
-//! * `columns_for` has no real width to work from at `set_prop` time (props
-//!   are not layout-aware in this crate), so the `Container::Grid` this
-//!   controller keeps on the node uses `max_per_line` as its fixed column
-//!   count -- taffy auto-flows any additional children into implicit rows,
-//!   so nothing is dropped, but the grid does not *itself* shrink to
-//!   `min_per_line` at narrow widths the way a live GTK flowbox would;
-//!   `columns_for` stays exactly the pure, directly-testable arithmetic the
-//!   part plan specifies (and is what a resize-aware measure pass would
-//!   call once one exists), just not yet plumbed into the live layout.
+//! * How many children are on a line is known only to the layout
+//!   ([`Container::Flow`]), which breaks the lines anew for each width.
 //! * A GTK flowbox press does not have to land on empty space to seed a
 //!   rubberband: a real drag can start *on* a child (dragging it into a
 //!   band that also covers its neighbours), and whether the gesture ends up
@@ -47,12 +40,6 @@
 //!   child selects it" (release with no drag) -- while also handling GTK's
 //!   own drag-that-started-on-a-child case, which the plan's simpler
 //!   press-time branch could not.
-//! * Double-click-to-activate (the plan's "or a double press") needs a
-//!   clock this controller does not keep (`HeaderBarC`'s `last_press:
-//!   Option<Duration>` pattern would need `EventCx` to carry `now`, which it
-//!   does not for this controller); only the `activate_on_single_click`
-//!   half is wired. No task test exercises double-click, so this is called
-//!   out here rather than guessed at.
 //! * `build`'s bare-controller accommodation (see `ListBoxC`'s own doc
 //!   comment for why one exists at all: `build_widget` never attaches real
 //!   application children) adds exactly one placeholder `flowboxchild` --
@@ -67,10 +54,10 @@ use crate::layout::{Container, LayoutTree, Rect};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
-    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_f64,
-    prop_i64, prop_u16, set_container,
+    Clicks, Kept, Universal, beside, focused_child, is_in_sight, local_rect, place_of,
+    pressed_inside, prop_bool, prop_f64, prop_i64, prop_u16, set_container, show_cursor,
+    show_wanted,
 };
-use crate::window::focus::FocusCause;
 
 /// `GtkFlowBox`.
 pub struct FlowBoxC {
@@ -96,8 +83,6 @@ pub struct FlowBoxC {
     row_spacing: f32,
     /// `GtkFlowBox:column-spacing`.
     column_spacing: f32,
-    /// `GtkFlowBox:homogeneous`.
-    homogeneous: bool,
     /// `GtkFlowBox:activate-on-single-click`.
     activate_single: bool,
     /// `GtkFlowBox:enable-rubberband`; a `false` here still tracks the press
@@ -108,33 +93,17 @@ pub struct FlowBoxC {
     press_origin: Option<(f32, f32)>,
     /// The child, if any, the press landed on -- the click-select fallback
     /// `PointerUp` uses when no rubberband was ever created.
-    press_hit: Option<usize>,
+    press_hit: Option<(usize, Node)>,
+    /// To know a double click.
+    clicks: Clicks,
+    /// The child [`PropName::Selected`] asks for, or that there be none, until the children are
+    /// there: they come after the properties.
+    wanted: Option<Option<usize>>,
+    kept: Kept,
     universal: Universal,
 }
 
 impl FlowBoxC {
-    /// Children per line, clamped to `[min, max]` and never zero.
-    #[must_use]
-    pub fn columns_for(&self, width: f32, child: f32) -> u32 {
-        let fit = if child > 0.0 && width.is_finite() && child.is_finite() {
-            (width / child).floor().max(1.0) as u32
-        } else {
-            self.min_per_line
-        };
-        fit.clamp(
-            self.min_per_line.max(1),
-            self.max_per_line.max(self.min_per_line.max(1)),
-        )
-    }
-
-    /// Test hook: `columns_for` through a type-erased controller.
-    #[must_use]
-    pub fn columns_of<Msg: 'static>(c: &dyn Controller<Msg>, width: f32, child: f32) -> u32 {
-        let any: &dyn std::any::Any = c;
-        any.downcast_ref::<Self>()
-            .map_or(0, |me| me.columns_for(width, child))
-    }
-
     /// Test hook: whether a rubberband drag is in progress.
     #[must_use]
     pub fn rubberband_visible<Msg: 'static>(c: &dyn Controller<Msg>) -> bool {
@@ -180,10 +149,13 @@ impl FlowBoxC {
         }
     }
 
-    /// How many children a line has.
-    fn columns(&self) -> u16 {
-        let most = self.max_per_line.max(self.min_per_line.max(1));
-        most.clamp(1, 1024) as u16
+    /// Select the child that is asked for, if there is such a one, or none.
+    fn select_wanted(&mut self) {
+        let (cursor, wanted) = (&mut self.cursor, &mut self.wanted);
+        let all = &self.children;
+        if self.kept.choose(cursor, wanted, &mut self.selection, all) {
+            self.apply_selection();
+        }
     }
 
     /// The sensitive child above or below the cursor's, in the nearest line
@@ -194,30 +166,33 @@ impl FlowBoxC {
             .filter(|&at| local_rect(tree, &self.node, &self.children[at]).is_some())
             .collect();
         let nodes: Vec<Node> = shown.iter().map(|&at| self.children[at].clone()).collect();
-        let Some(from) = shown.iter().position(|at| Some(*at) == self.cursor) else {
+        // One that is gone was where the next one is now, or after the last.
+        let from = self.kept.from(self.cursor, &self.children, false);
+        let from = from.map(|at| at.min(self.children.len().saturating_sub(1)));
+        let Some(from) = shown.iter().position(|at| Some(*at) == from) else {
             return beside(&self.children, None, true);
         };
-        let columns = usize::from(self.columns());
+        // The first line has as many as any.
+        let top = |at: usize| local_rect(tree, &self.node, &nodes[at]).map(|r| r.y);
+        let columns = (1..nodes.len())
+            .find(|&at| top(at) > top(0))
+            .unwrap_or(nodes.len());
         let line: Vec<usize> = (from % columns..nodes.len()).step_by(columns).collect();
         let column: Vec<Node> = line.iter().map(|&at| nodes[at].clone()).collect();
         let at = beside(&column, Some(from / columns), down)?;
         Some(shown[line[at]])
     }
 
-    /// Re-derive the node's `Container::Grid` from `min_per_line`/
-    /// `max_per_line`/spacing/`homogeneous`. See the module doc for why the
-    /// column count here is fixed rather than resize-aware.
-    fn rewrite_grid(&self, node: &Node) {
-        let columns = self.columns();
+    /// Tell the layout how the lines are to be broken.
+    fn rewrite_lines(&self, node: &Node) {
+        let per_line = |count: u32| count.clamp(1, 1024) as u16;
         set_container(
             node,
-            Container::Grid {
-                columns,
-                rows: 1,
+            Container::Flow {
+                least: per_line(self.min_per_line),
+                most: per_line(self.max_per_line),
                 column_spacing: self.column_spacing,
                 row_spacing: self.row_spacing,
-                column_homogeneous: self.homogeneous,
-                row_homogeneous: self.homogeneous,
             },
         );
     }
@@ -267,14 +242,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
             max_per_line,
             row_spacing: prop_f64_default(props, PropName::RowSpacing, 0.0),
             column_spacing: prop_f64_default(props, PropName::ColumnSpacing, 0.0),
-            homogeneous: props.bool(PropName::Homogeneous, false),
             activate_single: props.bool(PropName::ActivateOnSingleClick, false),
             rubberband_enabled: props.bool(PropName::EnableRubberband, false),
             press_origin: None,
             press_hit: None,
+            clicks: Clicks::default(),
+            wanted: props.get(PropName::Selected).map(place_of),
+            kept: Kept::new(props.get(PropName::Selected).map(place_of)),
             universal: Universal::new(node, Kind::FlowBox),
         };
-        me.rewrite_grid(node);
+        me.rewrite_lines(node);
         me
     }
 
@@ -291,7 +268,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
             }
             PropName::RowSpacing => self.row_spacing = prop_f64(value, 0.0).max(0.0) as f32,
             PropName::ColumnSpacing => self.column_spacing = prop_f64(value, 0.0).max(0.0) as f32,
-            PropName::Homogeneous => self.homogeneous = prop_bool(value, false),
+            // They are all as wide as the widest.
+            PropName::Homogeneous => {}
+            PropName::Selected => {
+                self.wanted = Some(place_of(value));
+                self.kept.ask(place_of(value));
+                show_wanted(self.wanted, &node.children());
+            }
             PropName::ActivateOnSingleClick => self.activate_single = prop_bool(value, false),
             PropName::EnableRubberband => self.rubberband_enabled = prop_bool(value, false),
             PropName::SelectionMode => {
@@ -304,7 +287,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 return;
             }
         }
-        self.rewrite_grid(node);
+        self.rewrite_lines(node);
         // The child list is the node's children; a reconcile may have
         // changed it, and re-reading is cheaper than tracking every
         // insertion (`ListBoxC::set_prop`'s own reasoning).
@@ -312,19 +295,38 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
         self.selection.retain_below(self.children.len());
     }
 
+    /// Reserves nothing. The reconciler has just attached the children.
+    fn reserved_total(&self, view_count: usize) -> usize {
+        let children = self.node.children();
+        show_wanted(self.wanted, &children[..view_count.min(children.len())]);
+        view_count
+    }
+
     fn is_dragging(&self) -> bool {
         self.rubberband_enabled && self.press_origin.is_some()
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        use crate::window::keyboard::Mods;
-        use xkbcommon::xkb::keysyms;
-
         if self.rubberband.is_none() {
             // The children come and go without a word to this controller.
             self.children = self.node.children();
             self.selection.retain_below(self.children.len());
+            self.kept
+                .check(&mut self.cursor, &mut self.wanted, &self.children);
+            self.select_wanted();
         }
+        let out = self.answer(ev, cx);
+        self.kept.keep(self.cursor, &self.children);
+        out
+    }
+}
+
+impl FlowBoxC {
+    /// What an event does, with the children and the cursor as they are now.
+    fn answer<Msg: Clone + 'static>(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        use crate::window::keyboard::Mods;
+        use xkbcommon::xkb::keysyms;
+
         let mut out = Vec::new();
         let mut changed = false;
         match ev {
@@ -337,7 +339,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 self.press_origin = Some(*local);
                 self.press_hit = self
                     .child_at(cx.tree, *local)
-                    .filter(|&at| !pressed_inside(cx.tree, cx.node, &self.children[at], *local));
+                    .filter(|&at| !pressed_inside(cx.tree, cx.node, &self.children[at], *local))
+                    .map(|at| (at, self.children[at].clone()));
                 cx.handled = true;
             }
             Event::PointerMotion { local } if self.rubberband_enabled => {
@@ -365,12 +368,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 if let Some((band, rb)) = self.rubberband.take() {
                     changed = self.select_band(cx.tree, band);
                     rb.detach();
-                } else if let Some(index) = self.press_hit
+                } else if let Some((index, pressed)) = self.press_hit.take()
                     && self.child_at(cx.tree, *local) == Some(index)
+                    && self.children[index].ptr_eq(&pressed)
                 {
                     self.cursor = Some(index);
                     changed = self.selection.select(index);
-                    if self.activate_single
+                    let is_double = self.clicks.is_double(index, cx.clock.now());
+                    if (self.activate_single || is_double)
                         && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, index)
                     {
                         out.push(msg);
@@ -380,29 +385,65 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 self.press_hit = None;
                 cx.handled = true;
             }
+            Event::FocusIn { cause } => {
+                if let Some(came) = focused_child(&self.children, cx.focus) {
+                    let cursor = &mut self.cursor;
+                    self.kept.focus_came(cursor, came, *cause, &self.selection);
+                }
+            }
             Event::Key(key) if key.pressed => {
                 let count = self.children.len();
                 let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
-                // The keyboard is at the child that has the focus. On something
-                // inside it, Return and Space are for that.
+                let press = matches!(
+                    sym,
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                );
+                // On something inside a child, Return and Space are for that.
                 let focused = focused_child(&self.children, cx.focus);
                 if let Some((index, own)) = focused {
-                    self.cursor = Some(index);
-                    let press = matches!(
-                        sym,
-                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
-                    );
                     if press && !own {
                         return out;
                     }
+                    if !own || self.cursor.is_none() {
+                        self.cursor = Some(index);
+                    }
+                }
+                if press
+                    && self.mode != SelectionMode::Multiple
+                    && !self
+                        .kept
+                        .opens(self.cursor, focused, &self.selection, self.wanted)
+                {
+                    return out;
+                }
+                // Or it is on the list itself, as an app puts it there.
+                let is_own = cx.focus.focus().is_some_and(|it| it.ptr_eq(cx.node));
+                // Scrolled away from since, it is not opened unseen: it comes into view first.
+                if press
+                    && (focused.is_some() || is_own)
+                    && let Some(child) = self.cursor.and_then(|at| self.children.get(at))
+                    && !is_in_sight(cx.tree, child)
+                {
+                    show_cursor(cx, child);
+                    cx.handled = true;
+                    return out;
+                }
+                // One that is held down does it once.
+                if key.repeat && press {
+                    cx.handled = true;
+                    return out;
                 }
                 match sym {
                     keysyms::KEY_Right | keysyms::KEY_Down => {
                         self.cursor = if sym == keysyms::KEY_Down {
                             self.in_next_line(cx.tree, true)
                         } else {
-                            beside(&self.children, self.cursor, true)
+                            beside(
+                                &self.children,
+                                self.kept.from(self.cursor, &self.children, true),
+                                true,
+                            )
                         };
                         if self.mode != SelectionMode::Multiple
                             && let Some(cursor) = self.cursor
@@ -415,7 +456,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                         self.cursor = if sym == keysyms::KEY_Up {
                             self.in_next_line(cx.tree, false)
                         } else {
-                            beside(&self.children, self.cursor, false)
+                            beside(
+                                &self.children,
+                                self.kept.from(self.cursor, &self.children, false),
+                                false,
+                            )
                         };
                         if self.mode != SelectionMode::Multiple
                             && let Some(cursor) = self.cursor
@@ -464,16 +509,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                     }
                     _ => {}
                 }
-                if let Some((from, _)) = focused
-                    && let Some(at) = self.cursor.filter(|at| *at != from)
-                    && let Some(child) = self.children.get(at).filter(|child| can_focus(child))
+                if (focused.is_some() || is_own)
+                    && cx.handled
+                    && let Some(child) = self.cursor.and_then(|at| self.children.get(at))
                 {
-                    cx.focus.set_focus(Some(child), FocusCause::Keyboard);
+                    show_cursor(cx, child);
                 }
             }
             _ => {}
         }
         if changed {
+            if matches!(ev, Event::Key(_)) {
+                self.kept.pick();
+            }
             self.apply_selection();
             if let Some(index) = self.selection.first()
                 && let Some(msg) = cx.handlers.fire_index(EventKind::Selected, index)
@@ -495,7 +543,7 @@ fn prop_f64_default(props: &Props, name: PropName, default: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use crate::css::node::Node;
-    use crate::view::{Event, Kind, Prop, PropName, Props};
+    use crate::view::{Event, EventKind, Handler, Kind, Prop, PropName, Props};
     use crate::widgets::flow_box::FlowBoxC;
     use crate::widgets::types::SelectionMode;
     use crate::widgets::{Headless, build_controller, build_widget, matches_fixture};
@@ -522,21 +570,6 @@ mod tests {
             "flowbox\n├── flowboxchild\n│   ╰── <child>\n┊\n╰── [rubberband]\n",
         )
         .expect("flow_box fixture");
-    }
-
-    #[test]
-    fn the_column_count_stays_between_min_and_max_children_per_line() {
-        // Mutation check: ignoring max lets a wide window put every child on
-        // one line, which is the bug that makes an icon grid a single row.
-        let built = build_widget::<()>(Kind::FlowBox, &props());
-        let c = built.controller;
-        assert_eq!(FlowBoxC::columns_of(c.as_ref(), 1000.0, 100.0), 4);
-        assert_eq!(FlowBoxC::columns_of(c.as_ref(), 100.0, 100.0), 2);
-        assert_eq!(
-            FlowBoxC::columns_of(c.as_ref(), 0.0, 0.0),
-            2,
-            "a zero width still gives the minimum"
-        );
     }
 
     /// Build a `Kind::FlowBox` over `count` real `flowboxchild` children, the
@@ -620,5 +653,258 @@ mod tests {
         );
         assert!(!FlowBoxC::rubberband_visible(c.as_ref()));
         assert!(FlowBoxC::selected_children(c.as_ref()).len() >= 2);
+    }
+
+    /// Return is for the child that the user has gone to, and for no other that is in its place
+    /// later. What the view selects counts for whatever is there.
+    // Mutation checks: keep the number alone; drop it with the selection; leave out `asked`.
+    #[test]
+    fn the_cursor_is_at_a_child_and_not_at_a_place() {
+        let node = Node::with_classes(Kind::FlowBox.css_name(), Kind::FlowBox.base_classes());
+        let fill = || {
+            while let Some(child) = node.child(0) {
+                child.detach();
+            }
+            for _ in 0..4 {
+                node.append_child(&Node::new("flowboxchild"));
+            }
+        };
+        fill();
+        let mut hx = Headless::new();
+        let mut props = Props::default();
+        props.set(PropName::Selected, Prop::Int(2));
+        let mut c = build_controller::<usize>(Kind::FlowBox, &node, &props, &mut hx.cx());
+        let mut press = |c: &mut Box<dyn crate::view::Controller<usize>>, name: &str| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                let tell = |plus| Handler::Index(std::rc::Rc::new(move |at| at + plus));
+                h.set(EventKind::Activate, tell(100));
+                h.set(EventKind::Selected, tell(0));
+            });
+            c.on_event(&Event::Key(Headless::key(name)), &mut cx)
+        };
+        assert_eq!(press(&mut c, "Return"), vec![102]);
+        // Others, for which the view says nothing new.
+        fill();
+        assert_eq!(press(&mut c, "Return"), vec![102]);
+        let say = |c: &mut Box<dyn crate::view::Controller<usize>>, at| {
+            let mut hx = Headless::new();
+            c.set_prop(&node, PropName::Selected, &Prop::Int(at), &mut hx.cx());
+        };
+        // Only the selection goes: nothing is opened that is not highlighted, and an arrow goes on.
+        say(&mut c, -1);
+        assert!(press(&mut c, "Return").is_empty());
+        assert_eq!(press(&mut c, "Right"), vec![3]);
+        assert_eq!(press(&mut c, "Return"), vec![103]);
+        // Others, with none selected.
+        say(&mut c, -1);
+        fill();
+        assert!(press(&mut c, "Return").is_empty());
+        assert!(press(&mut c, "space").is_empty());
+        assert_eq!(press(&mut c, "Down"), vec![0]);
+        assert_eq!(press(&mut c, "Return"), vec![100]);
+    }
+
+    /// A key that is held down opens once, and no window or default button hears of the rest of it.
+    /// With an arrow one goes on.
+    // Mutation checks: activate with each repeat; leave the repeats to who is around.
+    #[test]
+    fn a_held_key_activates_once() {
+        let node = Node::with_classes(Kind::FlowBox.css_name(), Kind::FlowBox.base_classes());
+        for _ in 0..3 {
+            node.append_child(&Node::new("flowboxchild"));
+        }
+        let mut hx = Headless::new();
+        let mut c =
+            build_controller::<usize>(Kind::FlowBox, &node, &Props::default(), &mut hx.cx());
+        let mut press = |name: &str, repeat| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                h.set(
+                    EventKind::Activate,
+                    Handler::Index(std::rc::Rc::new(|at| at)),
+                );
+            });
+            let mut key = Headless::key(name);
+            key.repeat = repeat;
+            let told = c.on_event(&Event::Key(key), &mut cx);
+            (told, cx.handled)
+        };
+        press("Right", false);
+        press("Right", true);
+        for name in ["Return", "KP_Enter", "space"] {
+            assert_eq!(press(name, false), (vec![1], true), "{name}");
+            assert_eq!(press(name, true), (vec![], true), "{name}");
+        }
+    }
+
+    /// Whatever has put the focus on the list itself, an arrow takes it to the item: that is what
+    /// scrolls to it. Also if the keyboard is there already.
+    // Mutation checks: have it go from an item only; only if the keyboard moves.
+    #[test]
+    fn the_focus_goes_along_from_the_list_itself() {
+        use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
+        let node = Node::with_classes(Kind::FlowBox.css_name(), Kind::FlowBox.base_classes());
+        let items: Vec<Node> = (0..4)
+            .map(|_| Node::with_classes("flowboxchild", &[FOCUSABLE_CLASS]))
+            .collect();
+        for item in &items {
+            node.append_child(item);
+        }
+        let mut hx = Headless::new();
+        let mut props = Props::default();
+        props.set(PropName::Selected, Prop::Int(3));
+        let mut c = build_controller::<usize>(Kind::FlowBox, &node, &props, &mut hx.cx());
+        for (key, at) in [("End", 3), ("Home", 0), ("Right", 1), ("End", 3)] {
+            if key == "Right" && Kind::FlowBox == Kind::ListBox {
+                continue;
+            }
+            let mut cx = hx.event_cx(&node);
+            cx.focus.set_focus(Some(&node), FocusCause::Programmatic);
+            c.on_event(&Event::Key(Headless::key(key)), &mut cx);
+            let focus = cx.focus.focus().expect("the focus");
+            assert!(focus.ptr_eq(&items[at]), "{key}");
+        }
+    }
+
+    /// Return and the arrows go by what was highlighted last, by the user or by the app, wherever
+    /// the focus still is, and the focus goes there. With nothing highlighted Return is for nothing,
+    /// until the user goes to an item. The same item in another place is no news.
+    // Mutation checks: go by the focus; have what the app names wait; open the last one after the
+    // app has named none; let Tab not count; have a move of the items count.
+    #[test]
+    fn return_is_for_what_is_highlighted() {
+        use crate::window::focus::{FOCUSABLE_CLASS, FocusCause, FocusRing};
+        let node = Node::with_classes(Kind::FlowBox.css_name(), Kind::FlowBox.base_classes());
+        let items: Vec<Node> = (0..5)
+            .map(|_| Node::with_classes("flowboxchild", &[FOCUSABLE_CLASS]))
+            .collect();
+        for item in &items {
+            node.append_child(item);
+        }
+        let mut hx = Headless::new();
+        let mut props = Props::default();
+        props.set(PropName::Selected, Prop::Int(0));
+        let mut c = build_controller::<usize>(Kind::FlowBox, &node, &props, &mut hx.cx());
+        let mut ring = <FocusRing as Default>::default();
+        ring.set_focus(Some(&items[0]), FocusCause::Programmatic);
+        type List = Box<dyn crate::view::Controller<usize>>;
+        let mut send = |c: &mut List, ring: &mut FocusRing, event: Event| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                let tell = |plus| Handler::Index(std::rc::Rc::new(move |at| at + plus));
+                h.set(EventKind::Activate, tell(100));
+                h.set(EventKind::Selected, tell(0));
+            });
+            cx.focus
+                .set_focus(ring.focus().as_ref(), FocusCause::Programmatic);
+            let told = c.on_event(&event, &mut cx);
+            ring.set_focus(cx.focus.focus().as_ref(), FocusCause::Programmatic);
+            told
+        };
+        let key = |name: &str| Event::Key(Headless::key(name));
+        let say = |c: &mut List, at: i64| {
+            let mut hx = Headless::new();
+            c.set_prop(&node, PropName::Selected, &Prop::Int(at), &mut hx.cx());
+        };
+        let is_at = |ring: &FocusRing, at: usize| {
+            let focus = ring.focus().expect("the focus");
+            assert!(focus.ptr_eq(&items[at]), "not at {at}");
+        };
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [100]);
+        say(&mut c, 2);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [102]);
+        is_at(&ring, 2);
+        // Something else comes between.
+        say(&mut c, 0);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        assert_eq!(send(&mut c, &mut ring, key("Right")), [1]);
+        is_at(&ring, 1);
+
+        // The focus is put elsewhere, and not by the user.
+        say(&mut c, 1);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        ring.set_focus(Some(&items[3]), FocusCause::Programmatic);
+        let cause = FocusCause::Programmatic;
+        send(&mut c, &mut ring, Event::FocusIn { cause });
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [101]);
+        is_at(&ring, 1);
+
+        say(&mut c, -1);
+        for name in ["Return", "KP_Enter", "space"] {
+            assert_eq!(send(&mut c, &mut ring, key(name)), [0; 0], "{name}");
+        }
+        assert_eq!(send(&mut c, &mut ring, key("Right")), [2]);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [102]);
+
+        // The focus alone is no more than that, also after Tab.
+        say(&mut c, -1);
+        for cause in [FocusCause::Programmatic, FocusCause::Pointer] {
+            for (at, cause) in [(4, FocusCause::Keyboard), (3, cause)] {
+                ring.set_focus(Some(&items[at]), cause);
+                send(&mut c, &mut ring, Event::FocusIn { cause });
+            }
+            assert_eq!(send(&mut c, &mut ring, key("Return")), [0; 0], "{cause:?}");
+        }
+
+        // With Tab to another one than is selected, and others come and go: of 1 2 3 4 0, at 4.
+        say(&mut c, 2);
+        ring.set_focus(Some(&items[4]), FocusCause::Keyboard);
+        let cause = FocusCause::Keyboard;
+        send(&mut c, &mut ring, Event::FocusIn { cause });
+        items[0].detach();
+        node.append_child(&items[0]);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [3, 103]);
+        items[0].detach();
+        node.insert_child(0, &items[0]);
+
+        // With Tab to one that is not selected, which then moves to the front and back.
+        say(&mut c, 2);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        say(&mut c, -1);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        ring.set_focus(Some(&items[4]), FocusCause::Keyboard);
+        let cause = FocusCause::Keyboard;
+        send(&mut c, &mut ring, Event::FocusIn { cause });
+        items[4].detach();
+        node.insert_child(0, &items[4]);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [0, 100]);
+        items[4].detach();
+        node.append_child(&items[4]);
+
+        // It moves to the front, as when the order is another one.
+        say(&mut c, 4);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        items[4].detach();
+        node.insert_child(0, &items[4]);
+        say(&mut c, 0);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [100]);
+        is_at(&ring, 4);
+        assert_eq!(send(&mut c, &mut ring, key("Right")), [1]);
+        is_at(&ring, 0);
+        // And is gone, with nothing in its stead.
+        items[0].detach();
+        ring.set_focus(Some(&node), FocusCause::Programmatic);
+        say(&mut c, -1);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [0; 0]);
+
+        // An arrow goes on from where it was: of 4 1 2 3, at 2.
+        for (name, to) in [("Right", 2), ("Left", 1)] {
+            say(&mut c, 2);
+            send(&mut c, &mut ring, Event::PointerLeave);
+            items[2].detach();
+            say(&mut c, -1);
+            assert_eq!(send(&mut c, &mut ring, key(name)), [to], "{name}");
+            node.insert_child(2, &items[2]);
+            send(&mut c, &mut ring, Event::PointerLeave);
+        }
+    }
+
+    /// A child is known by its key among the others, so what is at it goes along when it moves.
+    // Mutation check: leave the key inside.
+    #[test]
+    fn the_wrapper_has_the_key_of_its_child() {
+        use crate::view::builders::{flow_box, label};
+        let flow = flow_box::<()>([label("a").key("a"), label("b")]);
+        let has_key = |of: &crate::view::View<()>| of.key.is_some();
+        assert!(has_key(&flow.children[0]) && !has_key(&flow.children[0].children[0]));
+        assert!(!has_key(&flow.children[1]));
     }
 }

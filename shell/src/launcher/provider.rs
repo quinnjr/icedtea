@@ -396,14 +396,7 @@ fn confined_to_home(dir: &Path, home: &Path) -> Option<PathBuf> {
     (canonical.is_dir() && canonical.starts_with(home)).then_some(canonical)
 }
 
-/// The start of the file at `path`, as anybody may have written it.
-pub(super) fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_file(path)?.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// The end of it.
+/// The end of the file at `path`, as anybody may have written it.
 fn read_end(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut file = open_file(path)?;
     let start = file.metadata()?.len().saturating_sub(limit);
@@ -712,36 +705,39 @@ mod tests {
         );
     }
 
-    /// Settings is installed by the VM's provisioning as the other programs are,
+    /// Settings and Files are installed by the VM's provisioning as the other programs are,
     /// with the desktop file and the icon that the Start menu shows it by.
     ///
     /// Mutation check: leave it out of `provision-build.sh`, or rename the icon.
     #[test]
-    fn provisioning_installs_settings_whole() {
+    fn provisioning_installs_our_programs_whole() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let read = |path: &str| std::fs::read_to_string(root.join(path)).expect(path);
-        let desktop = read("settings/data/org.icedtea.Settings.desktop");
-        let value = |key: &str| {
-            let line = desktop.lines().find_map(|line| line.strip_prefix(key));
-            line.expect(key).to_string()
-        };
-        let icon = format!(
-            "settings/data/icons/hicolor/scalable/apps/{}.svg",
-            value("Icon=")
-        );
-        assert!(root.join(&icon).is_file(), "{icon}");
         let script = read("vagrant/provision-build.sh");
         let links = script.lines().find(|line| line.starts_with("for bin in "));
         let links = links.expect("the links");
-        assert!(links.contains(&value("Exec=")));
         // The notices of the session say to run it.
         assert!(links.contains(" registry;"), "{links}");
-        for path in [
-            "settings/data/icons/hicolor",
-            "settings/data/org.icedtea.Settings.desktop",
-            "/usr/local/share/applications/org.icedtea.Settings.desktop",
+        for (of, id) in [
+            ("settings", SETTINGS_APP_ID),
+            ("files", icedtea_contract::FILES_APP_ID),
         ] {
-            assert!(script.contains(path), "{path}");
+            let entry = format!("{of}/data/{id}.desktop");
+            let desktop = read(&entry);
+            let value = |key: &str| {
+                let line = desktop.lines().find_map(|line| line.strip_prefix(key));
+                line.expect(key).to_string()
+            };
+            let icons = format!("{of}/data/icons/hicolor");
+            let icon = format!("{icons}/scalable/apps/{}.svg", value("Icon="));
+            assert!(root.join(&icon).is_file(), "{icon}");
+            let command = value("Exec=");
+            let program = command.split(' ').next().expect("a program");
+            assert!(links.contains(&format!(" {program} ")), "{program}");
+            let installed = format!("/usr/local/share/applications/{id}.desktop");
+            for path in [icons, entry, installed] {
+                assert!(script.contains(&path), "{path}");
+            }
         }
     }
 

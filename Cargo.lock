@@ -1552,6 +1552,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "icedtea-files"
+version = "0.1.0"
+dependencies = [
+ "icedtea-bus",
+ "icedtea-contract",
+ "icedtea-desktop-entry",
+ "icedtea-harness",
+ "icedtea-registry",
+ "icedtea-registry-schema",
+ "icedtea-ui",
+ "jiff",
+ "rustix 1.1.7",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "xkbcommon 0.9.0",
+ "zbus 6.9.0",
+]
+
+[[package]]
 name = "icedtea-harness"
 version = "0.1.0"
 dependencies = [
@@ -1742,6 +1762,7 @@ dependencies = [
  "icedtea-clipboard",
  "icedtea-compositor",
  "icedtea-contract",
+ "icedtea-desktop-entry",
  "icedtea-harness",
  "icedtea-icons",
  "icedtea-notifications",

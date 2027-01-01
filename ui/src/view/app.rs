@@ -804,8 +804,8 @@ struct Runtime<Msg> {
     /// cancelled, until released: that release is not the end of a click;
     /// see [`dismiss_popup_on_press`].
     spent_clicks: Vec<u32>,
-    /// The key that ended a drag, until released: held on, it repeats, and does nothing else;
-    /// see [`ends_drag`].
+    /// The key that ended a drag or closed a popup, until released: held on, it repeats, and does
+    /// nothing else; see [`ends_drag`] and [`dismiss_popup_on_escape`].
     spent_key: Option<u32>,
     /// The last pointer position on the surface that is pressed, or else on the one it is on, so
     /// that a button event (which carries none) can be aimed and localised.
@@ -1225,7 +1225,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     /// [`App::with_autofocus_first`], landing on the focusable node named
     /// `id` rather than the first one: for a surface whose main widget is
     /// not first in reading order (the launcher's search box, after its
-    /// rail). While no such node is laid out, the first one takes it.
+    /// rail). While no such node is laid out, the first one takes it. A list,
+    /// which Tab goes into and not to, can be named as well, and has it from
+    /// the start.
     #[must_use]
     pub fn with_autofocus_id(mut self, id: &str) -> Self {
         self.autofocus_first = true;
@@ -1620,22 +1622,25 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     // Escape on the popup surface dismisses it client-side
                     // (`Binding::Dismiss`); the popup's own tree may hold no
                     // focused node, so this cannot wait for a route.
-                    if let Some(key) = dismiss_popup_on_escape(&mut rt, &ev)
-                        .or_else(|| dismiss_popup_on_press(&mut rt, &ev))
+                    let escaped = dismiss_popup_on_escape(&mut rt, &ev);
+                    if let Some(key) = escaped.or_else(|| dismiss_popup_on_press(&mut rt, &ev))
                         && let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(key))
                     {
                         rt.queue.push_back(msg);
                     }
-                    let produced = route(
-                        &mut rt,
-                        &ev,
-                        &sheet,
-                        &mut fonts,
-                        &mut icons,
-                        &mut clipboard,
-                        &dyn_clock,
-                    );
-                    rt.queue.extend(produced);
+                    // That was all there was for it to do.
+                    if escaped.is_none() {
+                        let produced = route(
+                            &mut rt,
+                            &ev,
+                            &sheet,
+                            &mut fonts,
+                            &mut icons,
+                            &mut clipboard,
+                            &dyn_clock,
+                        );
+                        rt.queue.extend(produced);
+                    }
                 }
                 ScriptStep::Advance(delta) => {
                     let before = clock.now();
@@ -2024,7 +2029,7 @@ fn ends_drag<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) ->
         && held::is_dragging(rt)
 }
 
-/// Whether `key` is still the press that ended a drag: its repeats and its release.
+/// Whether `key` is still the press that ended a drag, or closed a popup: its repeats and its release.
 fn is_spent<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
     rt.spent_key == Some(key.keycode) && (key.repeat || !key.pressed)
 }
@@ -2065,7 +2070,9 @@ fn dismiss_popup_on_escape<Msg: Clone + 'static>(
         return None;
     }
     close_popup(rt, popup);
-    // It has not heard of the key.
+    // The window does not hear of it, or of its repeats: there it would do something else as well.
+    rt.spent_key = Some(key.keycode);
+    // Nor has the ring heard of the key.
     rt.focus.note_closed(true);
     Some(popup)
 }
@@ -2131,13 +2138,17 @@ fn sync_focus<Msg: Clone + 'static>(
     clock: &Rc<dyn Clock>,
 ) -> Vec<Msg> {
     let current = rt.focus.focus();
+    let is_told_again = rt.focus.take_told_again();
     let same = match (rt.focused.as_ref(), current.as_ref()) {
         (Some(old), Some(new)) => old.ptr_eq(new),
         (None, None) => true,
         _ => false,
     };
-    if same {
+    if same && !is_told_again {
         return Vec::new();
+    }
+    if same {
+        rt.focused = None;
     }
     note_window_focus(rt);
     let in_window = |node: &Node| rt.window_root.is_ancestor_of(node);
@@ -2251,8 +2262,12 @@ fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
         .as_deref()
         .and_then(|id| {
             rt.root.descendants().find(|node| {
+                // What Tab does not go to is only here to have it, and has it before the first
+                // layout too: else a list that takes the place of another would not.
+                let is_ready = !crate::widgets::can_focus(node)
+                    || crate::window::focus::is_focusable(node, &rt.layout);
                 node.id().is_some_and(|got| got.as_str() == id)
-                    && crate::window::focus::is_focusable(node, &rt.layout)
+                    && is_ready
                     && !is_insensitive(node)
                     && !is_hidden(&rt.layout, node)
             })
@@ -3126,8 +3141,7 @@ fn route_surface<Msg: Clone + 'static>(
                 if let Some(next) = &next {
                     // It comes back to the one with the focus from where the app told.
                     if is_told && rt.focused.as_ref().is_some_and(|had| had.ptr_eq(next)) {
-                        rt.focused = None;
-                        rt.focus.note_moved_within();
+                        rt.focus.tell_again();
                     }
                     rt.focus.set_focus(Some(next), FocusCause::Keyboard);
                 }
@@ -3882,22 +3896,22 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 // may hold no focused node, so this cannot wait for a route:
                 // close the Wl surface and tell the model through the same
                 // popup hook a compositor `PopupDone` uses.
-                if let Some(key) = dismiss_popup_on_escape(&mut rt, event)
-                    .or_else(|| dismiss_popup_on_press(&mut rt, event))
-                {
+                let escaped = dismiss_popup_on_escape(&mut rt, event);
+                if let Some(key) = escaped.or_else(|| dismiss_popup_on_press(&mut rt, event)) {
                     window.close_popup(key);
                     if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(key)) {
                         rt.queue.push_back(msg);
                     }
                 }
                 let was_dragging = held::is_dragging(&rt);
-                let produced = {
+                // What closed a popup had nothing else to do.
+                if escaped.is_none() {
                     let clipboard = window.clipboard();
-                    route(
+                    let produced = route(
                         &mut rt, event, &sheet, &mut fonts, &mut icons, clipboard, &clock,
-                    )
-                };
-                rt.queue.extend(produced);
+                    );
+                    rt.queue.extend(produced);
+                }
                 // A key or a click the app has something to do for decides what
                 // the next one means: which widget has the focus, what Enter
                 // does. So does the beginning of a drag: what takes a drop.
@@ -5219,6 +5233,76 @@ mod tests {
         assert_eq!(focused("absent"), ["first"]);
     }
 
+    /// A list that is named has the focus from the start, and so has the one that takes its place,
+    /// which nobody has laid out yet. The first button would be pressed by the next Return.
+    // Mutation check: have only what Tab goes to, or what is laid out, in `autofocus_target`.
+    #[test]
+    fn a_list_that_is_named_keeps_the_focus() {
+        use crate::layout::Align;
+        use crate::view::builders::{box_, button, label, list_box, list_box_row};
+        use crate::widgets::Orientation;
+        let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+        let sink = Rc::clone(&log);
+        App::new(
+            false,
+            move |is_other: &mut bool, msg: &'static str| {
+                sink.borrow_mut().push(msg);
+                *is_other |= msg == "swap";
+                Cmd::None
+            },
+            |is_other: &bool| {
+                let (key, says) = match is_other {
+                    false => ("one", "at one"),
+                    true => ("other", "at other"),
+                };
+                box_(
+                    Orientation::Vertical,
+                    [
+                        button("a").id("first").on_focus_in("at first"),
+                        list_box([list_box_row(label("x"))])
+                            .id("list")
+                            .key(key)
+                            .on_focus_in(says),
+                    ],
+                )
+                .halign(Align::Fill)
+                .on_key(|key| key.pressed.then_some("swap"))
+            },
+        )
+        .with_autofocus_id("list")
+        .with_fonts(crate::text::FontDatabase::probe_only())
+        .with_icons(crate::icons::IconTheme::with_name_and_roots(
+            "hicolor",
+            vec![],
+        ))
+        .run_offscreen(
+            (200, 120),
+            Rc::new(crate::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::keyboard_enter(1)),
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::Key(
+                    crate::window::keyboard::KeyEvent {
+                        keycode: 0,
+                        keysym: xkbcommon::xkb::Keysym::F5,
+                        base: xkbcommon::xkb::Keysym::F5,
+                        utf8: None,
+                        mods: crate::window::keyboard::Mods::empty(),
+                        consumed: crate::window::keyboard::Mods::empty(),
+                        pressed: true,
+                        repeat: false,
+                        serial: 0,
+                        time_ms: 0,
+                    },
+                )),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("the offscreen loop runs");
+        assert_eq!(*log.borrow(), ["at one", "swap", "at other"]);
+    }
+
     /// A button that has nothing more to do once it was pressed is off, and Tab goes on from there.
     // Mutation check: have `navigate` start over from what is disabled.
     #[test]
@@ -6301,10 +6385,16 @@ mod tests {
         };
         let escape = InputEvent::Key(key.clone());
         assert_eq!(dismiss_popup_on_escape(&mut rt, &escape), Some(PopupKey(1)));
+        // Held on, it does not go on to the window.
+        let again = crate::window::keyboard::KeyEvent {
+            repeat: true,
+            ..key.clone()
+        };
+        assert!(is_spent(&rt, &again));
         assert!(!rt.focus.focus_visible(), "no surface has the keyboard");
         rt.focus.set_away(false);
         assert!(rt.focus.focus_visible());
-        // The window hears of the key too, and of its release.
+        // Also if the window hears of the key, and of its release.
         for pressed in [true, false] {
             rt.focus.note_key(&crate::window::keyboard::KeyEvent {
                 pressed,

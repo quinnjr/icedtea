@@ -1,183 +1,27 @@
-//! The user's own folders (Documents, Music and so on), as `user-dirs.dirs` of xdg-user-dirs has
-//! them. This is the one reader of that file here: for the menu's rail and for the file search.
+//! The user's own folders (Documents, Music and so on), as `icedtea_desktop_entry::user_dirs` reads
+//! them, for the menu's rail and for the file search.
 //!
 //! All of it is read on threads of its own. Any of the folders may be on a disk that hangs, and
 //! the menu waits for none.
 
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+pub use icedtea_desktop_entry::user_dirs::{UserDir, UserDirs};
 use icedtea_ui::view::InboxSender;
 
-use super::provider::{
-    FilesProvider, ProviderKind, SearchProvider, SearchResult, home_dir, read_bounded,
-};
+use super::provider::{FilesProvider, ProviderKind, SearchProvider, SearchResult, home_dir};
 use super::{default_recent_path, file_score};
 use crate::launcher_view::LauncherMsg;
-
-/// The most that is read of `user-dirs.dirs`, which has a line for each folder.
-const MAX_BYTES: u64 = 64 * 1024;
 
 /// How long the folders have to say that they are there.
 const ANSWER: Duration = Duration::from_secs(1);
 
 /// How long a folder that was clicked has to say that it is not. This one is waited for.
 pub const CLICK_ANSWER: Duration = Duration::from_millis(150);
-
-/// A folder that the menu has a use for. The others of the file are left out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UserDir {
-    Desktop,
-    Documents,
-    Download,
-    Music,
-    Pictures,
-    Videos,
-}
-
-impl UserDir {
-    pub const ALL: [Self; 6] = [
-        Self::Desktop,
-        Self::Documents,
-        Self::Download,
-        Self::Music,
-        Self::Pictures,
-        Self::Videos,
-    ];
-
-    /// Its `XDG_…_DIR`.
-    fn key(self) -> &'static [u8] {
-        match self {
-            Self::Desktop => b"DESKTOP",
-            Self::Documents => b"DOCUMENTS",
-            Self::Download => b"DOWNLOAD",
-            Self::Music => b"MUSIC",
-            Self::Pictures => b"PICTURES",
-            Self::Videos => b"VIDEOS",
-        }
-    }
-
-    /// Its name where there is no `user-dirs.dirs`.
-    fn usual_name(self) -> &'static str {
-        match self {
-            Self::Desktop => "Desktop",
-            Self::Documents => "Documents",
-            Self::Download => "Downloads",
-            Self::Music => "Music",
-            Self::Pictures => "Pictures",
-            Self::Videos => "Videos",
-        }
-    }
-
-    /// What it is called in the ids of the menu.
-    #[must_use]
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Desktop => "desktop",
-            Self::Documents => "documents",
-            Self::Download => "downloads",
-            Self::Music => "music",
-            Self::Pictures => "pictures",
-            Self::Videos => "videos",
-        }
-    }
-
-    /// A theme that does not have it has `folder-symbolic`, which is drawn then.
-    #[must_use]
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::Desktop => "user-desktop-symbolic",
-            Self::Documents => "folder-documents-symbolic",
-            Self::Download => "folder-download-symbolic",
-            Self::Music => "folder-music-symbolic",
-            Self::Pictures => "folder-pictures-symbolic",
-            Self::Videos => "folder-videos-symbolic",
-        }
-    }
-}
-
-/// Where each folder is that is not switched off, whether it exists or not.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UserDirs(Vec<(UserDir, PathBuf)>);
-
-impl UserDirs {
-    /// Those of the `user-dirs.dirs` in `config`. Without one, those with the usual names.
-    #[must_use]
-    pub fn read(config: &Path, home: &Path) -> Self {
-        match read_bounded(&config.join("user-dirs.dirs"), MAX_BYTES) {
-            Ok(text) => Self::parse(&text, home),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self(
-                UserDir::ALL
-                    .map(|dir| (dir, home.join(dir.usual_name())))
-                    .into(),
-            ),
-            Err(err) => {
-                tracing::warn!(%err, "cannot read user-dirs.dirs; the menu has no folders");
-                Self::default()
-            }
-        }
-    }
-
-    /// The file is for a shell, but only this form of a line is allowed: `XDG_…_DIR="$HOME/…"`,
-    /// or an absolute path in the quotes, with `\` before what a shell would take for its own. Any
-    /// other line is passed over, and the last one of a folder counts, as with `xdg-user-dir`.
-    #[must_use]
-    pub fn parse(text: &[u8], home: &Path) -> Self {
-        let mut found = Vec::<(UserDir, PathBuf)>::new();
-        for line in text.split(|byte| *byte == b'\n') {
-            if let Some((dir, path)) = parse_line(line, home) {
-                found.retain(|(other, _)| *other != dir);
-                found.push((dir, path));
-            }
-        }
-        // Switched off.
-        found.retain(|(_, path)| !path.components().eq(home.components()));
-        found.sort_by_key(|(dir, _)| UserDir::ALL.iter().position(|other| other == dir));
-        Self(found)
-    }
-
-    #[must_use]
-    pub fn get(&self, dir: UserDir) -> Option<&Path> {
-        let found = self.0.iter().find(|(other, _)| *other == dir);
-        found.map(|(_, path)| path.as_path())
-    }
-}
-
-fn parse_line(line: &[u8], home: &Path) -> Option<(UserDir, PathBuf)> {
-    let line = line.trim_ascii_start().strip_prefix(b"XDG_")?;
-    let key_end = line.iter().position(|byte| *byte == b'=')?;
-    let key = line[..key_end].strip_suffix(b"_DIR")?;
-    let dir = UserDir::ALL.into_iter().find(|dir| dir.key() == key)?;
-    let quoted = line[key_end + 1..].trim_ascii_start().strip_prefix(b"\"")?;
-    let (is_in_home, rest) = match quoted.strip_prefix(b"$HOME") {
-        // Not of "$HOMEWORK".
-        Some(rest) if matches!(rest.first(), None | Some(b'/' | b'"')) => (true, rest),
-        Some(_) => return None,
-        None if quoted.starts_with(b"/") => (false, quoted),
-        None => return None,
-    };
-    let mut path = Vec::with_capacity(rest.len());
-    let mut bytes = rest.iter().copied();
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'"' => break,
-            b'\\' => path.push(bytes.next().unwrap_or(b'\\')),
-            // No path has it.
-            0 => return None,
-            _ => path.push(byte),
-        }
-    }
-    let path = Path::new(OsStr::from_bytes(&path));
-    let path = match is_in_home {
-        true => home.join(path.strip_prefix("/").unwrap_or(path)),
-        false => path.to_path_buf(),
-    };
-    Some((dir, path))
-}
 
 /// One of the folders in the rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,7 +36,7 @@ pub struct Folder {
 /// folder is of no use here.
 fn in_rail(dirs: &UserDirs) -> Vec<Folder> {
     let mut folders = Vec::<Folder>::new();
-    for (dir, path) in &dirs.0 {
+    for (dir, path) in dirs.iter() {
         // What the opener takes is text.
         let name = path.file_name().and_then(OsStr::to_str);
         let (Some(name), Some(path)) = (name, path.to_str()) else {
@@ -201,9 +45,9 @@ fn in_rail(dirs: &UserDirs) -> Vec<Folder> {
         let is_there = folders
             .iter()
             .any(|folder| Path::new(&folder.path) == Path::new(path));
-        if *dir != UserDir::Desktop && !is_there {
+        if dir != UserDir::Desktop && !is_there {
             folders.push(Folder {
-                dir: *dir,
+                dir,
                 name: name.to_string(),
                 path: path.to_string(),
             });
@@ -351,7 +195,7 @@ impl State {
 
     fn existing(&self) -> UserDirs {
         let mut dirs = self.dirs.clone();
-        dirs.0.retain(|(_, path)| self.there.contains(path));
+        dirs.retain(|_, path| self.there.iter().any(|there| there == path));
         dirs
     }
 
@@ -428,19 +272,19 @@ impl FolderReader {
         let (asking, all_answered) = std::sync::mpsc::channel::<()>();
         {
             let mut state = self.state();
-            for (_, path) in &dirs.0 {
-                if state.asked.contains(path) {
+            for (_, path) in dirs.iter() {
+                if state.asked.iter().any(|asked| asked == path) {
                     continue;
                 }
                 let (asking, reader) = (asking.clone(), self.clone());
-                let (asked, places) = (path.clone(), places.clone());
+                let (asked, places) = (path.to_path_buf(), places.clone());
                 let ask = move || {
                     reader.ask(asked, &places);
                     drop(asking);
                 };
                 let thread = std::thread::Builder::new().name("launcher-folder".into());
                 if thread.spawn(ask).is_ok() {
-                    state.asked.push(path.clone());
+                    state.asked.push(path.to_path_buf());
                 }
             }
         }
@@ -522,68 +366,6 @@ mod tests {
     use super::*;
     use icedtea_ui::view::Inbox;
     use std::time::Instant;
-
-    fn all(text: &str) -> Vec<(UserDir, String)> {
-        let dirs = UserDirs::parse(text.as_bytes(), Path::new("/home/me"));
-        let dirs = dirs.0.into_iter();
-        dirs.map(|(dir, path)| (dir, path.display().to_string()))
-            .collect()
-    }
-
-    /// What `xdg-user-dirs-update` writes, a shell would read and `xdg-user-dir` finds.
-    // Mutation check: drop the unescaping, the "$HOMEWORK" rule, the one for a folder that is
-    // switched off, or take the first of two lines.
-    #[test]
-    fn the_file_is_read_as_its_own_tool_reads_it() {
-        use UserDir::*;
-        let one = |line: &str| all(line).pop().map(|(_, path)| path);
-        for (line, path) in [
-            (r#"XDG_MUSIC_DIR="$HOME/Musik""#, Some("/home/me/Musik")),
-            (r#"  XDG_MUSIC_DIR="$HOME/a b/ü""#, Some("/home/me/a b/ü")),
-            (r#"XDG_MUSIC_DIR="/mnt/music""#, Some("/mnt/music")),
-            (
-                r#"XDG_MUSIC_DIR="$HOME/\$5 \"x\" \\""#,
-                Some(r#"/home/me/$5 "x" \"#),
-            ),
-            (r#"XDG_MUSIC_DIR="$HOME/a" # mine"#, Some("/home/me/a")),
-            (
-                r#"XDG_MUSIC_DIR="$HOME/unclosed"#,
-                Some("/home/me/unclosed"),
-            ),
-            ("XDG_MUSIC_DIR=\"$HOME/dos\"\r", Some("/home/me/dos")),
-            // Switched off.
-            (r#"XDG_MUSIC_DIR="$HOME/""#, None),
-            (r#"XDG_MUSIC_DIR="$HOME""#, None),
-            (r#"XDG_MUSIC_DIR="$HOME/.""#, None),
-            (r#"XDG_MUSIC_DIR="/home/me/""#, None),
-            // Not in this form.
-            (r#"#XDG_MUSIC_DIR="$HOME/a""#, None),
-            (r#"XDG_MUSIC_DIR="$HOMEWORK/a""#, None),
-            (r#"XDG_MUSIC_DIR="Music""#, None),
-            (r#"XDG_MUSIC_DIR="~/Music""#, None),
-            (r#"XDG_MUSIC_DIR="$(reboot)""#, None),
-            (r#"XDG_MUSIC_DIR=$HOME/a"#, None),
-            (r#"XDG_MUSIC_DIR ="$HOME/a""#, None),
-            (r#"XDG_MUSIC="$HOME/a""#, None),
-            (r#"XDG_MUSICAL_DIR="$HOME/a""#, None),
-            ("XDG_MUSIC_DIR=\"$HOME/a\0b\"", None),
-            (r#"XDG_MUSIC_DIR=""#, None),
-            (r#"XDG_MUSIC_DIR=""""#, None),
-            ("XDG_", None),
-            ("=", None),
-        ] {
-            assert_eq!(one(line).as_deref(), path, "{line}");
-        }
-        assert_eq!(
-            all(
-                "XDG_VIDEOS_DIR=\"/v\"\nXDG_MUSIC_DIR=\"/a\"\nnonsense\nXDG_MUSIC_DIR=\"/b\"\n\
-                 XDG_MUSIC_DIR=\"c\"\nXDG_PROJECTS_DIR=\"/p\""
-            ),
-            [(Music, "/b".to_string()), (Videos, "/v".to_string())]
-        );
-        let off = "XDG_MUSIC_DIR=\"/a\"\nXDG_MUSIC_DIR=\"$HOME/\"";
-        assert!(all(off).is_empty(), "the last line counts");
-    }
 
     /// The rail shows and opens text, each folder once.
     #[test]
