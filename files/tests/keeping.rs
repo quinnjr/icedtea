@@ -12,14 +12,22 @@ use support::{Files, LEFT, POLL, RIGHT, fill, until};
 /// For what is not told of: the focus, and a menu that is there.
 const PAUSE: Duration = Duration::from_millis(500);
 const KEY_ESC: u32 = 1;
+const KEY_BACKSPACE: u32 = 14;
 const KEY_ENTER: u32 = 28;
 const KEY_CTRL: u32 = 29;
+const KEY_A: u32 = 30;
 const KEY_H: u32 = 35;
 const KEY_F: u32 = 33;
 const KEY_L: u32 = 38;
 const KEY_SHIFT: u32 = 42;
+const KEY_X: u32 = 45;
+const KEY_V: u32 = 47;
 const KEY_F10: u32 = 68;
+const KEY_HOME: u32 = 102;
 const KEY_UP: u32 = 103;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_END: u32 = 107;
 const KEY_DOWN: u32 = 108;
 const KEY_DELETE: u32 = 111;
 const KEY_MENU: u32 = 127;
@@ -129,6 +137,160 @@ fn places_and_menus_need_no_pointer() {
     files.keyboard.key_press(KEY_DELETE);
     gone(&files, &sub);
     assert!(files.place(&above).is_some());
+
+    // The folder has its menu from the others, and a place of one's own has one itself.
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_MENU);
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_DOWN);
+    files.keyboard.key_press(KEY_ENTER);
+    files.click(&sub, LEFT, 1);
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_MENU);
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_DOWN);
+    files.keyboard.key_press(KEY_DOWN);
+    files.keyboard.key_press(KEY_ENTER);
+    gone(&files, &sub);
+}
+
+/// In a field the keys are those of its text: none leads to another folder, opens the menu of the
+/// items or takes anything away. Once the list has the keyboard again, they do what they did.
+// Mutation checks: have the window ask first; let what the field has no use for go on; leave the
+// keyboard in a field that is empty.
+#[test]
+fn a_field_has_its_keys_for_itself() {
+    let compositor = Compositor::spawn();
+    let mut files = Files::open(&compositor, ColorScheme::Dark, fill);
+    files.wait_for("item Documents");
+    std::thread::sleep(PAUSE);
+    files.click("item Pictures", LEFT, 2);
+    title(&compositor, "Pictures");
+    files.wait_for("item lake.png");
+    std::thread::sleep(PAUSE);
+    files.chord(KEY_CTRL, KEY_F);
+    std::thread::sleep(PAUSE);
+    files.type_text("lakr");
+    gone(&files, "item lake.png");
+    files.keyboard.key_press(KEY_BACKSPACE);
+    files.wait_for("item lake.png");
+    for _ in 0..5 {
+        files.keyboard.key_press(KEY_BACKSPACE);
+    }
+    files.wait_for("item studio.png");
+    for key in [KEY_DELETE, KEY_MENU] {
+        files.keyboard.key_press(key);
+    }
+    files.chord(KEY_SHIFT, KEY_F10);
+    std::thread::sleep(PAUSE);
+    // In the order it has in what is typed, not at an item or in a menu.
+    files.type_text("st");
+    gone(&files, "item lake.png");
+    for key in [KEY_HOME, KEY_RIGHT, KEY_LEFT, KEY_DELETE, KEY_END] {
+        files.keyboard.key_press(key);
+    }
+    files.type_text("u");
+    std::thread::sleep(PAUSE);
+    files.wait_for("item studio.png");
+    gone(&files, "item night-walk.png");
+    title(&compositor, "Pictures");
+    files.chord(KEY_CTRL, KEY_A);
+    files.chord(KEY_CTRL, KEY_X);
+    files.wait_for("item night-walk.png");
+    files.chord(KEY_CTRL, KEY_V);
+    gone(&files, "item night-walk.png");
+    files.keyboard.key_press(KEY_ESC);
+    files.wait_for("item night-walk.png");
+
+    files.chord(KEY_CTRL, KEY_L);
+    files.wait_for("path");
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_END);
+    for _ in 0.."Pictures".len() {
+        files.keyboard.key_press(KEY_BACKSPACE);
+    }
+    files.type_text("Musicx");
+    files.keyboard.key_press(KEY_BACKSPACE);
+    files.keyboard.key_press(KEY_MENU);
+    files.keyboard.key_press(KEY_ENTER);
+    title(&compositor, "Music");
+    gone(&files, "path");
+
+    // From an empty field it leads to the items, where Backspace is for the folder.
+    files.chord(KEY_CTRL, KEY_F);
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_ESC);
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_BACKSPACE);
+    title(&compositor, "Pictures");
+}
+
+/// What has been scrolled to is still in view when the keyboard comes back to the list.
+// Mutation check: show the beginning of a list that gets the focus.
+#[test]
+fn the_list_stays_where_it_is_when_a_field_is_left() {
+    let compositor = Compositor::spawn();
+    let mut files = Files::open(&compositor, ColorScheme::Dark, |home| {
+        for at in 0..150 {
+            std::fs::write(home.join(format!("f{at:03}")), "").expect("written");
+        }
+    });
+    let [x, y, w, h] = files.wait_for("middle");
+    let [_, start, ..] = files.wait_for("item f000");
+    files.point_at((x + w / 2.0, y + h / 2.0));
+    files.turn(20);
+    let moved = || files.place("item f000").filter(|at| at[1] < start - 400.0);
+    until("another part", moved);
+    std::thread::sleep(PAUSE * 2);
+    let before = files.wait_for("item f000");
+    for (field, leaves) in [
+        (KEY_L, KEY_ESC),
+        (KEY_F, KEY_ENTER),
+        (KEY_F, KEY_ESC),
+        (KEY_F, KEY_DOWN),
+    ] {
+        files.chord(KEY_CTRL, field);
+        std::thread::sleep(PAUSE);
+        files.keyboard.key_press(leaves);
+        std::thread::sleep(PAUSE);
+        assert_eq!(files.wait_for("item f000"), before, "{field} {leaves}");
+    }
+}
+
+/// The folder that is open is all there also where a pixel is no pixel of the screen.
+// Mutation check: go by less for the button before the folders than it has.
+#[test]
+fn a_long_way_fits_at_each_scale() {
+    let compositor = Compositor::spawn();
+    let above = "Of all the years we had/Two thousand and seven/In the high mountains";
+    for scale in [1.25, 1.75] {
+        compositor.set_output_scale_for_test(scale);
+        std::thread::sleep(PAUSE);
+        let mut files = Files::open(&compositor, ColorScheme::Dark, |home| {
+            for at in 1..=12 {
+                std::fs::create_dir_all(home.join(above).join("i".repeat(at))).expect("made");
+            }
+        });
+        files.wait_for("item Of%20all%20the%20years%20we%20had");
+        std::thread::sleep(PAUSE);
+        for at in 1..=12 {
+            let name = "i".repeat(at);
+            files.chord(KEY_CTRL, KEY_L);
+            files.wait_for("path");
+            std::thread::sleep(PAUSE / 2);
+            files.type_text(&format!("~/{above}/{name}"));
+            files.keyboard.key_press(KEY_ENTER);
+            title(&compositor, &name);
+            gone(&files, "path");
+            std::thread::sleep(PAUSE);
+            let path = files.home().join(above).join(&name).display().to_string();
+            let [left, _, wide, _] = files.wait_for(&format!("crumb {}", path.replace(' ', "%20")));
+            let [x, _, width, _] = files.wait_for("crumbs");
+            files.wait_for("more");
+            let free = x + width - (left + wide);
+            assert!(free >= 0.0, "{scale}, {name}: it sticks out by {free}");
+        }
+    }
 }
 
 /// A way that there is no room for is all there, in a menu and behind it, and gets its room back.

@@ -634,6 +634,12 @@ Everything works without a pointer, and each step is done only when that holds f
 | Menu, Shift+F10 | Context menu at the active item, or of the folder if nothing is selected |
 | Super+E | Files, from anywhere |
 
+In a text field the keys are those of its text. What the field has no use for does nothing there:
+Backspace with nothing left to delete leads to no other folder, and Menu opens no menu of the items.
+Only Escape, F5, Down in the search, Alt with an arrow and what has Ctrl and is not for text go on
+to the window. Escape in an empty search leads back to the list, which stays where it was scrolled
+to.
+
 **What the screen reader gets is a list with position and count**: "report.pdf, PDF document, 2 MB,
 yesterday, 3 of 412". Our library (`accesskit_atspi_common`) has no AT-SPI table interface, so Orca's
 table commands do not work, and the columns are in each item's name. Only the rows on screen and the

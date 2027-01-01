@@ -57,7 +57,7 @@ const MENU_PX: u32 = 220;
 /// them, and the button for those that there is no room for.
 const CRUMB_CHARS: i32 = 20;
 pub const SEPARATOR_PX: i32 = 14;
-pub const MORE_PX: i32 = 30;
+const MORE_PX: i32 = 30;
 /// The border and the padding of what they are in, and of each.
 const CRUMBS_PADDING: i32 = 10;
 const CRUMB_PADDING: i32 = 18;
@@ -74,11 +74,15 @@ pub const COMMANDS: &str = "commands";
 pub const REFUSE: &str = "refuse";
 /// The field that filters them.
 pub const SEARCH: &str = "search";
+/// That, and the button that clears it.
+pub const SEARCH_BOX: &str = "search_box";
 /// What has the folders that lead here in it, and the button for the rest of them.
 pub const CRUMBS: &str = "crumbs";
 pub const MORE: &str = "more";
 /// The field for the way to a folder.
 pub const PATH: &str = "path";
+/// What the items are scrolled in.
+pub const SCROLLER: &str = "scroller";
 /// The items, in either layout.
 pub const ITEMS: &str = "items";
 
@@ -144,6 +148,7 @@ pub fn view(state: &State) -> View<Msg> {
     .vexpand(true)
     .valign(Align::Fill)
     .on_key(key)
+    .on_key_declined(declined)
 }
 
 /// Above the items, which stay in view: what it asks of is among them.
@@ -168,13 +173,11 @@ fn question(question: &Question, can_agree: bool) -> View<Msg> {
     .accessible_name(&question.text)
 }
 
-/// What a key does wherever the focus is. The rest is with what has it.
+/// What a key does wherever the focus is, also in a field. The rest is with what has it, or with
+/// [`declined`].
 fn key(key: &KeyEvent) -> Option<Msg> {
     let mods = key.mods & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::LOGO);
     let sym = key.keysym.raw();
-    if asks_for_menu(key) {
-        return Some(Msg::MenuWanted);
-    }
     if mods == Mods::ALT {
         return match sym {
             keysyms::KEY_Left => Some(Msg::Back),
@@ -195,11 +198,26 @@ fn key(key: &KeyEvent) -> Option<Msg> {
         };
     }
     match sym {
-        keysyms::KEY_BackSpace if mods.is_empty() => Some(Msg::Back),
         keysyms::KEY_F5 if mods.is_empty() => Some(Msg::Reload),
         keysyms::KEY_Escape => Some(Msg::Deselect),
         _ => None,
     }
+}
+
+/// What a key does that what has the focus has no use for.
+fn declined(key: &KeyEvent) -> Option<Msg> {
+    let mods = key.mods & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::LOGO);
+    match key.keysym.raw() {
+        _ if asks_for_menu(key) => Some(Msg::MenuWanted),
+        keysyms::KEY_BackSpace if mods.is_empty() => Some(Msg::Back),
+        _ => None,
+    }
+}
+
+/// The same in a field: with nothing to delete it leads to no other folder, and the menu of the
+/// items is not that of the text.
+fn declined_by_field(key: &KeyEvent) -> Option<Msg> {
+    declined(key).map(|_| Msg::Nothing)
 }
 
 fn icon_button(button: View<Msg>, icon: &str, name: &str) -> View<Msg> {
@@ -255,6 +273,9 @@ fn commands(state: &State) -> View<Msg> {
 pub fn node_of_crumb(path: &Path) -> String {
     format!("crumb {}", told_apart(path.as_os_str()))
 }
+
+/// How wide the button for the rest of them may be, before it was seen.
+pub const MORE_GUESS: i32 = MORE_PX + CRUMB_PADDING;
 
 /// How wide the one of this name may be, before it was seen.
 #[must_use]
@@ -361,11 +382,8 @@ fn path_field(text: &str) -> View<Msg> {
         .accessible_name("The way to a folder")
         .on_change(|text| Msg::Typed(text.to_owned()))
         .on_activate(Msg::GoToTyped);
-    // With nothing to delete it would lead to another folder.
-    row([field]).key("path_box").on_key(|key| {
-        let is_delete = key.keysym.raw() == keysyms::KEY_BackSpace;
-        is_delete.then_some(Msg::Nothing)
-    })
+    let field = row([field]).key("path_box");
+    field.on_key_declined(declined_by_field)
 }
 
 /// What the names of the items have to have in them.
@@ -390,13 +408,12 @@ fn search(state: &State) -> View<Msg> {
         .width_request(SEARCH_PX)
         .hexpand(false)
         .valign(Align::Center)
-        .id("search_box")
-        .on_key(|key| match key.keysym.raw() {
-            keysyms::KEY_Down => Some(Msg::LeaveFilter),
-            // With nothing to delete it would lead to another folder.
-            keysyms::KEY_BackSpace => Some(Msg::Nothing),
-            _ => None,
+        .id(SEARCH_BOX)
+        .on_key(|key| {
+            let is_down = key.keysym.raw() == keysyms::KEY_Down;
+            is_down.then_some(Msg::LeaveFilter)
         })
+        .on_key_declined(declined_by_field)
 }
 
 /// What is beside the items, from the top: in a low window it is scrolled, not pressed together.
@@ -621,7 +638,7 @@ fn items_of(state: &State) -> View<Msg> {
     let reveal = reveal.as_ref().map(node_of).unwrap_or_default();
     parts.push(
         w::scrolled_window(content)
-            .id("scroller")
+            .id(SCROLLER)
             .hscrollbar_policy(Policy::Never)
             .hexpand(true)
             .vexpand(true)

@@ -396,6 +396,8 @@ pub enum Effect {
     FocusPath,
     /// The keyboard goes to the field that filters them.
     FocusSearch,
+    /// The keyboard goes to the items, if it is with that field.
+    LeaveSearch,
     /// The keyboard goes to the question.
     FocusQuestion,
     /// Say in a moment that the question can be answered.
@@ -528,7 +530,7 @@ impl State {
     /// The folders that lead here, and how many of the first there is no room for.
     #[must_use]
     pub fn way(&self) -> (Vec<(String, PathBuf)>, usize) {
-        use crate::view::{MORE_PX, SEPARATOR_PX, crumb_px, node_of_crumb};
+        use crate::view::{MORE, MORE_GUESS, SEPARATOR_PX, crumb_px, node_of_crumb};
         let way = crate::places::way_to(&self.folder, &self.home);
         let width = |(name, path): &(String, PathBuf)| {
             let seen = self.widths.get(&node_of_crumb(path)).copied();
@@ -542,7 +544,8 @@ impl State {
         if all - SEPARATOR_PX <= self.room {
             return (way, 0);
         }
-        let mut left = self.room - MORE_PX;
+        let more = self.widths.get(MORE).copied();
+        let mut left = self.room - more.unwrap_or(MORE_GUESS);
         let fits = widths.iter().rev().take_while(|width| {
             left -= **width;
             left >= 0
@@ -605,6 +608,12 @@ impl State {
     #[must_use]
     pub fn panel_fits(&self) -> bool {
         self.width >= PANEL_FROM
+    }
+
+    /// What is at the top of the view, unless that is at its beginning.
+    #[cfg(test)]
+    pub(crate) fn top(&self) -> Option<&Id> {
+        self.top.as_ref()
     }
 
     /// Nothing that has changed is on its way.
@@ -807,8 +816,9 @@ impl State {
     fn enter(&mut self, visit: Visit) -> Vec<Effect> {
         self.folder = visit.folder;
         self.selected = visit.selected;
-        self.top = visit.top;
-        self.returns_to = self.selected.clone().or_else(|| self.top.clone());
+        self.returns_to = self.selected.clone().or_else(|| visit.top.clone());
+        // Where the view is once it shows what is selected, it tells.
+        self.top = visit.top.filter(|_| self.selected.is_none());
         self.reveal_again(self.returns_to.clone());
         self.reading = Reading::Counting(0);
         self.order.filter = Arc::from("");
@@ -1010,6 +1020,10 @@ impl State {
         self.sorting_number += 1;
         let sort = (folder.order != self.order).then(|| self.arrange(Arc::clone(&folder)));
         (self.is_reading, self.is_heard, self.is_late) = (!is_whole, true, false);
+        if let Some(before) = self.listed().map(Arc::clone) {
+            let line = self.top_line(&before);
+            self.keep_view(&before, &folder, line);
+        }
         self.reading = Reading::Done(folder);
         self.now = now;
         if is_gone {
@@ -1050,29 +1064,11 @@ impl State {
         };
         let changes = self.changes.take();
         let old = self.selected_entry().cloned();
-        let (row, per_row) = self.lines();
-        let line_in = |folder: &Folder, id: &Id| folder.place_of(id).map(|at| at / per_row);
-        let line = self.top.as_ref().and_then(|id| line_in(&before, id));
+        let line = self.top_line(&before);
         for (from, to) in changes.iter().flat_map(|changes| changes.moved()) {
             self.renamed(from, to);
         }
-        if before.order.filter != folder.order.filter {
-            // It is shown from its beginning.
-            self.top = None;
-        } else if before.order.sorting != folder.order.sorting {
-            // Where the view is stays, and other items are there.
-            let place = line.map(|line| line * per_row);
-            let entry = place.and_then(|place| folder.at(place));
-            self.top = entry.map(|entry| Arc::clone(&entry.id));
-        } else if let Some(line) = line {
-            self.top = self
-                .top
-                .take()
-                .and_then(|top| left_of(&before, &folder, top));
-            let now = self.top.as_ref().and_then(|id| line_in(&folder, id));
-            let lines = now.unwrap_or(0) as i64 - line as i64;
-            self.shift += lines * i64::from(row);
-        }
+        self.keep_view(&before, &folder, line);
         let is_moved = before.order != folder.order;
         self.reading = Reading::Done(folder);
         match self.selected_entry() {
@@ -1092,6 +1088,32 @@ impl State {
         effects.extend(self.wait_for_midnight());
         effects.extend(changes.map(|_| Effect::TellWhenSeen(self.number)));
         effects
+    }
+
+    /// In which line of `folder` the one is that is at the top of the view.
+    fn top_line(&self, folder: &Folder) -> Option<usize> {
+        let at = folder.place_of(self.top.as_ref()?)?;
+        Some(at / self.lines().1)
+    }
+
+    /// Have the view where the user has left it, once `folder` is shown instead of `before`, in
+    /// which the top of it was in this line.
+    fn keep_view(&mut self, before: &Folder, folder: &Folder, line: Option<usize>) {
+        let (row, per_row) = self.lines();
+        if before.order.filter != folder.order.filter {
+            // It is shown from its beginning.
+            self.top = None;
+        } else if before.order.sorting != folder.order.sorting {
+            // Where the view is stays, and other items are there.
+            let place = line.map(|line| line * per_row);
+            let entry = place.and_then(|place| folder.at(place));
+            self.top = entry.map(|entry| Arc::clone(&entry.id));
+        } else if let Some(line) = line {
+            let top = self.top.take();
+            self.top = top.and_then(|top| left_of(before, folder, top));
+            let lines = self.top_line(folder).unwrap_or(0) as i64 - line as i64;
+            self.shift += lines * i64::from(row);
+        }
     }
 
     /// What was `from` is called `to` now, and is what it was.
@@ -1289,7 +1311,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             None if state.question().is_some() => state.refuse(),
             None if state.typed.is_some() => update(state, Msg::LeavePath),
             None if !state.order.filter.is_empty() => state.filter_ended(),
-            None => state.select(None),
+            None => {
+                let mut effects = state.select(None);
+                effects.push(Effect::LeaveSearch);
+                effects
+            }
         },
         Msg::Activated(id) => state.open(&id),
         Msg::OpenSelected => match state.selected.clone() {
@@ -2479,7 +2505,8 @@ pub(crate) mod tests {
         assert_eq!(m.notice().as_deref(), Some("no"));
         update(&mut m, Msg::Selected(id("b.png")));
         assert!(m.notice().is_some(), "the items stay where they are");
-        update(&mut m, Msg::Deselect);
+        // The field may be empty, and have the keyboard still.
+        assert_eq!(update(&mut m, Msg::Deselect), [Effect::LeaveSearch]);
         assert_eq!(m.notice(), None);
 
         let number = look(&mut m, "a.txt");
@@ -2740,6 +2767,84 @@ pub(crate) mod tests {
         assert_eq!(m.shift - shift, lines * px);
     }
 
+    /// The same if all of the folder was read again: with F5, by the focus, or as too much has
+    /// changed to say what.
+    // Mutation checks: leave the view; only know another item to be at its top; only move it.
+    #[test]
+    fn the_view_stays_where_it_is_when_all_is_read_again() {
+        let file = |at: usize| entry(&format!("{at:03}"), What::File, 1, 0);
+        for layout in [Layout::Details, Layout::Icons] {
+            let mut m = state("/home/me");
+            (m.layout, m.width) = (layout, 1000);
+            let read = m.read();
+            answer(&mut m, vec![read], (100..200).map(file).collect());
+            let (row, per_row) = m.lines();
+            update(&mut m, Msg::Scrolled(f64::from(10 * row)));
+            let top = m.top.clone().expect("scrolled");
+            // Known in part first, and then that is gone which was at the top.
+            for (is_whole, entries, at_top) in [
+                (false, (20..200).collect::<Vec<_>>(), None),
+                (true, (0..200).collect(), None),
+                (
+                    true,
+                    (100 + 10 * per_row + 1..200).collect(),
+                    Some(100 + 10 * per_row + 1),
+                ),
+            ] {
+                let top = at_top.map_or(top.clone(), |at| id(&format!("{at:03}")));
+                let line = m.top_line(m.listed().expect("it is there")).expect("there");
+                let (shift, _) = (m.shift, m.read());
+                let mut folder =
+                    Folder::new(entries.into_iter().map(file).collect(), m.order.clone());
+                folder.is_whole = is_whole;
+                let place = folder.place_of(&top).expect("there");
+                let msg = Msg::Listed {
+                    number: m.number,
+                    result: Ok(Arc::new(folder)),
+                    now: m.now.clone(),
+                };
+                update(&mut m, msg);
+                assert_eq!(m.top, Some(top));
+                let lines = (place / per_row) as i64 - line as i64;
+                assert_eq!(m.shift - shift, lines * i64::from(row), "{layout:?}");
+                assert!(m.in_view()[0].contains(&place));
+            }
+        }
+    }
+
+    /// Who comes back is shown what was selected, wherever the view was before: until it is known
+    /// where it is now, nothing moves it.
+    // Mutation check: take it for where it was.
+    #[test]
+    fn the_view_is_not_taken_for_where_it_was() {
+        let file = |at: usize| entry(&format!("{at:03}"), What::File, 1, 0);
+        let all = || (50..150).map(file).collect();
+        let mut m = state("/home/me");
+        m.width = 1000;
+        let read = m.read();
+        answer(&mut m, vec![read], all());
+        update(&mut m, Msg::Selected(id("051")));
+        let row = m.lines().0;
+        update(&mut m, Msg::Scrolled(f64::from(8 * row)));
+        assert!(m.top.is_some());
+        let read = update(&mut m, Msg::Go("/home/me/sub".into()));
+        answer(&mut m, read, some());
+        let read = update(&mut m, Msg::Back);
+        answer(&mut m, read, all());
+        assert_eq!(
+            (m.reveal.0.clone(), m.selected_place()),
+            (Some(id("051")), Some(1))
+        );
+        let shift = m.shift;
+        let new: Vec<_> = (10..50).map(|at| (format!("{at:03}"), file(at))).collect();
+        let new: Vec<_> = new
+            .iter()
+            .map(|(name, it)| (&**name, Some(it.clone())))
+            .collect();
+        show(&mut m, &new, &[]);
+        assert_eq!(m.shift, shift);
+    }
+
     /// Another order leaves the view where it is, with what is there then.
     // Mutation check: keep what was at the top.
     #[test]
@@ -2988,7 +3093,7 @@ pub(crate) mod tests {
     // known; have no end to the menu.
     #[test]
     fn a_long_way_has_its_beginning_in_a_menu() {
-        use crate::view::{MORE_PX, SEPARATOR_PX, node_of_crumb};
+        use crate::view::{MORE, MORE_GUESS, SEPARATOR_PX, node_of_crumb};
         let mut m = state("/home/me/a/b/c/d");
         let widths: Vec<_> = m
             .way()
@@ -3002,10 +3107,15 @@ pub(crate) mod tests {
         assert_eq!(m.way().1, 0);
         update(&mut m, Msg::Measured(all - 1, Vec::new()));
         assert_eq!(m.way().1, 1);
-        let three = MORE_PX + 3 * (50 + SEPARATOR_PX);
+        let three = MORE_GUESS + 3 * (50 + SEPARATOR_PX);
         update(&mut m, Msg::Measured(three, Vec::new()));
         assert_eq!(m.way().1, 2);
         update(&mut m, Msg::Measured(three - 1, Vec::new()));
+        assert_eq!(m.way().1, 3);
+        let more = vec![(MORE.to_owned(), MORE_GUESS - 1)];
+        update(&mut m, Msg::Measured(three - 1, more));
+        assert_eq!(m.way().1, 2);
+        update(&mut m, Msg::Measured(three - 2, Vec::new()));
         assert_eq!(m.way().1, 3);
         update(&mut m, Msg::AboveAsked);
         let above = |name: &str, path: &str| Choice::Above(name.to_owned(), path.into());
