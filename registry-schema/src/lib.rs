@@ -17,6 +17,7 @@
 pub mod appearance;
 pub mod behavior;
 pub mod displays;
+pub mod files;
 pub mod import;
 pub mod keybindings;
 pub mod keys;
@@ -292,6 +293,7 @@ pub fn first_party_schema() -> Vec<KeySpec> {
     specs.extend(behavior::specs());
     specs.extend(power::specs());
     specs.extend(themes::specs());
+    specs.extend(files::specs());
     specs.extend(tray::specs());
     specs.extend(workspaces::specs());
     specs.extend(launcher::specs());
@@ -822,6 +824,11 @@ mod tests {
         entries.into_iter().collect()
     }
 
+    /// What only one program reads is no part of a `Config`: see `tray` and `files`.
+    fn is_of_config(key: &KeySpec) -> bool {
+        !key.path.starts_with(tray::ROOT) && !key.path.starts_with(files::ROOT)
+    }
+
     /// A daemon from before a key existed does not know it, and has no
     /// default for it; and a key it stores, but does not check, may hold
     /// anything. Either costs that key, whichever it is.
@@ -831,9 +838,7 @@ mod tests {
         let unusual = fixed_entries(&unusual());
         let usual_height = Value::Uint(28);
         let keys = first_party_schema();
-        // The icons' places are no part of a `Config`: see `tray`.
-        let of_config = |key: &&KeySpec| !key.path.starts_with(tray::ROOT);
-        for key in keys.iter().filter(of_config) {
+        for key in keys.iter().filter(|key| is_of_config(key)) {
             let mut stored = unusual.clone();
             if key.path == appearance::OLD_BAR_HEIGHT {
                 // It only counts without the other.
@@ -890,7 +895,7 @@ mod tests {
         let config = unusual();
         let direct = Registry::direct(store.clone());
         for key in first_party_schema() {
-            if key.path.starts_with(tray::ROOT) {
+            if !is_of_config(&key) {
                 continue;
             }
             config.save(&direct).unwrap();

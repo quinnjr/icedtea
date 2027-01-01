@@ -9,6 +9,19 @@ pub struct Place {
     pub name: String,
     pub icon: &'static str,
     pub path: PathBuf,
+    /// The user has added it.
+    pub is_own: bool,
+}
+
+/// A folder that the user has added.
+#[must_use]
+pub fn own(path: &Path) -> Place {
+    Place {
+        name: crate::names::shown(path.file_name().unwrap_or(path.as_os_str())),
+        icon: "folder-symbolic",
+        path: path.to_path_buf(),
+        is_own: true,
+    }
 }
 
 /// What `/` is called.
@@ -22,6 +35,7 @@ pub fn of_user(home: &Path, dirs: &UserDirs) -> Vec<Place> {
         name,
         icon,
         path: path.to_path_buf(),
+        is_own: false,
     };
     let mut places = Vec::new();
     if has_home(home) {

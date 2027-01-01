@@ -2,6 +2,7 @@
 //! details of the one that is selected.
 
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -23,11 +24,11 @@ use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::pointer::BTN_RIGHT;
 use xkbcommon::xkb::keysyms;
 
-use crate::core::{Choice, Layout, Msg, Reading, State};
+use crate::core::{Choice, Layout, Msg, On, Reading, State};
 use crate::listing::{By, Entry, Id, Order};
 use crate::names::{short, shown, told_apart};
 use crate::open::Question;
-use crate::places::{COMPUTER, way_to};
+use crate::places::{COMPUTER, Place, way_to};
 use crate::words;
 
 /// Sizes of mockup B, in px.
@@ -55,7 +56,11 @@ const MENU_PX: u32 = 220;
 /// Of the way to a folder that is long, the first and so many of the last are shown.
 const LAST_CRUMBS: usize = 3;
 
-/// The middle of the window, by which the menu is placed.
+/// All of the window.
+pub const WINDOW: &str = "window";
+/// The places.
+pub const SIDEBAR: &str = "sidebar";
+/// The middle of the window.
 pub const MIDDLE: &str = "middle";
 /// The bar with what can be done.
 pub const COMMANDS: &str = "commands";
@@ -124,7 +129,7 @@ pub fn view(state: &State) -> View<Msg> {
         way(state),
         row(parts).vexpand(true).valign(Align::Fill),
     ])
-    .id("window")
+    .id(WINDOW)
     .vexpand(true)
     .valign(Align::Fill)
     .on_key(key)
@@ -156,6 +161,9 @@ fn question(question: &Question, can_agree: bool) -> View<Msg> {
 fn key(key: &KeyEvent) -> Option<Msg> {
     let mods = key.mods & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::LOGO);
     let sym = key.keysym.raw();
+    if asks_for_menu(key) {
+        return Some(Msg::MenuWanted);
+    }
     if mods == Mods::ALT {
         return match sym {
             keysyms::KEY_Left => Some(Msg::Back),
@@ -355,7 +363,7 @@ fn sidebar(state: &State) -> View<Msg> {
         .filter(|(_, path)| **path != *state.home || state.folder == *path)
         .map(|(at, _)| at);
     let places = state.places.iter();
-    let places = places.map(|place| place_row(&place.name, place.icon));
+    let places = places.map(own_row);
     let paths: Vec<_> = state
         .places
         .iter()
@@ -387,8 +395,47 @@ fn sidebar(state: &State) -> View<Msg> {
             .on_item_activated(move |_| Msg::Go(top.clone())),
     ];
     beside(parts, 0, SIDEBAR_PX)
-        .id("sidebar")
+        .id(SIDEBAR)
         .halign(Align::Start)
+        .on_pointer_down_with_button(|x, y, button| match button {
+            BTN_RIGHT => Msg::MenuAsked(SIDEBAR, x, y),
+            _ => Msg::Nothing,
+        })
+}
+
+/// The id of a place's node.
+#[must_use]
+pub fn node_of_place(path: &Path) -> String {
+    format!("place {}", told_apart(path.as_os_str()))
+}
+
+/// A place, which has a menu if the user has added it.
+fn own_row(place: &Place) -> View<Msg> {
+    let node = node_of_place(&place.path);
+    let row = place_row(&place.name, place.icon).id(&node).key(node);
+    if !place.is_own {
+        return row;
+    }
+    let (of_press, of_key) = (place.path.clone(), place.path.clone());
+    row.on_pointer_down_with_button(move |_, _, button| match button {
+        BTN_RIGHT => Msg::PressedOn(On::Place(of_press.clone())),
+        _ => Msg::Nothing,
+    })
+    .on_key(move |key| match key.keysym.raw() {
+        _ if asks_for_menu(key) => Some(Msg::PlaceMenuWanted(of_key.clone())),
+        keysyms::KEY_Delete => Some(Msg::RemovePlace(of_key.clone())),
+        _ => None,
+    })
+}
+
+/// Whether it is the key of the menus, or what stands for it on a keyboard that has none.
+fn asks_for_menu(key: &KeyEvent) -> bool {
+    let mods = key.mods & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::LOGO);
+    match key.keysym.raw() {
+        keysyms::KEY_Menu => mods.is_empty(),
+        keysyms::KEY_F10 => mods == Mods::SHIFT,
+        _ => false,
+    }
 }
 
 fn place_row(name: &str, icon: &str) -> View<Msg> {
@@ -464,7 +511,8 @@ impl Cells {
 }
 
 /// The id of an item's node.
-fn node_of(id: &Id) -> String {
+#[must_use]
+pub fn node_of(id: &Id) -> String {
     format!("item {}", told_apart(id))
 }
 
@@ -535,7 +583,7 @@ fn items_of(state: &State) -> View<Msg> {
         .vexpand(true)
         .valign(Align::Fill)
         .on_pointer_down_with_button(|x, y, button| match button {
-            BTN_RIGHT => Msg::MenuAsked(x, y),
+            BTN_RIGHT => Msg::MenuAsked(MIDDLE, x, y),
             _ => Msg::Nothing,
         })
 }
@@ -626,7 +674,7 @@ pub fn tiles_per_line(width: u32, has_panel: bool) -> usize {
 fn grip(part: View<Msg>, id: &Id) -> View<Msg> {
     let id = Arc::clone(id);
     part.on_pointer_down_with_button(move |_, _, button| match button {
-        BTN_RIGHT => Msg::PressedOn(Arc::clone(&id)),
+        BTN_RIGHT => Msg::PressedOn(On::Item(Arc::clone(&id))),
         _ => Msg::Nothing,
     })
 }
@@ -812,7 +860,9 @@ pub fn menu(choices: &[Choice], order: &Order) -> View<Msg> {
         }
     };
     let rows = choices.iter().map(|choice| match choice {
-        Choice::Open(_) => popover_menu_item("Open"),
+        Choice::Open(_) | Choice::Go(_) => popover_menu_item("Open"),
+        Choice::AddPlace(_) => popover_menu_item("Add to sidebar"),
+        Choice::RemovePlace(_) => popover_menu_item("Remove from sidebar"),
         Choice::SortBy(by) => {
             let name = match by {
                 By::Name => "name",
@@ -1257,6 +1307,7 @@ mod tests {
                     name: format!("Place {at}"),
                     icon: "folder-symbolic",
                     path: format!("/home/me/{at}").into(),
+                    is_own: false,
                 });
             }
             update(&mut m, Msg::Size(MIN_SIZE.0, height));

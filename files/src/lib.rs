@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod core;
+pub mod kept;
 pub mod kinds;
 pub mod listing;
 pub mod names;

@@ -11,6 +11,7 @@ use icedtea_ui::widgets::picture::DecodedPicture;
 use icedtea_ui::window::popup::PopupKey;
 use jiff::Zoned;
 
+use crate::kept::{Change, Kept, Shows};
 use crate::kinds;
 use crate::listing::{By, Changes, Entry, Failure, Folder, Id, MOST_READ, Order, Sorting, What};
 use crate::open::{Group, Plan, Question, no_answer};
@@ -67,11 +68,20 @@ enum Opening {
     Starting(Vec<PathBuf>),
 }
 
+/// What a menu is of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum On {
+    /// The folder that is open.
+    Folder,
+    Item(Id),
+    /// One that the user has added.
+    Place(PathBuf),
+}
+
 /// A right-click menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Menu {
-    /// `None` for the folder's own.
-    pub on: Option<Id>,
+    pub on: On,
     /// The popup, once it is there.
     key: Option<PopupKey>,
 }
@@ -80,9 +90,21 @@ pub struct Menu {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     Open(Id),
+    Go(PathBuf),
+    AddPlace(PathBuf),
+    RemovePlace(PathBuf),
     SortBy(By),
     /// Show hidden ones, or don't.
     Hidden,
+}
+
+/// Where a menu opens.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Spot {
+    /// A point of what has this id.
+    In(&'static str, f64, f64),
+    /// What has this id itself.
+    At(String),
 }
 
 /// The picture of the selected file.
@@ -96,7 +118,9 @@ pub struct Shown {
 #[derive(Debug)]
 pub struct State {
     pub home: PathBuf,
+    /// Those that everybody has, and those the user has added.
     pub places: Vec<Place>,
+    pub kept: Arc<Kept>,
     pub look: Look,
     pub folder: PathBuf,
     back: Vec<Visit>,
@@ -133,7 +157,7 @@ pub struct State {
     drawn: Option<PathBuf>,
     pub menu: Option<Menu>,
     /// What the right button was pressed on, until all of the press is heard.
-    pressed_on: Option<Id>,
+    pressed_on: Option<On>,
     /// Something the user should know of the folder.
     notice: Option<String>,
     opening: Option<Opening>,
@@ -183,9 +207,14 @@ pub enum Msg {
     /// How large the window is.
     Size(u32, u32),
     /// The right button went down on this.
-    PressedOn(Id),
-    /// The right button went down in the middle of the window, at this point of it.
-    MenuAsked(f64, f64),
+    PressedOn(On),
+    /// The right button went down in the part of the window that has this id, at this point of it.
+    MenuAsked(&'static str, f64, f64),
+    /// The same, by the keyboard, of what is selected.
+    MenuWanted,
+    /// By the keyboard, of a place.
+    PlaceMenuWanted(PathBuf),
+    RemovePlace(PathBuf),
     MenuOpened(PopupKey),
     MenuClosed(PopupKey),
     MenuFailed,
@@ -258,6 +287,8 @@ pub enum Msg {
     Refuse,
     Midnight(Zoned),
     Look(Look),
+    /// What the user has set, in this window or elsewhere.
+    Kept(Arc<Kept>),
 }
 
 /// What is to be done outside.
@@ -312,8 +343,10 @@ pub enum Effect {
     /// Draw a file, instead of what is still to be drawn.
     Draw(PathBuf),
     SetTitle(String),
-    /// Open the menu that there is, at this point of the middle.
-    OpenMenu(f64, f64),
+    /// Open the menu that there is.
+    OpenMenu(Spot),
+    /// Have all windows know it, and the next ones.
+    Keep(Change),
     CloseMenu(PopupKey),
     WakeAtMidnight,
     /// The keyboard goes to what there is in the folder, unless it is in use elsewhere.
@@ -328,6 +361,7 @@ impl State {
         Self {
             home,
             places,
+            kept: Arc::default(),
             look: Look::default(),
             folder,
             back: Vec::new(),
@@ -365,6 +399,65 @@ impl State {
             is_late: false,
             now,
             waits_for_midnight: false,
+        }
+    }
+
+    /// Have the window as the user has set it.
+    pub fn keep(&mut self, kept: Arc<Kept>) -> Vec<Effect> {
+        self.places.retain(|place| !place.is_own);
+        for path in &kept.places {
+            if !self.places.iter().any(|place| place.path == *path) {
+                self.places.push(crate::places::own(path));
+            }
+        }
+        let is_first = kept.is_known && !self.kept.is_known;
+        self.kept = kept;
+        let order = self.order.clone();
+        self.order.has_hidden = self.kept.has_hidden;
+        if is_first {
+            self.show_as_kept();
+        }
+        let mut effects = Vec::new();
+        if self.order != order {
+            effects = self.arrange_listed();
+        }
+        if self.wants_panel != self.kept.has_panel {
+            self.wants_panel = self.kept.has_panel;
+            effects.extend(self.draw());
+        }
+        effects
+    }
+
+    /// Have the folder as it was set, or the nearest one above it. What is set of one that is open
+    /// stays with the window it was set in.
+    fn show_as_kept(&mut self) {
+        let Shows { layout, sorting } = self.kept.shows(&self.folder);
+        self.layout = layout;
+        self.order.sorting = sorting;
+    }
+
+    /// Have it known how the folder is shown from now on.
+    fn keep_shows(&self) -> Effect {
+        let shows = Shows {
+            layout: self.layout,
+            sorting: self.order.sorting,
+        };
+        Effect::Keep(Change::Shows(self.folder.clone(), shows))
+    }
+
+    /// Whether `path` is among the places, and if so whether it is one of the user's own.
+    fn is_own_place(&self, path: &Path) -> Option<bool> {
+        let place = self.places.iter().find(|place| place.path == path);
+        place.map(|place| place.is_own)
+    }
+
+    /// Put `path` among the places, or take it from there. Nothing for those that everybody has.
+    fn place_choice(&self, path: PathBuf) -> Option<Choice> {
+        match self.is_own_place(&path) {
+            _ if path.parent().is_none() => None,
+            None => Some(Choice::AddPlace(path)),
+            Some(true) => Some(Choice::RemovePlace(path)),
+            Some(false) => None,
         }
     }
 
@@ -433,13 +526,23 @@ impl State {
     /// The rows of the menu that is open.
     #[must_use]
     pub fn choices(&self) -> Vec<Choice> {
-        let on = self.menu.as_ref().and_then(|menu| menu.on.as_ref());
-        let opens = |id: &&Id| {
-            let mut all = self.shown().into_iter();
-            all.any(|entry| entry.id == **id && entry.opens())
-        };
-        let open = on.filter(opens).cloned().map(Choice::Open);
-        open.into_iter()
+        let mut own = Vec::new();
+        match self.menu.as_ref().map(|menu| &menu.on) {
+            Some(On::Place(path)) => {
+                return vec![Choice::Go(path.clone()), Choice::RemovePlace(path.clone())];
+            }
+            Some(On::Item(id)) => {
+                let entry = self.shown().into_iter().find(|entry| entry.id == *id);
+                if entry.is_some_and(Entry::opens) {
+                    own.push(Choice::Open(Arc::clone(id)));
+                }
+                if entry.is_some_and(|entry| entry.what == What::Folder) {
+                    own.extend(self.place_choice(self.folder.join(&**id)));
+                }
+            }
+            Some(On::Folder) | None => own.extend(self.place_choice(self.folder.clone())),
+        }
+        own.into_iter()
             .chain(By::ALL.map(Choice::SortBy))
             .chain([Choice::Hidden])
             .collect()
@@ -536,6 +639,7 @@ impl State {
         self.reveal_again(self.returns_to.clone());
         self.reading = Reading::Counting(0);
         self.order.filter = Arc::from("");
+        self.show_as_kept();
         (self.notice, self.trouble) = (None, None);
         self.leave_opening();
         (self.picture, self.drawn) = (None, None);
@@ -1007,20 +1111,20 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if state.layout != layout {
                 state.layout = layout;
                 state.reveal_again(state.top.clone().or_else(|| state.selected.clone()));
-                return vec![Effect::Focus];
+                return vec![Effect::Focus, state.keep_shows()];
             }
             Vec::new()
         }
         Msg::TogglePanel => {
             state.wants_panel = !state.wants_panel;
-            state.draw()
+            let mut effects = state.draw();
+            effects.push(Effect::Keep(Change::Panel(state.wants_panel)));
+            effects
         }
         Msg::Sort(by) => {
             let mut effects = sort(state, state.order.sorting.clicked(by));
-            if !effects.is_empty() {
-                // Who has sorted them goes on with the items.
-                effects.push(Effect::FocusItems);
-            }
+            // Who has sorted them goes on with the items.
+            effects.push(Effect::FocusItems);
             effects
         }
         Msg::Size(width, height) => {
@@ -1031,18 +1135,44 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.pressed_on = Some(id);
             Vec::new()
         }
-        Msg::MenuAsked(x, y) => {
+        Msg::MenuAsked(part, x, y) => {
             let on = state.pressed_on.take();
-            let mut effects = state.close_menu();
-            // As in Explorer: the menu is of what is selected then.
-            effects.extend(state.select(on.clone()));
-            effects.extend(on.is_some().then_some(Effect::FocusItems));
-            if state.listed().is_some() {
-                state.menu = Some(Menu { on, key: None });
-                effects.push(Effect::OpenMenu(x, y));
+            let at = Spot::In(part, x, y);
+            match on {
+                Some(On::Place(_)) => open_menu(state, on, at),
+                _ if part != crate::view::MIDDLE => state.close_menu(),
+                _ => {
+                    // As in Explorer: the menu is of what is selected then.
+                    let item = match &on {
+                        Some(On::Item(id)) => Some(Arc::clone(id)),
+                        _ => None,
+                    };
+                    let is_on_item = item.is_some();
+                    let mut effects = state.select(item);
+                    effects.extend(is_on_item.then_some(Effect::FocusItems));
+                    effects.extend(open_menu(state, on.or(Some(On::Folder)), at));
+                    effects
+                }
             }
-            effects
         }
+        Msg::MenuWanted => {
+            let (on, at) = match state.selected.clone() {
+                Some(id) => {
+                    let at = Spot::At(crate::view::node_of(&id));
+                    (On::Item(id), at)
+                }
+                None => (On::Folder, Spot::In(crate::view::MIDDLE, 20.0, 20.0)),
+            };
+            open_menu(state, Some(on), at)
+        }
+        Msg::PlaceMenuWanted(path) => {
+            let at = Spot::At(crate::view::node_of_place(&path));
+            open_menu(state, Some(On::Place(path)), at)
+        }
+        Msg::RemovePlace(path) => match state.is_own_place(&path) {
+            Some(true) => vec![Effect::Keep(Change::RemovePlace(path))],
+            _ => Vec::new(),
+        },
         Msg::MenuOpened(key) => match &mut state.menu {
             Some(menu) if menu.key.is_none() => {
                 menu.key = Some(key);
@@ -1070,6 +1200,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let mut effects = state.close_menu();
             effects.extend(match choice {
                 Choice::Open(id) => state.open(&id),
+                Choice::Go(path) => state.go(path, None),
+                Choice::AddPlace(path) => vec![Effect::Keep(Change::AddPlace(path))],
+                Choice::RemovePlace(path) => vec![Effect::Keep(Change::RemovePlace(path))],
                 Choice::SortBy(by) if by != state.order.sorting.by => sort(state, Sorting::by(by)),
                 Choice::Hidden => update(state, Msg::ToggleHidden),
                 _ => Vec::new(),
@@ -1148,7 +1281,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::Still(_) | Msg::Seen(_) => Vec::new(),
         Msg::ToggleHidden => {
             state.order.has_hidden = !state.order.has_hidden;
-            state.arrange_listed()
+            let mut effects = state.arrange_listed();
+            effects.push(Effect::Keep(Change::Hidden(state.order.has_hidden)));
+            effects
         }
         Msg::Filter(text) => state.filter(&text),
         Msg::AskFilter => vec![Effect::FocusSearch],
@@ -1236,13 +1371,32 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.look = look;
             Vec::new()
         }
+        Msg::Kept(kept) => state.keep(kept),
     }
+}
+
+/// Have the menu of `on`, and no other. There is none of a folder that is not there.
+fn open_menu(state: &mut State, on: Option<On>, at: Spot) -> Vec<Effect> {
+    let mut effects = state.close_menu();
+    let is_place = matches!(on, Some(On::Place(_)));
+    if let Some(on) = on
+        && (is_place || state.listed().is_some())
+    {
+        state.menu = Some(Menu { on, key: None });
+        effects.push(Effect::OpenMenu(at));
+    }
+    effects
 }
 
 fn sort(state: &mut State, sorting: Sorting) -> Vec<Effect> {
     state.order.sorting = sorting;
-    state.arrange_listed()
+    let mut effects = state.arrange_listed();
+    effects.push(state.keep_shows());
+    effects
 }
+
+/// Where disks are that come and go: what is set for a folder there is for the next time.
+const COMES_AND_GOES: [&str; 3] = ["/run/media", "/media", "/mnt"];
 
 /// The folder that is open is not there, or is a file: show the nearest one above it that is.
 fn gone(state: &mut State, above: PathBuf) -> Vec<Effect> {
@@ -1262,19 +1416,24 @@ fn gone(state: &mut State, above: PathBuf) -> Vec<Effect> {
         state.reading = Reading::Refused("This folder is not there.".to_owned());
         return Vec::new();
     }
-    let effects = state.enter(Visit {
+    let mut effects = state.enter(Visit {
         folder: above,
         selected,
         top: None,
     });
     state.notice = name.map(|name| format!("“{name}” is no folder, or is no longer there."));
+    if !COMES_AND_GOES.iter().any(|root| was.starts_with(root)) {
+        effects.push(Effect::Keep(Change::Gone(was)));
+    }
     effects
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::kept::Kept;
     use crate::listing::tests::entry;
+    use crate::view::MIDDLE;
 
     pub(crate) const NOW: &str = "2026-12-30T14:32:00+01:00[Europe/Berlin]";
 
@@ -1486,6 +1645,7 @@ pub(crate) mod tests {
                 order,
                 changes,
             },
+            Effect::Keep(_),
             Effect::FocusItems,
         ] = &effects[..]
         else {
@@ -1559,7 +1719,9 @@ pub(crate) mod tests {
     fn another_order_does_not_read_again() {
         let mut m = state("/home/me");
         let read = m.read();
-        assert_eq!(update(&mut m, Msg::Sort(By::Size)), []);
+        let effects = update(&mut m, Msg::Sort(By::Size));
+        let is_kept = matches!(effects[..], [Effect::Keep(_), Effect::FocusItems]);
+        assert!(is_kept, "{effects:?}");
         let effects = answer(&mut m, vec![read], some());
         let sort = |effects: &[Effect]| {
             let mut all = effects.iter();
@@ -1607,6 +1769,7 @@ pub(crate) mod tests {
                 order,
                 changes,
             },
+            Effect::Keep(_),
             Effect::FocusItems,
         ] = &effects[..]
         else {
@@ -1661,7 +1824,8 @@ pub(crate) mod tests {
             (Path::new("/home/me/a"), Some(id("b")))
         );
         assert!(m.notice().is_some_and(|notice| notice.contains("“c”")));
-        assert!(matches!(effects.last(), Some(Effect::List { .. })));
+        let is_read = |effect: &Effect| matches!(effect, Effect::List { .. });
+        assert!(effects.iter().any(is_read), "{effects:?}");
         // Not to itself for ever.
         let mut m = state("/");
         let _ = m.read();
@@ -1691,7 +1855,8 @@ pub(crate) mod tests {
         update(&mut m, Msg::TogglePanel);
         assert_eq!(update(&mut m, Msg::Selected(id("b.png"))), []);
         assert_eq!(update(&mut m, Msg::Size(600, 600)), []);
-        assert_eq!(update(&mut m, Msg::TogglePanel), []);
+        let keeps = Effect::Keep(Change::Panel(true));
+        assert_eq!(update(&mut m, Msg::TogglePanel), [keeps]);
         assert_eq!(update(&mut m, Msg::Size(900, 600)), draws);
         update(
             &mut m,
@@ -1778,6 +1943,7 @@ pub(crate) mod tests {
                 order,
                 changes,
             },
+            Effect::Keep(_),
             Effect::FocusItems,
         ] = &effects[..]
         else {
@@ -1801,19 +1967,25 @@ pub(crate) mod tests {
         let key = |raw| PopupKey::from_raw(raw);
         let mut m = opened("/home/me");
         update(&mut m, Msg::Selected(id("a.txt")));
-        update(&mut m, Msg::PressedOn(id("sub")));
+        update(&mut m, Msg::PressedOn(On::Item(id("sub"))));
         assert_eq!(
-            update(&mut m, Msg::MenuAsked(5.0, 6.0)),
-            [Effect::FocusItems, Effect::OpenMenu(5.0, 6.0)]
+            update(&mut m, Msg::MenuAsked(MIDDLE, 5.0, 6.0)),
+            [
+                Effect::FocusItems,
+                Effect::OpenMenu(Spot::In(MIDDLE, 5.0, 6.0))
+            ]
         );
         assert_eq!(m.selected, Some(id("sub")));
         assert_eq!(m.choices()[0], Choice::Open(id("sub")));
         assert!(update(&mut m, Msg::MenuOpened(key(1))).is_empty());
 
-        let effects = update(&mut m, Msg::MenuAsked(7.0, 8.0));
+        let effects = update(&mut m, Msg::MenuAsked(MIDDLE, 7.0, 8.0));
         assert_eq!(
             effects,
-            [Effect::CloseMenu(key(1)), Effect::OpenMenu(7.0, 8.0)]
+            [
+                Effect::CloseMenu(key(1)),
+                Effect::OpenMenu(Spot::In(MIDDLE, 7.0, 8.0))
+            ]
         );
         assert_eq!(
             (m.selected.clone(), m.choices().len()),
@@ -2427,5 +2599,170 @@ pub(crate) mod tests {
             },
         );
         assert!(update(&mut m, Msg::Active(true)).is_empty());
+    }
+
+    /// As the registry has it.
+    fn kept(changes: &[Change]) -> Arc<Kept> {
+        let mut kept = Kept::known();
+        for change in changes {
+            kept.change(change);
+        }
+        Arc::new(kept)
+    }
+
+    fn shows(layout: Layout, by: By) -> Shows {
+        let sorting = Sorting::by(by);
+        Shows { layout, sorting }
+    }
+
+    /// A folder opens as it was set, or the nearest one above it, and setting it is told of. What
+    /// is set in another window leaves this one as it is.
+    // Mutation checks: take the view along; tell of each folder that is opened; follow the other
+    // window.
+    #[test]
+    fn each_folder_is_shown_as_it_was_set() {
+        let (details, home) = (shows(Layout::Details, By::Size), PathBuf::from("/home/me"));
+        let mut m = state("/home/me/sub");
+        let set = [Change::Shows("/home/me/sub".into(), details)];
+        let _ = m.keep(kept(&set));
+        assert_eq!(
+            (m.layout, m.order.sorting),
+            (Layout::Details, details.sorting)
+        );
+        let read = m.read();
+        answer(&mut m, vec![read], some());
+        let effects = update(&mut m, Msg::Up);
+        assert_eq!(
+            (m.layout, m.order.clone()),
+            (Layout::Icons, Order::default())
+        );
+        let keeps = |effects: &[Effect]| {
+            let keeps = effects.iter().filter_map(|effect| match effect {
+                Effect::Keep(change) => Some(change.clone()),
+                _ => None,
+            });
+            keeps.collect::<Vec<_>>()
+        };
+        assert_eq!(keeps(&effects), []);
+        answer(&mut m, effects, some());
+        let effects = update(&mut m, Msg::Sort(By::Type));
+        let by_type = shows(Layout::Icons, By::Type);
+        assert_eq!(keeps(&effects), [Change::Shows(home.clone(), by_type)]);
+        let effects = update(&mut m, Msg::Show(Layout::Details));
+        let both = shows(Layout::Details, By::Type);
+        assert_eq!(keeps(&effects), [Change::Shows(home.clone(), both)]);
+        update(&mut m, Msg::Kept(kept(&[Change::Shows(home, by_type)])));
+        assert_eq!(m.layout, Layout::Details);
+        update(&mut m, Msg::Go("/home/me/sub/below".into()));
+        assert_eq!((m.layout, m.order.sorting.by), (Layout::Icons, By::Type));
+    }
+
+    /// What is known only after the window was there is taken over then.
+    // Mutation check: wait for the next folder.
+    #[test]
+    fn what_is_known_late_is_taken_over() {
+        let mut m = opened("/home/me");
+        let set = [
+            Change::Shows("/home".into(), shows(Layout::Details, By::Size)),
+            Change::Hidden(true),
+            Change::Panel(false),
+        ];
+        let effects = update(&mut m, Msg::Kept(kept(&set)));
+        assert!(
+            matches!(&effects[..], [Effect::Arrange { order, .. }]
+            if order.has_hidden && order.sorting.by == By::Size),
+            "{effects:?}"
+        );
+        assert_eq!((m.layout, m.has_panel()), (Layout::Details, false));
+    }
+
+    /// Any folder can be among the places, once, and only those that the user has added can go.
+    // Mutation checks: offer it for a file; offer to remove one that everybody has; have it twice.
+    #[test]
+    fn folders_can_be_among_the_places() {
+        let mut m = opened("/home/me");
+        let sub = PathBuf::from("/home/me/sub");
+        let menu = |m: &mut State, on: On| {
+            update(m, Msg::PressedOn(on));
+            update(m, Msg::MenuAsked(MIDDLE, 1.0, 1.0));
+            m.choices()
+        };
+        let choices = menu(&mut m, On::Item(id("sub")));
+        assert_eq!(choices[1], Choice::AddPlace(sub.clone()));
+        let effects = update(&mut m, Msg::Chosen(choices[1].clone()));
+        assert!(effects.contains(&Effect::Keep(Change::AddPlace(sub.clone()))));
+        assert_eq!(
+            menu(&mut m, On::Item(id("a.txt")))[1],
+            Choice::SortBy(By::Name)
+        );
+        assert_eq!(
+            menu(&mut m, On::Folder)[0],
+            Choice::SortBy(By::Name),
+            "it is there"
+        );
+
+        let count = m.places.len();
+        let set = [
+            Change::AddPlace(sub.clone()),
+            Change::AddPlace("/home/me/Music".into()),
+        ];
+        for _ in 0..2 {
+            update(&mut m, Msg::Kept(kept(&set)));
+            assert_eq!(m.places.len(), count + 1);
+        }
+        let remove = Choice::RemovePlace(sub.clone());
+        assert_eq!(menu(&mut m, On::Item(id("sub")))[1], remove);
+        update(&mut m, Msg::PressedOn(On::Place(sub.clone())));
+        let effects = update(&mut m, Msg::MenuAsked(crate::view::SIDEBAR, 3.0, 4.0));
+        let at = Spot::In(crate::view::SIDEBAR, 3.0, 4.0);
+        assert_eq!(effects.last(), Some(&Effect::OpenMenu(at)));
+        assert_eq!(m.choices(), [Choice::Go(sub.clone()), remove]);
+        let keeps = Effect::Keep(Change::RemovePlace(sub.clone()));
+        assert_eq!(update(&mut m, Msg::RemovePlace(sub)), [keeps]);
+        assert!(update(&mut m, Msg::RemovePlace("/home/me/Music".into())).is_empty());
+        // Beside the places there is no menu, and none of the items.
+        let effects = update(&mut m, Msg::MenuAsked(crate::view::SIDEBAR, 3.0, 400.0));
+        assert!(effects.is_empty() && m.menu.is_none(), "{effects:?}");
+    }
+
+    /// The key of the menus opens that of what is selected, or of the folder.
+    // Mutation check: open it in the middle in any case.
+    #[test]
+    fn a_menu_needs_no_pointer() {
+        let mut m = opened("/home/me");
+        let effects = update(&mut m, Msg::MenuWanted);
+        assert!(matches!(
+            &effects[..],
+            [Effect::OpenMenu(Spot::In(MIDDLE, ..))]
+        ));
+        assert_eq!(m.menu.as_ref().map(|menu| &menu.on), Some(&On::Folder));
+        update(&mut m, Msg::CloseMenu);
+        update(&mut m, Msg::Selected(id("sub")));
+        let effects = update(&mut m, Msg::MenuWanted);
+        assert_eq!(effects, [Effect::OpenMenu(Spot::At("item sub".to_owned()))]);
+        assert_eq!(m.selected, Some(id("sub")));
+    }
+
+    /// Of a folder that is gone nothing is kept, unless it may come back with its disk.
+    // Mutation check: take a disk that is not there for a folder that was removed.
+    #[test]
+    fn what_was_set_for_a_folder_goes_with_it() {
+        for (folder, above, is_kept) in [
+            ("/home/me/sub", "/home/me", false),
+            ("/run/media/me/stick/a", "/run/media/me", true),
+            ("/mnt/a", "/mnt", true),
+        ] {
+            let mut m = opened(folder);
+            let effects = update(
+                &mut m,
+                Msg::Listed {
+                    number: 1,
+                    result: Err(Failure::Gone(above.into())),
+                    now: NOW.parse().expect("a time"),
+                },
+            );
+            let goes = effects.contains(&Effect::Keep(Change::Gone(folder.into())));
+            assert_eq!(goes, !is_kept, "{folder}");
+        }
     }
 }

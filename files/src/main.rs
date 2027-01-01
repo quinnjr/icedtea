@@ -5,20 +5,25 @@
 
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use icedtea_desktop_entry::user_dirs::UserDirs;
 use icedtea_files::app;
 use icedtea_files::core::{Msg, State};
+use icedtea_files::kept::Keeper;
 use icedtea_files::places::{home_and_config, of_user};
 use icedtea_files::single::{self, Door, Event, Start, folders_from_args};
 use icedtea_files::style::Look;
+use icedtea_registry::Registry;
 use icedtea_registry_schema::loading::{in_background, until_it_works};
 use icedtea_ui::icons::heap;
 use icedtea_ui::view::{Inbox, InboxSender};
 
 /// How long the first window waits to know what it is to look like.
 const LOOK_WAITS: Duration = Duration::from_secs(3);
+
+/// How long what was set last may take to be stored once there is no window any more.
+const LAST_WAIT: Duration = Duration::from_secs(2);
 
 /// What all windows have in common.
 #[derive(Clone, Default)]
@@ -37,12 +42,8 @@ impl Shared {
 
     fn set_look(&self, look: Look) {
         icedtea_ui::icons::choose_theme(look.icons.as_deref());
-        let mut inside = self.inside();
-        // Those that are closed are left out from now on.
-        inside
-            .windows
-            .retain(|window| window.send(Msg::Look(look.clone())).is_ok());
-        inside.look = look;
+        self.inside().look = look.clone();
+        self.tell(&Msg::Look(look));
     }
 
     /// Have `state` as all windows are, and `window` hear of what changes.
@@ -50,6 +51,12 @@ impl Shared {
         let mut inside = self.inside();
         state.look = inside.look.clone();
         inside.windows.push(window);
+    }
+
+    /// Have all windows hear of `msg`.
+    fn tell(&self, msg: &Msg) {
+        let windows = &mut self.inside().windows;
+        windows.retain(|window| window.send(msg.clone()).is_ok());
     }
 }
 
@@ -82,7 +89,24 @@ fn main() {
         Start::HandedOver => return,
     };
     let shared = Shared::default();
-    follow_look(&shared);
+    let keeper = {
+        let shared = shared.clone();
+        Keeper::new(move |kept| shared.tell(&Msg::Kept(Arc::clone(kept))))
+    };
+    match icedtea_registry_schema::connect() {
+        Ok(registry) => {
+            let start = Instant::now();
+            let known = keeper.follow(registry.clone());
+            follow_look(&shared, registry);
+            let left = LOOK_WAITS.saturating_sub(start.elapsed());
+            if known.recv_timeout(left).is_err() {
+                tracing::warn!("how the folders are shown has yet to be read");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, "cannot reach the registry; the windows have their usual look");
+        }
+    }
     if !door.open(folders) {
         tracing::error!("too many windows");
         return;
@@ -92,18 +116,21 @@ fn main() {
         match event {
             Event::Open(folder) => {
                 let state = State::new(home.clone(), places.clone(), folder, jiff::Zoned::now());
-                open(state, &shared, &door);
+                open(state, &shared, &keeper, &door);
             }
             Event::Closed if door.shut() => break,
             Event::Closed => {}
         }
+    }
+    if !keeper.finish(LAST_WAIT) {
+        tracing::warn!("what was set last in a window is not stored");
     }
     // A thread that reads from a disk that is gone does not hold this up.
     drop(found_by);
 }
 
 /// Have a window on a thread of its own.
-fn open(state: State, shared: &Shared, door: &Door) {
+fn open(state: State, shared: &Shared, keeper: &Keeper, door: &Door) {
     let (inbox, tx) = match Inbox::new() {
         Ok(pair) => pair,
         Err(err) => {
@@ -119,12 +146,14 @@ fn open(state: State, shared: &Shared, door: &Door) {
         }
     }
     let closes = Closes(door.clone());
-    let shared = shared.clone();
+    let (shared, keeper) = (shared.clone(), keeper.clone());
     let window = move || {
         let _closes = closes;
         let mut state = state;
         shared.join(&mut state, tx.clone());
-        app::run(state, inbox, tx);
+        // After that: what is set from now on it hears of.
+        let _ = state.keep(keeper.kept());
+        app::run(state, inbox, tx, keeper);
     };
     let thread = std::thread::Builder::new().name("files-window".into());
     if let Err(err) = thread.spawn(window) {
@@ -133,14 +162,7 @@ fn open(state: State, shared: &Shared, door: &Door) {
 }
 
 /// Have the windows look as the user has set it, now and whenever that changes.
-fn follow_look(shared: &Shared) {
-    let registry = match icedtea_registry_schema::connect() {
-        Ok(registry) => registry,
-        Err(err) => {
-            tracing::warn!(%err, "cannot reach the registry; the windows have their usual look");
-            return;
-        }
-    };
+fn follow_look(shared: &Shared, registry: Registry) {
     let from = registry.clone();
     let loading = in_background(move || until_it_works(|| Look::load(&from)));
     match loading.recv_timeout(LOOK_WAITS) {

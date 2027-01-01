@@ -1,6 +1,7 @@
 //! A window: the state, and what does its effects.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -15,10 +16,11 @@ use icedtea_ui::window::popup::{PopupAnchorPoint, Positioner};
 use icedtea_ui::window::{Role, SurfaceSpec, Window};
 use jiff::Zoned;
 
-use crate::core::{Effect, Msg, State, update};
+use crate::core::{Effect, Msg, Spot, State, update};
+use crate::kept::Keeper;
 use crate::open::Opener;
 use crate::style;
-use crate::view::{COMMANDS, ITEMS, MIDDLE, REFUSE, SEARCH, menu, menu_size, view};
+use crate::view::{COMMANDS, ITEMS, REFUSE, SEARCH, menu, menu_size, view};
 use crate::work::{PATIENCE, Worker};
 
 /// How long a question is there before it can be answered with yes.
@@ -37,6 +39,8 @@ pub(crate) const SIZE: (u32, u32) = (1000, 608);
 /// Narrower, the way to a folder and the table have no room.
 pub(crate) const MIN_SIZE: (u32, u32) = (640, 360);
 
+type Places = Rc<RefCell<HashMap<String, Rect>>>;
+
 /// The model of the loop: a [`State`], and all that is outside it.
 pub struct Model {
     pub state: State,
@@ -44,14 +48,15 @@ pub struct Model {
     opener: Opener,
     /// Who draws pictures, if there could be one.
     pictures: Option<Sender<PathBuf>>,
-    /// Where the middle of the window is, for the menu.
-    middle: Rc<Cell<Rect>>,
+    keeper: Keeper,
+    /// Where everything with an id was in the last frame.
+    places: Places,
 }
 
 impl Model {
     /// `helper` draws the pictures.
     #[must_use]
-    pub fn new(state: State, tx: InboxSender<Msg>, helper: Helper) -> Self {
+    pub fn new(state: State, tx: InboxSender<Msg>, helper: Helper, keeper: Keeper) -> Self {
         let drawn = tx.clone();
         let pictures = crate::picture::spawn(helper, move |path, picture| {
             let _ = drawn.send(Msg::Pictured { path, picture });
@@ -63,7 +68,8 @@ impl Model {
             pictures: pictures
                 .inspect_err(|err| tracing::warn!(%err, "no thread for pictures"))
                 .ok(),
-            middle: Rc::default(),
+            keeper,
+            places: Rc::default(),
         }
     }
 
@@ -135,7 +141,11 @@ impl Model {
                 Cmd::None
             }
             Effect::SetTitle(title) => Cmd::SetTitle(title),
-            Effect::OpenMenu(x, y) => self.open_menu(x, y),
+            Effect::OpenMenu(at) => self.open_menu(&at),
+            Effect::Keep(change) => {
+                self.keeper.change(change);
+                Cmd::None
+            }
             Effect::CloseMenu(key) => Cmd::ClosePopup(key),
             // Who has just pressed something in the bar goes on with the items.
             Effect::Focus => Cmd::FocusBack {
@@ -149,14 +159,32 @@ impl Model {
         }
     }
 
-    fn open_menu(&self, x: f64, y: f64) -> Cmd<Msg> {
-        let middle = self.middle.get();
-        let at = Rect {
-            x: middle.x + x as f32,
-            y: middle.y + y as f32,
+    fn open_menu(&self, at: &Spot) -> Cmd<Msg> {
+        let places = self.places.borrow();
+        let place = |id: &str| places.get(id).copied();
+        let point = |id, x: f64, y: f64| {
+            place(id).map(|part| Rect {
+                x: part.x + x as f32,
+                y: part.y + y as f32,
+                width: 1.0,
+                height: 1.0,
+            })
+        };
+        let at = match at {
+            Spot::In(part, x, y) => point(part, *x, *y),
+            // What was scrolled away from has its menu where the rest is.
+            Spot::At(id) => place(id).filter(|at| {
+                let part = place(crate::view::WINDOW);
+                part.is_some_and(|all| at.y >= all.y && at.y + at.height <= all.y + all.height)
+            }),
+        };
+        let at = at.or_else(|| point(crate::view::MIDDLE, 20.0, 20.0));
+        let at = at.unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
             width: 1.0,
             height: 1.0,
-        };
+        });
         let choices = self.state.choices();
         let order = self.state.order.clone();
         Cmd::OpenPopup {
@@ -193,7 +221,7 @@ pub fn of_popup(event: PopupEvent) -> Option<Msg> {
 /// The loop of a window, but for the window.
 #[must_use]
 pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, Msg> {
-    let middle = Rc::clone(&model.middle);
+    let places = Rc::clone(&model.places);
     let mut size = (0, 0);
     let sheet = style::following();
     // The loop has nothing it does first.
@@ -205,9 +233,9 @@ pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, 
         .with_popups_dismissed_by_press(true)
         .with_autofocus_id(ITEMS)
         .on_frame(move |window| {
-            if let Some(allocation) = window.allocation(MIDDLE) {
-                middle.set(allocation.border_box);
-            }
+            let all = window.allocations().into_iter();
+            let all = all.map(|(id, allocation)| (id, allocation.border_box));
+            *places.borrow_mut() = all.collect();
             let is_now = window.size();
             if is_now != size && tx.send(Msg::Size(is_now.0, is_now.1)).is_ok() {
                 size = is_now;
@@ -217,7 +245,7 @@ pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, 
 }
 
 /// Have a window on what `state` has, until it is closed.
-pub fn run(state: State, inbox: Inbox<Msg>, tx: InboxSender<Msg>) {
+pub fn run(state: State, inbox: Inbox<Msg>, tx: InboxSender<Msg>, keeper: Keeper) {
     let spec = SurfaceSpec {
         role: Role::Toplevel,
         size: SIZE,
@@ -234,7 +262,7 @@ pub fn run(state: State, inbox: Inbox<Msg>, tx: InboxSender<Msg>) {
         }
     };
     window.set_min_size(MIN_SIZE);
-    let model = Model::new(state, tx.clone(), Helper::default());
+    let model = Model::new(state, tx.clone(), Helper::default(), keeper);
     if let Err(err) = app(model, inbox, tx).run(window) {
         tracing::error!(?err, "the loop of a window stopped");
     }
@@ -269,7 +297,7 @@ mod tests {
     fn each_folder_that_is_asked_for_is_waited_for() {
         let (_inbox, tx) = Inbox::new().expect("an inbox");
         let state = crate::core::tests::state("/nowhere");
-        let mut model = Model::new(state, tx, Helper::default());
+        let mut model = Model::new(state, tx, Helper::default(), Keeper::new(|_| {}));
         assert!(waits(&model.update(Msg::Start)));
         assert!(waits(&model.update(Msg::Go("/nowhere/else".into()))));
         assert!(waits(&model.update(Msg::Reload)));
@@ -365,7 +393,7 @@ mod tests {
             }
             update(&mut state, Msg::Size(SIZE.0, SIZE.1));
             Self {
-                model: Model::new(state, tx, Helper::default()),
+                model: Model::new(state, tx, Helper::default(), Keeper::new(|_| {})),
                 files: files.to_vec(),
                 answers: VecDeque::new(),
                 number: 0,
