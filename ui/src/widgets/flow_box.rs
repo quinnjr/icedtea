@@ -411,7 +411,9 @@ impl FlowBoxC {
                 }
                 if press
                     && self.mode != SelectionMode::Multiple
-                    && self.kept.is_for_none(self.wanted)
+                    && !self
+                        .kept
+                        .opens(self.cursor, focused, &self.selection, self.wanted)
                 {
                     return out;
                 }
@@ -517,7 +519,9 @@ impl FlowBoxC {
             _ => {}
         }
         if changed {
-            self.kept.pick();
+            if matches!(ev, Event::Key(_)) {
+                self.kept.pick();
+            }
             self.apply_selection();
             if let Some(index) = self.selection.first()
                 && let Some(msg) = cx.handlers.fire_index(EventKind::Selected, index)
@@ -829,6 +833,27 @@ mod tests {
         }
         assert_eq!(send(&mut c, &mut ring, key("Right")), [2]);
         assert_eq!(send(&mut c, &mut ring, key("Return")), [102]);
+
+        // The focus alone is no more than that, also after Tab.
+        say(&mut c, -1);
+        for cause in [FocusCause::Programmatic, FocusCause::Pointer] {
+            for (at, cause) in [(4, FocusCause::Keyboard), (3, cause)] {
+                ring.set_focus(Some(&items[at]), cause);
+                send(&mut c, &mut ring, Event::FocusIn { cause });
+            }
+            assert_eq!(send(&mut c, &mut ring, key("Return")), [0; 0], "{cause:?}");
+        }
+
+        // With Tab to another one than is selected, and others come and go: of 1 2 3 4 0, at 4.
+        say(&mut c, 2);
+        ring.set_focus(Some(&items[4]), FocusCause::Keyboard);
+        let cause = FocusCause::Keyboard;
+        send(&mut c, &mut ring, Event::FocusIn { cause });
+        items[0].detach();
+        node.append_child(&items[0]);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [3, 103]);
+        items[0].detach();
+        node.insert_child(0, &items[0]);
 
         // With Tab to one that is not selected, which then moves to the front and back.
         say(&mut c, 2);

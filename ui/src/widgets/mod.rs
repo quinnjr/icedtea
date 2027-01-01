@@ -1085,9 +1085,9 @@ pub(crate) fn pressed_inside(
 /// Which child of a list the keyboard is at, by the child itself: another one that is in its place
 /// later is not what the user has gone to.
 ///
-/// Return opens what is highlighted, or nothing. The user goes to a child, by a key or a click, and
-/// the app names one with [`PropName::Selected`]: whichever was last is where the keyboard is, also
-/// if the focus is still at another child.
+/// Return opens what is highlighted, or what the user has gone to by a key and that has the focus
+/// for it, or nothing: [`Kept::opens`]. Where the app names what is selected, with
+/// [`PropName::Selected`], each name puts an end to where the user has gone before.
 #[derive(Default)]
 pub(crate) struct Kept {
     node: Option<Node>,
@@ -1095,10 +1095,8 @@ pub(crate) struct Kept {
     beside: [Option<Node>; 2],
     /// What [`PropName::Selected`] said last. It holds for whatever is there now.
     asked: Option<Option<usize>>,
-    /// The child that was, or that it was none.
-    named: Option<Option<Node>>,
-    /// The app has named none, and the user has gone to none since.
-    is_unpicked: bool,
+    /// The user has gone to it by a key since.
+    is_picked: bool,
 }
 
 impl Kept {
@@ -1111,6 +1109,7 @@ impl Kept {
 
     pub(crate) fn ask(&mut self, asked: Option<usize>) {
         self.asked = Some(asked);
+        self.is_picked = false;
     }
 
     /// After an event, the keyboard is at `cursor`.
@@ -1145,7 +1144,7 @@ impl Kept {
 
     /// The keyboard is nowhere, and was nowhere.
     pub(crate) fn forget(&mut self) {
-        (self.node, self.beside) = (None, [None, None]);
+        (self.node, self.beside, self.is_picked) = (None, [None, None], false);
     }
 
     /// Before the next one: whether something else is in the place of `cursor`. That goes along
@@ -1179,15 +1178,10 @@ impl Kept {
             return false;
         };
         choose(selection, wanted);
-        let node = wanted.and_then(|at| children.get(at));
-        // The same child again, maybe in another place, does not have the keyboard back from
-        // where the user has gone since.
-        let is_new = !matches!(&self.named, Some(had) if is_same(had.as_ref(), node));
-        if is_new || cursor.is_none() {
+        // The same once more, for other children, leaves the user where they have gone since.
+        if !self.is_picked || cursor.is_none() {
             *cursor = wanted.or(*cursor);
-            self.is_unpicked = wanted.is_none();
         }
-        self.named = Some(node.cloned());
         true
     }
 
@@ -1209,22 +1203,30 @@ impl Kept {
         };
         if goes || !own {
             *cursor = Some(at);
-        } else if cause == FocusCause::Pointer && self.asked.is_some() && selection.is_empty() {
-            self.is_unpicked = true;
         }
-        if cause == FocusCause::Keyboard {
-            self.is_unpicked = false;
-        }
+        self.is_picked = cause == FocusCause::Keyboard;
     }
 
-    /// The user has selected something.
+    /// The user has gone to the cursor by a key.
     pub(crate) fn pick(&mut self) {
-        self.is_unpicked = false;
+        self.is_picked = true;
     }
 
-    /// Whether Return is for no child, as none is highlighted, or another one than is there yet.
-    pub(crate) fn is_for_none(&self, wanted: Option<Option<usize>>) -> bool {
-        self.is_unpicked || wanted.is_some()
+    /// Whether Return is for the child at `cursor`. An app that does not say what is selected has
+    /// it go by the cursor alone.
+    pub(crate) fn opens(
+        &self,
+        cursor: Option<usize>,
+        focused: Option<(usize, bool)>,
+        selection: &types::Selection,
+        wanted: Option<Option<usize>>,
+    ) -> bool {
+        let Some(at) = cursor.filter(|_| self.asked.is_some()) else {
+            return self.asked.is_none();
+        };
+        let has_focus = focused.is_some_and(|(it, _)| it == at);
+        // What is named and not there yet is another one.
+        wanted.is_none() && (selection.contains(at) || self.is_picked && has_focus)
     }
 }
 
