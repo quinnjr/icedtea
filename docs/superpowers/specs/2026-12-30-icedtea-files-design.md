@@ -683,7 +683,7 @@ Until step 9 Thunar runs and owns the name, so it is tested on a private bus. Ou
 Ctrl+L takes `~`, `..`, what is relative to the folder that is open, and `file://` addresses. Every
 sign counts, also a space at the end. A folder whose name is no text, or would show as something
 else, is in the field as its address. A file leads to its folder, with the file selected. If only
-the filter hides it, that is cleared, and if it is a hidden one, the window says so. What is
+the filter hides it, that is cleared, and if it is a hidden one, the window says so, and Ctrl+H shows and selects it. What is
 not there says so, and the field stays. A disk is asked on a thread of its own, and after the usual
 patience the window says that it does not answer.
 

@@ -188,6 +188,10 @@ pub struct State {
     typed: Option<String>,
     /// By which what is found of it is known to be of what is typed now.
     typed_number: u64,
+    /// The number of what is being searched for.
+    finding: Option<u64>,
+    /// The hidden file that was typed, to be selected once those are shown.
+    unseen: Option<Id>,
     opening: Option<Opening>,
     /// By which an answer is known to be of the present one.
     opening_number: u64,
@@ -453,6 +457,8 @@ impl State {
             notice: None,
             typed: None,
             typed_number: 0,
+            finding: None,
+            unseen: None,
             opening: None,
             opening_number: 0,
             started: None,
@@ -479,7 +485,9 @@ impl State {
         let is_first = kept.is_known && !self.kept.is_known;
         self.kept = kept;
         let order = self.order.clone();
-        self.order.has_hidden = self.kept.has_hidden;
+        if self.order.has_hidden != self.kept.has_hidden {
+            self.toggle_hidden();
+        }
         if is_first {
             self.show_as_kept();
         }
@@ -675,16 +683,18 @@ impl State {
         let Some(text) = &self.typed else {
             return Vec::new();
         };
+        // The key is held. With another text it has another number.
+        if self.finding == Some(self.typed_number) {
+            return Vec::new();
+        }
         self.typed_number += 1;
         self.trouble = None;
         match crate::typed::path_of(text, &self.folder, &self.home) {
-            Some(path) => vec![
-                Effect::Find {
-                    number: self.typed_number,
-                    path,
-                },
-                Effect::WaitToFind(self.typed_number),
-            ],
+            Some(path) => {
+                let number = self.typed_number;
+                self.finding = Some(number);
+                vec![Effect::Find { number, path }, Effect::WaitToFind(number)]
+            }
             None => {
                 let text = crate::names::short(text.as_ref());
                 self.trouble = Some(format!("“{text}” is no folder of this computer."));
@@ -694,6 +704,7 @@ impl State {
     }
 
     fn found(&mut self, result: Result<Spotted, String>) -> Vec<Effect> {
+        self.finding = None;
         let Spotted { folder, item } = match result {
             Ok(there) => there,
             // What was typed stays, to be put right.
@@ -715,6 +726,8 @@ impl State {
                 if listed.is_some_and(|all| all.find(id).is_some() && all.get(id).is_none()) {
                     effects.extend(self.filter(""));
                 }
+            }
+            if item.is_some() || hidden.is_some() {
                 effects.extend(self.select(item.clone()));
             }
             self.reveal_again(item);
@@ -722,12 +735,21 @@ impl State {
         } else {
             self.go(folder, item)
         };
-        self.trouble = hidden.map(|id| {
-            let name = crate::names::short(&id);
-            format!("“{name}” is hidden. Ctrl+H shows hidden files.")
-        });
+        self.trouble = hidden.as_ref().map(is_hidden_words);
+        self.unseen = hidden;
         effects.push(Effect::FocusItems);
         effects
+    }
+
+    fn toggle_hidden(&mut self) {
+        self.order.has_hidden = !self.order.has_hidden;
+        let words = self.unseen.as_ref().map(is_hidden_words);
+        if words.is_some() && self.trouble == words {
+            self.trouble = None;
+        }
+        if !self.order.has_hidden {
+            self.unseen = None;
+        }
     }
 
     /// What the user is asked, above the items.
@@ -823,7 +845,7 @@ impl State {
         self.reading = Reading::Counting(0);
         self.order.filter = Arc::from("");
         self.show_as_kept();
-        (self.notice, self.trouble) = (None, None);
+        (self.notice, self.trouble, self.unseen) = (None, None, None);
         self.leave_opening();
         self.leave_path();
         (self.picture, self.drawn) = (None, None);
@@ -1070,7 +1092,15 @@ impl State {
         }
         self.keep_view(&before, &folder, line);
         let is_moved = before.order != folder.order;
+        let has_hidden = folder.order.has_hidden;
         self.reading = Reading::Done(folder);
+        // Unless the user has gone on with another one.
+        if has_hidden
+            && let Some(id) = self.unseen.take()
+            && self.selected.is_none()
+        {
+            self.selected = Some(id);
+        }
         match self.selected_entry() {
             // What was among those shown may not be any more.
             None => {
@@ -1245,6 +1275,12 @@ fn left_of(before: &Folder, folder: &Folder, top: Id) -> Option<Id> {
     let mut near = below.iter().chain(above.iter().rev());
     near.find(|id| there.contains(**id))
         .map(|id| Arc::clone(id))
+}
+
+/// What is said of a file that was typed and is not to be seen.
+fn is_hidden_words(id: &Id) -> String {
+    let name = crate::names::short(id);
+    format!("“{name}” is hidden. Ctrl+H shows hidden files.")
 }
 
 /// What is said while the programs of `groups` start.
@@ -1499,7 +1535,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::Seen(number) if number == state.number => vec![Effect::GoOn],
         Msg::Still(_) | Msg::Seen(_) => Vec::new(),
         Msg::ToggleHidden => {
-            state.order.has_hidden = !state.order.has_hidden;
+            state.toggle_hidden();
             let mut effects = state.arrange_listed();
             effects.push(Effect::Keep(Change::Hidden(state.order.has_hidden)));
             effects
@@ -3209,6 +3245,32 @@ pub(crate) mod tests {
         assert!(!is_drawn(&answer(&mut m, vec![read], all)));
     }
 
+    /// Return that is held does not search again and again for the same: a place that hangs would
+    /// take up all there is to search with. It does once there is an answer, or another text.
+    // Mutation checks: search each time; not again after an answer; not for another text.
+    #[test]
+    fn a_held_return_searches_once() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::AskPath);
+        let searches = |m: &mut State| !update(m, Msg::GoToTyped).is_empty();
+        update(&mut m, Msg::Typed("/net/dead/a".to_owned()));
+        assert!(searches(&mut m));
+        assert!(!searches(&mut m) && !searches(&mut m));
+        update(&mut m, Msg::Typed("/net/dead/b".to_owned()));
+        assert!(searches(&mut m) && !searches(&mut m));
+        let (number, result) = (m.typed_number, Err("It is not there.".to_owned()));
+        update(&mut m, Msg::Found { number, result });
+        assert!(m.notice().is_some());
+        assert!(searches(&mut m) && !searches(&mut m));
+        let number = m.typed_number;
+        update(&mut m, Msg::FoundLate(number));
+        assert!(searches(&mut m) && !searches(&mut m));
+        // The field is gone, and there again.
+        update(&mut m, Msg::LeavePath);
+        update(&mut m, Msg::AskPath);
+        assert!(searches(&mut m));
+    }
+
     /// A typed file is seen, or it is said why not.
     // Mutation checks: say nothing of a hidden one; leave the filter; clear it for each.
     #[test]
@@ -3239,9 +3301,23 @@ pub(crate) mod tests {
         answer(&mut m, read, all.clone());
         assert!(says(&m) && m.selected.is_none());
         let effects = update(&mut m, Msg::ToggleHidden);
+        assert_eq!(m.notice(), None);
         arrange(&mut m, effects);
+        assert_eq!(m.selected, Some(id(".a")));
+        assert_eq!(m.reveal.0, Some(id(".a")));
+        update(&mut m, Msg::Selected(id("a.txt")));
         typed(&mut m, "/srv", ".a");
         assert_eq!((m.notice(), m.selected.clone()), (None, Some(id(".a"))));
+        let effects = update(&mut m, Msg::ToggleHidden);
+        arrange(&mut m, effects);
+        // Who has selected another one since stays there.
+        update(&mut m, Msg::Selected(id("a.txt")));
+        typed(&mut m, "/srv", ".a");
+        assert!(says(&m) && m.selected.is_none());
+        update(&mut m, Msg::Selected(id("b.png")));
+        let effects = update(&mut m, Msg::ToggleHidden);
+        arrange(&mut m, effects);
+        assert_eq!((m.notice(), m.selected.clone()), (None, Some(id("b.png"))));
 
         let effects = update(&mut m, Msg::Filter("txt".to_owned()));
         arrange(&mut m, effects);
