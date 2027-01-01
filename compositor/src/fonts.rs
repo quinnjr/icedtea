@@ -2,8 +2,9 @@
 //! when a title lacks a glyph, as some may have been installed since.
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -85,8 +86,9 @@ impl Fonts {
     pub(crate) fn get(&mut self) -> (&mut FontSystem, &mut SwashCache) {
         let (system, swash) = self.loaded.get_or_insert_with(|| {
             let begun = Instant::now();
+            let stamps = Stamps::before(&self.faces);
             let system = (self.read)();
-            self.faces = Arc::new(faces(&system));
+            self.faces = Arc::new(stamps.faces(&system).0);
             self.next = Instant::now() + self.rest.after(begun.elapsed());
             (system, SwashCache::new())
         });
@@ -112,8 +114,10 @@ impl Fonts {
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
                 let begun = Instant::now();
                 is_asked.store(false, Ordering::SeqCst);
+                let stamps = Stamps::before(&known);
                 let system = read();
-                let faces = faces(&system);
+                let (faces, has_changed) = stamps.faces(&system);
+                is_asked.fetch_or(has_changed, Ordering::SeqCst);
                 let system = (faces != *known).then_some((system, faces));
                 let took = begun.elapsed();
                 let is_awaited = done.send(Reading { system, took }).is_ok();
@@ -160,32 +164,92 @@ impl Fonts {
 }
 
 /// A face, and how its file was: that may be another by the same name.
-type Face = (Option<(PathBuf, u64, Option<SystemTime>)>, u32, String);
+type Face = (Option<(PathBuf, Option<Stamp>)>, u32, String);
 
-fn faces(system: &FontSystem) -> Faces {
-    let mut files = HashMap::new();
-    let faces = system.db().faces().map(|face| {
-        let file = match &face.source {
-            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
-                let (size, changed) = *files.entry(path).or_insert_with(|| {
-                    let file = std::fs::metadata(path).ok();
-                    let changed = file.as_ref().and_then(|file| file.modified().ok());
-                    (file.map_or(0, |file| file.len()), changed)
-                });
-                Some((path.clone(), size, changed))
-            }
-            fontdb::Source::Binary(_) => None,
-        };
-        (file, face.index, face.post_script_name.clone())
-    });
-    faces.collect()
+/// The size of a file, and when it was last changed or put where it is. When it was written is not
+/// enough: what installs a font may keep that.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Stamp {
+    size: u64,
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let file = std::fs::metadata(path).ok()?;
+        Some(Stamp {
+            size: file.size(),
+            changed: (file.ctime(), file.ctime_nsec()),
+        })
+    }
+
+    /// Up to some milliseconds before that, too, as the clock of the files is not as fine.
+    fn is_since(self, begun: SystemTime) -> bool {
+        let begun = begun - Duration::from_millis(20);
+        let begun = begun.duration_since(SystemTime::UNIX_EPOCH);
+        begun.is_ok_and(|begun| {
+            let secs = i64::try_from(begun.as_secs()).unwrap_or(i64::MAX);
+            self.changed >= (secs, i64::from(begun.subsec_nanos()))
+        })
+    }
+}
+
+/// How the files of the fonts were before these are read: one that is replaced meanwhile may have
+/// been read as it was.
+struct Stamps {
+    known: HashMap<PathBuf, Stamp>,
+    begun: SystemTime,
+}
+
+impl Stamps {
+    fn before(known: &Faces) -> Self {
+        let begun = SystemTime::now();
+        let paths = known
+            .iter()
+            .filter_map(|(file, ..)| Some(&file.as_ref()?.0));
+        let paths: HashSet<_> = paths.collect();
+        let known = paths.into_iter();
+        let known = known.filter_map(|path| Some((path.clone(), Stamp::of(path)?)));
+        Stamps {
+            known: known.collect(),
+            begun,
+        }
+    }
+
+    /// The faces of what was read then, and whether the file of one that was known has changed
+    /// since. Such a file has the stamp from before, and a new one that may have changed has none,
+    /// so that it is another the next time.
+    fn faces(&self, system: &FontSystem) -> (Faces, bool) {
+        let mut files = HashMap::new();
+        let mut has_changed = false;
+        let faces = system.db().faces().map(|face| {
+            let file = match &face.source {
+                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                    let stamp = *files.entry(path).or_insert_with(|| {
+                        let now = Stamp::of(path);
+                        match self.known.get(path) {
+                            Some(before) => {
+                                has_changed |= now != Some(*before);
+                                Some(*before)
+                            }
+                            None => now.filter(|now| !now.is_since(self.begun)),
+                        }
+                    });
+                    Some((path.clone(), stamp))
+                }
+                fontdb::Source::Binary(_) => None,
+            };
+            (file, face.index, face.post_script_name.clone())
+        });
+        let faces = faces.collect();
+        (faces, has_changed)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read as _;
-    use std::path::Path;
     use std::sync::atomic::AtomicUsize;
 
     /// Some font of this machine, alone in a directory.
@@ -197,6 +261,8 @@ mod tests {
         });
         let to = dir.join("font");
         std::fs::copy(path.expect("a font"), &to).expect("a copy");
+        // It is no news to what is read from here on.
+        std::thread::sleep(Duration::from_millis(60));
         to
     }
 
@@ -247,6 +313,38 @@ mod tests {
         assert!(drain(&mut fonts, &mut woken), "it is another");
         fonts.lack_a_glyph();
         assert!(!drain(&mut fonts, &mut woken), "it is the same again");
+    }
+
+    /// A font that is replaced just after it was read, by the first reading or a later one, is
+    /// another for the next, which comes by itself, and for that one only.
+    // Mutation checks: take the files as they are after they were read, those that were known or
+    // those that were not; do not look again.
+    #[test]
+    fn a_font_that_is_replaced_as_it_is_read_is_another() {
+        for replaced_at in [0, 1] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let path = font_in(dir.path());
+            let reads = AtomicUsize::new(0);
+            let read = move || {
+                let system = only(&path);
+                if reads.fetch_add(1, Ordering::SeqCst) == replaced_at {
+                    grow(&path);
+                }
+                system
+            };
+            let (mut fonts, mut woken) = fonts(Arc::new(read));
+            fonts.lack_a_glyph();
+            if replaced_at == 1 {
+                assert!(!drain(&mut fonts, &mut woken), "it was the same");
+                assert!(fonts.is_reading(), "it does not look again");
+            }
+            assert!(drain(&mut fonts, &mut woken), "{replaced_at}: another");
+            for _ in 0..2 {
+                assert!(!fonts.is_reading(), "{replaced_at}: it looks for ever");
+                fonts.lack_a_glyph();
+                assert!(!drain(&mut fonts, &mut woken), "{replaced_at}: the same");
+            }
+        }
     }
 
     /// A font that comes while they are being read, and is not among them, is found all the same.
