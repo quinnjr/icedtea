@@ -17,7 +17,8 @@ use icedtea_ui::layout::Align;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::{Frames, ScriptStep};
 use icedtea_ui::view::builders::{
-    ScrolledWindowExt, StackExt, box_, button, label, scrolled_window, stack, stack_page,
+    ScrolledWindowExt, StackExt, box_, button, label, list_box, list_box_row, scrolled_window,
+    stack, stack_page,
 };
 use icedtea_ui::view::{App, Cmd, View};
 use icedtea_ui::widgets::{Orientation, Policy};
@@ -51,6 +52,8 @@ enum Msg {
     Reveal(&'static str),
     /// So many rows came above the others.
     Above(usize),
+    /// The keyboard goes there.
+    Focus(&'static str),
 }
 
 type Seen = Rc<RefCell<Vec<Msg>>>;
@@ -69,8 +72,12 @@ fn update(m: &mut Model, msg: Msg) -> Cmd<Msg> {
     if let Msg::Above(rows) = &msg {
         m.above = *rows;
     }
+    let cmd = match &msg {
+        Msg::Focus(id) => Cmd::FocusId((*id).to_owned()),
+        _ => Cmd::None,
+    };
     m.seen.borrow_mut().push(msg);
-    Cmd::None
+    cmd
 }
 
 fn rows(count: usize) -> View<Msg> {
@@ -762,5 +769,66 @@ fn rows_that_come_above_do_not_move_what_is_in_view() {
             place,
             "{rows:?}"
         );
+    }
+}
+
+/// A list is longer than its page: that it gets the keyboard is no reason to show its beginning to
+/// who has scrolled on. One that is out of view, or nearly, comes into it.
+// Mutation checks: show the beginning in any case; never.
+#[test]
+fn a_list_that_gets_the_keyboard_stays_where_it_is() {
+    fn list(m: &Model) -> View<Msg> {
+        let rows = (0..ROWS).map(|at| list_box_row(label("").height_request(30)).key(at));
+        let px = i32::try_from(m.above).expect("few");
+        let above = (px > 0).then(|| label("").id("above").height_request(px));
+        let list = list_box(rows).id("rows").halign(Align::Fill);
+        let content = box_(Orientation::Vertical, above.into_iter().chain([list]));
+        framed(scrolled_window(content).on_scrolled(Msg::Scrolled))
+    }
+    let places = |above: usize, by: f32| {
+        let before = || {
+            let start = vec![ScriptStep::Message(Msg::Above(above))];
+            let turn = vec![at(50.0, 100.0), wheel(by)];
+            steps(vec![start, settle(), turn, settle()])
+        };
+        let focus = vec![ScriptStep::Message(Msg::Focus("rows"))];
+        let after = steps(vec![before(), focus, settle()]);
+        [before(), after].map(|steps| alloc(&run(list, steps).2, "rows").1)
+    };
+    for by in [1.0, 300.0, 10_000.0] {
+        let [before, after] = places(0, by);
+        assert!(before < HEADER);
+        assert_eq!(before, after, "{by}");
+    }
+    for (above, by) in [(1000, 0.0), (1000, 900.0), (100, 0.0)] {
+        let [before, after] = places(above, by);
+        assert!(before > HEADER + 50.0, "{above}: {before}");
+        assert!((HEADER..HEADER + 10.0).contains(&after), "{above}: {after}");
+    }
+}
+
+/// That there is less to scroll is told of if the view moves with it, wherever the pointer is.
+// Mutation check: say nothing if something else has found out first.
+#[test]
+fn a_shorter_content_is_told_of() {
+    fn fewer(m: &Model) -> View<Msg> {
+        let content = rows(ROWS - m.above);
+        framed(scrolled_window(content).on_scrolled(Msg::Scrolled))
+    }
+    for pointer in [100.0, 5.0] {
+        let end = vec![at(50.0, 100.0), wheel(10_000.0), at(50.0, pointer)];
+        let less = vec![ScriptStep::Message(Msg::Above(8))];
+        let (_, seen, report) = run(fewer, steps(vec![settle(), end, settle(), less, settle()]));
+        let scrolled: Vec<_> = seen
+            .into_iter()
+            .filter_map(|msg| match msg {
+                Msg::Scrolled(to) => Some(to),
+                _ => None,
+            })
+            .collect();
+        let by = HEADER - alloc(&report, "rows").1;
+        assert_eq!(scrolled.len(), 2, "{scrolled:?}");
+        assert_eq!(scrolled[1], by);
+        assert!(scrolled[1] < scrolled[0]);
     }
 }

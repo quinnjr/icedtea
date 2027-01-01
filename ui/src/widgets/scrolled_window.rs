@@ -59,6 +59,13 @@ fn revealing_offset(offset: f32, max: f32, (start, size): (f32, f32), page: f32)
     (offset + delta).clamp(0.0, max)
 }
 
+/// Whether `(start, size)`, which has no room on a page `page` long, takes up most of it as it is:
+/// a list that gets the focus is where the user has left it.
+fn fills_page(offset: f32, (start, size): (f32, f32), page: f32) -> bool {
+    let shown = (start + size).min(offset + page) - start.max(offset);
+    size + 2.0 * REVEAL_MARGIN > page && shown * 2.0 >= page
+}
+
 /// Content-size hints GTK derives layout from (`GtkScrolledWindow`'s
 /// `min/max-content-{width,height}` and `propagate-natural-{width,height}`),
 /// handed to the layout tree through [`Viewport`].
@@ -110,6 +117,8 @@ pub struct ScrolledWindowC {
     shifted: i64,
     /// What was in view before there was less room, to be brought back.
     lost: Option<Node>,
+    /// The offset is another since there was less to scroll, and nobody has been told.
+    untold: bool,
     /// A frame is owed: the offset or extent moved after the last layout.
     dirty: bool,
     /// This controller's own root node.
@@ -287,10 +296,12 @@ impl ScrolledWindowC {
             }
             self.extent = extent;
             let (max_x, max_y) = self.max_offset();
+            let before = self.offset;
             self.offset = (
                 self.offset.0.clamp(0.0, max_x),
                 self.offset.1.clamp(0.0, max_y),
             );
+            self.untold |= self.offset != before;
             self.dirty = true;
         }
     }
@@ -312,6 +323,17 @@ impl ScrolledWindowC {
     /// Scroll just far enough that `node`, a descendant of the content, is
     /// inside the viewport. Returns whether the node could be located.
     fn reveal_node(&mut self, tree: &LayoutTree, node: &Node) -> bool {
+        self.reveal_unless(tree, node, |_, _, _| false)
+    }
+
+    /// The same, but along no axis that is `well` as it is: by the offset, where `node` is in the
+    /// content, and the page.
+    fn reveal_unless(
+        &mut self,
+        tree: &LayoutTree,
+        node: &Node,
+        well: fn(f32, (f32, f32), f32) -> bool,
+    ) -> bool {
         let (Some(clip), Some(applied), Some(alloc)) = (
             tree.viewport_clip(&self.root),
             tree.viewport_offset(&self.root),
@@ -321,14 +343,18 @@ impl ScrolledWindowC {
         };
         let (max_x, max_y) = self.max_offset();
         let target = alloc.border_box;
+        let along = |offset, max, place, page| match well(offset, place, page) {
+            true => offset,
+            false => revealing_offset(offset, max, place, page),
+        };
         let wanted = (
-            revealing_offset(
+            along(
                 self.offset.0,
                 max_x,
                 (target.x - clip.x + applied.0, target.width),
                 clip.width,
             ),
-            revealing_offset(
+            along(
                 self.offset.1,
                 max_y,
                 (target.y - clip.y + applied.1, target.height),
@@ -764,7 +790,7 @@ impl ScrolledWindowC {
         if bars != (self.hbar.is_some(), self.vbar.is_some()) {
             self.dirty = true;
         }
-        if self.offset == before {
+        if !std::mem::take(&mut self.untold) && self.offset == before {
             return Vec::new();
         }
         self.dirty = true;
@@ -821,6 +847,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 _ => None,
             },
             lost: None,
+            untold: false,
             shifted: props.int(PropName::ScrollShift, 0),
             scroll_to: match props.get(PropName::ScrollTo) {
                 Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
@@ -958,7 +985,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 if let Some(node) = cx.focus.focus()
                     && !node.ptr_eq(&self.root)
                 {
-                    self.reveal_node(cx.tree, &node);
+                    self.reveal_unless(cx.tree, &node, fills_page);
                 }
                 return self.settle(before, cx);
             }

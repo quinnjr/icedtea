@@ -2,7 +2,7 @@
 
 use crate::css::node::Node;
 use crate::layout::{BoxDirection, Container};
-use crate::view::controller::DndState;
+use crate::view::controller::{DndState, Phase};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{BaselinePosition, Orientation};
 use crate::widgets::{Universal, WidgetEnum as _, prop_bool, prop_i64, prop_u16};
@@ -132,12 +132,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for BoxC {
         // arm inside `GenericC`, and D19 keys off `cx.handled`, which
         // nothing here ever set for a `Key` event either way.
         match ev {
-            Event::Key(key) => cx
-                .handlers
-                .fire_key(EventKind::of_key(key), key)
-                .into_iter()
-                .inspect(|_| cx.handled = true)
-                .collect(),
+            Event::Key(key) => {
+                let is_declined = key.pressed && cx.phase != Phase::Capture;
+                let declined = || {
+                    let handlers = is_declined.then_some(cx.handlers)?;
+                    handlers.fire_key(EventKind::KeyDeclined, key)
+                };
+                let msg = cx.handlers.fire_key(EventKind::of_key(key), key);
+                let msg = msg.or_else(declined);
+                cx.handled |= msg.is_some();
+                msg.into_iter().collect()
+            }
             _ => Vec::new(),
         }
     }

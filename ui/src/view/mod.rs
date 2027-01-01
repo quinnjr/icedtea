@@ -1271,6 +1271,9 @@ pub enum EventKind {
     KeyReleased,
     /// A wheel was turned over this node, by so many notches.
     Wheel,
+    /// A key was pressed that nothing had a use for which is further in: the
+    /// other way round from [`Self::KeyPressed`], of which a box hears first.
+    KeyDeclined,
 }
 
 impl EventKind {
@@ -1314,6 +1317,7 @@ impl EventKind {
         EventKind::Hover,
         EventKind::KeyReleased,
         EventKind::Wheel,
+        EventKind::KeyDeclined,
     ];
 }
 
@@ -1861,7 +1865,7 @@ mod tests {
 
     #[test]
     fn the_event_kind_table_is_the_contract_s_eighteen_plus_m5_d5s_three() {
-        assert_eq!(EventKind::ALL.len(), 30);
+        assert_eq!(EventKind::ALL.len(), 31);
         assert_eq!(EventKind::ALL[0], EventKind::Click);
         assert_eq!(EventKind::ALL[17], EventKind::DateSelected);
         assert_eq!(EventKind::ALL[20], EventKind::PointerUp);
@@ -1874,10 +1878,11 @@ mod tests {
         // And the release of a key.
         assert_eq!(EventKind::ALL[28], EventKind::KeyReleased);
         assert_eq!(EventKind::ALL[29], EventKind::Wheel);
+        assert_eq!(EventKind::ALL[30], EventKind::KeyDeclined);
         let mut sorted = EventKind::ALL.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 30);
+        assert_eq!(sorted.len(), 31);
     }
 
     #[test]
