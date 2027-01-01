@@ -216,6 +216,19 @@ impl Entry {
         })
     }
 
+    /// One that was given up gets one try, if it is long enough ago. Returns whether it does.
+    fn try_once_more(&mut self, now: Instant) -> bool {
+        let since = now.saturating_duration_since(self.checked);
+        let is_due = self.given_up && !self.busy && self.wanted.is_empty();
+        if !is_due || since < RECHECK_GIVEN_UP {
+            return false;
+        }
+        self.epoch += 1;
+        self.tries = TRIES.len() - 1;
+        self.due = now;
+        true
+    }
+
     /// What to say of it while there is no picture.
     fn without(&self) -> Look {
         match (self.wanted.is_empty() && !self.busy, self.tries) {
@@ -347,6 +360,8 @@ impl Table {
         }
         let entry = self.icons.get_mut(icon).expect("just inserted");
         entry.used = now;
+        // Not every program has someone who calls `recheck`, and a disk that hung does not for ever.
+        entry.try_once_more(now);
         entry.listen(listener);
         entry
     }
@@ -510,11 +525,10 @@ pub(crate) fn recheck() {
         if entry.busy || !entry.wanted.is_empty() {
             continue;
         }
-        if entry.given_up && since >= RECHECK_GIVEN_UP {
-            entry.epoch += 1;
-            entry.tries = TRIES.len() - 1;
-            entry.due = now;
-        } else if !entry.given_up && is_path(&icon.icon) && since >= RECHECK {
+        if entry.try_once_more(now) {
+            continue;
+        }
+        if !entry.given_up && is_path(&icon.icon) && since >= RECHECK {
             entry.epoch += 1;
             entry.due = now;
         }
@@ -774,6 +788,33 @@ mod tests {
             run(&mut entry, drawing(vec![], end));
             assert!(!entry.is_missed && entry.given_up != finishes);
         }
+    }
+
+    /// One that was given up while the disk hung is tried again for whoever still looks for it, in
+    /// a while and once.
+    // Mutation checks: do not try again; do so at once, or each time that someone looks.
+    #[test]
+    fn a_look_gives_one_more_try() {
+        let mut table = Table::default();
+        let icon = icon("tick");
+        let entry = table.entry(&icon, None);
+        entry.want(SIZE, true);
+        run(entry, drawing(vec![], End::Stuck(1)));
+        for (ago, tries) in [(RECHECK_GIVEN_UP / 2, false), (RECHECK_GIVEN_UP, true)] {
+            let then = Instant::now().checked_sub(ago).expect("uptime");
+            table.icons.get_mut(&icon).expect("it").checked = then;
+            for _ in 0..3 {
+                let entry = table.entry(&icon, None);
+                entry.want(SIZE, true);
+                assert_eq!(!entry.wanted.is_empty(), tries, "{ago:?}");
+            }
+        }
+        let entry = table.entry(&icon, None);
+        assert_eq!(entry.epoch, 1);
+        run(entry, drawing(vec![], End::Cut));
+        let entry = table.entry(&icon, None);
+        entry.want(SIZE, true);
+        assert!(entry.given_up && entry.wanted.is_empty());
     }
 
     /// A stuck helper is not given company.
