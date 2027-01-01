@@ -49,6 +49,8 @@ enum Msg {
     Clicked(usize),
     Scrolled(f64),
     Reveal(&'static str),
+    /// So many rows came above the others.
+    Above(usize),
 }
 
 type Seen = Rc<RefCell<Vec<Msg>>>;
@@ -56,12 +58,16 @@ type Seen = Rc<RefCell<Vec<Msg>>>;
 struct Model {
     seen: Seen,
     reveal: &'static str,
+    above: usize,
     shape: fn(&Model) -> View<Msg>,
 }
 
 fn update(m: &mut Model, msg: Msg) -> Cmd<Msg> {
     if let Msg::Reveal(id) = &msg {
         m.reveal = id;
+    }
+    if let Msg::Above(rows) = &msg {
+        m.above = *rows;
     }
     m.seen.borrow_mut().push(msg);
     Cmd::None
@@ -116,6 +122,7 @@ fn run(shape: fn(&Model) -> View<Msg>, steps: Vec<ScriptStep<Msg>>) -> (Frames, 
     let model = Model {
         seen: Rc::clone(&seen),
         reveal: "",
+        above: 0,
         shape,
     };
     let frames = App::new(model, update, |m: &Model| (m.shape)(m))
@@ -723,4 +730,37 @@ fn a_hidden_page_keeps_its_scroll_position() {
     )
     .2;
     assert_eq!(alloc(&end, "row0").1, alloc(&start, "row0").1 - 90.0);
+}
+
+/// The view stays with what is in it when rows come and go above, in the very frame they do.
+// Mutation checks: do not move; move by the sum and not by what came since.
+#[test]
+fn rows_that_come_above_do_not_move_what_is_in_view() {
+    fn growing(m: &Model) -> View<Msg> {
+        let new = (0..m.above).map(|at| button("").id(&format!("new{at}")).halign(Align::Fill));
+        let rows = new.chain([rows(ROWS)]);
+        let px = i64::try_from(m.above).expect("few") * ROW as i64;
+        let content = box_(Orientation::Vertical, rows);
+        framed(scrolled_window(content).scroll_shift(px))
+    }
+    let at_first = || steps(vec![settle(), vec![at(50.0, 100.0), wheel(95.0)], settle()]);
+    let (_, _, before) = run(growing, at_first());
+    let place = alloc(&before, "row5");
+    for rows in [vec![2], vec![3, 1]] {
+        let change = rows
+            .iter()
+            .map(|rows| ScriptStep::CaptureOf(Msg::Above(*rows)));
+        let (_, _, after) = run(growing, steps(vec![at_first(), change.collect()]));
+        assert_eq!(alloc(&after, "row5"), place, "{rows:?}");
+        let end = vec![
+            at_first(),
+            vec![ScriptStep::Message(Msg::Above(rows[0]))],
+            settle(),
+        ];
+        assert_eq!(
+            alloc(&run(growing, steps(end)).2, "row5"),
+            place,
+            "{rows:?}"
+        );
+    }
 }

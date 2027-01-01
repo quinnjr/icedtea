@@ -279,6 +279,9 @@ pub enum PropName {
     /// `Prop::Int`: which request `ScrollTo` is. A change repeats it, for the
     /// same id scrolled out of view since.
     ScrollRequest,
+    /// `Prop::Int`: how many px the content has grown above what is in view, since the beginning.
+    /// A change moves the view along with it, in the same frame.
+    ScrollShift,
     /// `Prop::Str`: what an assistive technology calls the widget, when that is
     /// not the text it shows.
     AccessibleName,
@@ -506,7 +509,7 @@ impl PropName {
     #[must_use]
     pub fn all_scroll() -> &'static [PropName] {
         use PropName::*;
-        &[ScrollTo, ScrollReset, ScrollRequest]
+        &[ScrollTo, ScrollReset, ScrollRequest, ScrollShift]
     }
 }
 
@@ -1976,7 +1979,8 @@ mod tests {
             &[
                 PropName::ScrollTo,
                 PropName::ScrollReset,
-                PropName::ScrollRequest
+                PropName::ScrollRequest,
+                PropName::ScrollShift
             ]
         );
         assert_eq!(PropName::ALL.len(), 97);

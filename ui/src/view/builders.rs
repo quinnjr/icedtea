@@ -515,6 +515,10 @@ pub trait ScrolledWindowExt<Msg>: Sized {
     /// same id: the user may have scrolled away from it.
     #[must_use]
     fn scroll_request(self, n: i64) -> Self;
+    /// Stay with what is in view while the content grows or shrinks above it: by how many px it
+    /// has so far, all in all.
+    #[must_use]
+    fn scroll_shift(self, px: i64) -> Self;
     /// Go back to the start when `content` changes: name what is being shown,
     /// and different content in the same scroller does not open part-way down.
     #[must_use]
@@ -560,6 +564,9 @@ impl<Msg: Clone + 'static> ScrolledWindowExt<Msg> for View<Msg> {
     }
     fn scroll_request(self, n: i64) -> Self {
         self.prop(PropName::ScrollRequest, Prop::Int(n))
+    }
+    fn scroll_shift(self, px: i64) -> Self {
+        self.prop(PropName::ScrollShift, Prop::Int(px))
     }
     fn scroll_reset(self, content: &str) -> Self {
         self.prop(PropName::ScrollReset, content)

@@ -106,6 +106,8 @@ pub struct ScrolledWindowC {
     reveal: Option<std::rc::Rc<str>>,
     /// The `scroll_to` id itself, for `scroll_request` to ask for again.
     scroll_to: Option<std::rc::Rc<str>>,
+    /// How far the content has grown above the view so far, px.
+    shifted: i64,
     /// What was in view before there was less room, to be brought back.
     lost: Option<Node>,
     /// A frame is owed: the offset or extent moved after the last layout.
@@ -819,6 +821,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 _ => None,
             },
             lost: None,
+            shifted: props.int(PropName::ScrollShift, 0),
             scroll_to: match props.get(PropName::ScrollTo) {
                 Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
                 _ => None,
@@ -872,6 +875,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             }
             PropName::ScrollRequest => {
                 self.reveal = self.scroll_to.clone();
+                self.dirty = true;
+            }
+            PropName::ScrollShift => {
+                let shifted = match value {
+                    Prop::Int(px) => *px,
+                    _ => 0,
+                };
+                // The end is where the next layout finds it.
+                let by = (shifted - std::mem::replace(&mut self.shifted, shifted)) as f32;
+                self.offset.1 = (self.offset.1 + by).max(0.0);
                 self.dirty = true;
             }
             PropName::ScrollReset => {
