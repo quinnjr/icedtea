@@ -6,14 +6,17 @@
 //! notification.
 
 use std::collections::HashMap;
-use std::os::unix::process::ExitStatusExt as _;
+use std::io::Read as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{NOTIF_BUS_NAME, NOTIF_PATH};
 use icedtea_ui::view::InboxSender;
+use rustix::fs::OFlags;
+use rustix::process::{Pid, Signal, kill_process_group};
 use zbus::Variant;
 use zbus::connection::Builder;
 
@@ -26,6 +29,10 @@ const EARLY: Duration = Duration::from_secs(10);
 
 /// How long the notification daemon has to answer.
 const ANSWER: Duration = Duration::from_secs(5);
+
+/// How long `xdg-mime` has to answer. It looks through all entries of programs, and those may be
+/// where nothing answers.
+const QUERY: Duration = Duration::from_secs(3);
 
 /// What folders are opened by if the user has no program for them: the one that says so, and ours.
 /// That does not claim folders in its entry, as it would be taken for one that was chosen.
@@ -46,17 +53,58 @@ impl Default for ForFolders {
 
 impl ForFolders {
     /// Ours, if `xdg-mime` knows of none. `xdg-open` would go on to a web browser then, and says
-    /// only in the end that there was nothing.
-    fn ours(&self) -> Option<Command> {
+    /// only in the end that there was nothing. An error is an `xdg-mime` that did not answer in
+    /// time: it was killed, and is still to be waited for.
+    fn ours(&self) -> Result<Option<Command>, Child> {
         let path = std::env::var_os("PATH");
-        let asks = resolve_on_path(&self.asks, path.as_deref())?;
-        let ours = resolve_on_path(&self.ours, path.as_deref())?;
-        let answer = Command::new(asks)
+        let of = |name| resolve_on_path(name, path.as_deref());
+        let (Some(asks), Some(ours)) = (of(&self.asks), of(&self.ours)) else {
+            return Ok(None);
+        };
+        // It is a script: what it runs is in its group, to be killed with it.
+        let query = Command::new(asks)
             .args(["query", "default", "inode/directory"])
-            .output()
-            .ok()?;
-        let is_none = answer.status.success() && answer.stdout.trim_ascii().is_empty();
-        is_none.then(|| Command::new(ours))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn();
+        let Ok(mut query) = query else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        let status = loop {
+            match query.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if start.elapsed() < QUERY => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    if let Err(err) = kill_process_group(Pid::from_child(&query), Signal::KILL) {
+                        tracing::warn!(%err, "xdg-mime is not killed");
+                    }
+                    return Err(query);
+                }
+                Err(_) => return Ok(None),
+            }
+        };
+        let is_none = status.success() && says_nothing(&mut query);
+        Ok(is_none.then(|| Command::new(ours)))
+    }
+}
+
+/// Whether this, which has ended, has said nothing. Something that it left behind may still have the
+/// other end, so this does not wait for more.
+fn says_nothing(ended: &mut Child) -> bool {
+    let Some(mut said) = ended.stdout.take() else {
+        return false;
+    };
+    if rustix::fs::fcntl_setfl(&said, OFlags::NONBLOCK).is_err() {
+        return false;
+    }
+    let mut start = [0; 256];
+    match said.read(&mut start) {
+        Ok(length) => start[..length].trim_ascii().is_empty(),
+        Err(err) => err.kind() == std::io::ErrorKind::WouldBlock,
     }
 }
 
@@ -202,7 +250,18 @@ impl Opener {
             .name("xdg-open-reaper".into())
             .spawn(move || {
                 let is_folder = Path::new(&of).is_dir();
-                let ours = is_folder.then(|| opener.for_folders.ours()).flatten();
+                let ours = match is_folder.then(|| opener.for_folders.ours()) {
+                    Some(Ok(ours)) => ours,
+                    Some(Err(mut killed)) => {
+                        tracing::warn!(path = of, "xdg-mime does not answer");
+                        let why = "The system did not say in time which program opens folders.";
+                        // First, as even what is killed may take its time.
+                        opener.tell(Failure::new(&of, why));
+                        let _ = killed.wait();
+                        return;
+                    }
+                    None => None,
+                };
                 let mut command = ours.unwrap_or_else(|| Command::new(program));
                 match command.arg(&of).spawn() {
                     Ok(child) => opener.wait(child, &of),
@@ -310,6 +369,50 @@ mod tests {
             ours: "/nonexistent/icedtea-files".into(),
         };
         (opener, notices)
+    }
+
+    /// If it is not known in time what opens folders the user is told so. Nothing is opened, and
+    /// nothing is left behind.
+    // Mutation checks: wait for as long as it takes; kill `xdg-mime` alone; do not reap it; go on
+    // to `xdg-open`.
+    #[test]
+    fn an_xdg_mime_that_hangs_is_ended_and_told() {
+        let dir = tempfile::tempdir().expect("a home");
+        let at = |name: &str| dir.path().join(name);
+        for name in ["asks", "theirs", "ours", "Music"] {
+            std::fs::create_dir(at(name)).expect("a directory");
+        }
+        let pids = at("pids").display().to_string();
+        let hangs =
+            format!("sleep 600 &\necho $$ $! > '{pids}.part'; mv '{pids}.part' '{pids}'; wait");
+        let notes = format!("echo > '{}'", at("note").display());
+        let (mut opener, notices) = opener();
+        opener.for_folders = ForFolders {
+            asks: program(&at("asks"), &hangs),
+            ours: program(&at("ours"), &notes),
+        };
+        let folder = at("Music").display().to_string();
+        let theirs = program(&at("theirs"), &notes);
+        opener.open(&theirs, &folder).expect("it starts");
+        let pids = wait_for(|| std::fs::read_to_string(&pids).ok());
+        // The state is what follows the name.
+        let state = |pid: &str| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            stat.rsplit_once(") ")?.1.chars().next()
+        };
+        let [query, child] = pids.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("{pids:?}");
+        };
+        assert!(state(query).is_some() && state(child).is_some(), "both run");
+        let failure = notices.recv_timeout(LONG).expect("the user is told");
+        let why = "The system did not say in time which program opens folders.";
+        assert_eq!(failure, Failure::new(&folder, why));
+        wait_for(|| state(query).is_none().then_some(()));
+        // Whoever has it now reaps it, or not.
+        wait_for(|| matches!(state(child), None | Some('Z')).then_some(()));
+        // Whatever is started would be by now.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!at("note").exists(), "nothing is opened");
     }
 
     /// A folder is opened by our own file manager only if there is none that the user has. What is
