@@ -60,6 +60,9 @@ pub trait LabelExt<Msg>: Sized {
     /// `GtkLabel:max-width-chars`: as wide as so many digits at most, where it wraps or
     /// ellipsizes; no limit if that is not positive.
     fn max_width_chars(self, n: i32) -> Self;
+    /// With [`LabelExt::lines`]: as many of them as there is room for in this height, in px, and
+    /// one at least. Some letters take more of it than others.
+    fn lines_within(self, height: i32) -> Self;
     /// `GtkLabel::activate-link`.
     fn on_activate_link(self, f: impl Fn(&str) -> Msg + 'static) -> Self;
 }
@@ -100,6 +103,9 @@ impl<Msg: Clone + 'static> LabelExt<Msg> for View<Msg> {
     }
     fn max_width_chars(self, n: i32) -> Self {
         self.prop(PropName::MaxLength, Prop::Int(i64::from(n)))
+    }
+    fn lines_within(self, height: i32) -> Self {
+        self.prop(PropName::MaxContentHeight, Prop::Int(i64::from(height)))
     }
     fn on_activate_link(self, f: impl Fn(&str) -> Msg + 'static) -> Self {
         self.on(EventKind::ActivateLink, Handler::Text(Rc::new(f)))
@@ -198,6 +204,8 @@ pub struct LabelC {
     lines: Option<usize>,
     /// [`LabelExt::max_width_chars`].
     most_chars: Option<usize>,
+    /// The height that the lines are to be within, in px.
+    most_height: Option<usize>,
     /// How wide that is, in the font it was measured in.
     most: Option<(TextStyle, f32)>,
     xalign: f32,
@@ -258,7 +266,16 @@ impl LabelC {
         };
         self.layouts
             .fit(&mut self.layout, &self.plain, width, |style| {
-                TextLayout::build_marked(&self.plain, &self.spans, style, cx.fonts, fit)
+                let mut build =
+                    |fit| TextLayout::build_marked(&self.plain, &self.spans, style, cx.fonts, fit);
+                let mut layout = build(fit);
+                if let (Some(_), Some(most)) = (fit.max_lines, self.most_height) {
+                    while layout.size().1 > most as f32 && layout.line_count() > 1 {
+                        let max_lines = Some(layout.line_count() - 1);
+                        layout = build(Fit { max_lines, ..fit });
+                    }
+                }
+                layout
             });
     }
 
@@ -394,6 +411,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             },
             lines: lines_from(props.get(PropName::Rows)),
             most_chars: lines_from(props.get(PropName::MaxLength)),
+            most_height: lines_from(props.get(PropName::MaxContentHeight)),
             most: None,
             xalign: props.float(PropName::Xalign, 0.5) as f32,
             markup: Markup::from_prop(props.get(PropName::Markup)),
@@ -436,6 +454,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             }
             PropName::Rows => self.lines = lines_from(Some(value)),
             PropName::MaxLength => self.most_chars = lines_from(Some(value)),
+            PropName::MaxContentHeight => self.most_height = lines_from(Some(value)),
             PropName::Markup => self.markup = Markup::from_prop(Some(value)),
             PropName::Selectable => self.selectable = matches!(value, Prop::Bool(true)),
             PropName::Xalign => {
@@ -553,6 +572,44 @@ mod tests {
 
     /// It is as wide as so many digits at most, and then has more lines; without a limit, or with
     /// one that is not reached, it is as wide as its text.
+    /// Lines that are high are fewer, and there is always one.
+    // Mutation check: leave out the limit in `fit`.
+    #[test]
+    fn there_are_as_many_lines_as_there_is_room_for() {
+        for (line, within, expected) in [(20, 40, 40), (21, 40, 21), (50, 40, 50), (20, 0, 60)] {
+            let probe = App::new(
+                (),
+                |(), (): ()| crate::view::Cmd::None,
+                move |()| {
+                    let text = label("one two three four five six seven eight")
+                        .wrap(true)
+                        .ellipsize(Ellipsize::End)
+                        .max_width_chars(6)
+                        .lines(3)
+                        .lines_within(within)
+                        .id("text");
+                    crate::view::builders::box_(crate::widgets::Orientation::Horizontal, [text])
+                },
+            )
+            .probe(
+                (900, 200),
+                crate::css::cascade::CompiledSheet::compile(&format!(
+                    "label {{ line-height: {line}px; }}"
+                )),
+                crate::text::FontDatabase::probe_only(),
+                crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                Rc::new(crate::anim::ManualClock::new()),
+            )
+            .expect("it lays out");
+            let mut nodes = probe.root().descendants();
+            let node = nodes.find(|node| node.id().is_some_and(|id| id.as_str() == "text"));
+            let at = probe
+                .allocation(&node.expect("the label"))
+                .expect("a place");
+            assert_eq!(at.content_box.height, expected as f32, "{line} {within}");
+        }
+    }
+
     // Mutation checks: do not look at the limit in `fit`; do not take a new one.
     #[test]
     fn a_label_is_no_wider_than_it_is_told_to_be() {
