@@ -216,12 +216,16 @@ in every window. So one folder that hangs would end watching for all.
   some, the folder is listed anew. A callback can be lost, so input and a new size count as well.
 - The folder itself moved, deleted, unmounted or replaced by another: it is listed anew, which leads
   to the nearest one above that is there.
+- Nothing tells of a disk that is mounted over the folder, or of another folder at its path since
+  one above was renamed. So when the window gets the focus, or is seen again, the thread that
+  watches compares the device and the number of the folder with what is at the path now.
 - The kernel gives out a limited number of watches. Without one the window lists anew when it gets
   the focus, and F5 always does.
 - **inotify knows nothing of what another computer changes on a network folder.** The same two rules
   cover it: the focus, and F5. This goes for NFS, SMB, AFS, Ceph, 9P and all of FUSE.
 - The selection and what is at the top of the view survive, as both go by id, and a new name is
-  followed. While the pointer moves or a button is down, a change waits until the pointer has been
+  followed, unless there is something by the old one again: programs that save put the old version
+  aside that way. While the pointer moves or a button is down, a change waits until the pointer has been
   still for 300 ms.
 
 ## File operations
@@ -672,7 +676,8 @@ Until step 9 Thunar runs and owns the name, so it is tested on a private bus. Ou
 
 Ctrl+L takes `~`, `..`, what is relative to the folder that is open, and `file://` addresses. Every
 sign counts, also a space at the end. A folder whose name is no text, or would show as something
-else, is in the field as its address. A file leads to its folder, with the file selected. What is
+else, is in the field as its address. A file leads to its folder, with the file selected. If only
+the filter hides it, that is cleared, and if it is a hidden one, the window says so. What is
 not there says so, and the field stays. A disk is asked on a thread of its own, and after the usual
 patience the window says that it does not answer.
 

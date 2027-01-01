@@ -282,6 +282,14 @@ impl Worker {
         }
     }
 
+    /// Find out whether the folder that is watched is still the one at its path, and have it read
+    /// again if not.
+    pub fn look_again(&self) {
+        if let Some(watched) = &self.reader.runs.all().watched {
+            watched.ask();
+        }
+    }
+
     /// Have `folder` as it is after `changes` in this order, instead of any that is still to be
     /// made.
     pub fn arrange(
@@ -417,6 +425,14 @@ impl Reader {
                 return;
             }
             let changes = match news {
+                News::Asked if watch.is_at(path) => {
+                    if !self.runs.rests(id) {
+                        return;
+                    }
+                    // Nothing is told of that is to be seen first.
+                    watch.brake().release();
+                    continue;
+                }
                 News::Names(names, renamed) if watch.is_at(path) => {
                     let go_on = || self.runs.goes_on(id);
                     listing::read_again(path, names, go_on).map(|entries| {
@@ -746,6 +762,35 @@ mod tests {
         while hears(&inbox, 2).is_some() {
             worker.go_on();
         }
+    }
+
+    /// Nobody tells of another folder at the same path. Who asks hears of it, and of nothing if it
+    /// is the same; what changes is told of as before.
+    // Mutation checks: do not ask; have it read again in any case; go on with the brake on.
+    #[test]
+    fn another_folder_at_the_path_is_read() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (above, folder) = (dir.path().join("above"), dir.path().join("above/it"));
+        std::fs::create_dir_all(&folder).expect("made");
+        let (inbox, tx) = Inbox::new().expect("an inbox");
+        let worker = Worker::new(tx);
+        worker.list(1, folder.clone(), Order::default(), None);
+        told(&inbox);
+        worker.go_on();
+        let is_silent = || {
+            std::thread::sleep(Duration::from_millis(300));
+            inbox.try_recv().is_none()
+        };
+        worker.look_again();
+        assert!(is_silent(), "it is the same");
+        std::fs::write(folder.join("a"), "").expect("written");
+        assert!(hears(&inbox, 1).is_some(), "the brake is off");
+        worker.go_on();
+        std::fs::rename(&above, dir.path().join("other")).expect("renamed");
+        std::fs::create_dir_all(&folder).expect("made");
+        assert!(is_silent(), "nobody tells of that");
+        worker.look_again();
+        assert!(hears(&inbox, 1).is_none(), "all of it is to be read");
     }
 
     /// Going in and out of folders leaves nothing behind, and neither does a window that closes.

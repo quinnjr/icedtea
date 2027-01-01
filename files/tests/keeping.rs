@@ -5,7 +5,7 @@ mod support;
 
 use std::time::Duration;
 
-use icedtea_harness::Compositor;
+use icedtea_harness::{Compositor, InputMethodClient};
 use icedtea_registry_schema::ColorScheme;
 use support::{Files, LEFT, POLL, RIGHT, fill, until};
 
@@ -15,6 +15,7 @@ const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
 const KEY_CTRL: u32 = 29;
 const KEY_H: u32 = 35;
+const KEY_F: u32 = 33;
 const KEY_L: u32 = 38;
 const KEY_SHIFT: u32 = 42;
 const KEY_F10: u32 = 68;
@@ -218,4 +219,39 @@ fn a_way_can_be_typed() {
     title(&compositor, "Home");
     files.wait_for("open");
     std::thread::sleep(POLL);
+}
+
+/// Both fields take what an input method makes, and nothing of it before it is done.
+// Mutation checks: filter by what is still being composed; do not have the whole path selected.
+#[test]
+fn an_input_method_can_be_used_in_both_fields() {
+    let compositor = Compositor::spawn();
+    let mut method = InputMethodClient::spawn(&compositor.socket);
+    let mut files = Files::open(&compositor, ColorScheme::Dark, |home| {
+        fill(home);
+        std::fs::create_dir(home.join("文档")).expect("made");
+    });
+    files.wait_for("item Documents");
+    std::thread::sleep(PAUSE);
+    files.chord(KEY_CTRL, KEY_F);
+    assert!(method.wait_until(|it| it.activates() == 1));
+    method.send_commit(Some("wen"), None, None);
+    std::thread::sleep(PAUSE);
+    assert!(files.place("item Documents").is_some(), "it is not done");
+    method.send_commit(None, Some("文"), None);
+    gone(&files, "item Documents");
+    files.keyboard.key_press(KEY_ESC);
+    files.wait_for("item Documents");
+
+    files.chord(KEY_CTRL, KEY_L);
+    let is_new = |it: &InputMethodClient| it.activates() > it.deactivates() && it.activates() >= 2;
+    assert!(method.wait_until(is_new));
+    std::thread::sleep(PAUSE);
+    method.pump();
+    method.send_commit(Some("wen dang"), None, None);
+    std::thread::sleep(PAUSE);
+    method.send_commit(None, Some("~/文档"), None);
+    std::thread::sleep(PAUSE);
+    files.keyboard.key_press(KEY_ENTER);
+    title(&compositor, "文档");
 }

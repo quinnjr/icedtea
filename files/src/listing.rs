@@ -47,11 +47,16 @@ pub struct Entry {
     pub facts: Option<Facts>,
 }
 
+/// By its name, as everywhere.
+#[must_use]
+pub fn is_hidden(id: &OsStr) -> bool {
+    id.as_bytes().starts_with(b".")
+}
+
 impl Entry {
-    /// By its name, as everywhere.
     #[must_use]
     pub fn is_hidden(&self) -> bool {
-        self.id.as_bytes().starts_with(b".")
+        is_hidden(&self.id)
     }
 
     /// Whether there may be something to open: a folder, or a file with a program for it.
@@ -165,6 +170,16 @@ pub struct Changes {
     /// From which name to which, in this order.
     pub renamed: Vec<(Id, Id)>,
     pub free: Option<u64>,
+}
+
+impl Changes {
+    /// Which new names to follow. Where there is something by the old name again, that is what the
+    /// user knows by it: many programs put the old version aside under another name and write a
+    /// new file.
+    pub fn moved(&self) -> impl Iterator<Item = &(Id, Id)> {
+        let is_there = |id: &Id| matches!(self.entries.get(id), Some(Some(_)));
+        self.renamed.iter().filter(move |(from, _)| !is_there(from))
+    }
 }
 
 /// A folder that was read, in order.
@@ -283,6 +298,12 @@ impl Folder {
     #[must_use]
     pub fn place_of(&self, id: &OsStr) -> Option<usize> {
         self.iter().position(|entry| &*entry.id == id)
+    }
+
+    /// One of all there are, also if it is not to be seen.
+    #[must_use]
+    pub fn find(&self, id: &OsStr) -> Option<&Entry> {
+        self.entries.iter().find(|entry| &*entry.id == id)
     }
 
     /// One of those that are seen.

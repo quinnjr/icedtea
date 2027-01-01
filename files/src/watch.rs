@@ -40,6 +40,8 @@ pub enum News {
     Names(HashSet<Id>, Vec<(Id, Id)>),
     /// So much, or something so large, that all of it is to be read.
     Anew,
+    /// Nothing, but somebody wants to know whether this is still the folder at its path.
+    Asked,
 }
 
 /// Holds a [`Watch`] back, and ends it, from another thread.
@@ -47,6 +49,7 @@ pub enum News {
 pub struct Brake {
     wake: OwnedFd,
     is_off: AtomicBool,
+    is_asked: AtomicBool,
     is_over: AtomicBool,
 }
 
@@ -57,6 +60,7 @@ impl Brake {
         Ok(Self {
             wake: eventfd(0, flags)?,
             is_off: AtomicBool::new(false),
+            is_asked: AtomicBool::new(false),
             is_over: AtomicBool::new(false),
         })
     }
@@ -64,6 +68,12 @@ impl Brake {
     /// What was told last has been seen: there can be more.
     pub fn release(&self) {
         self.is_off.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    /// Have [`News::Asked`] come, once it is off.
+    pub fn ask(&self) {
+        self.is_asked.store(true, Ordering::Release);
         self.wake();
     }
 
@@ -182,6 +192,10 @@ impl Watch {
             // Each time before it sleeps: what wakes it does so once.
             if self.brake.is_over() {
                 return None;
+            }
+            if self.brake.is_asked.swap(false, Ordering::AcqRel) {
+                self.brake.is_off.store(false, Ordering::Release);
+                return Some(News::Asked);
             }
             if !self.has_some() {
                 self.brake.sleep(Some(&self.inotify), None);

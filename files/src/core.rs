@@ -13,7 +13,9 @@ use jiff::Zoned;
 
 use crate::kept::{Change, Kept, Shows};
 use crate::kinds;
-use crate::listing::{By, Changes, Entry, Failure, Folder, Id, MOST_READ, Order, Sorting, What};
+use crate::listing::{
+    self, By, Changes, Entry, Failure, Folder, Id, MOST_READ, Order, Sorting, What,
+};
 use crate::open::{Group, Plan, Question, no_answer};
 use crate::places::Place;
 use crate::style::Look;
@@ -274,6 +276,8 @@ pub enum Msg {
     Still(u64),
     /// The user has seen the folder of this number as it was told of last.
     Seen(u64),
+    /// The window is seen, after another one had the focus.
+    IsBack,
     /// Show hidden ones, or don't.
     ToggleHidden,
     /// Show only what has this in its name.
@@ -358,6 +362,10 @@ pub enum Effect {
     WaitUntilStill(u64),
     /// Say with this number when the window was seen as it is then.
     TellWhenSeen(u64),
+    /// Have [`Msg::IsBack`] come with the next frame that is seen.
+    TellWhenBack,
+    /// Find out whether the folder that is watched is still the one at its path.
+    LookAgain,
     /// More of what changes in the folder can be told of.
     GoOn,
     /// Find out what these are, and which programs open them.
@@ -686,16 +694,29 @@ impl State {
             }
         };
         self.leave_path();
+        let hides = |id: &Id| listing::is_hidden(id) && !self.order.has_hidden;
+        let (hidden, item) = match item {
+            Some(id) if hides(&id) => (Some(id), None),
+            item => (None, item),
+        };
         let mut effects = if folder == self.folder {
-            let effects = match item {
-                Some(_) => self.select(item.clone()),
-                None => Vec::new(),
-            };
+            let mut effects = Vec::new();
+            if let Some(id) = &item {
+                let listed = self.listed();
+                if listed.is_some_and(|all| all.find(id).is_some() && all.get(id).is_none()) {
+                    effects.extend(self.filter(""));
+                }
+                effects.extend(self.select(item.clone()));
+            }
             self.reveal_again(item);
             effects
         } else {
             self.go(folder, item)
         };
+        self.trouble = hidden.map(|id| {
+            let name = crate::names::short(&id);
+            format!("“{name}” is hidden. Ctrl+H shows hidden files.")
+        });
         effects.push(Effect::FocusItems);
         effects
     }
@@ -948,6 +969,17 @@ impl State {
         }
     }
 
+    fn is_watched(&self) -> bool {
+        self.listed().is_some_and(|folder| folder.is_watched)
+    }
+
+    /// Nobody tells of another folder that is at this path now: of a disk that was mounted there,
+    /// or if one above has another name.
+    fn look_again(&self) -> Vec<Effect> {
+        let is_due = self.is_watched() && !self.is_reading;
+        is_due.then_some(Effect::LookAgain).into_iter().collect()
+    }
+
     fn does_not_answer(&mut self) {
         self.is_late = true;
         if self.listed().is_none() {
@@ -968,6 +1000,9 @@ impl State {
         let is_first = !matches!(self.reading, Reading::Done(_));
         let selected = self.selected.as_deref();
         let is_gone = selected.is_some_and(|id| folder.place_of(id).is_none());
+        let facts = |folder: &Folder| folder.find(selected?).and_then(|entry| entry.facts);
+        let (before, after) = (self.listed().and_then(|old| facts(old)), facts(&folder));
+        let is_other = before.zip(after).is_some_and(|(old, new)| old != new);
         let is_whole = folder.is_whole;
         let returns_to = self.returns_to.as_deref();
         let place = returns_to.and_then(|id| folder.place_of(id));
@@ -980,6 +1015,10 @@ impl State {
         if is_gone {
             self.selected = None;
             self.picture = None;
+        }
+        if is_other {
+            // The picture stays until there is a new one.
+            self.drawn = None;
         }
         let mut effects = Vec::new();
         // By date or by size it may be elsewhere once those are known. If it is not, the user may
@@ -1014,7 +1053,7 @@ impl State {
         let (row, per_row) = self.lines();
         let line_in = |folder: &Folder, id: &Id| folder.place_of(id).map(|at| at / per_row);
         let line = self.top.as_ref().and_then(|id| line_in(&before, id));
-        for (from, to) in changes.iter().flat_map(|changes| &changes.renamed) {
+        for (from, to) in changes.iter().flat_map(|changes| changes.moved()) {
             self.renamed(from, to);
         }
         if before.order.filter != folder.order.filter {
@@ -1474,11 +1513,14 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::Found { .. } | Msg::FoundLate(_) => Vec::new(),
         // Of a folder that is not watched, or not well, this is when one sees what has changed.
         Msg::Active(true) => {
-            let is_watched = state.listed().is_some_and(|folder| folder.is_watched);
-            let is_due = !is_watched && !state.is_reading;
-            is_due.then(|| state.read()).into_iter().collect()
+            if !state.is_watched() && !state.is_reading {
+                return vec![state.read()];
+            }
+            state.look_again()
         }
-        Msg::Active(false) => Vec::new(),
+        // It may be out of sight now, and then this comes once it is not any more.
+        Msg::Active(false) => vec![Effect::TellWhenBack],
+        Msg::IsBack => state.look_again(),
         Msg::Pictured { path, picture } => {
             let id = state.selected.clone();
             if let Some(id) = id.filter(|id| state.folder.join(&**id) == path) {
@@ -2768,7 +2810,8 @@ pub(crate) mod tests {
     #[test]
     fn what_is_not_watched_is_read_when_the_window_is_used() {
         let mut m = opened("/home/me");
-        assert!(update(&mut m, Msg::Active(false)).is_empty());
+        assert_eq!(update(&mut m, Msg::Active(false)), [Effect::TellWhenBack]);
+        assert!(update(&mut m, Msg::IsBack).is_empty());
         let effects = update(&mut m, Msg::Active(true));
         assert!(matches!(&effects[..], [Effect::List { .. }]), "{effects:?}");
         assert!(
@@ -2787,7 +2830,14 @@ pub(crate) mod tests {
                 now,
             },
         );
-        assert!(update(&mut m, Msg::Active(true)).is_empty());
+        // Of one that is, only whether it is still the same.
+        for msg in [Msg::Active(true), Msg::IsBack] {
+            assert_eq!(update(&mut m, msg), [Effect::LookAgain]);
+        }
+        let _ = m.read();
+        for msg in [Msg::Active(true), Msg::IsBack] {
+            assert!(update(&mut m, msg).is_empty());
+        }
     }
 
     /// As the registry has it.
@@ -2982,6 +3032,122 @@ pub(crate) mod tests {
             "{choices:?}"
         );
         assert!(matches!(choices.last(), Some(Choice::Above(name, _)) if name == "Home"));
+    }
+
+    /// Tell of what has changed, and have it shown.
+    fn show(m: &mut State, what: &[(&str, Option<Entry>)], renamed: &[(&str, &str)]) {
+        tell(m, what, renamed);
+        let number = m.number;
+        let effects = update(m, Msg::Still(number));
+        arrange(m, effects);
+    }
+
+    /// A file stays selected however a program saves it, and one that is renamed does too.
+    // Mutation checks: follow each new name; follow none.
+    #[test]
+    fn a_file_that_is_saved_stays_selected() {
+        let new = || Some(entry("a.txt", What::File, 5_000, 1));
+        let old = || Some(entry("a.txt~", What::File, 4_000, 0));
+        let aside = [("a.txt", "a.txt~")];
+        let selected = || {
+            let mut m = opened("/home/me");
+            update(&mut m, Msg::Selected(id("a.txt")));
+            m
+        };
+        // Put aside, written anew, and the old one removed: all at once, or a while later.
+        let mut m = selected();
+        show(&mut m, &[("a.txt", new()), ("a.txt~", None)], &aside);
+        assert_eq!(m.selected, Some(id("a.txt")));
+        let mut m = selected();
+        show(&mut m, &[("a.txt", new()), ("a.txt~", old())], &aside);
+        assert_eq!(m.selected, Some(id("a.txt")), "a backup that stays");
+        show(&mut m, &[("a.txt~", None)], &[]);
+        assert_eq!(m.selected, Some(id("a.txt")));
+        // Written beside it, and put in its place.
+        let mut m = selected();
+        let over = [(".a.tmp", "a.txt")];
+        show(&mut m, &[("a.txt", new()), (".a.tmp", None)], &over);
+        assert_eq!(m.selected, Some(id("a.txt")));
+        assert_eq!(m.selected_entry().and_then(Entry::bytes), Some(5_000));
+        // Only renamed, also twice.
+        let mut m = selected();
+        show(&mut m, &[("a.txt", None), ("a.txt~", old())], &aside);
+        assert_eq!(m.selected, Some(id("a.txt~")));
+        let twice = [("a.txt~", "b"), ("b", "c")];
+        let c = Some(entry("c", What::File, 4_000, 0));
+        show(&mut m, &[("a.txt~", None), ("b", None), ("c", c)], &twice);
+        assert_eq!(m.selected, Some(id("c")));
+    }
+
+    /// The picture of a file that is another one since is drawn anew, also if the whole folder was
+    /// read again.
+    // Mutation checks: leave it; draw it each time.
+    #[test]
+    fn a_folder_that_is_read_again_has_new_pictures() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Size(900, 600));
+        let draws = [Effect::Draw("/home/me/b.png".into())];
+        assert_eq!(update(&mut m, Msg::Selected(id("b.png"))), draws);
+        let is_drawn = |effects: &[Effect]| effects.contains(&draws[0]);
+        let read = m.read();
+        assert!(!is_drawn(&answer(&mut m, vec![read], some())));
+        let mut all = some();
+        all[2] = entry("b.png", What::File, 200, 5);
+        let read = m.read();
+        assert!(is_drawn(&answer(&mut m, vec![read], all.clone())));
+        let read = m.read();
+        assert!(!is_drawn(&answer(&mut m, vec![read], all)));
+    }
+
+    /// A typed file is seen, or it is said why not.
+    // Mutation checks: say nothing of a hidden one; leave the filter; clear it for each.
+    #[test]
+    fn a_typed_file_is_to_be_seen() {
+        let mut all = some();
+        all.push(entry(".a", What::File, 1, 0));
+        let mut m = state("/home/me");
+        let read = m.read();
+        answer(&mut m, vec![read], all.clone());
+        let typed = |m: &mut State, folder: &str, item: &str| {
+            update(m, Msg::AskPath);
+            update(m, Msg::Typed("x".to_owned()));
+            update(m, Msg::GoToTyped);
+            let there = Spotted {
+                folder: folder.into(),
+                item: Some(id(item)),
+            };
+            let (number, result) = (m.typed_number, Ok(there));
+            update(m, Msg::Found { number, result })
+        };
+        let says = |m: &State| {
+            m.notice()
+                .is_some_and(|notice| notice.contains("“.a” is hidden"))
+        };
+        typed(&mut m, "/home/me", ".a");
+        assert!(says(&m) && m.selected.is_none());
+        let read = typed(&mut m, "/srv", ".a");
+        answer(&mut m, read, all.clone());
+        assert!(says(&m) && m.selected.is_none());
+        let effects = update(&mut m, Msg::ToggleHidden);
+        arrange(&mut m, effects);
+        typed(&mut m, "/srv", ".a");
+        assert_eq!((m.notice(), m.selected.clone()), (None, Some(id(".a"))));
+
+        let effects = update(&mut m, Msg::Filter("txt".to_owned()));
+        arrange(&mut m, effects);
+        typed(&mut m, "/srv", "a.txt");
+        assert_eq!(
+            (&*m.order.filter, m.selected.clone()),
+            ("txt", Some(id("a.txt")))
+        );
+        let effects = typed(&mut m, "/srv", "b.png");
+        arrange(&mut m, effects);
+        assert_eq!(
+            (&*m.order.filter, m.selected.clone()),
+            ("", Some(id("b.png")))
+        );
+        assert_eq!(m.reveal.0, Some(id("b.png")));
+        assert!(m.selected_entry().is_some());
     }
 
     /// What has changed in a folder is nothing to the one that is gone to.

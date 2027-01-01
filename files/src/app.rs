@@ -110,6 +110,11 @@ impl Model {
                 Cmd::WhenStill(RESTS, Rc::new(move || Msg::Still(number)))
             }
             Effect::TellWhenSeen(number) => Cmd::WhenSeen(Rc::new(move || Msg::Seen(number))),
+            Effect::TellWhenBack => Cmd::WhenSeen(Rc::new(|| Msg::IsBack)),
+            Effect::LookAgain => {
+                self.worker.look_again();
+                Cmd::None
+            }
             Effect::GoOn => {
                 self.worker.go_on();
                 Cmd::None
