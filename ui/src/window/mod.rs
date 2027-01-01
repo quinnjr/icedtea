@@ -2140,6 +2140,14 @@ impl Window {
     /// A text that was told before stands until the session ends. So one without a text begins
     /// another session.
     pub fn ime_sync(&mut self, snapshot: crate::text_input::Snapshot) {
+        self.ime_tell(snapshot, zwp_text_input_v3::ChangeCause::InputMethod);
+    }
+
+    fn ime_tell(
+        &mut self,
+        snapshot: crate::text_input::Snapshot,
+        cause: zwp_text_input_v3::ChangeCause,
+    ) {
         if !self.state.ime_enabled {
             return;
         }
@@ -2157,6 +2165,7 @@ impl Window {
         let (x, y, width, height) = commit.cursor_rect;
         if let Some(text) = commit.surrounding {
             text_input.set_surrounding_text(text, commit.cursor, commit.anchor);
+            text_input.set_text_change_cause(cause);
             self.state.ime_has_text = true;
         }
         text_input.set_content_type(wire_hint(commit.hint), wire_purpose(commit.purpose));
@@ -2168,16 +2177,23 @@ impl Window {
         }
     }
 
-    /// Whether [`Self::ime_moved`] would tell of this place, and may do so later.
-    pub(crate) fn may_ime_wait(&self, place: crate::text_input::CaretPlace) -> bool {
-        self.state.ime_enabled && self.state.ime_pending.may_wait(place)
+    /// Whether [`Self::ime_shown`] would tell of nothing but another place, and may do so later.
+    pub(crate) fn may_ime_wait(&self, snapshot: &crate::text_input::Snapshot) -> bool {
+        self.state.ime_enabled && self.state.ime_pending.may_wait(snapshot)
     }
 
-    /// Tell a live IME session that the caret is at `place` now, as when the field was laid out
-    /// for the first time or has moved. A no-op if it was told so before, or of nothing yet.
-    pub fn ime_moved(&mut self, place: crate::text_input::CaretPlace) {
-        if let Some(snapshot) = self.state.ime_pending.moved(place) {
-            self.ime_sync(snapshot);
+    /// Tell a live IME session of the field as it is shown now: it was laid out for the first time
+    /// or has moved, or the text or the caret in it is another by a key, a click or the app. A no-op
+    /// if it was told so before, or of nothing yet.
+    pub fn ime_shown(&mut self, snapshot: crate::text_input::Snapshot) {
+        if self.state.ime_pending.has_begun() {
+            // So that it can let go of what was being composed elsewhere.
+            let cause = if self.state.ime_pending.is_other_text(&snapshot) {
+                zwp_text_input_v3::ChangeCause::Other
+            } else {
+                zwp_text_input_v3::ChangeCause::InputMethod
+            };
+            self.ime_tell(snapshot, cause);
         }
     }
 

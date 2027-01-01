@@ -720,13 +720,23 @@ impl TextEditState {
         tree: &LayoutTree,
         node: &Node,
     ) -> Cmd<Msg> {
+        Cmd::ImeSync(self.snapshot(hint, purpose, tree, node))
+    }
+
+    fn snapshot(
+        &self,
+        hint: ContentHint,
+        purpose: ContentPurpose,
+        tree: &LayoutTree,
+        node: &Node,
+    ) -> Snapshot {
         let (hint, purpose) = self.content(hint, purpose);
         let at = self.place(tree, node);
-        Cmd::ImeSync(if self.may_be_told() {
+        if self.may_be_told() {
             Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
         } else {
             Snapshot::without_text(hint, purpose, at)
-        })
+        }
     }
 
     /// Where the caret is on the surface, and stays while something is composed there; of a text
@@ -744,12 +754,18 @@ impl TextEditState {
         caret_surface_rect(tree, node, &caret, (scroll - self.inset, -above))
     }
 
-    /// The same as it is shown now, once it is: see
-    /// [`Controller::caret_place`](crate::view::Controller::caret_place).
+    /// See [`Controller::input_shown`](crate::view::Controller::input_shown). That the text is
+    /// hidden or shown now is for [`Self::ime_catch_up`] to say.
     #[must_use]
-    pub fn shown_place(&self, tree: &LayoutTree, node: &Node) -> Option<CaretPlace> {
-        tree.allocation(node)?;
-        Some(self.place(tree, node))
+    pub fn input_shown(
+        &self,
+        hint: ContentHint,
+        purpose: ContentPurpose,
+        tree: &LayoutTree,
+        node: &Node,
+    ) -> Option<Snapshot> {
+        tree.allocation(node).filter(|_| !self.is_ime_behind())?;
+        Some(self.snapshot(hint, purpose, tree, node))
     }
 
     /// Push the `ImeSync` for a buffer or caret move while focused. For a text that was shown and is

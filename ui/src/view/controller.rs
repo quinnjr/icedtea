@@ -336,13 +336,14 @@ pub trait Controller<Msg>: std::any::Any {
         false
     }
 
-    /// Where the caret is on the surface, as it is shown now: an input method is told of it when it
-    /// has moved without a key, as with the layout. `None` if there is no text to write in.
-    fn caret_place(
+    /// What an input method is to know of the text as it is shown now: it is told after each layout
+    /// of what is new, as the caret moves without a letter and the app writes, too. `None` if there
+    /// is no text to write in.
+    fn input_shown(
         &self,
         _tree: &crate::layout::LayoutTree,
         _node: &Node,
-    ) -> Option<crate::text_input::CaretPlace> {
+    ) -> Option<crate::text_input::Snapshot> {
         None
     }
 

@@ -339,7 +339,7 @@ impl Snapshot {
 /// `tree.allocation(node)` is absolute (surface space); the `caret` rect the
 /// layout reports is relative to the shaped line's origin, which paints at
 /// the content-box origin minus the scroll offset. Falls back to an empty
-/// rect at the origin when nothing is laid out yet — `Window::ime_moved`
+/// rect at the origin when nothing is laid out yet — `Window::ime_shown`
 /// after the layout repairs it.
 #[must_use]
 pub fn caret_surface_rect(
@@ -395,22 +395,36 @@ impl PendingState {
         Some(next)
     }
 
-    /// The last commit with the caret at `place`, if that is elsewhere.
+    /// Whether anything was committed since the session began.
     #[must_use]
-    pub fn moved(&self, place: CaretPlace) -> Option<Snapshot> {
-        let last = self.last.as_ref()?;
-        (last.cursor_rect != place).then(|| Snapshot {
-            cursor_rect: place,
-            ..last.clone()
-        })
+    pub fn has_begun(&self) -> bool {
+        self.last.is_some()
     }
 
-    /// Whether [`Self::moved`] may wait until the input method is quiet. Not the first place of a
-    /// field that had none yet: the words are to be there from the start.
+    /// Whether `snapshot` has another text than the last commit, or the caret elsewhere in it.
     #[must_use]
-    pub fn may_wait(&self, place: CaretPlace) -> bool {
-        let last = self.last.as_ref().map(|last| last.cursor_rect);
-        last.is_some_and(|last| last != place && last != (0, 0, 0, 0))
+    pub fn is_other_text(&self, snapshot: &Snapshot) -> bool {
+        fn text(it: &Snapshot) -> (Option<&str>, i32, i32) {
+            (it.surrounding.as_deref(), it.cursor, it.anchor)
+        }
+        self.last
+            .as_ref()
+            .is_some_and(|last| text(last) != text(snapshot))
+    }
+
+    /// Whether `snapshot` is news that may wait until the input method is quiet: that the caret is
+    /// seen elsewhere, and nothing else. Not the first place of a field that had none yet: the
+    /// words are to be there from the start.
+    #[must_use]
+    pub fn may_wait(&self, snapshot: &Snapshot) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            let was = last.cursor_rect;
+            let is_same_text = Snapshot {
+                cursor_rect: was,
+                ..snapshot.clone()
+            } == *last;
+            is_same_text && was != snapshot.cursor_rect && was != (0, 0, 0, 0)
+        })
     }
 
     /// Forget the last commit, so the next staged snapshot is always sent.
@@ -438,19 +452,38 @@ mod tests {
         }
     }
 
-    // Mutation check: let the first place wait as any other.
+    // Mutation checks: let the first place wait as any other; let another caret in the text wait.
     #[test]
     fn only_a_place_after_the_first_may_wait() {
         let mut pending = PendingState::new();
-        let place = (10, 20, 1, 16);
-        assert!(!pending.may_wait(place), "nothing is told yet");
-        pending.stage(snapshot("a"));
+        let at = |y: i32| Snapshot {
+            cursor_rect: (10, y, 1, 16),
+            ..snapshot("ab")
+        };
+        assert!(!pending.may_wait(&at(20)), "nothing is told yet");
+        pending.stage(snapshot("ab"));
         pending.take_commit().expect("a change");
-        assert!(!pending.may_wait(place), "it is at no place yet");
-        pending.stage(pending.moved(place).expect("a place"));
+        assert!(!pending.may_wait(&at(20)), "it is at no place yet");
+        pending.stage(at(20));
         pending.take_commit().expect("a change");
-        assert!(!pending.may_wait(place), "it is there");
-        assert!(pending.may_wait((10, 40, 1, 16)));
+        assert!(!pending.may_wait(&at(20)), "it is there");
+        assert!(pending.may_wait(&at(40)));
+        let (cursor, anchor) = (
+            Snapshot {
+                cursor: 1,
+                ..at(40)
+            },
+            Snapshot {
+                anchor: 0,
+                ..at(40)
+            },
+        );
+        assert!(!pending.may_wait(&cursor), "what is deleted is there");
+        assert!(!pending.may_wait(&anchor), "what is written replaces that");
+        assert!(!pending.may_wait(&Snapshot {
+            cursor_rect: (10, 40, 1, 16),
+            ..snapshot("b")
+        }));
     }
 
     #[test]

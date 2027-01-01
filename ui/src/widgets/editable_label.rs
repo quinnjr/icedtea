@@ -91,12 +91,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         Kind::EditableLabel
     }
 
-    fn caret_place(
+    fn input_shown(
         &self,
         tree: &crate::layout::LayoutTree,
         node: &Node,
-    ) -> Option<crate::text_input::CaretPlace> {
-        self.edit.shown_place(tree, node)
+    ) -> Option<crate::text_input::Snapshot> {
+        self.edit
+            .input_shown(ContentHint::NONE, ContentPurpose::Normal, tree, node)
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {

@@ -1039,3 +1039,139 @@ fn composing_in_a_full_field_loses_nothing() {
         }
     }
 }
+
+/// An input method knows at all times what it is in the middle of: of a caret that moves without a
+/// letter, by a key or a click, of what is selected, and of a text that the app has put in. Each is
+/// one message, and what it deletes then is what it means. That it was not its own doing it is told,
+/// too. A word that is being composed is where the caret is, and is written there.
+// Mutation checks: tell of a place only; do not say that it was somebody else.
+#[test]
+fn an_input_method_knows_where_it_is_in_the_text() {
+    use icedtea_ui::view::builders::search_entry;
+    use icedtea_ui::widgets::text_view::text_view;
+    const ABC: [u32; 3] = [30, 48, 46];
+    const Z: u32 = 44;
+    const CTRL: u32 = 29;
+    const SHIFT: u32 = 42;
+    const LEFT: u32 = 105;
+    const HOME: u32 = 102;
+    const ITS_OWN: Option<u32> = Some(0);
+    const OTHER: Option<u32> = Some(1);
+    const TITLE_BAR_HEIGHT: i32 = 28;
+    let compositor = Compositor::spawn();
+    let mut im = InputMethodClient::spawn(&compositor.socket);
+    let mut vk = VirtualKeyboardClient::spawn(&compositor.socket);
+    let mut pointer = VirtualPointerClient::spawn(&compositor.socket);
+    let (width, height) = compositor.output_size();
+    for index in 0..3 {
+        let title = format!("ime-within-{index}");
+        let socket_path = compositor.socket_path().to_path_buf();
+        let field: Arc<Mutex<Option<(i32, i32)>>> = Arc::default();
+        let (seen, its_title) = (field.clone(), title.clone());
+        std::thread::spawn(move || {
+            let window = open_window(&socket_path, &its_title);
+            // It takes all of it away at a `z`.
+            let update = |text: &mut String, new: String| {
+                *text = if new.contains('z') {
+                    String::new()
+                } else {
+                    new
+                };
+                Cmd::None
+            };
+            let view = move |text: &String| {
+                let field = match index {
+                    0 => entry(text),
+                    1 => search_entry(text),
+                    _ => text_view(text),
+                };
+                let field = field.id("field").on_change(str::to_owned);
+                let field = scrolled_window(field).hscrollbar_policy(Policy::Never);
+                let field = field.vscrollbar_policy(Policy::Never);
+                let field = field.max_content_width(220).width_request(220);
+                box_(Orientation::Vertical, [field.halign(Align::Start)])
+            };
+            let _ = App::new(String::new(), update, view)
+                .with_autofocus_id("field")
+                .on_frame(move |window| {
+                    let points = window.probe_points().into_iter();
+                    let mut points = points.filter(|point| point.label == "field");
+                    *seen.lock().expect("field") = points.next().map(|point| (point.x, point.y));
+                })
+                .run(window);
+        });
+        let sessions = index + 1;
+        assert!(im.wait_until(|im| im.activates() == sessions), "no session");
+        std::thread::sleep(Duration::from_millis(400));
+        im.pump();
+        let mut dones = im.dones();
+        let mut is_told = |im: &mut InputMethodClient, what: &str, expected: (&str, u32, u32)| {
+            let is_it = |im: &InputMethodClient| {
+                let last = im.surroundings().last();
+                last.is_some_and(|it| (it.0.as_str(), it.1, it.2) == expected)
+            };
+            assert!(
+                im.wait_until(is_it),
+                "{index} {what}: {:?}",
+                im.surroundings().last()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+            im.pump();
+            assert_eq!(im.dones() - dones, 1, "{index} {what}: messages");
+            dones = im.dones();
+            im.text_change_causes().last().copied()
+        };
+        for (key, text) in ABC.into_iter().zip(["a", "ab", "abc"]) {
+            vk.key_press(key);
+            let end = text.len() as u32;
+            is_told(&mut im, "a letter", (text, end, end));
+        }
+        vk.key_press(LEFT);
+        assert_eq!(is_told(&mut im, "left", ("abc", 2, 2)), OTHER);
+        vk.key_down(SHIFT);
+        vk.key_press(LEFT);
+        vk.key_up(SHIFT);
+        assert_eq!(is_told(&mut im, "selected", ("abc", 1, 2)), OTHER);
+        vk.key_press(HOME);
+        is_told(&mut im, "home", ("abc", 0, 0));
+        vk.key_down(CTRL);
+        vk.key_press(ABC[0]);
+        vk.key_up(CTRL);
+        is_told(&mut im, "all", ("abc", 3, 0));
+        vk.key_press(HOME);
+        is_told(&mut im, "home", ("abc", 0, 0));
+
+        // While it is composing: the word goes to where the caret is now.
+        im.send_commit(Some("ni"), None, None);
+        std::thread::sleep(Duration::from_millis(200));
+        let windows = compositor.snapshot().windows;
+        let window = windows.iter().find(|window| window.title == title);
+        let at = window.expect("the window").geometry;
+        let (x, y) = field.lock().expect("field").expect("a place");
+        // Past the end of the text.
+        let (x, y) = (at.x + x + 60, at.y + TITLE_BAR_HEIGHT + y);
+        pointer.motion_absolute(x.into(), y.into(), width as u32, height as u32);
+        pointer.frame();
+        for is_down in [true, false] {
+            pointer.button(BTN_LEFT, is_down);
+            pointer.frame();
+        }
+        pointer.pump();
+        assert_eq!(is_told(&mut im, "a click", ("abc", 3, 3)), OTHER);
+        im.send_commit(None, Some("你"), None);
+        let own = is_told(&mut im, "a word", ("abc你", 6, 6));
+        assert_eq!(own, ITS_OWN);
+        im.send_commit(Some("ni"), None, None);
+        vk.key_press(LEFT);
+        is_told(&mut im, "left while composing", ("abc你", 3, 3));
+        im.send_commit(None, Some("x"), None);
+        is_told(&mut im, "a word", ("abcx你", 4, 4));
+        vk.key_press(LEFT);
+        is_told(&mut im, "left", ("abcx你", 3, 3));
+        im.send_commit(None, None, Some((1, 1)));
+        is_told(&mut im, "what it deletes", ("ab你", 2, 2));
+
+        vk.key_press(Z);
+        assert_eq!(is_told(&mut im, "by the app", ("", 0, 0)), OTHER);
+    }
+}

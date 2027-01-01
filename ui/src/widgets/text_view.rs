@@ -200,14 +200,18 @@ impl TextViewC {
 
     /// The `ImeSync` for a buffer or caret move while focused.
     fn ime_sync_cmd<Msg>(&self, tree: &LayoutTree, node: &Node) -> Cmd<Msg> {
-        Cmd::ImeSync(Snapshot::new(
+        Cmd::ImeSync(self.snapshot(tree, node))
+    }
+
+    fn snapshot(&self, tree: &LayoutTree, node: &Node) -> Snapshot {
+        Snapshot::new(
             &self.buffer,
             self.cursor,
             self.anchor,
             ContentHint::MULTILINE,
             ContentPurpose::Normal,
             self.place(tree, node),
-        ))
+        )
     }
 
     /// Where the caret is on the surface. That the line is moved while something is composed is not
@@ -464,13 +468,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         Kind::TextView
     }
 
-    fn caret_place(
+    fn input_shown(
         &self,
         tree: &crate::layout::LayoutTree,
         node: &Node,
-    ) -> Option<crate::text_input::CaretPlace> {
+    ) -> Option<crate::text_input::Snapshot> {
         tree.allocation(node)?;
-        Some(self.place(tree, node))
+        Some(self.snapshot(tree, node))
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {

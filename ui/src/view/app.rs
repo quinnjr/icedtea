@@ -2243,14 +2243,26 @@ fn take_said<Msg>(cmds: &mut Vec<Cmd<Msg>>) -> Vec<Cmd<Msg>> {
     said
 }
 
-/// Where the caret of what has the focus is on its surface.
-fn caret_place<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<crate::text_input::CaretPlace> {
+/// Whether what waited until an input method is quiet goes out now. Not if there is more to say,
+/// which has that in it: of two messages, what is written before the second is heard is lost.
+fn is_due<Msg>(writes_until: Duration, now: Duration, cmds: &[Cmd<Msg>]) -> bool {
+    let is_said = |cmd: &Cmd<Msg>| {
+        matches!(
+            cmd,
+            Cmd::ImeEnable { .. } | Cmd::ImeSync(_) | Cmd::ImeDisable
+        )
+    };
+    now >= writes_until && !cmds.iter().any(is_said)
+}
+
+/// What an input method is to know of what has the focus: see [`Controller::input_shown`].
+fn input_shown<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<crate::text_input::Snapshot> {
     let node = rt.focus.focus()?;
     let popups = rt.popups.iter().map(|it| (&it.instances, &it.layout));
     std::iter::once((&rt.instances, &rt.layout))
         .chain(popups)
         .find_map(|(instances, tree)| Some((instance_for(instances, &node)?, tree)))
-        .and_then(|(instance, tree)| instance.controller.caret_place(tree, &node))
+        .and_then(|(instance, tree)| instance.controller.input_shown(tree, &node))
 }
 
 /// Whether `node` or any ancestor of it is recorded `display: none`.
@@ -4010,10 +4022,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     _ => window.ime_disable(),
                 }
             }
-            if has_moved && now >= writes_until {
+            if has_moved && is_told && is_due(writes_until, now, &rt.cmds) {
                 has_moved = false;
-                if let Some(place) = caret_place(&rt) {
-                    window.ime_moved(place);
+                // What else is new is told once it is laid out.
+                if let Some(shown) = input_shown(&rt).filter(|it| window.may_ime_wait(it)) {
+                    window.ime_shown(shown);
                 }
             }
             // Woken for nothing, as by the callback of the last frame there
@@ -4251,14 +4264,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
 
             // As it is seen from now on, and all of it at once: what an input method writes before
             // it has heard of the last thing said to it is lost, as wlroots drops it.
-            let place = caret_place(&rt);
-            if let Some(mut snapshot) = unsaid.take() {
-                snapshot.cursor_rect = place.unwrap_or(snapshot.cursor_rect);
-                window.ime_sync(snapshot);
-            } else if let Some(place) = place {
-                has_moved = window.may_ime_wait(place) && clock.now() < writes_until;
+            let shown = input_shown(&rt);
+            if let Some(snapshot) = unsaid.take() {
+                has_moved = false;
+                window.ime_shown(shown.unwrap_or(snapshot));
+            } else if let Some(shown) = shown {
+                has_moved = window.may_ime_wait(&shown) && clock.now() < writes_until;
                 if !has_moved {
-                    window.ime_moved(place);
+                    window.ime_shown(shown);
                 }
             }
 
@@ -4332,6 +4345,28 @@ mod tests {
     enum Msg {
         Outer,
         Inner,
+    }
+
+    /// What waited for an input method to be quiet does not go out just before what has it in it.
+    // Mutation checks: look at the time only; let it go before the session ends.
+    #[test]
+    fn a_place_does_not_go_before_more_news() {
+        let (at, before) = (Duration::from_millis(150), Duration::from_millis(149));
+        let snapshot = crate::text_input::Snapshot::without_text(
+            crate::text_input::ContentHint::NONE,
+            crate::text_input::ContentPurpose::Normal,
+            (1, 2, 1, 16),
+        );
+        assert!(is_due::<Msg>(at, at, &[]));
+        assert!(!is_due::<Msg>(at, before, &[]));
+        assert!(is_due::<Msg>(at, at, &[Cmd::Minimize]));
+        let enable = Cmd::ImeEnable {
+            hint: 0,
+            purpose: 0,
+        };
+        for news in [Cmd::ImeSync(snapshot), enable, Cmd::ImeDisable] {
+            assert!(!is_due::<Msg>(at, at, &[Cmd::Minimize, news]));
+        }
     }
 
     #[allow(
