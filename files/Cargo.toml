@@ -17,7 +17,7 @@ icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 icedtea-ui = { path = "../ui" }
 jiff.workspace = true
-rustix = { version = "1.1.7", features = ["fs", "process"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 xkbcommon.workspace = true

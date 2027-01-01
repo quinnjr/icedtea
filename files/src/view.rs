@@ -24,8 +24,8 @@ use icedtea_ui::window::pointer::BTN_RIGHT;
 use xkbcommon::xkb::keysyms;
 
 use crate::core::{Choice, Layout, Msg, Reading, State};
-use crate::listing::{By, Entry, Id};
-use crate::names::{shown, told_apart};
+use crate::listing::{By, Entry, Id, Order};
+use crate::names::{short, shown, told_apart};
 use crate::open::Question;
 use crate::places::{COMPUTER, way_to};
 use crate::words;
@@ -33,6 +33,7 @@ use crate::words;
 /// Sizes of mockup B, in px.
 const SIDEBAR_PX: i32 = 180;
 const PANEL_PX: i32 = 230;
+const SEARCH_PX: i32 = 210;
 pub const ROW_PX: i32 = 36;
 pub const TILE: (i32, i32) = (118, 126);
 pub const TILE_GAP: i32 = 6;
@@ -60,6 +61,8 @@ pub const MIDDLE: &str = "middle";
 pub const COMMANDS: &str = "commands";
 /// The button that answers a question with no.
 pub const REFUSE: &str = "refuse";
+/// The field that filters them.
+pub const SEARCH: &str = "search";
 /// The items, in either layout.
 pub const ITEMS: &str = "items";
 
@@ -166,6 +169,8 @@ fn key(key: &KeyEvent) -> Option<Msg> {
             keysyms::KEY_1 => Some(Msg::Show(Layout::Icons)),
             keysyms::KEY_2 => Some(Msg::Show(Layout::Details)),
             keysyms::KEY_3 => Some(Msg::TogglePanel),
+            keysyms::KEY_h => Some(Msg::ToggleHidden),
+            keysyms::KEY_f => Some(Msg::AskFilter),
             _ => None,
         };
     }
@@ -288,9 +293,41 @@ fn way(state: &State) -> View<Msg> {
             .hexpand(true)
             .halign(Align::Fill)
             .valign(Align::Center),
+        search(state),
     ])
     .spacing(8)
     .id("way")
+}
+
+/// What the names of the items have to have in them.
+fn search(state: &State) -> View<Msg> {
+    use icedtea_ui::widgets::entry::EntryExt;
+    let filter = &state.order.filter;
+    let field = w::search_entry(filter)
+        .placeholder("Search this folder")
+        .id(SEARCH)
+        .hexpand(true)
+        .accessible_name("Search this folder")
+        .on_change(|text| Msg::Filter(text.to_owned()))
+        .on_activate(Msg::LeaveFilter);
+    let clear = icon_button(
+        View::new(Kind::Button),
+        "edit-clear-symbolic",
+        "Clear the search",
+    );
+    let clear = clear.id("clear").on_click(Msg::ClearFilter);
+    let clear = (!filter.is_empty()).then_some(clear);
+    row([field].into_iter().chain(clear))
+        .width_request(SEARCH_PX)
+        .hexpand(false)
+        .valign(Align::Center)
+        .id("search_box")
+        .on_key(|key| match key.keysym.raw() {
+            keysyms::KEY_Down => Some(Msg::LeaveFilter),
+            // With nothing to delete it would lead to another folder.
+            keysyms::KEY_BackSpace => Some(Msg::Nothing),
+            _ => None,
+        })
 }
 
 /// What is beside the items, from the top: in a low window it is scrolled, not pressed together.
@@ -439,11 +476,11 @@ fn items_of(state: &State) -> View<Msg> {
         id: match state.listed() {
             Some(folder) => {
                 let folder = Arc::clone(folder);
-                Rc::new(move |at| folder.entries().get(at).map(|entry| Arc::clone(&entry.id)))
+                Rc::new(move |at| folder.at(at).map(|entry| Arc::clone(&entry.id)))
             }
             None => Rc::new(|_| None),
         },
-        cells: &|at| Cells::of(&entries[at], state),
+        cells: &|at| Cells::of(entries[at], state),
         in_view: state.in_view(),
         columns: &columns_of(state),
     };
@@ -456,9 +493,10 @@ fn items_of(state: &State) -> View<Msg> {
         Reading::Counting(count) => Some(format!("{}…", words::items(*count))),
         Reading::Waiting => Some("This place does not answer.".to_owned()),
         Reading::Refused(why) => Some(why.clone()),
-        Reading::Done(folder) if folder.entries().is_empty() => {
-            Some("This folder is empty.".to_owned())
-        }
+        Reading::Done(folder) if folder.is_empty() => Some(match &*folder.order.filter {
+            "" => "This folder is empty.".to_owned(),
+            filter => format!("Nothing here has “{}” in its name.", short(filter.as_ref())),
+        }),
         Reading::Done(_) => None,
     };
     // The list stays also while there is nothing in it, and keeps the keyboard.
@@ -481,10 +519,12 @@ fn items_of(state: &State) -> View<Msg> {
             .halign(Align::Fill)
             .valign(Align::Fill)
             .scroll_reset(&format!(
-                "{:?} {}",
+                "{:?} {} {}",
                 state.layout,
-                told_apart(state.folder.as_os_str())
+                told_apart(state.folder.as_os_str()),
+                filter_of(state)
             ))
+            .scroll_shift(state.shift)
             .scroll_to(&reveal)
             .scroll_request(*times)
             .on_scrolled(Msg::Scrolled),
@@ -498,6 +538,11 @@ fn items_of(state: &State) -> View<Msg> {
             BTN_RIGHT => Msg::MenuAsked(x, y),
             _ => Msg::Nothing,
         })
+}
+
+/// What the items that are shown have in their names.
+fn filter_of(state: &State) -> &str {
+    state.listed().map_or("", |folder| &folder.order.filter)
 }
 
 /// The items, as `layout` has them.
@@ -654,10 +699,10 @@ fn table_row(id: &Id, cells: &Cells, columns: &[(By, i32)]) -> View<Msg> {
 
 fn heads(state: &State) -> View<Msg> {
     let head = |by: By| {
-        let is_by = state.sorting.by == by;
+        let is_by = state.order.sorting.by == by;
         let mut parts = vec![text(by.title())];
         if is_by {
-            let arrow = match state.sorting.is_reversed {
+            let arrow = match state.order.sorting.is_reversed {
                 true => "pan-down-symbolic",
                 false => "pan-up-symbolic",
             };
@@ -668,7 +713,7 @@ fn heads(state: &State) -> View<Msg> {
             _ => from_start(parts),
         };
         let content = content.spacing(4).hexpand(true);
-        let order = match (is_by, state.sorting.is_reversed) {
+        let order = match (is_by, state.order.sorting.is_reversed) {
             (false, _) => "",
             (true, false) => ", sorted",
             (true, true) => ", sorted from the last",
@@ -752,29 +797,32 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
     parts
 }
 
-/// The right-click menu with these rows, the order that there is marked.
+/// The right-click menu with these rows, what there is of `order` marked.
 #[must_use]
-pub fn menu(choices: &[Choice], sorted_by: By) -> View<Msg> {
+pub fn menu(choices: &[Choice], order: &Order) -> View<Msg> {
     let chosen = choices.to_vec();
+    let row = |name: &str, is_on: bool| {
+        let item = popover_menu_item(name);
+        if is_on {
+            item.icon(IconRef::Theme {
+                name: Rc::from("object-select-symbolic"),
+            })
+        } else {
+            item
+        }
+    };
     let rows = choices.iter().map(|choice| match choice {
         Choice::Open(_) => popover_menu_item("Open"),
         Choice::SortBy(by) => {
-            let is_by = *by == sorted_by;
-            let by = match by {
+            let name = match by {
                 By::Name => "name",
                 By::Changed => "date changed",
                 By::Type => "type",
                 By::Size => "size",
             };
-            let item = popover_menu_item(&format!("Sort by {by}"));
-            if is_by {
-                item.icon(IconRef::Theme {
-                    name: Rc::from("object-select-symbolic"),
-                })
-            } else {
-                item
-            }
+            row(&format!("Sort by {name}"), *by == order.sorting.by)
         }
+        Choice::Hidden => row("Show hidden files", order.has_hidden),
     });
     let menu = popover_menu(rows)
         .has_arrow(false)
@@ -799,8 +847,8 @@ mod tests {
     use crate::app::{MIN_SIZE, SIZE};
     use crate::core::tests::{answer, state};
     use crate::core::{Effect, update};
-    use crate::listing::What;
     use crate::listing::tests::entry;
+    use crate::listing::{Sorting, What};
     use crate::open::Plan;
     use crate::style::{Look, sheet_in};
     use icedtea_registry_schema::ColorScheme;
@@ -1031,7 +1079,7 @@ mod tests {
     #[test]
     fn a_click_is_told_with_what_was_clicked() {
         let mut m = filled(Layout::Icons);
-        let entries = m.shown().to_vec();
+        let entries: Vec<Entry> = m.shown().into_iter().cloned().collect();
         let items = Items {
             length: entries.len(),
             folder: String::new(),
@@ -1188,7 +1236,7 @@ mod tests {
                 let mut m = filled(layout);
                 let read = m.read();
                 answer(&mut m, vec![read], vec![entry(name, What::File, 5, 0)]);
-                let parts = details(&m, &m.shown()[0]);
+                let parts = details(&m, m.shown()[0]);
                 let label = parts
                     .iter()
                     .find(|part| part.props.str(PropName::Id) == Some("name"));
@@ -1232,7 +1280,7 @@ mod tests {
     #[test]
     fn the_order_is_marked_with_an_icon() {
         let choices = [By::Name, By::Size].map(Choice::SortBy);
-        let menu = menu(&choices, By::Size);
+        let menu = menu(&choices, &Sorting::by(By::Size).into());
         let items = menu.children[0].props.get(PropName::Menus);
         let Some(Prop::Items(items)) = items else {
             panic!("{items:?}");

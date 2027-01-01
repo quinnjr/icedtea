@@ -18,7 +18,7 @@ use jiff::Zoned;
 use crate::core::{Effect, Msg, State, update};
 use crate::open::Opener;
 use crate::style;
-use crate::view::{COMMANDS, ITEMS, MIDDLE, REFUSE, menu, menu_size, view};
+use crate::view::{COMMANDS, ITEMS, MIDDLE, REFUSE, SEARCH, menu, menu_size, view};
 use crate::work::{PATIENCE, Worker};
 
 /// How long a question is there before it can be answered with yes.
@@ -26,6 +26,9 @@ const READ: Duration = Duration::from_secs(1);
 
 /// How long after a file was opened doing so again is taken for the same.
 const AGAIN: Duration = Duration::from_secs(1);
+
+/// How long the pointer is still before what is under it changes by itself.
+const RESTS: Duration = Duration::from_millis(300);
 
 /// How long a program is said to be starting.
 const STARTS: Duration = Duration::from_secs(4);
@@ -79,19 +82,28 @@ impl Model {
             Effect::List {
                 number,
                 path,
-                sorting,
+                order,
                 known,
             } => {
-                self.worker.list(number, path, sorting, known);
+                self.worker.list(number, path, order, known);
                 late(number)
             }
             Effect::WaitFor(number) => late(number),
-            Effect::Sort {
+            Effect::Arrange {
                 number,
                 folder,
-                sorting,
+                order,
+                changes,
             } => {
-                self.worker.sort(number, folder, sorting);
+                self.worker.arrange(number, folder, order, changes);
+                Cmd::None
+            }
+            Effect::WaitUntilStill(number) => {
+                Cmd::WhenStill(RESTS, Rc::new(move || Msg::Still(number)))
+            }
+            Effect::TellWhenSeen(number) => Cmd::WhenSeen(Rc::new(move || Msg::Seen(number))),
+            Effect::GoOn => {
+                self.worker.go_on();
                 Cmd::None
             }
             Effect::LookAt { number, paths } => {
@@ -111,6 +123,7 @@ impl Model {
             Effect::WaitForProgram(number) => {
                 Cmd::After(STARTS, Rc::new(move || Msg::SaidStarted(number)))
             }
+            Effect::FocusSearch => Cmd::FocusId(SEARCH.to_owned()),
             Effect::FocusItems => Cmd::FocusId(ITEMS.to_owned()),
             // With the ring: who presses Return is to see what that answers.
             Effect::FocusQuestion => Cmd::FocusShown(REFUSE.to_owned()),
@@ -145,11 +158,11 @@ impl Model {
             height: 1.0,
         };
         let choices = self.state.choices();
-        let sorted_by = self.state.sorting.by;
+        let order = self.state.order.clone();
         Cmd::OpenPopup {
             anchor: PopupAnchorPoint::Rect(at),
             positioner: Positioner::menu(at, menu_size(&choices)),
-            view: Rc::new(move || menu(&choices, sorted_by)),
+            view: Rc::new(move || menu(&choices, &order)),
         }
     }
 }
@@ -188,6 +201,7 @@ pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, 
     App::new(model, Model::update, Model::view)
         .with_inbox(inbox)
         .on_popup(of_popup)
+        .on_active(Msg::Active)
         .with_popups_dismissed_by_press(true)
         .with_autofocus_id(ITEMS)
         .on_frame(move |window| {
@@ -278,6 +292,12 @@ mod tests {
         View(u32),
         /// The order of this column, as its line of the menu asks for it.
         Sort(usize),
+        /// Show hidden ones, or don't.
+        Hidden,
+        /// Show what has this in its name, as if it was typed.
+        Filter(&'static str),
+        /// Something in the folder changes, of which the window is told if it has seen the last.
+        Change,
         /// What was asked for outside is there.
         Answer,
         /// Time goes by: two clicks are two, and there is a frame.
@@ -292,6 +312,9 @@ mod tests {
         /// What is in the folder, in no order.
         files: Vec<&'static str>,
         answers: VecDeque<Msg>,
+        /// The number of what was read last, and whether more may be told of it.
+        number: u64,
+        goes_on: bool,
         acts: Vec<Act>,
         rng: u64,
         /// Which of `acts` is done now.
@@ -316,6 +339,8 @@ mod tests {
     }
 
     const ALL: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    /// What there may be in the folder after a while.
+    const LATER: [&str; 11] = ["a", "b", "c", "d", "e", "f", "g", "h", ".a", ".b", "ab"];
     /// A number that no wait has: the act of that place begins, or the last one is over.
     const MARK: u64 = 1 << 40;
 
@@ -343,6 +368,8 @@ mod tests {
                 model: Model::new(state, tx, Helper::default()),
                 files: files.to_vec(),
                 answers: VecDeque::new(),
+                number: 0,
+                goes_on: false,
                 acts,
                 rng,
                 now: 0,
@@ -364,7 +391,8 @@ mod tests {
             let Some(Msg::Listed { number, .. }) = self.answers.pop_front() else {
                 panic!("the folder is not asked for");
             };
-            let folder = crate::listing::Folder::new(self.entries(), self.model.state.sorting);
+            let folder =
+                crate::listing::Folder::new(self.entries(), self.model.state.order.clone());
             let _ = self.update(Msg::Listed {
                 number,
                 result: Ok(Arc::new(folder)),
@@ -382,8 +410,80 @@ mod tests {
             self.files.iter().map(entry).collect()
         }
 
+        /// A few come or go: which ones.
+        fn come_and_go(&mut self, most: usize) -> Vec<&'static str> {
+            let mut all = Vec::new();
+            for _ in 0..next(&mut self.rng, most) {
+                let name = LATER[next(&mut self.rng, LATER.len())];
+                match self.files.iter().position(|there| *there == name) {
+                    Some(there) => drop(self.files.swap_remove(there)),
+                    None => self.files.push(name),
+                }
+                all.push(name);
+            }
+            all
+        }
+
+        /// As it is told of by who watches the folder.
+        fn change(&mut self) -> Option<Msg> {
+            if !std::mem::take(&mut self.goes_on) {
+                return None;
+            }
+            let id = |name: &str| crate::listing::Id::from(std::ffi::OsStr::new(name));
+            let mut changed = self.come_and_go(3);
+            let mut renamed = Vec::new();
+            let free = LATER.iter().find(|name| !self.files.contains(name));
+            if let (Some(to), true) = (free, next(&mut self.rng, 2) == 0 && !self.files.is_empty())
+            {
+                let at = next(&mut self.rng, self.files.len());
+                let from = std::mem::replace(&mut self.files[at], to);
+                // One that came and has another name by now was never told of.
+                renamed.push((id(from), id(to)));
+                changed.extend([from, to]);
+            }
+            let there = self.entries();
+            let of = |name: &str| there.iter().find(|entry| entry.id == id(name)).cloned();
+            let entries = changed.iter().map(|name| (id(name), of(name))).collect();
+            let changes = crate::listing::Changes {
+                entries,
+                renamed,
+                free: None,
+            };
+            Some(Msg::Changed {
+                number: self.number,
+                changes: (next(&mut self.rng, 8) > 0).then(|| Arc::new(changes)),
+                now: self.model.state.now.clone(),
+            })
+        }
+
+        /// What is shown once nothing is on its way is what there is. What is selected is among it.
+        fn check(&self) {
+            let state = &self.model.state;
+            let shown: Vec<_> = state.shown().iter().map(|entry| entry.id.clone()).collect();
+            if state
+                .selected
+                .as_ref()
+                .is_some_and(|id| !shown.contains(id))
+                && state.is_settled()
+            {
+                self.fail("what is selected is not there");
+            }
+            if !self.answers.is_empty() || !self.goes_on || !state.is_settled() {
+                return;
+            }
+            let folder = crate::listing::Folder::new(self.entries(), state.order.clone());
+            if shown
+                != folder
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect::<Vec<_>>()
+            {
+                self.fail("what is shown is not what there is");
+            }
+        }
+
         fn fail(&self, what: &str) {
-            let done = &self.acts[..=self.now.min(self.acts.len() - 1)];
+            let done = &self.acts[..self.acts.len().min(self.now + 1)];
             let mut log = self.log.borrow_mut();
             log.wrong.get_or_insert_with(|| {
                 format!(
@@ -416,7 +516,7 @@ mod tests {
             let lit = self.model.state.selected.as_ref();
             self.lit = lit.map(|id| id.to_string_lossy().into_owned());
             let shown = self.model.state.shown();
-            let name = |entry: &crate::listing::Entry| entry.id.to_string_lossy().into_owned();
+            let name = |entry: &&crate::listing::Entry| entry.id.to_string_lossy().into_owned();
             // From either side.
             if let Some(Act::Key(keysyms::KEY_Tab) | Act::BackTab) = self.acts.get(next_act) {
                 self.tabbed = shown.first().map(name);
@@ -441,6 +541,15 @@ mod tests {
                             let by = crate::listing::By::ALL[*at];
                             self.update(Msg::Chosen(crate::core::Choice::SortBy(by)))
                         }
+                        Some(Act::Hidden) => self.update(Msg::ToggleHidden),
+                        Some(Act::Filter(text)) => {
+                            let text = (*text).to_owned();
+                            self.update(Msg::Filter(text))
+                        }
+                        Some(Act::Change) => match self.change() {
+                            Some(change) => self.update(change),
+                            None => Cmd::None,
+                        },
                         _ => Cmd::None,
                     };
                 }
@@ -454,41 +563,39 @@ mod tests {
                     return Cmd::None;
                 }
                 Msg::Selected(_) => (self.is_fresh, self.tabbed) = (true, None),
+                // The same view again leaves all as it is.
+                Msg::Show(layout) if *layout == self.model.state.layout => {}
                 Msg::PressedOn(_) | Msg::Sort(_) | Msg::Show(_) => self.tabbed = None,
                 _ => {}
             }
             let mut all = Vec::new();
             for effect in update(&mut self.model.state, msg) {
                 match effect {
-                    Effect::List {
-                        number, sorting, ..
-                    } => {
-                        for _ in 0..next(&mut self.rng, 3) {
-                            let at = next(&mut self.rng, ALL.len());
-                            match self.files.iter().position(|name| *name == ALL[at]) {
-                                Some(there) => drop(self.files.swap_remove(there)),
-                                None => self.files.push(ALL[at]),
-                            }
-                        }
-                        let folder = crate::listing::Folder::new(self.entries(), sorting);
+                    Effect::List { number, order, .. } => {
+                        self.come_and_go(3);
+                        (self.number, self.goes_on) = (number, false);
+                        let folder = crate::listing::Folder::new(self.entries(), order);
                         self.answers.push_back(Msg::Listed {
                             number,
                             result: Ok(Arc::new(folder)),
                             now: self.model.state.now.clone(),
                         });
                     }
-                    Effect::Sort {
+                    Effect::Arrange {
                         number,
                         folder,
-                        sorting,
-                    } => self.answers.push_back(Msg::Sorted {
+                        order,
+                        changes,
+                    } => self.answers.push_back(Msg::Arranged {
                         number,
-                        folder: Arc::new(folder.sorted(sorting)),
+                        folder: Arc::new(folder.arranged(order, changes.as_deref())),
                     }),
+                    Effect::GoOn => self.goes_on = true,
                     Effect::Draw(_) | Effect::WaitFor(_) => {}
                     other => all.push(self.model.act(other)),
                 }
             }
+            self.check();
             Cmd::Batch(all)
         }
     }
@@ -602,7 +709,7 @@ mod tests {
                 }
                 Act::Wait => all.push(ScriptStep::Advance(Duration::from_millis(600))),
                 Act::Away => all.push(enter((5.0, 5.0))),
-                Act::Sort(_) | Act::Answer => {}
+                Act::Sort(_) | Act::Answer | Act::Hidden | Act::Filter(_) | Act::Change => {}
             }
         }
         all.push(ScriptStep::Message(Msg::CanAgree(MARK + acts.len() as u64)));
@@ -610,7 +717,7 @@ mod tests {
     }
 
     fn some_act(rng: &mut u64) -> Act {
-        match next(rng, 40) {
+        match next(rng, 47) {
             0..6 => Act::Item(next(rng, 8)),
             6..9 => Act::AskItem(next(rng, 8)),
             9 => Act::Empty,
@@ -636,6 +743,9 @@ mod tests {
             32 => Act::Wait,
             33 => Act::Away,
             34 => Act::Key(keysyms::KEY_space),
+            35 => Act::Hidden,
+            36 | 37 => Act::Filter(["", "a", "b", "."][next(rng, 4)]),
+            38..42 => Act::Change,
             _ => Act::Key(keysyms::KEY_Return),
         }
     }

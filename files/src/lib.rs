@@ -22,5 +22,6 @@ pub mod single;
 pub mod style;
 pub mod types;
 pub mod view;
+pub mod watch;
 pub mod words;
 pub mod work;

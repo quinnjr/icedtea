@@ -1,6 +1,7 @@
 //! What a window shows, and what becomes of that with each [`Msg`]. No display, clock or disk
 //! has a part in it: what is to be done outside is an [`Effect`].
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use icedtea_ui::window::popup::PopupKey;
 use jiff::Zoned;
 
 use crate::kinds;
-use crate::listing::{By, Entry, Failure, Folder, Id, MOST_READ, Sorting, What};
+use crate::listing::{By, Changes, Entry, Failure, Folder, Id, MOST_READ, Order, Sorting, What};
 use crate::open::{Group, Plan, Question, no_answer};
 use crate::places::Place;
 use crate::style::Look;
@@ -80,6 +81,8 @@ pub struct Menu {
 pub enum Choice {
     Open(Id),
     SortBy(By),
+    /// Show hidden ones, or don't.
+    Hidden,
 }
 
 /// The picture of the selected file.
@@ -104,7 +107,13 @@ pub struct State {
     /// The same of an order that was asked for.
     sorting_number: u64,
     /// What the folder is in, or will be in a moment.
-    pub sorting: Sorting,
+    pub order: Order,
+    /// What has happened in the folder since it was read, and is not in what is shown.
+    changes: Option<Arc<Changes>>,
+    /// The same, for as long as the pointer moves. `None` inside if all is to be read again.
+    waiting: Option<Option<Arc<Changes>>>,
+    /// How many px were added so far above what is in view.
+    pub shift: i64,
     pub selected: Option<Id>,
     /// What is at the top of the view.
     top: Option<Id>,
@@ -196,10 +205,30 @@ pub enum Msg {
         result: Result<Arc<Folder>, Failure>,
         now: Zoned,
     },
-    Sorted {
+    Arranged {
         number: u64,
         folder: Arc<Folder>,
     },
+    /// Something in the folder is not as it was. `None` if that is too much to say.
+    Changed {
+        number: u64,
+        changes: Option<Arc<Changes>>,
+        now: Zoned,
+    },
+    /// The pointer has come to rest since the folder of this number has changed.
+    Still(u64),
+    /// The user has seen the folder of this number as it was told of last.
+    Seen(u64),
+    /// Show hidden ones, or don't.
+    ToggleHidden,
+    /// Show only what has this in its name.
+    Filter(String),
+    /// The keyboard goes to where that is asked for, or back to the items.
+    AskFilter,
+    LeaveFilter,
+    ClearFilter,
+    /// The window is the one that is in use, or not any more.
+    Active(bool),
     Pictured {
         path: PathBuf,
         picture: Option<DecodedPicture>,
@@ -238,17 +267,25 @@ pub enum Effect {
     List {
         number: u64,
         path: PathBuf,
-        sorting: Sorting,
+        order: Order,
         /// What is known of it, if it is read again.
         known: Option<Arc<Folder>>,
     },
     /// Say in a while that this one is late.
     WaitFor(u64),
-    Sort {
+    /// Have the folder in another order, or as it is after these changes.
+    Arrange {
         number: u64,
         folder: Arc<Folder>,
-        sorting: Sorting,
+        order: Order,
+        changes: Option<Arc<Changes>>,
     },
+    /// Say with this number when the pointer rests: what is under it may be about to change.
+    WaitUntilStill(u64),
+    /// Say with this number when the window was seen as it is then.
+    TellWhenSeen(u64),
+    /// More of what changes in the folder can be told of.
+    GoOn,
     /// Find out what these are, and which programs open them.
     LookAt {
         number: u64,
@@ -266,6 +303,8 @@ pub enum Effect {
     WaitForProgram(u64),
     /// The keyboard goes to the items, wherever it is.
     FocusItems,
+    /// The keyboard goes to the field that filters them.
+    FocusSearch,
     /// The keyboard goes to the question.
     FocusQuestion,
     /// Say in a moment that the question can be answered.
@@ -296,7 +335,10 @@ impl State {
             reading: Reading::Counting(0),
             number: 0,
             sorting_number: 0,
-            sorting: Sorting::default(),
+            order: Order::default(),
+            changes: None,
+            waiting: None,
+            shift: 0,
             selected: None,
             top: None,
             returns_to: None,
@@ -345,15 +387,15 @@ impl State {
 
     /// The items there are to see, in their order.
     #[must_use]
-    pub fn shown(&self) -> &[Entry] {
-        let all = self.listed().map_or(&[][..], |folder| folder.entries());
-        &all[..all.len().min(MOST_SHOWN)]
+    pub fn shown(&self) -> Vec<&Entry> {
+        let all = self.listed().into_iter().flat_map(|folder| folder.iter());
+        all.take(MOST_SHOWN).collect()
     }
 
     #[must_use]
     pub fn selected_entry(&self) -> Option<&Entry> {
         let id = self.selected.as_ref()?;
-        self.shown().iter().find(|entry| entry.id == *id)
+        self.shown().into_iter().find(|entry| entry.id == *id)
     }
 
     #[must_use]
@@ -382,17 +424,24 @@ impl State {
         self.width >= PANEL_FROM
     }
 
+    /// Nothing that has changed is on its way.
+    #[cfg(test)]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.changes.is_none() && self.waiting.is_none() && !self.is_reading
+    }
+
     /// The rows of the menu that is open.
     #[must_use]
     pub fn choices(&self) -> Vec<Choice> {
         let on = self.menu.as_ref().and_then(|menu| menu.on.as_ref());
         let opens = |id: &&Id| {
-            let mut all = self.shown().iter();
+            let mut all = self.shown().into_iter();
             all.any(|entry| entry.id == **id && entry.opens())
         };
         let open = on.filter(opens).cloned().map(Choice::Open);
         open.into_iter()
             .chain(By::ALL.map(Choice::SortBy))
+            .chain([Choice::Hidden])
             .collect()
     }
 
@@ -437,14 +486,14 @@ impl State {
         if let Some((_, started)) = &self.started {
             return started.clone();
         }
-        let count = folder.entries().len();
+        let (count, all) = (folder.len(), folder.unfiltered());
+        let found = match folder.order.filter.is_empty() {
+            true => words::items(count),
+            false => format!("{} of {}", words::number(count), words::items(all)),
+        };
         let mut status = match count > MOST_SHOWN {
-            true => format!(
-                "Showing {} of {}",
-                words::number(MOST_SHOWN),
-                words::items(count)
-            ),
-            false => words::items(count),
+            true => format!("Showing {} of {found}", words::number(MOST_SHOWN)),
+            false => found,
         };
         if let Some(entry) = self.selected_entry() {
             status.push_str(", 1 selected");
@@ -459,11 +508,13 @@ impl State {
     #[must_use]
     pub fn read(&mut self) -> Effect {
         self.number += 1;
+        // All of it is in what is read now.
+        (self.changes, self.waiting) = (None, None);
         (self.is_reading, self.is_heard, self.is_late) = (true, false, false);
         Effect::List {
             number: self.number,
             path: self.folder.clone(),
-            sorting: self.sorting,
+            order: self.order.clone(),
             known: self.listed().map(Arc::clone),
         }
     }
@@ -484,6 +535,7 @@ impl State {
         self.returns_to = self.selected.clone().or_else(|| self.top.clone());
         self.reveal_again(self.returns_to.clone());
         self.reading = Reading::Counting(0);
+        self.order.filter = Arc::from("");
         (self.notice, self.trouble) = (None, None);
         self.leave_opening();
         (self.picture, self.drawn) = (None, None);
@@ -664,7 +716,7 @@ impl State {
         let place = returns_to.and_then(|id| folder.place_of(id));
         // An order that is being made is of what there was before.
         self.sorting_number += 1;
-        let sort = (folder.sorting != self.sorting).then(|| self.sorted(Arc::clone(&folder)));
+        let sort = (folder.order != self.order).then(|| self.arrange(Arc::clone(&folder)));
         (self.is_reading, self.is_heard, self.is_late) = (!is_whole, true, false);
         self.reading = Reading::Done(folder);
         self.now = now;
@@ -689,16 +741,114 @@ impl State {
         effects.extend(sort);
         effects.extend(self.draw());
         effects.extend(self.wait_for_midnight());
+        if is_whole {
+            effects.push(Effect::TellWhenSeen(self.number));
+        }
         effects
     }
 
-    /// Have `folder` in the order that is wanted.
-    fn sorted(&mut self, folder: Arc<Folder>) -> Effect {
+    /// What is shown is `folder` from now on, which was arranged as it was asked for.
+    fn arranged(&mut self, folder: Arc<Folder>) -> Vec<Effect> {
+        let Some(before) = self.listed().map(Arc::clone) else {
+            return Vec::new();
+        };
+        let changes = self.changes.take();
+        let old = self.selected_entry().cloned();
+        let (row, per_row) = self.lines();
+        let line_in = |folder: &Folder, id: &Id| folder.place_of(id).map(|at| at / per_row);
+        let line = self.top.as_ref().and_then(|id| line_in(&before, id));
+        for (from, to) in changes.iter().flat_map(|changes| &changes.renamed) {
+            self.renamed(from, to);
+        }
+        if before.order.filter != folder.order.filter {
+            // It is shown from its beginning.
+            self.top = None;
+        } else if before.order.sorting != folder.order.sorting {
+            // Where the view is stays, and other items are there.
+            let place = line.map(|line| line * per_row);
+            let entry = place.and_then(|place| folder.at(place));
+            self.top = entry.map(|entry| Arc::clone(&entry.id));
+        } else if let Some(line) = line {
+            self.top = self
+                .top
+                .take()
+                .and_then(|top| left_of(&before, &folder, top));
+            let now = self.top.as_ref().and_then(|id| line_in(&folder, id));
+            let lines = now.unwrap_or(0) as i64 - line as i64;
+            self.shift += lines * i64::from(row);
+        }
+        let is_moved = before.order != folder.order;
+        self.reading = Reading::Done(folder);
+        match self.selected_entry() {
+            // What was among those shown may not be any more.
+            None => {
+                self.selected = None;
+                (self.picture, self.drawn) = (None, None);
+            }
+            // The picture stays until there is a new one.
+            Some(entry) if old.is_some_and(|old| old.facts != entry.facts) => self.drawn = None,
+            Some(_) => {}
+        }
+        if is_moved {
+            self.reveal_again(self.selected.clone());
+        }
+        let mut effects = self.draw();
+        effects.extend(self.wait_for_midnight());
+        effects.extend(changes.map(|_| Effect::TellWhenSeen(self.number)));
+        effects
+    }
+
+    /// What was `from` is called `to` now, and is what it was.
+    fn renamed(&mut self, from: &Id, to: &Id) {
+        for id in [&mut self.selected, &mut self.top, &mut self.returns_to] {
+            if id.as_ref() == Some(from) {
+                *id = Some(Arc::clone(to));
+            }
+        }
+        if let Some(picture) = &mut self.picture
+            && picture.id == *from
+        {
+            picture.id = Arc::clone(to);
+        }
+        if self.drawn.as_deref() == Some(&*self.folder.join(&**from)) {
+            self.drawn = Some(self.folder.join(&**to));
+        }
+    }
+
+    /// Have what is listed in the order that is wanted now.
+    fn arrange_listed(&mut self) -> Vec<Effect> {
+        let folder = self.listed().map(Arc::clone);
+        // If there is none yet, it comes in that order.
+        folder
+            .map(|folder| self.arrange(folder))
+            .into_iter()
+            .collect()
+    }
+
+    /// All of the folder is shown again, and the user goes on with it.
+    fn filter_ended(&mut self) -> Vec<Effect> {
+        let mut effects = self.filter("");
+        effects.push(Effect::FocusItems);
+        effects
+    }
+
+    /// Show only what has `text` in its name.
+    fn filter(&mut self, text: &str) -> Vec<Effect> {
+        if *self.order.filter == *text {
+            return Vec::new();
+        }
+        self.order.filter = Arc::from(text);
+        self.arrange_listed()
+    }
+
+    /// Have `folder` in the order that is wanted, with all that is known of it.
+    fn arrange(&mut self, folder: Arc<Folder>) -> Effect {
         self.sorting_number += 1;
-        Effect::Sort {
+        Effect::Arrange {
             number: self.sorting_number,
             folder,
-            sorting: self.sorting,
+            order: self.order.clone(),
+            changes: self.changes.clone(),
         }
     }
 
@@ -708,7 +858,7 @@ impl State {
             let facts = entry.facts;
             facts.is_some_and(|facts| words::is_recent(facts.changed, &self.now))
         };
-        if self.waits_for_midnight || !self.shown().iter().any(is_recent) {
+        if self.waits_for_midnight || !self.shown().into_iter().any(is_recent) {
             return None;
         }
         self.waits_for_midnight = true;
@@ -749,11 +899,34 @@ impl State {
     fn at_top(&self, offset: f64) -> Option<Id> {
         let (row, per_row) = self.lines();
         let line = (offset.max(0.0) / f64::from(row)) as usize;
-        let entry = self.shown().get(line.saturating_mul(per_row));
-        entry
-            .filter(|_| line > 0)
-            .map(|entry| Arc::clone(&entry.id))
+        let shown = self.shown();
+        let entry = shown.get(line.saturating_mul(per_row));
+        let entry = entry.filter(|_| line > 0);
+        entry.map(|entry| Arc::clone(&entry.id))
     }
+}
+
+/// The one that is at the top of the view once `before` has become `folder`: `top`, or if that is
+/// not there any more the next one that is, or the last before it.
+fn left_of(before: &Folder, folder: &Folder, top: Id) -> Option<Id> {
+    let there: HashSet<&Id> = folder
+        .iter()
+        .take(MOST_SHOWN)
+        .map(|entry| &entry.id)
+        .collect();
+    if there.contains(&top) {
+        return Some(top);
+    }
+    let at = before.place_of(&top)?;
+    let shown: Vec<_> = before
+        .iter()
+        .take(MOST_SHOWN)
+        .map(|entry| &entry.id)
+        .collect();
+    let (above, below) = shown.split_at(at.min(shown.len()));
+    let mut near = below.iter().chain(above.iter().rev());
+    near.find(|id| there.contains(**id))
+        .map(|id| Arc::clone(id))
 }
 
 /// What is said while the programs of `groups` start.
@@ -818,6 +991,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::Deselect => match state.menu {
             Some(_) => state.close_menu(),
             None if state.question().is_some() => state.refuse(),
+            None if !state.order.filter.is_empty() => state.filter_ended(),
             None => state.select(None),
         },
         Msg::Activated(id) => state.open(&id),
@@ -842,7 +1016,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.draw()
         }
         Msg::Sort(by) => {
-            let mut effects = sort(state, state.sorting.clicked(by));
+            let mut effects = sort(state, state.order.sorting.clicked(by));
             if !effects.is_empty() {
                 // Who has sorted them goes on with the items.
                 effects.push(Effect::FocusItems);
@@ -896,7 +1070,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let mut effects = state.close_menu();
             effects.extend(match choice {
                 Choice::Open(id) => state.open(&id),
-                Choice::SortBy(by) if by != state.sorting.by => sort(state, Sorting::by(by)),
+                Choice::SortBy(by) if by != state.order.sorting.by => sort(state, Sorting::by(by)),
+                Choice::Hidden => update(state, Msg::ToggleHidden),
                 _ => Vec::new(),
             });
             effects
@@ -950,18 +1125,42 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.reading = Reading::Refused(why);
             state.close_menu()
         }
-        Msg::Sorted { number, folder } => {
-            if number == state.sorting_number && state.listed().is_some() {
-                state.reading = Reading::Done(folder);
-                // What was among those shown may not be any more.
-                if state.selected_entry().is_none() {
-                    state.selected = None;
-                    state.picture = None;
-                }
-                state.reveal_again(state.selected.clone());
-            }
-            Vec::new()
+        Msg::Arranged { number, folder } if number == state.sorting_number => {
+            state.arranged(folder)
         }
+        Msg::Arranged { .. } => Vec::new(),
+        // All of it is being read.
+        Msg::Changed { number, .. } if number != state.number || state.is_reading => Vec::new(),
+        Msg::Changed { changes, now, .. } => {
+            state.now = now;
+            state.waiting = Some(changes);
+            vec![Effect::WaitUntilStill(state.number)]
+        }
+        Msg::Still(number) if number == state.number => match state.waiting.take() {
+            Some(Some(changes)) => {
+                state.changes = Some(changes);
+                state.arrange_listed()
+            }
+            Some(None) => vec![state.read()],
+            None => Vec::new(),
+        },
+        Msg::Seen(number) if number == state.number => vec![Effect::GoOn],
+        Msg::Still(_) | Msg::Seen(_) => Vec::new(),
+        Msg::ToggleHidden => {
+            state.order.has_hidden = !state.order.has_hidden;
+            state.arrange_listed()
+        }
+        Msg::Filter(text) => state.filter(&text),
+        Msg::AskFilter => vec![Effect::FocusSearch],
+        Msg::LeaveFilter => vec![Effect::FocusItems],
+        Msg::ClearFilter => state.filter_ended(),
+        // Of a folder that is not watched, or not well, this is when one sees what has changed.
+        Msg::Active(true) => {
+            let is_watched = state.listed().is_some_and(|folder| folder.is_watched);
+            let is_due = !is_watched && !state.is_reading;
+            is_due.then(|| state.read()).into_iter().collect()
+        }
+        Msg::Active(false) => Vec::new(),
         Msg::Pictured { path, picture } => {
             let id = state.selected.clone();
             if let Some(id) = id.filter(|id| state.folder.join(&**id) == path) {
@@ -1041,12 +1240,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
 }
 
 fn sort(state: &mut State, sorting: Sorting) -> Vec<Effect> {
-    state.sorting = sorting;
-    let Some(folder) = state.listed().map(Arc::clone) else {
-        // It is sorted once it is there.
-        return Vec::new();
-    };
-    vec![state.sorted(folder)]
+    state.order.sorting = sorting;
+    state.arrange_listed()
 }
 
 /// The folder that is open is not there, or is a file: show the nearest one above it that is.
@@ -1109,15 +1304,13 @@ pub(crate) mod tests {
         entries: Vec<Entry>,
     ) -> Vec<Effect> {
         let asked = effects.into_iter().rev().find_map(|effect| match effect {
-            Effect::List {
-                number, sorting, ..
-            } => Some((number, sorting)),
+            Effect::List { number, order, .. } => Some((number, order)),
             _ => None,
         });
-        let (number, sorting) = asked.expect("a folder is asked for");
+        let (number, order) = asked.expect("a folder is asked for");
         let msg = Msg::Listed {
             number,
-            result: Ok(Arc::new(Folder::new(entries, sorting))),
+            result: Ok(Arc::new(Folder::new(entries, order))),
             now: state.now.clone(),
         };
         update(state, msg)
@@ -1248,7 +1441,7 @@ pub(crate) mod tests {
 
         // The names are there, and no more comes.
         let told = |m: &mut State, number, is_whole| {
-            let mut folder = Folder::new(some(), m.sorting);
+            let mut folder = Folder::new(some(), m.order.clone());
             folder.is_whole = is_whole;
             let (result, now) = (Ok(Arc::new(folder)), m.now.clone());
             update(
@@ -1287,20 +1480,21 @@ pub(crate) mod tests {
         assert_eq!(m.status(), "3 items, 1 selected (4 KB)");
         let effects = update(&mut m, Msg::Sort(By::Name));
         let [
-            Effect::Sort {
+            Effect::Arrange {
                 number,
                 folder,
-                sorting,
+                order,
+                changes,
             },
             Effect::FocusItems,
         ] = &effects[..]
         else {
             panic!("{effects:?}");
         };
-        let folder = Arc::new(folder.sorted(*sorting));
+        let folder = Arc::new(folder.arranged(order.clone(), changes.as_deref()));
         update(
             &mut m,
-            Msg::Sorted {
+            Msg::Arranged {
                 number: *number,
                 folder,
             },
@@ -1329,7 +1523,7 @@ pub(crate) mod tests {
     #[test]
     fn what_was_left_is_in_view_once_all_is_there() {
         let told = |m: &mut State, is_whole, entries| {
-            let mut folder = Folder::new(entries, m.sorting);
+            let mut folder = Folder::new(entries, m.order.clone());
             folder.is_whole = is_whole;
             let (number, now) = (m.number, m.now.clone());
             let result = Ok(Arc::new(folder));
@@ -1370,20 +1564,24 @@ pub(crate) mod tests {
         let sort = |effects: &[Effect]| {
             let mut all = effects.iter();
             all.find_map(|effect| match effect {
-                Effect::Sort {
+                Effect::Arrange {
                     number,
                     folder,
-                    sorting,
-                } => Some((*number, Arc::new(folder.sorted(*sorting)))),
+                    order,
+                    changes,
+                } => Some((
+                    *number,
+                    Arc::new(folder.arranged(order.clone(), changes.as_deref())),
+                )),
                 _ => None,
             })
         };
         let (number, folder) = sort(&effects).expect("it is sorted");
-        assert_eq!(folder.sorting.by, By::Size);
+        assert_eq!(folder.order.sorting.by, By::Size);
         // What comes meanwhile is not taken back.
         let read = update(&mut m, Msg::Reload);
         answer(&mut m, read, vec![entry("new", What::File, 1, 0)]);
-        update(&mut m, Msg::Sorted { number, folder });
+        update(&mut m, Msg::Arranged { number, folder });
         assert_eq!(m.shown()[0].id, id("new"));
     }
 
@@ -1403,20 +1601,21 @@ pub(crate) mod tests {
         update(&mut m, Msg::Selected(id("f3")));
         let effects = update(&mut m, Msg::Sort(By::Size));
         let [
-            Effect::Sort {
+            Effect::Arrange {
                 number,
                 folder,
-                sorting,
+                order,
+                changes,
             },
             Effect::FocusItems,
         ] = &effects[..]
         else {
             panic!("{effects:?}");
         };
-        let folder = Arc::new(folder.sorted(*sorting));
+        let folder = Arc::new(folder.arranged(order.clone(), changes.as_deref()));
         update(
             &mut m,
-            Msg::Sorted {
+            Msg::Arranged {
                 number: *number,
                 folder,
             },
@@ -1430,9 +1629,11 @@ pub(crate) mod tests {
     fn a_folder_that_is_not_read_to_its_end_says_so() {
         let mut m = opened("/home/me");
         assert_eq!(m.notice(), None);
-        let mut folder = Folder::new(some(), m.sorting);
+        let mut folder = Folder::new(some(), m.order.clone());
         folder.is_cut = true;
-        m.reading = Reading::Done(Arc::new(folder.sorted(Sorting::by(By::Size))));
+        m.reading = Reading::Done(Arc::new(
+            folder.arranged(Sorting::by(By::Size).into(), None),
+        ));
         assert!(
             m.notice()
                 .is_some_and(|notice| notice.contains("more than"))
@@ -1545,7 +1746,10 @@ pub(crate) mod tests {
         assert_eq!(draws(&names), 1, "it may be another one");
         assert!(m.picture.is_some());
         let number = m.number;
-        let (result, now) = (Ok(Arc::new(Folder::new(some(), m.sorting))), m.now.clone());
+        let (result, now) = (
+            Ok(Arc::new(Folder::new(some(), m.order.clone()))),
+            m.now.clone(),
+        );
         let all = update(
             &mut m,
             Msg::Listed {
@@ -1568,20 +1772,24 @@ pub(crate) mod tests {
         let mut m = opened("/home/me");
         let effects = update(&mut m, Msg::Sort(By::Size));
         let [
-            Effect::Sort {
+            Effect::Arrange {
                 number,
                 folder,
-                sorting,
+                order,
+                changes,
             },
             Effect::FocusItems,
         ] = &effects[..]
         else {
             panic!("{effects:?}");
         };
-        let (number, folder) = (*number, Arc::new(folder.sorted(*sorting)));
+        let (number, folder) = (
+            *number,
+            Arc::new(folder.arranged(order.clone(), changes.as_deref())),
+        );
         let read = update(&mut m, Msg::Go("/tmp".into()));
         answer(&mut m, read, vec![entry("new", What::File, 1, 0)]);
-        update(&mut m, Msg::Sorted { number, folder });
+        update(&mut m, Msg::Arranged { number, folder });
         assert_eq!(m.shown().len(), 1);
         assert_eq!(m.shown()[0].id, id("new"));
     }
@@ -1609,14 +1817,16 @@ pub(crate) mod tests {
         );
         assert_eq!(
             (m.selected.clone(), m.choices().len()),
-            (None, By::ALL.len())
+            (None, By::ALL.len() + 1)
         );
         update(&mut m, Msg::MenuClosed(key(1)));
         assert!(m.menu.is_some(), "that was the other one");
         update(&mut m, Msg::MenuOpened(key(2)));
         let effects = update(&mut m, Msg::Chosen(Choice::SortBy(By::Size)));
         assert_eq!(effects[0], Effect::CloseMenu(key(2)));
-        assert!(matches!(&effects[1], Effect::Sort { sorting, .. } if sorting.by == By::Size));
+        assert!(
+            matches!(&effects[1], Effect::Arrange { order, .. } if order.sorting.by == By::Size)
+        );
         // It opens after it was closed.
         assert_eq!(
             update(&mut m, Msg::MenuOpened(key(3))),
@@ -1631,10 +1841,11 @@ pub(crate) mod tests {
         let today = m.now.timestamp().as_second();
         let read = update(&mut m, Msg::Reload);
         let effects = answer(&mut m, read, vec![entry("a", What::File, 1, today)]);
-        assert_eq!(effects, [Effect::WakeAtMidnight]);
+        assert!(effects.contains(&Effect::WakeAtMidnight), "{effects:?}");
         let read = update(&mut m, Msg::Reload);
         let effects = answer(&mut m, read, vec![entry("a", What::File, 1, today)]);
-        assert_eq!(effects, [], "it does already");
+        let wakes = effects.contains(&Effect::WakeAtMidnight);
+        assert!(!wakes, "it does already");
         let in_days = |days: i32| {
             let day: Zoned = NOW.parse().expect("a time");
             day.checked_add(jiff::Span::new().days(days))
@@ -1677,7 +1888,7 @@ pub(crate) mod tests {
         answer(&mut m, effects, vec![entry("me", What::Folder, 0, 0)]);
         // All of it, and only the names, which are in the order of the names.
         let list = |m: &mut State, entries: Vec<Entry>, is_whole: bool| {
-            let mut folder = Folder::new(entries, m.sorting);
+            let mut folder = Folder::new(entries, m.order.clone());
             folder.is_whole = is_whole;
             let msg = Msg::Listed {
                 number: m.number,
@@ -1893,5 +2104,328 @@ pub(crate) mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::List { .. }))
         );
+    }
+
+    fn changed(m: &State, what: &[(&str, Option<Entry>)], renamed: &[(&str, &str)]) -> Msg {
+        let entries = what.iter().map(|(name, entry)| (id(name), entry.clone()));
+        let renamed = renamed.iter().map(|(from, to)| (id(from), id(to)));
+        Msg::Changed {
+            number: m.number,
+            changes: Some(Arc::new(Changes {
+                entries: entries.collect(),
+                renamed: renamed.collect(),
+                free: None,
+            })),
+            now: m.now.clone(),
+        }
+    }
+
+    fn tell(
+        m: &mut State,
+        what: &[(&str, Option<Entry>)],
+        renamed: &[(&str, &str)],
+    ) -> Vec<Effect> {
+        let msg = changed(m, what, renamed);
+        update(m, msg)
+    }
+
+    /// Do what `effects` ask for of the folder, until it is as they want it.
+    fn arrange(m: &mut State, effects: Vec<Effect>) -> Vec<Effect> {
+        let arranged = effects.iter().rev().find_map(|effect| match effect {
+            Effect::Arrange {
+                number,
+                folder,
+                order,
+                changes,
+            } => Some(Msg::Arranged {
+                number: *number,
+                folder: Arc::new(folder.arranged(order.clone(), changes.as_deref())),
+            }),
+            _ => None,
+        });
+        update(m, arranged.expect("it is to be arranged"))
+    }
+
+    fn names(m: &State) -> Vec<String> {
+        let shown = m.shown().into_iter();
+        shown
+            .map(|entry| entry.id.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A change waits for the pointer, and the next one for this to be seen. What the user asks for
+    /// meanwhile has it too.
+    // Mutation checks: do not wait; tell of it with any number; lose it when another order is asked
+    // for; go on before it is seen.
+    #[test]
+    fn a_change_waits_until_it_can_be_shown() {
+        let mut m = opened("/home/me");
+        let new = || Some(entry("c", What::File, 9_000, 0));
+        let effects = tell(&mut m, &[("c", new())], &[]);
+        assert_eq!(effects, [Effect::WaitUntilStill(m.number)]);
+        assert!(
+            {
+                let number = m.number + 1;
+                update(&mut m, Msg::Still(number))
+            }
+            .is_empty()
+        );
+        assert_eq!(names(&m), ["sub", "a.txt", "b.png"]);
+        let first = {
+            let number = m.number;
+            update(&mut m, Msg::Still(number))
+        };
+        let second = update(&mut m, Msg::Sort(By::Size));
+        let old = first.into_iter().next().expect("one");
+        assert!(matches!(&old, Effect::Arrange { .. }));
+        let effects = arrange(&mut m, second);
+        assert_eq!(names(&m), ["sub", "c", "a.txt", "b.png"]);
+        assert!(effects.contains(&Effect::TellWhenSeen(m.number)));
+        assert!(!effects.contains(&Effect::GoOn));
+        assert!(
+            {
+                let number = m.number + 1;
+                update(&mut m, Msg::Seen(number))
+            }
+            .is_empty()
+        );
+        assert_eq!(
+            {
+                let number = m.number;
+                update(&mut m, Msg::Seen(number))
+            },
+            [Effect::GoOn]
+        );
+        // It was of an order before.
+        arrange_late(&mut m, old);
+        assert_eq!(names(&m).len(), 4);
+    }
+
+    fn arrange_late(m: &mut State, effect: Effect) {
+        let Effect::Arrange { number, folder, .. } = effect else {
+            panic!("{effect:?}");
+        };
+        assert!(update(m, Msg::Arranged { number, folder }).is_empty());
+    }
+
+    /// Too many changes, and one in a folder that is being read, are in what is read.
+    // Mutation check: add to a folder that is being read.
+    #[test]
+    fn a_folder_with_too_many_changes_is_read_again() {
+        let mut m = opened("/home/me");
+        let (number, now) = (m.number, m.now.clone());
+        let much = Msg::Changed {
+            number,
+            changes: None,
+            now,
+        };
+        update(&mut m, much.clone());
+        let effects = update(&mut m, Msg::Still(number));
+        assert!(
+            matches!(&effects[..], [Effect::List { known: Some(_), .. }]),
+            "{effects:?}"
+        );
+        assert!(m.listed().is_some(), "what was there stays until then");
+        assert!(update(&mut m, much).is_empty());
+        let now = changed(&m, &[("a.txt", None)], &[]);
+        assert!(update(&mut m, now).is_empty());
+        let effects = answer(&mut m, effects, some());
+        assert!(effects.contains(&Effect::TellWhenSeen(m.number)));
+    }
+
+    /// The selection is of an item and goes with it, whatever comes before it and whatever it is
+    /// called. If it is gone, nothing is selected.
+    // Mutation checks: keep the place; keep the name; select what is there instead.
+    #[test]
+    fn what_is_selected_stays_selected() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Selected(id("b.png")));
+        let picture = |id: &Id| Shown {
+            id: Arc::clone(id),
+            picture: None,
+        };
+        m.picture = Some(picture(&id("b.png")));
+        let change = |m: &mut State, what: &[(&str, Option<Entry>)], renamed: &[(&str, &str)]| {
+            tell(m, what, renamed);
+            let still = Msg::Still(m.number);
+            let effects = update(m, still);
+            arrange(m, effects)
+        };
+        let reveal = m.reveal.clone();
+        change(&mut m, &[("a", Some(entry("a", What::File, 1, 0)))], &[]);
+        assert_eq!(
+            (m.selected.clone(), m.selected_place()),
+            (Some(id("b.png")), Some(3))
+        );
+        let b = entry("b.png", What::File, 100, 0);
+        let as_z = Entry {
+            id: id("z.png"),
+            ..b
+        };
+        let effects = change(
+            &mut m,
+            &[("b.png", None), ("z.png", Some(as_z))],
+            &[("b.png", "y"), ("y", "z.png")],
+        );
+        assert_eq!(m.selected, Some(id("z.png")));
+        assert_eq!(
+            m.picture.as_ref().map(|shown| &*shown.id),
+            Some(OsStr::new("z.png"))
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Draw(_))),
+            "{effects:?}"
+        );
+        let more = entry("z.png", What::File, 200, 0);
+        let effects = change(&mut m, &[("z.png", Some(more))], &[]);
+        assert!(
+            effects.contains(&Effect::Draw("/home/me/z.png".into())),
+            "{effects:?}"
+        );
+        assert!(m.picture.is_some(), "the old one until then");
+        assert_eq!(m.reveal, reveal, "the view does not move to it");
+        change(&mut m, &[("z.png", None)], &[]);
+        assert!(m.selected.is_none() && m.picture.is_none());
+    }
+
+    /// What is at the top of the view stays there, and if it goes what comes after it is there.
+    // Mutation checks: move by items and not by lines; leave the view; go to the beginning.
+    #[test]
+    fn the_view_stays_where_it_is() {
+        let mut m = state("/home/me");
+        m.layout = Layout::Details;
+        let read = m.read();
+        let file = |at: usize| entry(&format!("{at:03}"), What::File, 1, 0);
+        answer(
+            &mut m,
+            vec![read],
+            (0..100).map(|at| file(2 * at)).collect(),
+        );
+        update(
+            &mut m,
+            Msg::Scrolled(f64::from(10 * crate::view::ROW_PX) + 5.0),
+        );
+        assert_eq!(m.top, Some(id("020")));
+        let change = |m: &mut State, what: &[(&str, Option<Entry>)]| {
+            tell(m, what, &[]);
+            let still = Msg::Still(m.number);
+            let effects = update(m, still);
+            arrange(m, effects);
+            (m.top.clone(), m.shift / i64::from(crate::view::ROW_PX))
+        };
+        let new = [
+            ("001", Some(file(1))),
+            ("003", Some(file(3))),
+            ("021", Some(file(21))),
+        ];
+        assert_eq!(change(&mut m, &new), (Some(id("020")), 2));
+        assert_eq!(change(&mut m, &[("001", None)]), (Some(id("020")), 1));
+        assert_eq!(change(&mut m, &[("020", None)]), (Some(id("021")), 1));
+        assert!(m.in_view()[0].contains(&11));
+        // As wide as the window is, there are some beside each other.
+        m.layout = Layout::Icons;
+        m.width = 1000;
+        let per_row = m.lines().1;
+        assert!(per_row > 2);
+        let shift = m.shift;
+        change(&mut m, &[("003", None)]);
+        let places = m.top.as_ref().and_then(|top| m.listed()?.place_of(top));
+        let lines = places.expect("there") as i64 / per_row as i64 - 11 / per_row as i64;
+        let px = i64::from(crate::view::TILE.1 + crate::view::TILE_GAP);
+        assert_eq!(m.shift - shift, lines * px);
+    }
+
+    /// Another order leaves the view where it is, with what is there then.
+    // Mutation check: keep what was at the top.
+    #[test]
+    fn what_is_in_view_after_sorting_is_filled() {
+        let mut m = state("/home/me");
+        m.layout = Layout::Details;
+        let read = m.read();
+        let file = |at: usize| entry(&format!("{at:03}"), What::File, at as u64, 0);
+        answer(&mut m, vec![read], (0..100).map(file).collect());
+        update(&mut m, Msg::Scrolled(f64::from(50 * crate::view::ROW_PX)));
+        let effects = update(&mut m, Msg::Sort(By::Size));
+        arrange(&mut m, effects);
+        assert_eq!(m.top, Some(id("049")), "the largest first");
+        assert!(m.in_view()[0].contains(&50));
+    }
+
+    /// The filter takes in all of the folder, also what is not shown, and is over with the folder.
+    // Mutation checks: look only through what is shown; keep it for the next folder; keep what is
+    // not seen selected; have Escape take the selection first.
+    #[test]
+    fn the_filter_is_of_the_whole_folder() {
+        let mut m = state("/home/me");
+        let read = m.read();
+        let file = |at: usize| entry(&format!("File {at}"), What::File, 1, 0);
+        answer(&mut m, vec![read], (0..1_000).map(file).collect());
+        update(&mut m, Msg::Selected(id("File 1")));
+        let effects = update(&mut m, Msg::Filter("fILE 99".to_owned()));
+        arrange(&mut m, effects);
+        assert_eq!(names(&m).len(), 11);
+        assert_eq!(m.selected, None);
+        assert!(m.status().starts_with("11 of "), "{}", m.status());
+        update(&mut m, Msg::Selected(id("File 99")));
+        let effects = update(&mut m, Msg::Deselect);
+        assert!(effects.contains(&Effect::FocusItems));
+        arrange(&mut m, effects);
+        assert_eq!(
+            (names(&m).len(), m.selected.clone()),
+            (200, Some(id("File 99")))
+        );
+        assert_eq!(m.reveal.0, Some(id("File 99")));
+        let effects = update(&mut m, Msg::Filter("nothing".to_owned()));
+        arrange(&mut m, effects);
+        assert!(names(&m).is_empty());
+        let effects = update(&mut m, Msg::Up);
+        answer(&mut m, effects, some());
+        assert_eq!(names(&m).len(), 3);
+    }
+
+    /// Hidden items are seen once that is asked for, and then in any folder.
+    // Mutation check: have it over with the folder.
+    #[test]
+    fn hidden_items_are_seen_if_that_is_wanted() {
+        let mut m = state("/home/me");
+        let read = m.read();
+        let all = || vec![entry(".a", What::File, 1, 0), entry("b", What::File, 1, 0)];
+        answer(&mut m, vec![read], all());
+        assert_eq!((names(&m), &*m.status()), (vec!["b".to_owned()], "1 item"));
+        let effects = update(&mut m, Msg::Chosen(Choice::Hidden));
+        arrange(&mut m, effects);
+        assert_eq!(names(&m), [".a", "b"]);
+        let effects = update(&mut m, Msg::Up);
+        answer(&mut m, effects, all());
+        assert_eq!(names(&m), [".a", "b"]);
+    }
+
+    /// A folder that nobody tells of is read again when the user comes back to the window.
+    // Mutation checks: read one that is watched too; read it twice.
+    #[test]
+    fn what_is_not_watched_is_read_when_the_window_is_used() {
+        let mut m = opened("/home/me");
+        assert!(update(&mut m, Msg::Active(false)).is_empty());
+        let effects = update(&mut m, Msg::Active(true));
+        assert!(matches!(&effects[..], [Effect::List { .. }]), "{effects:?}");
+        assert!(
+            update(&mut m, Msg::Active(true)).is_empty(),
+            "it is being read"
+        );
+        let mut folder = Folder::new(some(), m.order.clone());
+        folder.is_watched = true;
+        let (number, now) = (m.number, m.now.clone());
+        let result = Ok(Arc::new(folder));
+        update(
+            &mut m,
+            Msg::Listed {
+                number,
+                result,
+                now,
+            },
+        );
+        assert!(update(&mut m, Msg::Active(true)).is_empty());
     }
 }

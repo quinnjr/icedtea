@@ -48,6 +48,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// By its name, as everywhere.
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.id.as_bytes().starts_with(b".")
+    }
+
     /// Whether there may be something to open: a folder, or a file with a program for it.
     #[must_use]
     pub fn opens(&self) -> bool {
@@ -132,57 +138,185 @@ impl Sorting {
     }
 }
 
+/// Which items of a folder are seen, and in which order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Order {
+    pub sorting: Sorting,
+    /// Hidden ones are seen as well.
+    pub has_hidden: bool,
+    /// Only those with this in their name, whatever its case.
+    pub filter: Arc<str>,
+}
+
+impl From<Sorting> for Order {
+    fn from(sorting: Sorting) -> Self {
+        Self {
+            sorting,
+            ..Self::default()
+        }
+    }
+}
+
+/// What has become of some items of a folder since it was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changes {
+    /// By name. `None` for what is not there any more.
+    pub entries: HashMap<Id, Option<Entry>>,
+    /// From which name to which, in this order.
+    pub renamed: Vec<(Id, Id)>,
+    pub free: Option<u64>,
+}
+
 /// A folder that was read, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
+    /// All of them, also those that are not to be seen.
     entries: Vec<Entry>,
-    pub sorting: Sorting,
+    pub order: Order,
+    /// Where among them those are that are seen, if not all are.
+    seen: Option<Box<[u32]>>,
+    /// How many there would be without a filter.
+    unfiltered: usize,
     /// Without it more is on its way: there are all the names, but not all that is said of them.
     pub is_whole: bool,
     /// It has more items than are ever read.
     pub is_cut: bool,
+    /// What changes in it is told of.
+    pub is_watched: bool,
     /// How many bytes are free where it is.
     pub free: Option<u64>,
 }
 
 impl Folder {
     #[must_use]
-    pub fn new(mut entries: Vec<Entry>, sorting: Sorting) -> Self {
-        sort(&mut entries, sorting);
+    pub fn new(mut entries: Vec<Entry>, order: impl Into<Order>) -> Self {
+        let order = order.into();
+        sort(&mut entries, order.sorting);
         Self {
             entries,
-            sorting,
+            order: Order::default(),
+            seen: None,
+            unfiltered: 0,
             is_whole: true,
             is_cut: false,
+            is_watched: false,
             free: None,
         }
+        .looked_through(order)
+    }
+
+    /// The same with the items that `order` has, which does not sort them.
+    fn looked_through(mut self, order: Order) -> Self {
+        let filter = (!order.filter.is_empty()).then(|| order.filter.to_lowercase());
+        let is_open = |entry: &Entry| order.has_hidden || !entry.is_hidden();
+        self.unfiltered = self.entries.iter().filter(|entry| is_open(entry)).count();
+        let has = |entry: &Entry| {
+            let has = |filter: &String| {
+                let name = entry.id.to_string_lossy();
+                name.to_lowercase().contains(filter)
+            };
+            is_open(entry) && filter.as_ref().is_none_or(has)
+        };
+        self.seen = (filter.is_some() || self.unfiltered < self.entries.len()).then(|| {
+            let all = (0_u32..).zip(&self.entries);
+            all.filter(|(_, entry)| has(entry))
+                .map(|(at, _)| at)
+                .collect()
+        });
+        self.order = order;
+        self
+    }
+
+    /// How many items are seen.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.seen
+            .as_ref()
+            .map_or(self.entries.len(), |seen| seen.len())
     }
 
     #[must_use]
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
-    /// The same in another order.
+    /// How many would be without a filter.
     #[must_use]
-    pub fn sorted(&self, sorting: Sorting) -> Self {
-        Self {
-            free: self.free,
-            is_whole: self.is_whole,
-            is_cut: self.is_cut,
-            ..Self::new(self.entries.clone(), sorting)
+    pub fn unfiltered(&self) -> usize {
+        self.unfiltered
+    }
+
+    /// The one in this place among those that are seen.
+    #[must_use]
+    pub fn at(&self, place: usize) -> Option<&Entry> {
+        match &self.seen {
+            Some(seen) => self.entries.get(*seen.get(place)? as usize),
+            None => self.entries.get(place),
         }
+    }
+
+    /// Those that are seen.
+    pub fn iter(&self) -> impl Iterator<Item = &Entry> {
+        (0..self.len()).filter_map(|place| self.at(place))
+    }
+
+    /// The same as it is after `changes`, and with what `order` has.
+    #[must_use]
+    pub fn arranged(&self, order: Order, changes: Option<&Changes>) -> Self {
+        let mut entries = match changes {
+            Some(changes) => changed(&self.entries, changes, self.order.sorting),
+            None => self.entries.clone(),
+        };
+        if order.sorting != self.order.sorting {
+            sort(&mut entries, order.sorting);
+        }
+        Self {
+            entries,
+            order: Order::default(),
+            seen: None,
+            free: changes.map_or(self.free, |changes| changes.free),
+            ..*self
+        }
+        .looked_through(order)
     }
 
     #[must_use]
     pub fn place_of(&self, id: &OsStr) -> Option<usize> {
-        self.entries.iter().position(|entry| &*entry.id == id)
+        self.iter().position(|entry| &*entry.id == id)
     }
 
+    /// One of those that are seen.
     #[must_use]
     pub fn get(&self, id: &OsStr) -> Option<&Entry> {
-        self.place_of(id).map(|at| &self.entries[at])
+        self.iter().find(|entry| &*entry.id == id)
     }
+}
+
+/// `entries`, which are in the order of `sorting`, as they are after `changes`. Only what is new
+/// is compared with others: a folder may have very many.
+fn changed(entries: &[Entry], changes: &Changes, sorting: Sorting) -> Vec<Entry> {
+    let rest = entries.iter();
+    let rest = rest.filter(|entry| !changes.entries.contains_key(&*entry.id));
+    let rest: Vec<Entry> = rest.cloned().collect();
+    let mut new: Vec<Entry> = changes.entries.values().flatten().cloned().collect();
+    sort(&mut new, sorting);
+    let places = new.iter().map(|entry| {
+        let key = Key::of(&entry.id);
+        rest.partition_point(|other| {
+            compare((&Key::of(&other.id), other), (&key, entry), sorting).is_lt()
+        })
+    });
+    let places: Vec<usize> = places.collect();
+    let mut all = Vec::with_capacity(rest.len() + new.len());
+    let mut rest = rest.into_iter();
+    let mut taken = 0;
+    for (place, entry) in places.into_iter().zip(new) {
+        all.extend(rest.by_ref().take(place - taken));
+        all.push(entry);
+        taken = place;
+    }
+    all.extend(rest);
+    all
 }
 
 /// Say of `entries` what was `known` of them, until it is read again.
@@ -200,32 +334,35 @@ pub fn remember(entries: &mut [Entry], known: &Folder) {
     }
 }
 
+/// Which of two items comes first. Two different ones are never equal.
+fn compare((a_key, a): (&Key, &Entry), (b_key, b): (&Key, &Entry), sorting: Sorting) -> Ordering {
+    let is_file = |entry: &Entry| entry.what != What::Folder;
+    let by = match sorting.by {
+        By::Name => Ordering::Equal,
+        By::Changed => {
+            let changed = |entry: &Entry| entry.facts.map(|facts| facts.changed);
+            changed(a).cmp(&changed(b))
+        }
+        By::Type => a.kind().name.cmp(b.kind().name),
+        By::Size => a.bytes().cmp(&b.bytes()),
+    };
+    let name = a_key.cmp(b_key).then_with(|| a.id.cmp(&b.id));
+    // Only what is asked for is turned around, and names among equals are not.
+    let order = match (sorting.by, sorting.is_reversed) {
+        (By::Name, true) => name.reverse(),
+        (_, true) => by.reverse().then(name),
+        (_, false) => by.then(name),
+    };
+    is_file(a).cmp(&is_file(b)).then(order)
+}
+
 fn sort(entries: &mut Vec<Entry>, sorting: Sorting) {
     let taken = std::mem::take(entries);
     let mut keyed: Vec<(Key, Entry)> = taken
         .into_iter()
         .map(|entry| (Key::of(&entry.id), entry))
         .collect();
-    keyed.sort_unstable_by(|(a_key, a), (b_key, b)| {
-        let is_file = |entry: &Entry| entry.what != What::Folder;
-        let by = match sorting.by {
-            By::Name => Ordering::Equal,
-            By::Changed => {
-                let changed = |entry: &Entry| entry.facts.map(|facts| facts.changed);
-                changed(a).cmp(&changed(b))
-            }
-            By::Type => a.kind().name.cmp(b.kind().name),
-            By::Size => a.bytes().cmp(&b.bytes()),
-        };
-        let name = a_key.cmp(b_key).then_with(|| a.id.cmp(&b.id));
-        // Only what is asked for is turned around, and names among equals are not.
-        let order = match (sorting.by, sorting.is_reversed) {
-            (By::Name, true) => name.reverse(),
-            (_, true) => by.reverse().then(name),
-            (_, false) => by.then(name),
-        };
-        is_file(a).cmp(&is_file(b)).then(order)
-    });
+    keyed.sort_unstable_by(|(a_key, a), (b_key, b)| compare((a_key, a), (b_key, b), sorting));
     entries.extend(keyed.into_iter().map(|(_, entry)| entry));
 }
 
@@ -250,9 +387,9 @@ pub struct Names {
 }
 
 /// Read the names in the folder at `path`, and what they are, but for links: one that leads to a
-/// disk that is gone would hold up all others. What is hidden is left out.
+/// disk that is gone would hold up all others.
 /// `go_on` is told with each how many there are so far, and says whether anybody still wants them:
-/// `None` if not. No more than `most` are read, with those that are hidden.
+/// `None` if not. No more than `most` are read.
 pub fn read_names(
     path: &Path,
     most: usize,
@@ -268,23 +405,19 @@ pub fn read_names(
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let folder = rustix::fs::open(path, flags, Mode::empty()).map_err(failure)?;
     let mut entries = Vec::new();
-    let (mut read, mut is_cut) = (0, false);
+    let mut is_cut = false;
     for entry in Dir::read_from(&folder).map_err(failure)? {
         let entry = entry.map_err(failure)?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
             continue;
         }
-        if read == most {
+        if entries.len() == most {
             is_cut = true;
             break;
         }
-        read += 1;
         if !go_on(entries.len()) {
             return Ok(None);
-        }
-        if name.starts_with(b".") {
-            continue;
         }
         let file_type = type_of(&folder, entry.file_name(), entry.file_type());
         entries.push(Entry {
@@ -364,11 +497,65 @@ pub fn read_facts(
     Some(())
 }
 
+/// What has become of `names` in the folder at `path`. `None` once `go_on` says no.
+pub fn read_again(
+    path: &Path,
+    names: impl IntoIterator<Item = Id>,
+    mut go_on: impl FnMut() -> bool,
+) -> Option<HashMap<Id, Option<Entry>>> {
+    let (mut all, mut there) = (HashMap::new(), Vec::new());
+    for id in names {
+        if !go_on() {
+            return None;
+        }
+        let stat = rustix::fs::lstat(path.join(&*id));
+        if matches!(stat, Err(Errno::NOENT | Errno::NOTDIR)) {
+            all.insert(id, None);
+            continue;
+        }
+        let file_type = stat.map_or(FileType::Unknown, |stat| {
+            FileType::from_raw_mode(stat.st_mode)
+        });
+        there.push(Entry {
+            id,
+            what: what(file_type),
+            is_link: file_type == FileType::Symlink,
+            facts: None,
+        });
+    }
+    for part in [Part::Near, Part::Far] {
+        read_facts(path, &mut there, part, &mut go_on)?;
+    }
+    let there = there.into_iter();
+    all.extend(there.map(|entry| (Arc::clone(&entry.id), Some(entry))));
+    Some(all)
+}
+
 /// How many bytes the user can still write where `path` is.
 #[must_use]
 pub fn free(path: &Path) -> Option<u64> {
     let stat = rustix::fs::statvfs(path).ok()?;
     stat.f_bavail.checked_mul(stat.f_frsize)
+}
+
+/// Whether others may change what is in the folder at `path` without this system hearing of it, as
+/// on a network. So may a program that has a file system of its own.
+#[must_use]
+pub fn is_shared(path: &Path) -> bool {
+    /// NFS, SMB and CIFS, AFS, Ceph, 9P, and FUSE.
+    const SHARED: [u32; 8] = [
+        0x6969,
+        0x517b,
+        0xff53_4d42,
+        0xfe53_4d42,
+        0x5346_414f,
+        0x00c3_6400,
+        0x0102_1997,
+        0x6573_5546,
+    ];
+    let stat = rustix::fs::statfs(path);
+    // The numbers have 32 bits, whatever the kernel keeps them in.
+    stat.is_ok_and(|stat| SHARED.contains(&(stat.f_type as u32)))
 }
 
 fn what(file: FileType) -> What {
@@ -419,7 +606,7 @@ pub(crate) mod tests {
     }
 
     fn names(folder: &Folder) -> Vec<&str> {
-        let all = folder.entries().iter();
+        let all = folder.iter();
         all.map(|entry| entry.id.to_str().expect("text")).collect()
     }
 
@@ -484,11 +671,11 @@ pub(crate) mod tests {
         read_facts(dir.path(), &mut all, Part::Near, || true).expect("wanted");
         assert_eq!(links(&all), [What::Unknown; 2]);
         let facts = |all: &[Entry]| all.iter().filter(|entry| entry.facts.is_some()).count();
-        assert_eq!(facts(&all), 3, "the files and the pipe");
+        assert_eq!(facts(&all), 4, "the files and the pipe");
         read_facts(dir.path(), &mut all, Part::Far, || true).expect("wanted");
-        assert_eq!(facts(&all), 6);
+        assert_eq!(facts(&all), 7);
         let folder = Folder::new(all, Sorting::default());
-        let all = folder.entries().iter();
+        let all = folder.iter();
         let all: Vec<_> = all.map(|e| (e.id.as_bytes(), e.what, e.is_link)).collect();
         assert_eq!(
             all,
@@ -537,7 +724,7 @@ pub(crate) mod tests {
     }
 
     /// One that nobody waits for any more is given up.
-    // Mutation checks: ask only at the end, or only with those that are not hidden.
+    // Mutation check: ask only at the end.
     #[test]
     fn reading_ends_when_it_is_no_longer_wanted() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -592,7 +779,7 @@ pub(crate) mod tests {
     }
 
     /// A disk can say that there is no end of them.
-    // Mutation check: count only those that are not hidden.
+    // Mutation check: say nothing of the rest.
     #[test]
     fn no_more_is_read_than_there_is_room_for() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -603,8 +790,101 @@ pub(crate) mod tests {
             let names = read_names(dir.path(), most, |_| true).expect("read");
             names.expect("wanted")
         };
-        assert_eq!((read(4).entries.len(), read(4).is_cut), (2, false));
-        assert!(read(3).is_cut && !read(3).entries.is_empty());
+        assert_eq!((read(4).entries.len(), read(4).is_cut), (4, false));
+        assert_eq!((read(3).entries.len(), read(3).is_cut), (3, true));
         assert_eq!((read(0).entries.len(), read(0).is_cut), (0, true));
+    }
+
+    /// After any changes, and in any order, a folder is as if it had been read then.
+    // Mutation checks: put what is new after those that are equal to it or first; keep what is not
+    // there any more; leave the filter or the hidden ones as they were; count what is filtered.
+    #[test]
+    fn a_folder_that_has_changed_is_as_if_it_was_read_again() {
+        const NAMES: [&str; 14] = [
+            "a", "B", "b2", "b10", ".a", ".git", "c.png", "C.txt", "d", "ab", "aB", "1", "01", "é",
+        ];
+        let mut rng = 88_172_645_463_325_252_u64;
+        let mut next = |below: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 20) as usize % below
+        };
+        for _ in 0..300 {
+            let mut there: HashMap<Id, Entry> = HashMap::new();
+            let mut folder = Folder::new(Vec::new(), Sorting::default());
+            for _ in 0..8 {
+                let mut entries = HashMap::new();
+                for _ in 0..next(6) {
+                    let id = Id::from(OsStr::new(NAMES[next(NAMES.len())]));
+                    let what = [What::File, What::File, What::Folder][next(3)];
+                    let (bytes, changed) = (next(3) as u64, next(3) as i64);
+                    let new = entry(id.to_str().expect("text"), what, bytes, changed);
+                    let new = (next(3) > 0).then_some(new);
+                    match new.clone() {
+                        Some(new) => there.insert(Arc::clone(&id), new),
+                        None => there.remove(&id),
+                    };
+                    entries.insert(id, new);
+                }
+                let sorting = Sorting {
+                    by: By::ALL[next(4)],
+                    is_reversed: next(2) == 0,
+                };
+                // Often nothing else changes.
+                let order = match next(3) {
+                    0 => Order {
+                        sorting,
+                        has_hidden: next(2) == 0,
+                        filter: Arc::from(["", "B", "é", "."][next(4)]),
+                    },
+                    _ => folder.order.clone(),
+                };
+                let changes = Changes {
+                    entries,
+                    renamed: Vec::new(),
+                    free: Some(7),
+                };
+                folder = folder.arranged(order.clone(), Some(&changes));
+                let mut read = Folder::new(there.values().cloned().collect(), order.clone());
+                read.free = Some(7);
+                assert_eq!(folder, read);
+                let has = |entry: &&Entry| {
+                    let name = entry.id.to_str().expect("text");
+                    let is_open = order.has_hidden || !name.starts_with('.');
+                    is_open && name.to_lowercase().contains(&order.filter.to_lowercase())
+                };
+                assert_eq!(folder.len(), there.values().filter(has).count());
+                assert_eq!(folder.iter().count(), folder.len());
+            }
+        }
+    }
+
+    /// What is asked about again is what it would be with all of the folder.
+    // Mutation checks: take every error for one that is gone; do not follow links.
+    #[test]
+    fn some_items_can_be_asked_about_again() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("sub")).expect("made");
+        std::fs::write(at("file"), "12345").expect("written");
+        std::os::unix::fs::symlink("sub", at("link")).expect("linked");
+        std::os::unix::fs::symlink("nowhere", at("lost")).expect("linked");
+        let names = ["sub", "file", "link", "lost", "gone"].map(|name| Id::from(OsStr::new(name)));
+        let again = read_again(dir.path(), names.clone(), || true).expect("wanted");
+        assert_eq!(again.len(), names.len());
+        assert_eq!(again[OsStr::new("gone")], None);
+        let names = read_names(dir.path(), 9, |_| true).expect("read");
+        let mut all = names.expect("wanted").entries;
+        for part in [Part::Near, Part::Far] {
+            read_facts(dir.path(), &mut all, part, || true).expect("wanted");
+        }
+        for entry in all {
+            assert_eq!(again[&entry.id].as_ref(), Some(&entry));
+        }
+        assert_eq!(
+            read_again(dir.path(), [Id::from(OsStr::new("file"))], || false),
+            None
+        );
     }
 }
