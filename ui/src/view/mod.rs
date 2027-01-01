@@ -282,6 +282,9 @@ pub enum PropName {
     /// `Prop::Int`: how many px the content has grown above what is in view, since the beginning.
     /// A change moves the view along with it, in the same frame.
     ScrollShift,
+    /// `Prop::Bool`: a field has all of its text selected whenever it gets the focus, other than
+    /// by a press in it.
+    SelectsAll,
     /// `Prop::Str`: what an assistive technology calls the widget, when that is
     /// not the text it shows.
     AccessibleName,

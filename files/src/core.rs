@@ -1,7 +1,7 @@
 //! What a window shows, and what becomes of that with each [`Msg`]. No display, clock or disk
 //! has a part in it: what is to be done outside is an [`Effect`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,12 @@ pub const MOST_SHOWN: usize = 200;
 
 /// How many folders one can go back.
 const MOST_BACK: usize = 100;
+
+/// Of how many folders it is remembered how wide their names are.
+pub(crate) const MOST_WIDTHS: usize = 1_000;
+
+/// The most folders in the menu of those above.
+const MOST_ABOVE: usize = 16;
 
 /// Narrower than this, in px, a window has no room for the details panel.
 const PANEL_FROM: u32 = 820;
@@ -76,6 +82,8 @@ pub enum On {
     Item(Id),
     /// One that the user has added.
     Place(PathBuf),
+    /// The folders above that there is no room for.
+    Above,
 }
 
 /// A right-click menu.
@@ -91,6 +99,8 @@ pub struct Menu {
 pub enum Choice {
     Open(Id),
     Go(PathBuf),
+    /// One of those above, and what it is called.
+    Above(String, PathBuf),
     AddPlace(PathBuf),
     RemovePlace(PathBuf),
     SortBy(By),
@@ -105,6 +115,14 @@ pub enum Spot {
     In(&'static str, f64, f64),
     /// What has this id itself.
     At(String),
+}
+
+/// Something that is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spotted {
+    pub folder: PathBuf,
+    /// What in there, if it is not the folder itself.
+    pub item: Option<Id>,
 }
 
 /// The picture of the selected file.
@@ -149,6 +167,10 @@ pub struct State {
     pub reveal: (Option<Id>, i64),
     pub layout: Layout,
     pub wants_panel: bool,
+    /// How much room there is for the folders that lead here, in px, and how wide each is that
+    /// was seen.
+    room: i32,
+    widths: HashMap<String, i32>,
     /// How large the window is, in px.
     pub width: u32,
     height: u32,
@@ -160,6 +182,10 @@ pub struct State {
     pressed_on: Option<On>,
     /// Something the user should know of the folder.
     notice: Option<String>,
+    /// What is in the field for the way to a folder, while there is one.
+    typed: Option<String>,
+    /// By which what is found of it is known to be of what is typed now.
+    typed_number: u64,
     opening: Option<Opening>,
     /// By which an answer is known to be of the present one.
     opening_number: u64,
@@ -255,6 +281,18 @@ pub enum Msg {
     /// The keyboard goes to where that is asked for, or back to the items.
     AskFilter,
     LeaveFilter,
+    /// The way to a folder is typed.
+    AskPath,
+    Typed(String),
+    GoToTyped,
+    LeavePath,
+    /// What was typed when this number was given is there, or why not.
+    Found {
+        number: u64,
+        result: Result<Spotted, String>,
+    },
+    /// It was asked for a while ago.
+    FoundLate(u64),
     ClearFilter,
     /// The window is the one that is in use, or not any more.
     Active(bool),
@@ -286,6 +324,11 @@ pub enum Msg {
     Agree,
     Refuse,
     Midnight(Zoned),
+    /// How much room there is for the folders that lead here, and how wide some of them are, by
+    /// the ids of their nodes.
+    Measured(i32, Vec<(String, i32)>),
+    /// The menu of those that there is no room for.
+    AboveAsked,
     Look(Look),
     /// What the user has set, in this window or elsewhere.
     Kept(Arc<Kept>),
@@ -324,6 +367,13 @@ pub enum Effect {
     },
     /// Say in a while that this is late.
     WaitForPlan(u64),
+    /// Find out whether this is there, and whether it is a folder.
+    Find {
+        number: u64,
+        path: PathBuf,
+    },
+    /// Say in a while that this is late.
+    WaitToFind(u64),
     OpenWith {
         number: u64,
         groups: Vec<Group>,
@@ -334,6 +384,8 @@ pub enum Effect {
     WaitForProgram(u64),
     /// The keyboard goes to the items, wherever it is.
     FocusItems,
+    /// The keyboard goes to the field for the way to a folder.
+    FocusPath,
     /// The keyboard goes to the field that filters them.
     FocusSearch,
     /// The keyboard goes to the question.
@@ -380,6 +432,8 @@ impl State {
             reveal: (None, 0),
             layout: Layout::Icons,
             wants_panel: true,
+            room: i32::MAX,
+            widths: HashMap::new(),
             width: u32::MAX,
             height: 1000,
             picture: None,
@@ -387,6 +441,8 @@ impl State {
             menu: None,
             pressed_on: None,
             notice: None,
+            typed: None,
+            typed_number: 0,
             opening: None,
             opening_number: 0,
             started: None,
@@ -461,6 +517,32 @@ impl State {
         }
     }
 
+    /// The folders that lead here, and how many of the first there is no room for.
+    #[must_use]
+    pub fn way(&self) -> (Vec<(String, PathBuf)>, usize) {
+        use crate::view::{MORE_PX, SEPARATOR_PX, crumb_px, node_of_crumb};
+        let way = crate::places::way_to(&self.folder, &self.home);
+        let width = |(name, path): &(String, PathBuf)| {
+            let seen = self.widths.get(&node_of_crumb(path)).copied();
+            seen.unwrap_or_else(|| crumb_px(name)) + SEPARATOR_PX
+        };
+        let widths: Vec<_> = way.iter().map(width).collect();
+        let all = widths
+            .iter()
+            .fold(0_i32, |sum, width| sum.saturating_add(*width));
+        // There is none before the first.
+        if all - SEPARATOR_PX <= self.room {
+            return (way, 0);
+        }
+        let mut left = self.room - MORE_PX;
+        let fits = widths.iter().rev().take_while(|width| {
+            left -= **width;
+            left >= 0
+        });
+        let count = way.len() - fits.count().max(1);
+        (way, count)
+    }
+
     /// What the window is called.
     #[must_use]
     pub fn title(&self) -> String {
@@ -531,6 +613,18 @@ impl State {
             Some(On::Place(path)) => {
                 return vec![Choice::Go(path.clone()), Choice::RemovePlace(path.clone())];
             }
+            // The nearest first, and the first of all in any case.
+            Some(On::Above) => {
+                let (way, count) = self.way();
+                let mut above: Vec<_> = way.into_iter().take(count).rev().collect();
+                if above.len() > MOST_ABOVE {
+                    above.drain(MOST_ABOVE - 1..above.len() - 1);
+                }
+                let above = above.into_iter();
+                return above
+                    .map(|(name, path)| Choice::Above(name, path))
+                    .collect();
+            }
             Some(On::Item(id)) => {
                 let entry = self.shown().into_iter().find(|entry| entry.id == *id);
                 if entry.is_some_and(Entry::opens) {
@@ -546,6 +640,64 @@ impl State {
             .chain(By::ALL.map(Choice::SortBy))
             .chain([Choice::Hidden])
             .collect()
+    }
+
+    /// What is in the field for the way to a folder, while there is one.
+    #[must_use]
+    pub fn typed(&self) -> Option<&str> {
+        self.typed.as_deref()
+    }
+
+    /// The folders that lead here are in the place of the field again.
+    fn leave_path(&mut self) {
+        self.typed = None;
+        self.typed_number += 1;
+    }
+
+    fn go_to_typed(&mut self) -> Vec<Effect> {
+        let Some(text) = &self.typed else {
+            return Vec::new();
+        };
+        self.typed_number += 1;
+        self.trouble = None;
+        match crate::typed::path_of(text, &self.folder, &self.home) {
+            Some(path) => vec![
+                Effect::Find {
+                    number: self.typed_number,
+                    path,
+                },
+                Effect::WaitToFind(self.typed_number),
+            ],
+            None => {
+                let text = crate::names::short(text.as_ref());
+                self.trouble = Some(format!("“{text}” is no folder of this computer."));
+                Vec::new()
+            }
+        }
+    }
+
+    fn found(&mut self, result: Result<Spotted, String>) -> Vec<Effect> {
+        let Spotted { folder, item } = match result {
+            Ok(there) => there,
+            // What was typed stays, to be put right.
+            Err(why) => {
+                self.trouble = Some(why);
+                return Vec::new();
+            }
+        };
+        self.leave_path();
+        let mut effects = if folder == self.folder {
+            let effects = match item {
+                Some(_) => self.select(item.clone()),
+                None => Vec::new(),
+            };
+            self.reveal_again(item);
+            effects
+        } else {
+            self.go(folder, item)
+        };
+        effects.push(Effect::FocusItems);
+        effects
     }
 
     /// What the user is asked, above the items.
@@ -642,6 +794,7 @@ impl State {
         self.show_as_kept();
         (self.notice, self.trouble) = (None, None);
         self.leave_opening();
+        self.leave_path();
         (self.picture, self.drawn) = (None, None);
         let mut effects = self.close_menu();
         effects.push(Effect::SetTitle(self.title()));
@@ -1095,6 +1248,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::Deselect => match state.menu {
             Some(_) => state.close_menu(),
             None if state.question().is_some() => state.refuse(),
+            None if state.typed.is_some() => update(state, Msg::LeavePath),
             None if !state.order.filter.is_empty() => state.filter_ended(),
             None => state.select(None),
         },
@@ -1200,7 +1354,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let mut effects = state.close_menu();
             effects.extend(match choice {
                 Choice::Open(id) => state.open(&id),
-                Choice::Go(path) => state.go(path, None),
+                Choice::Go(path) | Choice::Above(_, path) => state.go(path, None),
                 Choice::AddPlace(path) => vec![Effect::Keep(Change::AddPlace(path))],
                 Choice::RemovePlace(path) => vec![Effect::Keep(Change::RemovePlace(path))],
                 Choice::SortBy(by) if by != state.order.sorting.by => sort(state, Sorting::by(by)),
@@ -1289,6 +1443,35 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::AskFilter => vec![Effect::FocusSearch],
         Msg::LeaveFilter => vec![Effect::FocusItems],
         Msg::ClearFilter => state.filter_ended(),
+        Msg::AskPath => {
+            let text = || crate::typed::text_of(&state.folder);
+            state.typed = Some(state.typed.take().unwrap_or_else(text));
+            vec![Effect::FocusPath]
+        }
+        Msg::Typed(text) => {
+            if state.typed.is_some() {
+                // What is found of what was there before is not what is wanted now.
+                state.typed_number += 1;
+                state.typed = Some(text);
+                state.trouble = None;
+            }
+            Vec::new()
+        }
+        Msg::GoToTyped => state.go_to_typed(),
+        Msg::LeavePath => {
+            state.leave_path();
+            state.trouble = None;
+            vec![Effect::FocusItems]
+        }
+        Msg::Found { number, result } if number == state.typed_number => state.found(result),
+        Msg::FoundLate(number) if number == state.typed_number => {
+            // It would come as a surprise later on.
+            state.typed_number += 1;
+            let text = crate::names::short(state.typed.as_deref().unwrap_or_default().as_ref());
+            state.trouble = Some(format!("“{text}” does not answer."));
+            Vec::new()
+        }
+        Msg::Found { .. } | Msg::FoundLate(_) => Vec::new(),
         // Of a folder that is not watched, or not well, this is when one sees what has changed.
         Msg::Active(true) => {
             let is_watched = state.listed().is_some_and(|folder| folder.is_watched);
@@ -1372,13 +1555,25 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::Kept(kept) => state.keep(kept),
+        Msg::Measured(room, widths) => {
+            if state.widths.len() + widths.len() > MOST_WIDTHS {
+                state.widths.clear();
+            }
+            state.room = room;
+            state.widths.extend(widths);
+            Vec::new()
+        }
+        Msg::AboveAsked => {
+            let at = Spot::At(crate::view::MORE.to_owned());
+            open_menu(state, Some(On::Above), at)
+        }
     }
 }
 
 /// Have the menu of `on`, and no other. There is none of a folder that is not there.
 fn open_menu(state: &mut State, on: Option<On>, at: Spot) -> Vec<Effect> {
     let mut effects = state.close_menu();
-    let is_place = matches!(on, Some(On::Place(_)));
+    let is_place = matches!(on, Some(On::Place(_) | On::Above));
     if let Some(on) = on
         && (is_place || state.listed().is_some())
     {
@@ -2764,5 +2959,125 @@ pub(crate) mod tests {
             let goes = effects.contains(&Effect::Keep(Change::Gone(folder.into())));
             assert_eq!(goes, !is_kept, "{folder}");
         }
+    }
+
+    /// As many of the folders that lead here as there is room for, from the last, and the others in
+    /// a menu, with the first of all at its end.
+    // Mutation checks: leave out the first; count from the top; go by what is guessed though it is
+    // known; have no end to the menu.
+    #[test]
+    fn a_long_way_has_its_beginning_in_a_menu() {
+        use crate::view::{MORE_PX, SEPARATOR_PX, node_of_crumb};
+        let mut m = state("/home/me/a/b/c/d");
+        let widths: Vec<_> = m
+            .way()
+            .0
+            .iter()
+            .map(|(_, path)| (node_of_crumb(path), 50))
+            .collect();
+        assert_eq!(m.way().1, 0);
+        let all = 5 * 50 + 4 * SEPARATOR_PX;
+        update(&mut m, Msg::Measured(all, widths));
+        assert_eq!(m.way().1, 0);
+        update(&mut m, Msg::Measured(all - 1, Vec::new()));
+        assert_eq!(m.way().1, 1);
+        let three = MORE_PX + 3 * (50 + SEPARATOR_PX);
+        update(&mut m, Msg::Measured(three, Vec::new()));
+        assert_eq!(m.way().1, 2);
+        update(&mut m, Msg::Measured(three - 1, Vec::new()));
+        assert_eq!(m.way().1, 3);
+        update(&mut m, Msg::AboveAsked);
+        let above = |name: &str, path: &str| Choice::Above(name.to_owned(), path.into());
+        let [b, a, home] = [
+            above("b", "/home/me/a/b"),
+            above("a", "/home/me/a"),
+            above("Home", "/home/me"),
+        ];
+        assert_eq!(m.choices(), [b, a.clone(), home]);
+        update(&mut m, Msg::Measured(1, Vec::new()));
+        assert_eq!(m.way().1, 4, "the last is there in any case");
+        update(&mut m, Msg::Chosen(a));
+        assert_eq!(m.folder, Path::new("/home/me/a"));
+
+        let deep = (0..200).fold(PathBuf::from("/home/me"), |path, at| {
+            path.join(at.to_string())
+        });
+        update(&mut m, Msg::Go(deep));
+        update(&mut m, Msg::AboveAsked);
+        let choices = m.choices();
+        assert_eq!(choices.len(), MOST_ABOVE);
+        assert!(
+            matches!(&choices[0], Choice::Above(name, _) if name == "198"),
+            "{choices:?}"
+        );
+        assert!(matches!(choices.last(), Some(Choice::Above(name, _)) if name == "Home"));
+    }
+
+    /// What is typed is looked for, and only the answer to what is typed now counts.
+    // Mutation checks: take an old answer; close the field if there is nothing; go on without an
+    // answer.
+    #[test]
+    fn a_typed_way_is_gone_if_it_is_there() {
+        let mut m = opened("/home/me");
+        assert_eq!(update(&mut m, Msg::AskPath), [Effect::FocusPath]);
+        assert_eq!(m.typed(), Some("/home/me"));
+        let typed = |m: &mut State, text: &str| {
+            update(m, Msg::Typed(text.to_owned()));
+            match &update(m, Msg::GoToTyped)[..] {
+                [Effect::Find { number, path }, Effect::WaitToFind(_)] => (*number, path.clone()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (first, path) = typed(&mut m, "../you");
+        assert_eq!(path, Path::new("/home/you"));
+        let (second, path) = typed(&mut m, "~/a.txt");
+        assert_eq!(path, Path::new("/home/me/a.txt"));
+        let found = |number, folder: &str, item: Option<&str>| Msg::Found {
+            number,
+            result: Ok(Spotted {
+                folder: folder.into(),
+                item: item.map(id),
+            }),
+        };
+        assert!(update(&mut m, found(first, "/home/you", None)).is_empty());
+        let why = || Msg::Found {
+            number: second,
+            result: Err("No.".to_owned()),
+        };
+        update(&mut m, why());
+        assert_eq!(
+            (m.notice().as_deref(), m.typed()),
+            (Some("No."), Some("~/a.txt"))
+        );
+        // In the folder that is open it is only selected.
+        let effects = update(&mut m, found(second, "/home/me", Some("a.txt")));
+        assert!(effects.contains(&Effect::FocusItems));
+        assert_eq!((m.selected.clone(), m.typed()), (Some(id("a.txt")), None));
+        assert_eq!(m.reveal.0, Some(id("a.txt")));
+
+        update(&mut m, Msg::AskPath);
+        let (number, _) = typed(&mut m, "/srv");
+        update(&mut m, Msg::FoundLate(number));
+        assert!(
+            m.notice()
+                .is_some_and(|notice| notice.contains("does not answer"))
+        );
+        assert!(
+            update(&mut m, found(number, "/srv", None)).is_empty(),
+            "it was given up"
+        );
+        update(&mut m, Msg::Typed("smb://host/a".to_owned()));
+        assert_eq!(m.notice(), None);
+        assert!(update(&mut m, Msg::GoToTyped).is_empty());
+        assert!(m.notice().is_some() && m.typed().is_some());
+        let (number, _) = typed(&mut m, "/srv");
+        // Escape closes the field, and then nothing of it happens.
+        assert_eq!(update(&mut m, Msg::Deselect), [Effect::FocusItems]);
+        assert_eq!((m.typed(), m.notice()), (None, None));
+        assert!(update(&mut m, found(number, "/srv", None)).is_empty());
+        update(&mut m, Msg::AskPath);
+        let (number, _) = typed(&mut m, "/srv");
+        update(&mut m, found(number, "/srv", None));
+        assert_eq!((m.folder.as_path(), m.typed()), (Path::new("/srv"), None));
     }
 }

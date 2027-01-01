@@ -21,6 +21,7 @@ pub mod places;
 pub mod programs;
 pub mod single;
 pub mod style;
+pub mod typed;
 pub mod types;
 pub mod view;
 pub mod watch;

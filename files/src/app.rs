@@ -20,7 +20,9 @@ use crate::core::{Effect, Msg, Spot, State, update};
 use crate::kept::Keeper;
 use crate::open::Opener;
 use crate::style;
-use crate::view::{COMMANDS, ITEMS, REFUSE, SEARCH, menu, menu_size, view};
+use crate::view::{
+    COMMANDS, CRUMBS, ITEMS, PATH, REFUSE, SEARCH, crumbs_room, menu, menu_size, view,
+};
 use crate::work::{PATIENCE, Worker};
 
 /// How long a question is there before it can be answered with yes.
@@ -129,6 +131,14 @@ impl Model {
             Effect::WaitForProgram(number) => {
                 Cmd::After(STARTS, Rc::new(move || Msg::SaidStarted(number)))
             }
+            Effect::Find { number, path } => {
+                self.opener.find(number, path);
+                Cmd::None
+            }
+            Effect::WaitToFind(number) => {
+                Cmd::After(PATIENCE, Rc::new(move || Msg::FoundLate(number)))
+            }
+            Effect::FocusPath => Cmd::FocusId(PATH.to_owned()),
             Effect::FocusSearch => Cmd::FocusId(SEARCH.to_owned()),
             Effect::FocusItems => Cmd::FocusId(ITEMS.to_owned()),
             // With the ring: who presses Return is to see what that answers.
@@ -218,11 +228,37 @@ pub fn of_popup(event: PopupEvent) -> Option<Msg> {
     }
 }
 
+/// What the window is to know of the room for the folders that lead to its own, if that is not
+/// `room` and `widths` any more.
+fn measured(
+    all: &HashMap<String, Rect>,
+    room: &mut i32,
+    widths: &mut HashMap<String, i32>,
+) -> Option<Msg> {
+    let is_now = crumbs_room(all.get(CRUMBS)?.width);
+    let crumbs = all.iter().filter(|(id, _)| id.starts_with("crumb "));
+    let crumbs = crumbs.map(|(id, place)| (id.clone(), place.width.ceil() as i32));
+    let new: Vec<_> = crumbs
+        .filter(|(id, width)| widths.get(id) != Some(width))
+        .collect();
+    if new.is_empty() && is_now == *room {
+        return None;
+    }
+    // The state does the same.
+    if widths.len() + new.len() > crate::core::MOST_WIDTHS {
+        widths.clear();
+    }
+    *room = is_now;
+    widths.extend(new.iter().cloned());
+    Some(Msg::Measured(is_now, new))
+}
+
 /// The loop of a window, but for the window.
 #[must_use]
 pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, Msg> {
     let places = Rc::clone(&model.places);
     let mut size = (0, 0);
+    let (mut room, mut widths) = (0, HashMap::new());
     let sheet = style::following();
     // The loop has nothing it does first.
     let _ = tx.send(Msg::Start);
@@ -235,7 +271,11 @@ pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, 
         .on_frame(move |window| {
             let all = window.allocations().into_iter();
             let all = all.map(|(id, allocation)| (id, allocation.border_box));
-            *places.borrow_mut() = all.collect();
+            let all: HashMap<_, _> = all.collect();
+            if let Some(msg) = measured(&all, &mut room, &mut widths) {
+                let _ = tx.send(msg);
+            }
+            *places.borrow_mut() = all;
             let is_now = window.size();
             if is_now != size && tx.send(Msg::Size(is_now.0, is_now.1)).is_ok() {
                 size = is_now;

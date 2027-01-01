@@ -14,7 +14,7 @@ use icedtea_desktop_entry::exec::Takes;
 use icedtea_registry::Registry;
 use icedtea_ui::view::InboxSender;
 
-use crate::core::Msg;
+use crate::core::{Msg, Spotted};
 use crate::names::short;
 use crate::programs::{MimeApps, Program, default_for};
 use crate::single::address_of;
@@ -234,6 +234,26 @@ struct At {
     has_folder: bool,
 }
 
+/// What there is at `path`.
+fn spotted(path: &Path) -> Result<Spotted, String> {
+    let name = short(path.file_name().unwrap_or(path.as_os_str()));
+    match std::fs::metadata(path) {
+        Ok(facts) if facts.is_dir() => Ok(Spotted {
+            folder: path.to_path_buf(),
+            item: None,
+        }),
+        // Also a link that leads nowhere: it is there.
+        _ if std::fs::symlink_metadata(path).is_ok() => Ok(Spotted {
+            folder: path.parent().unwrap_or(path).to_path_buf(),
+            item: path.file_name().map(Arc::from),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(format!("You are not allowed to see “{name}”."))
+        }
+        _ => Err(format!("“{name}” is not there.")),
+    }
+}
+
 /// What is being looked at. A thread that waits for a disk cannot be ended, so none is started to
 /// wait for the same.
 #[derive(Clone, Debug, Default)]
@@ -263,7 +283,7 @@ impl Looks {
     }
 
     /// `look` at each path that this gets, and have it known meanwhile.
-    fn along(&self, look: impl Fn(&Path) -> Found) -> impl Fn(&Path) -> Found {
+    fn along<T>(&self, look: impl Fn(&Path) -> T) -> impl Fn(&Path) -> T {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let looks = self.clone();
         move |path| {
@@ -324,6 +344,26 @@ impl Opener {
             plan: plan_for_user(&paths, &looks),
         };
         self.run(look, failed);
+    }
+
+    /// Find out whether there is something at `path`, and whether it is a folder.
+    pub fn find(&self, number: u64, path: PathBuf) {
+        let failed = |why| Msg::Found {
+            number,
+            result: Err(why),
+        };
+        let paths = [path];
+        if let Some(path) = self.looks.stuck(&paths, Instant::now()) {
+            let _ = self.tx.send(failed(no_answer(path)));
+            return;
+        }
+        let [path] = paths;
+        let looks = self.looks.clone();
+        let find = move || Msg::Found {
+            number,
+            result: looks.along(spotted)(&path),
+        };
+        self.run(find, failed);
     }
 
     pub fn start(&self, number: u64, groups: Vec<Group>) {
@@ -387,6 +427,30 @@ pub fn no_answer(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder is gone to, and anything else is shown where it is.
+    // Mutation checks: follow a link that leads nowhere; take a link to a folder for a file.
+    #[test]
+    fn what_is_typed_is_found() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("sub")).expect("made");
+        std::fs::write(at("file"), "").expect("written");
+        std::os::unix::fs::symlink("sub", at("link")).expect("linked");
+        std::os::unix::fs::symlink("nowhere", at("lost")).expect("linked");
+        for name in ["sub", "link"] {
+            let there = spotted(&at(name)).expect("there");
+            assert_eq!((there.folder, there.item), (at(name), None));
+        }
+        for name in ["file", "lost"] {
+            let there = spotted(&at(name)).expect("there");
+            let item = Arc::<std::ffi::OsStr>::from(std::ffi::OsStr::new(name));
+            assert_eq!((&*there.folder, there.item), (dir.path(), Some(item)));
+        }
+        for name in ["none", "file/none"] {
+            assert!(spotted(&at(name)).is_err(), "{name}");
+        }
+    }
     use std::cell::RefCell;
 
     fn program(name: &str, takes: Takes) -> Program {

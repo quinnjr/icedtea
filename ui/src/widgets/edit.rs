@@ -579,6 +579,13 @@ impl TextEditState {
         anchor.min(cursor)..anchor.max(cursor)
     }
 
+    /// Have all of the text selected, and the caret behind it.
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.buffer.len();
+        self.sync_selection_node();
+    }
+
     fn sync_selection_node(&mut self) {
         let has = !self.selection().is_empty();
         match (has, self.selection_node.take()) {

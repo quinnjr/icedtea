@@ -28,7 +28,7 @@ use crate::core::{Choice, Layout, Msg, On, Reading, State};
 use crate::listing::{By, Entry, Id, Order};
 use crate::names::{short, shown, told_apart};
 use crate::open::Question;
-use crate::places::{COMPUTER, Place, way_to};
+use crate::places::{COMPUTER, Place};
 use crate::words;
 
 /// Sizes of mockup B, in px.
@@ -53,8 +53,14 @@ const MENU_ROW_PX: u32 = 32;
 const MENU_PADDING_PX: u32 = 10;
 const MENU_PX: u32 = 220;
 
-/// Of the way to a folder that is long, the first and so many of the last are shown.
-const LAST_CRUMBS: usize = 3;
+/// Of the folders that lead here: how long the name of each is at most, what is between two of
+/// them, and the button for those that there is no room for.
+const CRUMB_CHARS: i32 = 20;
+pub const SEPARATOR_PX: i32 = 14;
+pub const MORE_PX: i32 = 30;
+/// The border and the padding of what they are in, and of each.
+const CRUMBS_PADDING: i32 = 10;
+const CRUMB_PADDING: i32 = 18;
 
 /// All of the window.
 pub const WINDOW: &str = "window";
@@ -68,6 +74,11 @@ pub const COMMANDS: &str = "commands";
 pub const REFUSE: &str = "refuse";
 /// The field that filters them.
 pub const SEARCH: &str = "search";
+/// What has the folders that lead here in it, and the button for the rest of them.
+pub const CRUMBS: &str = "crumbs";
+pub const MORE: &str = "more";
+/// The field for the way to a folder.
+pub const PATH: &str = "path";
 /// The items, in either layout.
 pub const ITEMS: &str = "items";
 
@@ -179,6 +190,7 @@ fn key(key: &KeyEvent) -> Option<Msg> {
             keysyms::KEY_3 => Some(Msg::TogglePanel),
             keysyms::KEY_h => Some(Msg::ToggleHidden),
             keysyms::KEY_f => Some(Msg::AskFilter),
+            keysyms::KEY_l => Some(Msg::AskPath),
             _ => None,
         };
     }
@@ -238,6 +250,26 @@ fn commands(state: &State) -> View<Msg> {
     .id(COMMANDS)
 }
 
+/// The id of the node of a folder that leads here.
+#[must_use]
+pub fn node_of_crumb(path: &Path) -> String {
+    format!("crumb {}", told_apart(path.as_os_str()))
+}
+
+/// How wide the one of this name may be, before it was seen.
+#[must_use]
+pub fn crumb_px(name: &str) -> i32 {
+    let chars = name.chars().take(CRUMB_CHARS as usize);
+    let wide = |c: char| if u32::from(c) < 0x1100 { 8 } else { 16 };
+    chars.map(wide).sum::<i32>().min(CRUMB_CHARS * 8) + CRUMB_PADDING
+}
+
+/// How much room there is for them in what is so wide.
+#[must_use]
+pub fn crumbs_room(width: f32) -> i32 {
+    width as i32 - CRUMBS_PADDING
+}
+
 /// Back, Forward, Up, and the folders that lead here.
 fn way(state: &State) -> View<Msg> {
     let step = |id, icon, name, can, msg| {
@@ -269,24 +301,33 @@ fn way(state: &State) -> View<Msg> {
             Msg::Up,
         ),
     ];
-    let way = way_to(&state.folder, &state.home);
-    let hidden = 1..way.len().saturating_sub(LAST_CRUMBS).max(1);
+    let (way, hidden) = state.way();
     let mut crumbs = Vec::new();
-    for (at, (name, path)) in way.iter().enumerate() {
-        if hidden.contains(&at) {
-            if at == hidden.start {
-                crumbs.push(text("› …").class("dim").key("hidden"));
-            }
-            continue;
-        }
+    if hidden > 0 {
+        let more = w::button_from(text("…")).class("flat").id(MORE).key("more");
+        crumbs.push(
+            more.valign(Align::Center)
+                .width_request(MORE_PX)
+                .tooltip("The folders above")
+                .accessible_name("The folders above")
+                .on_click(Msg::AboveAsked),
+        );
+    }
+    for (at, (name, path)) in way.iter().enumerate().skip(hidden) {
         if at > 0 {
-            crumbs.push(text("›").class("dim").key(format!("before {at}")));
+            let separator = text("›").class("dim").xalign(0.5);
+            crumbs.push(
+                separator
+                    .width_request(SEPARATOR_PX)
+                    .key(format!("before {at}")),
+            );
         }
-        let name = text(name).max_width_chars(20);
+        let name = text(name).max_width_chars(CRUMB_CHARS);
         crumbs.push(
             w::button_from(name)
                 .class("flat")
                 .valign(Align::Center)
+                .id(&node_of_crumb(path))
                 .key(format!("{at}"))
                 .on_click(Msg::Go(path.clone())),
         );
@@ -294,10 +335,13 @@ fn way(state: &State) -> View<Msg> {
     let crumbs = w::scrolled_window(from_start(crumbs).valign(Align::Center))
         .hscrollbar_policy(Policy::External)
         .vscrollbar_policy(Policy::Never);
+    let crumbs = match state.typed() {
+        Some(text) => path_field(text),
+        None => crumbs.id(CRUMBS).key(CRUMBS),
+    };
     row([
         row(steps).halign(Align::Start),
         crumbs
-            .id("crumbs")
             .hexpand(true)
             .halign(Align::Fill)
             .valign(Align::Center),
@@ -305,6 +349,23 @@ fn way(state: &State) -> View<Msg> {
     ])
     .spacing(8)
     .id("way")
+}
+
+/// The way to a folder, to be typed.
+fn path_field(text: &str) -> View<Msg> {
+    use icedtea_ui::widgets::entry::EntryExt;
+    let field = w::entry(text)
+        .id(PATH)
+        .hexpand(true)
+        .selects_all(true)
+        .accessible_name("The way to a folder")
+        .on_change(|text| Msg::Typed(text.to_owned()))
+        .on_activate(Msg::GoToTyped);
+    // With nothing to delete it would lead to another folder.
+    row([field]).key("path_box").on_key(|key| {
+        let is_delete = key.keysym.raw() == keysyms::KEY_BackSpace;
+        is_delete.then_some(Msg::Nothing)
+    })
 }
 
 /// What the names of the items have to have in them.
@@ -861,6 +922,7 @@ pub fn menu(choices: &[Choice], order: &Order) -> View<Msg> {
     };
     let rows = choices.iter().map(|choice| match choice {
         Choice::Open(_) | Choice::Go(_) => popover_menu_item("Open"),
+        Choice::Above(name, _) => popover_menu_item(name),
         Choice::AddPlace(_) => popover_menu_item("Add to sidebar"),
         Choice::RemovePlace(_) => popover_menu_item("Remove from sidebar"),
         Choice::SortBy(by) => {

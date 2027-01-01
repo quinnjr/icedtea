@@ -1,4 +1,5 @@
-//! What the user sets is there the next time, and can be set without a pointer.
+//! What the user sets is there the next time, and can be set without a pointer. A way that is long
+//! or typed leads where it says.
 
 mod support;
 
@@ -6,7 +7,7 @@ use std::time::Duration;
 
 use icedtea_harness::Compositor;
 use icedtea_registry_schema::ColorScheme;
-use support::{Files, LEFT, RIGHT, fill, until};
+use support::{Files, LEFT, POLL, RIGHT, fill, until};
 
 /// For what is not told of: the focus, and a menu that is there.
 const PAUSE: Duration = Duration::from_millis(500);
@@ -15,6 +16,7 @@ const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_CTRL: u32 = 29;
 const KEY_H: u32 = 35;
+const KEY_L: u32 = 38;
 const KEY_SHIFT: u32 = 42;
 const KEY_F10: u32 = 68;
 const KEY_UP: u32 = 103;
@@ -132,4 +134,94 @@ fn places_and_menus_need_no_pointer() {
     files.keyboard.key_press(KEY_DELETE);
     std::thread::sleep(PAUSE);
     assert!(files.place(&music).is_some());
+}
+
+/// A way that there is no room for is all there, in a menu and behind it, and gets its room back.
+// Mutation checks: leave out the first folder; go by what was guessed; do not look again when the
+// window is another size.
+#[test]
+fn a_long_way_has_its_start_in_a_menu() {
+    let compositor = Compositor::spawn();
+    let names = [
+        "Pictures",
+        "Of all the years we had",
+        "Two thousand and seven",
+        "In the high mountains",
+        "At night",
+    ];
+    let deep = names.iter().collect::<std::path::PathBuf>();
+    let mut files = Files::open(&compositor, ColorScheme::Dark, |home| {
+        fill(home);
+        std::fs::create_dir_all(home.join(&deep).join("WWWWWWWWWWWWWWWWWWWW")).expect("made");
+    });
+    files.wait_for("item Documents");
+    std::thread::sleep(PAUSE);
+    files.chord(KEY_CTRL, KEY_L);
+    files.wait_for("path");
+    std::thread::sleep(PAUSE);
+    files.type_text(
+        "~/Pictures/Of all the years we had/Two thousand and seven/In the high mountains/At night",
+    );
+    files.keyboard.key_press(KEY_ENTER);
+    title(&compositor, "At night");
+    gone(&files, "path");
+    let crumb = |files: &Files, at: usize| {
+        let path = files
+            .home()
+            .join(names[..at].iter().collect::<std::path::PathBuf>());
+        let name = path.display().to_string().replace(' ', "%20");
+        files.place(&format!("crumb {}", name.trim_end_matches('/')))
+    };
+    std::thread::sleep(PAUSE);
+    let [x, _, width, _] = files.wait_for("crumbs");
+    files.wait_for("more");
+    let shown: Vec<_> = (0..=names.len()).map(|at| crumb(&files, at)).collect();
+    assert!(
+        shown[0].is_none() && shown[names.len()].is_some(),
+        "{shown:?}"
+    );
+    for [left, _, wide, _] in shown.iter().flatten() {
+        assert!(*left >= x && left + wide <= x + width, "{shown:?}");
+    }
+    // The first of all is the last line.
+    let hidden = shown.iter().filter(|crumb| crumb.is_none()).count();
+    let [x, y, _, h] = files.wait_for("more");
+    files.click("more", LEFT, 1);
+    std::thread::sleep(PAUSE);
+    files.click_at(line((x, y + h), hidden as u8 - 1), LEFT, 1);
+    title(&compositor, "Home");
+    gone(&files, "more");
+    assert!(crumb(&files, 0).is_some());
+}
+
+/// What is typed takes the place of what was there. What is not there keeps the field, with why,
+/// and Escape the folder.
+// Mutation checks: add it to what was there; close the field; go to the nearest folder instead.
+#[test]
+fn a_way_can_be_typed() {
+    let compositor = Compositor::spawn();
+    let mut files = Files::open(&compositor, ColorScheme::Dark, fill);
+    files.wait_for("item Documents");
+    std::thread::sleep(PAUSE);
+    let go_to = |files: &mut Files, text: &str| {
+        files.chord(KEY_CTRL, KEY_L);
+        files.wait_for("path");
+        std::thread::sleep(PAUSE);
+        files.type_text(text);
+        files.keyboard.key_press(KEY_ENTER);
+    };
+    go_to(&mut files, "Pictures/../Pictures/Holiday");
+    title(&compositor, "Holiday");
+    go_to(&mut files, "../nowhere");
+    files.wait_for("notice");
+    assert!(files.place("path").is_some());
+    files.keyboard.key_press(KEY_ESC);
+    gone(&files, "path");
+    gone(&files, "notice");
+    title(&compositor, "Holiday");
+    // A file is shown in its folder.
+    go_to(&mut files, "~/notes.txt");
+    title(&compositor, "Home");
+    files.wait_for("open");
+    std::thread::sleep(POLL);
 }

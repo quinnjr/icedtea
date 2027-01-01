@@ -127,7 +127,7 @@ fn decoded(address: &str) -> Option<Vec<u8>> {
 }
 
 /// `path` without `.` and `..`, as one would go there step by step.
-fn without_dots(path: &Path) -> PathBuf {
+pub(crate) fn without_dots(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::from("/");
     for part in path.components() {

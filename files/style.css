@@ -55,7 +55,8 @@ window {
 }
 
 /* A field beside the way, with the button that clears it. */
-#search {
+#search,
+#path {
     min-height: 32px;
     border: 1px solid @control_border;
     border-radius: 2px;
@@ -63,7 +64,8 @@ window {
     padding: 0 9px;
 }
 
-#search:focus {
+#search:focus,
+#path:focus {
     border-color: @accent;
 }
 

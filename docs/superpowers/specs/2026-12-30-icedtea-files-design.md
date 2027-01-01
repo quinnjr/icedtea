@@ -668,11 +668,30 @@ first.
 Until step 9 Thunar runs and owns the name, so it is tested on a private bus. Our own name is
 `org.icedtea.Files`.
 
+## Typing a path
+
+Ctrl+L takes `~`, `..`, what is relative to the folder that is open, and `file://` addresses. Every
+sign counts, also a space at the end. A folder whose name is no text, or would show as something
+else, is in the field as its address. A file leads to its folder, with the file selected. What is
+not there says so, and the field stays. A disk is asked on a thread of its own, and after the usual
+patience the window says that it does not answer.
+
 ## Settings
 
 In our registry, under `/org/icedtea/files`: places, view and sorting per folder (the last 500),
 column widths, panel, hidden files, window size, mounting by itself. No page in Settings at first:
 all but the last are set by using them, and that one is on Settings' Behavior page.
+
+- A folder that has no view of its own is shown as the nearest one above it that has, or else with
+  icons, by name. So "details" set for `~/Documents` is for all that is in it, until one of those
+  gets another. Only what the user sets is recorded, not each folder that is opened.
+- What is set for a folder that is found to be gone is removed, unless it is under `/run/media`,
+  `/media` or `/mnt`: a stick that is not plugged in comes back.
+- No window waits for the registry. What is set holds in all windows at once, a thread stores it,
+  and if there is no registry yet it is stored when there is one.
+- The user's own places are added and removed by the right-click menu, of a folder, of the one that
+  is open, or of the place. Delete removes the one that has the focus. Reordering them by dragging
+  comes with dragging (step 4b).
 
 ## Memory and time
 
