@@ -46,7 +46,8 @@ impl Drop for Killed {
 
 /// The rail has what the user's file has and there is, in its order, and a click opens the folder.
 ///
-/// If there is no program for it the user is told so, though the menu has closed.
+/// If there is no program for folders our own one opens it, and if none can the user is told so,
+/// though the menu has closed.
 ///
 /// With `ICEDTEA_PICTURES` set to a directory it leaves a picture of each menu there.
 // Mutation checks: leave out `folders.open` or `opener.menu_opened` in `run_surface`; do not notify.
@@ -80,9 +81,23 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
         path("holds").display(),
         path("no-program").display()
     );
-    std::fs::write(path("bin/xdg-open"), opener).expect("an opener");
-    let runs = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(path("bin/xdg-open"), runs).expect("an opener");
+    let knows = format!(
+        "#!/bin/sh\n[ -e '{}' ] || echo theirs.desktop\n",
+        path("no-default").display()
+    );
+    let ours = format!(
+        "#!/bin/sh\nprintf %s \"$1\" > '{}'\n",
+        path("ours").display()
+    );
+    for (name, script) in [
+        ("bin/xdg-open", opener),
+        ("bin/xdg-mime", knows),
+        ("bin/icedtea-files", ours),
+    ] {
+        std::fs::write(path(name), script).expect("a program");
+        let runs = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(path(name), runs).expect("it can be run");
+    }
     let tools = std::env::var("PATH").unwrap_or_default();
     std::os::unix::fs::symlink("/usr/share/icons", path("icons")).expect("a link");
 
@@ -188,6 +203,19 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
             );
         }
     }
+
+    // Where no program is for folders, our own one is.
+    std::fs::write(path("no-default"), "").expect("a file");
+    open_menu("our own");
+    let (x, y) = middle(&menu, "launcher_rail_files").expect("in the rail");
+    click(x, bar + y);
+    let opened = wait_for("our own file manager", || {
+        let opened = std::fs::read_to_string(path("ours")).ok()?;
+        (!opened.is_empty()).then_some(opened)
+    });
+    assert_eq!(Path::new(&opened), home.path());
+    assert!(!path("opened").exists(), "not with both");
+    std::fs::remove_file(path("no-default")).expect("removed");
 
     // By the time that it is known another menu is open, which says so itself.
     std::fs::write(path("holds"), "").expect("a file");

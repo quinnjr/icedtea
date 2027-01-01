@@ -636,7 +636,7 @@ const XDG_OPEN_NAME: &str = "xdg-open";
 /// mean "the current directory") are skipped: a file open must not pick up a
 /// binary dropped in the launcher's working directory. Pure over its
 /// arguments so the rule is testable without touching the real environment.
-fn resolve_on_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+pub(crate) fn resolve_on_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path_env?)
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(name))

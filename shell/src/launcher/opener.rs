@@ -1,4 +1,5 @@
-//! Opens files and folders with `xdg-open`, and tells the user if there is nothing that can.
+//! Opens files and folders with `xdg-open`, and tells the user if there is nothing that can. A
+//! folder that no program is there for is opened by our own file manager.
 //!
 //! The menu goes as soon as `xdg-open` runs, and most often that finds out later that it has no
 //! program for a folder. So what it reports comes to the menu that is open by then, or else as a
@@ -8,7 +9,7 @@ use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{NOTIF_BUS_NAME, NOTIF_PATH};
@@ -16,7 +17,7 @@ use icedtea_ui::view::InboxSender;
 use zbus::Variant;
 use zbus::connection::Builder;
 
-use crate::launcher_view::{LauncherMsg, RESULT_TITLE_CHARS, row_text};
+use crate::launcher_view::{LauncherMsg, RESULT_TITLE_CHARS, resolve_on_path, row_text};
 
 /// `xdg-open` is as good as the program that it starts, on a desktop that it does not know: it
 /// ends with that, maybe hours later, and may then report an error as well. What ends after this
@@ -25,6 +26,39 @@ const EARLY: Duration = Duration::from_secs(10);
 
 /// How long the notification daemon has to answer.
 const ANSWER: Duration = Duration::from_secs(5);
+
+/// What folders are opened by if the user has no program for them: the one that says so, and ours.
+/// That does not claim folders in its entry, as it would be taken for one that was chosen.
+#[derive(Clone)]
+struct ForFolders {
+    asks: String,
+    ours: String,
+}
+
+impl Default for ForFolders {
+    fn default() -> Self {
+        Self {
+            asks: "xdg-mime".into(),
+            ours: "icedtea-files".into(),
+        }
+    }
+}
+
+impl ForFolders {
+    /// Ours, if `xdg-mime` knows of none. `xdg-open` would go on to a web browser then, and says
+    /// only in the end that there was nothing.
+    fn ours(&self) -> Option<Command> {
+        let path = std::env::var_os("PATH");
+        let asks = resolve_on_path(&self.asks, path.as_deref())?;
+        let ours = resolve_on_path(&self.ours, path.as_deref())?;
+        let answer = Command::new(asks)
+            .args(["query", "default", "inode/directory"])
+            .output()
+            .ok()?;
+        let is_none = answer.status.success() && answer.stdout.trim_ascii().is_empty();
+        is_none.then(|| Command::new(ours))
+    }
+}
 
 /// Why something was not opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,22 +76,28 @@ impl Failure {
     /// The others are not about what it was to open.
     fn of(status: ExitStatus, ran: Duration, path: &str) -> Option<Self> {
         let code = status.code().filter(|_| ran < EARLY)?;
-        let path = Path::new(path);
-        let name = path.file_name().unwrap_or(path.as_os_str());
-        let name = name.to_string_lossy().into_owned();
         let why = match code {
             2 => "It is not there any more.",
             // Also if there is one, and it could not be started.
-            3 if path.is_dir() => "No program could open it; one for folders may not be installed.",
+            3 if Path::new(path).is_dir() => {
+                "No program could open it; one for folders may not be installed."
+            }
             3 => "No program could open it; one for this kind of file may not be installed.",
             4 => "The program for it reported an error.",
             5 => "You have no permission to read it.",
             _ => return None,
         };
+        Some(Self::new(path, why))
+    }
+
+    fn new(path: &str, why: &'static str) -> Self {
+        let path = Path::new(path);
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        let name = name.to_string_lossy().into_owned();
         // Whatever is in a name, it stays one line, and leaves room for the reason.
         let short = row_text(&name, RESULT_TITLE_CHARS);
         let line = format!("Could not open {short}. {why}");
-        Some(Self { name, line, why })
+        Self { name, line, why }
     }
 }
 
@@ -96,6 +136,7 @@ struct Menu {
 #[derive(Clone)]
 pub struct Opener {
     menu: Arc<Mutex<Menu>>,
+    for_folders: ForFolders,
     notify: Arc<dyn Fn(Failure) + Send + Sync>,
 }
 
@@ -109,6 +150,7 @@ impl Opener {
     fn with(notify: impl Fn(Failure) + Send + Sync + 'static) -> Self {
         Self {
             menu: Arc::default(),
+            for_folders: ForFolders::default(),
             notify: Arc::new(notify),
         }
     }
@@ -137,8 +179,9 @@ impl Opener {
         }
     }
 
-    /// Have `program`, which is `xdg-open`, open `path`. An error if it cannot be started; what
-    /// it reports later is told as it comes.
+    /// Have `program`, which is `xdg-open`, open `path`, or our own file manager if it is a folder
+    /// that the user has none for. An error if `program` is not there; what comes later is told as
+    /// it comes.
     ///
     /// An empty path, or one with a `-` at its start, would be an option to it, and is refused. A
     /// `--` before it is refused by `xdg-open`.
@@ -149,17 +192,29 @@ impl Opener {
                 format!("refusing to open a path that starts with '-': {path:?}"),
             ));
         }
-        let (started, child) = mpsc::channel::<Child>();
-        let (opener, of) = (self.clone(), path.to_string());
-        // First, as nobody would wait for the program without it.
+        // Just the name of it, if it was not found.
+        if !Path::new(program).is_file() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let (opener, program, of) = (self.clone(), program.to_string(), path.to_string());
+        // The place that it is in may not answer, and the programs take their time.
         std::thread::Builder::new()
             .name("xdg-open-reaper".into())
             .spawn(move || {
-                if let Ok(child) = child.recv() {
-                    opener.wait(child, &of);
+                let is_folder = Path::new(&of).is_dir();
+                let ours = is_folder.then(|| opener.for_folders.ours()).flatten();
+                let mut command = ours.unwrap_or_else(|| Command::new(program));
+                match command.arg(&of).spawn() {
+                    Ok(child) => opener.wait(child, &of),
+                    Err(err) => {
+                        tracing::warn!(path = of, %err, "the program to open it does not start");
+                        opener.tell(Failure::new(
+                            &of,
+                            "The program for it could not be started.",
+                        ));
+                    }
                 }
             })?;
-        let _ = started.send(Command::new(program).arg(path).spawn()?);
         Ok(())
     }
 
@@ -177,7 +232,7 @@ impl Opener {
             path,
             code = status.code(),
             signal = status.signal(),
-            "xdg-open failed"
+            "the program to open it failed"
         );
         if let Some(failure) = Failure::of(status, start.elapsed(), path) {
             self.tell(failure);
@@ -232,6 +287,7 @@ mod tests {
     use super::*;
     use icedtea_ui::view::Inbox;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::mpsc;
 
     const LONG: Duration = Duration::from_secs(60);
 
@@ -247,7 +303,56 @@ mod tests {
     /// One that notes its notifications.
     fn opener() -> (Opener, mpsc::Receiver<Failure>) {
         let (tx, notices) = mpsc::channel();
-        (Opener::with(move |it| tx.send(it).expect("noted")), notices)
+        let mut opener = Opener::with(move |it| tx.send(it).expect("noted"));
+        // Whatever the machine has is not run.
+        opener.for_folders = ForFolders {
+            asks: "/nonexistent/xdg-mime".into(),
+            ours: "/nonexistent/icedtea-files".into(),
+        };
+        (opener, notices)
+    }
+
+    /// A folder is opened by our own file manager only if there is none that the user has. What is
+    /// no folder never is.
+    // Mutation checks: do not ask; take any answer for none, or one of a program that failed; open
+    // all with it.
+    #[test]
+    fn our_own_file_manager_is_for_folders_that_have_none() {
+        let dir = tempfile::tempdir().expect("a home");
+        let at = |name: &str| dir.path().join(name);
+        let named = |name: &str, script: &str| {
+            std::fs::create_dir_all(at(name)).expect("a directory");
+            program(&at(name), script)
+        };
+        let noted = |name: &str| {
+            let note = at("note").display().to_string();
+            named(
+                name,
+                &format!("echo {name} \"$@\" > '{note}.part'; mv '{note}.part' '{note}'"),
+            )
+        };
+        let (theirs, ours) = (noted("theirs"), noted("ours"));
+        let (folder, file) = (at("Music"), at("song.ogg"));
+        std::fs::create_dir(&folder).expect("a folder");
+        std::fs::write(&file, "").expect("a file");
+        let right = "[ \"$*\" = 'query default inode/directory' ] || echo wrong.desktop";
+        for (path, answer, by) in [
+            (&folder, right, "ours"),
+            (&folder, "echo thunar.desktop", "theirs"),
+            (&folder, "exit 1", "theirs"),
+            (&file, right, "theirs"),
+        ] {
+            let (mut opener, _notices) = opener();
+            opener.for_folders = ForFolders {
+                asks: named("asks", answer),
+                ours: ours.clone(),
+            };
+            let path = path.display().to_string();
+            opener.open(&theirs, &path).expect("it starts");
+            let note = wait_for(|| std::fs::read_to_string(at("note")).ok());
+            assert_eq!(note, format!("{by} {path}\n"), "{answer}");
+            std::fs::remove_file(at("note")).expect("removed");
+        }
     }
 
     fn wait_for<T>(mut poll: impl FnMut() -> Option<T>) -> T {
