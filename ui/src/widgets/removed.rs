@@ -191,6 +191,7 @@ mod tests {
             PropName::all_p6(),
             PropName::all_m6(),
             PropName::all_scroll(),
+            PropName::all_fields(),
         ];
         sets.into_iter().flatten().copied()
     }

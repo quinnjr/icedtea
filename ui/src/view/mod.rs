@@ -514,6 +514,12 @@ impl PropName {
         use PropName::*;
         &[ScrollTo, ScrollReset, ScrollRequest, ScrollShift]
     }
+
+    /// Every `PropName` added for text fields, in declaration order.
+    #[must_use]
+    pub fn all_fields() -> &'static [PropName] {
+        &[PropName::SelectsAll]
+    }
 }
 
 /// One row of a list model.
@@ -1986,6 +1992,7 @@ mod tests {
                 PropName::ScrollShift
             ]
         );
+        assert_eq!(PropName::all_fields(), &[PropName::SelectsAll]);
         assert_eq!(PropName::ALL.len(), 97);
     }
 
