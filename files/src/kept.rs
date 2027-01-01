@@ -8,7 +8,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use icedtea_registry::{Registry, RegistryError};
-use icedtea_registry_schema::files::{Files, FolderView, LONGEST, MOST_FOLDERS, MOST_PLACES};
+use icedtea_registry_schema::files::{
+    Files, FolderView, LONGEST, MOST_BYTES, MOST_FOLDERS, MOST_PLACES,
+};
 
 use crate::core::Layout;
 use crate::listing::{By, Sorting};
@@ -62,8 +64,6 @@ pub enum Change {
     Hidden(bool),
     Panel(bool),
     Shows(PathBuf, Shows),
-    /// There is no such folder any more.
-    Gone(PathBuf),
 }
 
 impl Kept {
@@ -120,7 +120,10 @@ impl Kept {
         match change {
             Change::AddPlace(place) => {
                 let is_new = !self.places.contains(place) && self.places.len() < MOST_PLACES;
-                if is_new && fits(place) {
+                let others = self.places.iter().map(|place| bytes(place));
+                // None goes for it: they are what the user wants to have there.
+                let has_room = others.sum::<usize>() + bytes(place) <= MOST_BYTES;
+                if is_new && has_room && fits(place) {
                     self.places.push(place.clone());
                 }
             }
@@ -132,12 +135,22 @@ impl Kept {
                 if fits(folder) {
                     self.folders.push((folder.clone(), *shows));
                 }
-                let more = self.folders.len().saturating_sub(MOST_FOLDERS);
+                let mut room = MOST_BYTES;
+                let last = self.folders.iter().rev().take(MOST_FOLDERS);
+                let count = last.map_while(|(folder, _)| {
+                    room = room.checked_sub(bytes(folder))?;
+                    Some(())
+                });
+                let more = self.folders.len() - count.count();
                 self.folders.drain(..more);
             }
-            Change::Gone(folder) => self.folders.retain(|(of, _)| !of.starts_with(folder)),
         }
     }
+}
+
+/// The most that `path` takes as an address.
+fn bytes(path: &Path) -> usize {
+    "file://".len() + 3 * path.as_os_str().len()
 }
 
 fn fits(path: &Path) -> bool {
@@ -359,10 +372,10 @@ impl Keeper {
 
 /// Whether nothing is left of `change` after `next`.
 fn is_undone_by(change: &Change, next: &Change) -> bool {
-    use Change::{AddPlace, Gone, Hidden, Panel, RemovePlace, Shows};
+    use Change::{AddPlace, Hidden, Panel, RemovePlace, Shows};
     match (change, next) {
         (AddPlace(one) | RemovePlace(one), AddPlace(other) | RemovePlace(other))
-        | (Shows(one, _) | Gone(one), Shows(other, _) | Gone(other)) => one == other,
+        | (Shows(one, _), Shows(other, _)) => one == other,
         (Hidden(_), Hidden(_)) | (Panel(_), Panel(_)) => true,
         _ => false,
     }
@@ -510,8 +523,8 @@ mod tests {
         assert_eq!((of("/"), of("/a2")), (Shows::default(), Shows::default()));
     }
 
-    /// There is an end to it, and what was set last stays. What is gone goes with what was in it.
-    // Mutation checks: let the newest go; count one that is set again twice; keep those inside.
+    /// There is an end to it, and what was set last stays.
+    // Mutation checks: let the newest go; count one that is set again twice.
     #[test]
     fn there_is_an_end_to_what_is_kept() {
         let mut kept = Kept::default();
@@ -528,8 +541,6 @@ mod tests {
         assert_eq!(kept.folders.len(), MOST_FOLDERS);
         let has = |kept: &Kept, path: &Path| kept.folders.iter().any(|(of, _)| of == path);
         assert!(has(&kept, &path(0)) && !has(&kept, &path(1)) && has(&kept, &path(2)));
-        kept.change(&Change::Gone("/a".into()));
-        assert_eq!(kept.folders.len(), 1);
         for at in 0..2 * MOST_PLACES {
             kept.change(&Change::AddPlace(path(at)));
             kept.change(&Change::AddPlace(path(at)));
@@ -573,6 +584,34 @@ mod tests {
         assert_eq!(kept.folders.len(), 1);
     }
 
+    /// However long they are, the registry takes them, and the oldest make room.
+    // Mutation checks: count the folders alone; count the places alone; let the newest go.
+    #[test]
+    fn long_ones_can_be_stored_too() {
+        let (store, keeper) = (store(), keeper());
+        let known = keeper.follow(Registry::direct(store.clone()));
+        assert!(known.recv_timeout(LONG).is_ok());
+        // Each sign is three in an address.
+        let path = |at: usize| PathBuf::from(format!("/{at}/{}", " ".repeat(LONGEST / 3 - 20)));
+        for at in 0..MOST_PLACES {
+            keeper.change(Change::AddPlace(path(at)));
+            let set = shows(Layout::Details, By::Name);
+            keeper.change(Change::Shows(path(at), set));
+        }
+        assert!(keeper.finish(LONG));
+        let stored = Kept::of(Files::load(&Registry::direct(store)).expect("read"));
+        let kept = keeper.kept();
+        assert_eq!(
+            (&stored.places, &stored.folders),
+            (&kept.places, &kept.folders)
+        );
+        assert!((20..MOST_PLACES).contains(&kept.places.len()));
+        assert!((20..MOST_PLACES).contains(&kept.folders.len()));
+        assert_eq!(kept.places[0], path(0));
+        let last = kept.folders.last().expect("some");
+        assert_eq!(last.0, path(MOST_PLACES - 1));
+    }
+
     /// All windows hear of a change once, whoever made it, and of nothing that is none.
     // Mutation checks: tell only once it is stored; tell of each change.
     #[test]
@@ -581,7 +620,7 @@ mod tests {
         let keeper = Keeper::new(move |kept| tx.send(kept.has_hidden).expect("heard"));
         keeper.change(Change::Hidden(true));
         keeper.change(Change::Hidden(true));
-        keeper.change(Change::Gone("/a".into()));
+        keeper.change(Change::RemovePlace("/a".into()));
         keeper.change(Change::Hidden(false));
         assert_eq!(told.try_iter().collect::<Vec<_>>(), [true, false]);
         assert_eq!(keeper.inside().unstored, [Change::Hidden(false)]);

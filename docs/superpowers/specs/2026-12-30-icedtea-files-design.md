@@ -685,8 +685,9 @@ all but the last are set by using them, and that one is on Settings' Behavior pa
 - A folder that has no view of its own is shown as the nearest one above it that has, or else with
   icons, by name. So "details" set for `~/Documents` is for all that is in it, until one of those
   gets another. Only what the user sets is recorded, not each folder that is opened.
-- What is set for a folder that is found to be gone is removed, unless it is under `/run/media`,
-  `/media` or `/mnt`: a stick that is not plugged in comes back.
+- What is set for a folder that is found to be gone stays: it may be on a disk that is not mounted
+  now, wherever that was. Newer ones push it out, as there are at most 500, and at most 512 KiB of
+  them together. The registry takes 1 MiB as one value.
 - No window waits for the registry. What is set holds in all windows at once, a thread stores it,
   and if there is no registry yet it is stored when there is one.
 - The user's own places are added and removed by the right-click menu, of a folder, of the one that

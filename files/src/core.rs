@@ -1590,9 +1590,6 @@ fn sort(state: &mut State, sorting: Sorting) -> Vec<Effect> {
     effects
 }
 
-/// Where disks are that come and go: what is set for a folder there is for the next time.
-const COMES_AND_GOES: [&str; 3] = ["/run/media", "/media", "/mnt"];
-
 /// The folder that is open is not there, or is a file: show the nearest one above it that is.
 fn gone(state: &mut State, above: PathBuf) -> Vec<Effect> {
     let was = state.folder.clone();
@@ -1611,15 +1608,12 @@ fn gone(state: &mut State, above: PathBuf) -> Vec<Effect> {
         state.reading = Reading::Refused("This folder is not there.".to_owned());
         return Vec::new();
     }
-    let mut effects = state.enter(Visit {
+    let effects = state.enter(Visit {
         folder: above,
         selected,
         top: None,
     });
     state.notice = name.map(|name| format!("“{name}” is no folder, or is no longer there."));
-    if !COMES_AND_GOES.iter().any(|root| was.starts_with(root)) {
-        effects.push(Effect::Keep(Change::Gone(was)));
-    }
     effects
 }
 
@@ -2936,29 +2930,6 @@ pub(crate) mod tests {
         let effects = update(&mut m, Msg::MenuWanted);
         assert_eq!(effects, [Effect::OpenMenu(Spot::At("item sub".to_owned()))]);
         assert_eq!(m.selected, Some(id("sub")));
-    }
-
-    /// Of a folder that is gone nothing is kept, unless it may come back with its disk.
-    // Mutation check: take a disk that is not there for a folder that was removed.
-    #[test]
-    fn what_was_set_for_a_folder_goes_with_it() {
-        for (folder, above, is_kept) in [
-            ("/home/me/sub", "/home/me", false),
-            ("/run/media/me/stick/a", "/run/media/me", true),
-            ("/mnt/a", "/mnt", true),
-        ] {
-            let mut m = opened(folder);
-            let effects = update(
-                &mut m,
-                Msg::Listed {
-                    number: 1,
-                    result: Err(Failure::Gone(above.into())),
-                    now: NOW.parse().expect("a time"),
-                },
-            );
-            let goes = effects.contains(&Effect::Keep(Change::Gone(folder.into())));
-            assert_eq!(goes, !is_kept, "{folder}");
-        }
     }
 
     /// As many of the folders that lead here as there is room for, from the last, and the others in

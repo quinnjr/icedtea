@@ -19,6 +19,9 @@ pub const MOST_PLACES: usize = 100;
 pub const MOST_FOLDERS: usize = 500;
 /// The longest address that is kept, in bytes.
 pub const LONGEST: usize = 16 * 1024;
+/// How long all places may be together, and all folders: the registry takes twice as much as one
+/// value, and nothing at all of what is longer.
+pub const MOST_BYTES: usize = 512 * 1024;
 
 pub fn specs() -> Vec<KeySpec> {
     vec![
