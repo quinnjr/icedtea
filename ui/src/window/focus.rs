@@ -65,7 +65,7 @@ fn centre(node: &Node, tree: &LayoutTree) -> Option<(f32, f32)> {
 
 /// `parent`'s mapped, sensitive, focusable direct children, in `dir` order.
 ///
-/// Tab order is reading order: by y-centre, then by x-centre, with x reversed
+/// Tab order is reading order: by rows, then by x-centre, with x reversed
 /// under RTL. The arrow directions sort along their own axis first, so
 /// `Right` walks a row before descending. `TabBackward`, `Left` and `Up` are
 /// the reverse of their opposites -- one comparator, four orders, so a change
@@ -92,31 +92,19 @@ fn sorted(parent: &Node, tree: &LayoutTree, dir: FocusDirection, kept: Option<&N
         .collect();
 
     let horizontal = matches!(dir, FocusDirection::Left | FocusDirection::Right);
-    candidates.sort_by(|(_, a), (_, b)| {
-        let (a_major, a_minor, b_major, b_minor) = if horizontal {
-            (a.0, a.1, b.0, b.1)
-        } else {
-            (a.1, a.0, b.1, b.0)
-        };
-        // A row is a band, not an exact y: two widgets of different heights
-        // centred on the same line differ by a fraction of a pixel, and an
-        // exact comparison would order them by that fraction.
-        let major = if (a_major - b_major).abs() < ROW_EPSILON {
-            std::cmp::Ordering::Equal
-        } else {
-            a_major.total_cmp(&b_major)
-        };
-        major.then_with(|| {
-            let minor = a_minor.total_cmp(&b_minor);
-            // RTL reverses only the *horizontal* comparison: rows still run
-            // top to bottom.
-            if rtl && !horizontal {
-                minor.reverse()
+    if !horizontal {
+        by_rows(&mut candidates, tree, rtl);
+    } else {
+        candidates.sort_by(|(_, a), (_, b)| {
+            // A column is a band, not an exact x.
+            let major = if (a.0 - b.0).abs() < COLUMN_EPSILON {
+                std::cmp::Ordering::Equal
             } else {
-                minor
-            }
-        })
-    });
+                a.0.total_cmp(&b.0)
+            };
+            major.then_with(|| a.1.total_cmp(&b.1))
+        });
+    }
 
     if matches!(
         dir,
@@ -127,11 +115,30 @@ fn sorted(parent: &Node, tree: &LayoutTree, dir: FocusDirection, kept: Option<&N
     candidates.into_iter().map(|(node, _)| node).collect()
 }
 
-/// How far apart two centres may be and still count as the same row/column.
-///
-/// Half a CSS pixel: enough to absorb a centring difference between a 34px
-/// button and a 40px entry, far too little to merge two real rows.
-const ROW_EPSILON: f32 = 0.5;
+/// Sort `candidates`, each with its centre, from top to bottom, and those of a row from left to
+/// right, or from right to left. Two are in a row if the middle of each is level with the other:
+/// one button may be a little higher than the next, or sit a little lower.
+fn by_rows(candidates: &mut [(Node, (f32, f32))], tree: &LayoutTree, rtl: bool) {
+    candidates.sort_by(|(_, a), (_, b)| a.1.total_cmp(&b.1));
+    let height = |node: &Node| tree.allocation(node).map_or(0.0, |it| it.border_box.height);
+    let mut rest = candidates;
+    while let Some((first, (_, middle))) = rest.first() {
+        let (least, middle) = (height(first), *middle);
+        let is_level =
+            |(node, (_, y)): &(Node, (f32, f32))| (y - middle) * 2.0 < least.min(height(node));
+        // The first is, unless it has no height to speak of.
+        let count = rest.iter().take_while(|it| is_level(it)).count().max(1);
+        let (row, below) = rest.split_at_mut(count);
+        row.sort_by(|(_, a), (_, b)| {
+            let order = a.0.total_cmp(&b.0);
+            if rtl { order.reverse() } else { order }
+        });
+        rest = below;
+    }
+}
+
+/// How far apart two centres may be and still count as the same column: half a CSS pixel.
+const COLUMN_EPSILON: f32 = 0.5;
 
 /// Why the focus moved. Drives GTK's `:focus-visible` policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,7 +250,10 @@ impl FocusRing {
             return;
         }
         if ev.pressed {
-            self.key_focus = Some(self.focus.clone());
+            // The focus may have moved since the key went down, which is held.
+            if !ev.repeat || self.key_focus.is_none() {
+                self.key_focus = Some(self.focus.clone());
+            }
             // The Escape that closed one may come here after that.
             self.has_closed &= ev.keysym == xkb::Keysym::Escape;
             return;
@@ -1059,6 +1069,24 @@ mod tests {
                 assert_eq!(ring.focus_visible(), is_shown, "{keysym:?}");
             }
         }
+    }
+
+    /// A held Return asks something, and the ring is at the answer. It stays there when the key is
+    /// let go of.
+    // Mutation check: remember the focus again with each repeat.
+    #[test]
+    fn a_held_key_that_moved_the_focus_leaves_the_ring() {
+        let mut ring = <FocusRing as Default>::default();
+        let none = Mods::empty();
+        ring.set_focus(Some(&Node::new("row")), FocusCause::Pointer);
+        ring.note_key(&key(xkb::Keysym::Return, none, none, true));
+        ring.set_focus(Some(&Node::new("button")), FocusCause::Keyboard);
+        ring.note_key(&KeyEvent {
+            repeat: true,
+            ..key(xkb::Keysym::Return, none, none, true)
+        });
+        ring.note_key(&key(xkb::Keysym::Return, none, none, false));
+        assert!(ring.focus_visible());
     }
 
     /// Who goes on with the mouse gets no ring for a key whose release went elsewhere.

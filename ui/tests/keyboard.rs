@@ -2768,3 +2768,57 @@ fn the_focus_of_a_widget_that_goes_does_not_land_where_typing_writes() {
         }
     }
 }
+
+/// With less room, as a line of text below takes it, what the user is at stays in view. What they
+/// have scrolled away from does not come back.
+// Mutation checks: leave the offset; bring it back wherever it was.
+#[test]
+fn what_is_selected_stays_in_view_with_less_room() {
+    let view = |selected: i64| {
+        move || {
+            let rows = (0..20).map(|_| w::list_box_row(w::label("").height_request(30)));
+            let list = w::list_box(rows).prop(PropName::Selected, Prop::Int(selected));
+            let page = w::scrolled_window(list).vexpand(true).valign(Align::Fill);
+            let page = page.on_scrolled(|to| to as i64);
+            let more = TOLD.get() > 0;
+            let notice = w::button("").on_click(-1).halign(Align::Fill);
+            let notice = notice.height_request(if more { 120 } else { 40 });
+            w::box_(Orientation::Vertical, [page, notice])
+                .vexpand(true)
+                .valign(Align::Fill)
+                .halign(Align::Fill)
+                .hexpand(true)
+        }
+    };
+    let sheet = "* { padding: 0; margin: 0; border: none; min-height: 0; }";
+    let click = Do::Click(150.0, 250.0);
+    // Of 220 px 140 are left.
+    let of = |selected| {
+        TOLD.set(0);
+        play(sheet, view(selected), &[click]).0
+    };
+    assert_eq!(of(2), ["-1"]);
+    assert_eq!(of(6), ["-1", "74"]);
+    assert_eq!(of(12), ["-1"]);
+}
+
+/// Tab goes from left to right in a row, also if one of it is higher than the others or sits a
+/// little lower, and then to the next row.
+// Mutation check: have only those in a row whose middles are level to half a px.
+#[test]
+fn tab_goes_along_a_row_of_uneven_buttons() {
+    let view = || {
+        let one = |at: usize, height: i32| {
+            let button = w::button("").on_click(at).width_request(40);
+            button.height_request(height).valign(Align::Start)
+        };
+        let row = |all| w::box_(Orientation::Horizontal, all);
+        let rows = [
+            row([one(0, 40), one(1, 34), one(2, 40), one(3, 46)]),
+            row([one(4, 46), one(5, 34), one(6, 40), one(7, 40)]),
+        ];
+        w::box_(Orientation::Vertical, rows)
+    };
+    let keys: Vec<Do> = (0..8).flat_map(|_| [TAB, SPACE]).collect();
+    assert_eq!(told(view, &keys), ["0", "1", "2", "3", "4", "5", "6", "7"]);
+}

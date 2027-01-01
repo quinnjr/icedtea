@@ -1008,7 +1008,7 @@ pub(crate) fn show_wanted(wanted: Option<Option<usize>>, children: &[Node]) {
 }
 
 /// Select `wanted` alone, or nothing.
-pub(crate) fn choose(selection: &mut types::Selection, wanted: Option<usize>) {
+fn choose(selection: &mut types::Selection, wanted: Option<usize>) {
     selection.clear();
     if let Some(at) = wanted {
         selection.select(at);
@@ -1084,16 +1084,29 @@ pub(crate) fn pressed_inside(
 
 /// Which child of a list the keyboard is at, by the child itself: another one that is in its place
 /// later is not what the user has gone to.
+///
+/// Return opens what is highlighted, or nothing. The user goes to a child, by a key or a click, and
+/// the app names one with [`PropName::Selected`]: whichever was last is where the keyboard is, also
+/// if the focus is still at another child.
 #[derive(Default)]
 pub(crate) struct Kept {
     node: Option<Node>,
+    /// What was before and after it, also once it is gone.
+    beside: [Option<Node>; 2],
     /// What [`PropName::Selected`] said last. It holds for whatever is there now.
     asked: Option<Option<usize>>,
+    /// The child that was, or that it was none.
+    named: Option<Option<Node>>,
+    /// The app has named none, and the user has gone to none since.
+    is_unpicked: bool,
 }
 
 impl Kept {
     pub(crate) fn new(asked: Option<Option<usize>>) -> Self {
-        Self { node: None, asked }
+        Self {
+            asked,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn ask(&mut self, asked: Option<usize>) {
@@ -1103,26 +1116,123 @@ impl Kept {
     /// After an event, the keyboard is at `cursor`.
     pub(crate) fn keep(&mut self, cursor: Option<usize>, children: &[Node]) {
         self.node = cursor.and_then(|at| children.get(at)).cloned();
+        if let Some(at) = cursor {
+            let before = at.checked_sub(1).and_then(|at| children.get(at));
+            self.beside = [before, children.get(at + 1)].map(Option::<&Node>::cloned);
+        }
     }
 
-    /// Before the next one: take `cursor` away if something else is in its place, and have the
-    /// view's choice count again.
+    /// Where an arrow goes on from: `cursor`, or the gap that its child has left.
+    pub(crate) fn from(
+        &self,
+        cursor: Option<usize>,
+        children: &[Node],
+        forward: bool,
+    ) -> Option<usize> {
+        cursor.or_else(|| {
+            let [before, after] = self.beside.each_ref().map(|node| {
+                let node = node.as_ref()?;
+                children.iter().position(|child| child.ptr_eq(node))
+            });
+            let gap = after.or(before.map(|at| at + 1))?;
+            if forward {
+                gap.checked_sub(1)
+            } else {
+                Some(gap)
+            }
+        })
+    }
+
+    /// The keyboard is nowhere, and was nowhere.
+    pub(crate) fn forget(&mut self) {
+        (self.node, self.beside) = (None, [None, None]);
+    }
+
+    /// Before the next one: whether something else is in the place of `cursor`. That goes along
+    /// then, or away with its child, and the view's choice counts again.
     pub(crate) fn check(
         &self,
         cursor: &mut Option<usize>,
         wanted: &mut Option<Option<usize>>,
         children: &[Node],
-    ) {
+    ) -> bool {
         let now = cursor.and_then(|at| children.get(at));
-        let is_same = match (&self.node, now) {
-            (Some(node), Some(now)) => node.ptr_eq(now),
-            (None, None) => true,
-            _ => false,
-        };
-        if !is_same {
-            *cursor = None;
-            *wanted = wanted.or(self.asked);
+        if is_same(self.node.as_ref(), now) {
+            return false;
         }
+        let node = self.node.as_ref();
+        *cursor = node.and_then(|node| children.iter().position(|child| child.ptr_eq(node)));
+        *wanted = wanted.or(self.asked);
+        true
+    }
+
+    /// Select what is `wanted`, once it is there. Whether it was.
+    pub(crate) fn choose(
+        &mut self,
+        cursor: &mut Option<usize>,
+        wanted: &mut Option<Option<usize>>,
+        selection: &mut types::Selection,
+        children: &[Node],
+    ) -> bool {
+        let count = children.len();
+        let Some(wanted) = wanted.take_if(|at| at.is_none_or(|at| at < count)) else {
+            return false;
+        };
+        choose(selection, wanted);
+        let node = wanted.and_then(|at| children.get(at));
+        // The same child again, maybe in another place, does not have the keyboard back from
+        // where the user has gone since.
+        let is_new = !matches!(&self.named, Some(had) if is_same(had.as_ref(), node));
+        if is_new || cursor.is_none() {
+            *cursor = wanted.or(*cursor);
+            self.is_unpicked = wanted.is_none();
+        }
+        self.named = Some(node.cloned());
+        true
+    }
+
+    /// The focus came to a child, or to something in it if it is not its `own`.
+    pub(crate) fn focus_came(
+        &mut self,
+        cursor: &mut Option<usize>,
+        (at, own): (usize, bool),
+        cause: FocusCause,
+        selection: &types::Selection,
+    ) {
+        // A press is a click only once the button is up there, too. And what comes by itself, as in
+        // the stead of one that is gone, is not where the user went.
+        let is_elsewhere = self.asked.is_some() && selection.first().is_some_and(|it| it != at);
+        let goes = match cause {
+            FocusCause::Keyboard => true,
+            FocusCause::Pointer => false,
+            FocusCause::Programmatic => !is_elsewhere,
+        };
+        if goes || !own {
+            *cursor = Some(at);
+        } else if cause == FocusCause::Pointer && self.asked.is_some() && selection.is_empty() {
+            self.is_unpicked = true;
+        }
+        if cause == FocusCause::Keyboard {
+            self.is_unpicked = false;
+        }
+    }
+
+    /// The user has selected something.
+    pub(crate) fn pick(&mut self) {
+        self.is_unpicked = false;
+    }
+
+    /// Whether Return is for no child, as none is highlighted, or another one than is there yet.
+    pub(crate) fn is_for_none(&self, wanted: Option<Option<usize>>) -> bool {
+        self.is_unpicked || wanted.is_some()
+    }
+}
+
+fn is_same(a: Option<&Node>, b: Option<&Node>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        (None, None) => true,
+        _ => false,
     }
 }
 

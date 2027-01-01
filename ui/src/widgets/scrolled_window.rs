@@ -22,7 +22,7 @@
 
 use std::time::Duration;
 
-use crate::css::node::Node;
+use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Align, BoxDirection, ChildLayout, Container, LayoutTree, Rect, Viewport};
 use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props};
@@ -106,6 +106,8 @@ pub struct ScrolledWindowC {
     reveal: Option<std::rc::Rc<str>>,
     /// The `scroll_to` id itself, for `scroll_request` to ask for again.
     scroll_to: Option<std::rc::Rc<str>>,
+    /// What was in view before there was less room, to be brought back.
+    lost: Option<Node>,
     /// A frame is owed: the offset or extent moved after the last layout.
     dirty: bool,
     /// This controller's own root node.
@@ -278,6 +280,9 @@ impl ScrolledWindowC {
             self.dirty = true;
         }
         if extent != self.extent {
+            if extent.1.1 < self.extent.1.1 {
+                self.lost = self.lost.take().or_else(|| self.in_use(tree));
+            }
             self.extent = extent;
             let (max_x, max_y) = self.max_offset();
             self.offset = (
@@ -286,6 +291,20 @@ impl ScrolledWindowC {
             );
             self.dirty = true;
         }
+    }
+
+    /// What the user is at, if all of its height was in view so far: what has the focus, or else
+    /// what is selected.
+    fn in_use(&self, tree: &LayoutTree) -> Option<Node> {
+        let has = |state| move |node: &Node| node.states().contains(state);
+        let find = |state| self.root.descendants().into_iter().find(has(state));
+        let node = find(PseudoStates::FOCUS)
+            .filter(|node| tree.allocation(node).is_some() && crate::widgets::can_focus(node))
+            .or_else(|| find(PseudoStates::SELECTED))?;
+        let at = tree.allocation(&node)?.border_box;
+        let top = at.y - tree.viewport_clip(&self.root)?.y + tree.viewport_offset(&self.root)?.1;
+        let (from, page) = (self.offset.1, self.extent.1.1);
+        (top >= from - 0.5 && top + at.height <= from + page + 0.5).then_some(node)
     }
 
     /// Scroll just far enough that `node`, a descendant of the content, is
@@ -799,6 +818,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
                 _ => None,
             },
+            lost: None,
             scroll_to: match props.get(PropName::ScrollTo) {
                 Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
                 _ => None,
@@ -970,6 +990,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
         self.dirty = false;
         let before = self.offset;
         self.adopt_extent(cx.tree);
+        if let Some(node) = self.lost.take() {
+            self.reveal_node(cx.tree, &node);
+        }
         if self.shown_extent(cx.tree).is_some()
             && let Some(id) = self.reveal.take()
         {

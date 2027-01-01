@@ -705,14 +705,16 @@ impl<Msg: Clone + 'static> ListViewExt<Msg> for View<Msg> {
     }
 }
 
-/// `GtkFlowBox` over `children`, each wrapped in its own `flowboxchild`.
+/// `GtkFlowBox` over `children`, each wrapped in its own `flowboxchild`, which has its key.
 #[must_use]
 pub fn flow_box<Msg: Clone + 'static>(children: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
-    View::new(Kind::FlowBox).children(
-        children
-            .into_iter()
-            .map(|child| View::new(Kind::FlowBoxChild).child(child)),
-    )
+    View::new(Kind::FlowBox).children(children.into_iter().map(|mut child| {
+        // It is the wrapper that the others are beside, and that moves with them.
+        let key = child.key.take();
+        let mut wrapper = View::new(Kind::FlowBoxChild).child(child);
+        wrapper.key = key;
+        wrapper
+    }))
 }
 
 /// `GtkFlowBox`'s own property setters.

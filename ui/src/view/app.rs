@@ -804,8 +804,8 @@ struct Runtime<Msg> {
     /// cancelled, until released: that release is not the end of a click;
     /// see [`dismiss_popup_on_press`].
     spent_clicks: Vec<u32>,
-    /// The key that ended a drag, until released: held on, it repeats, and does nothing else;
-    /// see [`ends_drag`].
+    /// The key that ended a drag or closed a popup, until released: held on, it repeats, and does
+    /// nothing else; see [`ends_drag`] and [`dismiss_popup_on_escape`].
     spent_key: Option<u32>,
     /// The last pointer position on the surface that is pressed, or else on the one it is on, so
     /// that a button event (which carries none) can be aimed and localised.
@@ -1622,22 +1622,25 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     // Escape on the popup surface dismisses it client-side
                     // (`Binding::Dismiss`); the popup's own tree may hold no
                     // focused node, so this cannot wait for a route.
-                    if let Some(key) = dismiss_popup_on_escape(&mut rt, &ev)
-                        .or_else(|| dismiss_popup_on_press(&mut rt, &ev))
+                    let escaped = dismiss_popup_on_escape(&mut rt, &ev);
+                    if let Some(key) = escaped.or_else(|| dismiss_popup_on_press(&mut rt, &ev))
                         && let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(key))
                     {
                         rt.queue.push_back(msg);
                     }
-                    let produced = route(
-                        &mut rt,
-                        &ev,
-                        &sheet,
-                        &mut fonts,
-                        &mut icons,
-                        &mut clipboard,
-                        &dyn_clock,
-                    );
-                    rt.queue.extend(produced);
+                    // That was all there was for it to do.
+                    if escaped.is_none() {
+                        let produced = route(
+                            &mut rt,
+                            &ev,
+                            &sheet,
+                            &mut fonts,
+                            &mut icons,
+                            &mut clipboard,
+                            &dyn_clock,
+                        );
+                        rt.queue.extend(produced);
+                    }
                 }
                 ScriptStep::Advance(delta) => {
                     let before = clock.now();
@@ -2026,7 +2029,7 @@ fn ends_drag<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) ->
         && held::is_dragging(rt)
 }
 
-/// Whether `key` is still the press that ended a drag: its repeats and its release.
+/// Whether `key` is still the press that ended a drag, or closed a popup: its repeats and its release.
 fn is_spent<Msg>(rt: &Runtime<Msg>, key: &crate::window::keyboard::KeyEvent) -> bool {
     rt.spent_key == Some(key.keycode) && (key.repeat || !key.pressed)
 }
@@ -2067,7 +2070,9 @@ fn dismiss_popup_on_escape<Msg: Clone + 'static>(
         return None;
     }
     close_popup(rt, popup);
-    // It has not heard of the key.
+    // The window does not hear of it, or of its repeats: there it would do something else as well.
+    rt.spent_key = Some(key.keycode);
+    // Nor has the ring heard of the key.
     rt.focus.note_closed(true);
     Some(popup)
 }
@@ -3891,22 +3896,22 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 // may hold no focused node, so this cannot wait for a route:
                 // close the Wl surface and tell the model through the same
                 // popup hook a compositor `PopupDone` uses.
-                if let Some(key) = dismiss_popup_on_escape(&mut rt, event)
-                    .or_else(|| dismiss_popup_on_press(&mut rt, event))
-                {
+                let escaped = dismiss_popup_on_escape(&mut rt, event);
+                if let Some(key) = escaped.or_else(|| dismiss_popup_on_press(&mut rt, event)) {
                     window.close_popup(key);
                     if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(key)) {
                         rt.queue.push_back(msg);
                     }
                 }
                 let was_dragging = held::is_dragging(&rt);
-                let produced = {
+                // What closed a popup had nothing else to do.
+                if escaped.is_none() {
                     let clipboard = window.clipboard();
-                    route(
+                    let produced = route(
                         &mut rt, event, &sheet, &mut fonts, &mut icons, clipboard, &clock,
-                    )
-                };
-                rt.queue.extend(produced);
+                    );
+                    rt.queue.extend(produced);
+                }
                 // A key or a click the app has something to do for decides what
                 // the next one means: which widget has the focus, what Enter
                 // does. So does the beginning of a drag: what takes a drop.
@@ -6380,10 +6385,16 @@ mod tests {
         };
         let escape = InputEvent::Key(key.clone());
         assert_eq!(dismiss_popup_on_escape(&mut rt, &escape), Some(PopupKey(1)));
+        // Held on, it does not go on to the window.
+        let again = crate::window::keyboard::KeyEvent {
+            repeat: true,
+            ..key.clone()
+        };
+        assert!(is_spent(&rt, &again));
         assert!(!rt.focus.focus_visible(), "no surface has the keyboard");
         rt.focus.set_away(false);
         assert!(rt.focus.focus_visible());
-        // The window hears of the key too, and of its release.
+        // Also if the window hears of the key, and of its release.
         for pressed in [true, false] {
             rt.focus.note_key(&crate::window::keyboard::KeyEvent {
                 pressed,
