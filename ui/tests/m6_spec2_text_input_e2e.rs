@@ -792,15 +792,25 @@ fn an_input_method_knows_where_the_caret_is() {
 
 /// What gets the focus is told of once, with its text and the caret where it is, and what an input
 /// method writes in answer to that is not lost. It has the same surface for its words all the time.
-// Mutation checks: say that the session begins on its own; let the surface for the words hear of
+// Mutation checks: say that the session begins on its own, or only after the layout; leave it to
+// the next frame to send it; let the surface for the words hear of
 // the caret only as it moves.
 #[test]
 fn a_session_begins_with_the_text_and_the_caret() {
     use icedtea_ui::view::builders::box_;
+    use icedtea_ui::widgets::drawing_area::{DrawingAreaExt as _, drawing_area};
     use icedtea_ui::widgets::types::Orientation;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     const TAB: u32 = 15;
     let compositor = Compositor::spawn();
     let socket_path = compositor.socket_path().to_path_buf();
+    // The next paint of the area waits, once it is to.
+    let is_to_wait = Arc::new(AtomicBool::new(false));
+    let waits = is_to_wait.clone();
+    let (is_painting, painting) = mpsc::channel();
+    let (go_on, goes_on) = mpsc::channel::<()>();
+    let goes_on = Arc::new(Mutex::new(goes_on));
     let texts = Arc::new(Mutex::new(["one".to_owned(), "two".to_owned()]));
     let seen = texts.clone();
     // The middle of each field.
@@ -813,7 +823,11 @@ fn a_session_begins_with_the_text_and_the_caret() {
             title: "ime-begin".to_string(),
             app_id: "org.icedtea.ImeE2e".to_string(),
         };
-        let sheet = CompiledSheet::compile("entry { min-width: 200px; min-height: 28px; }");
+        // The area is painted anew as the second field gets the focus.
+        let sheet = CompiledSheet::compile(
+            "entry { min-width: 200px; min-height: 28px; } \
+             #field_1:focus + * { background-color: #ff0000; }",
+        );
         let window =
             Window::open_at_path(&socket_path, spec, sheet, FontDatabase::new()).expect("a window");
         let update = move |texts: &mut [String; 2], (index, text): (usize, String)| {
@@ -821,13 +835,23 @@ fn a_session_begins_with_the_text_and_the_caret() {
             seen.lock().expect("texts").clone_from(texts);
             Cmd::None
         };
-        let view = |texts: &[String; 2]| {
+        let view = move |texts: &[String; 2]| {
+            let (waits, is_painting, goes_on) =
+                (waits.clone(), is_painting.clone(), goes_on.clone());
+            let area = drawing_area(move |_, _, _| {
+                if waits.swap(false, Ordering::SeqCst) {
+                    let _ = is_painting.send(());
+                    let limit = Duration::from_secs(30);
+                    let _ = goes_on.lock().expect("one").recv_timeout(limit);
+                }
+            });
             let fields = [0, 1].map(|index: usize| {
                 entry(&texts[index])
                     .id(&format!("field_{index}"))
                     .on_change(move |text: &str| (index, text.to_owned()))
             });
-            box_(Orientation::Vertical, fields)
+            let area = area.content_width(40).content_height(20);
+            box_(Orientation::Vertical, fields.into_iter().chain([area]))
         };
         let _ = App::new(["one".to_owned(), "two".to_owned()], update, view)
             .with_autofocus_id("field_0")
@@ -857,9 +881,18 @@ fn a_session_begins_with_the_text_and_the_caret() {
     assert!(im.dones() <= 3, "with the letter {}", im.dones());
 
     // In a field that has been there. The end of the last session is a message, too.
+    // It hears of it before it is painted, or the next keys would go past it.
     let dones = im.dones();
+    is_to_wait.store(true, Ordering::SeqCst);
     vk.key_press(TAB);
-    assert!(im.wait_until(|im| im.activates() == 2), "no session");
+    let limit = Duration::from_secs(20);
+    painting.recv_timeout(limit).expect("the area is painted");
+    let has_begun = poll_until(Instant::now() + Duration::from_secs(3), || {
+        im.pump();
+        im.activates() == 2
+    });
+    assert!(has_begun, "no session before the paint");
+    go_on.send(()).expect("it waits");
     std::thread::sleep(Duration::from_millis(500));
     im.pump();
     assert_eq!(im.dones() - dones, 2, "more than one message");

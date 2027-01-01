@@ -2162,6 +2162,10 @@ impl Window {
         text_input.set_content_type(wire_hint(commit.hint), wire_purpose(commit.purpose));
         text_input.set_cursor_rectangle(x, y, width, height);
         text_input.commit();
+        // Not only with the next frame: the keys that come before this go past the input method.
+        if let Err(err) = self.conn.flush() {
+            tracing::warn!(%err, "cannot tell the input method of the field");
+        }
     }
 
     /// Tell a live IME session that the caret is at `place` now, as when the field was laid out
