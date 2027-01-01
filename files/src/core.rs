@@ -3013,6 +3013,24 @@ pub(crate) mod tests {
         assert!(matches!(choices.last(), Some(Choice::Above(name, _)) if name == "Home"));
     }
 
+    /// What has changed in a folder is nothing to the one that is gone to.
+    // Mutation check: keep what has changed when something else is read.
+    #[test]
+    fn changes_stay_with_their_folder() {
+        let mut m = opened("/home/me");
+        tell(&mut m, &[("a.txt", None)], &[]);
+        let number = m.number;
+        update(&mut m, Msg::Still(number));
+        tell(&mut m, &[("b.png", None)], &[]);
+        assert!(m.changes.is_some() && m.waiting.is_some());
+        let read = update(&mut m, Msg::Go("/tmp".into()));
+        assert!(m.changes.is_none() && m.waiting.is_none());
+        answer(&mut m, read, some());
+        let effects = update(&mut m, Msg::Sort(By::Size));
+        let is_clean = |effect: &Effect| matches!(effect, Effect::Arrange { changes: None, .. });
+        assert!(effects.iter().any(is_clean), "{effects:?}");
+    }
+
     /// What is typed is looked for, and only the answer to what is typed now counts.
     // Mutation checks: take an old answer; close the field if there is nothing; go on without an
     // answer.
@@ -3070,6 +3088,13 @@ pub(crate) mod tests {
         assert_eq!(m.notice(), None);
         assert!(update(&mut m, Msg::GoToTyped).is_empty());
         assert!(m.notice().is_some() && m.typed().is_some());
+        let (number, _) = typed(&mut m, "/srv");
+        update(&mut m, Msg::Typed("/srv/a".to_owned()));
+        assert!(
+            update(&mut m, found(number, "/srv", None)).is_empty(),
+            "somebody types on"
+        );
+        assert_eq!(m.typed(), Some("/srv/a"));
         let (number, _) = typed(&mut m, "/srv");
         // Escape closes the field, and then nothing of it happens.
         assert_eq!(update(&mut m, Msg::Deselect), [Effect::FocusItems]);

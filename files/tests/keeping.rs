@@ -12,7 +12,6 @@ use support::{Files, LEFT, POLL, RIGHT, fill, until};
 /// For what is not told of: the focus, and a menu that is there.
 const PAUSE: Duration = Duration::from_millis(500);
 const KEY_ESC: u32 = 1;
-const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_CTRL: u32 = 29;
 const KEY_H: u32 = 35;
@@ -62,8 +61,6 @@ fn what_one_sets_is_there_the_next_time() {
     let holiday = place(&files, "Pictures/Holiday");
     files.click("item Pictures", LEFT, 2);
     files.wait_for("item Holiday");
-    files.chord(KEY_CTRL, KEY_H);
-    files.wait_for("item .hidden");
     files.click("as_details", LEFT, 1);
     files.wait_for("sort_Name");
     std::thread::sleep(PAUSE);
@@ -72,6 +69,8 @@ fn what_one_sets_is_there_the_next_time() {
     files.click_at(line(at, 1), LEFT, 1);
     files.wait_for(&holiday);
 
+    // What is set at the very end is stored too.
+    files.chord(KEY_CTRL, KEY_H);
     files.close(&compositor);
     files.again(&compositor);
     assert!(
@@ -117,23 +116,18 @@ fn places_and_menus_need_no_pointer() {
     files.keyboard.key_press(KEY_ENTER);
     files.wait_for(&sub);
 
-    // The last of the places, to which Up leads from the devices.
+    // The focus is on what was clicked, which is the last of the places.
     std::thread::sleep(PAUSE);
-    let music = place(&files, "Music");
+    let above = place(&files, "Videos");
     files.click(&sub, LEFT, 1);
     title(&compositor, "Holiday");
     std::thread::sleep(PAUSE);
-    files.chord(KEY_SHIFT, KEY_TAB);
-    std::thread::sleep(PAUSE);
-    for _ in 0..8 {
-        files.keyboard.key_press(KEY_DOWN);
-    }
-    files.keyboard.key_press(KEY_DELETE);
-    std::thread::sleep(PAUSE);
     files.keyboard.key_press(KEY_UP);
     files.keyboard.key_press(KEY_DELETE);
-    std::thread::sleep(PAUSE);
-    assert!(files.place(&music).is_some());
+    files.keyboard.key_press(KEY_DOWN);
+    files.keyboard.key_press(KEY_DELETE);
+    gone(&files, &sub);
+    assert!(files.place(&above).is_some());
 }
 
 /// A way that there is no room for is all there, in a menu and behind it, and gets its room back.

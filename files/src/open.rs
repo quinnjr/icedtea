@@ -348,6 +348,15 @@ impl Opener {
 
     /// Find out whether there is something at `path`, and whether it is a folder.
     pub fn find(&self, number: u64, path: PathBuf) {
+        self.find_by(number, path, spotted);
+    }
+
+    fn find_by(
+        &self,
+        number: u64,
+        path: PathBuf,
+        look: impl Fn(&Path) -> Result<Spotted, String> + Send + 'static,
+    ) {
         let failed = |why| Msg::Found {
             number,
             result: Err(why),
@@ -361,7 +370,7 @@ impl Opener {
         let looks = self.looks.clone();
         let find = move || Msg::Found {
             number,
-            result: looks.along(spotted)(&path),
+            result: looks.along(look)(&path),
         };
         self.run(find, failed);
     }
@@ -427,6 +436,8 @@ pub fn no_answer(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::time::Duration;
 
     /// A folder is gone to, and anything else is shown where it is.
     // Mutation checks: follow a link that leads nowhere; take a link to a folder for a file.
@@ -451,7 +462,34 @@ mod tests {
             assert!(spotted(&at(name)).is_err(), "{name}");
         }
     }
-    use std::cell::RefCell;
+
+    /// A typed path that does not answer is known to hang as long as it does.
+    // Mutation check: look at it without having that known.
+    #[test]
+    fn a_typed_path_that_hangs_is_known() {
+        let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        let opener = Opener::new(tx);
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        opener.find_by(1, "/net/dead".into(), move |_| {
+            begun.send(()).expect("heard");
+            let _ = answered.recv();
+            Err("No.".to_owned())
+        });
+        has_begun.recv().expect("it has begun");
+        let paths = [PathBuf::from("/net/dead")];
+        let is_stuck = || {
+            let late = Instant::now() + PATIENCE;
+            opener.looks.stuck(&paths, late).is_some()
+        };
+        assert!(is_stuck());
+        drop(answer);
+        let end = Instant::now() + Duration::from_secs(60);
+        while is_stuck() {
+            assert!(Instant::now() < end, "it has answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn program(name: &str, takes: Takes) -> Program {
         Program {

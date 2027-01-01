@@ -517,6 +517,9 @@ mod tests {
         let mut kept = Kept::default();
         let set = shows(Layout::Details, By::Name);
         let path = |at: usize| PathBuf::from(format!("/a/{at}"));
+        kept.change(&Change::Shows(path(0), shows(Layout::Icons, By::Size)));
+        kept.change(&Change::Shows(path(0), set));
+        assert_eq!(kept.shows(&path(0)), set, "what was set last counts");
         for at in 0..MOST_FOLDERS {
             kept.change(&Change::Shows(path(at), set));
         }
