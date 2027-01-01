@@ -220,6 +220,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
             0 => None,
             n => usize::try_from(n).ok(),
         };
+        edit.set_max_bytes(props.int(PropName::MaxBytes, 0));
         edit.undo = UndoStack::new(props.bool(PropName::EnableUndo, true));
         // Plan reconciliation: the plan created `image.left`/`image.right`
         // only when an icon prop was set. GTK's own entry always creates
@@ -290,6 +291,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 self.edit.set_visibility(*on);
                 self.edit.reshape(cx);
             }
+            (PropName::MaxBytes, Prop::Int(n)) => self.edit.set_max_bytes(*n),
             (PropName::MaxLength, Prop::Int(n)) => {
                 self.edit.max_length = if *n <= 0 {
                     None

@@ -1121,11 +1121,17 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
             .placeholder("Name of the network")
             .accessible_name("Name of the network")
             .hexpand(true)
+            .max_bytes(MAX_SSID as u16)
             .on_change(move |text| {
                 let end = text.floor_char_boundary(MAX_SSID);
                 wrap(TrayMsg::Popup(PopupMsg::Ssid(text[..end].to_string())))
             });
         self.add_for(HIDDEN, "name", row([name]), ROW);
+        // There may be no room for another letter, as of Chinese, which has three bytes.
+        if self.tray.open.ssid.len() + 3 > MAX_SSID {
+            let most = small("No more than 32 letters, fewer in some languages");
+            self.add_for(HIDDEN, "most", most.valign(Align::Start), 24);
+        }
         // One without a password has none here.
         let length = self.tray.open.passphrase.expose().len();
         let is_enough = length == 0 || length >= MIN_PASSPHRASE;
@@ -1144,6 +1150,7 @@ impl<'a, Msg: Clone + 'static> Parts<'a, Msg> {
             .accessible_name("Password")
             .show_peek_icon(true)
             .hexpand(true)
+            .max_bytes(MAX_PASSPHRASE as u16)
             .on_change(move |text| {
                 let end = text.floor_char_boundary(MAX_PASSPHRASE);
                 wrap(TrayMsg::Popup(PopupMsg::Passphrase(Secret::new(
@@ -2693,6 +2700,70 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(seen.iter().filter(|it| **it).count(), 7);
+    }
+
+    /// The name of a network has no more in its field than is joined, and what is typed beyond that
+    /// is not put there. The user is told of the limit at the end.
+    // Mutation checks: leave the field without a limit; say it only when there is no byte left.
+    #[test]
+    fn a_name_is_shown_as_it_is_joined() {
+        use icedtea_ui::view::app::ScriptStep;
+        use icedtea_ui::window::InputEvent;
+
+        let (x, net) = (|n| "x".repeat(n), |n| "网".repeat(n));
+        // What is typed first, and the name after that, after an `a`, and after a letter was taken
+        // away again: that is the end of what is shown.
+        for (typed, names, is_told) in [
+            ("Attic".to_owned(), vec!["Attic", "Attica", "Attic"], false),
+            (x(42), vec![&*x(32), &x(31)], true),
+            (net(12), vec![&*net(10), &(net(10) + "a"), &net(10)], true),
+        ] {
+            let (mut tray, told, _) = secured();
+            update(&mut tray, PopupMsg::Unfold(HIDDEN.into()), &told);
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let noted = seen.clone();
+            let commit = |text: &str| {
+                let event = InputEvent::ImeCommit(text.into());
+                [ScriptStep::Event(event), ScriptStep::Capture]
+            };
+            let delete = InputEvent::ImeDelete {
+                before: 1,
+                after: 0,
+            };
+            let delete = [ScriptStep::Event(delete), ScriptStep::Capture];
+            let enter = InputEvent::KeyboardEnter {
+                serial: 1,
+                target: icedtea_ui::window::SurfaceTarget::Window,
+            };
+            let steps = [ScriptStep::Event(enter), ScriptStep::Capture];
+            let steps = steps.into_iter().chain(commit(&typed)).chain(commit("a"));
+            let steps = steps.chain(delete).collect();
+            icedtea_ui::view::App::new(
+                tray,
+                move |tray: &mut Tray, msg: TrayMsg| {
+                    if let TrayMsg::Popup(PopupMsg::Ssid(name)) = msg {
+                        noted.borrow_mut().push(name.clone());
+                        tray.open.ssid = name;
+                    }
+                    Cmd::None
+                },
+                |tray: &Tray| view(tray, "network", |msg| msg),
+            )
+            .with_autofocus_id(SSID)
+            .run_offscreen(
+                (400, 400),
+                std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
+                steps,
+            )
+            .expect("it runs");
+            assert_eq!(*seen.borrow(), names);
+
+            let (mut tray, told, _) = secured();
+            update(&mut tray, PopupMsg::Unfold(HIDDEN.into()), &told);
+            let before = size(&tray, "network");
+            update(&mut tray, PopupMsg::Ssid(names[0].into()), &told);
+            assert_eq!(size(&tray, "network") != before, is_told, "{names:?}");
+        }
     }
 
     /// However much there is, it fits on a small screen, and what is there has room.

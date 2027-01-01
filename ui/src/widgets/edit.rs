@@ -21,6 +21,7 @@
 
 use std::time::Duration;
 
+use unicode_segmentation::UnicodeSegmentation as _;
 use zeroize::Zeroize as _;
 
 use crate::css::computed::ComputedStyle;
@@ -293,6 +294,8 @@ pub struct TextEditState {
     pub visibility: bool,
     /// `GtkText:max-length`; `None` is unlimited.
     pub max_length: Option<usize>,
+    /// The same in bytes, for what has only so much room for a text.
+    pub max_bytes: Option<usize>,
     /// The `text` subnode.
     pub text_node: Node,
     /// The `placeholder` subnode.
@@ -355,6 +358,7 @@ impl TextEditState {
             overwrite: false,
             visibility: privacy == Privacy::Shown,
             max_length: None,
+            max_bytes: None,
             text_node,
             placeholder_node,
             placeholder: String::new(),
@@ -608,8 +612,14 @@ impl TextEditState {
         }
     }
 
+    /// [`Self::max_bytes`] as a property has it: none if that is not positive.
+    pub(crate) fn set_max_bytes(&mut self, most: i64) {
+        self.max_bytes = usize::try_from(most).ok().filter(|most| *most > 0);
+    }
+
     /// Insert `text` at the cursor, replacing any selection and honouring
-    /// `max_length` (counted in characters, as GTK does).
+    /// `max_length` (counted in characters, as GTK does) and `max_bytes`, which cuts no character
+    /// as it is seen.
     fn insert(&mut self, text: &str, now: Duration) -> bool {
         let (before, caret) = self.before();
         let range = self.selection();
@@ -624,6 +634,14 @@ impl TextEditState {
                     .nth(room)
                     .map_or(text.len(), |(offset, _)| offset);
                 &text[..end]
+            }
+            None => text,
+        };
+        let text = match self.max_bytes {
+            Some(max) => {
+                let room = max.saturating_sub(before.len() - range.len());
+                let ends = text.grapheme_indices(true).map(|(at, it)| at + it.len());
+                &text[..ends.take_while(|end| *end <= room).last().unwrap_or(0)]
             }
             None => text,
         };
@@ -1927,6 +1945,23 @@ mod tests {
         edit.max_length = Some(4);
         assert!(!edit.apply_ime_commit("e", Duration::ZERO));
         assert_eq!(edit.buffer, "xbcd");
+    }
+
+    /// A text with room for so many bytes has no more, and no half of a character.
+    // Mutation checks: leave out the limit; cut at it; do not count what is selected.
+    #[test]
+    fn a_limit_in_bytes_cuts_no_character() {
+        let (_hx, mut edit) = edit_with("abc");
+        (edit.max_bytes, edit.anchor) = (Some(8), Some(2));
+        // An `e` with an accent of its own, which is three bytes.
+        assert!(edit.apply_ime_commit("中e\u{301}国", Duration::ZERO));
+        assert_eq!(edit.buffer, "ab中e\u{301}");
+        assert!(!edit.apply_ime_commit("x", Duration::ZERO));
+        // There is room for the `e` alone.
+        let (_hx, mut edit) = edit_with("abc");
+        edit.max_bytes = Some(7);
+        assert!(edit.apply_ime_commit("中e\u{301}", Duration::ZERO));
+        assert_eq!(edit.buffer, "abc中");
     }
 
     /// What is pasted is one line, without the end that it was copied with.
