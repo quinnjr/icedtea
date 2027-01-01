@@ -17,10 +17,16 @@ const LONG: Duration = Duration::from_secs(60);
 const PAUSE: Duration = Duration::from_millis(700);
 /// Longer than the question has to be there before it is answered.
 const READ: Duration = Duration::from_millis(1300);
+/// For the menu, and for the items in another order.
+const SHORT: Duration = Duration::from_millis(500);
 const KEY_ESC: u32 = 1;
+const KEY_1: u32 = 2;
 const KEY_ENTER: u32 = 28;
+const KEY_CTRL: u32 = 29;
 const KEY_HOME: u32 = 102;
+const KEY_RIGHT: u32 = 106;
 const KEY_END: u32 = 107;
+const KEY_DOWN: u32 = 108;
 
 type Call = (String, Vec<String>);
 
@@ -223,5 +229,67 @@ fn clicks_that_go_on_answer_nothing() {
         until("no question", || {
             files.place("agree").is_none().then_some(())
         });
+    }
+}
+
+/// What is highlighted stays so in another order, which the menu of it asks for, and Return opens
+/// that. An arrow goes on from where it is by then.
+// Mutation checks: know the items of a flow by their place; go by the place of the focus.
+#[test]
+fn return_opens_the_same_file_in_another_order() {
+    let Some(bus) = bus::spawn() else {
+        eprintln!("{} no dbus-daemon", bus::SKIP_MARKER);
+        return;
+    };
+    let (_served, calls) = serve(&bus.address);
+    let compositor = Compositor::spawn();
+    let scheme = ColorScheme::Dark;
+    let mut files = Files::start_on(&bus.address, &compositor, scheme, true, |home| {
+        // The largest first: f1 f4 f2 f3 f0.
+        for (at, size) in [10, 50, 30, 20, 40].into_iter().enumerate() {
+            std::fs::write(home.join(format!("f{at}.txt")), "x".repeat(size)).expect("written");
+        }
+        let data = home.parent().expect("a folder");
+        for folder in ["mime", "applications"] {
+            std::fs::create_dir(data.join(folder)).expect("made");
+        }
+        std::fs::write(data.join("mime/globs2"), "50:text/plain:*.txt\n").expect("written");
+        let entry = "[Desktop Entry]\nType=Application\nName=Edit\nExec=true %f\n\
+                     Categories=TextEditor;\nMimeType=text/plain;\n";
+        std::fs::write(data.join("applications/edit.desktop"), entry).expect("written");
+    });
+    // "Open" is the first line of the menu, and the orders are below it.
+    let sort = |files: &mut Files, line: f32| {
+        let at = files.ask("item f4.txt");
+        std::thread::sleep(SHORT);
+        files.click_at((at.0 + 60.0, at.1 + 5.0 + (line + 0.5) * 32.0), LEFT, 1);
+        let is_last = line < 2.0;
+        until("another order", || {
+            let of = |id| files.place(id).map(|[x, y, ..]| (y as i32, x as i32));
+            let (two, four) = (of("item f2.txt")?, of("item f4.txt")?);
+            ((two < four) == is_last).then_some(())
+        });
+        std::thread::sleep(SHORT);
+    };
+    for (digit, arrow) in [(KEY_1, KEY_RIGHT), (KEY_1 + 1, KEY_DOWN)] {
+        files.wait_for("item f4.txt");
+        files.keyboard.key_down(KEY_CTRL);
+        files.keyboard.key_press(digit);
+        files.keyboard.key_up(KEY_CTRL);
+        std::thread::sleep(SHORT);
+        for (goes_on, name) in [(false, "f4.txt"), (true, "f2.txt")] {
+            files.click("item f4.txt", LEFT, 1);
+            sort(&mut files, 4.0);
+            if goes_on {
+                files.keyboard.key_press(arrow);
+            }
+            files.keyboard.key_press(KEY_ENTER);
+            let file = icedtea_files::single::address_of(&files.home().join(name));
+            let opened = calls.recv_timeout(LONG).expect("it is opened");
+            assert_eq!(opened, ("edit".to_owned(), vec![file]), "{digit} {goes_on}");
+            // The same again is a slip for a while.
+            std::thread::sleep(READ);
+            sort(&mut files, 1.0);
+        }
     }
 }

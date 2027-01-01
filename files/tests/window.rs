@@ -5,15 +5,17 @@ mod support;
 use icedtea_harness::{Compositor, ScreencopyClient};
 use icedtea_registry_schema::ColorScheme;
 use std::time::Duration;
-use support::{Files, LEFT, RIGHT, fill, until};
+use support::{Files, LEFT, LONG, POLL, RIGHT, fill, until};
 
 /// For what is not told of: the focus, and a menu that is there.
 const PAUSE: Duration = Duration::from_millis(500);
 const KEY_1: u32 = 2;
+const KEY_ESC: u32 = 1;
 const KEY_BACKSPACE: u32 = 14;
 const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_CTRL: u32 = 29;
+const KEY_F5: u32 = 63;
 const KEY_SHIFT: u32 = 42;
 const KEY_HOME: u32 = 102;
 const KEY_RIGHT: u32 = 106;
@@ -279,5 +281,197 @@ fn the_button_of_the_view_stays_lit() {
     ] {
         files.click(id, LEFT, 1);
         assert_eq!(lit(&mut files), expected, "{id}");
+    }
+}
+
+/// The highlight belongs to the item and not to its place: with one before or after it gone, Return
+/// opens the same as before and an arrow goes on from there, also right after the folder is read
+/// again. With the item itself gone Return opens nothing, and an arrow goes on from where it was.
+// Mutation checks: know the items of a flow by their place; go by the focus alone.
+#[test]
+fn return_opens_the_same_item_after_another_is_gone() {
+    let compositor = Compositor::spawn();
+    let mut files = Files::open(&compositor, ColorScheme::Dark, |home| {
+        for at in 0..6 {
+            std::fs::create_dir(home.join(format!("e{at}"))).expect("made");
+        }
+    });
+    let title = || Some(compositor.snapshot().windows.into_iter().next()?.title);
+    let titled = |name: &str, when: &str| {
+        let what = format!("{name} {when}");
+        until(&what, || title().filter(|title| title == name));
+        std::thread::sleep(PAUSE);
+    };
+    titled("Home", "at first");
+    for (digit, arrow) in [(KEY_1 + 1, KEY_DOWN), (KEY_1, KEY_RIGHT)] {
+        files.keyboard.key_down(KEY_CTRL);
+        files.keyboard.key_press(digit);
+        files.keyboard.key_up(KEY_CTRL);
+        std::thread::sleep(PAUSE);
+        for way in ["click", "key", "menu"] {
+            for gone in ["e1", "e3", "e5"] {
+                for goes_on in [false, true] {
+                    let when = format!("{digit} {way} {gone} {goes_on}");
+                    files.keyboard.key_press(KEY_HOME);
+                    match way {
+                        "click" => files.click("item e3", LEFT, 1),
+                        "key" => (0..3).for_each(|_| files.keyboard.key_press(arrow)),
+                        _ => {
+                            files.ask("item e3");
+                            std::thread::sleep(PAUSE);
+                            files.keyboard.key_press(KEY_ESC);
+                        }
+                    }
+                    std::thread::sleep(PAUSE);
+                    let dir = files.home().join(gone);
+                    std::fs::remove_dir(&dir).expect("removed");
+                    files.keyboard.key_press(KEY_F5);
+                    if goes_on || gone == "e3" {
+                        std::thread::sleep(PAUSE);
+                    }
+                    if gone == "e3" {
+                        files.keyboard.key_press(KEY_ENTER);
+                        std::thread::sleep(PAUSE);
+                        assert_eq!(title().as_deref(), Some("Home"), "{when}");
+                    }
+                    if goes_on || gone == "e3" {
+                        files.keyboard.key_press(arrow);
+                    }
+                    files.keyboard.key_press(KEY_ENTER);
+                    let opened = match (gone, goes_on) {
+                        ("e3", _) | (_, true) => "e4",
+                        (_, false) => "e3",
+                    };
+                    titled(opened, &when);
+                    std::fs::create_dir(&dir).expect("made");
+                    files.keyboard.key_press(KEY_BACKSPACE);
+                    titled("Home", &when);
+                    files.wait_for(&format!("item {gone}"));
+                }
+            }
+        }
+    }
+}
+
+/// Return opens what is highlighted, however that came: by a right click, as another view, after
+/// the folder was read again or come back to. With nothing highlighted it opens nothing.
+// Mutation checks: have a list go by the focus alone; open the last one when none is highlighted.
+#[test]
+fn return_opens_what_is_highlighted() {
+    let compositor = Compositor::spawn();
+    let mut files = Files::open(&compositor, ColorScheme::Dark, |home| {
+        for at in 0..6 {
+            std::fs::create_dir(home.join(format!("e{at}"))).expect("made");
+        }
+    });
+    let title = || Some(compositor.snapshot().windows.into_iter().next()?.title);
+    let titled = |name: &str| {
+        let start = std::time::Instant::now();
+        while title().as_deref() != Some(name) {
+            assert!(start.elapsed() < LONG, "{name}, but {:?}", title());
+            std::thread::sleep(POLL);
+        }
+        std::thread::sleep(PAUSE);
+    };
+    let press = |files: &mut Files, key: u32| {
+        files.keyboard.key_press(key);
+        std::thread::sleep(PAUSE);
+    };
+    let show = |files: &mut Files, digit: u32| {
+        files.keyboard.key_down(KEY_CTRL);
+        files.keyboard.key_press(digit);
+        files.keyboard.key_up(KEY_CTRL);
+        std::thread::sleep(PAUSE);
+    };
+    let opens = |files: &mut Files, name: &str| {
+        files.keyboard.key_press(KEY_ENTER);
+        titled(name);
+        files.keyboard.key_press(KEY_BACKSPACE);
+        titled("Home");
+    };
+    // A menu comes up, and Escape closes that and nothing else.
+    let ask = |files: &mut Files, at: Option<&str>| {
+        match at {
+            Some(item) => {
+                files.ask(item);
+            }
+            None => {
+                let [x, y, w, h] = files.wait_for("scroller");
+                files.click_at((x + w / 2.0, y + h - 12.0), RIGHT, 1);
+            }
+        }
+        std::thread::sleep(PAUSE);
+        files.keyboard.key_press(KEY_ESC);
+        std::thread::sleep(PAUSE);
+    };
+    titled("Home");
+    for (digit, arrow) in [(KEY_1 + 1, KEY_DOWN), (KEY_1, KEY_RIGHT)] {
+        for by_click in [true, false] {
+            let first = |files: &mut Files| {
+                match by_click {
+                    true => files.click("item e0", LEFT, 1),
+                    false => files.keyboard.key_press(KEY_HOME),
+                }
+                std::thread::sleep(PAUSE);
+            };
+            // In another view and back.
+            show(&mut files, digit);
+            first(&mut files);
+            press(&mut files, arrow);
+            show(&mut files, 2 * KEY_1 + 1 - digit);
+            show(&mut files, digit);
+            opens(&mut files, "e1");
+            opens(&mut files, "e1");
+
+            first(&mut files);
+            ask(&mut files, Some("item e2"));
+            opens(&mut files, "e2");
+            first(&mut files);
+            ask(&mut files, Some("item e2"));
+            press(&mut files, arrow);
+            opens(&mut files, "e3");
+
+            first(&mut files);
+            ask(&mut files, None);
+            press(&mut files, KEY_ENTER);
+            assert_eq!(title().as_deref(), Some("Home"));
+            press(&mut files, arrow);
+            opens(&mut files, "e1");
+
+            // Escape alone.
+            first(&mut files);
+            press(&mut files, KEY_ESC);
+            press(&mut files, KEY_ENTER);
+            assert_eq!(title().as_deref(), Some("Home"));
+
+            // With the last one first, by a click on the head of the names.
+            if arrow == KEY_DOWN {
+                first(&mut files);
+                press(&mut files, arrow);
+                files.click("sort_Name", LEFT, 1);
+                std::thread::sleep(PAUSE);
+                opens(&mut files, "e1");
+                files.click("sort_Name", LEFT, 1);
+                std::thread::sleep(PAUSE);
+                press(&mut files, arrow);
+                opens(&mut files, "e2");
+            }
+
+            // Others come before it, and then it goes itself.
+            first(&mut files);
+            ask(&mut files, Some("item e4"));
+            let (new, old) = (files.home().join("a"), files.home().join("e4"));
+            std::fs::create_dir(&new).expect("made");
+            press(&mut files, KEY_F5);
+            opens(&mut files, "e4");
+            std::fs::remove_dir(&old).expect("removed");
+            press(&mut files, KEY_F5);
+            press(&mut files, KEY_ENTER);
+            assert_eq!(title().as_deref(), Some("Home"));
+            std::fs::remove_dir(&new).expect("removed");
+            std::fs::create_dir(&old).expect("made");
+            press(&mut files, KEY_F5);
+            files.wait_for("item e4");
+        }
     }
 }

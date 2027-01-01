@@ -44,11 +44,9 @@ const COLUMNS: [(By, i32); 3] = [(By::Changed, 150), (By::Type, 120), (By::Size,
 const COLUMNS_GAP: i32 = 12;
 /// How much the names have at least, with what is around a row.
 const NAME_PX: i32 = 136;
-/// A row of the menu, and what is above and below them all.
-/// How many lines the name has in the panel at most, and how long one is that fits in them
-/// whatever its letters are.
+/// How many lines the name has in the panel at most.
 const NAME_LINES: i32 = 4;
-const SHORT_NAME: usize = 40;
+/// A row of the menu, and what is above and below them all.
 const MENU_ROW_PX: u32 = 32;
 const MENU_PADDING_PX: u32 = 10;
 const MENU_PX: u32 = 220;
@@ -741,11 +739,7 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
     let name = lines(&cells.name, 20).class("name").id("name");
     // There is no room for the longest ones: all of it is where the pointer rests on it.
     let name = name.lines(NAME_LINES).ellipsize(Ellipsize::End);
-    let name = if cells.name.chars().count() > SHORT_NAME {
-        name.tooltip(&cells.name)
-    } else {
-        name
-    };
+    let name = name.tooltip(&cells.name);
     let mut parts = vec![picture, name, column(facts).spacing(8).id("facts")];
     if entry.opens() {
         parts.push(
@@ -1153,13 +1147,13 @@ mod tests {
     }
 
     /// The longest name leaves the facts below it alone, and is whole where the pointer rests on
-    /// it. One that fits is not said twice.
+    /// it.
     // Mutation checks: have as many lines as there are; leave the tooltip out.
     #[test]
     fn a_long_name_leaves_room_for_the_facts() {
         for layout in [Layout::Icons, Layout::Details] {
             let long = format!("{}.txt", "long-".repeat(48));
-            for (name, has_tip) in [("a.txt", false), (&long, true)] {
+            for name in ["a.txt", &long] {
                 let place = |height: u32| {
                     let mut m = filled(layout);
                     let read = m.read();
@@ -1199,7 +1193,7 @@ mod tests {
                     .iter()
                     .find(|part| part.props.str(PropName::Id) == Some("name"));
                 let tip = label.expect("the name").props.str(PropName::Tooltip);
-                assert_eq!(tip, has_tip.then_some(name));
+                assert_eq!(tip, Some(name));
             }
         }
     }

@@ -9,8 +9,8 @@ use icedtea_harness::{Compositor, VirtualKeyboardClient, VirtualPointerClient};
 use icedtea_registry_schema::ColorScheme;
 
 /// However busy the machine is.
-const LONG: Duration = Duration::from_secs(60);
-const POLL: Duration = Duration::from_millis(20);
+pub const LONG: Duration = Duration::from_secs(60);
+pub const POLL: Duration = Duration::from_millis(20);
 pub const LEFT: u32 = 0x110;
 pub const RIGHT: u32 = 0x111;
 /// The title bar that the compositor draws.
@@ -143,6 +143,14 @@ impl Files {
     pub fn click(&mut self, id: &str, button: u32, times: usize) {
         let [x, y, w, h] = self.wait_for(id);
         self.click_at((x + w / 2.0, y + h / 2.0), button, times);
+    }
+
+    /// A right click on the icon of the node of this id: a row is empty beside its name.
+    pub fn ask(&mut self, id: &str) -> (f32, f32) {
+        let [x, y, _, h] = self.wait_for(id);
+        let at = (x + 24.0, y + h / 2.0);
+        self.click_at(at, RIGHT, 1);
+        at
     }
 
     pub fn click_at(&mut self, at: (f32, f32), button: u32, times: usize) {

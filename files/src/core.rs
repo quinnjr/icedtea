@@ -264,6 +264,8 @@ pub enum Effect {
     WaitToStartAgain(u64),
     /// Say in a while that its program has had the time to show itself.
     WaitForProgram(u64),
+    /// The keyboard goes to the items, wherever it is.
+    FocusItems,
     /// The keyboard goes to the question.
     FocusQuestion,
     /// Say in a moment that the question can be answered.
@@ -839,7 +841,14 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.wants_panel = !state.wants_panel;
             state.draw()
         }
-        Msg::Sort(by) => sort(state, state.sorting.clicked(by)),
+        Msg::Sort(by) => {
+            let mut effects = sort(state, state.sorting.clicked(by));
+            if !effects.is_empty() {
+                // Who has sorted them goes on with the items.
+                effects.push(Effect::FocusItems);
+            }
+            effects
+        }
         Msg::Size(width, height) => {
             (state.width, state.height) = (width, height);
             state.draw()
@@ -853,6 +862,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let mut effects = state.close_menu();
             // As in Explorer: the menu is of what is selected then.
             effects.extend(state.select(on.clone()));
+            effects.extend(on.is_some().then_some(Effect::FocusItems));
             if state.listed().is_some() {
                 state.menu = Some(Menu { on, key: None });
                 effects.push(Effect::OpenMenu(x, y));
@@ -1282,6 +1292,7 @@ pub(crate) mod tests {
                 folder,
                 sorting,
             },
+            Effect::FocusItems,
         ] = &effects[..]
         else {
             panic!("{effects:?}");
@@ -1397,6 +1408,7 @@ pub(crate) mod tests {
                 folder,
                 sorting,
             },
+            Effect::FocusItems,
         ] = &effects[..]
         else {
             panic!("{effects:?}");
@@ -1561,6 +1573,7 @@ pub(crate) mod tests {
                 folder,
                 sorting,
             },
+            Effect::FocusItems,
         ] = &effects[..]
         else {
             panic!("{effects:?}");
@@ -1583,7 +1596,7 @@ pub(crate) mod tests {
         update(&mut m, Msg::PressedOn(id("sub")));
         assert_eq!(
             update(&mut m, Msg::MenuAsked(5.0, 6.0)),
-            [Effect::OpenMenu(5.0, 6.0)]
+            [Effect::FocusItems, Effect::OpenMenu(5.0, 6.0)]
         );
         assert_eq!(m.selected, Some(id("sub")));
         assert_eq!(m.choices()[0], Choice::Open(id("sub")));

@@ -111,6 +111,7 @@ impl Model {
             Effect::WaitForProgram(number) => {
                 Cmd::After(STARTS, Rc::new(move || Msg::SaidStarted(number)))
             }
+            Effect::FocusItems => Cmd::FocusId(ITEMS.to_owned()),
             // With the ring: who presses Return is to see what that answers.
             Effect::FocusQuestion => Cmd::FocusShown(REFUSE.to_owned()),
             Effect::WaitToAgree(number) => Cmd::After(READ, Rc::new(move || Msg::CanAgree(number))),
