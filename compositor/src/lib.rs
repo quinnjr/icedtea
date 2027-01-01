@@ -10,6 +10,7 @@ pub mod config_combo;
 pub mod dbus;
 pub mod decoration;
 mod drawn;
+mod fonts;
 pub mod icons;
 pub mod input;
 pub mod input_method;

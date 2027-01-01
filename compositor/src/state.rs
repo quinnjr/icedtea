@@ -1283,16 +1283,8 @@ pub struct State {
     /// as the only thing on screen. `pub(crate)` so `wallpaper_node_count`
     /// can read it for test introspection without exposing the map itself.
     wallpaper_nodes: HashMap<u32, wlr::BufferId>,
-    /// Font enumeration and glyph raster caches for `text::rasterize_title`.
-    ///
-    /// Deviation 5: built lazily, once, and never rebuilt.
-    /// `FontSystem::new` walks every font directory on the machine (tens of
-    /// milliseconds), and `SwashCache` is pure memoization of glyph rasters,
-    /// so both belong to the process rather than to a call. A `OnceCell`
-    /// rather than an eager field because the overwhelming majority of this
-    /// crate's `State`s -- every unit test -- never rasterize anything at
-    /// all, and must not pay for a font scan to construct a model.
-    pub(crate) fonts: std::cell::OnceCell<(cosmic_text::FontSystem, cosmic_text::SwashCache)>,
+    /// What titles are drawn with.
+    pub(crate) fonts: crate::fonts::Fonts,
     /// Per-window memo of the last title raster: the inputs it was made
     /// from, the pixels that came out, and the generation that names them.
     ///
@@ -1544,6 +1536,8 @@ struct TitleRasterEntry {
     generation: u64,
     /// `None` is a cached negative -- nothing shaped, show the bare band.
     pixels: Option<TitlePixels>,
+    /// Some of the text has no glyph in any font.
+    is_lacking: bool,
 }
 
 /// Left inset of the title text inside the band, in pixels.
@@ -1877,7 +1871,7 @@ impl State {
             wallpaper_wake_source: None,
             wallpaper_wake: None,
             wallpaper_nodes: HashMap::new(),
-            fonts: std::cell::OnceCell::new(),
+            fonts: crate::fonts::Fonts::default(),
             title_rasters: HashMap::new(),
             title_icons: crate::icons::TitleIcons::from_env(),
             icon_wake_source: None,
@@ -4702,18 +4696,7 @@ impl State {
             }
         }
 
-        self.fonts.get_or_init(|| {
-            (
-                cosmic_text::FontSystem::new(),
-                cosmic_text::SwashCache::new(),
-            )
-        });
-        // `get_mut` cannot miss after `get_or_init`; the `else` is the
-        // panic-free spelling of that, not a case with any behavior of its
-        // own.
-        let Some((fonts, swash)) = self.fonts.get_mut() else {
-            return;
-        };
+        let (fonts, swash) = self.fonts.get();
         // The text follows the icon at the inset the icon has from the edge,
         // one that is still to come included.
         let pad_x = if key.1 == crate::icons::Shown::Missing {
@@ -4721,7 +4704,11 @@ impl State {
         } else {
             cell.pad + cell.icon + cell.pad
         };
-        let text = crate::text::rasterize_title(fonts, swash, &key.0, width, height, pad_x, fg);
+        let size = (width, height);
+        let (text, is_lacking) = crate::text::title_and_lack(fonts, swash, &key.0, size, pad_x, fg);
+        if is_lacking {
+            self.fonts.lack_a_glyph();
+        }
         let pixels = match &key.1 {
             crate::icons::Shown::Icon(icon, _) => {
                 // An untitled window still has its icon.
@@ -4746,6 +4733,7 @@ impl State {
                 key,
                 generation,
                 pixels,
+                is_lacking,
             },
         );
     }
@@ -4776,17 +4764,7 @@ impl State {
                 });
                 Some(pixels)
             } else {
-                self.fonts.get_or_init(|| {
-                    (
-                        cosmic_text::FontSystem::new(),
-                        cosmic_text::SwashCache::new(),
-                    )
-                });
-                // Same panic-free spelling as `ensure_title_raster`'s:
-                // `get_mut` cannot miss right after `get_or_init`.
-                let Some((fonts, swash)) = self.fonts.get_mut() else {
-                    return;
-                };
+                let (fonts, swash) = self.fonts.get();
                 crate::text::rasterize_glyph(fonts, swash, glyph, width, height, fg)
             };
             let generation = self.next_title_generation;
@@ -4846,18 +4824,26 @@ impl State {
         crate::pixels::aligned(frame, output.geometry, output.usable, output.scale)
     }
 
-    /// Take in the icons the worker has found since, and draw the title bars
-    /// that show another now.
+    /// Take in the icons and the fonts that were found since, and draw the title
+    /// bars that show another now.
     pub fn drain_title_icons(&mut self) {
+        let mut lacking = Vec::new();
+        if self.fonts.drain() {
+            let rasters = self.title_rasters.extract_if(|_, it| it.is_lacking);
+            lacking.extend(rasters.map(|(id, _)| id));
+        }
         // What is locked away is drawn when it comes back
         // (`session_lock_changed`).
-        if !self.title_icons.drain() || self.session_locked {
+        if !self.title_icons.drain() && lacking.is_empty() || self.session_locked {
             return;
         }
         // All of them before any is drawn: they share the button symbols.
         let visible = self.window_manager.visible_windows();
         let mut ids: Vec<WindowId> = visible.iter().map(|w| w.id).collect();
-        ids.retain(|id| self.wayland.is_backed(*id) && self.title_bar_is_stale(*id));
+        ids.retain(|id| {
+            let is_backed = self.wayland.is_backed(*id);
+            is_backed && (lacking.contains(id) || self.title_bar_is_stale(*id))
+        });
         // Only the title bars: an icon is no reason to configure a client, to
         // move the focus or to restack anything.
         for id in ids {
@@ -4892,6 +4878,7 @@ impl State {
 
     /// Wire the pipe [`crate::icons::TitleIcons`]' worker wakes the loop with.
     pub fn set_icon_wake(&mut self, write: std::os::unix::net::UnixStream, id: wlr::SourceId) {
+        self.fonts.set_wake(write.try_clone().ok());
         self.title_icons.set_wake(write);
         self.icon_wake_source = Some(id);
     }
@@ -16436,6 +16423,78 @@ mod tests {
     fn raster_px(pixels: &[u8], width: i32, x: i32, y: i32) -> [u8; 4] {
         let at = ((y * width + x) * 4) as usize;
         pixels[at..at + 4].try_into().expect("four channels")
+    }
+
+    /// A font that is installed while somebody is logged in.
+    // Mutation checks: do not look for others; do not let go of the titles that lacked a glyph; let go
+    // of them for the same fonts; read the fonts again without a rest.
+    #[test]
+    fn a_title_is_drawn_anew_once_there_is_a_font_for_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        let (is_installed, reads) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (installed, count) = (is_installed.clone(), reads.clone());
+        // Without it there is only what has no such letter.
+        let read = move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut fonts = cosmic_text::FontSystem::new();
+            if installed.load(Ordering::SeqCst) {
+                return fonts;
+            }
+            let ids: Vec<_> = fonts.db().faces().map(|face| face.id).collect();
+            for id in ids {
+                let font = fonts.get_font(id);
+                if font.is_none_or(|font| font.rustybuzz().glyph_index('\u{416}').is_some()) {
+                    fonts.db_mut().remove_face(id);
+                }
+            }
+            let (locale, db) = fonts.into_locale_and_db();
+            assert!(
+                !db.is_empty(),
+                "this machine has no font without the letter"
+            );
+            cosmic_text::FontSystem::new_with_locale_and_db(locale, db)
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let rest = Duration::from_millis(300);
+        // However long this machine takes to read them.
+        let times = crate::fonts::Rest {
+            least: rest,
+            times: 0,
+        };
+        state.fonts = crate::fonts::Fonts::new(Arc::new(read), times);
+        let geometry = DEFAULT_GEO;
+        let id = state
+            .window_manager
+            .add_window("plain.app", "t", 1, geometry);
+        let bar = crate::decoration::title_bar_rect(geometry);
+        let begun = Instant::now();
+        state.ensure_title_raster(id, "\u{416}".into(), bar, true);
+        assert!(state.title_rasters[&id].is_lacking);
+        // It looks once, and there is nothing new.
+        let wait = |state: &mut State, upto: usize| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while reads.load(Ordering::SeqCst) < upto || state.fonts.is_reading() {
+                assert!(Instant::now() < end, "the fonts are not read");
+                std::thread::sleep(Duration::from_millis(5));
+                state.drain_title_icons();
+            }
+        };
+        wait(&mut state, 2);
+        assert!(begun.elapsed() >= rest, "read again at once");
+        assert!(state.title_rasters.contains_key(&id), "for no other fonts");
+
+        is_installed.store(true, Ordering::SeqCst);
+        state.ensure_title_raster(id, "\u{416}\u{416}".into(), bar, true);
+        wait(&mut state, 3);
+        assert!(!state.title_rasters.contains_key(&id), "still with boxes");
+        state.ensure_title_raster(id, "\u{416}\u{416}".into(), bar, true);
+        assert!(!state.title_rasters[&id].is_lacking);
+        assert!(!state.fonts.is_reading(), "nothing is lacking");
     }
 
     /// The app icon is 16px, 8px from the left, and the text starts after it.

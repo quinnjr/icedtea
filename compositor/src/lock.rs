@@ -947,15 +947,7 @@ impl State {
         let Some(rt) = self.wayland.runtime().cloned() else {
             return;
         };
-        self.fonts.get_or_init(|| {
-            (
-                cosmic_text::FontSystem::new(),
-                cosmic_text::SwashCache::new(),
-            )
-        });
-        let Some((fonts, swash)) = self.fonts.get_mut() else {
-            return;
-        };
+        let (fonts, swash) = self.fonts.get();
         let height = crate::decoration::TITLE_BAR_HEIGHT;
         // The last glyph may reach a little past its advance.
         let mut width_of = |text| crate::text::title_width(fonts, text) + 2;

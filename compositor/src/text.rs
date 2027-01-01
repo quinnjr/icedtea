@@ -86,8 +86,20 @@ pub fn rasterize_title(
     pad_x: i32,
     fg: [u8; 4],
 ) -> Option<Vec<u8>> {
+    title_and_lack(fonts, swash, text, (width, height), pad_x, fg).0
+}
+
+/// What [`rasterize_title`] makes of `text`, and whether some of it has no glyph in any font.
+pub(crate) fn title_and_lack(
+    fonts: &mut cosmic_text::FontSystem,
+    swash: &mut cosmic_text::SwashCache,
+    text: &str,
+    (width, height): (i32, i32),
+    pad_x: i32,
+    fg: [u8; 4],
+) -> (Option<Vec<u8>>, bool) {
     if width < 1 || height < 1 {
-        return None;
+        return (None, false);
     }
     let text = cap_title(text);
 
@@ -96,7 +108,8 @@ pub fn rasterize_title(
     // rather than asking swash for a zero-size raster. The line height is
     // the whole band, which is what centers the single line inside it.
     let font_px = (height as f32 * 0.55).max(8.0);
-    rasterize_line(fonts, swash, text, (width, height), pad_x, fg, font_px).pixels
+    let drawn = rasterize_line(fonts, swash, text, (width, height), pad_x, fg, font_px);
+    (drawn.pixels, drawn.is_lacking)
 }
 
 /// The least that a title is made smaller for what does not fit in its band.
@@ -129,6 +142,10 @@ fn rasterize_line(
     );
     buffer.shape_until_scroll(true);
 
+    let is_lacking = buffer.layout_runs().any(|run| {
+        let mut boxes = run.glyphs.iter().filter(|glyph| glyph.glyph_id == 0);
+        boxes.any(|it| !run.text[it.start..it.end].chars().all(char::is_control))
+    });
     let least = font_px * LEAST_SHRINK;
     let mut down = 0;
     let mut drawn = draw(&mut buffer, swash, (width, height), (pad_x, down), fg);
@@ -155,6 +172,7 @@ fn rasterize_line(
         }
         drawn = draw(&mut buffer, swash, (width, height), (pad_x, down), fg);
     }
+    drawn.is_lacking = is_lacking;
     drawn
 }
 
@@ -164,6 +182,8 @@ struct Drawn {
     pixels: Option<Vec<u8>>,
     /// Where the text has ink, outside of the raster as well.
     rows: std::ops::Range<i32>,
+    /// Some of it has no glyph in any font.
+    is_lacking: bool,
 }
 
 /// `buffer`'s text in the color `fg`, its alpha included, `pad_x` from the left
@@ -228,6 +248,7 @@ fn draw(
     Drawn {
         pixels: drew.then_some(px),
         rows: rows.unwrap_or(0..0),
+        is_lacking: false,
     }
 }
 
