@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::{LayoutTree, Rect};
-use crate::text::{Ellipsize, TextLayout, WrapMode, step};
+use crate::text::{Ellipsize, FontDatabase, TextLayout, WrapMode, step};
 use crate::text_input::{
     ContentHint, ContentPurpose, Preedit, Snapshot, apply_commit_string, apply_delete_surrounding,
     caret_surface_rect,
@@ -154,12 +154,16 @@ pub struct TextViewC {
 
 impl TextViewC {
     fn reshape(&mut self, cx: &mut BuildCx<'_>, width: Option<f32>) {
+        self.reshape_in(cx.fonts, width);
+    }
+
+    fn reshape_in(&mut self, fonts: &mut FontDatabase, width: Option<f32>) {
         self.layouts
             .fit(&mut self.layout, &self.buffer, width, |style| {
                 TextLayout::build(
                     &self.buffer,
                     style,
-                    cx.fonts,
+                    fonts,
                     width,
                     self.wrap,
                     Ellipsize::None,
@@ -218,7 +222,9 @@ impl TextViewC {
     }
 
     /// Push the `ImeSync` for a buffer or caret move while focused.
-    fn ime_resync<Msg>(&self, cx: &mut EventCx<'_, Msg>) {
+    fn ime_resync<Msg>(&mut self, cx: &mut EventCx<'_, Msg>) {
+        // It is told before the next layout.
+        self.reshape_in(cx.fonts, self.layouts.width());
         let tree = cx.tree;
         let node = cx.node;
         cx.cmds.push(self.ime_sync_cmd(tree, node));

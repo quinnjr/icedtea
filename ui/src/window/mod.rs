@@ -2168,6 +2168,11 @@ impl Window {
         }
     }
 
+    /// Whether [`Self::ime_moved`] would tell of this place, and may do so later.
+    pub(crate) fn may_ime_wait(&self, place: crate::text_input::CaretPlace) -> bool {
+        self.state.ime_enabled && self.state.ime_pending.may_wait(place)
+    }
+
     /// Tell a live IME session that the caret is at `place` now, as when the field was laid out
     /// for the first time or has moved. A no-op if it was told so before, or of nothing yet.
     pub fn ime_moved(&mut self, place: crate::text_input::CaretPlace) {

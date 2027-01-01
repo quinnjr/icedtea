@@ -2204,6 +2204,45 @@ fn sync_focus<Msg: Clone + 'static>(
     out
 }
 
+/// How long an input method counts as being at work after the last thing that it wrote.
+const WRITES: Duration = Duration::from_millis(150);
+
+fn is_of_input_method(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::ImePreedit { .. } | InputEvent::ImeCommit(_) | InputEvent::ImeDelete { .. }
+    )
+}
+
+/// What `cmds` have for the input method, without what is out of date by the next. Nothing yet if
+/// it is of a field that has no place.
+fn take_said<Msg>(cmds: &mut Vec<Cmd<Msg>>) -> Vec<Cmd<Msg>> {
+    let is_nowhere = |cmd: &Cmd<Msg>| match cmd {
+        Cmd::ImeSync(snapshot) => snapshot.cursor_rect == (0, 0, 0, 0),
+        _ => false,
+    };
+    if cmds.iter().any(is_nowhere) {
+        return Vec::new();
+    }
+    let is_said = |cmd: &mut Cmd<Msg>| {
+        matches!(
+            cmd,
+            Cmd::ImeEnable { .. } | Cmd::ImeSync(_) | Cmd::ImeDisable
+        )
+    };
+    let mut said: Vec<Cmd<Msg>> = Vec::new();
+    for cmd in cmds.extract_if(.., is_said) {
+        if matches!(
+            (&cmd, said.last()),
+            (Cmd::ImeSync(_), Some(Cmd::ImeSync(_)))
+        ) {
+            said.pop();
+        }
+        said.push(cmd);
+    }
+    said
+}
+
 /// Where the caret of what has the focus is on its surface.
 fn caret_place<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<crate::text_input::CaretPlace> {
     let node = rt.focus.focus()?;
@@ -3799,6 +3838,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // Whether it is to be told of a field at once, as the session with it begins: the next keys
         // are for it.
         let mut begins = false;
+        // Until when an input method may be at work on the next word, and whether the caret is
+        // elsewhere since it was told: that waits until then, or goes with the next change.
+        let mut writes_until = Duration::ZERO;
+        let mut has_moved = false;
         // The time that what is on screen was animated to.
         let mut shown_at = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
@@ -3824,6 +3867,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 &rt.timers,
                 now,
             );
+            if has_moved {
+                let left = writes_until.saturating_sub(now);
+                wait = Some(wait.map_or(left, |wait| wait.min(left)));
+            }
             // What the last pass left for this one is not to be slept on.
             if std::mem::take(&mut first_iteration)
                 || !(backlog.is_empty()
@@ -3859,9 +3906,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
 
             held::place_popups(&mut rt, &window);
+            let mut is_written = false;
             backlog.extend(events);
             while let Some(event) = backlog.pop_front() {
                 let event = &event;
+                is_written |= is_of_input_method(event);
                 if let InputEvent::Configure { states, .. } = event
                     && states.contains(crate::window::SurfaceStates::ACTIVATED) != is_active
                 {
@@ -3943,6 +3992,29 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let is_told = rt.queue.is_empty() && rt.owed.is_empty();
             if !(backlog.is_empty() && is_told && rt.cmds.is_empty()) {
                 pump.changed();
+            }
+            // At once, and not after the next frame: an input method is quiet now, and what it writes
+            // before it has heard of its last word is lost. What is typed past it has the time to be
+            // told with the place that the caret has then.
+            let said = if is_written {
+                writes_until = now.saturating_add(WRITES);
+                take_said(&mut rt.cmds)
+            } else {
+                Vec::new()
+            };
+            for cmd in said {
+                unsaid = None;
+                match cmd {
+                    Cmd::ImeEnable { hint, purpose } => window.ime_enable(hint, purpose),
+                    Cmd::ImeSync(snapshot) => window.ime_sync(snapshot),
+                    _ => window.ime_disable(),
+                }
+            }
+            if has_moved && now >= writes_until {
+                has_moved = false;
+                if let Some(place) = caret_place(&rt) {
+                    window.ime_moved(place);
+                }
             }
             // Woken for nothing, as by the callback of the last frame there
             // was a reason for: go back to sleep, and leave what is on screen.
@@ -4184,7 +4256,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 snapshot.cursor_rect = place.unwrap_or(snapshot.cursor_rect);
                 window.ime_sync(snapshot);
             } else if let Some(place) = place {
-                window.ime_moved(place);
+                has_moved = window.may_ime_wait(place) && clock.now() < writes_until;
+                if !has_moved {
+                    window.ime_moved(place);
+                }
             }
 
             // What a paint has found, or the check, is owed, too.

@@ -444,6 +444,10 @@ impl TextEditState {
 
     /// Shape the currently displayed string, unless the layout is of it.
     pub fn reshape(&mut self, cx: &mut BuildCx<'_>) {
+        self.reshape_in(cx.fonts);
+    }
+
+    fn reshape_in(&mut self, fonts: &mut FontDatabase) {
         let display = self.display();
         let is_secret = !self.may_be_told();
         if is_secret && self.layout.text() != display {
@@ -457,9 +461,9 @@ impl TextEditState {
                 TextLayout::build(&display, style, fonts, None, wrap, ellipsize)
             };
             if is_secret {
-                cx.fonts.apart(self.lacking.get_mut(), lay_out)
+                fonts.apart(self.lacking.get_mut(), lay_out)
             } else {
-                lay_out(cx.fonts)
+                lay_out(fonts)
             }
         });
         // It may be of the same text, in another font.
@@ -752,6 +756,8 @@ impl TextEditState {
         if self.told == Some(true) && !self.visibility && !self.is_secret {
             self.apply_ime_preedit(None);
         }
+        // The input method is told before the next layout, and of the caret in the text as it is now.
+        self.reshape_in(cx.fonts);
         let tree = cx.tree;
         let node = cx.node;
         cx.cmds.push(self.ime_sync_cmd(hint, purpose, tree, node));

@@ -14,11 +14,13 @@ use icedtea_harness::{
     VirtualPointerClient,
 };
 use icedtea_ui::css::cascade::CompiledSheet;
+use icedtea_ui::layout::Align;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::text_input::{ContentHint, ContentPurpose, Snapshot};
-use icedtea_ui::view::builders::entry;
+use icedtea_ui::view::builders::{ScrolledWindowExt as _, box_, entry, scrolled_window};
 use icedtea_ui::view::{App, Cmd, View};
 use icedtea_ui::wayland::BTN_LEFT;
+use icedtea_ui::widgets::types::{Orientation, Policy};
 use icedtea_ui::window::{Role, SurfaceSpec, Window};
 
 /// Linux input-event keycodes (`KEY_A` for the typing half).
@@ -45,10 +47,17 @@ fn update(model: &mut Model, msg: Msg) -> Cmd<Msg> {
     }
 }
 
+/// As wide as fields are, whatever is in it: one that grows is somewhere else with each text.
 fn view(model: &Model) -> View<Msg> {
-    entry::<Msg>(&model.text)
+    let field = entry::<Msg>(&model.text)
         .id("ime_entry")
-        .on_change(|text: &str| Msg::Changed(text.to_owned()))
+        .on_change(|text: &str| Msg::Changed(text.to_owned()));
+    let field = scrolled_window(field).hscrollbar_policy(Policy::Never);
+    // As high as the field is, or it has no height.
+    let field = field.vscrollbar_policy(Policy::Never);
+    let field = field.max_content_width(220).width_request(220);
+    let field = field.halign(Align::Start);
+    box_(Orientation::Vertical, [field])
 }
 
 fn poll_until(deadline: Instant, mut pred: impl FnMut() -> bool) -> bool {
@@ -191,7 +200,7 @@ fn window_ime_calls_drive_the_relay() {
     assert!(!comp.input_method_active(), "oracle: IME must be idle");
 }
 
-// Mutation check: tell of the text at once, and of the caret after the layout.
+// Mutation check: tell of a text before it is laid out.
 #[test]
 fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
     let compositor = Compositor::spawn();
@@ -489,10 +498,9 @@ struct Secrets {
 }
 
 fn secrets_view(model: &Secrets) -> View<(usize, String)> {
-    use icedtea_ui::view::builders::{box_, password_entry};
+    use icedtea_ui::view::builders::password_entry;
     use icedtea_ui::widgets::entry::EntryExt as _;
     use icedtea_ui::widgets::password_entry::PasswordEntryExt as _;
-    use icedtea_ui::widgets::types::Orientation;
     let is_hidden = model.turns.contains('x') && !model.turns.contains('z');
     let fields = [
         entry(&model.plain),
@@ -696,11 +704,9 @@ fn what_an_input_method_does_not_use_is_typed() {
 
 /// The input method is told where the caret is seen: in a field that has the focus as it comes, and
 /// again when that moves, with what is typed and as something above it grows.
-// Mutation check: tell of it only with the keys and the focus.
+// Mutation checks: tell of it only with the keys and the focus; tell of a key before the layout.
 #[test]
 fn an_input_method_knows_where_the_caret_is() {
-    use icedtea_ui::view::builders::box_;
-    use icedtea_ui::widgets::types::Orientation;
     const B: u32 = 48;
     let compositor = Compositor::spawn();
     let socket_path = compositor.socket_path().to_path_buf();
@@ -752,9 +758,11 @@ fn an_input_method_knows_where_the_caret_is() {
             })
             .run(window);
     });
-    let mut vk = VirtualKeyboardClient::spawn(&compositor.socket);
+    // Before the keyboard, with which the field begins its session: wlr does not tell an input method
+    // that comes later of a field that is in use, before that is left and entered again.
     let mut im = InputMethodClient::spawn(&compositor.socket);
     im.create_popup();
+    let mut vk = VirtualKeyboardClient::spawn(&compositor.socket);
     let soon = Instant::now() + Duration::from_secs(20);
     assert!(
         poll_until(soon, || entered.load(std::sync::atomic::Ordering::SeqCst)),
@@ -793,13 +801,11 @@ fn an_input_method_knows_where_the_caret_is() {
 /// What gets the focus is told of once, with its text and the caret where it is, and what an input
 /// method writes in answer to that is not lost. It has the same surface for its words all the time.
 // Mutation checks: say that the session begins on its own, or only after the layout; leave it to
-// the next frame to send it; let the surface for the words hear of
-// the caret only as it moves.
+// the next frame to send it; tell of a word once it is painted; do not lay it out for that; let the
+// surface for the words hear of the caret only as it moves.
 #[test]
 fn a_session_begins_with_the_text_and_the_caret() {
-    use icedtea_ui::view::builders::box_;
     use icedtea_ui::widgets::drawing_area::{DrawingAreaExt as _, drawing_area};
-    use icedtea_ui::widgets::types::Orientation;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     const TAB: u32 = 15;
@@ -850,7 +856,8 @@ fn a_session_begins_with_the_text_and_the_caret() {
                     .id(&format!("field_{index}"))
                     .on_change(move |text: &str| (index, text.to_owned()))
             });
-            let area = area.content_width(40).content_height(20);
+            let area = area.content_width(40 + texts[1].len() as i32);
+            let area = area.content_height(20);
             box_(Orientation::Vertical, fields.into_iter().chain([area]))
         };
         let _ = App::new(["one".to_owned(), "two".to_owned()], update, view)
@@ -907,6 +914,25 @@ fn a_session_begins_with_the_text_and_the_caret() {
     );
     assert!(x > 0 && height > 10, "{x} {height}");
 
+    // It hears what has come of a word before that is painted, too, as it is at work on the next
+    // one by then, and where the caret is now.
+    let dones = im.dones();
+    is_to_wait.store(true, Ordering::SeqCst);
+    im.send_commit(None, Some("more"), None);
+    painting.recv_timeout(limit).expect("the area is painted");
+    let is_told = poll_until(Instant::now() + Duration::from_secs(3), || {
+        im.pump();
+        im.surroundings().last().is_some_and(|it| it.0 == "twomore")
+    });
+    assert!(is_told, "not told before the paint");
+    let now = im.popup_text_input_rectangle().expect("a place");
+    assert!(now.0 > x + 10, "the caret is where it was: {now:?}");
+    go_on.send(()).expect("it waits");
+    std::thread::sleep(Duration::from_millis(500));
+    im.pump();
+    assert_eq!(im.dones() - dones, 1, "more than one message for a word");
+    assert_eq!(im.popup_text_input_rectangle(), Some(now));
+
     vk.key_press(TAB);
     assert!(im.wait_until(|im| im.activates() == 3), "no session");
     std::thread::sleep(Duration::from_millis(500));
@@ -917,16 +943,14 @@ fn a_session_begins_with_the_text_and_the_caret() {
 /// Words that are composed as fast as it goes, in an entry and in a text view with more text than
 /// there is room for on a line, at its end and in the middle. Each is there, and each is one message to the input
 /// method: as the line goes on with what is being composed it hears nothing, as what it writes
-/// before it has read that is lost.
+/// before it has read that is lost. Where the field itself moves with each word it hears so when it
+/// is done, and not in between.
 // Mutation checks: say where the caret is with the line as it is moved for what is being composed,
-// of either.
+// of either; tell at once of a field that has moved.
 #[test]
 fn composing_in_a_full_field_loses_nothing() {
-    use icedtea_ui::layout::Align;
     use icedtea_ui::text::WrapMode;
-    use icedtea_ui::view::builders::{ScrolledWindowExt as _, box_, scrolled_window};
     use icedtea_ui::widgets::text_view::{TextViewExt as _, text_view};
-    use icedtea_ui::widgets::types::{Orientation, Policy};
     const LEFT: u32 = 105;
     const WORDS: usize = 12;
     let compositor = Compositor::spawn();
@@ -945,14 +969,17 @@ fn composing_in_a_full_field_loses_nothing() {
             };
             let view = move |text: &String| {
                 let field = match index {
-                    0 => entry(text),
-                    _ => text_view(text).wrap_mode(WrapMode::Word),
+                    1 => text_view(text).wrap_mode(WrapMode::Word),
+                    _ => entry(text),
                 };
+                let above = box_(Orientation::Vertical, []);
+                let above = above.height_request(if index == 2 { text.len() as i32 } else { 1 });
                 let field = field.id("field").on_change(str::to_owned);
                 // The compositor makes the window as wide as it likes.
                 let field = scrolled_window(field).hscrollbar_policy(Policy::Never);
+                let field = field.vscrollbar_policy(Policy::Never);
                 let field = field.width_request(120).halign(Align::Start);
-                box_(Orientation::Vertical, [field])
+                box_(Orientation::Vertical, [above, field])
             };
             let _ = App::new(String::new(), update, view)
                 .with_autofocus_id("field")
@@ -966,7 +993,7 @@ fn composing_in_a_full_field_loses_nothing() {
         std::thread::sleep(Duration::from_millis(400));
         im.pump();
     };
-    for index in 0..2 {
+    for index in 0..3 {
         show(index);
         let sessions = index as u32 + 1;
         assert!(im.wait_until(|im| im.activates() == sessions), "no session");
@@ -1002,10 +1029,12 @@ fn composing_in_a_full_field_loses_nothing() {
                 assert!(im.wait_until(told), "it is not told of {word:?}");
             }
             settle(&mut im);
-            assert_eq!(
-                im.dones() - dones,
-                WORDS as u32,
-                "{index} {is_within}: not one message for each word"
+            let told = (im.dones() - dones) as usize;
+            // And one of where it is in the end, or two if this machine was slow.
+            let more = if index == 2 { 1..=2 } else { 0..=0 };
+            assert!(
+                told >= WORDS && more.contains(&(told - WORDS)),
+                "{index} {is_within}: {told} messages for {WORDS} words"
             );
         }
     }

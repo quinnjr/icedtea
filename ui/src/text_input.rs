@@ -405,6 +405,14 @@ impl PendingState {
         })
     }
 
+    /// Whether [`Self::moved`] may wait until the input method is quiet. Not the first place of a
+    /// field that had none yet: the words are to be there from the start.
+    #[must_use]
+    pub fn may_wait(&self, place: CaretPlace) -> bool {
+        let last = self.last.as_ref().map(|last| last.cursor_rect);
+        last.is_some_and(|last| last != place && last != (0, 0, 0, 0))
+    }
+
     /// Forget the last commit, so the next staged snapshot is always sent.
     /// Used on `enable`: the relay treats enable as fresh state.
     pub fn reset(&mut self) {
@@ -428,6 +436,21 @@ mod tests {
             purpose: 0,
             cursor_rect: (0, 0, 0, 0),
         }
+    }
+
+    // Mutation check: let the first place wait as any other.
+    #[test]
+    fn only_a_place_after_the_first_may_wait() {
+        let mut pending = PendingState::new();
+        let place = (10, 20, 1, 16);
+        assert!(!pending.may_wait(place), "nothing is told yet");
+        pending.stage(snapshot("a"));
+        pending.take_commit().expect("a change");
+        assert!(!pending.may_wait(place), "it is at no place yet");
+        pending.stage(pending.moved(place).expect("a place"));
+        pending.take_commit().expect("a change");
+        assert!(!pending.may_wait(place), "it is there");
+        assert!(pending.may_wait((10, 40, 1, 16)));
     }
 
     #[test]
