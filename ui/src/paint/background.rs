@@ -34,13 +34,32 @@ pub(crate) fn paint_backgrounds(
     if color.a > 0.0 {
         let rect = alloc.box_for(colour_clip);
         if !rect.is_empty() {
-            let path = rounded_rect_path(rect, &radii_for_box(radii, alloc, colour_clip));
-            canvas.draw_path(&path, &fill_paint(color));
+            let radii = radii_for_box(radii, alloc, colour_clip);
+            fill_box(canvas, rect, &radii, fill_paint(color));
         }
     }
 
     for layer in layers.iter().rev() {
         paint_layer(canvas, layer, alloc, radii, cx, current);
+    }
+}
+
+/// Fill a box. One of whole pixels, as most are, has no edge to smooth. It is much the faster way:
+/// a window's own background takes milliseconds by the other.
+fn fill_box(canvas: &mut Canvas<'_>, rect: Rect, radii: &[[f32; 2]; 4], mut paint: Paint) {
+    let ends = [rect.x, rect.y, rect.right(), rect.bottom()];
+    let is_whole = |at: &f32| at.fract() == 0.0;
+    let is_square = radii.iter().flatten().all(|radius| *radius <= 0.0);
+    let matrix = canvas.total_matrix().values;
+    let is_in_place = matrix[..2] == [1.0, 0.0]
+        && matrix[3..5] == [0.0, 1.0]
+        && matrix[6..] == [0.0, 0.0, 1.0]
+        && [matrix[2], matrix[5]].iter().all(is_whole);
+    if is_square && is_in_place && ends.iter().all(is_whole) {
+        paint.set_anti_alias(false);
+        canvas.draw_rect(&rect.to_skia(), &paint);
+    } else {
+        canvas.draw_path(&rounded_rect_path(rect, radii), &paint);
     }
 }
 
@@ -105,7 +124,7 @@ fn paint_layer(
         {
             let mut paint = fill_paint(rgba);
             paint.set_blend_mode(blend);
-            canvas.draw_path(&rounded_rect_path(clip_rect, &clip_radii), &paint);
+            fill_box(canvas, clip_rect, &clip_radii, paint);
         }
         return;
     }
@@ -706,7 +725,10 @@ mod tests {
         for repeat in ["", "background-repeat: round;", "background-size: 3px 50%;"] {
             let drawn = commands(&format!("{image} {repeat} }}"));
             assert!(
-                matches!(drawn.as_slice(), [DrawCommand::DrawPath { .. }]),
+                matches!(
+                    drawn.as_slice(),
+                    [DrawCommand::DrawPath { .. } | DrawCommand::DrawRect { .. }]
+                ),
                 "{repeat:?}: {drawn:?}"
             );
         }
@@ -714,7 +736,10 @@ mod tests {
             let css = format!("{image} background-size: 7px 7px; background-repeat: {repeat}; }}");
             let drawn = commands(&css);
             assert!(
-                !matches!(drawn.as_slice(), [DrawCommand::DrawPath { .. }]),
+                !matches!(
+                    drawn.as_slice(),
+                    [DrawCommand::DrawPath { .. } | DrawCommand::DrawRect { .. }]
+                ),
                 "{repeat} leaves some of the box bare: {drawn:?}"
             );
         }
@@ -1415,5 +1440,35 @@ mod tests {
              border-radius: 0; border: 0 solid transparent; padding: 0 }",
         );
         assert_eq!(pixel(&surface, 20, 10), Color(0xFF11_2233));
+    }
+
+    // A box of whole pixels is filled without smoothing, which has to look the same, and one that
+    // begins between two is smoothed as ever.
+    // Mutation check: fill every box so.
+    #[test]
+    fn a_box_of_whole_pixels_is_filled_as_any_other() {
+        let fill = |rect: Rect, radius: f32| {
+            let mut surface = Surface::new_raster_n32_premul(16, 16).expect("a surface");
+            let half = Rgba {
+                r: 1.0,
+                g: 0.5,
+                b: 0.0,
+                a: 0.5,
+            };
+            let radii = [[radius; 2]; 4];
+            super::fill_box(
+                &mut surface.canvas(),
+                rect,
+                &radii,
+                crate::paint::fill_paint(half),
+            );
+            surface.pixels().to_vec()
+        };
+        let whole = Rect::new(3.0, 4.0, 7.0, 5.0);
+        // So little of a radius is none, but it is not taken for none.
+        assert_eq!(fill(whole, 0.0), fill(whole, 1e-4));
+        let between = Rect::new(3.5, 4.0, 7.0, 5.0);
+        assert_eq!(fill(between, 0.0), fill(between, 1e-4));
+        assert_ne!(fill(between, 0.0), fill(whole, 0.0));
     }
 }

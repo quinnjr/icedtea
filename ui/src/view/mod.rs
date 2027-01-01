@@ -282,6 +282,8 @@ pub enum PropName {
     /// `Prop::Str`: what an assistive technology calls the widget, when that is
     /// not the text it shows.
     AccessibleName,
+    /// `Prop::Bool`: Tab stops once at the widget, whatever is in it.
+    OneTabStop,
 }
 
 impl PropName {
@@ -1678,6 +1680,14 @@ impl<Msg: Clone + 'static> View<Msg> {
     #[must_use]
     pub fn focusable(self, on: bool) -> Self {
         self.prop(PropName::Focusable, on)
+    }
+
+    /// Tab goes into this list once, to the item that is selected or else to the
+    /// first one, and on from any of them to what is after the list. The arrows
+    /// go between the items. What is in an item besides has no stop then.
+    #[must_use]
+    pub fn one_tab_stop(self, on: bool) -> Self {
+        self.prop(PropName::OneTabStop, on)
     }
 
     /// The widget's name for assistive technologies, for one whose text says

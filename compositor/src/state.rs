@@ -18,12 +18,12 @@ use std::sync::PoisonError;
 use std::time::Instant;
 
 use icedtea_contract::{
-    AltTabState, Event, Rectangle, SETTINGS_APP_ID, SETTINGS_PAGES, SeqEvent, WindowId,
+    AltTabState, Event, Expiry, Rectangle, SETTINGS_APP_ID, SETTINGS_PAGES, SeqEvent, WindowId,
 };
 use icedtea_icons::entry;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
-use icedtea_registry_schema::behavior::{parse_spawn_argv, terminal_argv};
+use icedtea_registry_schema::behavior::parse_spawn_argv;
 use icedtea_registry_schema::displays;
 // `SeatHandler` for the M7 test-hook arms in `handle_command`, which drive
 // the real touch/gesture notifications (`touch_cancelled`,
@@ -1081,6 +1081,7 @@ pub struct State {
     /// ([`entry::app_dirs`], which says why they are trusted); tests point
     /// it at a temp dir via `set_app_dirs`.
     app_dirs: Vec<PathBuf>,
+    launcher: crate::launch::Launcher,
     /// Set by `set_config_reload_sender` once the caller has somewhere to
     /// send reload results (in production, `lib.rs`'s `run()`, which also
     /// keeps the paired receiver -- see `config_reload_rx`).
@@ -1701,7 +1702,7 @@ fn is_safe_while_locked(action: &str) -> bool {
 
 /// The cursor theme that is chosen, if that can be the name of one. Of one that is not installed
 /// a program has the usual pointer, by libXcursor.
-fn chosen_cursor(themes: &icedtea_registry_schema::Themes) -> Option<&str> {
+pub(crate) fn chosen_cursor(themes: &icedtea_registry_schema::Themes) -> Option<&str> {
     let cursor = themes.cursor.as_deref();
     cursor.filter(|cursor| icedtea_icons::installed::is_theme_name(cursor))
 }
@@ -1719,96 +1720,6 @@ fn x_resources(scale: i32, themes: &icedtea_registry_schema::Themes) -> String {
     let theme = chosen_cursor(themes).map(|theme| format!("Xcursor.theme:\t{theme}\n"));
     let theme = theme.unwrap_or_default();
     format!("Xft.dpi:\t{dpi}\nXcursor.size:\t{size}\n{theme}")
-}
-
-/// Run `program` on its own.
-///
-/// `wait` must run for every child or it stays a zombie, and not on the main loop,
-/// which a long-lived app would stall.
-///
-/// It has the pointer that is chosen in `themes`: the variables go before all else that a program
-/// may go by. `scale` is that of [`State::primary_output_scale`].
-fn spawn_reaped(
-    program: &str,
-    args: &[String],
-    themes: &icedtea_registry_schema::Themes,
-    scale: i32,
-) -> std::io::Result<()> {
-    let mut command = std::process::Command::new(program);
-    command.args(args);
-    if let Some(cursor) = chosen_cursor(themes) {
-        command.env("XCURSOR_THEME", cursor);
-    }
-    match themes.cursor_size {
-        // Some programs for Wayland know only this one.
-        Some(size) if scale == 1 => {
-            command.env("XCURSOR_SIZE", size.to_string());
-        }
-        // Under X11 it goes by the scale too, which the X resource has, and under Wayland it
-        // does not: one variable cannot say both.
-        Some(_) => {
-            command.env_remove("XCURSOR_SIZE");
-        }
-        None => {}
-    }
-    let mut child = command.spawn()?;
-    let reaper = std::thread::Builder::new()
-        .name("spawn-reaper".to_string())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    if let Err(err) = reaper {
-        tracing::warn!(%err, program, "nobody waits for its end");
-    }
-    Ok(())
-}
-
-/// Field codes stripped from an `Exec` value before spawn: the freedesktop
-/// `%f %F %u %U %d %D %n %N %i %c %k %v %m` placeholders carry file/URL/icon
-/// arguments the v1 launcher never supplies, so exec'ing them literally
-/// would hand every launched app a garbage argv (a literal `%f`). Mirrors
-/// `shell::launcher::DesktopEntry::display_exec`'s strip rule -- same
-/// single-scan order (strip first, unescape `%%` after, so `"%%f"` reads as
-/// an escaped percent plus `f`, not a field code) so both sides agree on
-/// what runs versus what is shown. Any other `%x` sequence and a lone `%`
-/// stay verbatim. No whitespace collapsing here (unlike the display form):
-/// the result feeds `parse_spawn_argv` directly, and collapsing would
-/// corrupt quoted multi-space arguments.
-fn strip_exec_field_codes(raw: &str) -> String {
-    // Placeholder for an escaped percent: strip first, unescape after, in a
-    // single scan so `"%%f"` cannot collapse into a field code.
-    const ESCAPED: char = '\u{E000}';
-    const CODES: &[char] = &[
-        'f', 'F', 'u', 'U', 'd', 'D', 'n', 'N', 'i', 'c', 'k', 'v', 'm',
-    ];
-    let mut stripped = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            stripped.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some('%') => {
-                chars.next();
-                stripped.push(ESCAPED);
-            }
-            Some(next) if CODES.contains(next) => {
-                chars.next();
-            }
-            _ => stripped.push('%'),
-        }
-    }
-    stripped.replace(ESCAPED, "%")
-}
-
-/// What launching one `.desktop` entry takes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchEntry {
-    /// The `Exec` value.
-    pub exec: String,
-    /// Whether the program runs in a terminal (`Terminal=true`).
-    pub terminal: bool,
 }
 
 /// How long after a failed save the displays are saved again.
@@ -1926,6 +1837,7 @@ impl State {
             cursor_pos: None,
             registry: None,
             app_dirs: entry::app_dirs(),
+            launcher: crate::launch::Launcher::default(),
             config_reload_tx: None,
             config_reload_rx: None,
             output_ids: HashMap::new(),
@@ -7091,6 +7003,9 @@ impl State {
     /// at `create_xwayland` time, so `display_name` is already known here, well
     /// before the first client triggers the actual Xwayland start.
     ///
+    /// Nor may anything set a variable later on: a program that hangs as it starts can have the
+    /// lock of the environment until it does (`crate::launch`), and the main loop would wait for it.
+    ///
     /// A theme the session already exported is respected; an absent one gets a
     /// sane `default` so X11 apps never fall back to the tiny bitmap core-X
     /// cursor. `XCURSOR_SIZE` is deliberately *not* forced here: the output scale
@@ -7230,82 +7145,27 @@ impl State {
         self.app_dirs = dirs;
     }
 
-    /// What launching `app_id` takes, from the compositor's own look at the
-    /// `.desktop` files under `app_dirs`: [`entry::find`] says which counts,
-    /// and only one the Start menu shows and that is installed will do. The
-    /// field codes are [stripped](strip_exec_field_codes), so the `Exec` is
-    /// ready for `parse_spawn_argv`. `None` for any other id: the `SpawnApp`
-    /// caller must then spawn nothing and reply `false`.
-    ///
-    /// `app_id` comes from the bus. Only a [plain](entry::is_plain_id) one is
-    /// looked up, so it cannot name a file outside `app_dirs` (`../…`).
-    ///
-    /// This runs on the main loop, but is bounded: one read per dir (two in
-    /// production) of a file of at most [`entry::MAX_ENTRY_BYTES`], and no
-    /// directory is listed. If a dir on a hung network file system ever stalls
-    /// it, the answer is an index read by a worker thread, not a cache here.
-    fn lookup_app_exec(&self, app_id: &str) -> Option<LaunchEntry> {
-        if !entry::is_plain_id(app_id) {
-            return None;
-        }
-        let (_, entry) = entry::find(app_id, &self.app_dirs)?;
-        (entry.shown() && entry.launchable()).then(|| LaunchEntry {
-            exec: strip_exec_field_codes(&entry.exec),
-            terminal: entry.terminal,
-        })
-    }
-
-    /// The program and arguments that launch `entry`: its own, or the
-    /// configured terminal's (`behavior.terminal`) with its own after them.
-    /// Every word stays one argument; no shell reads any of it.
-    fn launch_argv(&self, entry: &LaunchEntry) -> Option<(String, Vec<String>)> {
-        let (program, args) = parse_spawn_argv(&entry.exec)?;
-        if !entry.terminal {
-            return Some((program, args));
-        }
-        let (terminal, mut words) = terminal_argv(&self.config.behavior.terminal)?;
-        words.push(program);
-        words.extend(args);
-        Some((terminal, words))
-    }
-
-    /// What a `spawn:` action's `command` runs. `terminal`, the default
-    /// Super+Return's, is the configured terminal and no program's name: on
-    /// its own, so without the option that takes a command.
-    fn spawn_argv(&self, command: &str) -> Option<(String, Vec<String>)> {
-        if command.trim() != "terminal" {
-            return parse_spawn_argv(command);
-        }
-        let (terminal, mut words) = terminal_argv(&self.config.behavior.terminal)?;
-        let takes_command = |word: &String| matches!(word.as_str(), "-e" | "-x" | "--");
-        if words.last().is_some_and(takes_command) {
-            words.pop();
-        }
-        Some((terminal, words))
-    }
-
-    /// Launch the app of this id, with `args` after its own. Whether it was.
-    fn spawn_app(&self, app_id: &str, args: &[&str]) -> bool {
-        let Some(entry) = self.lookup_app_exec(app_id) else {
-            tracing::warn!(%app_id, "SpawnApp: unknown or hidden app id; spawning nothing");
-            return false;
-        };
-        let Some((program, mut words)) = self.launch_argv(&entry) else {
-            tracing::warn!(
-                %app_id,
-                "SpawnApp: unparseable Exec or terminal; spawning nothing"
-            );
-            return false;
-        };
-        words.extend(args.iter().map(|&arg| arg.to_owned()));
+    fn launch_setting(&self) -> crate::launch::Setting {
+        let terminal = &self.config.behavior.terminal;
         let scale = self.primary_output_scale();
-        match spawn_reaped(&program, &words, &self.config.themes, scale) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
-                false
-            }
-        }
+        let themes = &self.config.themes;
+        self.launcher
+            .setting(&self.app_dirs, terminal, themes, scale)
+    }
+
+    /// Launch the app of this id on a thread, which tells `reply` whether it was.
+    fn launch_app(
+        &self,
+        app_id: String,
+        args: Vec<&'static str>,
+        until: Expiry,
+        reply: crossbeam_channel::Sender<bool>,
+    ) {
+        let setting = self.launch_setting();
+        let what = app_id.clone();
+        self.launcher.run(&what, until, move || {
+            let _ = reply.send(setting.spawn_app(&app_id, &args, until));
+        });
     }
 
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
@@ -7407,32 +7267,51 @@ impl State {
             DbCommand::Quit(..) => {
                 tracing::warn!("not logging out, as that was asked for long ago");
             }
-            DbCommand::SpawnApp { app_id, reply } => {
+            DbCommand::SpawnApp {
+                app_id,
+                until,
+                reply,
+            } => {
                 // SECURITY (hardening rationale, see `apply_action`'s doc):
                 // the raw `"spawn"` action execs a caller-supplied command
                 // string and must NEVER be wired to a D-Bus passthrough --
                 // that would be a remote code-execution path. This arm takes
                 // only an app id and resolves it against the compositor's
-                // OWN index copy (`lookup_app_exec`): no argv crosses the
+                // OWN index copy (`Setting::lookup_app_exec`): no argv crosses the
                 // bus, and the exec goes through exactly the same direct
                 // (no-shell) `parse_spawn_argv` + `Command::spawn` path as a
                 // config keybinding. An unknown id or an unparseable `Exec`
                 // replies `false` having spawned nothing.
-                let _ = reply.send(self.spawn_app(&app_id, &[]));
+                self.launch_app(app_id, Vec::new(), until, reply);
                 return Some(());
             }
-            DbCommand::OpenSettings { page, reply } => {
+            DbCommand::OpenWith {
+                app_id,
+                addresses,
+                until,
+                started,
+                reply,
+            } => {
+                let setting = self.launch_setting();
+                let what = app_id.clone();
+                self.launcher.run(&what, until, move || {
+                    let _ = reply.send(setting.open_with(&app_id, &addresses, until, &started));
+                });
+                return Some(());
+            }
+            DbCommand::OpenSettings { page, until, reply } => {
                 // What crosses the bus is a name out of our own list, or nothing.
                 let known = SETTINGS_PAGES.iter().find(|it| it.name == page);
-                let is_opened = match known {
-                    Some(page) => self.spawn_app(SETTINGS_APP_ID, &["--page", page.name]),
-                    None if page.is_empty() => self.spawn_app(SETTINGS_APP_ID, &[]),
+                let args = match known {
+                    Some(page) => vec!["--page", page.name],
+                    None if page.is_empty() => Vec::new(),
                     None => {
                         tracing::warn!(%page, "OpenSettings: there is no such page");
-                        false
+                        let _ = reply.send(false);
+                        return Some(());
                     }
                 };
-                let _ = reply.send(is_opened);
+                self.launch_app(SETTINGS_APP_ID.to_owned(), args, until, reply);
                 return Some(());
             }
             DbCommand::InjectTouchDown {
@@ -8045,18 +7924,8 @@ impl State {
             // ignored rather than spawning anything.
             "spawn" => {
                 let cmd = arg?;
-                match self.spawn_argv(&cmd) {
-                    Some((program, args)) => {
-                        let scale = self.primary_output_scale();
-                        let themes = &self.config.themes;
-                        if let Err(err) = spawn_reaped(&program, &args, themes, scale) {
-                            tracing::warn!(%err, program, "could not run what a key is bound to");
-                        }
-                    }
-                    None => {
-                        tracing::warn!("spawn action: empty or unparseable command: {cmd:?}");
-                    }
-                }
+                let setting = self.launch_setting();
+                self.launcher.run_action(setting, cmd);
             }
             // Task 11 review #4: `n: u32` from an externally-parseable
             // action string (this dispatcher's own doc says it's also
@@ -10532,6 +10401,9 @@ impl wlr::LoopHandler for State {
         self.keep_grip_cursor();
         self.keep_button_hover();
         self.keep_input_popups();
+        if self.quitting {
+            self.launcher.end();
+        }
         self.quitting
     }
 }
@@ -12544,8 +12416,11 @@ pub(crate) fn with_headless_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::{LaunchEntry, strip_exec_field_codes};
     use icedtea_contract::Rectangle;
+    use icedtea_registry_schema::behavior::terminal_argv;
     use icedtea_registry_schema::default_config;
+    use std::sync::Arc;
 
     const DEFAULT_GEO: Rectangle = Rectangle {
         x: 0,
@@ -12849,7 +12724,7 @@ mod tests {
             terminal: true,
         };
         let argv = |state: &State| {
-            let (program, args) = state.launch_argv(&entry)?;
+            let (program, args) = state.launch_setting().launch_argv(&entry)?;
             Some([vec![program], args].concat())
         };
         assert_eq!(argv(&state).unwrap(), by_default);
@@ -12876,7 +12751,7 @@ mod tests {
         assert_eq!(binding.key, "KEY_Return");
         let mut opens = |setting: &str, command: &str| {
             state.config.behavior.terminal = setting.into();
-            let (program, args) = state.spawn_argv(command)?;
+            let (program, args) = state.launch_setting().spawn_argv(command)?;
             Some([vec![program], args].concat().join("|"))
         };
         let mut terminal = |setting| opens(setting, "terminal");
@@ -12911,6 +12786,112 @@ mod tests {
         }
     }
 
+    /// A program whose disk does not answer holds up nothing else, and one that starts after all is
+    /// gone again: the user was told that it does not, and may have clicked again.
+    // Mutation checks: do it on this thread; let the late one live; start one that is late from the
+    // beginning; start any once the session ends.
+    #[test]
+    fn a_program_that_hangs_as_it_starts_holds_up_nothing() {
+        use std::time::Duration;
+        const LONG: Duration = Duration::from_secs(20);
+        let dir = tempfile::tempdir().unwrap();
+        for (id, exec) in [
+            ("hangs", "sh -c 'exec sleep 1000' _ %f"),
+            ("works", "true %f"),
+        ] {
+            let text = format!("[Desktop Entry]\nName=O\nExec={exec}\n");
+            std::fs::write(dir.path().join(format!("{id}.desktop")), text).unwrap();
+        }
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.set_app_dirs(vec![dir.path().to_path_buf()]);
+        let (hanging, hangs) = crossbeam_channel::unbounded();
+        let (answer, answers) = crossbeam_channel::unbounded::<()>();
+        state.launcher.set_start(move |command| {
+            // The first of them starts, and the second has to wait for its disk.
+            if command.get_args().any(|arg| arg == "/b") {
+                answers.recv().unwrap();
+            }
+            let child = command.spawn()?;
+            if command.get_program() == "sh" {
+                hanging.send(child.id()).unwrap();
+            }
+            Ok(child)
+        });
+        let is_there = |id: u32| {
+            let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).unwrap_or_default();
+            stat.rsplit(") ")
+                .next()
+                .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('Z'))
+        };
+        let started = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let until = Expiry::after(Duration::from_millis(300));
+        let (reply, opened) = crossbeam_channel::bounded(1);
+        state.handle_command(crate::dbus::DbCommand::OpenWith {
+            app_id: "hangs".into(),
+            addresses: ["file:///a", "file:///b", "file:///c"]
+                .map(String::from)
+                .into(),
+            until,
+            started: Arc::clone(&started),
+            reply,
+        });
+        let first = hangs.recv_timeout(LONG).unwrap();
+        // The next has an answer in the meantime.
+        let (reply, launched) = crossbeam_channel::bounded(1);
+        state.handle_command(crate::dbus::DbCommand::SpawnApp {
+            app_id: "works".into(),
+            until: Expiry::after(LONG),
+            reply,
+        });
+        assert_eq!(launched.recv_timeout(LONG), Ok(true));
+        assert!(opened.try_recv().is_err());
+        std::thread::sleep(Duration::from_millis(400));
+        answer.send(()).unwrap();
+        assert_eq!(
+            opened.recv_timeout(LONG),
+            Ok(icedtea_contract::OpenOutcome::Late)
+        );
+        assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let late = hangs.recv_timeout(LONG).unwrap();
+        let start = std::time::Instant::now();
+        while is_there(late) {
+            assert!(start.elapsed() < LONG, "it is still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(is_there(first), "that one was in time");
+        assert!(
+            hangs.recv_timeout(Duration::from_millis(200)).is_err(),
+            "no third"
+        );
+        let _ = std::process::Command::new("kill")
+            .arg(first.to_string())
+            .status();
+
+        // One that is asked for too late is not even started.
+        let (reply, opened) = crossbeam_channel::bounded(1);
+        state.handle_command(crate::dbus::DbCommand::OpenWith {
+            app_id: "hangs".into(),
+            addresses: vec!["file:///a".into()],
+            until: Expiry::after(Duration::ZERO),
+            started,
+            reply,
+        });
+        let late = icedtea_contract::OpenOutcome::Late;
+        assert_eq!(opened.recv_timeout(LONG), Ok(late));
+        assert!(hangs.try_recv().is_err(), "it was there for a moment");
+
+        // And none once the session ends.
+        state.launcher.end();
+        let (reply, launched) = crossbeam_channel::bounded(1);
+        state.handle_command(crate::dbus::DbCommand::SpawnApp {
+            app_id: "works".into(),
+            until: Expiry::after(LONG),
+            reply,
+        });
+        assert_eq!(launched.recv_timeout(LONG), Ok(false));
+    }
+
     // Review: overlong ids can never resolve (`NAME_MAX`) and are rejected
     // before any filesystem touch.
     #[test]
@@ -12924,8 +12905,11 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         state.set_app_dirs(vec![dir.path().to_path_buf()]);
-        assert_eq!(state.lookup_app_exec("ok"), plain("ok"));
-        assert_eq!(state.lookup_app_exec(&"a".repeat(256)), None);
+        assert_eq!(state.launch_setting().lookup_app_exec("ok"), plain("ok"));
+        assert_eq!(
+            state.launch_setting().lookup_app_exec(&"a".repeat(256)),
+            None
+        );
     }
 
     // Review finding (HIGH, lex-review testing): every test above drives
@@ -16341,7 +16325,11 @@ mod tests {
             let file = dir.path().join(format!("{}-{scale}", cursor.is_some()));
             let script = "echo \"$XCURSOR_THEME ${XCURSOR_SIZE:-none}\" > \"$0\"";
             let args = ["-c", script, &file.display().to_string()].map(str::to_owned);
-            spawn_reaped("sh", &args, &state.config.themes, scale).expect("it starts");
+            let mut command = std::process::Command::new("sh");
+            command.args(&args);
+            let setting = state.launcher.setting(&[], "", &state.config.themes, scale);
+            let until = Expiry::after(std::time::Duration::from_secs(20));
+            setting.start(command, until).expect("it starts");
             let start = std::time::Instant::now();
             loop {
                 let is = std::fs::read_to_string(&file).unwrap_or_default();

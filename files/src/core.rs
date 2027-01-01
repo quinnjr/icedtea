@@ -1,0 +1,1897 @@
+//! What a window shows, and what becomes of that with each [`Msg`]. No display, clock or disk
+//! has a part in it: what is to be done outside is an [`Effect`].
+
+use std::ffi::OsStr;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use icedtea_ui::widgets::picture::DecodedPicture;
+use icedtea_ui::window::popup::PopupKey;
+use jiff::Zoned;
+
+use crate::kinds;
+use crate::listing::{By, Entry, Failure, Folder, Id, MOST_READ, Sorting, What};
+use crate::open::{Group, Plan, Question, no_answer};
+use crate::places::Place;
+use crate::style::Look;
+use crate::words;
+
+/// The most items that are shown of a folder, the first in its order. All of it is counted and
+/// sorted. The list that shows any number takes the place of this.
+///
+/// With more a click is felt: `tests/cost.rs` measures it.
+pub const MOST_SHOWN: usize = 200;
+
+/// How many folders one can go back.
+const MOST_BACK: usize = 100;
+
+/// Narrower than this, in px, a window has no room for the details panel.
+const PANEL_FROM: u32 = 820;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Icons,
+    Details,
+}
+
+/// How far the open folder is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// So many so far.
+    Counting(usize),
+    /// It has not answered for long.
+    Waiting,
+    Done(Arc<Folder>),
+    /// Why it cannot be read.
+    Refused(String),
+}
+
+/// A folder as it was left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Visit {
+    folder: PathBuf,
+    selected: Option<Id>,
+    top: Option<Id>,
+}
+
+/// Files on their way to a program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Opening {
+    /// What they are is being found out.
+    Looking(Vec<PathBuf>),
+    /// The user has to agree.
+    Asking(Vec<Group>, Question),
+    /// The compositor was told.
+    Starting(Vec<PathBuf>),
+}
+
+/// A right-click menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menu {
+    /// `None` for the folder's own.
+    pub on: Option<Id>,
+    /// The popup, once it is there.
+    key: Option<PopupKey>,
+}
+
+/// A row of a menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Open(Id),
+    SortBy(By),
+}
+
+/// The picture of the selected file.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    pub id: Id,
+    /// `None` if there is none to be had.
+    pub picture: Option<DecodedPicture>,
+}
+
+#[derive(Debug)]
+pub struct State {
+    pub home: PathBuf,
+    pub places: Vec<Place>,
+    pub look: Look,
+    pub folder: PathBuf,
+    back: Vec<Visit>,
+    forward: Vec<Visit>,
+    pub reading: Reading,
+    /// By which what a worker says is known to be of the present folder.
+    number: u64,
+    /// The same of an order that was asked for.
+    sorting_number: u64,
+    /// What the folder is in, or will be in a moment.
+    pub sorting: Sorting,
+    pub selected: Option<Id>,
+    /// What is at the top of the view.
+    top: Option<Id>,
+    /// What was in view when the folder was left, until all of it is there again.
+    returns_to: Option<Id>,
+    /// Where that was in the order when it was brought into view.
+    returned_at: Option<usize>,
+    /// What is to be brought into view, and how often there was something.
+    pub reveal: (Option<Id>, i64),
+    pub layout: Layout,
+    pub wants_panel: bool,
+    /// How large the window is, in px.
+    pub width: u32,
+    height: u32,
+    pub picture: Option<Shown>,
+    /// The file that a picture was asked for of last, until there may be another one in it.
+    drawn: Option<PathBuf>,
+    pub menu: Option<Menu>,
+    /// What the right button was pressed on, until all of the press is heard.
+    pressed_on: Option<Id>,
+    /// Something the user should know of the folder.
+    notice: Option<String>,
+    opening: Option<Opening>,
+    /// By which an answer is known to be of the present one.
+    opening_number: u64,
+    /// What was started last, for as long as it is said in the status row, by its number.
+    started: Option<(u64, String)>,
+    /// What was started a moment ago: more of the same press, or of an impatient one, is not
+    /// another.
+    just_started: Option<(u64, Vec<PathBuf>)>,
+    /// The question has been there long enough to be answered with yes.
+    can_agree: bool,
+    /// By which the end of that wait is known.
+    wait_number: u64,
+    /// Why something was not opened.
+    trouble: Option<String>,
+    /// There is more to come of the folder.
+    is_reading: bool,
+    /// Something came of it since it was last asked whether it answers.
+    is_heard: bool,
+    /// It has not answered for long.
+    is_late: bool,
+    pub now: Zoned,
+    waits_for_midnight: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    /// What a press elsewhere, or another button, comes to.
+    Nothing,
+    /// The window is there.
+    Start,
+    Go(PathBuf),
+    Back,
+    Forward,
+    Up,
+    Reload,
+    Selected(Id),
+    Deselect,
+    Activated(Id),
+    OpenSelected,
+    Scrolled(f64),
+    Show(Layout),
+    TogglePanel,
+    /// The head of a column was clicked.
+    Sort(By),
+    /// How large the window is.
+    Size(u32, u32),
+    /// The right button went down on this.
+    PressedOn(Id),
+    /// The right button went down in the middle of the window, at this point of it.
+    MenuAsked(f64, f64),
+    MenuOpened(PopupKey),
+    MenuClosed(PopupKey),
+    MenuFailed,
+    Chosen(Choice),
+    CloseMenu,
+    Counted {
+        number: u64,
+        count: usize,
+    },
+    /// It was asked for a while ago, or asked after.
+    Late(u64),
+    /// It does not answer, as is known from before.
+    Stuck(u64),
+    /// The names are there, or all of it.
+    Listed {
+        number: u64,
+        result: Result<Arc<Folder>, Failure>,
+        now: Zoned,
+    },
+    Sorted {
+        number: u64,
+        folder: Arc<Folder>,
+    },
+    Pictured {
+        path: PathBuf,
+        picture: Option<DecodedPicture>,
+    },
+    /// What was asked for with this number is known.
+    Planned {
+        number: u64,
+        plan: Plan,
+    },
+    /// It was asked for a while ago.
+    PlanLate(u64),
+    /// The compositor has started the programs, or why not.
+    Started {
+        number: u64,
+        result: Result<(), String>,
+    },
+    /// What was started with this number can be started again.
+    CanStartAgain(u64),
+    /// The program of this number has had the time to show itself.
+    SaidStarted(u64),
+    /// There was a click on what asks the user something.
+    QuestionPressed,
+    /// The wait of this number is over.
+    CanAgree(u64),
+    /// The user agrees to what is asked, or does not.
+    Agree,
+    Refuse,
+    Midnight(Zoned),
+    Look(Look),
+}
+
+/// What is to be done outside.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// Read a folder, and tell of it with this number.
+    List {
+        number: u64,
+        path: PathBuf,
+        sorting: Sorting,
+        /// What is known of it, if it is read again.
+        known: Option<Arc<Folder>>,
+    },
+    /// Say in a while that this one is late.
+    WaitFor(u64),
+    Sort {
+        number: u64,
+        folder: Arc<Folder>,
+        sorting: Sorting,
+    },
+    /// Find out what these are, and which programs open them.
+    LookAt {
+        number: u64,
+        paths: Vec<PathBuf>,
+    },
+    /// Say in a while that this is late.
+    WaitForPlan(u64),
+    OpenWith {
+        number: u64,
+        groups: Vec<Group>,
+    },
+    /// Say in a moment that what was started with this number can be again.
+    WaitToStartAgain(u64),
+    /// Say in a while that its program has had the time to show itself.
+    WaitForProgram(u64),
+    /// The keyboard goes to the items, wherever it is.
+    FocusItems,
+    /// The keyboard goes to the question.
+    FocusQuestion,
+    /// Say in a moment that the question can be answered.
+    WaitToAgree(u64),
+    /// Draw a file, instead of what is still to be drawn.
+    Draw(PathBuf),
+    SetTitle(String),
+    /// Open the menu that there is, at this point of the middle.
+    OpenMenu(f64, f64),
+    CloseMenu(PopupKey),
+    WakeAtMidnight,
+    /// The keyboard goes to what there is in the folder, unless it is in use elsewhere.
+    Focus,
+}
+
+impl State {
+    /// A window on `folder`, and what is to be done for it. What `selected` names is selected
+    /// once it is there.
+    #[must_use]
+    pub fn new(home: PathBuf, places: Vec<Place>, folder: PathBuf, now: Zoned) -> Self {
+        Self {
+            home,
+            places,
+            look: Look::default(),
+            folder,
+            back: Vec::new(),
+            forward: Vec::new(),
+            reading: Reading::Counting(0),
+            number: 0,
+            sorting_number: 0,
+            sorting: Sorting::default(),
+            selected: None,
+            top: None,
+            returns_to: None,
+            returned_at: None,
+            reveal: (None, 0),
+            layout: Layout::Icons,
+            wants_panel: true,
+            width: u32::MAX,
+            height: 1000,
+            picture: None,
+            drawn: None,
+            menu: None,
+            pressed_on: None,
+            notice: None,
+            opening: None,
+            opening_number: 0,
+            started: None,
+            just_started: None,
+            can_agree: false,
+            wait_number: 0,
+            trouble: None,
+            is_reading: false,
+            is_heard: false,
+            is_late: false,
+            now,
+            waits_for_midnight: false,
+        }
+    }
+
+    /// What the window is called.
+    #[must_use]
+    pub fn title(&self) -> String {
+        let way = crate::places::way_to(&self.folder, &self.home);
+        way.into_iter()
+            .next_back()
+            .map_or_else(String::new, |(name, _)| name)
+    }
+
+    #[must_use]
+    pub fn listed(&self) -> Option<&Arc<Folder>> {
+        match &self.reading {
+            Reading::Done(folder) => Some(folder),
+            _ => None,
+        }
+    }
+
+    /// The items there are to see, in their order.
+    #[must_use]
+    pub fn shown(&self) -> &[Entry] {
+        let all = self.listed().map_or(&[][..], |folder| folder.entries());
+        &all[..all.len().min(MOST_SHOWN)]
+    }
+
+    #[must_use]
+    pub fn selected_entry(&self) -> Option<&Entry> {
+        let id = self.selected.as_ref()?;
+        self.shown().iter().find(|entry| entry.id == *id)
+    }
+
+    #[must_use]
+    pub fn selected_place(&self) -> Option<usize> {
+        let id = self.selected.as_ref()?;
+        self.shown().iter().position(|entry| entry.id == *id)
+    }
+
+    #[must_use]
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_panel(&self) -> bool {
+        self.wants_panel && self.panel_fits()
+    }
+
+    #[must_use]
+    pub fn panel_fits(&self) -> bool {
+        self.width >= PANEL_FROM
+    }
+
+    /// The rows of the menu that is open.
+    #[must_use]
+    pub fn choices(&self) -> Vec<Choice> {
+        let on = self.menu.as_ref().and_then(|menu| menu.on.as_ref());
+        let opens = |id: &&Id| {
+            let mut all = self.shown().iter();
+            all.any(|entry| entry.id == **id && entry.opens())
+        };
+        let open = on.filter(opens).cloned().map(Choice::Open);
+        open.into_iter()
+            .chain(By::ALL.map(Choice::SortBy))
+            .collect()
+    }
+
+    /// What the user is asked, above the items.
+    #[must_use]
+    pub fn question(&self) -> Option<&Question> {
+        match &self.opening {
+            Some(Opening::Asking(_, question)) => Some(question),
+            _ => None,
+        }
+    }
+
+    /// What is said above the items.
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        if let Some(trouble) = &self.trouble {
+            return Some(trouble.clone());
+        }
+        // Without any items it is said in their place.
+        if self.is_late && self.listed().is_some() {
+            let late = "This place does not answer. What is shown may be old, or not all of it.";
+            return Some(late.to_owned());
+        }
+        let is_cut = |folder: &&Arc<Folder>| folder.is_cut;
+        let cut = self.listed().filter(is_cut).map(|_| {
+            let most = words::number(MOST_READ);
+            format!("This folder has more than {most} items. The rest is not shown.")
+        });
+        self.notice.clone().or(cut)
+    }
+
+    /// The left half of the status row.
+    #[must_use]
+    pub fn status(&self) -> String {
+        let folder = match &self.reading {
+            Reading::Counting(0) => return "Reading…".to_owned(),
+            Reading::Counting(count) => return format!("{}…", words::items(*count)),
+            Reading::Waiting => return "This place does not answer.".to_owned(),
+            Reading::Refused(_) => return String::new(),
+            Reading::Done(folder) => folder,
+        };
+        if let Some((_, started)) = &self.started {
+            return started.clone();
+        }
+        let count = folder.entries().len();
+        let mut status = match count > MOST_SHOWN {
+            true => format!(
+                "Showing {} of {}",
+                words::number(MOST_SHOWN),
+                words::items(count)
+            ),
+            false => words::items(count),
+        };
+        if let Some(entry) = self.selected_entry() {
+            status.push_str(", 1 selected");
+            if let Some(bytes) = entry.bytes() {
+                status.push_str(&format!(" ({})", words::size(bytes)));
+            }
+        }
+        status
+    }
+
+    /// Read the folder that is open.
+    #[must_use]
+    pub fn read(&mut self) -> Effect {
+        self.number += 1;
+        (self.is_reading, self.is_heard, self.is_late) = (true, false, false);
+        Effect::List {
+            number: self.number,
+            path: self.folder.clone(),
+            sorting: self.sorting,
+            known: self.listed().map(Arc::clone),
+        }
+    }
+
+    fn visit(&self) -> Visit {
+        Visit {
+            folder: self.folder.clone(),
+            selected: self.selected.clone(),
+            top: self.top.clone(),
+        }
+    }
+
+    /// Open `visit`'s folder as it was left.
+    fn enter(&mut self, visit: Visit) -> Vec<Effect> {
+        self.folder = visit.folder;
+        self.selected = visit.selected;
+        self.top = visit.top;
+        self.returns_to = self.selected.clone().or_else(|| self.top.clone());
+        self.reveal_again(self.returns_to.clone());
+        self.reading = Reading::Counting(0);
+        (self.notice, self.trouble) = (None, None);
+        self.leave_opening();
+        (self.picture, self.drawn) = (None, None);
+        let mut effects = self.close_menu();
+        effects.push(Effect::SetTitle(self.title()));
+        effects.push(self.read());
+        effects
+    }
+
+    /// Open the folder at `path`, with `selected` in it, and have the present one to go back to.
+    fn go(&mut self, path: PathBuf, selected: Option<Id>) -> Vec<Effect> {
+        if path == self.folder {
+            return vec![self.read()];
+        }
+        self.back.push(self.visit());
+        if self.back.len() > MOST_BACK {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+        self.enter(Visit {
+            folder: path,
+            selected,
+            top: None,
+        })
+    }
+
+    fn open(&mut self, id: &OsStr) -> Vec<Effect> {
+        match self.listed().and_then(|folder| folder.get(id)) {
+            Some(entry) if entry.what == What::Folder => {
+                let path = self.folder.join(&*entry.id);
+                self.go(path, None)
+            }
+            // What is not known yet is looked at too, and may be a folder.
+            Some(entry) if entry.opens() => {
+                let path = self.folder.join(&*entry.id);
+                self.look_at(vec![path])
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn look_at(&mut self, paths: Vec<PathBuf>) -> Vec<Effect> {
+        // Clicked twice more. It is on its way.
+        if let Some(Opening::Looking(on_way) | Opening::Starting(on_way)) = &self.opening
+            && *on_way == paths
+        {
+            return Vec::new();
+        }
+        if matches!(&self.just_started, Some((_, started)) if *started == paths) {
+            return Vec::new();
+        }
+        self.just_started = None;
+        self.opening_number += 1;
+        self.trouble = None;
+        self.opening = Some(Opening::Looking(paths.clone()));
+        let number = self.opening_number;
+        vec![
+            Effect::LookAt { number, paths },
+            Effect::WaitForPlan(number),
+        ]
+    }
+
+    /// What comes of it from now on is of nothing. What the compositor was told, it does.
+    fn leave_opening(&mut self) {
+        self.opening = None;
+        self.opening_number += 1;
+    }
+
+    fn start(&mut self, groups: Vec<Group>) -> Vec<Effect> {
+        let paths = groups.iter().flat_map(|group| &group.paths).cloned();
+        let paths: Vec<_> = paths.collect();
+        let number = self.opening_number;
+        self.started = Some((number, words_of(&groups)));
+        self.just_started = Some((number, paths.clone()));
+        self.opening = Some(Opening::Starting(paths));
+        vec![
+            Effect::OpenWith { number, groups },
+            Effect::WaitToStartAgain(number),
+            Effect::WaitForProgram(number),
+        ]
+    }
+
+    fn planned(&mut self, plan: Plan) -> Vec<Effect> {
+        match plan {
+            Plan::Folder(path) => {
+                self.opening = None;
+                self.go(path, None)
+            }
+            Plan::Start(groups, None) => self.start(groups),
+            Plan::Start(groups, Some(question)) => {
+                self.opening = Some(Opening::Asking(groups, question));
+                vec![Effect::FocusQuestion, self.wait_to_agree()]
+            }
+            Plan::Not(why) => {
+                self.opening = None;
+                self.trouble = Some(why);
+                Vec::new()
+            }
+        }
+    }
+
+    /// The question comes up where items were a moment ago, and maybe under a pointer that is still
+    /// clicking there. So it is not answered with yes before it could be read.
+    fn wait_to_agree(&mut self) -> Effect {
+        self.can_agree = false;
+        self.wait_number += 1;
+        Effect::WaitToAgree(self.wait_number)
+    }
+
+    /// Whether the question can be answered with yes by now.
+    #[must_use]
+    pub fn can_agree(&self) -> bool {
+        self.can_agree
+    }
+
+    /// The question is answered with no.
+    fn refuse(&mut self) -> Vec<Effect> {
+        if self.question().is_none() {
+            return Vec::new();
+        }
+        self.leave_opening();
+        vec![Effect::Focus]
+    }
+
+    fn select(&mut self, id: Option<Id>) -> Vec<Effect> {
+        // Not with another item: all would move up between the two clicks that open it.
+        if id.is_none() {
+            self.trouble = None;
+        }
+        if self.selected == id {
+            return Vec::new();
+        }
+        self.selected = id;
+        self.returns_to = None;
+        (self.picture, self.drawn) = (None, None);
+        self.draw()
+    }
+
+    /// Have the picture of what is selected drawn, if it is one and is to be seen.
+    fn draw(&mut self) -> Vec<Effect> {
+        let is_picture = |entry: &&Entry| {
+            // It is known of these that they are regular files.
+            entry.what == What::File && entry.kind() == kinds::PICTURE
+        };
+        let entry = self.selected_entry().filter(is_picture);
+        let path = entry.map(|entry| self.folder.join(&*entry.id));
+        match path {
+            Some(path) if self.has_panel() && self.drawn.as_ref() != Some(&path) => {
+                self.drawn = Some(path.clone());
+                vec![Effect::Draw(path)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn does_not_answer(&mut self) {
+        self.is_late = true;
+        if self.listed().is_none() {
+            self.reading = Reading::Waiting;
+        }
+    }
+
+    fn reveal_again(&mut self, id: Option<Id>) {
+        self.reveal = (id, self.reveal.1 + 1);
+    }
+
+    fn close_menu(&mut self) -> Vec<Effect> {
+        let key = self.menu.take().and_then(|menu| menu.key);
+        key.map(Effect::CloseMenu).into_iter().collect()
+    }
+
+    fn listed_now(&mut self, folder: Arc<Folder>, now: Zoned) -> Vec<Effect> {
+        let is_first = !matches!(self.reading, Reading::Done(_));
+        let selected = self.selected.as_deref();
+        let is_gone = selected.is_some_and(|id| folder.place_of(id).is_none());
+        let is_whole = folder.is_whole;
+        let returns_to = self.returns_to.as_deref();
+        let place = returns_to.and_then(|id| folder.place_of(id));
+        // An order that is being made is of what there was before.
+        self.sorting_number += 1;
+        let sort = (folder.sorting != self.sorting).then(|| self.sorted(Arc::clone(&folder)));
+        (self.is_reading, self.is_heard, self.is_late) = (!is_whole, true, false);
+        self.reading = Reading::Done(folder);
+        self.now = now;
+        if is_gone {
+            self.selected = None;
+            self.picture = None;
+        }
+        let mut effects = Vec::new();
+        // By date or by size it may be elsewhere once those are known. If it is not, the user may
+        // have scrolled away from it since, and stays there.
+        let has_moved = is_whole && self.returns_to.is_some() && place != self.returned_at;
+        if is_first || has_moved {
+            self.reveal_again(self.returns_to.clone());
+            self.returned_at = place;
+        }
+        if is_whole {
+            self.returns_to = None;
+        }
+        if is_first {
+            effects.push(Effect::Focus);
+        }
+        effects.extend(sort);
+        effects.extend(self.draw());
+        effects.extend(self.wait_for_midnight());
+        effects
+    }
+
+    /// Have `folder` in the order that is wanted.
+    fn sorted(&mut self, folder: Arc<Folder>) -> Effect {
+        self.sorting_number += 1;
+        Effect::Sort {
+            number: self.sorting_number,
+            folder,
+            sorting: self.sorting,
+        }
+    }
+
+    /// Dates that read "Today" have to say something else then.
+    fn wait_for_midnight(&mut self) -> Option<Effect> {
+        let is_recent = |entry: &Entry| {
+            let facts = entry.facts;
+            facts.is_some_and(|facts| words::is_recent(facts.changed, &self.now))
+        };
+        if self.waits_for_midnight || !self.shown().iter().any(is_recent) {
+            return None;
+        }
+        self.waits_for_midnight = true;
+        Some(Effect::WakeAtMidnight)
+    }
+
+    /// How high a line of items is, in px, and how many there are in it.
+    fn lines(&self) -> (i32, usize) {
+        match self.layout {
+            Layout::Details => (crate::view::ROW_PX, 1),
+            Layout::Icons => (
+                crate::view::TILE.1 + crate::view::TILE_GAP,
+                crate::view::tiles_per_line(self.width, self.has_panel()),
+            ),
+        }
+    }
+
+    /// The items that are in view, or may be before the next look at where that is: from half a
+    /// window above to as much below it, and around what is brought into view.
+    #[must_use]
+    pub fn in_view(&self) -> [Range<usize>; 2] {
+        let (row, per_row) = self.lines();
+        let page = (self.height / row.unsigned_abs()) as usize + 1;
+        let around = |id: &Option<Id>, above: usize, below: usize| {
+            let place = |id: &Id| self.listed()?.place_of(id);
+            let line = id.as_ref().and_then(place).unwrap_or(0) / per_row;
+            let last = (line + below).saturating_mul(per_row);
+            line.saturating_sub(above) * per_row..last
+        };
+        let half = page.div_ceil(2);
+        [
+            around(&self.top, half, page + half),
+            around(&self.reveal.0, page, page),
+        ]
+    }
+
+    /// What is at the top of the view after it was scrolled down by `offset` px.
+    fn at_top(&self, offset: f64) -> Option<Id> {
+        let (row, per_row) = self.lines();
+        let line = (offset.max(0.0) / f64::from(row)) as usize;
+        let entry = self.shown().get(line.saturating_mul(per_row));
+        entry
+            .filter(|_| line > 0)
+            .map(|entry| Arc::clone(&entry.id))
+    }
+}
+
+/// What is said while the programs of `groups` start.
+fn words_of(groups: &[Group]) -> String {
+    let what = match groups {
+        [Group { program, paths }] => match &paths[..] {
+            [path] => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                format!("“{}” with {}", crate::names::short(name), program.name)
+            }
+            _ => format!("{} files with {}", paths.len(), program.name),
+        },
+        _ => {
+            let count = groups.iter().map(|group| group.paths.len()).sum::<usize>();
+            format!("{count} files")
+        }
+    };
+    format!("Opening {what}…")
+}
+
+/// `path` without what is after its last name, and that name.
+fn above(path: &Path) -> Option<(PathBuf, Option<Id>)> {
+    let above = path.parent()?.to_path_buf();
+    Some((above, path.file_name().map(Arc::<OsStr>::from)))
+}
+
+/// Change `state` as `msg` has it. What is to be done for that outside is returned.
+pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
+    match msg {
+        Msg::Nothing => Vec::new(),
+        Msg::Start => vec![state.read()],
+        Msg::Go(path) => state.go(path, None),
+        Msg::Back => match state.back.pop() {
+            Some(visit) => {
+                state.forward.push(state.visit());
+                state.enter(visit)
+            }
+            None => Vec::new(),
+        },
+        Msg::Forward => match state.forward.pop() {
+            Some(visit) => {
+                state.back.push(state.visit());
+                state.enter(visit)
+            }
+            None => Vec::new(),
+        },
+        // With the folder one comes from selected.
+        Msg::Up => match above(&state.folder) {
+            Some((above, from)) => state.go(above, from),
+            None => Vec::new(),
+        },
+        Msg::Reload => {
+            // The picture stays until there is a new one.
+            state.drawn = None;
+            vec![state.read()]
+        }
+        Msg::Selected(id) => {
+            // It may be gone since it was clicked.
+            let is_there = state.shown().iter().any(|entry| entry.id == id);
+            state.select(is_there.then_some(id))
+        }
+        Msg::Deselect => match state.menu {
+            Some(_) => state.close_menu(),
+            None if state.question().is_some() => state.refuse(),
+            None => state.select(None),
+        },
+        Msg::Activated(id) => state.open(&id),
+        Msg::OpenSelected => match state.selected.clone() {
+            Some(id) => state.open(&id),
+            None => Vec::new(),
+        },
+        Msg::Scrolled(offset) => {
+            state.top = state.at_top(offset);
+            Vec::new()
+        }
+        Msg::Show(layout) => {
+            if state.layout != layout {
+                state.layout = layout;
+                state.reveal_again(state.top.clone().or_else(|| state.selected.clone()));
+                return vec![Effect::Focus];
+            }
+            Vec::new()
+        }
+        Msg::TogglePanel => {
+            state.wants_panel = !state.wants_panel;
+            state.draw()
+        }
+        Msg::Sort(by) => {
+            let mut effects = sort(state, state.sorting.clicked(by));
+            if !effects.is_empty() {
+                // Who has sorted them goes on with the items.
+                effects.push(Effect::FocusItems);
+            }
+            effects
+        }
+        Msg::Size(width, height) => {
+            (state.width, state.height) = (width, height);
+            state.draw()
+        }
+        Msg::PressedOn(id) => {
+            state.pressed_on = Some(id);
+            Vec::new()
+        }
+        Msg::MenuAsked(x, y) => {
+            let on = state.pressed_on.take();
+            let mut effects = state.close_menu();
+            // As in Explorer: the menu is of what is selected then.
+            effects.extend(state.select(on.clone()));
+            effects.extend(on.is_some().then_some(Effect::FocusItems));
+            if state.listed().is_some() {
+                state.menu = Some(Menu { on, key: None });
+                effects.push(Effect::OpenMenu(x, y));
+            }
+            effects
+        }
+        Msg::MenuOpened(key) => match &mut state.menu {
+            Some(menu) if menu.key.is_none() => {
+                menu.key = Some(key);
+                Vec::new()
+            }
+            // It was closed before it was there.
+            _ => vec![Effect::CloseMenu(key)],
+        },
+        Msg::MenuClosed(key) => {
+            if state
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.key == Some(key))
+            {
+                state.menu = None;
+            }
+            Vec::new()
+        }
+        Msg::MenuFailed => {
+            state.menu = None;
+            Vec::new()
+        }
+        Msg::CloseMenu => state.close_menu(),
+        Msg::Chosen(choice) => {
+            let mut effects = state.close_menu();
+            effects.extend(match choice {
+                Choice::Open(id) => state.open(&id),
+                Choice::SortBy(by) if by != state.sorting.by => sort(state, Sorting::by(by)),
+                _ => Vec::new(),
+            });
+            effects
+        }
+        Msg::Counted { number, count } => {
+            if number == state.number && state.is_reading {
+                (state.is_heard, state.is_late) = (true, false);
+                if state.listed().is_none() {
+                    state.reading = Reading::Counting(count);
+                }
+            }
+            Vec::new()
+        }
+        Msg::Late(number) => {
+            if number != state.number || !state.is_reading {
+                return Vec::new();
+            }
+            if !std::mem::take(&mut state.is_heard) {
+                state.does_not_answer();
+            }
+            // It may answer again, and then not.
+            vec![Effect::WaitFor(number)]
+        }
+        Msg::Stuck(number) => {
+            if number == state.number && state.is_reading {
+                state.does_not_answer();
+            }
+            Vec::new()
+        }
+        Msg::Listed { number, .. } if number != state.number => Vec::new(),
+        // Another thread has had all of it since.
+        Msg::Listed {
+            result: Ok(folder), ..
+        } if !folder.is_whole && !state.is_reading => Vec::new(),
+        Msg::Listed {
+            number: _,
+            result: Ok(folder),
+            now,
+        } => state.listed_now(folder, now),
+        Msg::Listed {
+            result: Err(Failure::Gone(above)),
+            ..
+        } => gone(state, above),
+        Msg::Listed {
+            result: Err(Failure::Refused(why)),
+            ..
+        } => {
+            state.selected = None;
+            state.picture = None;
+            (state.is_reading, state.is_late) = (false, false);
+            state.reading = Reading::Refused(why);
+            state.close_menu()
+        }
+        Msg::Sorted { number, folder } => {
+            if number == state.sorting_number && state.listed().is_some() {
+                state.reading = Reading::Done(folder);
+                // What was among those shown may not be any more.
+                if state.selected_entry().is_none() {
+                    state.selected = None;
+                    state.picture = None;
+                }
+                state.reveal_again(state.selected.clone());
+            }
+            Vec::new()
+        }
+        Msg::Pictured { path, picture } => {
+            let id = state.selected.clone();
+            if let Some(id) = id.filter(|id| state.folder.join(&**id) == path) {
+                state.picture = Some(Shown { id, picture });
+            }
+            Vec::new()
+        }
+        Msg::Planned { number, plan } => match state.opening {
+            Some(Opening::Looking(_)) if number == state.opening_number => state.planned(plan),
+            _ => Vec::new(),
+        },
+        // It would come as a surprise later on.
+        Msg::PlanLate(number) => {
+            if let Some(Opening::Looking(paths)) = &state.opening
+                && number == state.opening_number
+            {
+                state.trouble = paths.first().map(|path| no_answer(path));
+                state.leave_opening();
+            }
+            Vec::new()
+        }
+        Msg::Started { number, result } => {
+            if number == state.opening_number {
+                state.opening = None;
+            }
+            // Wherever the user has gone since.
+            if let Err(why) = result {
+                state.trouble = Some(why);
+                // It can be tried again, and nothing is on its way.
+                state.started.take_if(|(of, _)| *of == number);
+                state.just_started.take_if(|(of, _)| *of == number);
+            }
+            Vec::new()
+        }
+        Msg::CanStartAgain(number) => {
+            state.just_started.take_if(|(of, _)| *of == number);
+            Vec::new()
+        }
+        Msg::SaidStarted(number) => {
+            state.started.take_if(|(of, _)| *of == number);
+            Vec::new()
+        }
+        Msg::QuestionPressed | Msg::Agree if !state.can_agree => {
+            let is_asked = state.question().is_some();
+            is_asked
+                .then(|| state.wait_to_agree())
+                .into_iter()
+                .collect()
+        }
+        Msg::QuestionPressed => Vec::new(),
+        Msg::CanAgree(number) => {
+            state.can_agree |= number == state.wait_number && state.question().is_some();
+            Vec::new()
+        }
+        Msg::Agree => match state.opening.take() {
+            Some(Opening::Asking(groups, _)) => {
+                let mut effects = state.start(groups);
+                effects.push(Effect::Focus);
+                effects
+            }
+            other => {
+                state.opening = other;
+                Vec::new()
+            }
+        },
+        Msg::Refuse => state.refuse(),
+        Msg::Midnight(now) => {
+            state.now = now;
+            state.waits_for_midnight = false;
+            state.wait_for_midnight().into_iter().collect()
+        }
+        Msg::Look(look) => {
+            state.look = look;
+            Vec::new()
+        }
+    }
+}
+
+fn sort(state: &mut State, sorting: Sorting) -> Vec<Effect> {
+    state.sorting = sorting;
+    let Some(folder) = state.listed().map(Arc::clone) else {
+        // It is sorted once it is there.
+        return Vec::new();
+    };
+    vec![state.sorted(folder)]
+}
+
+/// The folder that is open is not there, or is a file: show the nearest one above it that is.
+fn gone(state: &mut State, above: PathBuf) -> Vec<Effect> {
+    let was = state.folder.clone();
+    // The way back does not lead there either.
+    state.back.retain(|visit| visit.folder != was);
+    state.forward.retain(|visit| visit.folder != was);
+    // Of a file, all but its own name is there.
+    let selected = was
+        .strip_prefix(&above)
+        .ok()
+        .and_then(|rest| rest.iter().next())
+        .map(Arc::<OsStr>::from);
+    let name = was.file_name().map(crate::names::shown);
+    if above == was {
+        (state.is_reading, state.is_late) = (false, false);
+        state.reading = Reading::Refused("This folder is not there.".to_owned());
+        return Vec::new();
+    }
+    let effects = state.enter(Visit {
+        folder: above,
+        selected,
+        top: None,
+    });
+    state.notice = name.map(|name| format!("“{name}” is no folder, or is no longer there."));
+    effects
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::listing::tests::entry;
+
+    pub(crate) const NOW: &str = "2026-12-30T14:32:00+01:00[Europe/Berlin]";
+
+    pub(crate) fn state(folder: &str) -> State {
+        let home = PathBuf::from("/home/me");
+        let places = crate::places::of_user(
+            &home,
+            &icedtea_desktop_entry::user_dirs::UserDirs::parse(
+                b"XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n\
+                  XDG_MUSIC_DIR=\"$HOME/Music\"\nXDG_PICTURES_DIR=\"$HOME/Pictures\"\n\
+                  XDG_VIDEOS_DIR=\"$HOME/Videos\"",
+                &home,
+            ),
+        );
+        State::new(
+            home,
+            places,
+            PathBuf::from(folder),
+            NOW.parse().expect("a time"),
+        )
+    }
+
+    /// Have the worker answer the last question of `effects` with `entries`.
+    pub(crate) fn answer(
+        state: &mut State,
+        effects: Vec<Effect>,
+        entries: Vec<Entry>,
+    ) -> Vec<Effect> {
+        let asked = effects.into_iter().rev().find_map(|effect| match effect {
+            Effect::List {
+                number, sorting, ..
+            } => Some((number, sorting)),
+            _ => None,
+        });
+        let (number, sorting) = asked.expect("a folder is asked for");
+        let msg = Msg::Listed {
+            number,
+            result: Ok(Arc::new(Folder::new(entries, sorting))),
+            now: state.now.clone(),
+        };
+        update(state, msg)
+    }
+
+    fn some() -> Vec<Entry> {
+        vec![
+            entry("sub", What::Folder, 0, 0),
+            entry("a.txt", What::File, 4_000, 0),
+            entry("b.png", What::File, 100, 0),
+        ]
+    }
+
+    fn opened(folder: &str) -> State {
+        let mut state = state(folder);
+        let read = state.read();
+        answer(&mut state, vec![read], some());
+        state
+    }
+
+    fn id(name: &str) -> Id {
+        Arc::from(OsStr::new(name))
+    }
+
+    /// Back and Forward lead to what was left, with what was selected there. Up selects where one
+    /// comes from.
+    // Mutation checks: keep what was forward after going elsewhere; leave out the selection.
+    #[test]
+    fn one_can_go_back_to_what_was_left() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Selected(id("sub")));
+        let effects = update(&mut m, Msg::Activated(id("sub")));
+        assert_eq!(m.folder, Path::new("/home/me/sub"));
+        assert!(effects.contains(&Effect::SetTitle("sub".into())));
+        answer(&mut m, effects, vec![]);
+        assert_eq!(m.status(), "0 items");
+        assert!(m.can_go_back() && !m.can_go_forward());
+
+        let effects = update(&mut m, Msg::Back);
+        answer(&mut m, effects, some());
+        assert_eq!(
+            (&*m.folder, m.selected.clone()),
+            (Path::new("/home/me"), Some(id("sub")))
+        );
+        assert_eq!(m.reveal.0, Some(id("sub")));
+        assert!(!m.can_go_back() && m.can_go_forward());
+
+        let effects = update(&mut m, Msg::Up);
+        answer(&mut m, effects, vec![entry("me", What::Folder, 0, 0)]);
+        assert_eq!(
+            (&*m.folder, m.selected.clone()),
+            (Path::new("/home"), Some(id("me")))
+        );
+        assert!(!m.can_go_forward());
+        update(&mut m, Msg::Up);
+        assert_eq!(m.folder, Path::new("/"));
+        assert!(update(&mut m, Msg::Up).is_empty());
+    }
+
+    #[test]
+    fn what_is_neither_folder_nor_file_does_not_open() {
+        let mut m = state("/home/me");
+        let read = m.read();
+        let what = [("pipe", What::Special), ("lost", What::Broken)];
+        let entries = what.map(|(name, what)| entry(name, what, 0, 0));
+        answer(&mut m, vec![read], entries.to_vec());
+        for (name, _) in what {
+            assert!(
+                m.listed()
+                    .is_some_and(|folder| folder.get(&id(name)).is_some())
+            );
+            assert!(update(&mut m, Msg::Activated(id(name))).is_empty());
+        }
+        assert!(update(&mut m, Msg::Activated(id("gone"))).is_empty());
+        assert_eq!(m.folder, Path::new("/home/me"));
+    }
+
+    // Mutation check: take an answer whatever its number.
+    #[test]
+    fn what_is_late_is_of_another_folder() {
+        let mut m = state("/home/me");
+        let slow = m.read();
+        let fast = update(&mut m, Msg::Go("/tmp".into()));
+        answer(&mut m, vec![slow], some());
+        assert!(m.listed().is_none());
+        answer(&mut m, fast, vec![]);
+        assert!(m.listed().is_some());
+        update(
+            &mut m,
+            Msg::Counted {
+                number: 1,
+                count: 5,
+            },
+        );
+        update(&mut m, Msg::Late(2));
+        assert_eq!(m.status(), "0 items");
+    }
+
+    #[test]
+    fn a_place_that_does_not_answer_says_so() {
+        let mut m = state("/home/me");
+        let asked = m.read();
+        update(&mut m, Msg::Late(1));
+        assert_eq!(m.reading, Reading::Waiting);
+        assert_eq!(m.status(), "This place does not answer.");
+        answer(&mut m, vec![asked], some());
+        assert_eq!(m.status(), "3 items");
+    }
+
+    /// Also if it stops in the middle, or when all of it was there before.
+    // Mutation checks: ask only while nothing is there; do not ask again after it has answered.
+    #[test]
+    fn one_that_stops_answering_says_so() {
+        let says = |m: &State| {
+            m.notice()
+                .is_some_and(|notice| notice.contains("not answer"))
+        };
+        let mut m = state("/home/me");
+        let _ = m.read();
+        let count = |count| Msg::Counted { number: 1, count };
+        update(&mut m, count(1024));
+        assert_eq!(update(&mut m, Msg::Late(1)), [Effect::WaitFor(1)]);
+        assert_eq!(m.reading, Reading::Counting(1024), "it is only slow");
+        update(&mut m, Msg::Late(1));
+        assert_eq!(m.reading, Reading::Waiting);
+        update(&mut m, count(2048));
+        assert_eq!(m.reading, Reading::Counting(2048));
+
+        // The names are there, and no more comes.
+        let told = |m: &mut State, number, is_whole| {
+            let mut folder = Folder::new(some(), m.sorting);
+            folder.is_whole = is_whole;
+            let (result, now) = (Ok(Arc::new(folder)), m.now.clone());
+            update(
+                m,
+                Msg::Listed {
+                    number,
+                    result,
+                    now,
+                },
+            );
+        };
+        told(&mut m, 1, false);
+        update(&mut m, Msg::Late(1));
+        assert!(!says(&m));
+        update(&mut m, Msg::Late(1));
+        assert!(says(&m) && m.listed().is_some());
+        told(&mut m, 1, true);
+        assert!(!says(&m));
+        told(&mut m, 1, false);
+        assert!(m.listed().is_some_and(|folder| folder.is_whole));
+        assert_eq!(update(&mut m, Msg::Late(1)), [], "that is over");
+
+        update(&mut m, Msg::Reload);
+        assert_eq!(update(&mut m, Msg::Late(2)), [Effect::WaitFor(2)]);
+        assert!(says(&m) && m.listed().is_some());
+        told(&mut m, 2, true);
+        assert!(!says(&m));
+    }
+
+    /// The selection is of a file and not of a place in the list.
+    // Mutation check: keep the number of the row.
+    #[test]
+    fn the_selection_stays_with_its_file() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Selected(id("a.txt")));
+        assert_eq!(m.status(), "3 items, 1 selected (4 KB)");
+        let effects = update(&mut m, Msg::Sort(By::Name));
+        let [
+            Effect::Sort {
+                number,
+                folder,
+                sorting,
+            },
+            Effect::FocusItems,
+        ] = &effects[..]
+        else {
+            panic!("{effects:?}");
+        };
+        let folder = Arc::new(folder.sorted(*sorting));
+        update(
+            &mut m,
+            Msg::Sorted {
+                number: *number,
+                folder,
+            },
+        );
+        assert_eq!(
+            (m.selected.clone(), m.selected_place()),
+            (Some(id("a.txt")), Some(2))
+        );
+
+        let effects = update(&mut m, Msg::Reload);
+        let mut more = some();
+        more.push(entry("z.txt", What::File, 1, 0));
+        answer(&mut m, effects, more);
+        assert_eq!(
+            (m.selected.clone(), m.selected_place()),
+            (Some(id("a.txt")), Some(3))
+        );
+        let effects = update(&mut m, Msg::Reload);
+        answer(&mut m, effects, vec![]);
+        assert_eq!(m.selected, None, "it is gone");
+    }
+
+    /// Dates come after the names, and may bring another order: what was left is in view then too.
+    /// Where it is in its place all along, the view stays as the user has it.
+    // Mutation checks: bring it into view with the names only; with all, wherever it is.
+    #[test]
+    fn what_was_left_is_in_view_once_all_is_there() {
+        let told = |m: &mut State, is_whole, entries| {
+            let mut folder = Folder::new(entries, m.sorting);
+            folder.is_whole = is_whole;
+            let (number, now) = (m.number, m.now.clone());
+            let result = Ok(Arc::new(folder));
+            update(
+                m,
+                Msg::Listed {
+                    number,
+                    result,
+                    now,
+                },
+            );
+            m.reveal.clone()
+        };
+        let mut more = some();
+        more.push(entry("another", What::Folder, 0, 0));
+        for (entries, moves) in [(some(), false), (more, true)] {
+            let mut m = opened("/home/me");
+            update(&mut m, Msg::Selected(id("a.txt")));
+            update(&mut m, Msg::Go("/tmp".into()));
+            update(&mut m, Msg::Back);
+            let names = told(&mut m, false, some());
+            let all = told(&mut m, true, entries.clone());
+            assert_eq!((&names.0, &all.0), (&Some(id("a.txt")), &Some(id("a.txt"))));
+            assert_eq!(names.1 < all.1, moves);
+            let again = told(&mut m, true, entries);
+            assert_eq!(all, again, "it stays where the user has it");
+        }
+    }
+
+    /// The order can be changed while there is more to come, and nothing is read again for that.
+    // Mutation checks: read again; take what comes in the order it was asked for in.
+    #[test]
+    fn another_order_does_not_read_again() {
+        let mut m = state("/home/me");
+        let read = m.read();
+        assert_eq!(update(&mut m, Msg::Sort(By::Size)), []);
+        let effects = answer(&mut m, vec![read], some());
+        let sort = |effects: &[Effect]| {
+            let mut all = effects.iter();
+            all.find_map(|effect| match effect {
+                Effect::Sort {
+                    number,
+                    folder,
+                    sorting,
+                } => Some((*number, Arc::new(folder.sorted(*sorting)))),
+                _ => None,
+            })
+        };
+        let (number, folder) = sort(&effects).expect("it is sorted");
+        assert_eq!(folder.sorting.by, By::Size);
+        // What comes meanwhile is not taken back.
+        let read = update(&mut m, Msg::Reload);
+        answer(&mut m, read, vec![entry("new", What::File, 1, 0)]);
+        update(&mut m, Msg::Sorted { number, folder });
+        assert_eq!(m.shown()[0].id, id("new"));
+    }
+
+    /// The order is that of the whole folder, also of what is not shown.
+    // Mutation check: sort only those that are shown.
+    #[test]
+    fn a_large_folder_is_counted_and_sorted_whole() {
+        let mut m = state("/home/me");
+        let read = m.read();
+        let many = (0..3214).map(|at| entry(&format!("f{at}"), What::File, at, 0));
+        answer(&mut m, vec![read], many.collect());
+        assert_eq!(m.shown().len(), MOST_SHOWN);
+        assert_eq!(
+            m.status().replace('\u{a0}', " "),
+            "Showing 200 of 3 214 items"
+        );
+        update(&mut m, Msg::Selected(id("f3")));
+        let effects = update(&mut m, Msg::Sort(By::Size));
+        let [
+            Effect::Sort {
+                number,
+                folder,
+                sorting,
+            },
+            Effect::FocusItems,
+        ] = &effects[..]
+        else {
+            panic!("{effects:?}");
+        };
+        let folder = Arc::new(folder.sorted(*sorting));
+        update(
+            &mut m,
+            Msg::Sorted {
+                number: *number,
+                folder,
+            },
+        );
+        assert_eq!(m.shown()[0].id, id("f3213"));
+        assert_eq!(m.selected, None, "it is not among those that are shown");
+    }
+
+    // Mutation check: say nothing of it.
+    #[test]
+    fn a_folder_that_is_not_read_to_its_end_says_so() {
+        let mut m = opened("/home/me");
+        assert_eq!(m.notice(), None);
+        let mut folder = Folder::new(some(), m.sorting);
+        folder.is_cut = true;
+        m.reading = Reading::Done(Arc::new(folder.sorted(Sorting::by(By::Size))));
+        assert!(
+            m.notice()
+                .is_some_and(|notice| notice.contains("more than"))
+        );
+    }
+
+    // Mutation checks: stay in the folder; leave the way back to it.
+    #[test]
+    fn a_folder_that_is_gone_leads_to_the_nearest_above() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Go("/home/me/a/b/c".into()));
+        let number = 2;
+        let result = Err(Failure::Gone("/home/me/a".into()));
+        let now = m.now.clone();
+        let effects = update(
+            &mut m,
+            Msg::Listed {
+                number,
+                result,
+                now,
+            },
+        );
+        assert_eq!(
+            (&*m.folder, m.selected.clone()),
+            (Path::new("/home/me/a"), Some(id("b")))
+        );
+        assert!(m.notice().is_some_and(|notice| notice.contains("“c”")));
+        assert!(matches!(effects.last(), Some(Effect::List { .. })));
+        // Not to itself for ever.
+        let mut m = state("/");
+        let _ = m.read();
+        let (result, now) = (Err(Failure::Gone("/".into())), m.now.clone());
+        assert!(
+            update(
+                &mut m,
+                Msg::Listed {
+                    number: 1,
+                    result,
+                    now
+                }
+            )
+            .is_empty()
+        );
+        assert!(matches!(m.reading, Reading::Refused(_)));
+    }
+
+    /// Of a file that says it is one, once, and while there is a panel for it.
+    // Mutation checks: ask for one of any file; ask while the panel is hidden.
+    #[test]
+    fn a_picture_is_drawn_when_it_is_to_be_seen() {
+        let mut m = opened("/home/me");
+        assert!(update(&mut m, Msg::Selected(id("a.txt"))).is_empty());
+        let path = PathBuf::from("/home/me/b.png");
+        let draws = vec![Effect::Draw(path.clone())];
+        update(&mut m, Msg::TogglePanel);
+        assert_eq!(update(&mut m, Msg::Selected(id("b.png"))), []);
+        assert_eq!(update(&mut m, Msg::Size(600, 600)), []);
+        assert_eq!(update(&mut m, Msg::TogglePanel), []);
+        assert_eq!(update(&mut m, Msg::Size(900, 600)), draws);
+        update(
+            &mut m,
+            Msg::Pictured {
+                path,
+                picture: None,
+            },
+        );
+        assert_eq!(update(&mut m, Msg::Size(901, 600)), []);
+        // One that comes too late is of another file.
+        update(&mut m, Msg::Selected(id("a.txt")));
+        let path = PathBuf::from("/home/me/b.png");
+        update(
+            &mut m,
+            Msg::Pictured {
+                path,
+                picture: None,
+            },
+        );
+        assert!(m.picture.is_none());
+        // A folder of that name, and a pipe.
+        let read = update(&mut m, Msg::Reload);
+        let odd = [("d.png", What::Folder), ("p.png", What::Special)];
+        let odd = odd.map(|(name, what)| entry(name, what, 0, 0));
+        answer(&mut m, read, odd.to_vec());
+        assert_eq!(update(&mut m, Msg::Selected(id("d.png"))), []);
+        assert_eq!(update(&mut m, Msg::Selected(id("p.png"))), []);
+    }
+
+    /// It is asked for once, whatever is told of the folder since. If the folder is read again so
+    /// is the picture, and the old one stays until then.
+    // Mutation checks: ask until it is there; take the old one away.
+    #[test]
+    fn a_picture_is_drawn_once_and_does_not_blink() {
+        let mut m = opened("/home/me");
+        let path = PathBuf::from("/home/me/b.png");
+        let draws = |effects: &[Effect]| {
+            let is_draw = |effect: &&Effect| matches!(effect, Effect::Draw(_));
+            effects.iter().filter(is_draw).count()
+        };
+        assert_eq!(draws(&update(&mut m, Msg::Selected(id("b.png")))), 1);
+        assert_eq!(draws(&update(&mut m, Msg::Size(1001, 600))), 0);
+        let pictured = |m: &mut State| {
+            let path = path.clone();
+            let picture = None;
+            update(m, Msg::Pictured { path, picture });
+        };
+        pictured(&mut m);
+        let read = update(&mut m, Msg::Reload);
+        assert!(m.picture.is_some(), "the old one");
+        let names = answer(&mut m, read, some());
+        assert_eq!(draws(&names), 1, "it may be another one");
+        assert!(m.picture.is_some());
+        let number = m.number;
+        let (result, now) = (Ok(Arc::new(Folder::new(some(), m.sorting))), m.now.clone());
+        let all = update(
+            &mut m,
+            Msg::Listed {
+                number,
+                result,
+                now,
+            },
+        );
+        assert_eq!(draws(&all), 0);
+        update(&mut m, Msg::Go("/tmp".into()));
+        let read = update(&mut m, Msg::Back);
+        assert!(m.picture.is_none());
+        assert_eq!(draws(&answer(&mut m, read, some())), 1);
+    }
+
+    /// The old folder in its new order, once another one is open and there.
+    // Mutation check: take the order that was asked for last, whatever has come since.
+    #[test]
+    fn an_order_that_comes_late_is_of_the_old_folder() {
+        let mut m = opened("/home/me");
+        let effects = update(&mut m, Msg::Sort(By::Size));
+        let [
+            Effect::Sort {
+                number,
+                folder,
+                sorting,
+            },
+            Effect::FocusItems,
+        ] = &effects[..]
+        else {
+            panic!("{effects:?}");
+        };
+        let (number, folder) = (*number, Arc::new(folder.sorted(*sorting)));
+        let read = update(&mut m, Msg::Go("/tmp".into()));
+        answer(&mut m, read, vec![entry("new", What::File, 1, 0)]);
+        update(&mut m, Msg::Sorted { number, folder });
+        assert_eq!(m.shown().len(), 1);
+        assert_eq!(m.shown()[0].id, id("new"));
+    }
+
+    /// A right click on a file is about that, and one beside them about the folder.
+    // Mutation checks: keep what was pressed on for the next menu; leave the old popup open.
+    #[test]
+    fn a_menu_is_of_what_was_clicked() {
+        let key = |raw| PopupKey::from_raw(raw);
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Selected(id("a.txt")));
+        update(&mut m, Msg::PressedOn(id("sub")));
+        assert_eq!(
+            update(&mut m, Msg::MenuAsked(5.0, 6.0)),
+            [Effect::FocusItems, Effect::OpenMenu(5.0, 6.0)]
+        );
+        assert_eq!(m.selected, Some(id("sub")));
+        assert_eq!(m.choices()[0], Choice::Open(id("sub")));
+        assert!(update(&mut m, Msg::MenuOpened(key(1))).is_empty());
+
+        let effects = update(&mut m, Msg::MenuAsked(7.0, 8.0));
+        assert_eq!(
+            effects,
+            [Effect::CloseMenu(key(1)), Effect::OpenMenu(7.0, 8.0)]
+        );
+        assert_eq!(
+            (m.selected.clone(), m.choices().len()),
+            (None, By::ALL.len())
+        );
+        update(&mut m, Msg::MenuClosed(key(1)));
+        assert!(m.menu.is_some(), "that was the other one");
+        update(&mut m, Msg::MenuOpened(key(2)));
+        let effects = update(&mut m, Msg::Chosen(Choice::SortBy(By::Size)));
+        assert_eq!(effects[0], Effect::CloseMenu(key(2)));
+        assert!(matches!(&effects[1], Effect::Sort { sorting, .. } if sorting.by == By::Size));
+        // It opens after it was closed.
+        assert_eq!(
+            update(&mut m, Msg::MenuOpened(key(3))),
+            [Effect::CloseMenu(key(3))]
+        );
+    }
+
+    // Mutation check: wake whether anything is of today or not.
+    #[test]
+    fn it_wakes_at_midnight_for_what_is_of_today() {
+        let mut m = opened("/home/me");
+        let today = m.now.timestamp().as_second();
+        let read = update(&mut m, Msg::Reload);
+        let effects = answer(&mut m, read, vec![entry("a", What::File, 1, today)]);
+        assert_eq!(effects, [Effect::WakeAtMidnight]);
+        let read = update(&mut m, Msg::Reload);
+        let effects = answer(&mut m, read, vec![entry("a", What::File, 1, today)]);
+        assert_eq!(effects, [], "it does already");
+        let in_days = |days: i32| {
+            let day: Zoned = NOW.parse().expect("a time");
+            day.checked_add(jiff::Span::new().days(days))
+                .expect("a time")
+        };
+        assert_eq!(
+            update(&mut m, Msg::Midnight(in_days(1))),
+            [Effect::WakeAtMidnight]
+        );
+        assert_eq!(update(&mut m, Msg::Midnight(in_days(2))), []);
+    }
+
+    /// Another layout begins with what was at the top of the view.
+    // Mutation check: go by the row of the other layout.
+    #[test]
+    fn the_top_of_the_view_stays() {
+        let mut m = state("/home/me");
+        let read = m.read();
+        let many = (0..100).map(|at| entry(&format!("f{at}"), What::File, 0, 0));
+        answer(&mut m, vec![read], many.collect());
+        update(&mut m, Msg::Show(Layout::Details));
+        update(&mut m, Msg::Scrolled(f64::from(crate::view::ROW_PX) * 20.4));
+        update(&mut m, Msg::Show(Layout::Icons));
+        assert_eq!(m.reveal.0, Some(id("f20")));
+        // Four beside each other.
+        update(&mut m, Msg::Size(180 + 230 + 28 + 4 * 118 + 3 * 6, 600));
+        update(&mut m, Msg::Scrolled(133.0));
+        update(&mut m, Msg::Show(Layout::Details));
+        assert_eq!(m.reveal.0, Some(id("f4")));
+    }
+
+    /// Who goes back is where they were as soon as the names are there. When all of it is, they are
+    /// brought there again only if it is elsewhere by then.
+    // Mutation checks: bring it into view each time; never the second time.
+    #[test]
+    fn one_who_scrolls_while_a_folder_is_read_stays_there() {
+        let mut m = opened("/home/me");
+        update(&mut m, Msg::Selected(id("b.png")));
+        let effects = update(&mut m, Msg::Go("/home".into()));
+        answer(&mut m, effects, vec![entry("me", What::Folder, 0, 0)]);
+        // All of it, and only the names, which are in the order of the names.
+        let list = |m: &mut State, entries: Vec<Entry>, is_whole: bool| {
+            let mut folder = Folder::new(entries, m.sorting);
+            folder.is_whole = is_whole;
+            let msg = Msg::Listed {
+                number: m.number,
+                result: Ok(Arc::new(folder)),
+                now: m.now.clone(),
+            };
+            update(m, msg);
+            m.reveal.clone()
+        };
+        update(&mut m, Msg::Back);
+        let names = list(&mut m, some(), false);
+        assert_eq!(names.0, Some(id("b.png")));
+        update(&mut m, Msg::Scrolled(500.0));
+        assert_eq!(list(&mut m, some(), true), names, "in the same place");
+
+        update(&mut m, Msg::Up);
+        let up = list(&mut m, vec![entry("me", What::Folder, 0, 0)], true);
+        assert_eq!(up.0, Some(id("me")));
+        update(&mut m, Msg::Back);
+        let names = list(&mut m, some(), false);
+        update(&mut m, Msg::Scrolled(500.0));
+        let mut more = some();
+        more.push(entry("a", What::Folder, 0, 0));
+        let whole = list(&mut m, more, true);
+        assert_eq!(whole, (Some(id("b.png")), names.1 + 1), "in another place");
+    }
+
+    fn plan_of(name: &str, question: Option<Question>) -> Plan {
+        let program = crate::programs::Program {
+            id: "view".into(),
+            name: "Viewer".into(),
+            is_editor: false,
+            is_runner: false,
+            takes: icedtea_desktop_entry::exec::Takes::Many,
+        };
+        let paths = vec![Path::new("/home/me").join(name)];
+        Plan::Start(vec![Group { program, paths }], question)
+    }
+
+    /// The number of the look at what is activated.
+    fn look(m: &mut State, name: &str) -> u64 {
+        match update(m, Msg::Activated(id(name))).first() {
+            Some(Effect::LookAt { number, .. }) => *number,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A file goes to its program once, however often it is clicked, and what comes of it after
+    /// the user has gone elsewhere is not heard.
+    // Mutation checks: look again at each click; leave the number out; keep it in another folder.
+    #[test]
+    fn a_file_is_opened_once() {
+        let mut m = opened("/home/me");
+        let paths = vec![PathBuf::from("/home/me/a.txt")];
+        let effects = update(&mut m, Msg::Activated(id("a.txt")));
+        let Some(Effect::LookAt { number, paths: of }) = effects.first().cloned() else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(of, paths);
+        assert!(effects.contains(&Effect::WaitForPlan(number)));
+        assert_eq!(update(&mut m, Msg::Activated(id("a.txt"))), []);
+        let plan = plan_of("a.txt", None);
+        let planned = |number| Msg::Planned {
+            number,
+            plan: plan.clone(),
+        };
+        assert_eq!(update(&mut m, planned(number + 1)), []);
+        let effects = update(&mut m, planned(number));
+        assert!(matches!(&effects[0], Effect::OpenWith { groups, .. } if groups[0].paths == paths));
+        assert_eq!(update(&mut m, Msg::Activated(id("a.txt"))), []);
+        let result = Ok(());
+        update(&mut m, Msg::Started { number, result });
+        assert_eq!(m.notice(), None);
+        update(&mut m, Msg::CanStartAgain(number));
+
+        let number = look(&mut m, "a.txt");
+        update(&mut m, Msg::Up);
+        assert_eq!(update(&mut m, planned(number)), []);
+        assert_eq!(update(&mut m, Msg::PlanLate(number)), []);
+        assert_eq!(m.notice(), None);
+    }
+
+    /// It is said that a program starts, as a slow one shows nothing itself. Who presses Return again
+    /// a moment later, when the compositor has started it, has it once; another file is another.
+    // Mutation checks: say nothing; say it for ever; open it again at once; never again; not after
+    // one that failed.
+    #[test]
+    fn what_starts_is_said_and_starts_once() {
+        let mut m = opened("/home/me");
+        let start = |m: &mut State, name: &str| {
+            let number = look(m, name);
+            let plan = plan_of(name, None);
+            let effects = update(m, Msg::Planned { number, plan });
+            assert!(effects.contains(&Effect::WaitToStartAgain(number)));
+            assert!(effects.contains(&Effect::WaitForProgram(number)));
+            number
+        };
+        let counted = m.status();
+        let first = start(&mut m, "a.txt");
+        assert_eq!(m.status(), "Opening “a.txt” with Viewer…");
+        let result = Ok(());
+        let number = first;
+        update(&mut m, Msg::Started { number, result });
+        assert_eq!(m.status(), "Opening “a.txt” with Viewer…");
+        assert_eq!(update(&mut m, Msg::Activated(id("a.txt"))), []);
+
+        let second = start(&mut m, "b.png");
+        for late in [Msg::CanStartAgain(first), Msg::SaidStarted(first)] {
+            update(&mut m, late);
+        }
+        assert_eq!(m.status(), "Opening “b.png” with Viewer…");
+        let result = Ok(());
+        let number = second;
+        update(&mut m, Msg::Started { number, result });
+        assert_eq!(update(&mut m, Msg::Activated(id("b.png"))), []);
+        update(&mut m, Msg::CanStartAgain(second));
+        update(&mut m, Msg::SaidStarted(second));
+        assert_eq!(m.status(), counted);
+
+        let number = start(&mut m, "b.png");
+        let result = Err("no".to_owned());
+        update(&mut m, Msg::Started { number, result });
+        assert_eq!(m.status(), counted);
+        look(&mut m, "b.png");
+    }
+
+    /// What could run is started if the user agrees, and at nothing else.
+    // Mutation checks: start it before; start it again at the second click; agree at once; have the
+    // first wait count after another click.
+    #[test]
+    fn a_question_is_answered_before_it_starts() {
+        let mut m = opened("/home/me");
+        let ask = |m: &mut State| {
+            let number = look(m, "a.txt");
+            let question = Question {
+                text: "?".into(),
+                action: "Open".into(),
+            };
+            let plan = plan_of("a.txt", Some(question));
+            let effects = update(m, Msg::Planned { number, plan });
+            let [Effect::FocusQuestion, Effect::WaitToAgree(wait)] = effects[..] else {
+                panic!("{effects:?}");
+            };
+            assert!(m.question().is_some() && !m.can_agree());
+            wait
+        };
+        ask(&mut m);
+        assert_eq!(update(&mut m, Msg::Deselect), [Effect::Focus]);
+        assert!(m.question().is_none());
+        assert_eq!(update(&mut m, Msg::Agree), []);
+        ask(&mut m);
+        assert_eq!(update(&mut m, Msg::Refuse), [Effect::Focus]);
+        // Clicks that were meant for what was there before do not count, and put it off.
+        let wait = ask(&mut m);
+        let again = |effects: Vec<Effect>| match effects[..] {
+            [Effect::WaitToAgree(wait)] => wait,
+            _ => panic!("{effects:?}"),
+        };
+        let second = again(update(&mut m, Msg::QuestionPressed));
+        let third = again(update(&mut m, Msg::Agree));
+        for early in [wait, second] {
+            assert_eq!(update(&mut m, Msg::CanAgree(early)), []);
+            assert!(!m.can_agree());
+        }
+        update(&mut m, Msg::CanAgree(third));
+        assert!(m.can_agree());
+        assert_eq!(update(&mut m, Msg::QuestionPressed), []);
+        let effects = update(&mut m, Msg::Agree);
+        assert!(matches!(
+            &*effects,
+            [Effect::OpenWith { .. }, .., Effect::Focus]
+        ));
+        assert_eq!(update(&mut m, Msg::Agree), []);
+    }
+
+    /// Why nothing opens is said, until nothing is selected or something else opens. What does not
+    /// answer is given up, so that no window comes up much later.
+    // Mutation checks: no longer say it once another is selected; keep on waiting; say nothing of a program that did not start.
+    #[test]
+    fn it_is_said_why_nothing_opens() {
+        let mut m = opened("/home/me");
+        let number = look(&mut m, "a.txt");
+        let plan = Plan::Not("no".into());
+        update(&mut m, Msg::Planned { number, plan });
+        assert_eq!(m.notice().as_deref(), Some("no"));
+        update(&mut m, Msg::Selected(id("b.png")));
+        assert!(m.notice().is_some(), "the items stay where they are");
+        update(&mut m, Msg::Deselect);
+        assert_eq!(m.notice(), None);
+
+        let number = look(&mut m, "a.txt");
+        update(&mut m, Msg::PlanLate(number));
+        assert!(m.notice().is_some_and(|notice| notice.contains("“a.txt”")));
+        let plan = plan_of("a.txt", None);
+        let late = Msg::Planned { number, plan };
+        assert_eq!(update(&mut m, late.clone()), []);
+
+        let number = look(&mut m, "a.txt");
+        assert_eq!(m.notice(), None);
+        let plan = plan_of("a.txt", None);
+        update(&mut m, Msg::Planned { number, plan });
+        let result = Err("not started".to_owned());
+        update(&mut m, Msg::Started { number, result });
+        assert_eq!(m.notice().as_deref(), Some("not started"));
+
+        // A link that nobody has followed may well be a folder.
+        let number = look(&mut m, "b.png");
+        let plan = Plan::Folder("/home/me/b.png".into());
+        let effects = update(&mut m, Msg::Planned { number, plan });
+        assert_eq!(m.folder, Path::new("/home/me/b.png"));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::List { .. }))
+        );
+    }
+}

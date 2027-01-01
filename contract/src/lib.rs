@@ -2,6 +2,7 @@ pub mod clipboard;
 pub mod event;
 pub mod expiry;
 pub mod notifications;
+pub mod opening;
 pub mod pixels;
 pub mod system;
 pub mod transfer;
@@ -41,6 +42,11 @@ pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
 /// Where the settings app has that, with `ShowPage(s)->(b)`: a [`SettingsPage::name`], or nothing
 /// for the page it is on.
 pub const SETTINGS_PATH: &str = "/org/icedtea/Settings";
+
+/// The same for the file manager.
+pub const FILES_APP_ID: &str = "org.icedtea.Files";
+/// Where the file manager has that, with `Open(as)->(b)`: absolute paths, or `file:///` addresses.
+pub const FILES_PATH: &str = "/org/icedtea/Files";
 
 /// A page of the settings app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +173,10 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// * `17` -- `TrayActivated(u)`: the user has clicked the icon of the program with this process
 ///   number. It counts from the shell alone, and gives a window of that one the keyboard, once and
 ///   soon, if it asks for it with a token that names no window.
+/// * `18` -- `OpenWith(sast)->(yu)`: have the program of this `.desktop` id open these addresses,
+///   at most [`OPEN_WITH_MOST`] of them, until this [`Expiry`]. Each is `file:///...` or of a
+///   scheme that GVfs has, with a path and without a password. The answer is an [`OpenOutcome`],
+///   and how many programs were started.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -174,7 +184,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 17;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 18;
 
 /// What the lock screen of a locked session is doing, as `LockScreen` tells it.
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides
@@ -206,6 +216,9 @@ pub use expiry::{Expiry, POWER_REQUEST_LASTS};
 pub use notifications::{
     CloseReason, DEFAULT_ACTION, Icon, MAX_NOTIFICATIONS, NOTIF_BUS_NAME, NOTIF_PATH, Notification,
     NotificationAction, NotificationKey, Urgency,
+};
+pub use opening::{
+    OPEN_WITH_LASTS, OPEN_WITH_MOST, OPEN_WITH_MOST_BYTES, OPEN_WITH_MOST_STARTS, OpenOutcome,
 };
 pub use pixels::Pixels;
 pub use types::*;

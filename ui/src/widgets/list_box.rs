@@ -35,10 +35,9 @@ use crate::view::controller::DndState;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
-    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_i64,
-    prop_u16, set_container,
+    Clicks, Kept, Universal, beside, focused_child, is_in_sight, local_rect, place_of,
+    pressed_inside, prop_bool, prop_u16, set_container, show_cursor, show_wanted,
 };
-use crate::window::focus::FocusCause;
 
 /// Put a row's own `Activatable` on it, as the class that says so.
 fn mark_activatable(row: &Node) {
@@ -47,11 +46,6 @@ fn mark_activatable(row: &Node) {
     } else {
         row.remove_class("activatable");
     }
-}
-
-/// The row that a [`PropName::Selected`] of `value` names.
-fn index_of(value: &Prop) -> usize {
-    usize::try_from(prop_i64(value, 0)).unwrap_or(0)
 }
 
 /// `GtkListBox`.
@@ -76,9 +70,12 @@ pub struct ListBoxC {
     /// does not also activate; `PointerCancel` clears it when a
     /// drag actually begins.
     pressed_row: Option<usize>,
-    /// The row [`PropName::Selected`] asks for, until that is there: the rows come after the
-    /// properties.
-    wanted: Option<usize>,
+    /// The row [`PropName::Selected`] asks for, or that there be none, until that is there: the
+    /// rows come after the properties.
+    wanted: Option<Option<usize>>,
+    kept: Kept,
+    /// To know a double click.
+    clicks: Clicks,
 }
 
 impl ListBoxC {
@@ -100,21 +97,19 @@ impl ListBoxC {
         })
     }
 
-    /// Select the row that is asked for, if there is such a one.
-    fn select_wanted(&mut self) {
-        if let Some(index) = self.wanted.take_if(|index| *index < self.rows.len()) {
-            self.selection.select(index);
-            self.cursor = Some(index);
-            self.apply_selection();
-        }
+    /// Have the keyboard at the row in this place, whichever is there by now.
+    pub(crate) fn go_to(&mut self, cursor: Option<usize>) {
+        self.cursor = cursor;
+        self.kept.forget();
+        self.kept.keep(cursor, &self.node.children());
     }
 
-    /// Have the row that is asked for look selected. It is so with the next event.
-    fn show_wanted(&self, rows: &[Node]) {
-        if let Some(wanted) = self.wanted {
-            for (index, row) in rows.iter().enumerate() {
-                row.set_state(PseudoStates::SELECTED, index == wanted);
-            }
+    /// Select the row that is asked for, if there is such a one.
+    fn select_wanted(&mut self) {
+        let (cursor, wanted) = (&mut self.cursor, &mut self.wanted);
+        let all = &self.rows;
+        if self.kept.choose(cursor, wanted, &mut self.selection, all) {
+            self.apply_selection();
         }
     }
 
@@ -166,7 +161,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             universal: Universal::new(node, Kind::ListBox),
             dnd: DndState::default(),
             pressed_row: None,
-            wanted: props.get(PropName::Selected).map(index_of),
+            clicks: Clicks::default(),
+            wanted: props.get(PropName::Selected).map(place_of),
+            kept: Kept::new(props.get(PropName::Selected).map(place_of)),
         }
     }
 
@@ -197,8 +194,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             }
             PropName::ActivateOnSingleClick => self.activate_single = prop_bool(value, true),
             PropName::Selected => {
-                self.wanted = Some(index_of(value));
-                self.show_wanted(&node.children());
+                self.wanted = Some(place_of(value));
+                self.kept.ask(place_of(value));
+                show_wanted(self.wanted, &node.children());
             }
             other => {
                 self.universal.apply(node, Kind::ListBox, other, value);
@@ -218,7 +216,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             mark_activatable(row);
         }
         let rows = self.node.children();
-        self.show_wanted(&rows[..view_count.min(rows.len())]);
+        show_wanted(self.wanted, &rows[..view_count.min(rows.len())]);
         view_count
     }
 
@@ -228,16 +226,32 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        use crate::window::keyboard::Mods;
-        use xkbcommon::xkb::keysyms;
-
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
         // Rows come and go without a word to this controller.
         self.rows = self.node.children();
         self.selection.retain_below(self.rows.len());
+        let is_other = self
+            .kept
+            .check(&mut self.cursor, &mut self.wanted, &self.rows);
+        if is_other {
+            // It was pressed on something else.
+            self.pressed_row = None;
+        }
         self.select_wanted();
+        let out = self.answer(ev, cx);
+        self.kept.keep(self.cursor, &self.rows);
+        out
+    }
+}
+
+impl ListBoxC {
+    /// What an event does, with the children and the cursor as they are now.
+    fn answer<Msg: Clone + 'static>(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        use crate::window::keyboard::Mods;
+        use xkbcommon::xkb::keysyms;
+
         let activatable = |row: Option<&Node>| {
             row.is_some_and(|row| crate::widgets::props_of(row).bool(PropName::Activatable, true))
         };
@@ -266,7 +280,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                     && self.row_at(cx.tree, *local) == Some(index)
                 {
                     cx.handled = true;
-                    if self.activate_single
+                    let is_double = self.clicks.is_double(index, cx.clock.now());
+                    if (self.activate_single || is_double)
                         && activatable(self.rows.get(index))
                         && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, index)
                     {
@@ -274,22 +289,54 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                     }
                 }
             }
+            Event::FocusIn { cause } => {
+                if let Some(came) = focused_child(&self.rows, cx.focus) {
+                    let cursor = &mut self.cursor;
+                    self.kept.focus_came(cursor, came, *cause, &self.selection);
+                }
+            }
             Event::Key(key) if key.pressed => {
                 let count = self.rows.len();
                 let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
-                // The keyboard is at the child that has the focus. On something
-                // inside it, Return and Space are for that.
+                let press = matches!(
+                    sym,
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                );
+                // On something inside a child, Return and Space are for that.
                 let focused = focused_child(&self.rows, cx.focus);
                 if let Some((index, own)) = focused {
-                    self.cursor = Some(index);
-                    let press = matches!(
-                        sym,
-                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
-                    );
                     if press && !own {
                         return out;
                     }
+                    if !own || self.cursor.is_none() {
+                        self.cursor = Some(index);
+                    }
+                }
+                if press
+                    && self.mode != SelectionMode::Multiple
+                    && !self
+                        .kept
+                        .opens(self.cursor, focused, &self.selection, self.wanted)
+                {
+                    return out;
+                }
+                // Or it is on the list itself, as an app puts it there.
+                let is_own = cx.focus.focus().is_some_and(|it| it.ptr_eq(cx.node));
+                // Scrolled away from since, it is not opened unseen: it comes into view first.
+                if press
+                    && (focused.is_some() || is_own)
+                    && let Some(child) = self.cursor.and_then(|at| self.rows.get(at))
+                    && !is_in_sight(cx.tree, child)
+                {
+                    show_cursor(cx, child);
+                    cx.handled = true;
+                    return out;
+                }
+                // One that is held down does it once.
+                if key.repeat && press {
+                    cx.handled = true;
+                    return out;
                 }
                 match sym {
                     // Under `Multiple`, arrow keys move the keyboard cursor
@@ -297,7 +344,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                     // there for Space/click/Ctrl+A, so a plain Down never
                     // grows a multi-selection on its own.
                     keysyms::KEY_Down => {
-                        self.cursor = beside(&self.rows, self.cursor, true);
+                        self.cursor = beside(
+                            &self.rows,
+                            self.kept.from(self.cursor, &self.rows, true),
+                            true,
+                        );
                         if self.mode != SelectionMode::Multiple
                             && let Some(cursor) = self.cursor
                         {
@@ -306,7 +357,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                         cx.handled = true;
                     }
                     keysyms::KEY_Up => {
-                        self.cursor = beside(&self.rows, self.cursor, false);
+                        self.cursor = beside(
+                            &self.rows,
+                            self.kept.from(self.cursor, &self.rows, false),
+                            false,
+                        );
                         if self.mode != SelectionMode::Multiple
                             && let Some(cursor) = self.cursor
                         {
@@ -355,16 +410,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                     }
                     _ => {}
                 }
-                if let Some((from, _)) = focused
-                    && let Some(at) = self.cursor.filter(|at| *at != from)
-                    && let Some(child) = self.rows.get(at).filter(|child| can_focus(child))
+                if (focused.is_some() || is_own)
+                    && cx.handled
+                    && let Some(child) = self.cursor.and_then(|at| self.rows.get(at))
                 {
-                    cx.focus.set_focus(Some(child), FocusCause::Keyboard);
+                    show_cursor(cx, child);
                 }
             }
             _ => {}
         }
         if changed {
+            if matches!(ev, Event::Key(_)) {
+                self.kept.pick();
+            }
             self.apply_selection();
             if let Some(index) = self.selection.first()
                 && let Some(msg) = cx.handlers.fire_index(EventKind::Selected, index)
@@ -578,5 +636,242 @@ mod tests {
             ListBoxC::selected_rows(c.as_ref()).len(),
             node.child_count()
         );
+    }
+
+    /// Return is for the row that the user has gone to, and for no other that is in its place
+    /// later. What the view selects counts for whatever is there.
+    // Mutation checks: keep the number alone; drop it with the selection; leave out `asked`.
+    #[test]
+    fn the_cursor_is_at_a_child_and_not_at_a_place() {
+        let node = Node::with_classes(Kind::ListBox.css_name(), Kind::ListBox.base_classes());
+        let fill = || {
+            while let Some(child) = node.child(0) {
+                child.detach();
+            }
+            for _ in 0..4 {
+                node.append_child(&Node::new("row"));
+            }
+        };
+        fill();
+        let mut hx = Headless::new();
+        let mut props = Props::default();
+        props.set(PropName::Selected, Prop::Int(2));
+        let mut c = build_controller::<usize>(Kind::ListBox, &node, &props, &mut hx.cx());
+        let mut press = |c: &mut Box<dyn crate::view::Controller<usize>>, name: &str| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                let tell = |plus| Handler::Index(std::rc::Rc::new(move |at| at + plus));
+                h.set(EventKind::Activate, tell(100));
+                h.set(EventKind::Selected, tell(0));
+            });
+            c.on_event(&Event::Key(Headless::key(name)), &mut cx)
+        };
+        assert_eq!(press(&mut c, "Return"), vec![102]);
+        // Others, for which the view says nothing new.
+        fill();
+        assert_eq!(press(&mut c, "Return"), vec![102]);
+        let say = |c: &mut Box<dyn crate::view::Controller<usize>>, at| {
+            let mut hx = Headless::new();
+            c.set_prop(&node, PropName::Selected, &Prop::Int(at), &mut hx.cx());
+        };
+        // Only the selection goes: nothing is opened that is not highlighted, and an arrow goes on.
+        say(&mut c, -1);
+        assert!(press(&mut c, "Return").is_empty());
+        assert_eq!(press(&mut c, "Down"), vec![3]);
+        assert_eq!(press(&mut c, "Return"), vec![103]);
+        // Others, with none selected.
+        say(&mut c, -1);
+        fill();
+        assert!(press(&mut c, "Return").is_empty());
+        assert!(press(&mut c, "space").is_empty());
+        assert_eq!(press(&mut c, "Down"), vec![0]);
+        assert_eq!(press(&mut c, "Return"), vec![100]);
+    }
+
+    /// A key that is held down opens once, and no window or default button hears of the rest of it.
+    /// With an arrow one goes on.
+    // Mutation checks: activate with each repeat; leave the repeats to who is around.
+    #[test]
+    fn a_held_key_activates_once() {
+        let (node, mut c) = list_box_with_rows::<usize>(3, SelectionMode::Single);
+        let mut hx = Headless::new();
+        let mut press = |name: &str, repeat| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                h.set(
+                    EventKind::Activate,
+                    Handler::Index(std::rc::Rc::new(|at| at)),
+                );
+            });
+            let mut key = Headless::key(name);
+            key.repeat = repeat;
+            let told = c.on_event(&Event::Key(key), &mut cx);
+            (told, cx.handled)
+        };
+        press("Down", false);
+        press("Down", true);
+        for name in ["Return", "KP_Enter", "space"] {
+            assert_eq!(press(name, false), (vec![1], true), "{name}");
+            assert_eq!(press(name, true), (vec![], true), "{name}");
+        }
+    }
+
+    /// Whatever has put the focus on the list itself, an arrow takes it to the item: that is what
+    /// scrolls to it. Also if the keyboard is there already.
+    // Mutation checks: have it go from an item only; only if the keyboard moves.
+    #[test]
+    fn the_focus_goes_along_from_the_list_itself() {
+        use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
+        let node = Node::with_classes(Kind::ListBox.css_name(), Kind::ListBox.base_classes());
+        let items: Vec<Node> = (0..4)
+            .map(|_| Node::with_classes("row", &[FOCUSABLE_CLASS]))
+            .collect();
+        for item in &items {
+            node.append_child(item);
+        }
+        let mut hx = Headless::new();
+        let mut props = Props::default();
+        props.set(PropName::Selected, Prop::Int(3));
+        let mut c = build_controller::<usize>(Kind::ListBox, &node, &props, &mut hx.cx());
+        for (key, at) in [("End", 3), ("Home", 0), ("Right", 1), ("End", 3)] {
+            if key == "Right" && Kind::ListBox == Kind::ListBox {
+                continue;
+            }
+            let mut cx = hx.event_cx(&node);
+            cx.focus.set_focus(Some(&node), FocusCause::Programmatic);
+            c.on_event(&Event::Key(Headless::key(key)), &mut cx);
+            let focus = cx.focus.focus().expect("the focus");
+            assert!(focus.ptr_eq(&items[at]), "{key}");
+        }
+    }
+
+    /// Return and the arrows go by what was highlighted last, by the user or by the app, wherever
+    /// the focus still is, and the focus goes there. With nothing highlighted Return is for nothing,
+    /// until the user goes to an item. The same item in another place is no news.
+    // Mutation checks: go by the focus; have what the app names wait; open the last one after the
+    // app has named none; let Tab not count; have a move of the items count.
+    #[test]
+    fn return_is_for_what_is_highlighted() {
+        use crate::window::focus::{FOCUSABLE_CLASS, FocusCause, FocusRing};
+        let node = Node::with_classes(Kind::ListBox.css_name(), Kind::ListBox.base_classes());
+        let items: Vec<Node> = (0..5)
+            .map(|_| Node::with_classes("row", &[FOCUSABLE_CLASS]))
+            .collect();
+        for item in &items {
+            node.append_child(item);
+        }
+        let mut hx = Headless::new();
+        let mut props = Props::default();
+        props.set(PropName::Selected, Prop::Int(0));
+        let mut c = build_controller::<usize>(Kind::ListBox, &node, &props, &mut hx.cx());
+        let mut ring = <FocusRing as Default>::default();
+        ring.set_focus(Some(&items[0]), FocusCause::Programmatic);
+        type List = Box<dyn crate::view::Controller<usize>>;
+        let mut send = |c: &mut List, ring: &mut FocusRing, event: Event| {
+            let mut cx = hx.event_cx_with_handlers(&node, |h| {
+                let tell = |plus| Handler::Index(std::rc::Rc::new(move |at| at + plus));
+                h.set(EventKind::Activate, tell(100));
+                h.set(EventKind::Selected, tell(0));
+            });
+            cx.focus
+                .set_focus(ring.focus().as_ref(), FocusCause::Programmatic);
+            let told = c.on_event(&event, &mut cx);
+            ring.set_focus(cx.focus.focus().as_ref(), FocusCause::Programmatic);
+            told
+        };
+        let key = |name: &str| Event::Key(Headless::key(name));
+        let say = |c: &mut List, at: i64| {
+            let mut hx = Headless::new();
+            c.set_prop(&node, PropName::Selected, &Prop::Int(at), &mut hx.cx());
+        };
+        let is_at = |ring: &FocusRing, at: usize| {
+            let focus = ring.focus().expect("the focus");
+            assert!(focus.ptr_eq(&items[at]), "not at {at}");
+        };
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [100]);
+        say(&mut c, 2);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [102]);
+        is_at(&ring, 2);
+        // Something else comes between.
+        say(&mut c, 0);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        assert_eq!(send(&mut c, &mut ring, key("Down")), [1]);
+        is_at(&ring, 1);
+
+        // The focus is put elsewhere, and not by the user.
+        say(&mut c, 1);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        ring.set_focus(Some(&items[3]), FocusCause::Programmatic);
+        let cause = FocusCause::Programmatic;
+        send(&mut c, &mut ring, Event::FocusIn { cause });
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [101]);
+        is_at(&ring, 1);
+
+        say(&mut c, -1);
+        for name in ["Return", "KP_Enter", "space"] {
+            assert_eq!(send(&mut c, &mut ring, key(name)), [0; 0], "{name}");
+        }
+        assert_eq!(send(&mut c, &mut ring, key("Down")), [2]);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [102]);
+
+        // The focus alone is no more than that, also after Tab.
+        say(&mut c, -1);
+        for cause in [FocusCause::Programmatic, FocusCause::Pointer] {
+            for (at, cause) in [(4, FocusCause::Keyboard), (3, cause)] {
+                ring.set_focus(Some(&items[at]), cause);
+                send(&mut c, &mut ring, Event::FocusIn { cause });
+            }
+            assert_eq!(send(&mut c, &mut ring, key("Return")), [0; 0], "{cause:?}");
+        }
+
+        // With Tab to another one than is selected, and others come and go: of 1 2 3 4 0, at 4.
+        say(&mut c, 2);
+        ring.set_focus(Some(&items[4]), FocusCause::Keyboard);
+        let cause = FocusCause::Keyboard;
+        send(&mut c, &mut ring, Event::FocusIn { cause });
+        items[0].detach();
+        node.append_child(&items[0]);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [3, 103]);
+        items[0].detach();
+        node.insert_child(0, &items[0]);
+
+        // With Tab to one that is not selected, which then moves to the front and back.
+        say(&mut c, 2);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        say(&mut c, -1);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        ring.set_focus(Some(&items[4]), FocusCause::Keyboard);
+        let cause = FocusCause::Keyboard;
+        send(&mut c, &mut ring, Event::FocusIn { cause });
+        items[4].detach();
+        node.insert_child(0, &items[4]);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [0, 100]);
+        items[4].detach();
+        node.append_child(&items[4]);
+
+        // It moves to the front, as when the order is another one.
+        say(&mut c, 4);
+        send(&mut c, &mut ring, Event::PointerLeave);
+        items[4].detach();
+        node.insert_child(0, &items[4]);
+        say(&mut c, 0);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [100]);
+        is_at(&ring, 4);
+        assert_eq!(send(&mut c, &mut ring, key("Down")), [1]);
+        is_at(&ring, 0);
+        // And is gone, with nothing in its stead.
+        items[0].detach();
+        ring.set_focus(Some(&node), FocusCause::Programmatic);
+        say(&mut c, -1);
+        assert_eq!(send(&mut c, &mut ring, key("Return")), [0; 0]);
+
+        // An arrow goes on from where it was: of 4 1 2 3, at 2.
+        for (name, to) in [("Down", 2), ("Up", 1)] {
+            say(&mut c, 2);
+            send(&mut c, &mut ring, Event::PointerLeave);
+            items[2].detach();
+            say(&mut c, -1);
+            assert_eq!(send(&mut c, &mut ring, key(name)), [to], "{name}");
+            node.insert_child(2, &items[2]);
+            send(&mut c, &mut ring, Event::PointerLeave);
+        }
     }
 }

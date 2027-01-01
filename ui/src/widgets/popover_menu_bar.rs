@@ -66,20 +66,17 @@ use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Align, BoxDirection, ChildLayout, Container, LayoutTree};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, ListItem, Prop, PropName, Props, View};
-use crate::widgets::popover_menu::PopoverMenuC;
+use crate::widgets::popover_menu::{PopoverMenuC, entry_of};
 use crate::widgets::{centred_child_layout, is_for_child, set_child_layout, set_container};
 use crate::widgets::{focus_on_press, local_rect};
 use crate::window::layer::BTN_LEFT;
 use crate::window::popup::PopupAnchorPoint;
 
 /// What `view` puts in a menu: the items of a `popover_menu`, or one item.
-fn labels<Msg>(view: &View<Msg>) -> Vec<Rc<str>> {
+fn entries<Msg>(view: &View<Msg>) -> Vec<ListItem> {
     match (view.kind, view.props.get(PropName::Menus)) {
-        (Kind::PopoverMenu, Some(Prop::Classes(labels))) => labels.to_vec(),
-        (Kind::PopoverMenuItem, _) => {
-            let label = view.props.str(PropName::Label);
-            label.map(Rc::from).into_iter().collect()
-        }
+        (Kind::PopoverMenu, Some(Prop::Items(items))) => items.to_vec(),
+        (Kind::PopoverMenuItem, _) => entry_of(view).into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -119,12 +116,12 @@ impl<Msg: Clone + 'static> PopoverMenuBarExt<Msg> for View<Msg> {
             Some(Prop::Items(items)) => items.to_vec(),
             _ => Vec::new(),
         };
-        items.extend(labels(&view).into_iter().map(|text| ListItem {
-            id: names.len() as u64,
-            text,
-            subtitle: None,
-            icon: None,
-        }));
+        let id = names.len() as u64;
+        items.extend(
+            entries(&view)
+                .into_iter()
+                .map(|item| ListItem { id, ..item }),
+        );
         names.push(Rc::from(name));
         self.prop(PropName::Menus, Prop::Classes(Rc::from(names)))
             .prop(PropName::Model, Prop::Items(Rc::from(items)))
@@ -193,8 +190,7 @@ impl PopoverMenuBarC {
             item.append_child(&popover_node);
             let mut props = Props::default();
             let own = self.model.iter().filter(|i| i.id == number as u64);
-            let labels: Vec<_> = own.map(|item| Rc::clone(&item.text)).collect();
-            props.set(PropName::Menus, Prop::Classes(Rc::from(labels)));
+            props.set(PropName::Menus, Prop::Items(own.cloned().collect()));
             // GTK's menus of a bar have none.
             props.set(PropName::ShowArrow, Prop::Bool(false));
             let mut menu = <PopoverMenuC as Controller<Msg>>::build(&popover_node, &props, cx);

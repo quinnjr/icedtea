@@ -705,14 +705,16 @@ impl<Msg: Clone + 'static> ListViewExt<Msg> for View<Msg> {
     }
 }
 
-/// `GtkFlowBox` over `children`, each wrapped in its own `flowboxchild`.
+/// `GtkFlowBox` over `children`, each wrapped in its own `flowboxchild`, which has its key.
 #[must_use]
 pub fn flow_box<Msg: Clone + 'static>(children: impl IntoIterator<Item = View<Msg>>) -> View<Msg> {
-    View::new(Kind::FlowBox).children(
-        children
-            .into_iter()
-            .map(|child| View::new(Kind::FlowBoxChild).child(child)),
-    )
+    View::new(Kind::FlowBox).children(children.into_iter().map(|mut child| {
+        // It is the wrapper that the others are beside, and that moves with them.
+        let key = child.key.take();
+        let mut wrapper = View::new(Kind::FlowBoxChild).child(child);
+        wrapper.key = key;
+        wrapper
+    }))
 }
 
 /// `GtkFlowBox`'s own property setters.
@@ -892,11 +894,18 @@ pub trait StackPagesExt<Msg>: Sized {
     /// GTK (it tracks its `GtkStack` live); both of this crate's
     /// controllers accept it as their initial checked/selected index.
     fn selected(self, index: usize) -> Self;
+    /// The same for a list or a flow of which nothing may be selected.
+    #[must_use]
+    fn selected_if_any(self, index: Option<usize>) -> Self;
 }
 
 impl<Msg: Clone + 'static> StackPagesExt<Msg> for View<Msg> {
     fn selected(self, index: usize) -> Self {
         self.prop(PropName::Selected, Prop::Int(index as i64))
+    }
+    fn selected_if_any(self, index: Option<usize>) -> Self {
+        let index = index.map_or(-1, |index| index as i64);
+        self.prop(PropName::Selected, Prop::Int(index))
     }
 }
 

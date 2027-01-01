@@ -109,6 +109,20 @@ fn wait<T>(until: Option<Instant>, work: impl Future<Output = T>) -> Option<T> {
     }
 }
 
+/// What comes of `work`, which may wait, on a thread of its own. For a method that is `async`: all
+/// calls to a connection are answered by one thread, and one that waits there holds up the others.
+///
+/// `None` if there is no thread for it, or if it panics.
+pub async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (done, result) = async_channel::bounded(1);
+    let thread = std::thread::Builder::new().name("icedtea-bus-aside".to_string());
+    let work = move || {
+        let _ = done.try_send(work());
+    };
+    thread.spawn(work).ok()?;
+    result.recv().await.ok()
+}
+
 /// Connect as `builder` says. The connection has a thread of its own, which goes with it.
 /// Nothing is left of one that nobody waits for any more.
 ///

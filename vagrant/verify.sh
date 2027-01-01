@@ -240,12 +240,15 @@ done
   fail "the registry daemon is not running: settings and pins are not kept"
 }
 
-# Settings is a program of its own: the session starts without it, and the
-# panel's button for it only fails once it is clicked.
-ssh_user 'command -v icedtea-settings >/dev/null \
-  && test -f /usr/local/share/applications/org.icedtea.Settings.desktop \
-  && test -f /usr/local/share/icons/hicolor/scalable/apps/org.icedtea.Settings.svg' \
-  || fail "icedtea-settings, its desktop file or its icon is not installed"
+# Settings and Files are programs of their own: the session starts without them,
+# and what starts one only fails once it is clicked.
+for name in Settings Files; do
+  program=icedtea-$(tr '[:upper:]' '[:lower:]' <<<"$name")
+  ssh_user "command -v $program >/dev/null \
+    && test -f /usr/local/share/applications/org.icedtea.$name.desktop \
+    && test -f /usr/local/share/icons/hicolor/scalable/apps/org.icedtea.$name.svg" \
+    || fail "$program, its desktop file or its icon is not installed"
+done
 
 # Notices about settings that are on no page of it say which `registry` command to run.
 ssh_user 'registry get-stored /org/icedtea/power/locker_command >/dev/null' \

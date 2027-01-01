@@ -301,7 +301,9 @@ fn purge_tables() {
 /// `MeasureOverlay`/`ClipOverlay` (`Prop::Bool`) -- all four cheap, and all
 /// four re-derive a child's placement from the child's own node rather than
 /// owning that child's `Instance`.
-const RECORDED_PROP_NAMES: [PropName; 22] = [
+const RECORDED_PROP_NAMES: [PropName; 23] = [
+    // The walk of the focus asks for it.
+    PropName::OneTabStop,
     PropName::Column,
     PropName::Row,
     PropName::ColumnSpan,
@@ -365,6 +367,15 @@ pub(crate) fn props_of(node: &Node) -> Props {
     NODE_PROPS
         .with(|m| m.borrow().get(node).cloned())
         .unwrap_or_default()
+}
+
+/// Whether `node` has [`PropName::OneTabStop`]. The walk of the focus asks each.
+pub(crate) fn is_one_tab_stop(node: &Node) -> bool {
+    NODE_PROPS.with(|m| {
+        let all = m.borrow();
+        all.get(node)
+            .is_some_and(|props| props.bool(PropName::OneTabStop, false))
+    })
 }
 
 /// The child layout last recorded for `node`, or `ChildLayout::default()`.
