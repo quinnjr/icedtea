@@ -548,6 +548,20 @@ impl IconTheme {
         self.coloured(look, palette)
     }
 
+    /// [`render`](Self::render), of the icon of this name and no other: `None` also if there is no
+    /// such icon, or it cannot be drawn. It is for who has something to show in its place.
+    pub fn render_own(
+        &mut self,
+        name: &str,
+        size: u32,
+        scale: u32,
+        symbolic: bool,
+        palette: &Palette,
+    ) -> Option<Rc<Image>> {
+        let look = self.look_named(name, size, scale, symbolic);
+        self.coloured(look, palette)
+    }
+
     /// Rasterise the file at `path` directly, bypassing theme lookup.
     ///
     /// `-gtk-recolor(url(...))` names a file, not an icon: there is no theme
