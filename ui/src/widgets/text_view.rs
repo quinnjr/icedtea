@@ -196,15 +196,25 @@ impl TextViewC {
 
     /// The `ImeSync` for a buffer or caret move while focused.
     fn ime_sync_cmd<Msg>(&self, tree: &LayoutTree, node: &Node) -> Cmd<Msg> {
-        let caret = self.layout.caret_rect(self.cursor);
         Cmd::ImeSync(Snapshot::new(
             &self.buffer,
             self.cursor,
             self.anchor,
             ContentHint::MULTILINE,
             ContentPurpose::Normal,
-            caret_surface_rect(tree, node, &caret, self.scroll),
+            self.place(tree, node),
         ))
+    }
+
+    /// Where the caret is on the surface. That the line is moved while something is composed is not
+    /// in it: it is with each letter, and what an input method writes before it has heard of it is
+    /// lost.
+    fn place(&self, tree: &LayoutTree, node: &Node) -> crate::text_input::CaretPlace {
+        let mut caret = self.layout.caret_rect(self.cursor);
+        if let Some(at) = tree.allocation(node) {
+            caret.x = caret.x.min(at.content_box.width);
+        }
+        caret_surface_rect(tree, node, &caret, (0.0, self.scroll.1))
     }
 
     /// Push the `ImeSync` for a buffer or caret move while focused.
@@ -454,8 +464,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         node: &Node,
     ) -> Option<crate::text_input::CaretPlace> {
         tree.allocation(node)?;
-        let caret = self.layout.caret_rect(self.cursor);
-        Some(caret_surface_rect(tree, node, &caret, self.scroll))
+        Some(self.place(tree, node))
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {

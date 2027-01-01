@@ -7784,6 +7784,25 @@ impl InputMethodClient {
             self.input_method
                 .set_preedit_string(p.to_string(), 0, p.len() as i32);
         }
+        self.write(commit, delete);
+        self.flush();
+    }
+
+    /// A word as a fast typist has it composed: each of its beginnings, and then all of it. It does
+    /// not look in between whether there is something to read, `between` which it waits.
+    pub fn send_word(&mut self, word: &str, between: Duration) {
+        for (at, letter) in word.char_indices() {
+            let so_far = &word[..at + letter.len_utf8()];
+            let end = so_far.len() as i32;
+            self.input_method
+                .set_preedit_string(so_far.to_string(), end, end);
+            self.write(None, None);
+            std::thread::sleep(between);
+        }
+        self.write(Some(word), None);
+    }
+
+    fn write(&mut self, commit: Option<&str>, delete: Option<(u32, u32)>) {
         if let Some(c) = commit {
             self.input_method.commit_string(c.to_string());
         }
@@ -7792,7 +7811,7 @@ impl InputMethodClient {
         }
         self.state.im_commit_serials.push(self.state.im_dones);
         self.input_method.commit(self.state.im_dones);
-        self.flush();
+        self.conn.flush().expect("flush input-method request");
     }
 
     fn flush(&mut self) {

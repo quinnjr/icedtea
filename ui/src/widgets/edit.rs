@@ -273,10 +273,15 @@ pub struct TextEditState {
     pub anchor: Option<usize>,
     /// Horizontal scroll of the text inside the entry, in px.
     pub scroll_offset: f32,
+    /// The same if nothing were composed. What is being composed makes the line go on with each
+    /// letter, and the input method is not to hear of that: what it writes before it has is lost.
+    resting_scroll: f32,
     /// How wide the part of the line is that was painted last.
     shown_width: f32,
     /// How wide the caret was then, if it was a block.
     block: Option<f32>,
+    /// The same when nothing was composed last.
+    resting_block: f32,
     /// How far into the content box the text begins: an entry's icon is there.
     pub inset: f32,
     /// The undo stack.
@@ -341,8 +346,10 @@ impl TextEditState {
             cursor: text.len(),
             anchor: None,
             scroll_offset: 0.0,
+            resting_scroll: 0.0,
             shown_width: f32::INFINITY,
             block: None,
+            resting_block: 0.0,
             inset: 0.0,
             undo: UndoStack::new(privacy != Privacy::Password),
             overwrite: false,
@@ -684,8 +691,7 @@ impl TextEditState {
         node: &Node,
     ) -> Cmd<Msg> {
         let (hint, purpose) = self.content(hint, purpose);
-        let block = self.block.unwrap_or(0.0);
-        let at = self.place(tree, node, self.scroll_for(self.shown_width, block, 0.0));
+        let at = self.place(tree, node);
         Cmd::ImeSync(if self.may_be_told() {
             Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
         } else {
@@ -693,10 +699,11 @@ impl TextEditState {
         })
     }
 
-    /// Where the caret is on the surface with the line moved to the left by `scroll`; of a text
+    /// Where the caret is on the surface, and stays while something is composed there; of a text
     /// that nobody is to know the length of, where it begins.
-    fn place(&self, tree: &LayoutTree, node: &Node, scroll: f32) -> CaretPlace {
+    fn place(&self, tree: &LayoutTree, node: &Node) -> CaretPlace {
         let (caret, scroll) = if self.may_be_told() {
+            let scroll = self.scroll_for(self.shown_width, self.resting_block, 0.0);
             (self.caret(), scroll)
         } else {
             (self.layout.caret_rect(0), 0.0)
@@ -712,7 +719,7 @@ impl TextEditState {
     #[must_use]
     pub fn shown_place(&self, tree: &LayoutTree, node: &Node) -> Option<CaretPlace> {
         tree.allocation(node)?;
-        Some(self.place(tree, node, self.scroll_offset))
+        Some(self.place(tree, node))
     }
 
     /// Push the `ImeSync` for a buffer or caret move while focused. For a text that was shown and is
@@ -894,7 +901,7 @@ impl TextEditState {
         let end = caret + composed;
         let longest = (self.layout.size().0.max(end) - width).max(0.0);
         let least = least_scroll(caret, composed, shift, width);
-        self.scroll_offset
+        self.resting_scroll
             .clamp(least, caret.max(least))
             .min(longest)
     }
@@ -914,11 +921,18 @@ impl TextEditState {
         self.caret_shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
         self.block = self.block_width(style, cx);
         let caret_width = self.block.unwrap_or(0.0);
-        self.scroll_offset = self.scroll_for(
-            content.width,
-            composed_width.max(caret_width),
-            self.caret_shift.unwrap_or(0.0),
-        );
+        if composed.is_none() {
+            self.resting_block = caret_width;
+        }
+        self.resting_scroll = self.scroll_for(content.width, self.resting_block, 0.0);
+        self.scroll_offset = match composed {
+            None => self.resting_scroll,
+            Some(_) => self.scroll_for(
+                content.width,
+                composed_width,
+                self.caret_shift.unwrap_or(0.0),
+            ),
+        };
         self.shown_width = content.width;
         let end = self.layout.size().0.max(self.caret().x + caret_width);
         let is_whole = end <= content.width && composed.is_none();

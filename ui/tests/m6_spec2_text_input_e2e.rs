@@ -913,3 +913,100 @@ fn a_session_begins_with_the_text_and_the_caret() {
     im.send_commit(None, Some("z"), None);
     assert!(is_written(0, 'z'), "what was written at once is lost");
 }
+
+/// Words that are composed as fast as it goes, in an entry and in a text view with more text than
+/// there is room for on a line, at its end and in the middle. Each is there, and each is one message to the input
+/// method: as the line goes on with what is being composed it hears nothing, as what it writes
+/// before it has read that is lost.
+// Mutation checks: say where the caret is with the line as it is moved for what is being composed,
+// of either.
+#[test]
+fn composing_in_a_full_field_loses_nothing() {
+    use icedtea_ui::layout::Align;
+    use icedtea_ui::text::WrapMode;
+    use icedtea_ui::view::builders::{ScrolledWindowExt as _, box_, scrolled_window};
+    use icedtea_ui::widgets::text_view::{TextViewExt as _, text_view};
+    use icedtea_ui::widgets::types::{Orientation, Policy};
+    const LEFT: u32 = 105;
+    const WORDS: usize = 12;
+    let compositor = Compositor::spawn();
+    let text = Arc::new(Mutex::new(String::new()));
+    // A window for each, which has the keyboard as it comes.
+    let show = |index: usize| {
+        let socket_path = compositor.socket_path().to_path_buf();
+        let seen = text.clone();
+        seen.lock().expect("text").clear();
+        std::thread::spawn(move || {
+            let window = open_window(&socket_path, "ime-full");
+            let update = move |text: &mut String, new: String| {
+                text.clone_from(&new);
+                *seen.lock().expect("text") = new;
+                Cmd::None
+            };
+            let view = move |text: &String| {
+                let field = match index {
+                    0 => entry(text),
+                    _ => text_view(text).wrap_mode(WrapMode::Word),
+                };
+                let field = field.id("field").on_change(str::to_owned);
+                // The compositor makes the window as wide as it likes.
+                let field = scrolled_window(field).hscrollbar_policy(Policy::Never);
+                let field = field.width_request(120).halign(Align::Start);
+                box_(Orientation::Vertical, [field])
+            };
+            let _ = App::new(String::new(), update, view)
+                .with_autofocus_id("field")
+                .run(window);
+        });
+    };
+    let mut im = InputMethodClient::spawn(&compositor.socket);
+    im.create_popup();
+    let mut vk = VirtualKeyboardClient::spawn(&compositor.socket);
+    let settle = |im: &mut InputMethodClient| {
+        std::thread::sleep(Duration::from_millis(400));
+        im.pump();
+    };
+    for index in 0..2 {
+        show(index);
+        let sessions = index as u32 + 1;
+        assert!(im.wait_until(|im| im.activates() == sessions), "no session");
+        settle(&mut im);
+        let mut expected = String::new();
+        let mut at = 0;
+        for is_within in [false, true] {
+            if is_within {
+                for _ in 0..3 {
+                    vk.key_press(LEFT);
+                }
+                at -= 3;
+                settle(&mut im);
+            }
+            let dones = im.dones();
+            for word in 0..WORDS {
+                // Of several lengths, so that some are too long for the line that they begin on.
+                let letter = char::from(b'a' + word as u8);
+                let word = format!("中国{}{letter}rd ", "m".repeat(word % 4));
+                im.send_word(&word, Duration::from_millis(20));
+                expected.insert_str(at, &word);
+                at += word.len();
+                let is_there = || *text.lock().expect("text") == expected;
+                assert!(
+                    poll_until(Instant::now() + Duration::from_secs(5), is_there),
+                    "{index} {is_within}: {word:?} is lost: {:?}",
+                    text.lock().expect("text")
+                );
+                // It has read what came of this word before the next one.
+                let told = |im: &InputMethodClient| {
+                    im.surroundings().last().is_some_and(|it| it.0 == expected)
+                };
+                assert!(im.wait_until(told), "it is not told of {word:?}");
+            }
+            settle(&mut im);
+            assert_eq!(
+                im.dones() - dones,
+                WORDS as u32,
+                "{index} {is_within}: not one message for each word"
+            );
+        }
+    }
+}
