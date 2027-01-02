@@ -47,7 +47,8 @@ pub(crate) struct Composing {
     pub layout: TextLayout,
     room: Room,
     word: Word,
-    is_secret: bool,
+    /// Whether it is to be wiped.
+    pub is_secret: bool,
 }
 
 impl Composing {
@@ -86,25 +87,46 @@ impl Composing {
         }
     }
 
+    /// Where the word is seen, if it is on one line: from where on, how wide it is, and how far into
+    /// it the caret is, which one from right to left has at its right to begin with.
+    fn seen(&self) -> Option<(f32, f32, Option<f32>)> {
+        let at = &self.word.at;
+        if at.is_empty() || self.layout.line_of(at.start) != self.layout.line_of(at.end) {
+            return None;
+        }
+        let rects = self.layout.shown_rects(at.clone());
+        let from = rects.first()?.x;
+        let wide = rects.last()?.right() - from;
+        let x = |letter| Some(self.layout.shown_rects(letter).first()?.x);
+        let is_turned = x(at.start..at.start + 1)? > x(at.end - 1..at.end)?;
+        let begins = self.layout.caret_rect(at.start).x;
+        let shift = self.word.caret.map(|caret| {
+            let shift = self.layout.caret_rect(caret).x - begins;
+            if is_turned { wide - shift } else { shift }
+        });
+        Some((from, wide, shift))
+    }
+
     /// Where the caret is on its line, if there is to be one.
     pub fn caret(&self) -> Option<crate::layout::Rect> {
-        self.word.caret.map(|at| self.layout.caret_rect(at))
+        let mut caret = self.layout.caret_rect(self.word.caret?);
+        if let Some((from, _, Some(shift))) = self.seen() {
+            caret.x = from + shift;
+        }
+        Some(caret)
     }
 
     /// How far to move the line to the left for the word to be in the `width` that is shown, or if
     /// that is too wide what is before the caret, from where it `rests`.
     pub fn scroll_for(&self, rests: f32, width: f32) -> f32 {
-        let (start, end) = (self.word.at.start, self.word.at.end);
-        let (mut from, mut wide) = (self.layout.caret_rect(start).x, 0.0);
-        let caret = self.caret().map(|caret| caret.x);
-        let mut shift = 0.0;
-        if self.layout.line_of(start) == self.layout.line_of(end) {
-            wide = self.layout.caret_rect(end).x - from;
-            shift = caret.map_or(0.0, |caret| caret - from);
-        } else {
-            from = caret.unwrap_or(from);
-        }
-        scroll_for(rests, self.layout.size().0, (from, wide, shift), width)
+        let place = match self.seen() {
+            Some((from, wide, shift)) => (from, wide, shift.unwrap_or(0.0)),
+            None => {
+                let start = || self.layout.caret_rect(self.word.at.start);
+                (self.caret().unwrap_or_else(start).x, 0.0, 0.0)
+            }
+        };
+        scroll_for(rests, self.layout.size().0, place, width)
     }
 
     /// Paint it from `at` on, with a line below the word.
@@ -173,7 +195,7 @@ mod tests {
     /// Nothing but letters. No part of `m` is a line as wide as it is.
     const SHEET: &str = "* { min-height: 0; padding: 0; border: none; outline: none; \
         box-shadow: none; background: #fff; color: #000; font-size: 20px; } \
-        .below { background: #f00; }";
+        .below { background: #f00; } .bare { background: none; }";
 
     type Field = fn(&str) -> View<String>;
     const ENTRY: Field = |text| w::entry(text).on_change(str::to_owned);
@@ -189,6 +211,8 @@ mod tests {
         Shift(u32),
         /// Composed, with no caret.
         Compose(&'static str),
+        /// With the caret at an offset.
+        ComposeAt(&'static str, i32),
         Click(f64, f64),
     }
     const LEFT: Do = Do::Key(keysyms::KEY_Left);
@@ -233,6 +257,11 @@ mod tests {
                     text: text.into(),
                     cursor_begin: -1,
                     cursor_end: -1,
+                }],
+                Do::ComposeAt(text, at) => vec![InputEvent::ImePreedit {
+                    text: text.into(),
+                    cursor_begin: at,
+                    cursor_end: at,
                 }],
                 Do::Click(x, y) => {
                     let to = InputEvent::PointerMotion { x, y, time_ms: 0 };
@@ -297,10 +326,11 @@ mod tests {
     /// and what comes after it is behind it, on the next line if need be. Below it there is a line,
     /// and nowhere else.
     // Mutation checks: paint the text as it is, too; leave out the line below it, or have it below
-    // all of the text; break no line for the word; make no more room for it.
+    // all of the text; break no line for the word; make no more room for it, in a
+    // text view or a label.
     #[test]
     fn a_word_stands_in_the_text_while_it_is_composed() {
-        let all: [(&str, Field, &'static str, &'static str); 8] = [
+        let all: [(&str, Field, &'static str, &'static str); 9] = [
             ("entry", ENTRY, "ab cd", "ab mmcd"),
             ("search", SEARCH, "ab cd", "ab mmcd"),
             ("password", PASSWORD, "ab cd", "ab mmcd"),
@@ -314,6 +344,16 @@ mod tests {
                 "ab mmcd",
             ),
             ("label", LABEL, "ab cd", "ab mmcd"),
+            (
+                "label with something beside it",
+                |text| {
+                    let beside = w::box_(Orientation::Vertical, []).class("below");
+                    let all = [LABEL(text), beside.width_request(10)];
+                    w::box_(Orientation::Horizontal, all)
+                },
+                "ab cd",
+                "ab mmcd",
+            ),
             ("view", VIEW, "one\nab cd\nlast", "one\nab mmcd\nlast"),
             (
                 "wrapped",
@@ -325,8 +365,9 @@ mod tests {
         ];
         for scale in [1.0, 1.25, 1.75] {
             for (kind, field, text, written) in all {
+                let is_label = kind.starts_with("label");
                 let begins: &[Do] = match kind {
-                    "label" => &[TAB, Do::Key(keysyms::KEY_Return), END, LEFT, LEFT],
+                    _ if is_label => &[TAB, Do::Key(keysyms::KEY_Return), END, LEFT, LEFT],
                     "view" | "wrapped" => &[TAB, END, LEFT, LEFT, LEFT, LEFT, LEFT, LEFT, LEFT],
                     _ => &[TAB, END, LEFT, LEFT],
                 };
@@ -334,7 +375,7 @@ mod tests {
                 let (told, composed) = play(field, text, scale, &steps);
                 assert_eq!(told, [""; 0], "{kind}: the text is another");
                 // A label shows that it has the focus, and has no caret with it.
-                let begins_as: &[Do] = if kind == "label" { &[TAB] } else { &[] };
+                let begins_as: &[Do] = if is_label { &[TAB] } else { &[] };
                 let (_, expected) = play(field, written, scale, begins_as);
                 let at = begins.len() + 1;
                 let differs = composed.differs(at, &expected, begins_as.len());
@@ -459,6 +500,59 @@ mod tests {
             let (told, _) = play(field, long, 1.0, &steps);
             let typed = told[0].find('x').expect("typed");
             assert!((24..=26).contains(&typed), "{kind}: {typed}");
+        }
+    }
+
+    /// A word from right to left is seen where its letters are, and has the caret at its left once
+    /// it is written: also in a field that is full, and if it is too wide for that.
+    // Mutation checks: go by the order of the letters for where it is, or for where the caret is.
+    #[test]
+    fn a_word_from_right_to_left_is_seen_with_its_caret() {
+        const LONG: &str = "\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\
+            \u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\
+            \u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}\u{5d0}";
+        const WORD: &str = "\u{5d0}\u{5d0}";
+        // The caret at the end of a field is beside what there is room for.
+        fn beside(field: View<String>) -> View<String> {
+            let beside = w::box_(Orientation::Vertical, [])
+                .width_request(10)
+                .class("bare");
+            w::box_(Orientation::Horizontal, [field.hexpand(true), beside])
+        }
+        let fields: [Field; 2] = [|text| beside(ENTRY(text)), |text| beside(VIEW(text))];
+        for (kind, field) in fields.into_iter().enumerate() {
+            // Where the caret is, which is all that is another with one than without.
+            let caret = |seen: &Picture, at: usize| {
+                let across = seen.differs(at, seen, at - 1).into_iter().map(|it| it.0);
+                (across.clone().min(), across.max())
+            };
+            let all = [TAB, END, Do::Compose(WORD), Do::ComposeAt(WORD, 4)];
+            let (_, seen) = play(field, LONG, 1.0, &all);
+            let is_ink = |x: u32, y| seen.frames.pixel(3, x, y).is_some_and(|it| it.0 < 100);
+            let begins = (0..SIZE.1).find_map(|y| {
+                let mut starts = 0..SIZE.0 - 18;
+                starts.find(|&x| (x..x + 18).all(|x| is_ink(x, y)))
+            });
+            assert!(begins.is_some_and(|x| x < 3), "{kind}: {begins:?}");
+            let (left, right) = caret(&seen, 4);
+            assert!(
+                left.is_some() && right < Some(3),
+                "{kind}: {left:?} {right:?}"
+            );
+
+            let long = LONG.len() as i32;
+            for (at, place) in [(long, 0..3), (0, 187..192)] {
+                let all = [TAB, Do::ComposeAt(LONG, at)];
+                let (_, seen) = play(field, "", 1.0, &all);
+                let is_column = |x: &u32| {
+                    let ink = (0..SIZE.1)
+                        .filter(|y| seen.frames.pixel(2, *x, *y).is_some_and(|it| it.0 < 100));
+                    ink.count() > 18
+                };
+                let column = (0..SIZE.0).find(is_column);
+                let is_there = column.is_some_and(|x| place.contains(&x));
+                assert!(is_there, "{kind} with the caret at {at}: {column:?}");
+            }
         }
     }
 }

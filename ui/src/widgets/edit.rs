@@ -380,6 +380,9 @@ impl TextEditState {
         if self.visibility != on {
             self.visibility = on;
             self.undo.wipe();
+            if let Some(composing) = self.composing.as_mut().filter(|_| !on) {
+                composing.is_secret = true;
+            }
         }
     }
 
@@ -930,12 +933,12 @@ impl TextEditState {
     }
 
     /// The line with what is being composed in it, as it was painted last.
-    fn composing(&self) -> Option<&Composing> {
+    pub(crate) fn composing(&self) -> Option<&Composing> {
         self.composing.as_ref().filter(|_| self.preedit.is_some())
     }
 
     /// Lay out the line with what is being composed in it, unless it is.
-    fn compose(&mut self, fonts: &mut FontDatabase) {
+    pub(crate) fn compose(&mut self, fonts: &mut FontDatabase) {
         let last = self.composing.take();
         let (Some(preedit), Some(word)) = (&self.preedit, self.preedit_display()) else {
             return;
@@ -1450,6 +1453,22 @@ mod tests {
         let parent = Node::new("entry");
         let state = TextEditState::build(&parent, text, Privacy::Shown, &mut hx.cx());
         (hx, state)
+    }
+
+    /// What was composed for all to see is wiped as what a hidden text has.
+    // Mutation check: leave it as it is.
+    #[test]
+    fn what_is_composed_is_secret_once_the_text_is_hidden() {
+        let (mut hx, mut edit) = edit_with("ab");
+        edit.preedit = Some(Preedit {
+            text: "cd".into(),
+            cursor_begin: 2,
+            cursor_end: 2,
+        });
+        edit.compose(hx.cx().fonts);
+        assert!(edit.composing().is_some_and(|it| !it.is_secret));
+        edit.set_visibility(false);
+        assert!(edit.composing().is_some_and(|it| it.is_secret));
     }
 
     /// What is composed goes to where the selection begins, which is where an input method shows what

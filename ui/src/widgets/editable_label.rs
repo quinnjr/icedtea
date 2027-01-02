@@ -254,7 +254,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         // back to a zero-content-box default (`EntryC`'s controller hit the
         // same gap; its own `CARET_WIDTH_PX` floor is reused here).
         self.edit.reshape(cx);
+        self.edit.compose(cx.fonts);
         let (w, h) = self.edit.layout.size();
+        // As wide as it is with what is composed: nothing of it is cut off.
+        let w = self.edit.composing().map_or(w, |it| it.layout.size().0);
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
