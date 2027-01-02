@@ -744,10 +744,12 @@ impl State {
     fn toggle_hidden(&mut self) {
         self.order.has_hidden = !self.order.has_hidden;
         let words = self.unseen.as_ref().map(is_hidden_words);
-        if words.is_some() && self.trouble == words {
+        let is_said = words.is_some() && self.trouble == words;
+        if is_said {
             self.trouble = None;
         }
-        if !self.order.has_hidden {
+        // Who is no longer told of it does not expect it, either.
+        if !is_said || !self.order.has_hidden {
             self.unseen = None;
         }
     }
@@ -973,7 +975,7 @@ impl State {
     fn select(&mut self, id: Option<Id>) -> Vec<Effect> {
         // Not with another item: all would move up between the two clicks that open it.
         if id.is_none() {
-            self.trouble = None;
+            (self.trouble, self.unseen) = (None, None);
         }
         if self.selected == id {
             return Vec::new();
@@ -1053,7 +1055,6 @@ impl State {
         }
         self.reading = Reading::Done(folder);
         self.now = now;
-        self.see_unseen();
         if is_gone {
             self.selected = None;
             self.picture = None;
@@ -1070,6 +1071,8 @@ impl State {
             self.reveal_again(self.returns_to.clone());
             self.returned_at = place;
         }
+        // It is what is gone to, also when the folder is shown for the first time.
+        self.see_unseen();
         if is_whole {
             self.returns_to = None;
         }
@@ -3350,6 +3353,31 @@ pub(crate) mod tests {
         assert_eq!(m.reveal.0, Some(id("b.png")));
         assert!(m.selected_entry().is_some());
 
+        // Once the notice of a hidden one is gone, so is what it was about.
+        let effects = update(&mut m, Msg::ToggleHidden);
+        arrange(&mut m, effects);
+        // By Escape, or as another way is typed, also if that is left again.
+        for ends in [&[Msg::Deselect][..], &[Msg::AskPath, Msg::LeavePath]] {
+            typed(&mut m, "/srv", ".a");
+            assert!(says(&m));
+            for msg in ends {
+                update(&mut m, msg.clone());
+            }
+            assert_eq!(m.notice(), None);
+            let effects = update(&mut m, Msg::ToggleHidden);
+            arrange(&mut m, effects);
+            assert_eq!(m.selected, None, "{ends:?}");
+            assert_ne!(m.reveal.0, Some(id(".a")), "{ends:?}");
+            let effects = update(&mut m, Msg::ToggleHidden);
+            arrange(&mut m, effects);
+        }
+        // Nor by Escape after Ctrl+H, before the hidden ones are there.
+        typed(&mut m, "/srv", ".a");
+        let effects = update(&mut m, Msg::ToggleHidden);
+        update(&mut m, Msg::Deselect);
+        arrange(&mut m, effects);
+        assert_eq!(m.selected, None);
+
         // A hidden one is not kept back by the filter, either.
         let effects = update(&mut m, Msg::ToggleHidden);
         arrange(&mut m, effects);
@@ -3418,16 +3446,27 @@ pub(crate) mod tests {
         }
         // Read again, the folder may come with the hidden ones at once.
         let mut m = opened("/home/me");
-        m.unseen = Some(id(".a"));
+        (m.unseen, m.trouble) = (Some(id(".a")), Some(is_hidden_words(&id(".a"))));
         update(&mut m, Msg::ToggleHidden);
         let read = m.read();
         let mut all = some();
         all.push(entry(".a", What::File, 1, 0));
         answer(&mut m, vec![read], all);
         assert_eq!((m.selected.clone(), m.unseen), (Some(id(".a")), None));
+        // So it may the first time, if it is asked for anew before there was an answer.
+        let mut m = opened("/home/me");
+        m.go("/srv".into(), None);
+        (m.unseen, m.trouble) = (Some(id(".a")), Some(is_hidden_words(&id(".a"))));
+        update(&mut m, Msg::ToggleHidden);
+        let read = update(&mut m, Msg::Reload);
+        let mut all = some();
+        all.push(entry(".a", What::File, 1, 0));
+        answer(&mut m, read, all);
+        assert_eq!(m.selected, Some(id(".a")));
+        assert_eq!(m.reveal.0, Some(id(".a")));
         // One that is not there by then does not turn up later.
         let mut m = opened("/home/me");
-        m.unseen = Some(id(".a"));
+        (m.unseen, m.trouble) = (Some(id(".a")), Some(is_hidden_words(&id(".a"))));
         let effects = update(&mut m, Msg::ToggleHidden);
         arrange(&mut m, effects);
         assert!(m.selected.is_none() && m.unseen.is_none());
