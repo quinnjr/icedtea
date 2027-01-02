@@ -55,6 +55,7 @@ pub mod center_box;
 pub mod check_button;
 pub mod color_dialog;
 pub mod column_view;
+pub(crate) mod composing;
 pub mod drawing_area;
 pub mod drop_down;
 pub mod edit;

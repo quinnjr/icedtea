@@ -51,6 +51,32 @@ impl Headless {
         }
     }
 
+    /// `node`, which has no others in it, as it is laid out.
+    #[cfg(test)]
+    pub(crate) fn laid_out(&self, node: &Node) -> crate::layout::LayoutTree {
+        use crate::view::render::{Animations, layout_tree, restyle_tree};
+        let mut styles = crate::view::StyleMap::new();
+        let mut anims = Animations::new();
+        let now = std::time::Duration::ZERO;
+        restyle_tree(node, &self.sheet, &self.env, &mut styles, &mut anims, now);
+        let mut tree = crate::layout::LayoutTree::new();
+        let mut measure = crate::layout::FixedMeasure(taffy::Size {
+            width: 100.0,
+            height: 20.0,
+        });
+        layout_tree(
+            node,
+            &styles,
+            &std::collections::HashMap::new(),
+            &mut tree,
+            &self.env,
+            (Some(400.0), Some(400.0)),
+            &mut measure,
+        )
+        .expect("it is laid out");
+        tree
+    }
+
     /// Borrow it as a `BuildCx`.
     pub fn cx(&mut self) -> BuildCx<'_> {
         BuildCx {

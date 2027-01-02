@@ -174,8 +174,8 @@ pub struct ShapedText {
     /// than the line that the text's own font has.
     higher: (f32, f32),
     /// How far each part of the text goes that is drawn as one, by the byte (of the text as it is
-    /// transformed) at which it begins, in the order of the text.
-    advances: Vec<(usize, f32)>,
+    /// transformed) at which it begins, in the order of the text, and how far from the left that is.
+    advances: Vec<(usize, f32, f32)>,
 }
 
 /// How many glyphs are in one of [`ShapedText::blobs`] at most.
@@ -217,7 +217,7 @@ impl ShapedText {
     fn reach(&self, ends: &[(usize, usize)]) -> Vec<f32> {
         let mut out = Vec::with_capacity(ends.len());
         let mut x = 0.0f32;
-        for (index, (_, advance)) in self.advances.iter().enumerate() {
+        for (index, (_, advance, _)) in self.advances.iter().enumerate() {
             let next = self.advances.get(index + 1).map_or(usize::MAX, |it| it.0);
             let within = ends[out.len()..].iter().take_while(|end| end.1 <= next);
             let count = within.count();
@@ -652,7 +652,7 @@ impl FontDatabase {
         let mut blobs = Vec::new();
         let mut pen_x = 0.0f32;
         let mut any = false;
-        let mut advances: Vec<(usize, f32)> = Vec::new();
+        let mut advances: Vec<(usize, f32, f32)> = Vec::new();
         if let Some(runs) = runs.as_ref() {
             for run in runs {
                 let mut glyphs = Vec::with_capacity(run.glyphs.len());
@@ -660,11 +660,12 @@ impl FontDatabase {
                 for glyph in &run.glyphs {
                     glyphs.push(glyph.glyph_id.0);
                     positions.push(Point::new(pen_x + glyph.x_offset, glyph.y_offset));
-                    pen_x += glyph.x_advance + spacing;
                     advances.push((
                         run.start + glyph.cluster as usize,
                         glyph.x_advance + spacing,
+                        pen_x,
                     ));
+                    pen_x += glyph.x_advance + spacing;
                 }
                 any |= !glyphs.is_empty();
                 let glyphs = glyphs.chunks(BLOB_GLYPHS);
@@ -684,19 +685,20 @@ impl FontDatabase {
         } else if text.is_empty() {
             0.0
         } else {
-            let mut of = |(at, ch): (usize, char)| {
+            let mut of = |x: f32, (at, ch): (usize, char)| {
                 let advance = font.measure_text(ch.encode_utf8(&mut [0; 4])) + spacing;
-                advances.push((at, advance));
-                advance
+                advances.push((at, advance, x));
+                x + advance
             };
-            text.char_indices().map(&mut of).sum()
+            text.char_indices().fold(0.0, &mut of)
         };
         // From right to left, the last is the first.
-        advances.sort_by_key(|(at, _)| *at);
+        advances.sort_by_key(|(at, ..)| *at);
         advances.dedup_by(|next, one| {
             let is_same = next.0 == one.0;
             if is_same {
                 one.1 += next.1;
+                one.2 = one.2.min(next.2);
             }
             is_same
         });
@@ -1588,6 +1590,7 @@ struct Shown {
 }
 
 /// A stretch of a line in one look.
+#[derive(Clone)]
 struct ShapedRun {
     shaped: Rc<ShapedText>,
     /// Its left edge, from the line's.
@@ -1600,6 +1603,7 @@ struct ShapedRun {
 }
 
 /// One laid-out line of a [`TextLayout`].
+#[derive(Clone)]
 struct ShapedLine {
     /// Byte range of this line within the layout's own `text`.
     range: std::ops::Range<usize>,
@@ -1683,6 +1687,52 @@ pub struct Fit {
 struct LineEnd {
     ellipsize: Ellipsize,
     force: bool,
+}
+
+/// The line below letters of `size` that stand on `baseline`, `across` from where to how wide.
+fn underline(
+    canvas: &mut Canvas<'_>,
+    (x, width): (f32, f32),
+    baseline: f32,
+    size: f32,
+    paint: &Paint,
+) {
+    let thick = (size / 14.0).round().max(1.0);
+    let mut y = baseline + size * 0.1;
+    // Between, it is as far below the letters wherever they are.
+    if crate::scale::painting().as_whole().is_some() {
+        y = y.round();
+    }
+    crate::scale::draw_line(canvas, &Rect::new(x, y, width, thick), paint);
+}
+
+impl ShapedLine {
+    /// From where on and how wide the letters of `range` are, from left to right, of a line in one
+    /// look. They are apart if some go from right to left.
+    fn shown(&self, range: &std::ops::Range<usize>) -> Vec<(f32, f32)> {
+        let Some(run) = self.runs.first() else {
+            return Vec::new();
+        };
+        let advances = &run.shaped.advances;
+        let mut parts = Vec::new();
+        for (index, (at, advance, x)) in advances.iter().enumerate() {
+            let from = self.range.start + at;
+            let next = advances.get(index + 1);
+            let to = next.map_or(self.range.end, |next| self.range.start + next.0);
+            if from < range.end && to > range.start {
+                parts.push((run.x + x, *advance));
+            }
+        }
+        parts.sort_by(|one, other| one.0.total_cmp(&other.0));
+        parts.dedup_by(|next, one: &mut (f32, f32)| {
+            let is_beside = next.0 - (one.0 + one.1) < 0.1;
+            if is_beside {
+                one.1 = (next.0 + next.1 - one.0).max(one.1);
+            }
+            is_beside
+        });
+        parts
+    }
 }
 
 impl TextLayout {
@@ -1935,17 +1985,99 @@ impl TextLayout {
                     canvas.restore();
                 }
                 if run.underline && run.width > 0.0 {
-                    let thick = (size / 14.0).round().max(1.0);
-                    let mut y = baseline + size * 0.1;
-                    // Between, it is as far below the letters wherever they are.
-                    if scale.as_whole().is_some() {
-                        y = y.round();
-                    }
-                    let line = Rect::new(x, y, run.width, thick);
-                    crate::scale::draw_line(canvas, &line, &paint);
+                    underline(canvas, (x, run.width), baseline, size, &paint);
                 }
             }
         }
+    }
+
+    /// Draw a line below the letters of `range`, which are drawn from `origin` on.
+    pub(crate) fn draw_underline(
+        &self,
+        canvas: &mut Canvas<'_>,
+        origin: (f32, f32),
+        color: Rgba,
+        range: std::ops::Range<usize>,
+    ) {
+        let paint = crate::paint::fill_paint(color);
+        for line in &self.lines {
+            let Some(run) = line.runs.first() else {
+                continue;
+            };
+            let top = origin.1 + line.top + line.baseline;
+            let baseline = crate::scale::painting().baseline(top);
+            for (x, width) in line.shown(&range) {
+                let across = (origin.0 + x, width);
+                underline(canvas, across, baseline, run.shaped.size_px, &paint);
+            }
+        }
+    }
+
+    /// The rectangles that the letters of `range` are seen in, line by line. Of a text that goes
+    /// from right to left [`Self::selection_rects`] has others, as for the caret.
+    pub(crate) fn shown_rects(&self, range: std::ops::Range<usize>) -> Vec<Rect> {
+        let of = |line: &ShapedLine| {
+            let (top, height) = (line.top, line.height);
+            let parts = line.shown(&range).into_iter();
+            parts.map(move |(x, width)| Rect::new(x, top, width, height))
+        };
+        self.lines.iter().flat_map(of).collect()
+    }
+
+    /// This with `text` for what is at `range`, of which only the paragraph is laid out.
+    pub(crate) fn replaced(
+        &self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        style: &TextStyle,
+        fonts: &mut FontDatabase,
+        (width, wrap): (Option<f32>, WrapMode),
+    ) -> Self {
+        let (before, after) = (&self.text[..range.start], &self.text[range.end..]);
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        let rest = after.find('\n').unwrap_or(after.len());
+        let end = range.end + rest;
+        let paragraph = [&before[start..], text, &after[..rest]].concat();
+        let paragraph = Self::build(&paragraph, style, fonts, width, wrap, Ellipsize::None);
+        let first = self.lines.partition_point(|line| line.range.start < start);
+        let next = self.lines.partition_point(|line| line.range.start <= end);
+
+        let mut out = TextLayout {
+            text: [before, text, after].concat(),
+            lines: self.lines[..first].to_vec(),
+            width: 0.0,
+            height: 0.0,
+            line_display: self.line_display[..first].to_vec(),
+            is_waiting: self.is_waiting || paragraph.is_waiting,
+        };
+        let top = out.lines.last().map_or(0.0, |line| line.top + line.height);
+        let moved = |line: &ShapedLine, by: &dyn Fn(usize) -> usize, top: f32| {
+            let mut line = line.clone();
+            line.range = by(line.range.start)..by(line.range.end);
+            line.carets
+                .iter_mut()
+                .for_each(|caret| caret.0 = by(caret.0));
+            line.top = top;
+            line
+        };
+        let within = paragraph.lines.iter();
+        out.lines
+            .extend(within.map(|line| moved(line, &|at| at + start, top + line.top)));
+        let mut top = top + paragraph.height;
+        for line in &self.lines[next..] {
+            let by = |at: usize| at - range.len() + text.len();
+            out.lines.push(moved(line, &by, top));
+            top += line.height;
+        }
+        out.line_display.extend(paragraph.line_display);
+        out.line_display
+            .extend_from_slice(&self.line_display[next..]);
+        out.width = out
+            .lines
+            .iter()
+            .fold(0.0, |most, line| line.width.max(most));
+        out.height = top;
+        out
     }
 
     /// Which line a caret at `byte` sits on. The end of a line, and a space or
@@ -5380,12 +5512,98 @@ mod tests {
                 family: String::new(),
             },
             size_px: 10.0,
-            advances: vec![(0, 30.0), (3, 10.0)],
+            advances: vec![(0, 30.0, 0.0), (3, 10.0, 30.0)],
         };
         let ends = [(1, 1), (2, 2), (3, 3), (4, 4)];
         assert_eq!(shaped.reach(&ends), [10.0, 20.0, 30.0, 40.0]);
         // Two for one letter with its accent.
-        shaped.advances = vec![(0, 25.0), (1, 5.0), (3, 10.0)];
+        shaped.advances = vec![(0, 25.0, 0.0), (1, 5.0, 25.0), (3, 10.0, 30.0)];
         assert_eq!(shaped.reach(&ends[2..]), [30.0, 40.0]);
+    }
+
+    /// A text with something put in it, of which one paragraph is laid out, is as if all of it were.
+    // Mutation checks: leave what comes after where it was, across or down; take the wrong lines
+    // for those of the paragraph; lay out all of it.
+    #[test]
+    fn a_replaced_part_of_a_text_is_as_if_it_were_laid_out_anew() {
+        use super::{Ellipsize, TextLayout, WrapMode};
+        let style = ui_style("label { font-size: 14px; }");
+        let mut fonts = FontDatabase::new();
+        let text = "first\n\nalpha bravo charlie\nlast of them\n";
+        for (width, wrap) in [(None, WrapMode::None), (Some(60.0), WrapMode::WordChar)] {
+            for range in [
+                0..0,
+                2..4,
+                6..6,
+                7..7,
+                13..13,
+                13..18,
+                3..9,
+                26..26,
+                27..27,
+                40..40,
+            ] {
+                for new in ["", "wide words", "two\nlines"] {
+                    let whole = [&text[..range.start], new, &text[range.end..]].concat();
+                    let mut of = |text: &str| {
+                        TextLayout::build(text, &style, &mut fonts, width, wrap, Ellipsize::None)
+                    };
+                    let (base, expected) = (of(text), of(&whole));
+                    let fit = (width, wrap);
+                    let got = base.replaced(range.clone(), new, &style, &mut fonts, fit);
+                    let at = format!("{range:?} {new:?} {width:?}");
+                    assert_eq!(got.text(), whole, "{at}");
+                    assert_eq!(got.size(), expected.size(), "{at}");
+                    assert_eq!(got.line_display, expected.line_display, "{at}");
+                    for byte in 0..=whole.len() {
+                        assert_eq!(got.line_of(byte), expected.line_of(byte), "{at} {byte}");
+                        let caret = got.caret_rect(byte);
+                        assert_eq!(caret, expected.caret_rect(byte), "{at} {byte}");
+                    }
+                }
+            }
+        }
+        // The others are not looked at.
+        let mut build = |text: &str| {
+            let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+            TextLayout::build(text, &style, &mut fonts, None, wrap, ellipsize)
+        };
+        let base = build("first\nsecond");
+        fonts.clear_caches();
+        let _ = base.replaced(2..2, "x", &style, &mut fonts, (None, WrapMode::None));
+        assert!(fonts.has_shaped("fixrst") && !fonts.has_shaped("second"));
+    }
+
+    /// What is below a word is where its letters are, also if those go from right to left.
+    // Mutation checks: go by the order of the letters; take all of the line.
+    #[test]
+    fn the_letters_of_a_word_are_where_they_are_drawn() {
+        use super::{Ellipsize, TextLayout, WrapMode};
+        let style = ui_style("label { font-size: 20px; }");
+        let mut fonts = FontDatabase::new();
+        let mut of = |text: &str| {
+            let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+            TextLayout::build(text, &style, &mut fonts, None, wrap, ellipsize)
+        };
+        let latin = of("abcdef");
+        let [first] = latin.shown_rects(0..3)[..] else {
+            panic!("one part");
+        };
+        let [last] = latin.shown_rects(3..6)[..] else {
+            panic!("one part");
+        };
+        assert!(first.x == 0.0 && (last.x - first.right()).abs() < 0.1);
+        assert!((last.right() - latin.size().0).abs() < 0.1);
+        assert_eq!(latin.shown_rects(3..3), []);
+        // Each letter is two bytes.
+        let hebrew = of("\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}");
+        let [first] = hebrew.shown_rects(0..6)[..] else {
+            panic!("one part");
+        };
+        let [last] = hebrew.shown_rects(6..12)[..] else {
+            panic!("one part");
+        };
+        assert!(last.x < 0.1 && (first.x - last.right()).abs() < 0.1);
+        assert!((first.right() - hebrew.size().0).abs() < 0.1);
     }
 }

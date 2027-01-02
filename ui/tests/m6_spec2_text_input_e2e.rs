@@ -1171,6 +1171,16 @@ fn an_input_method_knows_where_it_is_in_the_text() {
         im.send_commit(None, None, Some((1, 1)));
         is_told(&mut im, "what it deletes", ("ab你", 2, 2));
 
+        // With all of it selected the word takes its place, and it hears of that once.
+        vk.key_down(CTRL);
+        vk.key_press(ABC[0]);
+        vk.key_up(CTRL);
+        is_told(&mut im, "all", ("ab你", 5, 0));
+        im.send_commit(Some("ni"), None, None);
+        std::thread::sleep(Duration::from_millis(300));
+        im.send_commit(None, Some("好"), None);
+        is_told(&mut im, "a word for all", ("好", 3, 3));
+
         vk.key_press(Z);
         assert_eq!(is_told(&mut im, "by the app", ("", 0, 0)), OTHER);
     }

@@ -1594,6 +1594,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 ScriptStep::Output(to, scale) => {
                     size = to;
                     rt.set_scale(scale);
+                    frames.size = scale.buffer_size(to);
                 }
                 #[cfg(test)]
                 ScriptStep::Later(delta) => {

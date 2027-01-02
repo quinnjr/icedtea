@@ -280,12 +280,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
         let content = self.edit.line_rect(alloc.content_box);
-        self.edit
-            .layout
-            .draw(canvas, (content.x, content.y), style.color());
-        // A preedit is only ever staged while editing (see `on_event`'s
-        // gate), so this is a no-op in label mode.
-        self.edit.paint_preedit(canvas, &content, style, cx);
+        // A preedit is only ever staged while editing (see `on_event`'s gate).
+        self.edit.paint_text(canvas, &content, style, cx);
         if self.editing {
             self.edit.paint_caret(canvas, &content, style, cx);
         }

@@ -28,6 +28,7 @@ use crate::text_input::{
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
+use crate::widgets::composing::{Composing, Room, Word};
 use crate::widgets::edit::{ClipKey, UndoStack, clamp_to_boundary};
 use crate::widgets::layouts::Layouts;
 use crate::widgets::{
@@ -145,6 +146,8 @@ pub struct TextViewC {
     /// The in-flight IME preedit: display-only text that never touches
     /// [`TextViewC::buffer`] until a `commit_string` arrives.
     pub preedit: Option<Preedit>,
+    /// The text with that in it, as it was laid out last.
+    composing: Option<Composing>,
     /// The undo stack, honouring `GtkTextView:enable-undo`.
     pub undo: UndoStack,
     editable: bool,
@@ -169,6 +172,36 @@ impl TextViewC {
                     Ellipsize::None,
                 )
             });
+    }
+
+    /// The text with what is being composed in it, as it was laid out last.
+    fn composing(&self) -> Option<&Composing> {
+        self.composing.as_ref().filter(|_| self.preedit.is_some())
+    }
+
+    /// Lay out the text with what is being composed in it, unless it is: for the width that the
+    /// text is laid out for, and only the paragraph that it is in.
+    fn compose(&mut self, fonts: &mut FontDatabase) {
+        let last = self.composing.take();
+        let Some(preedit) = &self.preedit else {
+            return;
+        };
+        let selected = self.selection_range();
+        let (before, after) = (&self.buffer[..selected.start], &self.buffer[selected.end..]);
+        let text = [before, &preedit.text, after].concat();
+        let style = self.layouts.style();
+        let (width, wrap) = (self.layouts.width(), self.wrap);
+        let room = Room {
+            style: style.clone(),
+            width,
+            wrap,
+        };
+        let word = Word::new(preedit, &selected, |at| at);
+        let composing = Composing::new(last, &text, word, (room, false), || {
+            self.layout
+                .replaced(selected, &preedit.text, style, fonts, (width, wrap))
+        });
+        self.composing = Some(composing);
     }
 
     /// Keep the `selection` subnode in sync with `anchor`.
@@ -214,11 +247,11 @@ impl TextViewC {
         )
     }
 
-    /// Where the caret is on the surface. That the line is moved while something is composed is not
-    /// in it: it is with each letter, and what an input method writes before it has heard of it is
-    /// lost.
+    /// Where the caret is on the surface, or with a selection where that begins, as what is written
+    /// goes there. That the text is moved while something is composed is not in it: it is with each
+    /// letter, and what an input method writes before it has heard of it is lost.
     fn place(&self, tree: &LayoutTree, node: &Node) -> crate::text_input::CaretPlace {
-        let mut caret = self.layout.caret_rect(self.cursor);
+        let mut caret = self.layout.caret_rect(self.selection_range().start);
         if let Some(at) = tree.allocation(node) {
             caret.x = caret.x.min(at.content_box.width);
         }
@@ -513,6 +546,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             text_node,
             selection_node: None,
             preedit: None,
+            composing: None,
             undo: UndoStack::new(props.bool(PropName::EnableUndo, true)),
             editable: props.bool(PropName::Editable, true),
             wrap: wrap_from(props.get(PropName::Wrap)),
@@ -585,7 +619,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             );
             if let Some(local) = left_press(&shifted) {
                 let at = (local.0 + self.scroll.0, local.1 + self.scroll.1);
-                self.cursor = clamp_to_boundary(&self.buffer, self.layout.byte_at(at));
+                let at = match self.composing() {
+                    Some(composing) => composing.in_text(composing.layout.byte_at(at)),
+                    None => self.layout.byte_at(at),
+                };
+                self.cursor = clamp_to_boundary(&self.buffer, at);
                 self.anchor = None;
                 self.sync_selection();
                 cx.handled = true;
@@ -668,7 +706,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
     ) -> Option<(f32, f32)> {
         let room = available.0.filter(|w| w.is_finite() && *w > 0.0);
         self.reshape(cx, room);
+        self.compose(cx.fonts);
         let (w, h) = self.layout.size();
+        // It gets higher with what is composed, as it is with each letter that is typed, and no wider.
+        let h = self.composing().map_or(h, |it| it.layout.size().1);
         let least = room.map_or(LEAST_WIDTH, |room| room.min(LEAST_WIDTH));
         Some((w.max(least), h))
     }
@@ -695,46 +736,39 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
         let content = alloc.content_box;
-        // An in-flight composition paints at the caret. A text view never
-        // masks, so the raw preedit text is what shows.
-        let preedit = self.preedit.as_ref();
-        let composed =
-            preedit.map(|preedit| crate::widgets::edit::ComposedLine::of(preedit, style, cx));
-        let caret = self.layout.caret_rect(self.cursor);
-        self.scroll.0 = composed
-            .as_ref()
-            .map_or(0.0, |it| it.scroll_for(caret.x, content.width));
-        if composed.is_some() {
-            // With the caret at its end. It does not go on over what is beside the view.
-            let shown = Rect::new(content.x, content.y, content.width + 1.0, content.height);
-            canvas.save();
-            let shown = composed
-                .as_ref()
-                .map_or(shown, |it| it.with_room(shown, &self.layout, self.cursor));
-            crate::scale::clip_rect(canvas, &shown, true);
-        }
+        self.compose(cx.fonts);
+        self.scroll.0 = self
+            .composing()
+            .map_or(0.0, |it| it.scroll_for(0.0, content.width));
         let origin = (content.x - self.scroll.0, content.y - self.scroll.1);
-        for rect in self.layout.selection_rects(self.selection_range()) {
-            let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
-            let placed = Rect::new(x, y, rect.width, rect.height);
-            crate::scale::draw_rect(
-                canvas,
-                &placed,
-                &crate::widgets::edit::selection_paint(style, cx),
-            );
+        if let Some(composing) = self.composing() {
+            // With the caret at its end. It does not go on over what is beside the view.
+            let height = content.height.max(composing.layout.size().1);
+            let shown = Rect::new(content.x, content.y, content.width + 1.0, height);
+            canvas.save();
+            crate::scale::clip_rect(canvas, &shown, true);
+            composing.draw(canvas, origin, style, cx);
+        } else {
+            for rect in self.layout.selection_rects(self.selection_range()) {
+                let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
+                let placed = Rect::new(x, y, rect.width, rect.height);
+                crate::scale::draw_rect(
+                    canvas,
+                    &placed,
+                    &crate::widgets::edit::selection_paint(style, cx),
+                );
+            }
+            self.layout.draw(canvas, origin, style.color());
         }
-        self.layout.draw(canvas, origin, style.color());
-        let at = (origin.0 + caret.x, origin.1 + caret.y);
-        if let Some(composed) = &composed {
-            let at = (at.0, origin.1 + composed.down(&self.layout, self.cursor));
-            composed.draw(canvas, at, style, cx);
-        }
-        let shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
-        if let Some(shift) = shift.filter(|_| self.focused) {
-            let placed = Rect::new(at.0 + shift, at.1, 1.0, caret.height);
+        let caret = match self.composing() {
+            Some(composing) => composing.caret(),
+            None => Some(self.layout.caret_rect(self.cursor)),
+        };
+        if let Some(caret) = caret.filter(|_| self.focused) {
+            let placed = Rect::new(origin.0 + caret.x, origin.1 + caret.y, 1.0, caret.height);
             crate::scale::draw_rect(canvas, &placed, &crate::paint::fill_paint(style.color()));
         }
-        if composed.is_some() {
+        if self.composing().is_some() {
             canvas.restore();
         }
         true
@@ -755,6 +789,26 @@ mod tests {
         let mut p = Props::default();
         p.set(PropName::Text, Prop::Str("hello world".into()));
         p
+    }
+
+    /// What is composed goes to where the selection begins, which is where an input method shows what
+    /// there is to choose from.
+    // Mutation check: take where the caret is.
+    #[test]
+    fn with_a_selection_the_place_is_where_that_begins() {
+        let node = Node::new("textview");
+        let mut hx = Headless::new();
+        let mut c = <TextViewC as Controller<()>>::build(&node, &with_text(), &mut hx.cx());
+        c.reshape(&mut hx.cx(), None);
+        let tree = hx.laid_out(&node);
+        let mut place = |cursor, anchor| {
+            (c.cursor, c.anchor) = (cursor, anchor);
+            c.place(&tree, &node)
+        };
+        let (start, end) = (place(2, None), place(8, None));
+        assert_ne!(start, end);
+        assert_eq!(place(8, Some(2)), start);
+        assert_eq!(place(2, Some(8)), start);
     }
 
     /// Also at a width it was laid out for in the mode before.
