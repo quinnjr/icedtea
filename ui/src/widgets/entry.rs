@@ -196,12 +196,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         self.dnd.accepts(offered)
     }
 
-    fn caret_place(
+    fn input_shown(
         &self,
         tree: &crate::layout::LayoutTree,
         node: &Node,
-    ) -> Option<crate::text_input::CaretPlace> {
-        self.edit.shown_place(tree, node)
+    ) -> Option<crate::text_input::Snapshot> {
+        self.edit
+            .input_shown(ContentHint::NONE, ContentPurpose::Normal, tree, node)
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
@@ -220,6 +221,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
             0 => None,
             n => usize::try_from(n).ok(),
         };
+        edit.set_max_bytes(props.int(PropName::MaxBytes, 0));
         edit.undo = UndoStack::new(props.bool(PropName::EnableUndo, true));
         // Plan reconciliation: the plan created `image.left`/`image.right`
         // only when an icon prop was set. GTK's own entry always creates
@@ -290,6 +292,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 self.edit.set_visibility(*on);
                 self.edit.reshape(cx);
             }
+            (PropName::MaxBytes, Prop::Int(n)) => self.edit.set_max_bytes(*n),
             (PropName::MaxLength, Prop::Int(n)) => {
                 self.edit.max_length = if *n <= 0 {
                     None

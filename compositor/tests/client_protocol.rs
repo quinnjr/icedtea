@@ -5251,12 +5251,11 @@ fn ime_popup_repositions_when_the_caret_moves() {
     );
 }
 
-/// M8-6: an IME preedit commit shows the overlay under the caret; the
-/// following commit-string clears it. Preamble mirrors test 8 (enable +
-/// commit a caret, activate); the show position is the same translated
-/// anchor test 8 pins — content origin (0, 28) + (100, 200+16).
+/// What is composed is shown by the program that it is composed in, which is sent it. The
+/// compositor adds nothing to that: it would lie on the words that the input method offers.
+// Mutation check: draw something at the caret as the IME commits.
 #[test]
-fn preedit_overlay_shows_composing_text_then_clears_on_commit() {
+fn what_is_composed_is_left_to_the_program_to_show() {
     let comp = Compositor::spawn();
     let _vk = VirtualKeyboardClient::spawn(&comp.socket);
     let mut im = InputMethodClient::spawn(&comp.socket);
@@ -5268,211 +5267,27 @@ fn preedit_overlay_shows_composing_text_then_clears_on_commit() {
     ti.enable();
     ti.commit_with("q", 1, 1, (100, 200, 2, 16));
     assert!(im.wait_until(|s| s.activates() >= 1), "IME never activated");
+    im.create_popup();
+    assert!(
+        comp.wait_until_popup_position(|at| at == Some((100, 244))),
+        "the words are not at the caret: {:?}",
+        comp.input_popup_position()
+    );
+    comp.settle();
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let before = screen.capture();
 
-    im.send_commit(Some("nihon"), None, None);
-    assert!(
-        ti.wait_until(|c| c.preedits().last().map(String::as_str) == Some("nihon")),
-        "app never got the preedit; saw {:?}",
-        ti.preedits()
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    let mut shown = None;
-    while std::time::Instant::now() < deadline {
-        im.pump();
-        if let Some(pos) = comp.preedit_overlay() {
-            shown = Some(pos);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(
-        shown,
-        Some((100, 244)),
-        "overlay must sit translated below the caret while composing"
-    );
-
-    im.send_commit(None, Some("日本"), None);
-    assert!(
-        ti.wait_until(|c| c.commits().last().map(String::as_str) == Some("日本")),
-        "app never got the committed text; saw {:?}",
-        ti.commits()
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    let mut hidden = false;
-    while std::time::Instant::now() < deadline {
-        im.pump();
-        if comp.preedit_overlay().is_none() {
-            hidden = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(hidden, "commit-string must clear the composing overlay");
-}
-
-/// M8-6: moving keyboard focus away mid-compose hides the overlay. The
-/// compositor drives focus changes itself, so no client-driven deactivate
-/// fires for this path — the focus helper is the only hide path, and this
-/// test is what proves it.
-#[test]
-fn preedit_overlay_hides_when_focus_moves_away_mid_compose() {
-    let comp = Compositor::spawn();
-    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
-    let mut im = InputMethodClient::spawn(&comp.socket);
-    let mut ti = TextInputClient::spawn(&comp.socket);
-    assert!(
-        ti.wait_until(|c| c.entered() >= 1),
-        "text-input never focused"
-    );
-    ti.enable();
-    ti.commit_with("q", 1, 1, (100, 200, 2, 16));
-    assert!(im.wait_until(|s| s.activates() >= 1), "IME never activated");
-
-    im.send_commit(Some("nihon"), None, None);
-    assert!(
-        ti.wait_until(|c| c.preedits().last().map(String::as_str) == Some("nihon")),
-        "app never got the preedit; saw {:?}",
-        ti.preedits()
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while std::time::Instant::now() < deadline {
-        im.pump();
-        if comp.preedit_overlay().is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        comp.preedit_overlay().is_some(),
-        "precondition: the overlay must be showing before focus moves"
-    );
-
-    let _third = TestClient::map_toplevel(&comp.socket, "third", "third"); // steal keyboard focus
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    let mut hidden = false;
-    while std::time::Instant::now() < deadline {
-        im.pump();
-        ti.pump();
-        if comp.preedit_overlay().is_none() {
-            hidden = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        hidden,
-        "moving keyboard focus away mid-compose must hide the overlay"
-    );
-}
-
-/// M8-6: disabling the text-input mid-compose hides the overlay through
-/// the client-driven deactivated path.
-#[test]
-fn preedit_overlay_hides_on_text_input_disable() {
-    let comp = Compositor::spawn();
-    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
-    let mut im = InputMethodClient::spawn(&comp.socket);
-    let mut ti = TextInputClient::spawn(&comp.socket);
-    assert!(
-        ti.wait_until(|c| c.entered() >= 1),
-        "text-input never focused"
-    );
-    ti.enable();
-    ti.commit_with("q", 1, 1, (100, 200, 2, 16));
-    assert!(im.wait_until(|s| s.activates() >= 1), "IME never activated");
-
-    im.send_commit(Some("nihon"), None, None);
-    assert!(
-        ti.wait_until(|c| c.preedits().last().map(String::as_str) == Some("nihon")),
-        "app never got the preedit; saw {:?}",
-        ti.preedits()
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while std::time::Instant::now() < deadline {
-        im.pump();
-        if comp.preedit_overlay().is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        comp.preedit_overlay().is_some(),
-        "precondition: the overlay must be showing before disable"
-    );
-
-    ti.disable();
-    assert!(
-        im.wait_until(|s| s.deactivates() >= 1),
-        "IME never deactivated on disable"
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    let mut hidden = false;
-    while std::time::Instant::now() < deadline {
-        im.pump();
-        if comp.preedit_overlay().is_none() {
-            hidden = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(hidden, "text-input disable must hide the composing overlay");
-}
-
-/// What is composed for a password is not shown in clear beside the field, whatever client it is,
-/// and goes as the field turns into one, without a word of the IME.
-// Mutation checks: show it for any field; look at the field only as the IME says something. (To look
-// at it only with each turn of the loop shows nothing either: that is before the next frame.)
-#[test]
-fn what_is_composed_for_a_password_is_not_shown() {
-    let comp = Compositor::spawn();
-    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
-    let mut im = InputMethodClient::spawn(&comp.socket);
-    let mut ti = TextInputClient::spawn(&comp.socket);
-    assert!(
-        ti.wait_until(|c| c.entered() >= 1),
-        "text-input never focused"
-    );
-    ti.enable();
-    ti.commit_with("q", 1, 1, (100, 200, 2, 16));
-    assert!(im.wait_until(|s| s.activates() >= 1), "IME never activated");
-
-    let mut round = 0;
-    let mut compose = |im: &mut InputMethodClient, ti: &mut TextInputClient| {
-        round += 1;
-        let text = format!("geheim{round}");
-        im.send_commit(Some(&text), None, None);
+    for text in ["ni", "ni hao"] {
+        im.send_commit(Some(text), None, None);
         assert!(
-            ti.wait_until(|c| c.preedits().last() == Some(&text)),
-            "the app has not got {text}: {:?}",
+            ti.wait_until(|c| c.preedits().last().map(String::as_str) == Some(text)),
+            "the program has not got {text}: {:?}",
             ti.preedits()
         );
-    };
-    for (hint, purpose) in [(0, 8), (0, 9), (0x40, 0), (0x80, 0), (0xc0, 8)] {
-        for content in [(0, 0), (hint, purpose)] {
-            ti.set_content(content.0, content.1);
-            // What the IME says is only taken once it has heard all.
-            assert!(
-                im.wait_until(|s| s.content_types().last() == Some(&content)),
-                "{content:?}: {:?}",
-                im.content_types()
-            );
-            im.pump();
-            let is_shown = content == (0, 0);
-            if !is_shown {
-                assert!(
-                    comp.wait_until_preedit_overlay(|v| v.is_none()),
-                    "{content:?}: it is still there"
-                );
-            }
-            compose(&mut im, &mut ti);
-            if is_shown {
-                assert!(comp.wait_until_preedit_overlay(|v| v.is_some()));
-            } else {
-                for _ in 0..5 {
-                    assert_eq!(comp.preedit_overlay(), None, "{content:?}");
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            }
+        comp.settle();
+        let after = screen.capture();
+        for (x, y) in (60..300).flat_map(|x| (200..340).map(move |y| (x, y))) {
+            assert_eq!(after.rgb(x, y), before.rgb(x, y), "{text} at {:?}", (x, y));
         }
     }
 }
@@ -5667,75 +5482,6 @@ fn m8_relay_non_utf8_pins_documented_lossy_wire_bytes() {
         ti.wait_until(|c| c.commits().last().map(String::as_str) == Some("c\u{FFFD}d")),
         "app never got the lossy commit string; saw {:?}",
         ti.commits()
-    );
-}
-
-/// Preedit overlay updates in place on a second preedit commit: the node
-/// stays the same generation's overlay, not recreated, and the app's view
-/// of the preedit advances.
-#[test]
-fn preedit_overlay_updates_in_place_on_second_preedit() {
-    let comp = Compositor::spawn();
-    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
-    let mut im = InputMethodClient::spawn(&comp.socket);
-    let mut ti = TextInputClient::spawn(&comp.socket);
-    assert!(
-        ti.wait_until(|c| c.entered() >= 1),
-        "text-input never focused"
-    );
-    ti.enable();
-    ti.commit_with("q", 1, 1, (100, 200, 2, 16));
-    assert!(im.wait_until(|s| s.activates() >= 1), "IME never activated");
-    im.send_commit(Some("nihon"), None, None);
-    assert!(
-        comp.wait_until_preedit_overlay(|v| v.is_some()),
-        "overlay never showed the first preedit"
-    );
-    let first = comp.preedit_overlay().expect("overlay vanished after show");
-    im.send_commit(Some("nihono"), None, None);
-    assert!(
-        comp.wait_until_preedit_overlay(|v| v.is_some()),
-        "overlay vanished on second preedit (in-place update path broken)"
-    );
-    let second = comp
-        .preedit_overlay()
-        .expect("overlay vanished after second");
-    // Position may shift with measured width, but must stay Some — the
-    // update-in-place path (not show-then-hide) must have run.
-    assert!(
-        second.0 >= 0 && second.1 >= 0,
-        "second position must be on screen"
-    );
-    // If the node was destroyed and recreated at a different spot, first
-    // and second may differ; the load-bearing assertion is that it is still
-    // Some, not that it is the same id.
-    let _ = first;
-}
-
-/// Preedit overlay hides when the IME clears the preedit (empty string)
-/// without a commit-string: `should_show` false must hide the live node.
-#[test]
-fn preedit_overlay_hides_on_preedit_clear() {
-    let comp = Compositor::spawn();
-    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
-    let mut im = InputMethodClient::spawn(&comp.socket);
-    let mut ti = TextInputClient::spawn(&comp.socket);
-    assert!(
-        ti.wait_until(|c| c.entered() >= 1),
-        "text-input never focused"
-    );
-    ti.enable();
-    ti.commit_with("q", 1, 1, (100, 200, 2, 16));
-    assert!(im.wait_until(|s| s.activates() >= 1), "IME never activated");
-    im.send_commit(Some("nihon"), None, None);
-    assert!(
-        comp.wait_until_preedit_overlay(|v| v.is_some()),
-        "overlay never showed"
-    );
-    im.send_commit(Some(""), None, None);
-    assert!(
-        comp.wait_until_preedit_overlay(|v| v.is_none()),
-        "preedit-clear must hide the overlay"
     );
 }
 

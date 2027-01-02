@@ -21,6 +21,7 @@
 
 use std::time::Duration;
 
+use unicode_segmentation::UnicodeSegmentation as _;
 use zeroize::Zeroize as _;
 
 use crate::css::computed::ComputedStyle;
@@ -34,6 +35,7 @@ use crate::text_input::{
 use crate::view::BuildCx;
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Event, EventCx};
+use crate::widgets::composing::{Composing, Room, Word, scroll_for};
 use crate::widgets::layouts::Layouts;
 use crate::window::keyboard::{KeyEvent, Mods};
 
@@ -265,16 +267,23 @@ pub struct TextEditState {
     pub layout: TextLayout,
     /// The font it is shaped in, and whether it still has to be.
     pub layouts: Layouts,
+    /// What no font has of a text that is secret. Who else is asked for a font does not hear of it.
+    lacking: crate::text::Lacking,
     /// Cursor byte offset into `buffer`.
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
     pub anchor: Option<usize>,
     /// Horizontal scroll of the text inside the entry, in px.
     pub scroll_offset: f32,
+    /// The same if nothing were composed. What is being composed makes the line go on with each
+    /// letter, and the input method is not to hear of that: what it writes before it has is lost.
+    resting_scroll: f32,
     /// How wide the part of the line is that was painted last.
     shown_width: f32,
     /// How wide the caret was then, if it was a block.
     block: Option<f32>,
+    /// The same when nothing was composed last.
+    resting_block: f32,
     /// How far into the content box the text begins: an entry's icon is there.
     pub inset: f32,
     /// The undo stack.
@@ -286,6 +295,8 @@ pub struct TextEditState {
     pub visibility: bool,
     /// `GtkText:max-length`; `None` is unlimited.
     pub max_length: Option<usize>,
+    /// The same in bytes, for what has only so much room for a text.
+    pub max_bytes: Option<usize>,
     /// The `text` subnode.
     pub text_node: Node,
     /// The `placeholder` subnode.
@@ -293,12 +304,11 @@ pub struct TextEditState {
     /// `placeholder-text`: painted while there is nothing else to show.
     pub placeholder: String,
     /// The in-flight IME preedit: display-only text that never touches
-    /// [`TextEditState::buffer`] until a `commit_string` arrives. Painted by
-    /// the embedding controller after the buffer's own text.
+    /// [`TextEditState::buffer`] until a `commit_string` arrives. It is painted as if it stood at
+    /// the caret.
     pub preedit: Option<Preedit>,
-    /// How far to the right of where it is in the text the caret is shown, for what is being
-    /// composed there. `None` while the input method shows none.
-    caret_shift: Option<f32>,
+    /// The line with that in it, as it was painted last.
+    composing: Option<Composing>,
     /// The `selection` subnode, present only while a selection exists.
     pub selection_node: Option<Node>,
     /// Whether what is typed goes here.
@@ -335,21 +345,25 @@ impl TextEditState {
                 Ellipsize::None,
             ),
             layouts,
+            lacking: crate::text::Lacking::default(),
             cursor: text.len(),
             anchor: None,
             scroll_offset: 0.0,
+            resting_scroll: 0.0,
             shown_width: f32::INFINITY,
             block: None,
+            resting_block: 0.0,
             inset: 0.0,
             undo: UndoStack::new(privacy != Privacy::Password),
             overwrite: false,
             visibility: privacy == Privacy::Shown,
             max_length: None,
+            max_bytes: None,
             text_node,
             placeholder_node,
             placeholder: String::new(),
             preedit: None,
-            caret_shift: Some(0.0),
+            composing: None,
             selection_node: None,
             has_focus: false,
             is_secret: privacy == Privacy::Password,
@@ -366,6 +380,9 @@ impl TextEditState {
         if self.visibility != on {
             self.visibility = on;
             self.undo.wipe();
+            if let Some(composing) = self.composing.as_mut().filter(|_| !on) {
+                composing.is_secret = true;
+            }
         }
     }
 
@@ -430,23 +447,32 @@ impl TextEditState {
 
     /// Shape the currently displayed string, unless the layout is of it.
     pub fn reshape(&mut self, cx: &mut BuildCx<'_>) {
+        self.reshape_in(cx.fonts);
+    }
+
+    fn reshape_in(&mut self, fonts: &mut FontDatabase) {
         let display = self.display();
         let is_secret = !self.may_be_told();
         if is_secret && self.layout.text() != display {
             self.layout.wipe();
             self.layouts.forget();
+            self.lacking.keep_those_in(&display);
         }
-        self.layouts.fit(&mut self.layout, &display, None, |style| {
+        let last = self.layouts.fit(&mut self.layout, &display, None, |style| {
             let lay_out = |fonts: &mut FontDatabase| {
                 let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
                 TextLayout::build(&display, style, fonts, None, wrap, ellipsize)
             };
             if is_secret {
-                cx.fonts.apart(lay_out)
+                fonts.apart(&mut self.lacking, lay_out)
             } else {
-                lay_out(cx.fonts)
+                lay_out(fonts)
             }
         });
+        // It may be of the same text, in another font.
+        if let Some(mut last) = last.filter(|_| is_secret) {
+            last.wipe();
+        }
         self.wipe(display);
         self.placeholder_node.set_state(
             crate::css::node::PseudoStates::DISABLED,
@@ -491,7 +517,11 @@ impl TextEditState {
     /// `buffer` offset).
     #[must_use]
     pub fn buffer_offset_at(&self, local: (f32, f32)) -> usize {
-        let display_offset = self.layout.byte_at((local.0 + self.scroll_offset, local.1));
+        let at = (local.0 + self.scroll_offset, local.1);
+        let display_offset = match self.composing() {
+            Some(composing) => composing.in_text(composing.layout.byte_at(at)),
+            None => self.layout.byte_at(at),
+        };
         self.of_display(display_offset)
     }
 
@@ -539,12 +569,18 @@ impl TextEditState {
         self.overwrite && self.selection().is_empty()
     }
 
-    /// Before what is typed is put in: select what that takes the place of, of which there may be
-    /// nothing.
-    fn select_overwritten(&mut self) {
-        if self.overwrites() {
+    /// [`Self::insert`] what is typed, in the place of what is after the caret if it is to
+    /// overwrite that.
+    fn type_in(&mut self, text: &str, now: Duration) -> bool {
+        let overwrites = self.overwrites();
+        if overwrites {
             self.anchor = Some(self.stepped(step::next_grapheme));
         }
+        let is_new = self.insert(text, now);
+        if overwrites {
+            self.anchor = None;
+        }
+        is_new
     }
 
     /// How wide the caret is where that is a block: as what it is on, or as usual after the last
@@ -568,7 +604,10 @@ impl TextEditState {
         } else {
             Self::INVISIBLE.to_string()
         };
-        Some(preedit_layout(&usual, style, cx).size().0.max(1.0))
+        let style = TextStyle::from_computed(style);
+        let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+        let usual = TextLayout::build(&usual, &style, cx.fonts, None, wrap, ellipsize);
+        Some(usual.size().0.max(1.0))
     }
 
     /// The ordered, clamped selection range.
@@ -593,9 +632,16 @@ impl TextEditState {
         }
     }
 
+    /// [`Self::max_bytes`] as a property has it: none if that is not positive.
+    pub(crate) fn set_max_bytes(&mut self, most: i64) {
+        self.max_bytes = usize::try_from(most).ok().filter(|most| *most > 0);
+    }
+
     /// Insert `text` at the cursor, replacing any selection and honouring
-    /// `max_length` (counted in characters, as GTK does).
-    fn insert(&mut self, text: &str, now: Duration) -> bool {
+    /// `max_length` (counted in characters, as GTK does) and `max_bytes`, which cuts no character
+    /// as it is seen.
+    fn insert(&mut self, wanted: &str, now: Duration) -> bool {
+        let text = wanted;
         let (before, caret) = self.before();
         let range = self.selection();
         let remaining = self.max_length.map(|max| {
@@ -612,7 +658,16 @@ impl TextEditState {
             }
             None => text,
         };
-        if text.is_empty() && range.is_empty() {
+        let text = match self.max_bytes {
+            Some(max) => {
+                let room = max.saturating_sub(before.len() - range.len());
+                let ends = text.grapheme_indices(true).map(|(at, it)| at + it.len());
+                &text[..ends.take_while(|end| *end <= room).last().unwrap_or(0)]
+            }
+            None => text,
+        };
+        // What there is no room for takes the place of nothing.
+        if text.is_empty() && (range.is_empty() || !wanted.is_empty()) {
             self.wipe(before);
             return false;
         }
@@ -675,21 +730,36 @@ impl TextEditState {
         tree: &LayoutTree,
         node: &Node,
     ) -> Cmd<Msg> {
+        Cmd::ImeSync(self.snapshot(hint, purpose, tree, node))
+    }
+
+    fn snapshot(
+        &self,
+        hint: ContentHint,
+        purpose: ContentPurpose,
+        tree: &LayoutTree,
+        node: &Node,
+    ) -> Snapshot {
         let (hint, purpose) = self.content(hint, purpose);
-        let block = self.block.unwrap_or(0.0);
-        let at = self.place(tree, node, self.scroll_for(self.shown_width, block, 0.0));
-        Cmd::ImeSync(if self.may_be_told() {
+        let at = self.place(tree, node);
+        if self.may_be_told() {
             Snapshot::new(&self.buffer, self.cursor, self.anchor, hint, purpose, at)
         } else {
             Snapshot::without_text(hint, purpose, at)
-        })
+        }
     }
 
-    /// Where the caret is on the surface with the line moved to the left by `scroll`; of a text
-    /// that nobody is to know the length of, where it begins.
-    fn place(&self, tree: &LayoutTree, node: &Node, scroll: f32) -> CaretPlace {
+    /// Where the caret is on the surface, or with a selection where that begins, as what is written
+    /// goes there. It stays while something is composed. Of a text that nobody is to know the length
+    /// of, where it begins.
+    fn place(&self, tree: &LayoutTree, node: &Node) -> CaretPlace {
         let (caret, scroll) = if self.may_be_told() {
-            (self.caret(), scroll)
+            let scroll = self.resting_scroll_for(self.shown_width);
+            let mut start = self
+                .layout
+                .caret_rect(self.in_display(self.selection().start));
+            start.x = start.x.max(scroll);
+            (start, scroll)
         } else {
             (self.layout.caret_rect(0), 0.0)
         };
@@ -699,12 +769,18 @@ impl TextEditState {
         caret_surface_rect(tree, node, &caret, (scroll - self.inset, -above))
     }
 
-    /// The same as it is shown now, once it is: see
-    /// [`Controller::caret_place`](crate::view::Controller::caret_place).
+    /// See [`Controller::input_shown`](crate::view::Controller::input_shown). That the text is
+    /// hidden or shown now is for [`Self::ime_catch_up`] to say.
     #[must_use]
-    pub fn shown_place(&self, tree: &LayoutTree, node: &Node) -> Option<CaretPlace> {
-        tree.allocation(node)?;
-        Some(self.place(tree, node, self.scroll_offset))
+    pub fn input_shown(
+        &self,
+        hint: ContentHint,
+        purpose: ContentPurpose,
+        tree: &LayoutTree,
+        node: &Node,
+    ) -> Option<Snapshot> {
+        tree.allocation(node).filter(|_| !self.is_ime_behind())?;
+        Some(self.snapshot(hint, purpose, tree, node))
     }
 
     /// Push the `ImeSync` for a buffer or caret move while focused. For a text that was shown and is
@@ -719,6 +795,8 @@ impl TextEditState {
         if self.told == Some(true) && !self.visibility && !self.is_secret {
             self.apply_ime_preedit(None);
         }
+        // The input method is told before the next layout, and of the caret in the text as it is now.
+        self.reshape_in(cx.fonts);
         let tree = cx.tree;
         let node = cx.node;
         cx.cmds.push(self.ime_sync_cmd(hint, purpose, tree, node));
@@ -854,48 +932,72 @@ impl TextEditState {
         })
     }
 
-    /// Paint the pending preedit at the caret, if one is staged: the display
-    /// string over a throwaway single-line layout at the caret origin. The caret
-    /// is painted after this, by [`Self::paint_caret`].
-    pub fn paint_preedit(
-        &mut self,
-        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
-        content: &crate::layout::Rect,
-        style: &ComputedStyle,
-        cx: &mut crate::paint::PaintCx<'_>,
-    ) {
-        let composed = self.composed(style, cx);
-        self.caret_shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
-        if let Some(composed) = composed {
-            let caret = self.caret();
-            let at = (
-                content.x - self.scroll_offset + caret.x,
-                content.y + caret.y,
-            );
-            composed.draw(canvas, at, style, cx);
+    /// The line with what is being composed in it, as it was painted last.
+    pub(crate) fn composing(&self) -> Option<&Composing> {
+        self.composing.as_ref().filter(|_| self.preedit.is_some())
+    }
+
+    /// Lay out the line with what is being composed in it, unless it is.
+    pub(crate) fn compose(&mut self, fonts: &mut FontDatabase) {
+        let last = self.composing.take();
+        let (Some(preedit), Some(word)) = (&self.preedit, self.preedit_display()) else {
+            return;
+        };
+        let selected = self.selection();
+        let selected = self.in_display(selected.start)..self.in_display(selected.end);
+        let display = self.display();
+        // At once as long as it gets: it would leave a copy of a password behind.
+        let mut text = String::with_capacity(display.len() + word.len());
+        text.push_str(&display[..selected.start]);
+        text.push_str(&word);
+        text.push_str(&display[selected.end..]);
+        let is_secret = !self.may_be_told();
+        let style = self.layouts.style();
+        let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+        let room = Room {
+            style: style.clone(),
+            width: None,
+            wrap,
+        };
+        let word_at = Word::new(preedit, &selected, |at| {
+            self.as_displayed(&preedit.text, at)
+        });
+        let lacking = &mut self.lacking;
+        let composing = Composing::new(last, &text, word_at, (room, is_secret), || {
+            let lay_out = |fonts: &mut FontDatabase| {
+                TextLayout::build(&text, style, fonts, None, wrap, ellipsize)
+            };
+            if is_secret {
+                fonts.apart(lacking, lay_out)
+            } else {
+                lay_out(fonts)
+            }
+        });
+        self.composing = Some(composing);
+        for text in [display, word, text] {
+            self.wipe(text);
         }
     }
 
-    /// How far the line is moved to the left for the caret, and the `composed` width of what is
-    /// being composed there or of a caret that is a block, to be in the `width` that is shown. If
-    /// that is too wide it is what is before the caret, `shift` into it.
-    /// Without the focus the line shows its start.
-    fn scroll_for(&self, width: f32, composed: f32, shift: f32) -> f32 {
+    /// How far down the line begins with what is being composed in it, for the letters to stand
+    /// where they do without: what is composed may be higher.
+    fn composing_down(&self, composing: &Composing) -> f32 {
+        self.layout.baseline(0) - composing.layout.baseline(0)
+    }
+
+    /// How far the line is moved to the left for the caret to be in the `width` that is shown, if
+    /// nothing is composed. Without the focus the line shows its start.
+    fn resting_scroll_for(&self, width: f32) -> f32 {
         if !self.has_focus {
             return 0.0;
         }
-        let caret = self.caret().x;
-        let end = caret + composed;
-        let longest = (self.layout.size().0.max(end) - width).max(0.0);
-        let least = least_scroll(caret, composed, shift, width);
-        self.scroll_offset
-            .clamp(least, caret.max(least))
-            .min(longest)
+        let at = (self.caret().x, self.resting_block, 0.0);
+        scroll_for(self.resting_scroll, self.layout.size().0, at, width)
     }
 
-    /// Paint the line into `content`: the selection behind the text, then what is being composed
-    /// and the caret. A text that is longer than that is moved to where the caret is, and does
-    /// not go on over what is beside the field.
+    /// Paint the line into `content`: the selection behind the text, then the caret. What is being
+    /// composed stands in the text, in the place of what is selected. A text that is longer than
+    /// that is moved to where the caret is, and does not go on over what is beside the field.
     pub fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -903,77 +1005,81 @@ impl TextEditState {
         style: &ComputedStyle,
         cx: &mut crate::paint::PaintCx<'_>,
     ) {
-        let composed = self.composed(style, cx);
-        let composed_width = composed.as_ref().map_or(0.0, |it| it.layout.size().0);
-        self.caret_shift = composed.as_ref().map_or(Some(0.0), |it| it.caret);
+        self.compose(cx.fonts);
         self.block = self.block_width(style, cx);
         let caret_width = self.block.unwrap_or(0.0);
-        self.scroll_offset = self.scroll_for(
-            content.width,
-            composed_width.max(caret_width),
-            self.caret_shift.unwrap_or(0.0),
-        );
+        if self.composing.is_none() {
+            self.resting_block = caret_width;
+        }
+        self.resting_scroll = self.resting_scroll_for(content.width);
         self.shown_width = content.width;
+        self.scroll_offset = match self.composing() {
+            Some(composing) if self.has_focus => {
+                composing.scroll_for(self.resting_scroll, content.width)
+            }
+            _ => self.resting_scroll,
+        };
         let end = self.layout.size().0.max(self.caret().x + caret_width);
-        let is_whole = end <= content.width && composed.is_none();
+        let is_whole = end <= content.width && self.composing.is_none();
         if !is_whole {
             // With the caret at its end.
-            let shown = crate::layout::Rect {
+            let mut shown = crate::layout::Rect {
                 width: content.width + 1.0,
                 ..content
             };
+            if let Some(composing) = self.composing() {
+                let above = -self.composing_down(composing);
+                let below = composing.layout.size().1 - self.layout.size().1 - above;
+                shown = shown.outset([above.max(0.0), 0.0, below.max(0.0), 0.0]);
+            }
             canvas.save();
             crate::scale::clip_rect(canvas, &shown, true);
         }
-        let origin = (content.x - self.scroll_offset, content.y);
-        let selected = self.selection();
-        let selected = self.in_display(selected.start)..self.in_display(selected.end);
-        for rect in self.layout.selection_rects(selected) {
-            let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
-            let placed = crate::layout::Rect::new(x, y, rect.width, rect.height);
-            crate::scale::draw_rect(canvas, &placed, &selection_paint(style, cx));
+        if self.composing.is_none() {
+            let origin = (content.x - self.scroll_offset, content.y);
+            let selected = self.selection();
+            let selected = self.in_display(selected.start)..self.in_display(selected.end);
+            for rect in self.layout.selection_rects(selected) {
+                let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
+                let placed = crate::layout::Rect::new(x, y, rect.width, rect.height);
+                crate::scale::draw_rect(canvas, &placed, &selection_paint(style, cx));
+            }
         }
-        self.layout.draw(canvas, origin, style.color());
+        self.paint_line(canvas, &content, style, cx);
         self.paint_placeholder(canvas, &content, style, cx);
-        if let Some(composed) = composed {
-            let caret = self.caret();
-            let at = (origin.0 + caret.x, origin.1 + caret.y);
-            composed.draw(canvas, at, style, cx);
-        }
         self.paint_caret_now(canvas, &content, style);
         if !is_whole {
             canvas.restore();
         }
     }
 
-    /// The preedit as one line, if one is staged.
-    fn composed(
-        &self,
+    /// Paint the text into `content`, with what is being composed in it, and nothing else.
+    pub fn paint_text(
+        &mut self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        content: &crate::layout::Rect,
         style: &ComputedStyle,
         cx: &mut crate::paint::PaintCx<'_>,
-    ) -> Option<ComposedLine> {
-        let preedit = self.preedit.as_ref()?;
-        let layout = self.preedit_layout(style, cx)?;
-        let shown = |at| self.as_displayed(&preedit.text, at);
-        Some(ComposedLine::new(layout, preedit, shown))
+    ) {
+        self.compose(cx.fonts);
+        self.paint_line(canvas, content, style, cx);
     }
 
-    fn preedit_layout(
+    fn paint_line(
         &self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        content: &crate::layout::Rect,
         style: &ComputedStyle,
-        cx: &mut crate::paint::PaintCx<'_>,
-    ) -> Option<TextLayout> {
-        let text = self.preedit_display()?;
-        if self.may_be_told() {
-            return Some(preedit_layout(&text, style, cx));
+        cx: &crate::paint::PaintCx<'_>,
+    ) {
+        let (x, y) = (content.x - self.scroll_offset, content.y);
+        match self.composing() {
+            Some(composing) => {
+                let down = self.composing_down(composing);
+                composing.draw(canvas, (x, y + down), style, cx);
+            }
+            None => self.layout.draw(canvas, (x, y), style.color()),
         }
-        let style = TextStyle::from_computed(style);
-        let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
-        let layout = cx
-            .fonts
-            .apart(|fonts| TextLayout::build(&text, &style, fonts, None, wrap, ellipsize));
-        self.wipe(text);
-        Some(layout)
     }
 
     /// Paint the caret of a line that something else painted into `content`, if this has the
@@ -996,13 +1102,17 @@ impl TextEditState {
         content: &crate::layout::Rect,
         style: &ComputedStyle,
     ) {
-        let Some(shift) = self.caret_shift.filter(|_| self.has_focus) else {
+        let caret = self.caret();
+        let x = match self.composing() {
+            Some(composing) => composing.caret().map(|caret| caret.x),
+            None => Some(caret.x),
+        };
+        let Some(x) = x.filter(|_| self.has_focus) else {
             return;
         };
-        let caret = self.caret();
         let origin = (content.x - self.scroll_offset, content.y);
         let placed = crate::layout::Rect::new(
-            origin.0 + caret.x + shift,
+            origin.0 + x,
             origin.1 + caret.y,
             self.block.unwrap_or(1.0),
             caret.height,
@@ -1065,11 +1175,12 @@ impl TextEditState {
     /// controller fires `Change` — and re-syncs surrounding text — only on
     /// `true`).
     pub fn apply_ime_commit(&mut self, text: &str, now: Duration) -> bool {
-        if !text.is_empty() {
-            self.select_overwritten();
-        }
         self.preedit = None;
-        let is_new = self.insert(text, now);
+        let is_new = if text.is_empty() {
+            self.insert(text, now)
+        } else {
+            self.type_in(text, now)
+        };
         self.sync_selection_node();
         is_new
     }
@@ -1296,8 +1407,7 @@ impl TextEditState {
                 if text.chars().all(char::is_control) {
                     return EditOutcome::Ignored;
                 }
-                self.select_overwritten();
-                if self.insert(text, now) {
+                if self.type_in(text, now) {
                     EditOutcome::Changed
                 } else {
                     EditOutcome::Ignored
@@ -1330,86 +1440,6 @@ pub fn selection_paint(
     crate::paint::fill_paint(crate::css::value::Rgba { a: 0.4, ..color })
 }
 
-fn preedit_layout(
-    text: &str,
-    style: &ComputedStyle,
-    cx: &mut crate::paint::PaintCx<'_>,
-) -> TextLayout {
-    let style = TextStyle::from_computed(style);
-    TextLayout::build(
-        text,
-        &style,
-        cx.fonts,
-        None,
-        WrapMode::None,
-        Ellipsize::None,
-    )
-}
-
-/// How far a line has to move to the left for what is `wide` and at `start` to be in the `width`
-/// that is shown, or if that is too wide what is before the caret, `shift` into it.
-fn least_scroll(start: f32, wide: f32, shift: f32, width: f32) -> f32 {
-    let whole = (start + wide - width).min(start);
-    whole.max(start + shift - width).max(0.0)
-}
-
-/// What is being composed, on a line of its own.
-pub(crate) struct ComposedLine {
-    layout: TextLayout,
-    /// Where the caret is on it, if there is to be one.
-    pub(crate) caret: Option<f32>,
-    marked: std::ops::Range<usize>,
-}
-
-impl ComposedLine {
-    /// With `shown` telling where in the layout an offset in the text of `preedit` is.
-    fn new(layout: TextLayout, preedit: &Preedit, shown: impl Fn(usize) -> usize) -> Self {
-        let caret = preedit.caret().map(|at| layout.caret_rect(shown(at)).x);
-        let marked = preedit.marked();
-        Self {
-            layout,
-            caret,
-            marked: shown(marked.start)..shown(marked.end),
-        }
-    }
-
-    /// For a text view, which hides nothing.
-    pub(crate) fn of(
-        preedit: &Preedit,
-        style: &ComputedStyle,
-        cx: &mut crate::paint::PaintCx<'_>,
-    ) -> Self {
-        Self::new(preedit_layout(&preedit.text, style, cx), preedit, |at| at)
-    }
-
-    /// How far to move the line it is on to the left, with this at `start` there, to have it in
-    /// the `width` that is shown. If it is too wide it is what is before the caret.
-    pub(crate) fn scroll_for(&self, start: f32, width: f32) -> f32 {
-        least_scroll(
-            start,
-            self.layout.size().0,
-            self.caret.unwrap_or(0.0),
-            width,
-        )
-    }
-
-    /// Paint it from `at` on.
-    pub(crate) fn draw(
-        &self,
-        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
-        at: (f32, f32),
-        style: &ComputedStyle,
-        cx: &crate::paint::PaintCx<'_>,
-    ) {
-        for rect in self.layout.selection_rects(self.marked.clone()) {
-            let (x, y) = (at.0 + rect.x, at.1 + rect.y);
-            let placed = crate::layout::Rect::new(x, y, rect.width, rect.height);
-            crate::scale::draw_rect(canvas, &placed, &selection_paint(style, cx));
-        }
-        self.layout.draw(canvas, at, style.color());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Privacy, TextEditState, UndoStack, clamp_to_boundary};
@@ -1423,6 +1453,41 @@ mod tests {
         let parent = Node::new("entry");
         let state = TextEditState::build(&parent, text, Privacy::Shown, &mut hx.cx());
         (hx, state)
+    }
+
+    /// What was composed for all to see is wiped as what a hidden text has.
+    // Mutation check: leave it as it is.
+    #[test]
+    fn what_is_composed_is_secret_once_the_text_is_hidden() {
+        let (mut hx, mut edit) = edit_with("ab");
+        edit.preedit = Some(Preedit {
+            text: "cd".into(),
+            cursor_begin: 2,
+            cursor_end: 2,
+        });
+        edit.compose(hx.cx().fonts);
+        assert!(edit.composing().is_some_and(|it| !it.is_secret));
+        edit.set_visibility(false);
+        assert!(edit.composing().is_some_and(|it| it.is_secret));
+    }
+
+    /// What is composed goes to where the selection begins, which is where an input method shows what
+    /// there is to choose from.
+    // Mutation check: take where the caret is.
+    #[test]
+    fn with_a_selection_the_place_is_where_that_begins() {
+        let (hx, mut edit) = edit_with("hello world");
+        let node = Node::new("entry");
+        let tree = hx.laid_out(&node);
+        (edit.has_focus, edit.shown_width) = (true, 1000.0);
+        let mut place = |cursor, anchor| {
+            (edit.cursor, edit.anchor) = (cursor, anchor);
+            edit.place(&tree, &node)
+        };
+        let (start, end) = (place(2, None), place(8, None));
+        assert_ne!(start, end);
+        assert_eq!(place(8, Some(2)), start);
+        assert_eq!(place(2, Some(8)), start);
     }
 
     /// A sheet can say what colour the placeholder has, and has it as it says.
@@ -1452,6 +1517,106 @@ mod tests {
         };
         assert!(shows_red("placeholder_text_color"));
         assert!(!shows_red("another_color"));
+    }
+
+    /// What is composed stands on the line of the text, also if one of them has a character that
+    /// is higher than the line, and that is not cut off.
+    // Mutation checks: draw it from the top of the line, in a field and in a text view; clip it to
+    // the line, in either.
+    #[test]
+    fn what_is_composed_is_on_the_line_of_the_text() {
+        use crate::view::{App, Cmd, View, app::ScriptStep, builders as w};
+        use crate::window::{InputEvent, SurfaceTarget};
+        const SIZE: (u32, u32) = (200, 100);
+        if !crate::text::is_higher_than_a_line("〱") {
+            return;
+        }
+        // Where each letter begins and ends from top to bottom, from left to right.
+        let letters = |is_view: bool, text: &'static str, composed: &'static str| {
+            let view = move |(): &()| -> View<()> {
+                let field = if is_view {
+                    w::text_view(text).on_change(|_| ())
+                } else {
+                    crate::widgets::entry::entry(text).on_change(|_| ())
+                };
+                field
+                    .halign(crate::layout::Align::Fill)
+                    .valign(crate::layout::Align::Center)
+            };
+            let css = "* { min-height: 0; padding: 0; border: none; background: #fff; \
+                       color: #f00; font-size: 24px; outline: none; }";
+            let sym = xkbcommon::xkb::keysyms::KEY_End.into();
+            let end = crate::window::keyboard::KeyEvent {
+                keycode: 0,
+                keysym: sym,
+                base: sym,
+                utf8: None,
+                mods: crate::window::keyboard::Mods::empty(),
+                consumed: crate::window::keyboard::Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            };
+            let frames = App::new((), |(): &mut (), ()| Cmd::None, view)
+                .with_autofocus_first(true)
+                .with_sheet(crate::css::cascade::CompiledSheet::compile(css))
+                .with_fonts(crate::text::FontDatabase::new())
+                .run_offscreen(
+                    SIZE,
+                    std::rc::Rc::new(crate::anim::ManualClock::new()),
+                    vec![
+                        ScriptStep::Event(InputEvent::KeyboardEnter {
+                            serial: 1,
+                            target: SurfaceTarget::Window,
+                        }),
+                        ScriptStep::Advance(Duration::from_millis(16)),
+                        ScriptStep::Event(InputEvent::Key(end)),
+                        ScriptStep::Event(InputEvent::ImePreedit {
+                            text: composed.into(),
+                            cursor_begin: -1,
+                            cursor_end: -1,
+                        }),
+                        ScriptStep::Advance(Duration::from_millis(16)),
+                        ScriptStep::Capture,
+                    ],
+                )
+                .expect("the offscreen loop runs");
+            let is_ink = |x, y| frames.pixel(0, x, y).is_some_and(|it| it.1 < 128);
+            let mut letters: Vec<(u32, u32)> = Vec::new();
+            let mut is_in_one = false;
+            for x in 0..SIZE.0 {
+                let mut ink: Vec<u32> = (0..SIZE.1).filter(|y| is_ink(x, *y)).collect();
+                // The line below what is composed is no part of a letter.
+                let gap = ink.windows(2).rposition(|two| two[1] > two[0] + 1);
+                let last = gap.map_or(0, |gap| gap + 1);
+                if ink.get(last).is_some_and(|y| *y > 58) && ink.len() - last <= 2 {
+                    ink.truncate(last);
+                }
+                if let (Some(top), Some(bottom)) = (ink.first(), ink.last()) {
+                    if !is_in_one {
+                        letters.push((*top, *bottom));
+                    }
+                    let last = letters.last_mut().expect("one");
+                    *last = (last.0.min(*top), last.1.max(*bottom));
+                }
+                is_in_one = !ink.is_empty();
+            }
+            letters
+        };
+        for is_view in [false, true] {
+            let mut heights = Vec::new();
+            for (text, composed) in [("〱H", "H"), ("H", "〱H")] {
+                let mut letters = letters(is_view, text, composed);
+                assert_eq!(letters.len(), 3, "{is_view} {text}: {letters:?}");
+                let highest = (0..3).max_by_key(|at| letters[*at].1 - letters[*at].0);
+                let high = letters.remove(highest.expect("three"));
+                assert_eq!(letters[0], letters[1], "{is_view} {text}: {high:?}");
+                assert!(high.0 < letters[0].0, "{is_view} {text}: {high:?}");
+                heights.push(high.1 - high.0);
+            }
+            assert_eq!(heights[0], heights[1], "{is_view}: it is cut off");
+        }
     }
 
     /// The placeholder shows in an empty entry, goes with the first
@@ -1789,6 +1954,40 @@ mod tests {
         edit.max_length = Some(4);
         assert!(!edit.apply_ime_commit("e", Duration::ZERO));
         assert_eq!(edit.buffer, "xbcd");
+    }
+
+    /// A text with room for so many bytes has no more, and no half of a character.
+    // Mutation checks: leave out the limit; cut at it; do not count what is selected.
+    #[test]
+    fn a_limit_in_bytes_cuts_no_character() {
+        let (_hx, mut edit) = edit_with("abc");
+        (edit.max_bytes, edit.anchor) = (Some(8), Some(2));
+        // An `e` with an accent of its own, which is three bytes.
+        assert!(edit.apply_ime_commit("中e\u{301}国", Duration::ZERO));
+        assert_eq!(edit.buffer, "ab中e\u{301}");
+        assert!(!edit.apply_ime_commit("x", Duration::ZERO));
+        // There is room for the `e` alone.
+        let (_hx, mut edit) = edit_with("abc");
+        edit.max_bytes = Some(7);
+        assert!(edit.apply_ime_commit("中e\u{301}", Duration::ZERO));
+        assert_eq!(edit.buffer, "abc中");
+    }
+
+    /// With a letter that there is no room for, neither what it is typed over nor what is selected
+    /// goes.
+    // Mutation checks: take it away; leave it selected.
+    #[test]
+    fn what_has_no_room_overwrites_nothing() {
+        let (_hx, mut edit) = edit_with("abc");
+        (edit.max_bytes, edit.overwrite, edit.cursor) = (Some(4), true, 0);
+        assert!(!edit.apply_ime_commit("中", Duration::ZERO));
+        assert_eq!((edit.buffer.as_str(), edit.cursor), ("abc", 0));
+        assert!(edit.selection().is_empty(), "it looks selected");
+        assert!(edit.apply_ime_commit("é", Duration::ZERO));
+        assert_eq!((edit.buffer.as_str(), edit.cursor), ("ébc", 2));
+        edit.anchor = Some(3);
+        assert!(!edit.apply_ime_commit("中", Duration::ZERO));
+        assert_eq!((edit.buffer.as_str(), edit.selection()), ("ébc", 2..3));
     }
 
     /// What is pasted is one line, without the end that it was copied with.

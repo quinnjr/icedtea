@@ -12,7 +12,7 @@ use crate::layout::Rect;
 use crate::paint::fill_paint;
 use crate::paint::shadow::{blit_blurred, whole_px};
 use crate::scale::{draw_line, in_pixels};
-use crate::text::ShapedText;
+use crate::text::{ShapedText, TextMetrics};
 
 /// The rects a `text-decoration-line` set paints, top-first.
 ///
@@ -67,11 +67,23 @@ pub fn decoration_rects(
 /// text 5.8px above where GTK and every browser draw it.
 #[must_use]
 pub fn half_leading(text: &ShapedText, line_height: f32) -> f32 {
-    let ink = text.metrics.ascent.max(0.0) + text.metrics.descent.max(0.0);
+    leading_above(&text.metrics, line_height)
+}
+
+fn leading_above(metrics: &TextMetrics, line_height: f32) -> f32 {
+    let ink = metrics.ascent.max(0.0) + metrics.descent.max(0.0);
     if !line_height.is_finite() || line_height <= ink {
         return 0.0;
     }
     (line_height - ink) / 2.0
+}
+
+/// How far down to paint `text` in a box of `height` for it to stand where one of plain letters
+/// does there: what is higher than those goes out of the box.
+pub(crate) fn as_if_plain(text: &ShapedText, height: f32) -> f32 {
+    let own = text.own_line();
+    let plain = leading_above(&own, height) + own.ascent;
+    plain - half_leading(text, height) - text.metrics.ascent
 }
 
 /// Paint one shaped run inside `content` (the content box).

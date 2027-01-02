@@ -91,12 +91,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         Kind::EditableLabel
     }
 
-    fn caret_place(
+    fn input_shown(
         &self,
         tree: &crate::layout::LayoutTree,
         node: &Node,
-    ) -> Option<crate::text_input::CaretPlace> {
-        self.edit.shown_place(tree, node)
+    ) -> Option<crate::text_input::Snapshot> {
+        self.edit
+            .input_shown(ContentHint::NONE, ContentPurpose::Normal, tree, node)
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
@@ -253,7 +254,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         // back to a zero-content-box default (`EntryC`'s controller hit the
         // same gap; its own `CARET_WIDTH_PX` floor is reused here).
         self.edit.reshape(cx);
+        self.edit.compose(cx.fonts);
         let (w, h) = self.edit.layout.size();
+        // As wide as it is with what is composed: nothing of it is cut off.
+        let w = self.edit.composing().map_or(w, |it| it.layout.size().0);
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
@@ -279,12 +283,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
         let content = self.edit.line_rect(alloc.content_box);
-        self.edit
-            .layout
-            .draw(canvas, (content.x, content.y), style.color());
-        // A preedit is only ever staged while editing (see `on_event`'s
-        // gate), so this is a no-op in label mode.
-        self.edit.paint_preedit(canvas, &content, style, cx);
+        // A preedit is only ever staged while editing (see `on_event`'s gate).
+        self.edit.paint_text(canvas, &content, style, cx);
         if self.editing {
             self.edit.paint_caret(canvas, &content, style, cx);
         }

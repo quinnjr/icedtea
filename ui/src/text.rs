@@ -10,6 +10,14 @@
 //! and stop there: nothing here hands them on to `skia-rs-text`'s
 //! `Shaper`, so they are dropped there with a one-time warning rather than
 //! silently ignored.
+//!
+//! What the face of a text has no glyph for is drawn with that of another font
+//! (see [`fallback`]).
+
+mod fallback;
+pub(crate) use fallback::Lacking;
+#[cfg(test)]
+pub(crate) use fallback::is_higher_than_a_line;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -24,7 +32,7 @@ use std::sync::{LazyLock, Mutex};
 use skia_rs_safe::canvas::Canvas;
 use skia_rs_safe::core::Point;
 use skia_rs_safe::paint::Paint;
-use skia_rs_safe::text::{Font, Shaper, TextBlob, TextBlobBuilder, Typeface};
+use skia_rs_safe::text::{Font, ShapedRun as FontRun, Shaper, TextBlob, TextBlobBuilder, Typeface};
 
 use zeroize::Zeroize;
 
@@ -162,15 +170,29 @@ pub struct ShapedText {
     pub face: FontFace,
     /// The size the run was shaped at.
     pub size_px: f32,
+    /// How much of the ascent and the descent is for characters of another font, which are higher
+    /// than the line that the text's own font has.
+    higher: (f32, f32),
     /// How far each part of the text goes that is drawn as one, by the byte (of the text as it is
-    /// transformed) at which it begins, in the order of the text.
-    advances: Vec<(usize, f32)>,
+    /// transformed) at which it begins, in the order of the text, and how far from the left that is.
+    advances: Vec<(usize, f32, f32)>,
 }
 
 /// How many glyphs are in one of [`ShapedText::blobs`] at most.
 const BLOB_GLYPHS: usize = 256;
 
 impl ShapedText {
+    /// The extents with the line that the font of the text has, whatever is in the text.
+    pub(crate) fn own_line(&self) -> TextMetrics {
+        let (above, below) = self.higher;
+        TextMetrics {
+            ascent: self.metrics.ascent - above,
+            descent: self.metrics.descent - below,
+            line_height: self.metrics.line_height - above - below,
+            ..self.metrics
+        }
+    }
+
     /// Draw what may show of it, the baseline beginning at `(x, y)`.
     pub fn draw(&self, canvas: &mut Canvas<'_>, x: f32, y: f32, paint: &Paint) {
         // A glyph may go further than its own place, but not by this much.
@@ -195,7 +217,7 @@ impl ShapedText {
     fn reach(&self, ends: &[(usize, usize)]) -> Vec<f32> {
         let mut out = Vec::with_capacity(ends.len());
         let mut x = 0.0f32;
-        for (index, (_, advance)) in self.advances.iter().enumerate() {
+        for (index, (_, advance, _)) in self.advances.iter().enumerate() {
             let next = self.advances.get(index + 1).map_or(usize::MAX, |it| it.0);
             let within = ends[out.len()..].iter().take_while(|end| end.1 <= next);
             let count = within.count();
@@ -237,14 +259,21 @@ struct BoundedCache<K, V> {
     entries: HashMap<K, V>,
     order: VecDeque<K>,
     capacity: usize,
+    /// What is done with a key that is not needed any more: one with a secret is wiped.
+    dispose: fn(K),
 }
 
 impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
     fn new(capacity: usize) -> Self {
+        Self::disposing(capacity, drop)
+    }
+
+    fn disposing(capacity: usize, dispose: fn(K)) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
             capacity: capacity.max(1),
+            dispose,
         }
     }
 
@@ -253,14 +282,16 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
     }
 
     fn insert(&mut self, key: K, value: V) {
-        if self.entries.insert(key.clone(), value).is_none() {
-            self.order.push_back(key);
+        if let Some(old) = self.entries.get_mut(&key) {
+            *old = value;
+            (self.dispose)(key);
+            return;
         }
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
         while self.entries.len() > self.capacity {
             match self.order.pop_front() {
-                Some(oldest) => {
-                    self.entries.remove(&oldest);
-                }
+                Some(oldest) => self.remove(oldest),
                 // Unreachable while `order` and `entries` agree; breaking
                 // rather than looping keeps a bookkeeping bug from hanging
                 // the UI thread.
@@ -269,14 +300,26 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
         }
     }
 
+    /// `key` is not in `order` any more.
+    fn remove(&mut self, key: K) {
+        if let Some((same, _)) = self.entries.remove_entry(&key) {
+            (self.dispose)(same);
+        }
+        (self.dispose)(key);
+    }
+
     fn forget(&mut self, mut which: impl FnMut(&K) -> bool) {
-        self.entries.retain(|key, _| !which(key));
-        self.order.retain(|key| self.entries.contains_key(key));
+        for key in std::mem::take(&mut self.order) {
+            if which(&key) {
+                self.remove(key);
+            } else {
+                self.order.push_back(key);
+            }
+        }
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.forget(|_| true);
     }
 
     fn len(&self) -> usize {
@@ -338,6 +381,7 @@ pub struct FontDatabase {
     typefaces: BoundedCache<(PathBuf, u32), Option<Arc<Typeface>>>,
     faces: BoundedCache<String, Option<FontFace>>,
     shapes: BoundedCache<OwnedShapeKey, Rc<ShapedText>>,
+    fallbacks: fallback::Fallbacks,
     shaper: Shaper,
 }
 
@@ -366,6 +410,7 @@ impl FontDatabase {
                     typefaces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     faces: BoundedCache::new(FACE_CACHE_CAPACITY),
                     shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
+                    fallbacks: fallback::Fallbacks::default(),
                     shaper: Shaper::new(),
                 }
             }
@@ -399,6 +444,7 @@ impl FontDatabase {
             typefaces: BoundedCache::new(FACE_CACHE_CAPACITY),
             faces: BoundedCache::new(FACE_CACHE_CAPACITY),
             shapes: BoundedCache::new(SHAPE_CACHE_CAPACITY),
+            fallbacks: fallback::Fallbacks::default(),
             shaper: Shaper::new(),
         }
     }
@@ -480,14 +526,20 @@ impl FontDatabase {
     }
 
     /// Have `lay_out` keep nothing in the cache, for a text that is a password: what it shapes is
-    /// forgotten, and the text of that wiped.
-    pub(crate) fn apart<T>(&mut self, lay_out: impl FnOnce(&mut FontDatabase) -> T) -> T {
-        let own = BoundedCache::new(SHAPE_CACHE_CAPACITY);
+    /// forgotten, and the text of that wiped. Only `lacking` has something of it after that.
+    pub(crate) fn apart<T>(
+        &mut self,
+        lacking: &mut Lacking,
+        lay_out: impl FnOnce(&mut FontDatabase) -> T,
+    ) -> T {
+        let own = BoundedCache::disposing(SHAPE_CACHE_CAPACITY, |mut key: OwnedShapeKey| {
+            key.text.zeroize()
+        });
         let kept = std::mem::replace(&mut self.shapes, own);
+        let before = self.fallbacks.go_apart(Some(std::mem::take(lacking)));
         let laid_out = lay_out(self);
-        let own = std::mem::replace(&mut self.shapes, kept);
-        let keys = own.entries.into_keys().chain(own.order);
-        keys.for_each(|mut key| key.text.zeroize());
+        *lacking = self.fallbacks.go_apart(before).unwrap_or_default();
+        std::mem::replace(&mut self.shapes, kept).clear();
         laid_out
     }
 
@@ -518,11 +570,24 @@ impl FontDatabase {
 
         let owned = OwnedShapeKey::from_key(key);
         if let Some(cached) = self.shapes.get(&owned) {
-            return Rc::clone(cached);
+            let cached = Rc::clone(cached);
+            (self.shapes.dispose)(owned);
+            return cached;
         }
 
         let text = apply_text_transform(key.text, key.transform);
         let shaped = Rc::new(self.shape_uncached(&text, key));
+        if let Cow::Owned(mut text) = text
+            && self.fallbacks.are_apart()
+        {
+            text.zeroize();
+        }
+        if self.fallbacks.was_put_off() {
+            // Whoever lays it out again finds a font for it, if there is one. See
+            // `TextLayout::is_waiting`.
+            (self.shapes.dispose)(owned);
+            return shaped;
+        }
         if owned.text.len() > LONG_TEXT {
             self.shapes.forget(|key| key.text.len() > LONG_TEXT);
         }
@@ -541,6 +606,7 @@ impl FontDatabase {
         };
         let Some(font) = self.font(key.face, size_px) else {
             return ShapedText {
+                higher: (0.0, 0.0),
                 blobs: Vec::new(),
                 metrics: TextMetrics {
                     width: 0.0,
@@ -553,6 +619,7 @@ impl FontDatabase {
                 advances: Vec::new(),
             };
         };
+        // `FontMetrics::ascent` is negative (above the baseline).
         let font_metrics = font.metrics();
         let spacing = if key.letter_spacing_px.is_finite() {
             key.letter_spacing_px
@@ -560,16 +627,32 @@ impl FontDatabase {
             0.0
         };
 
-        let runs = if text.is_empty() {
+        let mut runs = if text.is_empty() {
             None
         } else {
             self.shaper.shape_auto(text, &font)
         };
+        let is_lacking = |run: &FontRun| run.glyphs.iter().any(|it| it.glyph_id.0 == 0);
+        let (mut ascent, mut descent) = (-font_metrics.ascent, font_metrics.descent);
+        let mut line_height = font_metrics.line_height();
+        let mut higher = (0.0, 0.0);
+        if let Some(whole) = runs.as_mut().filter(|runs| runs.iter().any(is_lacking)) {
+            // Only what does not fit makes the line higher: one with a Chinese name is as high as
+            // the others, and one with Tibetan is not cut off.
+            let (above, below) = self.fall_back(whole, text, key.face, &font);
+            higher = (
+                (above - ascent).max(0.0).ceil(),
+                (below - descent).max(0.0).ceil(),
+            );
+            ascent += higher.0;
+            descent += higher.1;
+            line_height += higher.0 + higher.1;
+        }
 
         let mut blobs = Vec::new();
         let mut pen_x = 0.0f32;
         let mut any = false;
-        let mut advances: Vec<(usize, f32)> = Vec::new();
+        let mut advances: Vec<(usize, f32, f32)> = Vec::new();
         if let Some(runs) = runs.as_ref() {
             for run in runs {
                 let mut glyphs = Vec::with_capacity(run.glyphs.len());
@@ -577,11 +660,12 @@ impl FontDatabase {
                 for glyph in &run.glyphs {
                     glyphs.push(glyph.glyph_id.0);
                     positions.push(Point::new(pen_x + glyph.x_offset, glyph.y_offset));
-                    pen_x += glyph.x_advance + spacing;
                     advances.push((
                         run.start + glyph.cluster as usize,
                         glyph.x_advance + spacing,
+                        pen_x,
                     ));
+                    pen_x += glyph.x_advance + spacing;
                 }
                 any |= !glyphs.is_empty();
                 let glyphs = glyphs.chunks(BLOB_GLYPHS);
@@ -601,31 +685,32 @@ impl FontDatabase {
         } else if text.is_empty() {
             0.0
         } else {
-            let mut of = |(at, ch): (usize, char)| {
+            let mut of = |x: f32, (at, ch): (usize, char)| {
                 let advance = font.measure_text(ch.encode_utf8(&mut [0; 4])) + spacing;
-                advances.push((at, advance));
-                advance
+                advances.push((at, advance, x));
+                x + advance
             };
-            text.char_indices().map(&mut of).sum()
+            text.char_indices().fold(0.0, &mut of)
         };
         // From right to left, the last is the first.
-        advances.sort_by_key(|(at, _)| *at);
+        advances.sort_by_key(|(at, ..)| *at);
         advances.dedup_by(|next, one| {
             let is_same = next.0 == one.0;
             if is_same {
                 one.1 += next.1;
+                one.2 = one.2.min(next.2);
             }
             is_same
         });
 
         ShapedText {
             blobs,
+            higher,
             metrics: TextMetrics {
                 width,
-                // `FontMetrics::ascent` is negative (above the baseline).
-                ascent: -font_metrics.ascent,
-                descent: font_metrics.descent,
-                line_height: font_metrics.line_height(),
+                ascent,
+                descent,
+                line_height,
             },
             face: key.face.clone(),
             size_px,
@@ -653,6 +738,7 @@ impl FontDatabase {
         self.typefaces.clear();
         self.faces.clear();
         self.shapes.clear();
+        self.fallbacks.forget();
         #[cfg(feature = "fontconfig")]
         self.matched
             .lock()
@@ -727,10 +813,12 @@ fn fc_match_once(
 }
 
 /// One `FcPattern` carrying the whole family list in priority order plus
-/// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`, then `FcFontMatch` — the same path `fc-match` takes, so aliases, generic families and user rules in
-/// `~/.config/fontconfig` are honoured without any special-casing here.
+/// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`.
 #[cfg(feature = "fontconfig")]
-fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFace> {
+fn fc_pattern<'fc>(
+    fc: &'fc fontconfig::Fontconfig,
+    query: &FontQuery<'_>,
+) -> Option<fontconfig::Pattern<'fc>> {
     let mut pattern = fontconfig::Pattern::new(fc).ok()?;
     for family in query.families {
         for name in family_names(family) {
@@ -749,28 +837,37 @@ fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFa
     let _ = pattern.add_integer(fontconfig::FC_WEIGHT, css_weight_to_fc(query.weight));
     let _ = pattern.add_integer(fontconfig::FC_SLANT, css_style_to_fc_slant(query.style));
     let _ = pattern.add_integer(fontconfig::FC_WIDTH, css_stretch_to_fc(query.stretch));
+    Some(pattern)
+}
 
-    // `font_match` runs FcConfigSubstitute + FcDefaultSubstitute itself, and
-    // the pattern it returns borrows this one -- copy everything out here.
-    let matched = match pattern.font_match() {
-        Ok(matched) => matched,
-        Err(error) => {
-            tracing::debug!(?error, "FcFontMatch found nothing");
-            return None;
-        }
-    };
-    let path = PathBuf::from(matched.filename().ok()?);
-    let index = matched.face_index().unwrap_or(0);
-    let family = matched
+/// The font that `found` is: everything is copied out of it.
+#[cfg(feature = "fontconfig")]
+fn fc_face(found: &fontconfig::Pattern<'_>) -> Option<FontFace> {
+    let family = found
         .get_string(fontconfig::FC_FAMILY)
-        .or_else(|_| matched.name())
+        .or_else(|_| found.name())
         .map(str::to_owned)
         .unwrap_or_default();
     Some(FontFace {
-        path,
-        index,
+        path: PathBuf::from(found.filename().ok()?),
+        index: found.face_index().unwrap_or(0),
         family,
     })
+}
+
+/// `FcFontMatch` for [`fc_pattern`] — the same path `fc-match` takes, so aliases, generic
+/// families and user rules in `~/.config/fontconfig` are honoured without any special-casing here.
+#[cfg(feature = "fontconfig")]
+fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFace> {
+    // `font_match` runs FcConfigSubstitute + FcDefaultSubstitute itself, and
+    // the pattern it returns borrows this one.
+    match fc_pattern(fc, query)?.font_match() {
+        Ok(matched) => fc_face(&matched),
+        Err(error) => {
+            tracing::debug!(?error, "FcFontMatch found nothing");
+            None
+        }
+    }
 }
 
 /// The no-fontconfig path: a named family that is itself a readable font file
@@ -815,6 +912,9 @@ fn face_from_file(path: &Path) -> Option<FontFace> {
 /// Read a font file and parse the face `index` of it into a [`Typeface`],
 /// with no caching.
 fn load_typeface(path: &Path, index: u32) -> Option<Arc<Typeface>> {
+    if let Some(data) = fallback::Mapped::large(path) {
+        return Typeface::from_shared_data(Arc::new(data), index).map(Arc::new);
+    }
     let data = std::fs::read(path).ok()?;
     Typeface::from_data_with_index(data, index).map(Arc::new)
 }
@@ -1457,6 +1557,7 @@ impl Look {
         match self.face.as_ref() {
             Some(face) => fonts.shape(&self.style.shape_key(text, face)),
             None => Rc::new(ShapedText {
+                higher: (0.0, 0.0),
                 blobs: Vec::new(),
                 metrics: TextMetrics {
                     width: 0.0,
@@ -1489,6 +1590,7 @@ struct Shown {
 }
 
 /// A stretch of a line in one look.
+#[derive(Clone)]
 struct ShapedRun {
     shaped: Rc<ShapedText>,
     /// Its left edge, from the line's.
@@ -1501,6 +1603,7 @@ struct ShapedRun {
 }
 
 /// One laid-out line of a [`TextLayout`].
+#[derive(Clone)]
 struct ShapedLine {
     /// Byte range of this line within the layout's own `text`.
     range: std::ops::Range<usize>,
@@ -1544,12 +1647,15 @@ pub struct TextLayout {
     /// was not ellipsized, and the shortened form for one that was. Diagnostics
     /// and tests only; painting goes through the shaped runs.
     line_display: Vec<String>,
+    is_waiting: bool,
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many paragraphs have been laid out.
     pub(crate) static LAYOUTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many layouts were wiped.
+    pub(crate) static WIPED_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How much wider than its room a text may be and still fit.
@@ -1581,6 +1687,52 @@ pub struct Fit {
 struct LineEnd {
     ellipsize: Ellipsize,
     force: bool,
+}
+
+/// The line below letters of `size` that stand on `baseline`, `across` from where to how wide.
+fn underline(
+    canvas: &mut Canvas<'_>,
+    (x, width): (f32, f32),
+    baseline: f32,
+    size: f32,
+    paint: &Paint,
+) {
+    let thick = (size / 14.0).round().max(1.0);
+    let mut y = baseline + size * 0.1;
+    // Between, it is as far below the letters wherever they are.
+    if crate::scale::painting().as_whole().is_some() {
+        y = y.round();
+    }
+    crate::scale::draw_line(canvas, &Rect::new(x, y, width, thick), paint);
+}
+
+impl ShapedLine {
+    /// From where on and how wide the letters of `range` are, from left to right, of a line in one
+    /// look. They are apart if some go from right to left.
+    fn shown(&self, range: &std::ops::Range<usize>) -> Vec<(f32, f32)> {
+        let Some(run) = self.runs.first() else {
+            return Vec::new();
+        };
+        let advances = &run.shaped.advances;
+        let mut parts = Vec::new();
+        for (index, (at, advance, x)) in advances.iter().enumerate() {
+            let from = self.range.start + at;
+            let next = advances.get(index + 1);
+            let to = next.map_or(self.range.end, |next| self.range.start + next.0);
+            if from < range.end && to > range.start {
+                parts.push((run.x + x, *advance));
+            }
+        }
+        parts.sort_by(|one, other| one.0.total_cmp(&other.0));
+        parts.dedup_by(|next, one: &mut (f32, f32)| {
+            let is_beside = next.0 - (one.0 + one.1) < 0.1;
+            if is_beside {
+                one.1 = (next.0 + next.1 - one.0).max(one.1);
+            }
+            is_beside
+        });
+        parts
+    }
 }
 
 impl TextLayout {
@@ -1623,6 +1775,7 @@ impl TextLayout {
             .width
             .filter(|w| w.is_finite() && *w > 0.0)
             .map(|w| w + ROUNDING_PX);
+        let put_off = fonts.fallbacks.put_off();
         let styled = Styled::new(text, spans, style, fonts);
         let mut layout = TextLayout {
             text: text.to_owned(),
@@ -1630,6 +1783,7 @@ impl TextLayout {
             width: 0.0,
             height: 0.0,
             line_display: Vec::new(),
+            is_waiting: false,
         };
 
         // Paragraphs first: a hard newline always breaks, whatever `wrap` says.
@@ -1684,6 +1838,7 @@ impl TextLayout {
             layout.lines.push(line);
         }
         layout.height = top;
+        layout.is_waiting = fonts.fallbacks.put_off() != put_off;
         layout
     }
 
@@ -1781,6 +1936,8 @@ impl TextLayout {
 
     /// Have nothing of the text left in memory. There is nothing to draw any more.
     pub(crate) fn wipe(&mut self) {
+        #[cfg(test)]
+        WIPED_LAYOUTS.set(WIPED_LAYOUTS.get() + 1);
         self.text.zeroize();
         self.line_display.iter_mut().for_each(Zeroize::zeroize);
         self.lines.clear();
@@ -1828,17 +1985,99 @@ impl TextLayout {
                     canvas.restore();
                 }
                 if run.underline && run.width > 0.0 {
-                    let thick = (size / 14.0).round().max(1.0);
-                    let mut y = baseline + size * 0.1;
-                    // Between, it is as far below the letters wherever they are.
-                    if scale.as_whole().is_some() {
-                        y = y.round();
-                    }
-                    let line = Rect::new(x, y, run.width, thick);
-                    crate::scale::draw_line(canvas, &line, &paint);
+                    underline(canvas, (x, run.width), baseline, size, &paint);
                 }
             }
         }
+    }
+
+    /// Draw a line below the letters of `range`, which are drawn from `origin` on.
+    pub(crate) fn draw_underline(
+        &self,
+        canvas: &mut Canvas<'_>,
+        origin: (f32, f32),
+        color: Rgba,
+        range: std::ops::Range<usize>,
+    ) {
+        let paint = crate::paint::fill_paint(color);
+        for line in &self.lines {
+            let Some(run) = line.runs.first() else {
+                continue;
+            };
+            let top = origin.1 + line.top + line.baseline;
+            let baseline = crate::scale::painting().baseline(top);
+            for (x, width) in line.shown(&range) {
+                let across = (origin.0 + x, width);
+                underline(canvas, across, baseline, run.shaped.size_px, &paint);
+            }
+        }
+    }
+
+    /// The rectangles that the letters of `range` are seen in, line by line. Of a text that goes
+    /// from right to left [`Self::selection_rects`] has others, as for the caret.
+    pub(crate) fn shown_rects(&self, range: std::ops::Range<usize>) -> Vec<Rect> {
+        let of = |line: &ShapedLine| {
+            let (top, height) = (line.top, line.height);
+            let parts = line.shown(&range).into_iter();
+            parts.map(move |(x, width)| Rect::new(x, top, width, height))
+        };
+        self.lines.iter().flat_map(of).collect()
+    }
+
+    /// This with `text` for what is at `range`, of which only the paragraph is laid out.
+    pub(crate) fn replaced(
+        &self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        style: &TextStyle,
+        fonts: &mut FontDatabase,
+        (width, wrap): (Option<f32>, WrapMode),
+    ) -> Self {
+        let (before, after) = (&self.text[..range.start], &self.text[range.end..]);
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        let rest = after.find('\n').unwrap_or(after.len());
+        let end = range.end + rest;
+        let paragraph = [&before[start..], text, &after[..rest]].concat();
+        let paragraph = Self::build(&paragraph, style, fonts, width, wrap, Ellipsize::None);
+        let first = self.lines.partition_point(|line| line.range.start < start);
+        let next = self.lines.partition_point(|line| line.range.start <= end);
+
+        let mut out = TextLayout {
+            text: [before, text, after].concat(),
+            lines: self.lines[..first].to_vec(),
+            width: 0.0,
+            height: 0.0,
+            line_display: self.line_display[..first].to_vec(),
+            is_waiting: self.is_waiting || paragraph.is_waiting,
+        };
+        let top = out.lines.last().map_or(0.0, |line| line.top + line.height);
+        let moved = |line: &ShapedLine, by: &dyn Fn(usize) -> usize, top: f32| {
+            let mut line = line.clone();
+            line.range = by(line.range.start)..by(line.range.end);
+            line.carets
+                .iter_mut()
+                .for_each(|caret| caret.0 = by(caret.0));
+            line.top = top;
+            line
+        };
+        let within = paragraph.lines.iter();
+        out.lines
+            .extend(within.map(|line| moved(line, &|at| at + start, top + line.top)));
+        let mut top = top + paragraph.height;
+        for line in &self.lines[next..] {
+            let by = |at: usize| at - range.len() + text.len();
+            out.lines.push(moved(line, &by, top));
+            top += line.height;
+        }
+        out.line_display.extend(paragraph.line_display);
+        out.line_display
+            .extend_from_slice(&self.line_display[next..]);
+        out.width = out
+            .lines
+            .iter()
+            .fold(0.0, |most, line| line.width.max(most));
+        out.height = top;
+        out
     }
 
     /// Which line a caret at `byte` sits on. The end of a line, and a space or
@@ -1849,6 +2088,19 @@ impl TextLayout {
         self.lines
             .partition_point(|line| line.range.start <= byte)
             .saturating_sub(1)
+    }
+
+    /// Whether there are boxes in it only because no font could be looked for at the time. Who
+    /// keeps layouts makes such a one anew as it is next asked for it, which is with the next
+    /// layout of the window. No frame is asked for: until something else changes the boxes stay.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.is_waiting
+    }
+
+    /// How far down the letters stand that are on the line of `byte`.
+    pub(crate) fn baseline(&self, byte: usize) -> f32 {
+        let line = self.lines.get(self.line_of(byte));
+        line.map_or(0.0, |line| line.top + line.baseline)
     }
 
     /// The caret rectangle for `byte`: a zero-width, line-box-tall sliver at
@@ -2766,7 +3018,7 @@ mod tests {
     };
     use std::rc::Rc;
 
-    fn style_for(css: &str) -> ComputedStyle {
+    pub(super) fn style_for(css: &str) -> ComputedStyle {
         let sheet = CompiledSheet::compile(css);
         let node = Node::new("label");
         let mut cx = MatchCx::new();
@@ -3236,6 +3488,33 @@ mod tests {
         tiny.insert(1, 1);
         tiny.insert(2, 2);
         assert_eq!(tiny.len(), 1);
+    }
+
+    /// Both that it has, of each: a password is wiped there.
+    // Mutation checks: drop the key of an entry that is evicted, of one that is replaced, or of one
+    // that is forgotten.
+    #[test]
+    fn a_bounded_cache_disposes_of_each_key_that_it_does_not_need() {
+        thread_local!(static GONE: std::cell::RefCell<Vec<u32>> = const {
+            std::cell::RefCell::new(Vec::new())
+        });
+        let mut cache = super::BoundedCache::disposing(2, |key| {
+            GONE.with_borrow_mut(|gone| gone.push(key));
+        });
+        let mut gone_after = |key| {
+            match key {
+                0 => cache.forget(|key| *key == 2),
+                9 => cache.clear(),
+                _ => cache.insert(key, ()),
+            }
+            GONE.take()
+        };
+        assert!(gone_after(1).is_empty());
+        assert_eq!(gone_after(1), [1]);
+        assert!(gone_after(2).is_empty());
+        assert_eq!(gone_after(3), [1, 1]);
+        assert_eq!(gone_after(0), [2, 2]);
+        assert_eq!(gone_after(9), [3, 3]);
     }
 
     #[test]
@@ -5219,6 +5498,7 @@ mod tests {
         }
         // One glyph for three letters, and then one for one.
         let mut shaped = super::ShapedText {
+            higher: (0.0, 0.0),
             blobs: Vec::new(),
             metrics: super::TextMetrics {
                 width: 40.0,
@@ -5232,12 +5512,98 @@ mod tests {
                 family: String::new(),
             },
             size_px: 10.0,
-            advances: vec![(0, 30.0), (3, 10.0)],
+            advances: vec![(0, 30.0, 0.0), (3, 10.0, 30.0)],
         };
         let ends = [(1, 1), (2, 2), (3, 3), (4, 4)];
         assert_eq!(shaped.reach(&ends), [10.0, 20.0, 30.0, 40.0]);
         // Two for one letter with its accent.
-        shaped.advances = vec![(0, 25.0), (1, 5.0), (3, 10.0)];
+        shaped.advances = vec![(0, 25.0, 0.0), (1, 5.0, 25.0), (3, 10.0, 30.0)];
         assert_eq!(shaped.reach(&ends[2..]), [30.0, 40.0]);
+    }
+
+    /// A text with something put in it, of which one paragraph is laid out, is as if all of it were.
+    // Mutation checks: leave what comes after where it was, across or down; take the wrong lines
+    // for those of the paragraph; lay out all of it.
+    #[test]
+    fn a_replaced_part_of_a_text_is_as_if_it_were_laid_out_anew() {
+        use super::{Ellipsize, TextLayout, WrapMode};
+        let style = ui_style("label { font-size: 14px; }");
+        let mut fonts = FontDatabase::new();
+        let text = "first\n\nalpha bravo charlie\nlast of them\n";
+        for (width, wrap) in [(None, WrapMode::None), (Some(60.0), WrapMode::WordChar)] {
+            for range in [
+                0..0,
+                2..4,
+                6..6,
+                7..7,
+                13..13,
+                13..18,
+                3..9,
+                26..26,
+                27..27,
+                40..40,
+            ] {
+                for new in ["", "wide words", "two\nlines"] {
+                    let whole = [&text[..range.start], new, &text[range.end..]].concat();
+                    let mut of = |text: &str| {
+                        TextLayout::build(text, &style, &mut fonts, width, wrap, Ellipsize::None)
+                    };
+                    let (base, expected) = (of(text), of(&whole));
+                    let fit = (width, wrap);
+                    let got = base.replaced(range.clone(), new, &style, &mut fonts, fit);
+                    let at = format!("{range:?} {new:?} {width:?}");
+                    assert_eq!(got.text(), whole, "{at}");
+                    assert_eq!(got.size(), expected.size(), "{at}");
+                    assert_eq!(got.line_display, expected.line_display, "{at}");
+                    for byte in 0..=whole.len() {
+                        assert_eq!(got.line_of(byte), expected.line_of(byte), "{at} {byte}");
+                        let caret = got.caret_rect(byte);
+                        assert_eq!(caret, expected.caret_rect(byte), "{at} {byte}");
+                    }
+                }
+            }
+        }
+        // The others are not looked at.
+        let mut build = |text: &str| {
+            let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+            TextLayout::build(text, &style, &mut fonts, None, wrap, ellipsize)
+        };
+        let base = build("first\nsecond");
+        fonts.clear_caches();
+        let _ = base.replaced(2..2, "x", &style, &mut fonts, (None, WrapMode::None));
+        assert!(fonts.has_shaped("fixrst") && !fonts.has_shaped("second"));
+    }
+
+    /// What is below a word is where its letters are, also if those go from right to left.
+    // Mutation checks: go by the order of the letters; take all of the line.
+    #[test]
+    fn the_letters_of_a_word_are_where_they_are_drawn() {
+        use super::{Ellipsize, TextLayout, WrapMode};
+        let style = ui_style("label { font-size: 20px; }");
+        let mut fonts = FontDatabase::new();
+        let mut of = |text: &str| {
+            let (wrap, ellipsize) = (WrapMode::None, Ellipsize::None);
+            TextLayout::build(text, &style, &mut fonts, None, wrap, ellipsize)
+        };
+        let latin = of("abcdef");
+        let [first] = latin.shown_rects(0..3)[..] else {
+            panic!("one part");
+        };
+        let [last] = latin.shown_rects(3..6)[..] else {
+            panic!("one part");
+        };
+        assert!(first.x == 0.0 && (last.x - first.right()).abs() < 0.1);
+        assert!((last.right() - latin.size().0).abs() < 0.1);
+        assert_eq!(latin.shown_rects(3..3), []);
+        // Each letter is two bytes.
+        let hebrew = of("\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}");
+        let [first] = hebrew.shown_rects(0..6)[..] else {
+            panic!("one part");
+        };
+        let [last] = hebrew.shown_rects(6..12)[..] else {
+            panic!("one part");
+        };
+        assert!(last.x < 0.1 && (first.x - last.right()).abs() < 0.1);
+        assert!((first.right() - hebrew.size().0).abs() < 0.1);
     }
 }

@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 use icedtea_compositor::decoration::{BUTTON_WIDTH, TITLE_BAR_HEIGHT};
 use icedtea_compositor::lock::open_locker_socket;
 use icedtea_compositor::pixels::{at_scale, step};
-use icedtea_compositor::text::rasterize_title;
+use icedtea_compositor::text::{rasterize_title, title_width};
 use icedtea_contract::Rectangle;
 use icedtea_harness::{
-    CapturedFrame, Compositor, InputMethodClient, OutputChange, OutputManagerClient,
-    ScreencopyClient, SessionLockClient, TestClient, TextInputClient, VirtualKeyboardClient,
-    VirtualPointerClient, runtime_dir,
+    CapturedFrame, Compositor, OutputChange, OutputManagerClient, ScreencopyClient,
+    SessionLockClient, TestClient, VirtualKeyboardClient, VirtualPointerClient, runtime_dir,
 };
 use icedtea_icons::helper::{Helper, install};
 
@@ -482,7 +481,7 @@ fn has_text(
 
 fn width_of(text: &str) -> i32 {
     let mut fonts = cosmic_text::FontSystem::new();
-    icedtea_compositor::ime_overlay::measure_preedit(&mut fonts, text, 0).width
+    title_width(&mut fonts, text)
 }
 
 /// What is said over a locked session is drawn for each scale that its output gets.
@@ -524,55 +523,6 @@ fn the_notice_over_a_locked_session_is_drawn_for_its_output() {
             let shot = screen.capture();
             has_text(&shot, NOTICE, place, size, 0, |_, cover| {
                 Some([(u32::from(cover) * 0xe0 / 255) as u8; 3])
-            })
-            .err()
-        });
-    }
-}
-
-/// So is what an input method has yet to write, at the caret of a program.
-// Mutation checks: draw it for scale 1; leave out the size that it is shown at, for one that is new
-// or for one that there was; put it between pixels.
-#[test]
-fn text_that_is_being_composed_is_drawn_for_its_output() {
-    const TEXTS: [&str; 2] = ["ni", "nihon"];
-    let compositor = Compositor::spawn();
-    let output = OutputManagerClient::outputs(&compositor.socket)[0]
-        .name
-        .clone();
-    OutputManagerClient::apply(&compositor.socket, &output, OutputChange::Scale(1.25));
-    let _keyboard = VirtualKeyboardClient::spawn(&compositor.socket);
-    let mut method = InputMethodClient::spawn(&compositor.socket);
-    let mut field = TextInputClient::spawn(&compositor.socket);
-    assert!(field.wait_until(|c| c.entered() >= 1), "never focused");
-    field.enable();
-    field.commit_with("q", 1, 1, (101, 203, 2, 16));
-    assert!(method.wait_until(|s| s.activates() >= 1), "never activated");
-    let mut screen = ScreencopyClient::spawn(&compositor.socket);
-    for text in TEXTS {
-        method.send_commit(Some(text), None, None);
-        wait_for(text, || {
-            method.pump();
-            field.pump();
-            let Some((x, y)) = compositor.preedit_overlay() else {
-                return Some("it is not there".to_owned());
-            };
-            if x % 4 != 0 || y % 4 != 0 {
-                return Some(format!("it is between pixels: {:?}", (x, y)));
-            }
-            let place = (at_scale(x, 1.25), at_scale(y, 1.25));
-            let caret = at_scale(8 + width_of(text), 1.25);
-            let size = (at_scale(16 + width_of(text), 1.25), 35);
-            let shot = screen.capture();
-            let behind = shot.rgb((place.0 + 1) as usize, (place.1 + 1) as usize);
-            has_text(&shot, text, place, size, 10, |x, cover| {
-                // The edge of a letter has the program behind it, which is not known here.
-                match cover {
-                    _ if x >= caret => None,
-                    0 => Some(behind),
-                    255 => Some([255; 3]),
-                    _ => None,
-                }
             })
             .err()
         });

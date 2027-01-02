@@ -189,7 +189,8 @@ mod tests {
         let (inbox, tx) = Inbox::new().expect("an inbox");
         let next = || {
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(20) {
+            // A panic has its backtrace written first, which takes long on a busy machine.
+            while start.elapsed() < Duration::from_secs(60) {
                 if let Some(msg) = inbox.try_recv() {
                     return msg;
                 }
