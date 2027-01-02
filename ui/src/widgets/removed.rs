@@ -38,6 +38,7 @@ pub(crate) fn default_prop(kind: Kind, name: PropName) -> Prop {
         | (Kind::Scale | Kind::Scrollbar, PropName::Inverted)
         | (Kind::SpinButton, PropName::Wrap) => Prop::Bool(false),
         (Kind::Entry | Kind::Label, PropName::MaxLength)
+        | (Kind::Entry | Kind::PasswordEntry, PropName::MaxBytes)
         | (Kind::DrawingArea, PropName::WidthRequest | PropName::HeightRequest)
         | (Kind::Calendar, PropName::Detail)
         | (Kind::SpinButton, PropName::Digits) => Prop::Int(0),
@@ -192,6 +193,7 @@ mod tests {
             PropName::all_m6(),
             PropName::all_scroll(),
             PropName::all_fields(),
+            &[PropName::MaxBytes],
         ];
         sets.into_iter().flatten().copied()
     }

@@ -1598,6 +1598,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 ScriptStep::Output(to, scale) => {
                     size = to;
                     rt.set_scale(scale);
+                    frames.size = scale.buffer_size(to);
                 }
                 #[cfg(test)]
                 ScriptStep::Later(delta) => {
@@ -2211,14 +2212,65 @@ fn sync_focus<Msg: Clone + 'static>(
     out
 }
 
-/// Where the caret of what has the focus is on its surface.
-fn caret_place<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<crate::text_input::CaretPlace> {
+/// How long an input method counts as being at work after the last thing that it wrote.
+const WRITES: Duration = Duration::from_millis(150);
+
+fn is_of_input_method(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::ImePreedit { .. } | InputEvent::ImeCommit(_) | InputEvent::ImeDelete { .. }
+    )
+}
+
+/// What `cmds` have for the input method, without what is out of date by the next. Nothing yet if
+/// it is of a field that has no place.
+fn take_said<Msg>(cmds: &mut Vec<Cmd<Msg>>) -> Vec<Cmd<Msg>> {
+    let is_nowhere = |cmd: &Cmd<Msg>| match cmd {
+        Cmd::ImeSync(snapshot) => snapshot.cursor_rect == (0, 0, 0, 0),
+        _ => false,
+    };
+    if cmds.iter().any(is_nowhere) {
+        return Vec::new();
+    }
+    let is_said = |cmd: &mut Cmd<Msg>| {
+        matches!(
+            cmd,
+            Cmd::ImeEnable { .. } | Cmd::ImeSync(_) | Cmd::ImeDisable
+        )
+    };
+    let mut said: Vec<Cmd<Msg>> = Vec::new();
+    for cmd in cmds.extract_if(.., is_said) {
+        if matches!(
+            (&cmd, said.last()),
+            (Cmd::ImeSync(_), Some(Cmd::ImeSync(_)))
+        ) {
+            said.pop();
+        }
+        said.push(cmd);
+    }
+    said
+}
+
+/// Whether what waited until an input method is quiet goes out now. Not if there is more to say,
+/// which has that in it: of two messages, what is written before the second is heard is lost.
+fn is_due<Msg>(writes_until: Duration, now: Duration, cmds: &[Cmd<Msg>]) -> bool {
+    let is_said = |cmd: &Cmd<Msg>| {
+        matches!(
+            cmd,
+            Cmd::ImeEnable { .. } | Cmd::ImeSync(_) | Cmd::ImeDisable
+        )
+    };
+    now >= writes_until && !cmds.iter().any(is_said)
+}
+
+/// What an input method is to know of what has the focus: see [`Controller::input_shown`].
+fn input_shown<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<crate::text_input::Snapshot> {
     let node = rt.focus.focus()?;
     let popups = rt.popups.iter().map(|it| (&it.instances, &it.layout));
     std::iter::once((&rt.instances, &rt.layout))
         .chain(popups)
         .find_map(|(instances, tree)| Some((instance_for(instances, &node)?, tree)))
-        .and_then(|(instance, tree)| instance.controller.caret_place(tree, &node))
+        .and_then(|(instance, tree)| instance.controller.input_shown(tree, &node))
 }
 
 /// Whether `node` or any ancestor of it is recorded `display: none`.
@@ -3809,6 +3861,15 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut backlog: VecDeque<InputEvent> = VecDeque::new();
         // When the last paint was done.
         let mut last_paint = Duration::ZERO;
+        // What the input method is to be told of the field, once it is laid out.
+        let mut unsaid = None;
+        // Whether it is to be told of a field at once, as the session with it begins: the next keys
+        // are for it.
+        let mut begins = false;
+        // Until when an input method may be at work on the next word, and whether the caret is
+        // elsewhere since it was told: that waits until then, or goes with the next change.
+        let mut writes_until = Duration::ZERO;
+        let mut has_moved = false;
         // The time that what is on screen was animated to.
         let mut shown_at = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
@@ -3836,6 +3897,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             );
             let still = rt.waits.next_still(now, is_held(&rt));
             wait = [wait, still].into_iter().flatten().min();
+            if has_moved {
+                let left = writes_until.saturating_sub(now);
+                wait = Some(wait.map_or(left, |wait| wait.min(left)));
+            }
             // What the last pass left for this one is not to be slept on.
             if std::mem::take(&mut first_iteration)
                 || !(backlog.is_empty()
@@ -3875,9 +3940,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 let seen = rt.waits.on_input(event, clock.now());
                 rt.queue.extend(seen);
             }
+            let mut is_written = false;
             backlog.extend(events);
             while let Some(event) = backlog.pop_front() {
                 let event = &event;
+                is_written |= is_of_input_method(event);
                 if let InputEvent::Configure { states, .. } = event
                     && states.contains(crate::window::SurfaceStates::ACTIVATED) != is_active
                 {
@@ -3962,6 +4029,30 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             if !(backlog.is_empty() && is_told && rt.cmds.is_empty()) {
                 pump.changed();
             }
+            // At once, and not after the next frame: an input method is quiet now, and what it writes
+            // before it has heard of its last word is lost. What is typed past it has the time to be
+            // told with the place that the caret has then.
+            let said = if is_written {
+                writes_until = now.saturating_add(WRITES);
+                take_said(&mut rt.cmds)
+            } else {
+                Vec::new()
+            };
+            for cmd in said {
+                unsaid = None;
+                match cmd {
+                    Cmd::ImeEnable { hint, purpose } => window.ime_enable(hint, purpose),
+                    Cmd::ImeSync(snapshot) => window.ime_sync(snapshot),
+                    _ => window.ime_disable(),
+                }
+            }
+            if has_moved && is_told && is_due(writes_until, now, &rt.cmds) {
+                has_moved = false;
+                // What else is new is told once it is laid out.
+                if let Some(shown) = input_shown(&rt).filter(|it| window.may_ime_wait(it)) {
+                    window.ime_shown(shown);
+                }
+            }
             // Woken for nothing, as by the callback of the last frame there
             // was a reason for: go back to sleep, and leave what is on screen.
             if !pump.begin(now) {
@@ -3996,9 +4087,19 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             for cmd in window_cmds {
                 match cmd {
                     Cmd::SetTitle(title) => window.set_title(&title),
-                    Cmd::ImeEnable { hint, purpose } => window.ime_enable(hint, purpose),
-                    Cmd::ImeSync(snapshot) => window.ime_sync(snapshot),
-                    Cmd::ImeDisable => window.ime_disable(),
+                    Cmd::ImeEnable { hint, purpose } => {
+                        unsaid = None;
+                        begins = true;
+                        window.ime_enable(hint, purpose);
+                    }
+                    Cmd::ImeSync(snapshot) if std::mem::take(&mut begins) => {
+                        window.ime_sync(snapshot);
+                    }
+                    Cmd::ImeSync(snapshot) => unsaid = Some(snapshot),
+                    Cmd::ImeDisable => {
+                        unsaid = None;
+                        window.ime_disable();
+                    }
                     Cmd::Minimize => window.minimize(),
                     Cmd::ToggleMaximized => window.toggle_maximized(),
                     Cmd::OpenPopup {
@@ -4185,10 +4286,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 }
             }
 
-            // As it is seen from now on. Who has just got the focus told of where it was before
-            // the layout, or of nowhere.
-            if let Some(place) = caret_place(&rt) {
-                window.ime_moved(place);
+            // As it is seen from now on, and all of it at once: what an input method writes before
+            // it has heard of the last thing said to it is lost, as wlroots drops it.
+            let shown = input_shown(&rt);
+            if let Some(snapshot) = unsaid.take() {
+                has_moved = false;
+                window.ime_shown(shown.unwrap_or(snapshot));
+            } else if let Some(shown) = shown {
+                has_moved = window.may_ime_wait(&shown) && clock.now() < writes_until;
+                if !has_moved {
+                    window.ime_shown(shown);
+                }
             }
 
             // What a paint has found, or the check, is owed, too.
@@ -4268,6 +4376,28 @@ mod tests {
     enum Msg {
         Outer,
         Inner,
+    }
+
+    /// What waited for an input method to be quiet does not go out just before what has it in it.
+    // Mutation checks: look at the time only; let it go before the session ends.
+    #[test]
+    fn a_place_does_not_go_before_more_news() {
+        let (at, before) = (Duration::from_millis(150), Duration::from_millis(149));
+        let snapshot = crate::text_input::Snapshot::without_text(
+            crate::text_input::ContentHint::NONE,
+            crate::text_input::ContentPurpose::Normal,
+            (1, 2, 1, 16),
+        );
+        assert!(is_due::<Msg>(at, at, &[]));
+        assert!(!is_due::<Msg>(at, before, &[]));
+        assert!(is_due::<Msg>(at, at, &[Cmd::Minimize]));
+        let enable = Cmd::ImeEnable {
+            hint: 0,
+            purpose: 0,
+        };
+        for news in [Cmd::ImeSync(snapshot), enable, Cmd::ImeDisable] {
+            assert!(!is_due::<Msg>(at, at, &[Cmd::Minimize, news]));
+        }
     }
 
     #[allow(

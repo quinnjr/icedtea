@@ -290,6 +290,8 @@ pub enum PropName {
     AccessibleName,
     /// `Prop::Bool`: Tab stops once at the widget, whatever is in it.
     OneTabStop,
+    /// `Prop::Int`: the most bytes of what is typed into an entry.
+    MaxBytes,
 }
 
 impl PropName {

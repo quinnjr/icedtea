@@ -60,6 +60,23 @@ pub(crate) fn cap_title(text: &str) -> &str {
     &text[..end]
 }
 
+/// How wide `text` is, as [`rasterize_title`] draws it in a band as high as a title bar.
+pub fn title_width(fonts: &mut cosmic_text::FontSystem, text: &str) -> i32 {
+    use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping};
+    let height = crate::decoration::TITLE_BAR_HEIGHT as f32;
+    let mut buffer = Buffer::new(fonts, Metrics::new(height * 0.55, height));
+    let mut buffer = buffer.borrow_with(fonts);
+    buffer.set_size(None, Some(height));
+    buffer.set_text(
+        cap_title(text),
+        &Attrs::new().family(Family::SansSerif),
+        Shaping::Advanced,
+    );
+    buffer.shape_until_scroll(true);
+    let widths = buffer.layout_runs().map(|run| run.line_w.ceil() as i32);
+    widths.max().unwrap_or(0)
+}
+
 pub fn rasterize_title(
     fonts: &mut cosmic_text::FontSystem,
     swash: &mut cosmic_text::SwashCache,
@@ -69,17 +86,48 @@ pub fn rasterize_title(
     pad_x: i32,
     fg: [u8; 4],
 ) -> Option<Vec<u8>> {
+    title_and_lack(fonts, swash, text, (width, height), pad_x, fg).0
+}
+
+/// What [`rasterize_title`] makes of `text`, and whether some of it has no glyph in any font.
+pub(crate) fn title_and_lack(
+    fonts: &mut cosmic_text::FontSystem,
+    swash: &mut cosmic_text::SwashCache,
+    text: &str,
+    (width, height): (i32, i32),
+    pad_x: i32,
+    fg: [u8; 4],
+) -> (Option<Vec<u8>>, bool) {
     if width < 1 || height < 1 {
-        return None;
+        return (None, false);
     }
     let text = cap_title(text);
-    use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping};
 
     // 55% of the band is the usual title-bar proportion (28px band -> ~15px
     // text), floored so a pathologically short band still shapes something
     // rather than asking swash for a zero-size raster. The line height is
     // the whole band, which is what centers the single line inside it.
     let font_px = (height as f32 * 0.55).max(8.0);
+    let drawn = rasterize_line(fonts, swash, text, (width, height), pad_x, fg, font_px);
+    (drawn.pixels, drawn.is_lacking)
+}
+
+/// The least that a title is made smaller for what does not fit in its band.
+const LEAST_SHRINK: f32 = 0.7;
+
+/// `text` in letters of `font_px`. What would be cut off at the top or the bottom, as the signs
+/// above and below a letter are in some scripts, moves the line, and if that is not enough makes it
+/// smaller.
+fn rasterize_line(
+    fonts: &mut cosmic_text::FontSystem,
+    swash: &mut cosmic_text::SwashCache,
+    text: &str,
+    (width, height): (i32, i32),
+    pad_x: i32,
+    fg: [u8; 4],
+    mut font_px: f32,
+) -> Drawn {
+    use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping};
     let metrics = Metrics::new(font_px, height as f32);
     let mut buffer = Buffer::new(fonts, metrics);
     let mut buffer = buffer.borrow_with(fonts);
@@ -94,18 +142,60 @@ pub fn rasterize_title(
     );
     buffer.shape_until_scroll(true);
 
-    draw(buffer, swash, (width, height), pad_x, fg)
+    let is_lacking = buffer.layout_runs().any(|run| {
+        let mut boxes = run.glyphs.iter().filter(|glyph| glyph.glyph_id == 0);
+        boxes.any(|it| !run.text[it.start..it.end].chars().all(char::is_control))
+    });
+    let least = font_px * LEAST_SHRINK;
+    let mut down = 0;
+    let mut drawn = draw(&mut buffer, swash, (width, height), (pad_x, down), fg);
+    // Made smaller, moved, and moved again should the smaller one be rounded to a row more.
+    for _ in 0..3 {
+        let (top, bottom) = (drawn.rows.start, drawn.rows.end);
+        if top >= 0 && bottom <= height {
+            break;
+        }
+        if bottom - top > height {
+            // Rather a mark too many is cut off than that nothing is legible.
+            let smaller = font_px * height as f32 / (bottom - top) as f32;
+            if smaller < least {
+                break;
+            }
+            font_px = smaller;
+            down = 0;
+            buffer.set_metrics(Metrics::new(font_px, height as f32));
+            buffer.shape_until_scroll(true);
+        } else if top < 0 {
+            down -= top;
+        } else {
+            down -= bottom - height;
+        }
+        drawn = draw(&mut buffer, swash, (width, height), (pad_x, down), fg);
+    }
+    drawn.is_lacking = is_lacking;
+    drawn
+}
+
+/// What [`draw`] has made of a text.
+struct Drawn {
+    /// `None` when that left the raster blank.
+    pixels: Option<Vec<u8>>,
+    /// Where the text has ink, outside of the raster as well.
+    rows: std::ops::Range<i32>,
+    /// Some of it has no glyph in any font.
+    is_lacking: bool,
 }
 
 /// `buffer`'s text in the color `fg`, its alpha included, `pad_x` from the left
-/// of a `width x height` raster. `None` when that leaves it blank.
+/// of a `width x height` raster and `down` from where its line is.
 fn draw(
-    mut buffer: cosmic_text::BorrowedWithFontSystem<'_, cosmic_text::Buffer>,
+    buffer: &mut cosmic_text::BorrowedWithFontSystem<'_, cosmic_text::Buffer>,
     swash: &mut cosmic_text::SwashCache,
     (width, height): (i32, i32),
-    pad_x: i32,
+    (pad_x, down): (i32, i32),
     fg: [u8; 4],
-) -> Option<Vec<u8>> {
+) -> Drawn {
+    let mut rows: Option<std::ops::Range<i32>> = None;
     let mut px = vec![0u8; (width as usize) * (height as usize) * 4];
     let mut drew = false;
     buffer.draw(
@@ -114,8 +204,8 @@ fn draw(
         |x, y, w, h, color| {
             for dy in 0..h as i32 {
                 for dx in 0..w as i32 {
-                    let (tx, ty) = (x + dx + pad_x, y + dy);
-                    if tx < 0 || ty < 0 || tx >= width || ty >= height {
+                    let (tx, ty) = (x + dx + pad_x, y + dy + down);
+                    if tx < 0 || tx >= width {
                         continue;
                     }
                     // `color.a()` here is glyph *coverage*, not `fg`'s alpha:
@@ -128,6 +218,11 @@ fn draw(
                     // of doing nothing.
                     let a = ((color.a() as u16 * fg[3] as u16) / 255) as u8;
                     if a == 0 {
+                        continue;
+                    }
+                    let inked = rows.get_or_insert(ty..ty + 1);
+                    *inked = inked.start.min(ty)..inked.end.max(ty + 1);
+                    if ty < 0 || ty >= height {
                         continue;
                     }
                     let i = ((ty * width + tx) * 4) as usize;
@@ -150,7 +245,11 @@ fn draw(
         },
     );
 
-    if drew { Some(px) } else { None }
+    Drawn {
+        pixels: drew.then_some(px),
+        rows: rows.unwrap_or(0..0),
+        is_lacking: false,
+    }
 }
 
 /// Rasterizes a single short `glyph` (a button icon -- an en-dash, a
@@ -199,12 +298,52 @@ pub fn rasterize_glyph(
     }
     buffer.shape_until_scroll(true);
 
-    draw(buffer, swash, (width, height), 0, fg)
+    draw(&mut buffer, swash, (width, height), (0, 0), fg).pixels
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_is_as_wide_as_what_is_drawn_of_it() {
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut swash = cosmic_text::SwashCache::new();
+        assert_eq!(title_width(&mut fonts, ""), 0);
+        let width = title_width(&mut fonts, "Hill");
+        let height = crate::decoration::TITLE_BAR_HEIGHT;
+        let drawn = rasterize_title(&mut fonts, &mut swash, "Hill", 200, height, 0, [255; 4]);
+        let drawn = drawn.expect("there are fonts");
+        let inked = drawn.chunks(4).enumerate().filter(|(_, px)| px[3] > 0);
+        let end = inked.map(|(at, _)| at as i32 % 200 + 1).max().expect("ink");
+        assert!((width - 3..=width + 1).contains(&end), "{end} of {width}");
+    }
+
+    /// Large letters are as high above their line as Tibetan is with its vowel signs, whatever
+    /// fonts there are.
+    // Mutation checks: do not move the line; do not make it smaller; make it smaller without end.
+    #[test]
+    fn nothing_of_a_title_is_cut_off_above_or_below() {
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut swash = cosmic_text::SwashCache::new();
+        let height = 28;
+        let mut rows = |text: &str, font_px: f32| {
+            let size = (400, height);
+            let drawn = rasterize_line(&mut fonts, &mut swash, text, size, 8, [255; 4], font_px);
+            assert!(drawn.pixels.is_some(), "{text} is not drawn");
+            drawn.rows
+        };
+        for (text, font_px) in [("\u{c5}", 27.0), ("\u{c5}gj|", 27.0), ("gj", 30.0)] {
+            let rows = rows(text, font_px);
+            assert!(rows.start >= 0 && rows.end <= height, "{text}: {rows:?}");
+            assert!(rows.len() > 15, "{text} is small: {rows:?}");
+        }
+        let usual = rows("Hill", 15.4);
+        assert!(usual.start > 4 && usual.end < height - 4, "{usual:?}");
+        // Larger, and cosmic-text leaves out the line, as it begins below the band.
+        let huge = rows("\u{c5}gj|", 35.0);
+        assert!(huge.len() > height as usize, "not legible: {huge:?}");
+    }
 
     #[test]
     fn a_title_rasterizes_nonempty_pixels() {

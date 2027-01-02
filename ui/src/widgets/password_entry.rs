@@ -109,12 +109,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         Kind::PasswordEntry
     }
 
-    fn caret_place(
+    fn input_shown(
         &self,
         tree: &crate::layout::LayoutTree,
         node: &Node,
-    ) -> Option<crate::text_input::CaretPlace> {
-        self.edit.shown_place(tree, node)
+    ) -> Option<crate::text_input::Snapshot> {
+        self.edit.input_shown(
+            ContentHint::SENSITIVE_DATA,
+            ContentPurpose::Password,
+            tree,
+            node,
+        )
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
@@ -130,6 +135,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
             cx,
         );
         edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
+        edit.set_max_bytes(props.int(PropName::MaxBytes, 0));
         let caps_node = Node::with_classes("image", &["caps-lock-indicator"]);
         edit.text_node.append_child(&caps_node);
         let peek_node = props.bool(PropName::ShowArrow, false).then(|| {
@@ -153,6 +159,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
             (PropName::Placeholder, Prop::Str(text)) => {
                 self.edit.placeholder = text.to_string();
             }
+            (PropName::MaxBytes, Prop::Int(most)) => self.edit.set_max_bytes(*most),
             (PropName::ShowArrow, _) => {
                 let wanted = matches!(value, Prop::Bool(true));
                 let end = node.child_count();

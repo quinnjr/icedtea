@@ -497,7 +497,10 @@ impl State {
         let Some(bar) = self.pressed_bar.filter(|_| !self.held_buttons.is_empty()) else {
             return false;
         };
-        let took = self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(bar));
+        let took = self
+            .wayland
+            .runtime()
+            .map(|rt| rt.focus_layer_keyboard(bar));
         let is_there = took.flatten().is_some();
         if is_there {
             self.bar_escape = Some(keycode);

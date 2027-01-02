@@ -39,6 +39,10 @@ const PANEL_PX: i32 = 230;
 const SEARCH_PX: i32 = 210;
 pub const ROW_PX: i32 = 36;
 pub const TILE: (i32, i32) = (118, 126);
+/// Of a tile, what is around its content, the icon, and the room between that and the name.
+const TILE_AROUND: i32 = 20;
+const TILE_ICON: i32 = 58;
+const TILE_SPACING: i32 = 8;
 pub const TILE_GAP: i32 = 6;
 const TILES_PADDING: i32 = 14;
 /// The box of the picture in the details panel.
@@ -520,7 +524,7 @@ fn asks_for_menu(key: &KeyEvent) -> bool {
 
 fn place_row(name: &str, icon: &str) -> View<Msg> {
     let icon = image_named(icon).pixel_size(17).valign(Align::Center);
-    let content = row([icon, text(name).max_width_chars(16)]).spacing(11);
+    let content = row([icon, text(name).max_width_chars(13)]).spacing(11);
     w::list_box_row(content.halign(Align::Start).valign(Align::Center))
         .halign(Align::Fill)
         .accessible_name(name)
@@ -761,15 +765,17 @@ fn grip(part: View<Msg>, id: &Id) -> View<Msg> {
 
 fn tile(id: &Id, cells: &Cells) -> View<Msg> {
     let icon = cells.picture(56);
-    let icon = icon.halign(Align::Center).height_request(58);
+    let icon = icon.halign(Align::Center).height_request(TILE_ICON);
     let name = w::label(&cells.name)
         .wrap_mode(WrapMode::WordChar)
         .max_width_chars(12)
         .lines(2)
+        // All tiles are equally high, and the letters of some languages are higher than ours.
+        .lines_within(TILE.1 - TILE_AROUND - TILE_ICON - TILE_SPACING)
         .ellipsize(Ellipsize::End)
         .xalign(0.5)
         .halign(Align::Center);
-    let tile = w::box_(Orientation::Vertical, [icon, name]).spacing(8);
+    let tile = w::box_(Orientation::Vertical, [icon, name]).spacing(TILE_SPACING);
     grip(place_of_tile(tile), id)
 }
 
@@ -779,7 +785,7 @@ fn place_of_tile(content: View<Msg>) -> View<Msg> {
         .class("tile")
         .halign(Align::Fill)
         .width_request(TILE.0 - 12)
-        .height_request(TILE.1 - 20)
+        .height_request(TILE.1 - TILE_AROUND)
 }
 
 /// The columns of the table that there is room for beside the names, the least of use left out
@@ -894,7 +900,7 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
             .class("dim")
             .width_request(72)
             .valign(Align::Start);
-        row([name, lines(value, 15).hexpand(true)]).key(value)
+        row([name, lines(value, 13).hexpand(true)]).key(value)
     };
     let mut facts = vec![fact("Type", cells.kind)];
     if !cells.size.is_empty() {
@@ -909,7 +915,7 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
     } else {
         picture
     };
-    let name = lines(&cells.name, 20).class("name").id("name");
+    let name = lines(&cells.name, 17).class("name").id("name");
     // There is no room for the longest ones: all of it is where the pointer rests on it.
     let name = name.lines(NAME_LINES).ellipsize(Ellipsize::End);
     let name = name.tooltip(&cells.name);
@@ -986,6 +992,7 @@ mod tests {
     use icedtea_registry_schema::theme::channels;
     use icedtea_ui::anim::ManualClock;
     use icedtea_ui::app::ThemeEnv;
+    use icedtea_ui::css::node::Node;
     use icedtea_ui::icons::IconTheme;
     use icedtea_ui::text::FontDatabase;
     use icedtea_ui::view::app::Probe;
@@ -1013,6 +1020,15 @@ mod tests {
     }
 
     fn probe(state: State, size: (u32, u32), scheme: ColorScheme) -> Probe<Msg> {
+        probe_with(state, size, scheme, FontDatabase::probe_only())
+    }
+
+    fn probe_with(
+        state: State,
+        size: (u32, u32),
+        scheme: ColorScheme,
+        fonts: FontDatabase,
+    ) -> Probe<Msg> {
         let look = Look {
             scheme,
             ..Look::default()
@@ -1025,7 +1041,7 @@ mod tests {
             .probe(
                 size,
                 sheet_in(ThemeEnv::default(), &look),
-                FontDatabase::probe_only(),
+                fonts,
                 IconTheme::with_name_and_roots("hicolor", vec![]),
                 Rc::new(ManualClock::new()),
             )
@@ -1203,6 +1219,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A name is within its tile, its row and what is beside the items, whatever its letters are:
+    /// some are higher than ours, some are as wide as it gets, and some are signs for what cannot be seen.
+    // Mutation checks: leave out `lines_within` (with a font that has the high ones); have a name
+    // in the side panel, or in the details, be a character wider.
+    #[test]
+    fn a_name_of_any_letters_is_in_its_place() {
+        let (high, wide) = ("\u{3031}".repeat(30), "0".repeat(40));
+        let signs = "a\nb\tc\nd\te\nf\tg h\ni\tj k l".to_owned();
+        for (name, layout) in [&high, &wide, &signs]
+            .into_iter()
+            .flat_map(|name| [(name, Layout::Icons), (name, Layout::Details)])
+        {
+            let mut m = state("/home/me");
+            m.layout = layout;
+            update(&mut m, Msg::Size(1000, 600));
+            let read = m.read();
+            let entries = vec![entry(name, What::File, 1, 0), entry("b", What::File, 1, 0)];
+            answer(&mut m, vec![read], entries);
+            let shown_all = m.shown().into_iter();
+            let ids: Vec<_> = shown_all.map(|entry| Arc::clone(&entry.id)).collect();
+            m.selected = ids.into_iter().find(|id| id.len() > 1);
+            m.places[0].name = shown(name.as_ref());
+            // With the fonts of the machine, as the usual ones have none of the high letters.
+            let probe = probe_with(m, (1000, 600), ColorScheme::Dark, FontDatabase::new());
+            let at = |node: &Node| probe.allocation(node).expect("laid out");
+            let nodes: Vec<Node> = probe.root().descendants().collect();
+            let of = |id: &str| {
+                let is_it = |node: &&Node| node.id().is_some_and(|got| got.as_str() == id);
+                nodes.iter().find(is_it).expect("it is there")
+            };
+            let widths = ["sidebar", "panel"].map(|id| at(of(id)).border_box.width as i32);
+            assert_eq!(widths, [SIDEBAR_PX, PANEL_PX + 1], "{name} {layout:?}");
+            let is_item = |node: &&Node| node_is_item(node) || &*node.name() == "row";
+            for item in nodes.iter().filter(is_item) {
+                let (outer, inner) = (at(item).border_box, at(item).content_box);
+                let expected = match (node_is_item(item), layout) {
+                    (false, _) => 34,
+                    (true, Layout::Icons) => TILE.1 - 2,
+                    (true, Layout::Details) => ROW_PX,
+                };
+                assert_eq!(outer.height, expected as f32, "{name} {layout:?}");
+                for part in item.descendants().filter(|part| &*part.name() == "label") {
+                    let part = at(&part).border_box;
+                    let is_within = part.y >= inner.y - 0.5
+                        && part.y + part.height <= inner.y + inner.height + 0.5;
+                    assert!(is_within, "{name} {layout:?}: {part:?} in {inner:?}");
+                }
+            }
+        }
+    }
+
+    fn node_is_item(node: &Node) -> bool {
+        node.id().is_some_and(|id| id.as_str().starts_with("item "))
     }
 
     /// A click is on what was there to be clicked, whatever is in its place by now.
@@ -1405,6 +1476,103 @@ mod tests {
         let all = of(MIN_SIZE.1);
         assert_eq!(all, of(4000));
         assert!(all.len() == 4 && all.windows(2).all(|two| two[0].0 + two[0].1 <= two[1].0));
+    }
+
+    /// A word that is being composed filters nothing until it is finished, and stays as it is while
+    /// the items change below it: by what was finished before, which may be there late.
+    // Mutation check: say the word of `ImePreedit` by `Change`.
+    #[test]
+    fn a_word_is_composed_while_the_items_are_filtered() {
+        use icedtea_ui::view::ScriptStep;
+        use icedtea_ui::window::{InputEvent, SurfaceTarget};
+        use std::cell::{Cell, RefCell};
+        let m = filled(Layout::Icons);
+        let size = (1000, 600);
+        let field = {
+            let probe = probe(filled(Layout::Icons), size, ColorScheme::Light);
+            let mut nodes = probe.root().descendants();
+            let is_it = |node: &Node| node.id().is_some_and(|id| id.as_str() == SEARCH);
+            let field = nodes.find(is_it).expect("the field");
+            probe.allocation(&field).expect("a place").border_box
+        };
+        let all = m.shown().len();
+        let first = m.shown()[0].id.to_string_lossy().into_owned();
+        let (late, seen) = (RefCell::new(None), Rc::new(RefCell::new(Vec::new())));
+        let has_come = Cell::new(false);
+        let told = Rc::clone(&seen);
+        let change = move |m: &mut State, msg: Msg| {
+            // What is arranged comes when it is said so.
+            let msg = match msg {
+                Msg::Nothing => {
+                    has_come.set(true);
+                    late.take().expect("it is to be arranged")
+                }
+                msg => msg,
+            };
+            for effect in update(m, msg) {
+                if let Effect::Arrange {
+                    number,
+                    folder,
+                    order,
+                    ..
+                } = effect
+                {
+                    let folder = Arc::new(folder.arranged(order, None));
+                    late.replace(Some(Msg::Arranged { number, folder }));
+                }
+            }
+            let now = (m.order.filter.to_string(), m.shown().len(), has_come.get());
+            told.borrow_mut().push(now);
+            Cmd::None
+        };
+        let word = |text: &str| {
+            ScriptStep::Event(InputEvent::ImePreedit {
+                text: text.into(),
+                cursor_begin: -1,
+                cursor_end: -1,
+            })
+        };
+        let steps = vec![
+            ScriptStep::Event(InputEvent::KeyboardEnter {
+                serial: 1,
+                target: SurfaceTarget::Window,
+            }),
+            word("WW"),
+            ScriptStep::Capture,
+            ScriptStep::Event(InputEvent::ImeCommit(first.as_str().into())),
+            ScriptStep::Capture,
+            word("WWWW"),
+            ScriptStep::Capture,
+            ScriptStep::Message(Msg::Nothing),
+            ScriptStep::Capture,
+        ];
+        let look = Look {
+            scheme: ColorScheme::Light,
+            ..Look::default()
+        };
+        let frames = App::new(m, change, view)
+            .with_autofocus_id(SEARCH)
+            .with_sheet(sheet_in(ThemeEnv::default(), &look))
+            .with_fonts(FontDatabase::probe_only())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+            .run_offscreen(size, Rc::new(ManualClock::new()), steps)
+            .expect("it runs");
+        // Nothing is heard of the words.
+        assert_eq!(
+            *seen.borrow(),
+            [(first.clone(), all, false), (first, 1, true)]
+        );
+        // What is left of the button that comes with the filter.
+        let part = |frame: usize| {
+            let (x, y) = (field.x as u32, field.y as u32);
+            let (wide, high) = (field.width as u32 - 60, field.height as u32);
+            let at = move |y| (x..x + wide).map(move |x| (x, y));
+            let all = (y..y + high).flat_map(at);
+            all.map(|(x, y)| frames.pixel(frame, x, y))
+                .collect::<Vec<_>>()
+        };
+        assert!(part(1) != part(2), "the word is not seen");
+        assert!(part(2) == part(3), "the word is not as it was");
     }
 
     /// A long name ends within its line of the menu, and one with a `_` is said as it is.

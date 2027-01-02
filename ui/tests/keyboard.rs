@@ -2199,8 +2199,8 @@ fn the_caret_is_in_what_is_composed() {
 
 /// A text view is moved for what is composed in it, and is where it was once that is over; and what
 /// is clicked is where it is seen.
-// Mutation checks, in `TextViewC`: do not move it; paint the selection without the offset; keep
-// that; click without it.
+// Mutation checks, in `TextViewC`: do not move it; show what is selected; keep the offset; click
+// without it.
 #[test]
 fn a_text_view_shows_what_is_composed_after_a_long_line() {
     const X: Do = Do::With(Mods::SHIFT, keysyms::KEY_x);
@@ -2227,13 +2227,12 @@ fn a_text_view_shows_what_is_composed_after_a_long_line() {
     let typed = told[0].find('x').expect("typed");
     assert!((1..8).contains(&typed), "{told:?}");
 
-    // What is selected moves along. It is as high as a caret, and first there at the end of
-    // what is composed: the caret itself is further on.
+    // What is selected is not there meanwhile: that would be as high as a caret, too.
     all[2] = SELECT;
     let at = carets(view, long, |_| 100, &all).1;
     assert_eq!(at[3], Some(before), "{at:?}");
-    let selected = at[4].expect("a selection");
-    assert!(selected.abs_diff(begin) <= 1, "{at:?} for {begin}");
+    let caret = at[4].expect("a caret");
+    assert!((90..=100).contains(&caret), "{at:?}");
 }
 
 /// What is composed shows also in a text view that is as small as it can be, and stays in there.

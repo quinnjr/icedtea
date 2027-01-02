@@ -1080,6 +1080,13 @@ impl<Msg: Clone + 'static> View<Msg> {
         self.on(EventKind::Expanded, Handler::Bool(Rc::new(f)))
     }
 
+    /// The most bytes of a text that is typed into an entry or a password entry, for what has only
+    /// so much room for it. No limit if that is 0.
+    #[must_use]
+    pub fn max_bytes(self, most: u16) -> Self {
+        self.prop(PropName::MaxBytes, Prop::Int(i64::from(most)))
+    }
+
     /// Editable text changed.
     #[must_use]
     pub fn on_change(self, f: impl Fn(&str) -> Msg + 'static) -> Self {

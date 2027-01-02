@@ -63,6 +63,7 @@ pub struct GridViewC {
     /// Whether `cell` is of other items than there are now, which may be
     /// smaller.
     remeasure: bool,
+    seen_style: crate::widgets::SeenStyle,
     /// How many cells fit per row, derived from the last-known viewport
     /// width, `min_columns` and `max_columns`.
     pub columns: usize,
@@ -318,6 +319,7 @@ impl GridViewC {
             extent(asked.0, least.0, alloc.content_box.width),
             extent(asked.1, least.1, alloc.content_box.height),
         );
+        self.remeasure |= self.seen_style.has_changed(&self.node, cx.styles);
         let least = if self.remeasure {
             (0.0, 0.0)
         } else {
@@ -333,10 +335,16 @@ impl GridViewC {
             return;
         }
         self.remeasure = false;
+        // The grid has only those it has room for equally high.
+        self.dirty |= crate::widgets::even_out(&self.pool, cx.styles, cell.1);
         if (viewport, cell) == (self.viewport, self.cell) {
             return;
         }
         self.viewport = viewport;
+        if self.cell.1 > 0.0 {
+            // The same items stay in view.
+            self.offset *= cell.1 / self.cell.1;
+        }
         self.cell = cell;
         self.columns = self.columns_for(viewport.0).max(1);
         self.offset = self.offset.clamp(0.0, self.max_offset(viewport.1));
@@ -463,6 +471,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
             offset: 0.0,
             cell: (0.0, 0.0),
             remeasure: false,
+            seen_style: crate::widgets::SeenStyle::default(),
             columns: min_columns.max(1) as usize,
             selection: Selection::new(mode),
             cursor: None,

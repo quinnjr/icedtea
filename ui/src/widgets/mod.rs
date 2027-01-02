@@ -55,6 +55,7 @@ pub mod center_box;
 pub mod check_button;
 pub mod color_dialog;
 pub mod column_view;
+pub(crate) mod composing;
 pub mod drawing_area;
 pub mod drop_down;
 pub mod edit;
@@ -881,13 +882,13 @@ pub use headless::{BuiltWidget, Headless, build_widget};
 #[doc(inline)]
 pub use state::flush_layout;
 pub(crate) use state::{
-    apply_universal, centred_child_layout, child_layout_of, child_layout_or_centred, container_of,
-    forget_subtree, is_one_tab_stop, mark_grid_children, mark_overlay_children, measure_row,
-    paint_row, pooled_extent, props_of, record_props, restore_own_layout, row_index_of, row_ink,
-    set_aligned, set_child_layout, set_container, set_displayed, set_fill, set_gap,
-    set_homogeneous, set_icon, set_layer, set_margin, set_name, set_row_classes, set_row_index,
-    set_size_request, set_tail, set_text, set_transition_progress, set_viewport, size_request_of,
-    text_of,
+    SeenStyle, apply_universal, centred_child_layout, child_layout_of, child_layout_or_centred,
+    container_of, even_out, forget_subtree, is_one_tab_stop, mark_grid_children,
+    mark_overlay_children, measure_row, paint_row, pooled_extent, props_of, record_props,
+    restore_own_layout, row_index_of, row_ink, set_aligned, set_child_layout, set_container,
+    set_displayed, set_fill, set_gap, set_homogeneous, set_icon, set_layer, set_margin, set_name,
+    set_row_classes, set_row_index, set_size_request, set_tail, set_text, set_transition_progress,
+    set_viewport, size_request_of, text_of,
 };
 
 /// The `:hover`/`:active` bookkeeping every pointer-reactive widget shares.

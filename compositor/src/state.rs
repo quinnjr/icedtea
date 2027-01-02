@@ -1283,16 +1283,8 @@ pub struct State {
     /// as the only thing on screen. `pub(crate)` so `wallpaper_node_count`
     /// can read it for test introspection without exposing the map itself.
     wallpaper_nodes: HashMap<u32, wlr::BufferId>,
-    /// Font enumeration and glyph raster caches for `text::rasterize_title`.
-    ///
-    /// Deviation 5: built lazily, once, and never rebuilt.
-    /// `FontSystem::new` walks every font directory on the machine (tens of
-    /// milliseconds), and `SwashCache` is pure memoization of glyph rasters,
-    /// so both belong to the process rather than to a call. A `OnceCell`
-    /// rather than an eager field because the overwhelming majority of this
-    /// crate's `State`s -- every unit test -- never rasterize anything at
-    /// all, and must not pay for a font scan to construct a model.
-    pub(crate) fonts: std::cell::OnceCell<(cosmic_text::FontSystem, cosmic_text::SwashCache)>,
+    /// What titles are drawn with.
+    pub(crate) fonts: crate::fonts::Fonts,
     /// Per-window memo of the last title raster: the inputs it was made
     /// from, the pixels that came out, and the generation that names them.
     ///
@@ -1499,12 +1491,8 @@ pub struct State {
     /// test-only `DbCommand::InputPopupPosition` oracle can resolve a placed
     /// popup's scene position through `wlr::Runtime::node_position`.
     input_popup_nodes: HashMap<wlr::InputPopupSurfaceId, wlr::NodeId>,
-    /// The live preedit overlay, if composing text is currently shown. A
-    /// dedicated field — not `input_popup_nodes`, whose lifecycle is the
-    /// candidate popup's — written by the IME-commit hook and cleared by
-    /// every hide path (commit-string, deactivate, keyboard-focus change).
-    /// Read back by the test-only `DbCommand::PreeditOverlay` oracle.
-    preedit_overlay: Option<crate::ime_overlay::PreeditOverlay>,
+    /// The caret that each of them was last told of, on the surface it is on.
+    told_carets: HashMap<wlr::InputPopupSurfaceId, icedtea_contract::Rectangle>,
 }
 
 /// What a cached title raster depends on: the title text, the room there is
@@ -1548,6 +1536,8 @@ struct TitleRasterEntry {
     generation: u64,
     /// `None` is a cached negative -- nothing shaped, show the bare band.
     pixels: Option<TitlePixels>,
+    /// Some of the text has no glyph in any font.
+    is_lacking: bool,
 }
 
 /// Left inset of the title text inside the band, in pixels.
@@ -1881,7 +1871,7 @@ impl State {
             wallpaper_wake_source: None,
             wallpaper_wake: None,
             wallpaper_nodes: HashMap::new(),
-            fonts: std::cell::OnceCell::new(),
+            fonts: crate::fonts::Fonts::default(),
             title_rasters: HashMap::new(),
             title_icons: crate::icons::TitleIcons::from_env(),
             icon_wake_source: None,
@@ -1919,7 +1909,7 @@ impl State {
             window_over_menus: None,
             xwayland_display: None,
             input_popup_nodes: HashMap::new(),
-            preedit_overlay: None,
+            told_carets: HashMap::new(),
         }
     }
 
@@ -2873,9 +2863,10 @@ impl State {
     fn sync_popup_focus(&mut self) {
         let grabbing = self.grabbing_popups();
         for popup in grabbing {
-            let took = self.change_keyboard_focus(|rt| {
-                crate::wayland::Wayland::focus_popup_keyboard(rt, popup)
-            });
+            let took = self
+                .wayland
+                .runtime()
+                .map(|rt| crate::wayland::Wayland::focus_popup_keyboard(rt, popup));
             match took {
                 None => return,
                 Some(Some(())) => {
@@ -2933,7 +2924,10 @@ impl State {
             self.seat_sync_owed = true;
             return Some(true);
         }
-        let took = self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id).is_some());
+        let took = self
+            .wayland
+            .runtime()
+            .map(|rt| rt.focus_layer_keyboard(id).is_some());
         if took == Some(false) && !roots.is_empty() {
             // The menus' window, then, if not at once.
             self.sync_seat_focus();
@@ -3038,10 +3032,10 @@ impl State {
                 if self.layers.get(&id).is_some_and(|l| l.interactive)
                     && self.menu_with_keyboard().is_none() =>
             {
-                // Through the focus helper: restoring layer focus can itself
-                // move the seat off a composing text input.
                 let took = self
-                    .change_keyboard_focus(|rt| rt.focus_layer_keyboard(id))
+                    .wayland
+                    .runtime()
+                    .map(|rt| rt.focus_layer_keyboard(id))
                     .is_some_and(|took| took.is_some());
                 if took {
                     self.set_layer_focus(id);
@@ -3515,8 +3509,7 @@ impl State {
             // runtime attached (every unit test in this file), `took` is
             // `true` so the bookkeeping stays observable without a live
             // `wlr::Runtime`; with one attached, only an actual grab
-            // records the claim. Through the focus helper, so taking the
-            // keyboard off a composing text input hides its overlay.
+            // records the claim.
             if self.focus_new_layer(id).unwrap_or(true) {
                 self.set_layer_focus(id);
             } else {
@@ -4703,18 +4696,7 @@ impl State {
             }
         }
 
-        self.fonts.get_or_init(|| {
-            (
-                cosmic_text::FontSystem::new(),
-                cosmic_text::SwashCache::new(),
-            )
-        });
-        // `get_mut` cannot miss after `get_or_init`; the `else` is the
-        // panic-free spelling of that, not a case with any behavior of its
-        // own.
-        let Some((fonts, swash)) = self.fonts.get_mut() else {
-            return;
-        };
+        let (fonts, swash) = self.fonts.get();
         // The text follows the icon at the inset the icon has from the edge,
         // one that is still to come included.
         let pad_x = if key.1 == crate::icons::Shown::Missing {
@@ -4722,7 +4704,11 @@ impl State {
         } else {
             cell.pad + cell.icon + cell.pad
         };
-        let text = crate::text::rasterize_title(fonts, swash, &key.0, width, height, pad_x, fg);
+        let size = (width, height);
+        let (text, is_lacking) = crate::text::title_and_lack(fonts, swash, &key.0, size, pad_x, fg);
+        if is_lacking {
+            self.fonts.lack_a_glyph();
+        }
         let pixels = match &key.1 {
             crate::icons::Shown::Icon(icon, _) => {
                 // An untitled window still has its icon.
@@ -4747,6 +4733,7 @@ impl State {
                 key,
                 generation,
                 pixels,
+                is_lacking,
             },
         );
     }
@@ -4777,17 +4764,7 @@ impl State {
                 });
                 Some(pixels)
             } else {
-                self.fonts.get_or_init(|| {
-                    (
-                        cosmic_text::FontSystem::new(),
-                        cosmic_text::SwashCache::new(),
-                    )
-                });
-                // Same panic-free spelling as `ensure_title_raster`'s:
-                // `get_mut` cannot miss right after `get_or_init`.
-                let Some((fonts, swash)) = self.fonts.get_mut() else {
-                    return;
-                };
+                let (fonts, swash) = self.fonts.get();
                 crate::text::rasterize_glyph(fonts, swash, glyph, width, height, fg)
             };
             let generation = self.next_title_generation;
@@ -4847,18 +4824,26 @@ impl State {
         crate::pixels::aligned(frame, output.geometry, output.usable, output.scale)
     }
 
-    /// Take in the icons the worker has found since, and draw the title bars
-    /// that show another now.
+    /// Take in the icons and the fonts that were found since, and draw the title
+    /// bars that show another now.
     pub fn drain_title_icons(&mut self) {
+        let mut lacking = Vec::new();
+        if self.fonts.drain() {
+            let rasters = self.title_rasters.extract_if(|_, it| it.is_lacking);
+            lacking.extend(rasters.map(|(id, _)| id));
+        }
         // What is locked away is drawn when it comes back
         // (`session_lock_changed`).
-        if !self.title_icons.drain() || self.session_locked {
+        if !self.title_icons.drain() && lacking.is_empty() || self.session_locked {
             return;
         }
         // All of them before any is drawn: they share the button symbols.
         let visible = self.window_manager.visible_windows();
         let mut ids: Vec<WindowId> = visible.iter().map(|w| w.id).collect();
-        ids.retain(|id| self.wayland.is_backed(*id) && self.title_bar_is_stale(*id));
+        ids.retain(|id| {
+            let is_backed = self.wayland.is_backed(*id);
+            is_backed && (lacking.contains(id) || self.title_bar_is_stale(*id))
+        });
         // Only the title bars: an icon is no reason to configure a client, to
         // move the focus or to restack anything.
         for id in ids {
@@ -4893,6 +4878,7 @@ impl State {
 
     /// Wire the pipe [`crate::icons::TitleIcons`]' worker wakes the loop with.
     pub fn set_icon_wake(&mut self, write: std::os::unix::net::UnixStream, id: wlr::SourceId) {
+        self.fonts.set_wake(write.try_clone().ok());
         self.title_icons.set_wake(write);
         self.icon_wake_source = Some(id);
     }
@@ -4963,7 +4949,9 @@ impl State {
             && menu.is_none()
             && !self.promoted_window_has_keyboard()
         {
-            self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id));
+            if let Some(rt) = self.wayland.runtime() {
+                rt.focus_layer_keyboard(id);
+            }
             return;
         }
         // An override-redirect pop-up that took the keyboard (a keyboard-
@@ -4975,18 +4963,16 @@ impl State {
         // (handing the keyboard to the parent menu beneath, or, when the stack
         // empties, calling this so the model's focus is restored).
         if let Some(sid) = menu {
-            self.change_keyboard_focus(|rt| rt.focus_xwayland_surface_keyboard(sid));
+            if let Some(rt) = self.wayland.runtime() {
+                rt.focus_xwayland_surface_keyboard(sid);
+            }
             return;
         }
         let focused = self
             .focused_id()
             .filter(|&id| self.window_manager.is_visible_id(id))
             .filter(|&id| self.wayland.is_backed(id));
-        // Through the focus helper, not `keyboard_focus` directly: a focus
-        // change away from a composing text input deactivates the IME with
-        // no hook fired, and the overlay must hide with it.
-        let key = self.wayland.focus_key(focused);
-        self.change_keyboard_focus(|rt| crate::wayland::Wayland::apply_focus_key(rt, key));
+        self.wayland.keyboard_focus(focused);
     }
 
     /// Drop `layer_focus`, if held, so the next `sync_seat_focus` reaches
@@ -5522,9 +5508,7 @@ impl State {
     /// Hand the seat keyboard to a focus-taking OR pop-up and remember it holds
     /// it, so `sync_seat_focus` leaves it alone until it goes away.
     fn focus_override_redirect(&mut self, sid: wlr::XwaylandSurfaceId) {
-        // Activation and the keyboard push go through the focus helper
-        // together: either can move the seat off a composing text input.
-        let focused = self.change_keyboard_focus(|rt| {
+        let focused = self.wayland.runtime().map(|rt| {
             rt.activate_xwayland_surface(sid, true);
             rt.focus_xwayland_surface_keyboard(sid)
         });
@@ -7495,13 +7479,6 @@ impl State {
             }
             DbCommand::SceneNodePosition { node, reply } => {
                 let pos = self.wayland.runtime().and_then(|rt| rt.node_position(node));
-                let _ = reply.send(pos);
-                return Some(());
-            }
-            DbCommand::PreeditOverlay { reply } => {
-                // The overlay's own placement record: `Some` while composing
-                // text is shown, `None` once every hide path cleared it.
-                let pos = self.preedit_overlay.as_ref().map(|o| o.position);
                 let _ = reply.send(pos);
                 return Some(());
             }
@@ -10410,7 +10387,7 @@ impl wlr::LoopHandler for State {
         self.tell_of_inhibitors();
         self.keep_grip_cursor();
         self.keep_button_hover();
-        self.hide_private_preedit();
+        self.keep_input_popups();
         if self.quitting {
             self.launcher.end();
         }
@@ -10875,10 +10852,8 @@ impl wlr::ToplevelHandler for State {
             self.hand_keys_to_start_menu(id, false);
             return;
         }
-        // Through the focus helper: an interactive panel taking the keyboard
-        // off a composing text input hides its overlay. No runtime (every
-        // unit test) returns silently, exactly like the old early return —
-        // only a live miss logs.
+        // No runtime (every unit test) returns silently: only a live miss
+        // logs.
         let Some(took) = self.focus_new_layer(id) else {
             return;
         };
@@ -11479,8 +11454,8 @@ impl State {
     /// call: the caret anchor translated into output coordinates, the
     /// output to clamp against, and the surface-local caret rectangle
     /// echoed back to the IME. Shared by the candidate popup arms
-    /// (`new_popup_surface`, `popup_repositioned`) and the preedit overlay
-    /// so the three cannot disagree on what "under the caret" means.
+    /// (`new_popup_surface`, `popup_repositioned`), so the two cannot disagree
+    /// on what "under the caret" means.
     ///
     /// The cursor rectangle the client commits is in its surface's local
     /// space (text-input-v3), so the anchor is translated into output
@@ -11496,8 +11471,8 @@ impl State {
     /// is only for scene placement (A6.2 review lesson).
     ///
     /// `had_caret` is `false` exactly when no caret was found (no runtime,
-    /// no focused input, or it went stale): the popup arm logs the popup id
-    /// for that case, the overlay arm ignores it.
+    /// no focused input, or it went stale): [`Self::popup_anchor`] logs the
+    /// popup id for that case.
     fn anchor_inputs(&self) -> AnchorInputs {
         let (origin, output) = self.keyboard_surface();
         // The scene knows about shadows around a window or popup, too.
@@ -11595,231 +11570,51 @@ impl State {
         a
     }
 
-    /// Run `f` — a seat keyboard-focus change — against the runtime, hiding
-    /// the preedit overlay when the IME deactivates across the call.
-    ///
-    /// Client-driven deactivates arrive via
-    /// `SeatHandler::input_method_deactivated`; compositor-driven
-    /// keyboard-focus changes fire no such hook (the crate has no focus
-    /// dispatcher), yet they still deactivate the IME inside wlroots. Every
-    /// focus push in this file routes through here so a mid-compose focus
-    /// change can never leave a stale overlay behind. Returns `f`'s value
-    /// (`None` with no runtime attached, in which case `f` never runs).
-    pub(crate) fn change_keyboard_focus<R>(
-        &mut self,
-        f: impl FnOnce(&wlr::Runtime) -> R,
-    ) -> Option<R> {
-        let before = self.wayland.runtime().map(|rt| rt.input_method_active());
-        let rt = self.wayland.runtime()?;
-        let out = f(rt);
-        let after = self.wayland.runtime().map(|rt| rt.input_method_active());
-        if before == Some(true) && after != Some(true) {
-            self.hide_preedit_overlay();
-        }
-        Some(out)
-    }
-
-    /// Hide the preedit overlay, if shown: destroy its scene node and clear
-    /// the record. Idempotent — every hide path calls this blindly, and a
-    /// node already gone (or never created, with no runtime) clears cleanly
-    /// rather than double-destroying.
-    fn hide_preedit_overlay(&mut self) {
-        let Some(overlay) = self.preedit_overlay.take() else {
-            return;
-        };
-        if let Some(rt) = self.wayland.runtime() {
-            rt.remove_buffer(overlay.node);
-        }
-    }
-
-    /// A field can turn private while something is composed for it, of which nothing tells but its
-    /// state: that is looked at with each turn of the loop while the overlay is shown.
-    fn hide_private_preedit(&mut self) {
-        if self.preedit_overlay.is_none() {
-            return;
-        }
-        let field = self.wayland.runtime();
-        let field = field.and_then(wlr::Runtime::committed_text_input_state);
-        if field.as_ref().is_none_or(crate::ime_overlay::is_private) {
-            self.hide_preedit_overlay();
-        }
-    }
-
-    /// Refresh the preedit overlay from the IME's committed generation:
-    /// show or update while it carries composing text, hide otherwise.
-    /// Called from `SeatHandler::input_method_committed`, which fires at the
-    /// end of every IME commit.
-    fn refresh_preedit_overlay(&mut self) {
-        let Some(rt) = self.wayland.runtime().cloned() else {
-            // No scene: nothing can be shown; drop any record rather than
-            // report a node that was never created.
-            self.preedit_overlay = None;
-            return;
-        };
-        let Some(committed) = rt.committed_ime_state() else {
-            self.hide_preedit_overlay();
-            return;
-        };
-        let field = rt.committed_text_input_state();
-        if !crate::ime_overlay::should_show(&committed, field.as_ref()) {
-            self.hide_preedit_overlay();
-            return;
-        }
-        let Some(preedit) = committed.preedit else {
-            self.hide_preedit_overlay();
-            return;
-        };
-        self.show_preedit_overlay(&rt, &preedit.text, preedit.cursor_end);
-    }
-
-    /// Show (or update, in place) the overlay for `text` with the IME cursor
-    /// at `cursor_end`. The anchor and clamp target come from
-    /// [`Self::anchor_inputs`] — the same translated caret the candidate
-    /// popup uses; the popup's surface-local echo is discarded here.
-    ///
-    /// Degrades to hidden wherever the scene refuses: no node kept without
-    /// pixels (`rasterize_title` shapes to nothing), no record kept without
-    /// a placed node.
-    fn show_preedit_overlay(&mut self, rt: &wlr::Runtime, text: &str, cursor_end: i32) {
-        let a = self.anchor_inputs();
-        let anchor = a.anchor;
-        let output = a.output;
-        self.fonts.get_or_init(|| {
-            (
-                cosmic_text::FontSystem::new(),
-                cosmic_text::SwashCache::new(),
-            )
-        });
-        // Same panic-free spelling as `ensure_title_raster`'s: `get_mut`
-        // cannot miss right after `get_or_init`.
-        let Some((fonts, _)) = self.fonts.get_mut() else {
-            self.hide_preedit_overlay();
-            return;
-        };
-        let measured = crate::ime_overlay::measure_preedit(fonts, text, cursor_end);
-        let mut at = crate::ime_overlay::layout_overlay(anchor, &measured, output);
-        if output.is_some() {
-            let frame = Rectangle {
-                x: at.x,
-                y: at.y,
-                width: at.width,
-                height: at.height,
-            };
-            Rectangle {
-                x: at.x,
-                y: at.y,
-                ..
-            } = self.on_pixels(frame);
-        }
-        let scale = output.map_or(1.0, |output| self.scale_at(output));
-        let Some((fonts, swash)) = self.fonts.get_mut() else {
-            return;
-        };
-        let Some((size, px)) = Self::rasterize_preedit(fonts, swash, text, &at, scale) else {
-            self.hide_preedit_overlay();
-            return;
-        };
-        match self.preedit_overlay.take() {
-            Some(overlay) => {
-                // In place, like the title path: keeps the node's place in
-                // the stacking order instead of re-adding it on top.
-                if rt
-                    .update_buffer(overlay.node, size.0, size.1, &px)
-                    .is_none()
-                {
-                    rt.remove_buffer(overlay.node);
-                    self.preedit_overlay = Self::add_overlay_node(rt, &at, size, &px);
-                } else if rt
-                    .set_buffer_dest_size(overlay.node, at.width, at.height)
-                    .is_none()
-                {
-                    rt.remove_buffer(overlay.node);
-                } else if rt.set_buffer_position(overlay.node, at.x, at.y).is_some() {
-                    self.preedit_overlay = Some(crate::ime_overlay::PreeditOverlay {
-                        node: overlay.node,
-                        position: (at.x, at.y),
-                    });
-                } else {
-                    rt.remove_buffer(overlay.node);
-                }
-            }
-            None => {
-                self.preedit_overlay = Self::add_overlay_node(rt, &at, size, &px);
-            }
-        }
-    }
-
-    /// Rasterize the overlay's pixels for a placed `at`, as many as an output of
-    /// this `scale` shows, and say how many that are: dark translucent
-    /// box, white text, white caret bar at the cursor. `None` when the text
-    /// shapes to nothing (whitespace-only preedit, or no font on this
-    /// machine with the glyphs) — the caller hides instead of showing an
-    /// empty box, the same degradation a title that didn't shape gets.
-    fn rasterize_preedit(
-        fonts: &mut cosmic_text::FontSystem,
-        swash: &mut cosmic_text::SwashCache,
-        text: &str,
-        at: &crate::ime_overlay::OverlayLayout,
-        scale: f64,
-    ) -> Option<((i32, i32), Vec<u8>)> {
-        let of = |length: i32| crate::pixels::at_scale(length, scale);
-        let (width, height) = (of(at.width).max(1), of(at.height).max(1));
-        let mut px = crate::text::rasterize_title(
-            fonts,
-            swash,
-            text,
+    /// Where `popup` belongs now, as large as it is.
+    fn input_popup_place(
+        &self,
+        popup: wlr::InputPopupSurfaceId,
+        at: &AnchorInputs,
+    ) -> Option<(i32, i32)> {
+        let (width, height) = self.wayland.runtime()?.input_popup_size(popup)?;
+        let size = icedtea_contract::Rectangle {
+            x: 0,
+            y: 0,
             width,
             height,
-            of(crate::ime_overlay::OVERLAY_PAD_X),
-            [255, 255, 255, 255],
-        )?;
-        // Dark translucent backdrop wherever no glyph pixel landed, so the
-        // text reads over any app content. Premultiplied: each channel
-        // already scaled by the alpha, which is what the scene graph
-        // composites.
-        const BG: [u8; 4] = [17, 17, 17, 220];
-        for p in px.as_chunks_mut::<4>().0 {
-            if p[3] == 0 {
-                p.copy_from_slice(&BG);
-            }
-        }
-        // Caret bar at the cursor: two pixels wide, inset from the band's
-        // top and bottom, clamped into the buffer so a measure/raster
-        // disagreement can never panic.
-        let caret_x = of(crate::ime_overlay::OVERLAY_PAD_X + at.cursor_x)
-            .max(0)
-            .min(width.saturating_sub(1));
-        debug_assert!(caret_x >= 0 && caret_x < width);
-        for y in of(4)..height.saturating_sub(of(4)).max(of(5)) {
-            for dx in 0..of(2) {
-                let x = caret_x.saturating_add(dx).min(width.saturating_sub(1));
-                debug_assert!(x >= 0 && x < width && y >= 0 && y < height);
-                let i = ((y * width + x) * 4) as usize;
-                debug_assert!(i + 4 <= px.len());
-                px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
-        }
-        Some(((width, height), px))
+        };
+        let place = crate::input_method::place_below_clamped(at.anchor, size, at.output);
+        Some(place)
     }
 
-    /// Create the overlay's scene node in the top band and place it. `None`
-    /// (leaving nothing recorded) wherever the scene refuses.
-    fn add_overlay_node(
-        rt: &wlr::Runtime,
-        at: &crate::ime_overlay::OverlayLayout,
-        (width, height): (i32, i32),
-        px: &[u8],
-    ) -> Option<crate::ime_overlay::PreeditOverlay> {
-        let node = rt.add_buffer_in_band(wlr::Band::Top, width, height, px)?;
-        let is_sized = rt.set_buffer_dest_size(node, at.width, at.height).is_some();
-        if !is_sized || rt.set_buffer_position(node, at.x, at.y).is_none() {
-            rt.remove_buffer(node);
-            return None;
+    /// Have the words of an input method stay at the caret. We are told as the program says where
+    /// that is, which is in its surface: not as the surface moves, like a panel that grows upwards,
+    /// nor as there are more words. So it is looked at with each turn of the loop while there are
+    /// any. A session that begins with the caret in the same message says so to nobody else.
+    fn keep_input_popups(&mut self) {
+        let Some(rt) = self.wayland.runtime().filter(|rt| {
+            !self.input_popup_nodes.is_empty() && !self.session_locked && rt.input_method_active()
+        }) else {
+            return;
+        };
+        let at = self.anchor_inputs();
+        if !at.had_caret {
+            return;
         }
-        Some(crate::ime_overlay::PreeditOverlay {
-            node,
-            position: (at.x, at.y),
-        })
+        for (popup, node) in &self.input_popup_nodes {
+            if let Some(place) = self.input_popup_place(*popup, &at)
+                && rt.node_position(*node) != Some(place)
+            {
+                rt.set_node_position(*node, place.0, place.1);
+            }
+        }
+        let caret = at.echo;
+        for popup in self.input_popup_nodes.keys() {
+            if self.told_carets.insert(*popup, caret) != Some(caret) {
+                let place = wlr::Box2D::new(caret.x, caret.y, caret.width, caret.height);
+                rt.send_input_popup_rectangle(*popup, place);
+            }
+        }
     }
 }
 
@@ -12509,6 +12304,7 @@ impl wlr::SeatHandler for State {
         // Tell the popup which rectangle it was anchored against
         // (surface-local — see `State::popup_anchor` for why the echo is not
         // the translated anchor).
+        self.told_carets.insert(popup, echo);
         let anchor_box = wlr::Box2D::new(echo.x, echo.y, echo.width, echo.height);
         rt.send_input_popup_rectangle(popup, anchor_box);
     }
@@ -12516,10 +12312,6 @@ impl wlr::SeatHandler for State {
     fn popup_repositioned(&mut self, popup: wlr::InputPopupSurfaceId) {
         // Re-placement needs the runtime (for the node move + the fresh
         // anchor); no runtime means no scene, so there is nothing to move.
-        // Known limitation: the crate only emits this when a popup is
-        // tracked, so a caret commit with no popup re-anchors nothing;
-        // the overlay then stays stale until the next IME commit. A future
-        // wlr version should emit ungated when the IME is active.
         let Some(rt) = self.wayland.runtime() else {
             return;
         };
@@ -12528,21 +12320,10 @@ impl wlr::SeatHandler for State {
         // the surface-local echo) fresh rather than reusing the
         // creation-time position.
         let a = self.popup_anchor(popup);
-        let anchor = a.anchor;
-        let output = a.output;
         let echo = a.echo;
-        // The popup's own extent, now that it may have committed a buffer.
-        // Unknown id, destroyed popup, or no surface yet → (0, 0): the same
-        // zero-size placement creation uses, harmless for a popup whose node
-        // lookup below then misses anyway.
-        let size = rt.input_popup_size(popup).unwrap_or((0, 0));
-        let popup_rect = icedtea_contract::Rectangle {
-            x: 0,
-            y: 0,
-            width: size.0,
-            height: size.1,
+        let Some((x, y)) = self.input_popup_place(popup, &a) else {
+            return;
         };
-        let (x, y) = crate::input_method::place_below_clamped(anchor, popup_rect, output);
         // The record is untouched: the node was tracked at creation, and a
         // popup destroyed while this event was queued already cleared it via
         // `popup_surface_destroyed` — an unknown id is a silent no-op.
@@ -12562,16 +12343,9 @@ impl wlr::SeatHandler for State {
         }
         // Re-tell the popup its (possibly moved) rectangle, surface-local —
         // never the translated anchor (see `State::popup_anchor`).
+        self.told_carets.insert(popup, echo);
         let anchor_box = wlr::Box2D::new(echo.x, echo.y, echo.width, echo.height);
         rt.send_input_popup_rectangle(popup, anchor_box);
-
-        // Keep the preedit overlay glued to the caret: a caret commit
-        // without an IME commit moves the popup via this hook but not the
-        // overlay via `input_method_committed`, so refresh it here while
-        // it is shown.
-        if self.preedit_overlay.is_some() {
-            self.refresh_preedit_overlay();
-        }
     }
 
     fn popup_surface_destroyed(&mut self, popup: wlr::InputPopupSurfaceId) {
@@ -12580,22 +12354,7 @@ impl wlr::SeatHandler for State {
         // clears our by-id lookup so the InputPopupPosition oracle stops
         // reporting a gone popup.
         self.input_popup_nodes.remove(&popup);
-    }
-
-    /// The bound IME committed: the relay to the focused text input already
-    /// went out, so this only refreshes the preedit overlay from the fresh
-    /// committed generation — show/update while it carries composing text,
-    /// hide on commit-string, delete, or preedit-clear.
-    fn input_method_committed(&mut self) {
-        self.refresh_preedit_overlay();
-    }
-
-    /// The bound IME deactivated (client-driven: text-input disable or
-    /// destroy, IME destroy, session lock/unlock — never a keyboard-focus
-    /// change, whose hide path is `change_keyboard_focus`): whatever was
-    /// composing is gone, so the overlay goes with it, unconditionally.
-    fn input_method_deactivated(&mut self) {
-        self.hide_preedit_overlay();
+        self.told_carets.remove(&popup);
     }
 }
 
@@ -16664,6 +16423,78 @@ mod tests {
     fn raster_px(pixels: &[u8], width: i32, x: i32, y: i32) -> [u8; 4] {
         let at = ((y * width + x) * 4) as usize;
         pixels[at..at + 4].try_into().expect("four channels")
+    }
+
+    /// A font that is installed while somebody is logged in.
+    // Mutation checks: do not look for others; do not let go of the titles that lacked a glyph; let go
+    // of them for the same fonts; read the fonts again without a rest.
+    #[test]
+    fn a_title_is_drawn_anew_once_there_is_a_font_for_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        let (is_installed, reads) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (installed, count) = (is_installed.clone(), reads.clone());
+        // Without it there is only what has no such letter.
+        let read = move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut fonts = cosmic_text::FontSystem::new();
+            if installed.load(Ordering::SeqCst) {
+                return fonts;
+            }
+            let ids: Vec<_> = fonts.db().faces().map(|face| face.id).collect();
+            for id in ids {
+                let font = fonts.get_font(id);
+                if font.is_none_or(|font| font.rustybuzz().glyph_index('\u{416}').is_some()) {
+                    fonts.db_mut().remove_face(id);
+                }
+            }
+            let (locale, db) = fonts.into_locale_and_db();
+            assert!(
+                !db.is_empty(),
+                "this machine has no font without the letter"
+            );
+            cosmic_text::FontSystem::new_with_locale_and_db(locale, db)
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let rest = Duration::from_millis(300);
+        // However long this machine takes to read them.
+        let times = crate::fonts::Rest {
+            least: rest,
+            times: 0,
+        };
+        state.fonts = crate::fonts::Fonts::new(Arc::new(read), times);
+        let geometry = DEFAULT_GEO;
+        let id = state
+            .window_manager
+            .add_window("plain.app", "t", 1, geometry);
+        let bar = crate::decoration::title_bar_rect(geometry);
+        let begun = Instant::now();
+        state.ensure_title_raster(id, "\u{416}".into(), bar, true);
+        assert!(state.title_rasters[&id].is_lacking);
+        // It looks once, and there is nothing new.
+        let wait = |state: &mut State, upto: usize| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while reads.load(Ordering::SeqCst) < upto || state.fonts.is_reading() {
+                assert!(Instant::now() < end, "the fonts are not read");
+                std::thread::sleep(Duration::from_millis(5));
+                state.drain_title_icons();
+            }
+        };
+        wait(&mut state, 2);
+        assert!(begun.elapsed() >= rest, "read again at once");
+        assert!(state.title_rasters.contains_key(&id), "for no other fonts");
+
+        is_installed.store(true, Ordering::SeqCst);
+        state.ensure_title_raster(id, "\u{416}\u{416}".into(), bar, true);
+        wait(&mut state, 3);
+        assert!(!state.title_rasters.contains_key(&id), "still with boxes");
+        state.ensure_title_raster(id, "\u{416}\u{416}".into(), bar, true);
+        assert!(!state.title_rasters[&id].is_lacking);
+        assert!(!state.fonts.is_reading(), "nothing is lacking");
     }
 
     /// The app icon is 16px, 8px from the left, and the text starts after it.

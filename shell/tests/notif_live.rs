@@ -354,15 +354,11 @@ fn a_click_starts_no_daemon() {
         started.display()
     );
     std::fs::write(services.join("other.service"), service).expect("written");
-    // (The bus would have a caller wait minutes for a program to take the name.)
-    let builder = bus.builder().method_timeout(Duration::from_secs(1));
-    let other = icedtea_bus::connect(builder).expect("connects");
-    let reload = || {
-        let bus = Some("org.freedesktop.DBus");
-        let path = "/org/freedesktop/DBus";
-        other.call_method(bus, path, bus, "ReloadConfig", &())
-    };
-    reload().expect("the bus knows of it");
+    let patient = icedtea_bus::connect(bus.builder()).expect("connects");
+    let name = Some("org.freedesktop.DBus");
+    patient
+        .call_method(name, "/org/freedesktop/DBus", name, "ReloadConfig", &())
+        .expect("the bus knows of it");
     let (proxy, updates) = connect(Bus::At(bus.address()));
     let daemon = listing(&bus, 7);
     wait_for(&updates, &NotifUpdate::Up);
@@ -373,7 +369,10 @@ fn a_click_starts_no_daemon() {
     assert_eq!(proxy.get_state(), Err(ReadError::Unreachable));
     std::thread::sleep(Duration::from_millis(500));
     assert!(!started.exists(), "the bus started another daemon");
-    // It would have, for the asking.
+    // It would have, for the asking. (The bus would have a caller wait minutes for a program to take
+    // the name.)
+    let builder = bus.builder().method_timeout(Duration::from_secs(1));
+    let other = icedtea_bus::connect(builder).expect("connects");
     let _ = other.call_method(Some(NOTIF_BUS_NAME), "/", None::<&str>, "Nothing", &());
     let deadline = Instant::now() + Duration::from_secs(10);
     while !started.exists() {
